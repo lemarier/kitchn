@@ -101,9 +101,11 @@ end
 
 -- Every list after the first starts with "← Back", which returns BACK.
 local BACK = "__back"
+-- Back goes last, so Enter on an open list takes the first real choice.
 local function with_back(items)
-  local out = { { id = BACK, title = "← Back" } }
+  local out = {}
   for _, i in ipairs(items) do out[#out + 1] = i end
+  out[#out + 1] = { id = BACK, title = "← Back", subtitle = "previous step" }
   return out
 end
 
@@ -252,25 +254,39 @@ local function next_items(list, parent)
         local c = per[t.number] or { ready = 0, stack = 0 }
         sub = t.why:gsub("^tracking issue: ", "") .. " · " .. c.ready .. " ready · " .. c.stack .. " can stack"
       end
-      local item = { id = tostring(t.number), title = "#" .. t.number .. " " .. t.title,
-        subtitle = sub, detail = NEXT_WORD[t.state] or t.state, icon = NEXT_ICON[t.state] or "document" }
+      local item = { id = tostring(t.number), title = (t.state == "tracking" and "Plan: " or "") .. t.title,
+        subtitle = "#" .. t.number .. " · " .. sub, detail = NEXT_WORD[t.state] or t.state, icon = NEXT_ICON[t.state] or "document" }
       if t.state == "tracking" and parent == nil then plans[#plans + 1] = item else items[#items + 1] = item end
     end
   end
   for k = #plans, 1, -1 do table.insert(items, 1, plans[k]) end
+  -- "Next up": the first ready issue (plan issues sort first, in plan order),
+  -- else the first one that can stack.
+  local best
+  for _, want in ipairs({ "ready", "stack" }) do
+    for _, t in ipairs(list) do
+      if not best and t.state == want and (parent == nil or t.parent == parent) then best = t end
+    end
+  end
+  if best then
+    table.insert(items, 1, { id = "next:" .. best.number, title = "Next up: " .. best.title,
+      subtitle = "#" .. best.number .. " · " .. (best.state == "stack" and best.why
+        or best.parent and ("first ready issue of plan #" .. best.parent) or "first ready issue"),
+      detail = "cook", icon = "star" })
+  end
   local counts = {}
   if n.ready > 0 then counts[#counts + 1] = n.ready .. " ready" end
-  if n.stack > 0 then counts[#counts + 1] = n.stack .. " can stack" end
-  if n.overlap > 0 then counts[#counts + 1] = n.overlap .. " share files with running cooks" end
+  if n.stack > 0 then counts[#counts + 1] = n.stack .. " stack" end
+  if n.overlap > 0 then counts[#counts + 1] = n.overlap .. " shared" end
   return items, table.concat(counts, " · ")
 end
 
 rex.action{
   name = "kitchn_cook",
   title = "kitchn: Cook issue…",
-  description = "Open issues with what can be cooked now: ready first, then stackable, then those sharing files with running cooks.",
+  description = "What to cook next: a suggested issue, plans, then ready, stackable and shared-files issues.",
   category = "kitchn",
-  keywords = "issue worker claude codex next ready kr next",
+  keywords = "next issue what to do ready worker claude codex kr next",
   run = function(ctx)
     local root, list, parent, jump = nil, nil, nil, nil
     while true do
@@ -280,11 +296,11 @@ rex.action{
         parent = nil
       end
       local items, counts = next_items(list, parent)
-      local title = parent and ("Plan #" .. parent .. (counts ~= "" and (": " .. counts) or ""))
-        or ("Cook which issue?" .. (counts ~= "" and ("  " .. counts) or ""))
+      local title = (parent and ("Plan #" .. parent) or "Cook") .. (counts ~= "" and (" · " .. counts) or "")
       local chosen = jump or pick{ title = title, items = with_back(items) }
       jump = nil
       if not chosen then return end
+      chosen = chosen:gsub("^next:", "")
       if chosen == BACK then
         if parent then parent = nil else root = nil end
       else

@@ -395,12 +395,18 @@ rex.action{
           local acts = { { id = "focus", title = "Go to its tab", icon = "terminal" } }
           if t.state == "cooked" then
             acts[#acts + 1] = { id = "inspect", title = "Have the other agent inspect it", icon = "person" }
+        if t.role == "cook" then acts[#acts + 1] = { id = "fix", title = "Fix round: fresh agent with the latest findings", subtitle = "latest inspection and PR review; at most two rounds", icon = "gear" } end
+            acts[#acts + 1] = { id = "fix", title = "Fix round: fresh agent with the latest findings", subtitle = "latest inspection and PR review; at most two rounds", icon = "gear" }
           end
           local act = pick{ title = "#" .. n .. ": " .. t.why, items = with_back(acts) }
           if not act then return end
           if act == "focus" then focus_task(t.task) return end
           if act == "inspect" then
             kr_background("kitchn: inspect", { "inspect", t.task }, root, ctx.session_id, "Opening an inspection pane for " .. t.task .. "…")
+            return
+          end
+          if act == "fix" then
+            kr_background("kitchn: fix", { "fix", t.task }, root, ctx.session_id, "Starting a fresh agent on #" .. n .. "'s branch…")
             return
           end
         elseif t.state == "pr" then
@@ -607,6 +613,9 @@ rex.action{
         return
       elseif act == "inspect" then
         kr_background("kitchn: inspect", { "inspect", t.id }, t.root or HOME, ctx.session_id, "Opening an inspection pane for " .. t.id .. "…")
+        return
+      elseif act == "fix" then
+        kr_background("kitchn: fix", { "fix", t.id }, t.root or HOME, ctx.session_id, "Starting a fresh agent on " .. t.id .. "'s branch…")
         return
       elseif act == "release" then
         kr_background("kitchn: release", { "dishwash", "--confirm", t.id }, HOME, ctx.session_id, "Releasing " .. t.id .. "…")

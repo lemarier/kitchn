@@ -2,7 +2,8 @@
 -- It reacts to Rex's program-status events instead of polling, with a slow
 -- sweep as a backstop, and tells the owner when a worker finishes, fails or
 -- is blocked: a macOS notification, and the worker's tab marked unread.
--- It only reads; kr's state rules (kr status) decide what a state is.
+-- kr's state rules (kr status) decide what a state is. It also runs kitchn's
+-- timers: hand inspections back to cooks, refresh kr next, watch the disk.
 
 local HOME = os.getenv("HOME")
 local KR = HOME .. "/.claude/skills/kitchn-rex/bin/kr"
@@ -60,13 +61,34 @@ local function tell(t)
   rex.log(title)
 end
 
+-- Long kr commands run detached so the watcher keeps reacting to events.
+local function kr_detached(args)
+  local argv = { KR }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  rex.exec.start(argv, { env = ENV, detach = true, stdout = false, stderr = false })
+end
+
 local function check(tasks, quiet)
   for _, t in ipairs(tasks) do
     blocks[t.block] = t.id
     local before = known[t.id]
     known[t.id] = t.state
     if not quiet and before ~= t.state and worth_telling(t.state) then tell(t) end
+    -- An inspection someone else started goes back to its cook (kr deliver
+    -- skips the ones the cook asked for itself, and ones already delivered).
+    if t.role == "inspector" and t.state == "done" and before ~= "done" then
+      kr_detached({ "deliver", t.id })
+    end
   end
+end
+
+-- Repositories with open work, for the Cook picker's saved list.
+local function roots(tasks)
+  local seen, out = {}, {}
+  for _, t in ipairs(tasks) do
+    if t.root and t.root ~= "" and not seen[t.root] then seen[t.root] = true; out[#out + 1] = t.root end
+  end
+  return out
 end
 
 check(status(), true)
@@ -77,3 +99,13 @@ rex.on("terminal.program_status_changed", function(ev)
 end)
 
 rex.every(SWEEP, function() check(status()) end)
+
+-- Keep the Cook picker's saved list fresh.
+rex.every(300, function()
+  for _, r in ipairs(roots(status())) do kr_detached({ "next", "-C", r, "--json" }) end
+end)
+
+-- Disk: log what the cooks' build output uses (to measure git-cow), and when
+-- the disk is nearly full, tell the owner and clean idle worktrees.
+rex.every(600, function() kr_detached({ "disk", "--log", "--guard" }) end)
+rex.after(5, function() kr_detached({ "disk", "--log", "--guard" }) end)

@@ -32,6 +32,28 @@ local function notify(title, body)
     title, body or "" }, { timeout = 5 })
 end
 
+-- The watcher (rex/watch.lua) notifies the owner and runs kitchn's timers. Any
+-- palette action starts it, in its own tab, when it is not running.
+local function ensure_watch(ctx)
+  local f = io.open(HOME .. "/.kitchn-rex/watch.pid", "r")
+  local pid = f and f:read("*l"); if f then f:close() end
+  if pid and pid ~= "" then
+    local r = rex.exec({ "kill", "-0", pid }, { timeout = 2 })
+    if r and r.ok then return end
+  end
+  rex.exec.start({ KR, "watch", "--tab" }, { env = env({ KR_SESSION = ctx.session_id }), detach = true,
+    stdout = false, stderr = false })
+end
+
+local function kitchn_action(spec)
+  local run_fn = spec.run
+  spec.run = function(ctx)
+    pcall(ensure_watch, ctx)
+    return run_fn(ctx)
+  end
+  return rex.action(spec)
+end
+
 -- Run kr in the background so a slow fetch can't hit the action's time limit,
 -- and report the outcome as a notification.
 -- Runs kr detached. Notifies at once (so the click has visible feedback), then
@@ -337,7 +359,7 @@ local function next_items(list, parent)
   return items, table.concat(counts, " · ")
 end
 
-rex.action{
+kitchn_action{
   name = "kitchn_cook",
   title = "kitchn: Cook issue…",
   description = "What to cook next: a suggested issue, plans, then ready, stackable and shared-files issues.",
@@ -425,7 +447,7 @@ rex.action{
   end,
 }
 
-rex.action{
+kitchn_action{
   name = "kitchn_review",
   title = "kitchn: Review PR…",
   category = "kitchn",
@@ -437,7 +459,7 @@ rex.action{
   end,
 }
 
-rex.action{
+kitchn_action{
   name = "kitchn_plan",
   title = "kitchn: Plan…",
   description = "Describe what to build; Claude and Codex research it, a gardener plans it, issues only after you approve.",
@@ -472,7 +494,7 @@ rex.action{
   end,
 }
 
-rex.action{
+kitchn_action{
   name = "kitchn_new_issue",
   title = "kitchn: New issue…",
   category = "kitchn",
@@ -518,7 +540,7 @@ local function describe(t)
   return t.id
 end
 
-rex.action{
+kitchn_action{
   name = "kitchn_plan_issues",
   title = "kitchn: Plan → issues…",
   description = "Pick a finished plan, choose its issues, and create them with a tracking issue.",
@@ -571,7 +593,7 @@ rex.action{
   end,
 }
 
-rex.action{
+kitchn_action{
   name = "kitchn_clean",
   title = "kitchn: Clean build output",
   description = "Remove target/ from worktrees whose worker is not running (finished, failed or released); running cooks keep theirs",
@@ -586,7 +608,7 @@ rex.action{
   end,
 }
 
-rex.action{
+kitchn_action{
   name = "kitchn_workers",
   title = "kitchn: Workers",
   category = "kitchn",

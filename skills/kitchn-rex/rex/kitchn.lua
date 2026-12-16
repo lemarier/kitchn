@@ -210,10 +210,11 @@ local function choose(ctx, kind)
 end
 
 -- "kr next": every open issue with what can be done about it now.
-local NEXT_ICON = { ready = "star", stack = "branch", overlap = "link", blocked = "clock",
-  cooking = "terminal", cooked = "package", pr = "globe", tracking = "document" }
-local NEXT_WORD = { ready = "ready", stack = "stacks", overlap = "shares files", blocked = "blocked",
-  cooking = "cooking", cooked = "cooked", pr = "PR open", tracking = "plan" }
+local NEXT_ICON = { ready = "document", stack = "branch", overlap = "link", blocked = "clock",
+  cooking = "terminal", cooked = "package", pr = "globe", tracking = "folder" }
+-- Right-hand label: empty for a plain ready issue, so only exceptions stand out.
+local NEXT_WORD = { ready = "", stack = "stacks", overlap = "shared", blocked = "blocked",
+  cooking = "cooking", cooked = "cooked", pr = "PR", tracking = "plan" }
 
 -- kr next takes a few seconds and the palette has no loading state, so kr
 -- saves each result and the palette shows the saved list at once, refreshing
@@ -272,50 +273,54 @@ local function focus_task(id)
 end
 
 -- Issue list for one repository, optionally only one plan's sub-issues.
--- Plans (tracking issues) come first in the full list, with their own counts.
+-- The suggested issue comes first (★), then plans, then the rest in kr next's
+-- order: ready, stackable, shared files, blocked, cooking, cooked, PR.
 local function next_items(list, parent)
-  local items, n, plans, per = {}, { ready = 0, stack = 0, overlap = 0 }, {}, {}
+  local n, per, best = { ready = 0, stack = 0 }, {}, nil
   for _, t in ipairs(list) do
     if t.parent then
       per[t.parent] = per[t.parent] or { ready = 0, stack = 0 }
       if per[t.parent][t.state] then per[t.parent][t.state] = per[t.parent][t.state] + 1 end
     end
   end
+  -- Suggest plan work first: ready, then stackable; then any ready or stackable.
+  for _, want in ipairs({ { "ready", true }, { "stack", true }, { "ready", false }, { "stack", false } }) do
+    for _, t in ipairs(list) do
+      if not best and t.state == want[1] and (not want[2] or t.parent)
+        and (parent == nil or t.parent == parent) then best = t end
+    end
+  end
+  local top, plans, rest = {}, {}, {}
   for _, t in ipairs(list) do
     if parent == nil or t.parent == parent then
       if n[t.state] then n[t.state] = n[t.state] + 1 end
-      local sub = t.why
+      local num = "#" .. t.number
+      local sub
       if t.state == "ready" then
-        sub = t.parent and ("part of plan #" .. t.parent)
-          or (#(t.labels or {}) > 0 and table.concat(t.labels, ", ")) or "no blockers"
+        sub = (t.parent and parent == nil) and (num .. " · plan #" .. t.parent)
+          or (#(t.labels or {}) > 0 and (num .. " · " .. table.concat(t.labels, ", "))) or num
       elseif t.state == "tracking" then
         local c = per[t.number] or { ready = 0, stack = 0 }
-        sub = t.why:gsub("^tracking issue: ", "") .. " · " .. c.ready .. " ready · " .. c.stack .. " can stack"
+        sub = num .. " · " .. t.why:gsub("^tracking issue: ", "") .. (c.ready > 0 and (" · " .. c.ready .. " ready") or "")
+      elseif t.state == "overlap" then
+        sub = num .. " · shares files with " .. t.why:match("^same files as (.-):") 
+      else
+        sub = num .. " · " .. t.why
       end
-      local item = { id = tostring(t.number), title = (t.state == "tracking" and "Plan: " or "") .. t.title,
-        subtitle = "#" .. t.number .. " · " .. sub, detail = NEXT_WORD[t.state] or t.state, icon = NEXT_ICON[t.state] or "document" }
-      if t.state == "tracking" and parent == nil then plans[#plans + 1] = item else items[#items + 1] = item end
+      local item = { id = tostring(t.number), title = t.title, subtitle = sub,
+        detail = NEXT_WORD[t.state] or t.state, icon = NEXT_ICON[t.state] or "document" }
+      if t == best then
+        item.icon, item.detail = "star", "next"
+        top[1] = item
+      elseif t.state == "tracking" and parent == nil then plans[#plans + 1] = item
+      else rest[#rest + 1] = item end
     end
   end
-  for k = #plans, 1, -1 do table.insert(items, 1, plans[k]) end
-  -- "Next up": the first ready issue (plan issues sort first, in plan order),
-  -- else the first one that can stack.
-  local best
-  for _, want in ipairs({ "ready", "stack" }) do
-    for _, t in ipairs(list) do
-      if not best and t.state == want and (parent == nil or t.parent == parent) then best = t end
-    end
-  end
-  if best then
-    table.insert(items, 1, { id = "next:" .. best.number, title = "Next up: " .. best.title,
-      subtitle = "#" .. best.number .. " · " .. (best.state == "stack" and best.why
-        or best.parent and ("first ready issue of plan #" .. best.parent) or "first ready issue"),
-      detail = "cook", icon = "star" })
-  end
+  local items = {}
+  for _, l in ipairs({ top, plans, rest }) do for _, i in ipairs(l) do items[#items + 1] = i end end
   local counts = {}
   if n.ready > 0 then counts[#counts + 1] = n.ready .. " ready" end
-  if n.stack > 0 then counts[#counts + 1] = n.stack .. " stack" end
-  if n.overlap > 0 then counts[#counts + 1] = n.overlap .. " shared" end
+  if n.stack > 0 then counts[#counts + 1] = n.stack .. " can stack" end
   return items, table.concat(counts, " · ")
 end
 
@@ -339,12 +344,11 @@ rex.action{
         parent = nil
       end
       local items, counts = next_items(list, parent)
-      local title = (parent and ("Plan #" .. parent) or "Cook") .. (counts ~= "" and (" · " .. counts) or "")
+      local title = (parent and ("Plan #" .. parent) or root:match("[^/]+$")) .. (counts ~= "" and (" · " .. counts) or "")
         .. (ago(age) and (" · " .. ago(age)) or "")
       local chosen = jump or pick{ title = title, items = with_back(items) }
       jump = nil
       if not chosen then return end
-      chosen = chosen:gsub("^next:", "")
       if chosen == BACK then
         if parent then parent = nil else root = nil end
       else

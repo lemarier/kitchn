@@ -57,10 +57,10 @@ done
 wait "$pid"; code=$?
 
 # Codex out of credits or rate limited: run the same brief with Claude, here.
-if [ "$agent" = codex ] && [ "$code" != 0 ] && grep -qiE 'usage limit|rate.?limit|quota|credits|429|insufficient|exceeded your' "$log" 2>/dev/null; then
+if [ "$agent" = codex ] && [ "$code" != 0 ] && grep -qiE 'usage limit|rate.?limit|quota|credits|429|insufficient|exceeded your|model_not_found|not supported when using Codex' "$log" 2>/dev/null; then
   fb=$(command -v claude || true)
   if [ -n "$fb" ]; then
-    printf '\r\e[K\e[33mCodex is out of credits or rate limited; running this with Claude instead.\e[0m\n\n'
+    printf '\r\e[K\e[33mCodex cannot run this (out of credits, rate limited or model unavailable); running it with Claude instead.\e[0m\n\n'
     echo claude >"$(dirname "$exit_file")/agent.used"
     agent=claude; label="$label → claude"; status working "$label: working"
     run_agent claude "$fb"

@@ -253,6 +253,12 @@ launch_tab() { # title cwd task-id cmd... -> prints "window block"
   local title=$1 cwd=$2 id=$3 sid; shift 3
   local -a envs=(--env "KR_TASK=$id" --env "KR_PATH=$PATH" --env "KR_HOME=$KR_HOME")
   [ -n "${KR_BRANCH_PREFIX:-}" ] && envs+=(--env "KR_BRANCH_PREFIX=$KR_BRANCH_PREFIX")
+  # KR_LEAN_DEBUG=1: line tables instead of full debug info, the bulk of a dev
+  # target/. Opt-in: a profile different from the main checkout's makes Cargo
+  # rebuild every dependency, which undoes git-cow's warm start.
+  if [ -f "$cwd/Cargo.toml" ] && [ -n "${KR_LEAN_DEBUG:-}" ]; then
+    envs+=(--env CARGO_PROFILE_DEV_DEBUG=line-tables-only --env CARGO_PROFILE_TEST_DEBUG=line-tables-only)
+  fi
   set -- /bin/bash -c 'PATH="$KR_PATH:$PATH"; exec "$@"' kr-tab "$@"
   if [ -n "${KR_ANCHOR:-}" ]; then # split a pane off KR_ANCHOR (block) in window KR_ANCHOR_WIN
     rex split -s "$KR_ANCHOR" -b "$KR_ANCHOR" --split "${KR_SPLIT:-below}" --ratio "${KR_RATIO:-50}" \

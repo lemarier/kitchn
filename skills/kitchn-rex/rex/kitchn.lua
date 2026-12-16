@@ -245,6 +245,19 @@ local function next_list(root)
   return rex.json.decode(out) or {}, 0
 end
 
+-- Mark an issue in the saved list at once, before kr has started, so the next
+-- look at the list is right; kr refreshes it properly afterwards.
+local function next_mark(root, number, state, why)
+  local path = next_cache(root)
+  local f = io.open(path, "r"); if not f then return end
+  local saved = rex.json.decode(f:read("*a") or ""); f:close()
+  if not saved or not saved.items then return end
+  for _, t in ipairs(saved.items) do
+    if tostring(t.number) == tostring(number) then t.state, t.why = state, why end
+  end
+  local w = io.open(path, "w"); if w then w:write(rex.json.encode(saved)) w:close() end
+end
+
 local function remember_root(root)
   local f = io.open(HOME .. "/.kitchn-rex/last-root", "w"); if f then f:write(root) f:close() end
 end
@@ -365,6 +378,7 @@ rex.action{
           local agent = pick_agent("claude", why)
           if not agent then return end
           if agent ~= BACK then
+            next_mark(root, n, "cooking", agent .. " cooking (starting)")
             kr_background("kitchn: cook #" .. n, { "cook", "-C", root, "--agent", agent, n }, root, ctx.session_id,
               "Setting up a worktree and a " .. agent .. " tab…")
             return

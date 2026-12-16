@@ -435,6 +435,7 @@ EOF
       worktree:$wt, agent:$agent, window:$win, block:$block}
       + (if $sb != "" then {stack_on: {issue: ($si|tonumber), branch: $sb}} else {} end)')"
   printf '%s\t%s\t%s\n' "$id" "$block" "$wt"
+  next_touch "$ROOT"
   say "Cook #$issue started with $agent${stack_issue:+, stacked on #$stack_issue}: tab \"cook #$issue\" in $NAME"
 }
 
@@ -845,12 +846,20 @@ EOF
       rm -f "$f"
       printf '%s\t%s\t%s\n' "${url##*/}" "$url" "$tt"
       say "Created $(jq length <<<"$created") issues as sub-issues of tracking issue #${url##*/}"
+      next_touch "$ROOT"
       link_plan_issues "${url##*/}" "$created"
       jq --arg u "$url" '{issues: ., tracking: $u}' "$tdir/issues-created.json" >"$tdir/issues-created.tmp" && mv "$tdir/issues-created.tmp" "$tdir/issues-created.json"
       mkdir -p "$pdir"
       { printf 'Outcome: approved from the palette; issues created by kr.\n\n'; jq -r '.issues[] | "- #\(.number) \(.title)"' "$tdir/issues-created.json"; printf -- '- Tracking: %s\n' "$url"; } >"$pdir/outcome.md"
       collect "$id" ;;
   esac
+}
+
+# The palette's saved "kr next" list for a checkout: refresh it in the
+# background after a change (a cook started, a task released, issues created).
+next_touch() { # root
+  [ -n "${1:-}" ] || return 0
+  ( "$KR" next -C "$1" --json >/dev/null 2>&1 & ) || true
 }
 
 # ---------- next: what can be cooked now ----------
@@ -1201,6 +1210,7 @@ cmd_dishwash() {
     rex block close -s "$(meta "$id" block)" "$(meta "$id" block)" >/dev/null 2>&1 || true
     [ -z "$shared" ] && [ -d "$wt" ] && git -C "$(meta "$id" root)" worktree remove "$wt"
     set_meta "$id" released_at "$(date -u +%FT%TZ)"
+    [ "$(meta "$id" role)" = cook ] && next_touch "$(meta "$id" root)"
     printf 'released %s\n' "$id"
   done
   [ "$confirm" = 1 ] || note "preview only; rerun with --confirm after the owner approves"

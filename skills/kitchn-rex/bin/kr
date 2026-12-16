@@ -22,21 +22,9 @@ COOK_REPORT=.kr-report.md
 PLAN_DIR=.kr-plan
 # Tabs start from Rex's login environment, whose PATH can find another install.
 # Resolve the agents here and launch them by absolute path.
-# The newest copy on PATH: a tab's login shell can put an old one first (an
-# old Volta codex rejects the configured model as "not supported").
-newest_bin() { # name
-  local c v best="" bestv=""
-  while IFS= read -r c; do
-    [ -x "$c" ] || continue
-    v=$("$c" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1) || v=""
-    if [ -z "$best" ] || { [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$bestv" "$v" | sort -V | tail -n 1)" = "$v" ] && [ "$v" != "$bestv" ]; }; then
-      best=$c; bestv=$v
-    fi
-  done < <(type -ap "$1" | awk '!seen[$0]++')
-  echo "$best"
-}
-CLAUDE_BIN=${KR_CLAUDE_BIN:-$(newest_bin claude)}
-CODEX_BIN=${KR_CODEX_BIN:-$(newest_bin codex)}
+# KR_CLAUDE_BIN / KR_CODEX_BIN pin a copy when PATH finds the wrong one.
+CLAUDE_BIN=${KR_CLAUDE_BIN:-$(command -v claude || true)}
+CODEX_BIN=${KR_CODEX_BIN:-$(command -v codex || true)}
 
 die() { printf 'kr: %s\n' "$*" >&2; exit 2; }
 warn() { printf 'kr: %s\n' "$*" >&2; }

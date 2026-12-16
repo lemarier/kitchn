@@ -143,11 +143,11 @@ local function repo_of(ctx)
   end
 end
 
-local function pick_agent(first)
+local function pick_agent(first, title)
   local items = first == "codex"
     and { { id = "codex", title = "Codex", icon = "code" }, { id = "claude", title = "Claude", icon = "person" } }
     or { { id = "claude", title = "Claude", icon = "person" }, { id = "codex", title = "Codex", icon = "code" } }
-  return pick{ title = "Agent", items = with_back(items) }
+  return pick{ title = title or "Agent", items = with_back(items) }
 end
 
 local function gh_list(kind, root)
@@ -207,15 +207,137 @@ local function choose(ctx, kind)
   end
 end
 
+-- "kr next": every open issue with what can be done about it now.
+local NEXT_ICON = { ready = "star", stack = "branch", overlap = "link", blocked = "clock",
+  cooking = "terminal", cooked = "package", pr = "globe", tracking = "document" }
+local NEXT_WORD = { ready = "ready", stack = "stacks", overlap = "shares files", blocked = "blocked",
+  cooking = "cooking", cooked = "cooked", pr = "PR open", tracking = "plan" }
+
+local function next_list(root)
+  local out, err = run({ KR, "next", "-C", root, "--json" }, root)
+  if not out then notify("kitchn: could not list issues", err) return nil end
+  return rex.json.decode(out) or {}
+end
+
+local function focus_task(id)
+  local out = run({ KR, "status", "--json" })
+  for _, t in ipairs(out and rex.json.decode(out) or {}) do
+    if t.id == id and t.block then
+      local _, ferr = run({ "rex", "focus", "-s", t.block, t.block })
+      if ferr then notify("kitchn", "its tab is gone; results are in ~/.kitchn-rex/tasks/" .. id) end
+      return
+    end
+  end
+  notify("kitchn", "no open task " .. id)
+end
+
+-- Issue list for one repository, optionally only one plan's sub-issues.
+-- Plans (tracking issues) come first in the full list, with their own counts.
+local function next_items(list, parent)
+  local items, n, plans, per = {}, { ready = 0, stack = 0, overlap = 0 }, {}, {}
+  for _, t in ipairs(list) do
+    if t.parent then
+      per[t.parent] = per[t.parent] or { ready = 0, stack = 0 }
+      if per[t.parent][t.state] then per[t.parent][t.state] = per[t.parent][t.state] + 1 end
+    end
+  end
+  for _, t in ipairs(list) do
+    if parent == nil or t.parent == parent then
+      if n[t.state] then n[t.state] = n[t.state] + 1 end
+      local sub = t.why
+      if t.state == "ready" then
+        sub = t.parent and ("part of plan #" .. t.parent)
+          or (#(t.labels or {}) > 0 and table.concat(t.labels, ", ")) or "no blockers"
+      elseif t.state == "tracking" then
+        local c = per[t.number] or { ready = 0, stack = 0 }
+        sub = t.why:gsub("^tracking issue: ", "") .. " · " .. c.ready .. " ready · " .. c.stack .. " can stack"
+      end
+      local item = { id = tostring(t.number), title = "#" .. t.number .. " " .. t.title,
+        subtitle = sub, detail = NEXT_WORD[t.state] or t.state, icon = NEXT_ICON[t.state] or "document" }
+      if t.state == "tracking" and parent == nil then plans[#plans + 1] = item else items[#items + 1] = item end
+    end
+  end
+  for k = #plans, 1, -1 do table.insert(items, 1, plans[k]) end
+  local counts = {}
+  if n.ready > 0 then counts[#counts + 1] = n.ready .. " ready" end
+  if n.stack > 0 then counts[#counts + 1] = n.stack .. " can stack" end
+  if n.overlap > 0 then counts[#counts + 1] = n.overlap .. " share files with running cooks" end
+  return items, table.concat(counts, " · ")
+end
+
 rex.action{
   name = "kitchn_cook",
   title = "kitchn: Cook issue…",
+  description = "Open issues with what can be cooked now: ready first, then stackable, then those sharing files with running cooks.",
   category = "kitchn",
-  keywords = "issue worker claude codex",
+  keywords = "issue worker claude codex next ready kr next",
   run = function(ctx)
-    local root, issue, agent = choose(ctx, "issue"); if not root then return end
-    kr_background("kitchn: cook #" .. issue, { "cook", "-C", root, "--agent", agent, issue }, root, ctx.session_id,
-      "Setting up a worktree and a " .. agent .. " tab…")
+    local root, list, parent, jump = nil, nil, nil, nil
+    while true do
+      if not root then
+        root = repo_of(ctx); if not root then return end
+        list = next_list(root); if not list then return end
+        parent = nil
+      end
+      local items, counts = next_items(list, parent)
+      local title = parent and ("Plan #" .. parent .. (counts ~= "" and (": " .. counts) or ""))
+        or ("Cook which issue?" .. (counts ~= "" and ("  " .. counts) or ""))
+      local chosen = jump or pick{ title = title, items = with_back(items) }
+      jump = nil
+      if not chosen then return end
+      if chosen == BACK then
+        if parent then parent = nil else root = nil end
+      else
+        local t
+        for _, x in ipairs(list) do if tostring(x.number) == chosen then t = x end end
+        if not t then notify("kitchn", "#" .. chosen .. " is not open") return end
+        local n = tostring(t.number)
+        if t.state == "tracking" then
+          parent = t.number
+        elseif t.state == "ready" or t.state == "stack" or t.state == "overlap" then
+          local why = t.state == "stack" and ("Cook #" .. n .. " on top of #" .. tostring(t.stack_on) .. "'s branch, with")
+            or t.state == "overlap" and ("Cook #" .. n .. " — " .. t.why:gsub("^same files as (.-): (.*)$", "shares files with %1 (%2)") .. ": expect small rebases. With")
+            or ("Cook #" .. n .. " with")
+          local agent = pick_agent("claude", why)
+          if not agent then return end
+          if agent ~= BACK then
+            kr_background("kitchn: cook #" .. n, { "cook", "-C", root, "--agent", agent, n }, root, ctx.session_id,
+              "Setting up a worktree and a " .. agent .. " tab…")
+            return
+          end
+        elseif t.state == "blocked" then
+          local acts = {}
+          for _, b in ipairs(t.blockers or {}) do
+            acts[#acts + 1] = { id = tostring(b), title = "Look at #" .. b .. " first", icon = "clock" }
+          end
+          local go = pick{ title = "#" .. n .. " is " .. t.why, items = with_back(acts) }
+          if not go then return end
+          if go ~= BACK then jump = go end
+        elseif t.state == "cooking" or t.state == "cooked" then
+          local acts = { { id = "focus", title = "Go to its tab", icon = "terminal" } }
+          if t.state == "cooked" then
+            acts[#acts + 1] = { id = "inspect", title = "Have the other agent inspect it", icon = "person" }
+          end
+          local act = pick{ title = "#" .. n .. ": " .. t.why, items = with_back(acts) }
+          if not act then return end
+          if act == "focus" then focus_task(t.task) return end
+          if act == "inspect" then
+            kr_background("kitchn: inspect", { "inspect", t.task }, root, ctx.session_id, "Opening an inspection pane for " .. t.task .. "…")
+            return
+          end
+        elseif t.state == "pr" then
+          local pr = t.why:match("#(%d+)")
+          local act = pick{ title = "#" .. n .. ": " .. t.why, items = with_back({
+            { id = "review", title = "Review PR #" .. tostring(pr) .. " with Codex", icon = "code" } }) }
+          if not act then return end
+          if act == "review" then
+            kr_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--agent", "codex", pr }, root, ctx.session_id,
+              "Checking out the PR head for codex…")
+            return
+          end
+        end
+      end
+    end
   end,
 }
 

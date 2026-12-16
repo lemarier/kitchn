@@ -44,6 +44,7 @@ usage:
   kr plan     [-C DIR] [--agent claude|codex] [--research claude,codex|none] [--base REF] GOAL...
   kr plan issues PLAN-ID [--list | --extract | --create [--only KEY,KEY]]
   kr inspect  [--agent claude|codex] [--model M] TASK
+  kr next     [-C DIR] [--json]      what can be cooked now: ready, stacks, overlaps, blocked, cooking
   kr issue new   [-C DIR] --title T [--body-file F|-] [--label L]...
   kr issue draft [-C DIR] TITLE...
   kr status   [--json] [ID...]
@@ -852,6 +853,97 @@ EOF
   esac
 }
 
+# ---------- next: what can be cooked now ----------
+
+# Files only (a last component with an extension): directories are too coarse
+# to predict a conflict in a monorepo.
+path_keys() { grep -E '/[^/]+\.[A-Za-z0-9]+$' | sort -u; }
+
+cmd_next() {
+  local dir=. json=0 owner repo data tasks busy paths row tmp tops
+  while [ $# -gt 0 ]; do
+    case "$1" in -C) dir=$2; shift 2 ;; --json) json=1; shift ;; *) die "unknown argument $1" ;; esac
+  done
+  repo_ctx "$dir"; owner=${SLUG%%/*}; repo=${SLUG#*/}
+  tmp=$(mktemp)
+  # GitHub in the background while the local tasks are read.
+  gh api graphql -f o="$owner" -f n="$repo" -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){
+    issues(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:ASC}){nodes{number title body
+      labels(first:10){nodes{name}} blockedBy(first:20){nodes{number state}} parent{number}
+      subIssues(first:50){nodes{number state}}}}
+    pullRequests(states:OPEN,first:100){nodes{number headRefName isDraft closingIssuesReferences(first:10){nodes{number}}}}}}' \
+    --jq '.data.repository' >"$tmp" 2>&1 &
+  local gh_pid=$!
+
+  # Open cook tasks for this repository, keyed by issue.
+  tasks=$(for id in $(open_tasks); do
+      jq -e --arg r "$SLUG" '.repo == $r and .role == "cook"' "$(task_dir "$id")/meta.json" >/dev/null || continue
+      jq -c --arg st "$(state_of "$id")" '{issue, id, agent, branch, worktree, state: $st}' "$(task_dir "$id")/meta.json"
+    done | jq -s '.')
+  # Files each running cook has changed.
+  local changed
+  changed=$(jq -c '.[] | select(.state != "done") | {issue, worktree}' <<<"$tasks" | while IFS= read -r row; do
+      local wt; wt=$(jq -r .worktree <<<"$row")
+      { git -C "$wt" diff --name-only "$(git -C "$wt" merge-base HEAD "$(default_base)" 2>/dev/null)" 2>/dev/null
+        git -C "$wt" status --porcelain 2>/dev/null | cut -c4-; } | path_keys | jq -R . \
+        | jq -s --argjson n "$(jq .issue <<<"$row")" '{issue: $n, keys: .}'
+    done | jq -s '.')
+
+  wait "$gh_pid" || { cat "$tmp" >&2; rm -f "$tmp"; die "could not read issues for $SLUG"; }
+  data=$(cat "$tmp"); rm -f "$tmp"
+
+  # Files every open issue names, in one pass: paths under a top-level entry of
+  # the repository, without URLs or :line suffixes, that end in a file name.
+  tops=$(ls -1 "$ROOT" | sed 's/[.[\*^$()+?{|]/\\&/g' | paste -sd '|' -)
+  paths=$(jq -c --arg tops "$tops" '[.issues.nodes[] | {issue: .number, keys: ([
+      (.body // "") | gsub("[a-z]+://[^\\s)]+"; "")
+      | scan("(?:^|[^A-Za-z0-9_./-])((?:" + $tops + ")/[A-Za-z0-9_./-]+)") | .[0]
+      | sub("[.:,)]+$"; "") | sub(":[0-9]+$"; "") | select(test("/[^/]+\\.[A-Za-z0-9]+$"))] | unique)}]' <<<"$data")
+  # What each running cook touches: its changes plus the files its issue names.
+  busy=$(jq -n --argjson c "$changed" --argjson p "$paths" \
+    '[$c[] | .issue as $n | {issue: $n, keys: ((.keys + ([$p[] | select(.issue == $n) | .keys[]])) | unique)}]')
+
+  local result
+  result=$(jq -n --argjson d "$data" --argjson t "$tasks" --argjson b "$busy" --argjson p "$paths" '
+    ($d.issues.nodes) as $is
+    | ([$d.pullRequests.nodes[] | . as $pr | .closingIssuesReferences.nodes[] | {key: (.number|tostring), value: $pr}] | from_entries) as $prs
+    | ([$t[] | {key: (.issue|tostring), value: .}] | from_entries) as $cooks
+    | ([$p[] | {key: (.issue|tostring), value: .keys}] | from_entries) as $pk
+    # plan order: position among its parent tracking issue sub-issues
+    | ([$is[] | select((.subIssues.nodes|length) > 0) | .number as $parent
+        | .subIssues.nodes | to_entries[] | {key: (.value.number|tostring), value: {parent: $parent, pos: .key}}] | from_entries) as $order
+    | [$is[]
+       | (.number|tostring) as $k
+       | ($cooks[$k]) as $cook
+       | ($prs[$k]) as $pr
+       | [.blockedBy.nodes[] | select(.state == "OPEN") | .number] as $blockers
+       | [$blockers[] | tostring | select($cooks[.] != null or $prs[.] != null)] as $withbranch
+       | [$b[] | select(.issue != ($k|tonumber)) | . as $c
+          | ($pk[$k] // []) as $mine
+          | [$c.keys[] | select(. as $ck | $mine | index($ck))] as $shared
+          | select($shared | length > 0) | {issue: $c.issue, paths: $shared}] as $overlaps
+       | {number, title, labels: [.labels.nodes[].name], parent: (.parent.number // null),
+          plan_pos: ($order[$k].pos // null), blockers: $blockers}
+       + if (.subIssues.nodes | length) > 0 then
+           {state: "tracking", why: "tracking issue: \([.subIssues.nodes[] | select(.state == "CLOSED")] | length)/\(.subIssues.nodes | length) done"}
+         elif $pr != null then {state: "pr", why: "PR #\($pr.number) open\(if $pr.isDraft then " (draft)" else "" end)"}
+         elif $cook != null and $cook.state == "done" then {state: "cooked", why: "cooked by \($cook.agent), ready to ship", task: $cook.id}
+         elif $cook != null then {state: "cooking", why: "\($cook.agent) cooking (\($cook.state))", task: $cook.id}
+         elif ($blockers | length) > 0 and ($withbranch | length) == ($blockers | length) and ($blockers | length) == 1 then
+           {state: "stack", why: "stacks on #\($blockers[0]) (unmerged)", stack_on: $blockers[0]}
+         elif ($blockers | length) > 0 then
+           {state: "blocked", why: "blocked by \([$blockers[] | "#\(.)"] | join(", "))"}
+         elif ($overlaps | length) > 0 then
+           {state: "overlap", overlaps: $overlaps,
+            why: "same files as \([$overlaps[] | "#\(.issue)"] | join(", ")): \([$overlaps[].paths[]] | unique | map(split("/") | last) | .[0:3] | join(", "))"}
+         else {state: "ready", why: (if .parent then "ready · part of #\(.parent.number)" else "ready" end)}
+         end ]
+    | sort_by(({ready: 0, stack: 1, overlap: 2, blocked: 3, cooked: 4, cooking: 5, pr: 6, tracking: 7}[.state]),
+              (if .parent then 0 else 1 end), (.parent // 0), (.plan_pos // 0), .number)')
+  if [ "$json" = 1 ]; then printf '%s\n' "$result"; return; fi
+  jq -r '.[] | "\(.state)\t#\(.number)\t\(.title[0:60])\t\(.why)"' <<<"$result" | column -t -s $'\t'
+}
+
 # ---------- inspect ----------
 
 # Another agent checks a finished or in-progress result: a plan, a research
@@ -1118,6 +1210,7 @@ case "${1:-}" in
   plan) shift; cmd_plan "$@" ;;
   inspect) shift; cmd_inspect "$@" ;;
   issue) shift; cmd_issue "$@" ;;
+  next) shift; cmd_next "$@" ;;
   status) shift; cmd_status "$@" ;;
   wait) shift; cmd_wait "$@" ;;
   dishwash) shift; cmd_dishwash "$@" ;;

@@ -1,0 +1,417 @@
+-- kitchn-rex palette actions. Load from ~/.config/rex/init.lua with:
+--   dofile(os.getenv("HOME") .. "/.claude/skills/kitchn-rex/rex/kitchn.lua")
+-- Each action works on the repository of the focused pane and calls bin/kr.
+-- Picking an item is the owner's go-ahead for that one launch or release;
+-- nothing here pushes, posts or merges.
+
+local HOME = os.getenv("HOME")
+local KR = HOME .. "/.claude/skills/kitchn-rex/bin/kr"
+local LOG = HOME .. "/.kitchn-rex/palette.log"
+-- The server's PATH can find an older codex first (Volta); put the user's tools
+-- in front and keep the rest, which includes rex itself.
+-- The server's own PATH has no rex; the app keeps it under Versions/Current.
+local REX_DIR = HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
+local PATH = HOME .. "/.local/bin:/opt/homebrew/bin:" .. REX_DIR .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin")
+
+local function env(extra)
+  local e = { PATH = PATH, REX_BLOCK = false }
+  for k, v in pairs(extra or {}) do e[k] = v end
+  return e
+end
+
+local function run(argv, cwd)
+  local r = rex.exec(argv, { cwd = cwd, env = env(), timeout = 20 })
+  if not r then return nil, "could not start " .. argv[1] end
+  if not r.ok then return nil, (r.stderr ~= "" and r.stderr or r.stdout) end
+  return r.stdout
+end
+
+local function notify(title, body)
+  rex.exec({ "osascript", "-e", "on run argv", "-e",
+    "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
+    title, body or "" }, { timeout = 5 })
+end
+
+-- Run kr in the background so a slow fetch can't hit the action's time limit,
+-- and report the outcome as a notification.
+-- Runs kr detached. Notifies at once (so the click has visible feedback), then
+-- again with kr's one-line summary (KR_SAY) or the error when it finishes.
+local function kr_background(title, args, cwd, session, starting)
+  notify(title, starting or "starting…")
+  local script = [[
+    KR_SAY=$(mktemp); export KR_SAY
+    out=$("$@" 2>&1); code=$?
+    { date; printf '%s\n' "$*" "$out"; } >>"$KR_LOG"
+    if [ $code = 0 ]; then
+      t="$KR_TITLE"; msg=$(cat "$KR_SAY"); [ -n "$msg" ] || msg="done"
+    else
+      t="$KR_TITLE failed"; msg=$(printf '%s\n' "$out" | grep '^kr: ' | tail -n 1 | cut -c5-)
+      [ -n "$msg" ] || msg=$(printf '%s\n' "$out" | tail -n 1)
+    fi
+    rm -f "$KR_SAY"
+    osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$t" "$msg"
+  ]]
+  local argv = { "/bin/bash", "-c", script, "kr", KR }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  local h, err = rex.exec.start(argv, {
+    cwd = cwd, detach = true, stdout = false, stderr = false,
+    env = env({ KR_SESSION = session, KR_LOG = LOG, KR_TITLE = title }),
+  })
+  if not h then notify(title .. " failed", err) end
+end
+
+-- Repository groups offered in the palette: label -> folder holding the clones.
+-- "personal" skips folders that have their own group.
+local GROUPS = {
+  { id = "crabnebula", title = "crabnebula", dir = HOME .. "/dev/crabnebula" },
+  { id = "personal", title = "personal", dir = HOME .. "/dev" },
+}
+
+-- rex.ui.pick that records why it gave up, and retries while the previous
+-- prompt is still closing (the palette reports "busy").
+local function pick(spec)
+  for _ = 1, 10 do
+    local answer, why, detail = rex.ui.pick(spec)
+    if answer or why ~= "busy" then
+      if not answer and why ~= "cancelled" then
+        local f = io.open(LOG, "a")
+        if f then f:write(os.date() .. " pick '" .. spec.title .. "': " .. tostring(why) .. " " .. tostring(detail or "") .. "\n") f:close() end
+      end
+      return answer
+    end
+    rex.sleep(0.15)
+  end
+  return nil
+end
+
+local function trim(s) return (s:gsub("%s+$", "")) end
+
+-- Git clones one level under dir, most recently touched first.
+local function clones(dir)
+  local out = run({ "/bin/sh", "-c", 'ls -dt "$1"/*/.git 2>/dev/null', "sh", dir })
+  local skip = {}
+  for _, g in ipairs(GROUPS) do if g.dir ~= dir then skip[g.dir] = true end end
+  local list = {}
+  for line in (out or ""):gmatch("[^\n]+") do
+    local repo = line:gsub("/%.git$", "")
+    if not skip[repo] then list[#list + 1] = repo end
+  end
+  return list
+end
+
+-- Every list after the first starts with "← Back", which returns BACK.
+local BACK = "__back"
+local function with_back(items)
+  local out = { { id = BACK, title = "← Back" } }
+  for _, i in ipairs(items) do out[#out + 1] = i end
+  return out
+end
+
+-- The focused pane's repository, if it is in one.
+local function pane_repo(ctx)
+  if not ctx.block_id then return nil end
+  local ok, info = pcall(rex.block.call, "com.superlogical.terminal", "pwd", { block_id = ctx.block_id })
+  if not (ok and info and info.pwd) then return nil end
+  local dir = info.pwd:gsub("^file://[^/]*", ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+  local root = run({ "git", "-C", dir, "rev-parse", "--show-toplevel" })
+  return root and trim(root)
+end
+
+-- The repository to work on: the focused pane's, or one picked by group.
+-- Returns nil when the person cancels.
+local function repo_of(ctx)
+  local here = pane_repo(ctx)
+  local items = {}
+  if here then
+    items[#items + 1] = { id = "here", title = here:match("[^/]+$"), subtitle = "this pane · " .. here, icon = "terminal" }
+  end
+  for _, g in ipairs(GROUPS) do
+    items[#items + 1] = { id = g.id, title = g.title, subtitle = g.dir, icon = "folder" }
+  end
+  while true do
+    local where = pick{ title = "Repository", items = items }; if not where then return nil end
+    if where == "here" then return here end
+    local group
+    for _, g in ipairs(GROUPS) do if g.id == where then group = g end end
+    local repos = {}
+    for _, repo in ipairs(clones(group.dir)) do
+      repos[#repos + 1] = { id = repo, title = repo:match("[^/]+$"), subtitle = repo, icon = "branch" }
+    end
+    if #repos == 0 then notify("kitchn", "no git clones in " .. group.dir) return nil end
+    local repo = pick{ title = group.title, items = with_back(repos) }
+    if repo ~= BACK then return repo end
+  end
+end
+
+local function pick_agent(first)
+  local items = first == "codex"
+    and { { id = "codex", title = "Codex", icon = "code" }, { id = "claude", title = "Claude", icon = "person" } }
+    or { { id = "claude", title = "Claude", icon = "person" }, { id = "codex", title = "Codex", icon = "code" } }
+  return pick{ title = "Agent", items = with_back(items) }
+end
+
+local function gh_list(kind, root)
+  local fields = kind == "issue" and "number,title,labels" or "number,title,author,isDraft,headRefName"
+  local out, err = run({ "gh", kind, "list", "--state", "open", "--limit", "200", "--json", fields }, root)
+  if not out then notify("kitchn", err) return nil end
+  return rex.json.decode(out)
+end
+
+local function issue_items(issues)
+  local items = {}
+  for _, i in ipairs(issues) do
+    local labels = {}
+    for _, l in ipairs(i.labels or {}) do labels[#labels + 1] = l.name end
+    items[#items + 1] = { id = tostring(i.number), title = "#" .. i.number .. " " .. i.title,
+      subtitle = table.concat(labels, ", "), icon = "document" }
+  end
+  return items
+end
+
+local function pr_items(prs)
+  local items = {}
+  for _, p in ipairs(prs) do
+    items[#items + 1] = { id = tostring(p.number), title = "#" .. p.number .. " " .. p.title,
+      subtitle = (p.author and p.author.login or "") .. (p.isDraft and " · draft" or "") .. " · " .. p.headRefName,
+      icon = "branch" }
+  end
+  return items
+end
+
+-- Repository, then an issue or pull request, then the agent; "← Back" steps
+-- back one list. Returns root, number, agent, or nil if cancelled.
+local function choose(ctx, kind)
+  local spec = kind == "issue"
+    and { title = "Cook which issue?", none = "no open issues", items = issue_items, agent = "claude" }
+    or { title = "Review which pull request?", none = "no open pull requests", items = pr_items, agent = "codex" }
+  local step, root, number, listed = "repo", nil, nil, {}
+  while true do
+    if step == "repo" then
+      root = repo_of(ctx); if not root then return nil end
+      step = "item"
+    elseif step == "item" then
+      if not listed[root] then
+        local list = gh_list(kind, root); if not list then return nil end
+        listed[root] = spec.items(list)
+      end
+      if #listed[root] == 0 then notify("kitchn", spec.none) end
+      number = pick{ title = spec.title, items = with_back(listed[root]) }
+      if not number then return nil end
+      step = number == BACK and "repo" or "agent"
+    else
+      local agent = pick_agent(spec.agent)
+      if not agent then return nil end
+      if agent ~= BACK then return root, number, agent end
+      step = "item"
+    end
+  end
+end
+
+rex.action{
+  name = "kitchn_cook",
+  title = "kitchn: Cook issue…",
+  category = "kitchn",
+  keywords = "issue worker claude codex",
+  run = function(ctx)
+    local root, issue, agent = choose(ctx, "issue"); if not root then return end
+    kr_background("kitchn: cook #" .. issue, { "cook", "-C", root, "--agent", agent, issue }, root, ctx.session_id,
+      "Setting up a worktree and a " .. agent .. " tab…")
+  end,
+}
+
+rex.action{
+  name = "kitchn_review",
+  title = "kitchn: Review PR…",
+  category = "kitchn",
+  keywords = "expedite pull request codex claude",
+  run = function(ctx)
+    local root, pr, agent = choose(ctx, "pr"); if not root then return end
+    kr_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--agent", agent, pr }, root, ctx.session_id,
+      "Checking out the PR head for " .. agent .. "…")
+  end,
+}
+
+rex.action{
+  name = "kitchn_plan",
+  title = "kitchn: Plan…",
+  description = "Describe what to build; Claude and Codex research it, a gardener plans it, issues only after you approve.",
+  category = "kitchn",
+  keywords = "kr plan research gardener build design context",
+  run = function(ctx)
+    -- Context first: what to build, why, links, constraints. One line field,
+    -- so "Add more context" appends further paragraphs before starting.
+    local context = rex.ui.input{ title = "Plan: what should we build or find out?",
+      placeholder = "goal, context, links, constraints…", confirm = "Next: pick the repo" }
+    if not context or context:match("^%s*$") then return end
+    local root = repo_of(ctx); if not root then return end
+    while true do
+      local preview = #context > 90 and (context:sub(1, 87) .. "…") or context
+      local how = pick{ title = preview, items = with_back({
+        { id = "start", title = "Start: Claude + Codex research, then plan", subtitle = root:match("[^/]+$"), icon = "star" },
+        { id = "add", title = "Add more context", subtitle = #context .. " characters so far", icon = "plus" },
+        { id = "skip", title = "Plan without research", subtitle = "the gardener reads the code itself", icon = "document" },
+      }) }
+      if not how or how == BACK then return end
+      if how == "add" then
+        local more = rex.ui.input{ title = "More context", placeholder = "added as a new paragraph", confirm = "Add" }
+        if more and not more:match("^%s*$") then context = context .. "\n\n" .. more end
+      else
+        local args = { "plan", "-C", root }
+        if how == "skip" then args[#args + 1] = "--research"; args[#args + 1] = "none" end
+        args[#args + 1] = context
+        kr_background("kitchn: plan", args, root, ctx.session_id, "Opening the plan tab…")
+        return
+      end
+    end
+  end,
+}
+
+rex.action{
+  name = "kitchn_new_issue",
+  title = "kitchn: New issue…",
+  category = "kitchn",
+  keywords = "issue create gardener",
+  run = function(ctx)
+    local root = repo_of(ctx); if not root then return end
+    local title = rex.ui.input{ title = "New issue: title" }
+    if not title or title:match("^%s*$") then return end
+    local how = pick{ title = title, items = with_back({
+      { id = "create", title = "Create as is", subtitle = "title only; add the body on GitHub", icon = "plus" },
+      { id = "draft", title = "Draft with Claude", subtitle = "a tab drafts the body with you and creates it when you approve", icon = "person" },
+    }) }
+    if not how or how == BACK then return end
+    if how == "draft" then
+      kr_background("kitchn: issue draft", { "issue", "draft", "-C", root, title }, root, ctx.session_id, "Opening a Claude tab to draft it…")
+      return
+    end
+    local out, err = run({ KR, "issue", "new", "-C", root, "--title", title }, root)
+    if not out then notify("kitchn: issue not created", err) return end
+    local number, url = out:match("^(%d+)\t(%S+)")
+    notify("kitchn: issue #" .. tostring(number) .. " created", url or out)
+    local next = pick{ title = "Cook #" .. tostring(number) .. " now?", items = {
+      { id = "claude", title = "Cook with Claude", icon = "person" },
+      { id = "codex", title = "Cook with Codex", icon = "code" },
+      { id = "no", title = "Not now" },
+    } }
+    if next == "claude" or next == "codex" then
+      kr_background("kitchn: cook #" .. number, { "cook", "-C", root, "--agent", next, number }, root, ctx.session_id,
+        "Setting up a worktree and a " .. next .. " tab…")
+    end
+  end,
+}
+
+local ICON = { working = "clock", done = "star", failed = "gear" }
+
+-- One line naming what a task is.
+local function describe(t)
+  if t.role == "cook" then return "cook #" .. tostring(t.issue) .. " · " .. (t.branch or "") end
+  if t.role == "expediter" then return "review #" .. tostring(t.pr) .. " @ " .. (t.head or ""):sub(1, 7) end
+  if t.role == "gardener" then return "plan · " .. (t.goal or t.id) end
+  if t.role == "commis" then return "research · " .. (t.question or t.id) end
+  if t.role == "inspector" then return "inspect · " .. (t.subject or t.id) end
+  return t.id
+end
+
+rex.action{
+  name = "kitchn_plan_issues",
+  title = "kitchn: Plan → issues…",
+  description = "Pick a finished plan, choose its issues, and create them with a tracking issue.",
+  category = "kitchn",
+  keywords = "kr plan issues create approve gardener tracking",
+  run = function(ctx)
+    local out, err = run({ KR, "status", "--json" })
+    if not out then notify("kitchn: status failed", err) return end
+    local plans = {}
+    for _, t in ipairs(rex.json.decode(out) or {}) do
+      if t.role == "gardener" then
+        plans[#plans + 1] = { id = t.id, title = (t.goal or t.id):gsub("%s+", " "):sub(1, 90),
+          subtitle = t.repo, detail = t.state, icon = "document" }
+      end
+    end
+    if #plans == 0 then notify("kitchn", "no plans open; start one with kitchn: Plan…") return end
+    while true do
+      local id = pick{ title = "Which plan?", items = plans }
+      if not id then return end
+      local list, why = run({ KR, "plan", "issues", id, "--list" })
+      if not list then
+        -- No issues.json yet (older plans, or the gardener has not written it).
+        local go = pick{ title = "This plan has no issue list yet", items = with_back({
+          { id = "extract", title = "Extract the issues from plan.md", subtitle = "Claude writes the list in a pane of the plan tab (1–3 min); you get a notification", icon = "star" },
+        }) }
+        if go == "extract" then
+          kr_background("kitchn: issues from plan", { "plan", "issues", id, "--extract" }, nil, ctx.session_id, "Opening a pane in the plan tab…")
+          return
+        end
+        if go ~= BACK then return end
+      else
+        local items = {}
+        for key, title in list:gmatch("([^\t\n]+)\t([^\n]+)") do
+          items[#items + 1] = { id = key, title = key .. ". " .. title, selected = true, icon = "tag" }
+        end
+        local keys = pick{ title = "Create which issues? (all ticked)", items = items, multiple = true, confirm = "Next" }
+        if keys and #keys > 0 then
+          local ok = pick{ title = "Create " .. #keys .. " issues and a tracking issue on GitHub?", items = with_back({
+            { id = "yes", title = "Create " .. #keys .. " issues + tracking issue", subtitle = "as sub-issues of the tracking issue, with blocked-by links; the plan tab will not create them again", icon = "plus" },
+          }) }
+          if ok == "yes" then
+            kr_background("kitchn: create issues", { "plan", "issues", id, "--create", "--only", table.concat(keys, ",") }, nil, ctx.session_id,
+              "Creating " .. #keys .. " issues and the tracking issue on GitHub…")
+            return
+          end
+          if ok ~= BACK then return end
+        elseif not keys then return end
+      end
+    end
+  end,
+}
+
+rex.action{
+  name = "kitchn_workers",
+  title = "kitchn: Workers",
+  category = "kitchn",
+  keywords = "status cook expediter dishwash",
+  run = function(ctx)
+    local out, err = run({ KR, "status", "--json" })
+    if not out then notify("kitchn", err) return end
+    local tasks = rex.json.decode(out)
+    if #tasks == 0 then notify("kitchn", "no open tasks") return end
+    local items, by_id = {}, {}
+    for _, t in ipairs(tasks) do
+      by_id[t.id] = t
+      local what = describe(t)
+      items[#items + 1] = { id = t.id, title = t.state .. " · " .. what, subtitle = t.agent .. " · " .. t.repo,
+        icon = t.state:find("^blocked") and "person" or ICON[t.state] or "terminal" }
+    end
+    while true do
+      local chosen = pick{ title = "Workers", items = items }; if not chosen then return end
+      local t = by_id[chosen]
+      local file = (t.output or ""):match("[^/]+$") or "result"
+      local acts = { { id = "focus", title = "Go to its tab", icon = "terminal" } }
+      if t.output and t.output ~= "" then
+        acts[#acts + 1] = { id = "read", title = "Open " .. file, icon = "document" }
+      end
+      if t.state == "done" then
+        acts[#acts + 1] = { id = "inspect", title = "Have the other agent inspect it", icon = "person" }
+      end
+      if t.state == "done" or t.state == "failed" then
+        acts[#acts + 1] = { id = "release", title = "Release (close tab, remove worktree if clean and pushed)", icon = "package" }
+      end
+      local act = pick{ title = t.id, items = with_back(acts) }; if not act then return end
+      if act == "focus" then
+        local _, ferr = run({ "rex", "focus", "-s", t.block, t.block })
+        if ferr then notify("kitchn", "its tab is gone; " .. file .. " is in ~/.kitchn-rex/tasks/" .. t.id) end
+        return
+      elseif act == "read" then
+        run({ "rex", "window", "new", t.id, "-s", t.block, "--",
+          "less", "-R", t.output })
+        return
+      elseif act == "inspect" then
+        kr_background("kitchn: inspect", { "inspect", t.id }, t.root or HOME, ctx.session_id, "Opening an inspection pane for " .. t.id .. "…")
+        return
+      elseif act == "release" then
+        kr_background("kitchn: release", { "dishwash", "--confirm", t.id }, HOME, ctx.session_id, "Releasing " .. t.id .. "…")
+        return
+      end
+    end
+  end,
+}

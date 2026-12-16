@@ -47,7 +47,7 @@ usage:
   kr inspect  [--agent claude|codex] [--model M] TASK
   kr fix      TASK [--agent A] [--from TASK]... [--pr-threads] [--note TEXT] [--again]
   kr next     [-C DIR] [--json]
-  kr clean    [--confirm]   remove target/ from worktrees whose worker is not running      what can be cooked now: ready, stacks, overlaps, blocked, cooking
+  kr clean    [--confirm]   remove target/ from worktrees whose worker is not running (du counts git-cow clones in full)      what can be cooked now: ready, stacks, overlaps, blocked, cooking
   kr issue new   [-C DIR] --title T [--body-file F|-] [--label L]...
   kr issue draft [-C DIR] TITLE...
   kr status   [--json] [ID...]
@@ -207,6 +207,18 @@ exclude_add() { # worktree pattern: keep a kr file out of Git (info/exclude is l
   local exclude; exclude=$(git -C "$1" rev-parse --path-format=absolute --git-path info/exclude)
   mkdir -p "$(dirname "$exclude")"
   grep -qxF "$2" "$exclude" 2>/dev/null || printf '%s\n' "$2" >>"$exclude"
+}
+
+# A cook's worktree. With git-cow (github.com/gabrielkoerich/git-cow) it is a
+# copy-on-write clone of a warm extra checkout, so target/ and node_modules cost
+# no disk until a build changes them and the first build is incremental. git-cow
+# falls back to git worktree add on its own; KR_NO_COW=1 skips it.
+cook_wt() { # path branch base
+  if [ -z "${KR_NO_COW:-}" ] && command -v git-cow >/dev/null; then
+    git -C "$ROOT" cow add -b "$2" "$1" "$3" >&2
+  else
+    git -C "$ROOT" worktree add -q -b "$2" "$1" "$3"
+  fi
 }
 
 detached_wt() { # path ref: a read-only checkout for workers that change nothing
@@ -431,7 +443,7 @@ cmd_cook() {
   mkdir -p "$tdir" "$(dirname "$wt")"
   rm -f "$tdir/report.md"
   disk_check
-  git -C "$ROOT" worktree add -q -b "$branch" "$wt" "$base"
+  cook_wt "$wt" "$branch" "$base"
   exclude_add "$wt" "/$COOK_REPORT"
 
   {
@@ -1344,6 +1356,11 @@ cmd_dishwash() {
     fi
     collect "$id"
     rex block close -s "$(meta "$id" block)" "$(meta "$id" block)" >/dev/null 2>&1 || true
+    # Hand a cook's build output to git-cow's extra checkout first, so the next
+    # cook starts from it. Best effort; the branch is kept either way.
+    if [ -z "$shared" ] && [ -d "$wt/target" ] && [ "$role" = cook ] && [ -z "${KR_NO_COW:-}" ] && command -v git-cow >/dev/null; then
+      git -C "$wt" cow warm "$wt" >/dev/null 2>&1 || warn "git cow warm failed for $wt; removing it anyway"
+    fi
     [ -z "$shared" ] && [ -d "$wt" ] && git -C "$(meta "$id" root)" worktree remove "$wt"
     set_meta "$id" released_at "$(date -u +%FT%TZ)"
     [ "$(meta "$id" role)" = cook ] && next_touch "$(meta "$id" root)"

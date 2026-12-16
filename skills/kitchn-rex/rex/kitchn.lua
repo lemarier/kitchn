@@ -572,6 +572,21 @@ rex.action{
 }
 
 rex.action{
+  name = "kitchn_clean",
+  title = "kitchn: Clean build output",
+  description = "Remove target/ from worktrees whose worker is not running (finished, failed or released); running cooks keep theirs",
+  category = "kitchn",
+  keywords = "clean disk space target cargo build worktree",
+  run = function(ctx)
+    local ok = rex.ui.pick{ title = "Remove build output (target/) from every worktree whose worker is not running?",
+      items = { { id = "yes", title = "Remove it", subtitle = "running cooks keep theirs; no code or worktree is removed", icon = "package" },
+                { id = "no", title = "Cancel", icon = "gear" } } }
+    if ok ~= "yes" then return end
+    kr_background("kitchn: clean", { "clean", "--confirm" }, HOME, ctx.session_id, "Removing build output…")
+  end,
+}
+
+rex.action{
   name = "kitchn_workers",
   title = "kitchn: Workers",
   category = "kitchn",

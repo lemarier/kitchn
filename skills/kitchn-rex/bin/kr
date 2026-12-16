@@ -46,7 +46,8 @@ usage:
   kr plan issues PLAN-ID [--list | --extract | --create [--only KEY,KEY]]
   kr inspect  [--agent claude|codex] [--model M] TASK
   kr fix      TASK [--agent A] [--from TASK]... [--pr-threads] [--note TEXT] [--again]
-  kr next     [-C DIR] [--json]      what can be cooked now: ready, stacks, overlaps, blocked, cooking
+  kr next     [-C DIR] [--json]
+  kr clean    [--confirm]   remove target/ from worktrees whose worker is not running      what can be cooked now: ready, stacks, overlaps, blocked, cooking
   kr issue new   [-C DIR] --title T [--body-file F|-] [--label L]...
   kr issue draft [-C DIR] TITLE...
   kr status   [--json] [ID...]
@@ -429,6 +430,7 @@ cmd_cook() {
   wt="$KR_HOME/worktrees/$NAME/i$issue"
   mkdir -p "$tdir" "$(dirname "$wt")"
   rm -f "$tdir/report.md"
+  disk_check
   git -C "$ROOT" worktree add -q -b "$branch" "$wt" "$base"
   exclude_add "$wt" "/$COOK_REPORT"
 
@@ -1350,6 +1352,55 @@ cmd_dishwash() {
   [ "$confirm" = 1 ] || note "preview only; rerun with --confirm after the owner approves"
 }
 
+# ---------- clean: build output in kr's worktrees ----------
+
+# Each cook builds in its own worktree, so a Rust repository leaves several GB
+# of target/ per cook. Removes build output only (target/, never the worktree or
+# other ignored files) from worktrees whose worker is not running: finished,
+# failed, released, or left over with no task. Preview unless --confirm.
+cmd_clean() {
+  local confirm=0 wt id st kb total=0 n=0 why
+  while [ $# -gt 0 ]; do
+    case "$1" in --confirm) confirm=1; shift ;; *) die "unknown option $1" ;; esac
+  done
+  local map; map=$(mktemp)
+  # worktree <tab> id, open tasks last so they win over released ones.
+  cat "$KR_HOME"/tasks/*/meta.json 2>/dev/null |
+    jq -rs 'map(select(.worktree)) | sort_by(.released_at == null) | .[] | [.worktree, .id] | @tsv' >"$map"
+  for wt in "$KR_HOME"/worktrees/*/*/; do
+    wt=${wt%/}; [ -d "$wt/target" ] || continue
+    id=$(awk -F '\t' -v w="$wt" '$1 == w { id = $2 } END { print id }' "$map"); why=""
+    if [ -n "$id" ] && [ -z "$(meta "$id" released_at)" ]; then
+      st=$(state_of "$id")
+      case "$st" in done|failed) ;; *) why="$id is $st" ;; esac
+    fi
+    kb=$(du -sk "$wt/target" 2>/dev/null | cut -f1) || true; kb=${kb:-0}
+    if [ -n "$why" ]; then
+      printf 'keep    %6s  %s (%s)\n' "$(human_kb "$kb")" "$wt/target" "$why"; continue
+    fi
+    if [ "$confirm" = 1 ]; then
+      rm -rf "$wt/target" && printf 'removed %6s  %s\n' "$(human_kb "$kb")" "$wt/target"
+    else
+      printf 'remove  %6s  %s (%s)\n' "$(human_kb "$kb")" "$wt/target" "${id:-no task}"
+    fi
+    total=$((total + kb)); n=$((n + 1))
+  done
+  rm -f "$map"
+  if [ "$n" = 0 ]; then note "no build output to remove"
+  elif [ "$confirm" = 1 ]; then say "Removed $(human_kb "$total") of build output from $n worktree(s)"
+  else note "would free $(human_kb "$total") from $n worktree(s); rerun with --confirm"; fi
+  printf 'free: %s\n' "$(df -h "$KR_HOME" | awk 'NR == 2 { print $4 }')"
+}
+
+human_kb() { awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1fG", k / 1048576; else printf "%dM", k / 1024 }'; }
+
+# Warns before a new worktree when the disk is nearly full (KR_MIN_FREE_GB, default 30).
+disk_check() {
+  local free; free=$(df -k "$KR_HOME" | awk 'NR == 2 { print int($4 / 1048576) }')
+  [ "$free" -ge "${KR_MIN_FREE_GB:-30}" ] ||
+    warn "only ${free}G free on the disk; each Rust cook can build several GB. Free space with: kr clean"
+}
+
 case "${1:-}" in
   cook) shift; cmd_cook "$@" ;;
   expedite) shift; cmd_expedite "$@" ;;
@@ -1363,6 +1414,7 @@ case "${1:-}" in
   status) shift; cmd_status "$@" ;;
   wait) shift; cmd_wait "$@" ;;
   dishwash) shift; cmd_dishwash "$@" ;;
+  clean) shift; cmd_clean "$@" ;;
   watch) shift; cmd_watch "$@" ;;
   -h|--help|help|"") usage ;;
   *) usage; exit 2 ;;

@@ -46,6 +46,7 @@ Role cards live in `roles/`. Read `roles/sous-chef.md` before your first launch.
 | Verdict | `$KR verdict -C <repo> <pr>` | The review at the live head, or exit 1. |
 | Status | `$KR status [--json] [ID…]` | One line per open task: role, agent, state, result file (`.output` in JSON). |
 | Wait | `$KR wait [--for SECONDS] [ID…]` | Exit 0 all done, 10 one blocked (it needs the user), 11 one failed, 124 timeout. Run it in the background. |
+| Clean | `$KR clean [--confirm]` | Disk space. Preview first. Removes only `target/` from kr's worktrees whose worker is not running (finished, failed, released or left over); running cooks keep theirs. Each Rust cook builds its own `target/`, often 10 to 50 GB, and a new cook warns when under `KR_MIN_FREE_GB` (30) is free. Run it on request, or when a cook fails with "No space left on device". |
 | Dishwasher | `$KR dishwash [--confirm] [ID…]` | Preview first. Releases only settled tasks whose worktree is clean and whose commits are on origin; closes the tab, removes the worktree (unless another open task shares it), keeps the branch. |
 | Watch | `$KR watch [--tab]` | One watcher (`rex/watch.lua`). It reacts to Rex status events, sweeps every 30 s, and on done, failed or blocked sends a macOS notification and marks the tab unread (needs Remote Control on in Rex.app). `--tab` runs it in its own tab. It only reads. |
 

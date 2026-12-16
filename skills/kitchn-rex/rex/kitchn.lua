@@ -215,10 +215,48 @@ local NEXT_ICON = { ready = "star", stack = "branch", overlap = "link", blocked 
 local NEXT_WORD = { ready = "ready", stack = "stacks", overlap = "shares files", blocked = "blocked",
   cooking = "cooking", cooked = "cooked", pr = "PR open", tracking = "plan" }
 
+-- kr next takes a few seconds and the palette has no loading state, so kr
+-- saves each result and the palette shows the saved list at once, refreshing
+-- it in the background. kr cook checks again before it starts anything.
+local function next_cache(root)
+  return HOME .. "/.kitchn-rex/next/" .. root:gsub("/", "_") .. ".json"
+end
+
+local refreshing = {}
+local function next_refresh(root)
+  if root and (refreshing[root] or 0) < os.time() - 10 then
+    refreshing[root] = os.time()
+    rex.exec.start({ KR, "next", "-C", root, "--json" }, { cwd = root, detach = true, stdout = false, stderr = false, env = env() })
+  end
+end
+
 local function next_list(root)
+  local f = io.open(next_cache(root), "r")
+  if f then
+    local saved = rex.json.decode(f:read("*a") or "") ; f:close()
+    if saved and saved.at and os.time() - saved.at < 600 then
+      next_refresh(root)
+      return saved.items or {}, os.time() - saved.at
+    end
+  end
   local out, err = run({ KR, "next", "-C", root, "--json" }, root)
   if not out then notify("kitchn: could not list issues", err) return nil end
-  return rex.json.decode(out) or {}
+  return rex.json.decode(out) or {}, 0
+end
+
+local function remember_root(root)
+  local f = io.open(HOME .. "/.kitchn-rex/last-root", "w"); if f then f:write(root) f:close() end
+end
+
+local function last_root()
+  local f = io.open(HOME .. "/.kitchn-rex/last-root", "r"); if not f then return nil end
+  local r = f:read("*l"); f:close(); return r
+end
+
+local function ago(sec)
+  if sec < 5 then return nil end
+  if sec < 60 then return sec .. "s ago" end
+  return math.floor(sec / 60) .. "m ago"
 end
 
 local function focus_task(id)
@@ -288,15 +326,21 @@ rex.action{
   category = "kitchn",
   keywords = "next issue what to do ready worker claude codex kr next",
   run = function(ctx)
-    local root, list, parent, jump = nil, nil, nil, nil
+    local root, list, parent, jump, age = nil, nil, nil, nil, 0
+    -- Warm the lists while the repository is being picked.
+    local here, last = pane_repo(ctx), last_root()
+    next_refresh(here)
+    if last and last ~= here then next_refresh(last) end
     while true do
       if not root then
         root = repo_of(ctx); if not root then return end
-        list = next_list(root); if not list then return end
+        remember_root(root)
+        list, age = next_list(root); if not list then return end
         parent = nil
       end
       local items, counts = next_items(list, parent)
       local title = (parent and ("Plan #" .. parent) or "Cook") .. (counts ~= "" and (" · " .. counts) or "")
+        .. (ago(age) and (" · " .. ago(age)) or "")
       local chosen = jump or pick{ title = title, items = with_back(items) }
       jump = nil
       if not chosen then return end

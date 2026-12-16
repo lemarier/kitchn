@@ -940,6 +940,10 @@ cmd_next() {
          end ]
     | sort_by(({ready: 0, stack: 1, overlap: 2, blocked: 3, cooked: 4, cooking: 5, pr: 6, tracking: 7}[.state]),
               (if .parent then 0 else 1 end), (.parent // 0), (.plan_pos // 0), .number)')
+  # Saved per checkout for the palette, which has no loading state.
+  mkdir -p "$KR_HOME/next"
+  local cache; cache="$KR_HOME/next/$(printf '%s' "$ROOT" | tr '/' '_').json"
+  jq -c --argjson at "$(date +%s)" '{at: $at, items: .}' <<<"$result" >"$cache.tmp" && mv "$cache.tmp" "$cache"
   if [ "$json" = 1 ]; then printf '%s\n' "$result"; return; fi
   jq -r '.[] | "\(.state)\t#\(.number)\t\(.title[0:60])\t\(.why)"' <<<"$result" | column -t -s $'\t'
 }

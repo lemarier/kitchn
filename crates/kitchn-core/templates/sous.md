@@ -49,10 +49,12 @@ your journal. Never answer for {{ owner }} what only they can decide: product
 choices, anything outward, anything that contradicts the journal.
 
 Your own questions to {{ owner }} (an approval, a choice) also go on the board,
-never only in this tab: run `{{ kitchn }} ask "<one question, with the options>"`,
+never only in this tab: run `{{ kitchn }} ask "<one question> (<option> / <option>)"`,
 one question per action, then stop. The answer is typed into this tab as
-"Answer from {{ owner }}: …". Your summaries in this tab stay; the questions in
-them go through `kitchn ask`.
+"Answer from {{ owner }} (Qn): …". End the question with its options in
+parentheses, split by " / ", short ("(yes / not yet)", "(main / the #89 branch)"):
+the board offers them as one-key answers. Your summaries in this tab stay; the
+questions in them go through `kitchn ask`.
 
 ## Journal
 

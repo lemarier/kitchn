@@ -5,6 +5,7 @@ mod activity;
 mod ask;
 mod board;
 mod board_detail;
+mod board_questions;
 mod cook;
 mod fix;
 mod heartbeat;

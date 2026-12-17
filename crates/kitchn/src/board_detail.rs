@@ -52,7 +52,8 @@ impl Stage {
     pub fn label(self, fix_round: u32, pr: Option<u64>) -> String {
         match self {
             Self::Cooking => "cooking".into(),
-            Self::Fixing => format!("fixing (round {fix_round})"),
+            Self::Fixing if fix_round > 0 => format!("fixing (round {fix_round})"),
+            Self::Fixing => "fixing".into(),
             Self::Question => "question".into(),
             Self::ToInspect => "to inspect".into(),
             Self::Inspecting => "inspecting".into(),
@@ -85,6 +86,9 @@ pub fn stage(state: &TaskState, inspection: &str, fix_round: u32, pr: Option<u64
         TaskState::Blocked(k) if k == "question" => Stage::Question,
         TaskState::Failed => Stage::Failed,
         TaskState::Working if fix_round > 0 => Stage::Fixing,
+        // Working again after an inspection: on its findings, in its own tab.
+        TaskState::Working if verdict == "working" => Stage::Inspecting,
+        TaskState::Working if !verdict.is_empty() => Stage::Fixing,
         TaskState::Working | TaskState::Blocked(_) => Stage::Cooking,
         TaskState::Done if pr.is_some() => Stage::InReview,
         TaskState::Done => match verdict {
@@ -657,6 +661,14 @@ mod tests {
         let done = TaskState::Done;
         assert_eq!(stage(&TaskState::Working, "", 0, None), Stage::Cooking);
         assert_eq!(stage(&TaskState::Working, "revise", 2, None), Stage::Fixing);
+        assert_eq!(
+            stage(&TaskState::Working, "revise (2)", 0, None),
+            Stage::Fixing
+        );
+        assert_eq!(
+            stage(&TaskState::Working, "working", 0, None),
+            Stage::Inspecting
+        );
         assert_eq!(stage(&done, "", 0, None), Stage::ToInspect);
         assert_eq!(stage(&done, "working", 0, None), Stage::Inspecting);
         assert_eq!(stage(&done, "revise (2)", 1, None), Stage::Revise);
@@ -680,6 +692,7 @@ mod tests {
     #[test]
     fn labels_name_the_round_and_pr() {
         assert_eq!(Stage::Fixing.label(2, None), "fixing (round 2)");
+        assert_eq!(Stage::Fixing.label(0, None), "fixing");
         assert_eq!(Stage::InReview.label(0, Some(113)), "PR #113");
         assert_eq!(Stage::InReview.label(0, None), "in review");
     }

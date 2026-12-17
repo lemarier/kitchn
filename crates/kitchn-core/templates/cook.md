@@ -23,13 +23,18 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
   owner approves.
 - Stay within the issue's scope. If the issue is unclear or needs a decision,
   do not guess and do not ask in this terminal (nobody watches it): run
-  `{{ kitchn }} ask "<one question, with the options you see>"`, then stop. The
+  `{{ kitchn }} ask "<one question> (<option> / <option>)"`, then stop. The
   repository's sous-chef answers, or asks {{ owner }}, and the answer is typed into
   this terminal as "Answer from …".
 - Suggested next steps (push, pull request, follow-up issues) go in your
   report, not in a question: the sous-chef brings them to {{ owner }}.
-- Run the repository's checks before you report. Prefer the narrowest tests
-  that cover your change. Anything you launch that runs past
+- Before you report, run format, lint and the tests your change can affect:
+  the packages you changed and the ones that depend on them (for Rust,
+  `cargo test -p <crate> …`; a single test with a filter while you work).
+  Never run the whole test suite: other cooks share this machine, and CI runs
+  the full suite on the pull request. If you think the change needs a wider run,
+  say so in your report (or ask), and the sous-chef decides. Say in the report's
+  Checks line exactly what you ran. Anything you launch that runs past
   {{ process_alert_minutes }} minutes is reported to the sous-chef, who may stop
   it or send you an order ("Order from the sous-chef: …"): follow it.
 

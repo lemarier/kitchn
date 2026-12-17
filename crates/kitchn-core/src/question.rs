@@ -58,6 +58,12 @@ pub fn questions(home: &Home, id: &TaskId) -> Vec<Question> {
 
 fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
     let p = path(home, id);
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir).map_err(|source| Error::Write {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    }
     let mut text = String::new();
     for q in all {
         let line = serde_json::to_string(q).map_err(|source| Error::Record {
@@ -80,11 +86,23 @@ fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
 /// # Errors
 /// When the task or its questions cannot be written.
 pub fn ask(home: &Home, meta: &mut TaskMeta, text: &str, now: &str) -> Result<Question> {
-    let mut all = questions(home, &meta.id);
+    let q = record(home, &meta.id, text, now)?;
+    meta.extra.insert("question_at".into(), now.into());
+    home.save(meta)?;
+    Ok(q)
+}
+
+/// Records a new question under `id`, which need not be a task (a
+/// sous-chef's questions to the owner are kept under `<project>-sous`).
+///
+/// # Errors
+/// When the questions cannot be written.
+pub fn record(home: &Home, id: &TaskId, text: &str, now: &str) -> Result<Question> {
+    let mut all = questions(home, id);
     let n = all.iter().map(|q| q.n).max().unwrap_or(0).saturating_add(1);
     let q = Question {
         n,
-        task: meta.id.clone(),
+        task: id.clone(),
         asked_at: now.to_owned(),
         text: text.trim().to_owned(),
         answered_at: None,
@@ -92,9 +110,7 @@ pub fn ask(home: &Home, meta: &mut TaskMeta, text: &str, now: &str) -> Result<Qu
         answered_by: None,
     };
     all.push(q.clone());
-    write_all(home, &meta.id, &all)?;
-    meta.extra.insert("question_at".into(), now.into());
-    home.save(meta)?;
+    write_all(home, id, &all)?;
     Ok(q)
 }
 
@@ -110,7 +126,27 @@ pub fn answer(
     by: &str,
     now: &str,
 ) -> Result<Option<Vec<u32>>> {
-    let mut all = questions(home, &meta.id);
+    let Some(open) = answer_open(home, &meta.id, text, by, now)? else {
+        return Ok(None);
+    };
+    meta.extra.remove("question_at");
+    home.save(meta)?;
+    Ok(Some(open))
+}
+
+/// Answers every open question under `id` (see [`record`]). `None` when
+/// nothing was open.
+///
+/// # Errors
+/// When the questions cannot be written.
+pub fn answer_open(
+    home: &Home,
+    id: &TaskId,
+    text: &str,
+    by: &str,
+    now: &str,
+) -> Result<Option<Vec<u32>>> {
+    let mut all = questions(home, id);
     let open: Vec<u32> = all.iter().filter(|q| q.is_open()).map(|q| q.n).collect();
     if open.is_empty() {
         return Ok(None);
@@ -120,9 +156,7 @@ pub fn answer(
         q.answer = Some(text.trim().to_owned());
         q.answered_by = Some(by.to_owned());
     }
-    write_all(home, &meta.id, &all)?;
-    meta.extra.remove("question_at");
-    home.save(meta)?;
+    write_all(home, id, &all)?;
     Ok(Some(open))
 }
 
@@ -207,6 +241,30 @@ mod tests {
         let home = Home::new(tmp.path());
         let mut m = task(&home);
         assert_eq!(answer(&home, &mut m, "x", "owner", "t").ok(), Some(None));
+    }
+
+    #[test]
+    fn questions_outside_a_task_are_kept_and_answered() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let q = record(&home, &id, "Push #107?", "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(q.n, 1);
+        assert_eq!(
+            answer_open(&home, &id, "yes", "owner", "t2").unwrap_or_default(),
+            Some(vec![1])
+        );
+        assert_eq!(
+            answer_open(&home, &id, "again", "owner", "t3").unwrap_or_default(),
+            None
+        );
+        assert_eq!(
+            questions(&home, &id)
+                .first()
+                .and_then(|q| q.answer.clone())
+                .as_deref(),
+            Some("yes")
+        );
     }
 
     #[test]

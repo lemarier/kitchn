@@ -40,6 +40,16 @@ pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
     if text.is_empty() {
         bail!("the question is empty");
     }
+    if crate::sous::of_task(&home, &raw).is_some() {
+        // The sous-chef asks the owner: on the board, not in its terminal.
+        let q = kitchn_core::record_question(&home, &TaskId::new(&raw)?, &text, &now_utc())?;
+        println!(
+            "Asked {} on the board's Questions tab (Q{}). Stop here: the answer will be typed into this terminal.",
+            owner(&home),
+            q.n
+        );
+        return Ok(());
+    }
     let mut meta = home.load(&TaskId::new(&raw)?)?;
     let q = ask(&home, &mut meta, &text, &now_utc())?;
     crate::activity::note(
@@ -104,16 +114,32 @@ pub fn run_answer(id: &str, text: &str, by: &str) -> Result<()> {
     if text.is_empty() {
         bail!("the answer is empty");
     }
-    let mut meta = home.load(&TaskId::new(id)?)?;
-    let block = meta.block.clone().context("the task has no tab")?;
-    if !rex.pane_exists(&block)? {
-        bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
-    }
     let who = if by == "owner" {
         owner(&home)
     } else {
         "the sous-chef".to_owned()
     };
+    if let Some(sous) = crate::sous::of_task(&home, id) {
+        let block = sous.block.context("the sous-chef has no tab")?;
+        if !rex.pane_exists(&block)? {
+            bail!("the sous-chef's tab is closed: kitchn sous, then answer again");
+        }
+        rex.send_line(&block, &format!("Answer from {who}: {text}"))?;
+        let answered =
+            kitchn_core::answer_open_questions(&home, &TaskId::new(id)?, &text, by, &now_utc())?;
+        let qs: Vec<String> = answered
+            .unwrap_or_default()
+            .iter()
+            .map(|n| format!("Q{n}"))
+            .collect();
+        println!("answered the sous-chef {}", qs.join(", "));
+        return Ok(());
+    }
+    let mut meta = home.load(&TaskId::new(id)?)?;
+    let block = meta.block.clone().context("the task has no tab")?;
+    if !rex.pane_exists(&block)? {
+        bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
+    }
     rex.send_line(&block, &format!("Answer from {who}: {text}"))?;
     let Some(answered) = answer(&home, &mut meta, &text, by, &now_utc())? else {
         println!("{id} had no open question; sent it anyway");

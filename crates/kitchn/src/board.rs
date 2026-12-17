@@ -182,6 +182,30 @@ fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
     rows
 }
 
+/// The sous-chefs' own open questions to the owner.
+fn sous_questions(home: &Home, sous: &[SousRow]) -> Vec<QuestionRow> {
+    sous.iter()
+        .filter_map(|s| {
+            Some((
+                s,
+                kitchn_core::TaskId::new(&format!("{}-sous", s.name)).ok()?,
+            ))
+        })
+        .flat_map(|(s, id)| {
+            kitchn_core::questions(home, &id)
+                .into_iter()
+                .filter(kitchn_core::Question::is_open)
+                .map(|q| QuestionRow {
+                    task: q.task.to_string(),
+                    who: format!("sous-chef · {}", s.name),
+                    n: q.n,
+                    asked_at: q.asked_at,
+                    text: q.text,
+                })
+        })
+        .collect()
+}
+
 /// A cook's inspections, folded into its row: the latest verdict and how many.
 fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &RexCli) -> String {
     let mine: Vec<&TaskMeta> = open
@@ -231,6 +255,8 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                     }
                 })
                 .collect();
+            snap.questions.extend(sous_questions(home, &snap.sous));
+            snap.questions.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
             let cooks: Vec<_> = open
                 .iter()
                 .filter(|m| m.role == Role::Cook)
@@ -1092,6 +1118,9 @@ fn send_answer(task: &str, text: &str) -> String {
         .args(["answer", "--by", "owner", task, text])
         .output()
     {
+        Ok(out) if out.status.success() && task.ends_with("-sous") => {
+            "answered the sous-chef".to_owned()
+        }
         Ok(out) if out.status.success() => format!("answered {task}; its sous-chef was told"),
         Ok(out) => format!("not sent: {}", String::from_utf8_lossy(&out.stderr).trim()),
         Err(e) => format!("not sent: {e}"),

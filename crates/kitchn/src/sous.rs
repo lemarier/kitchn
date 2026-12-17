@@ -54,6 +54,12 @@ pub struct SousMeta {
 }
 
 /// A project's sous-chef folder.
+/// The sous-chef whose tab runs as task `id` (`<project>-sous`), if any.
+pub fn of_task(home: &Home, id: &str) -> Option<SousMeta> {
+    let name = id.strip_suffix("-sous")?;
+    Sous::new(home, name).meta()
+}
+
 pub struct Sous<'a> {
     home: &'a Home,
     name: String,

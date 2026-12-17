@@ -5,12 +5,16 @@
 //! The on-disk format is the one the bash `kr` wrote, so both tools can work
 //! on the same tasks while kitchn replaces it.
 
+mod assets;
+mod brief;
 mod error;
 mod home;
 mod rex;
 mod state;
 mod task;
 
+pub use assets::{Card, Reader, install_standards, role_card, standards_for};
+pub use brief::{Briefs, CookBrief, StackInfo};
 pub use error::{Error, Result};
 pub use home::Home;
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, StatusRecord};

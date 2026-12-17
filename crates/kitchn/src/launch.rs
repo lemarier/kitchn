@@ -1,0 +1,157 @@
+//! Starting agents in Rex tabs and panes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result};
+use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli};
+
+/// The agent's program: `KR_CLAUDE_BIN` / `KR_CODEX_BIN`, else the first on
+/// `PATH`. Tabs start from Rex's login environment, whose `PATH` can find
+/// another install, so agents are launched by absolute path.
+pub fn agent_bin(agent: Agent) -> Result<String> {
+    let var = match agent {
+        Agent::Claude => "KR_CLAUDE_BIN",
+        Agent::Codex => "KR_CODEX_BIN",
+    };
+    if let Some(bin) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
+        return Ok(bin);
+    }
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(agent.as_str()))
+                .find(|p| p.is_file())
+        })
+        .map(|p| p.display().to_string())
+        .with_context(|| format!("{agent} not found on PATH (or set {var})"))
+}
+
+/// This program, by absolute path, for briefs and background calls.
+pub fn kitchn_exe() -> String {
+    std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string())
+}
+
+/// The bash `kr`, for commands not ported yet: `KR_BIN`, else the installed skill's.
+pub fn legacy_kr() -> PathBuf {
+    if let Some(bin) = std::env::var_os("KR_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(bin);
+    }
+    std::env::var_os("HOME")
+        .map_or_else(PathBuf::new, PathBuf::from)
+        .join(".claude/skills/kitchn-rex/bin/kr")
+}
+
+/// Environment every worker tab gets.
+pub fn tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("KR_TASK".to_owned(), task_id.to_owned()),
+        (
+            "KR_PATH".to_owned(),
+            std::env::var("PATH").unwrap_or_default(),
+        ),
+        ("KR_HOME".to_owned(), home.root().display().to_string()),
+    ];
+    if let Ok(prefix) = std::env::var("KR_BRANCH_PREFIX") {
+        env.push(("KR_BRANCH_PREFIX".into(), prefix));
+    }
+    // KR_LEAN_DEBUG=1: line tables instead of full debug info, the bulk of a dev
+    // target/. Opt-in: a profile different from the main checkout's makes Cargo
+    // rebuild every dependency, which undoes git-cow's warm start.
+    if cwd.join("Cargo.toml").is_file() && std::env::var_os("KR_LEAN_DEBUG").is_some() {
+        env.push(("CARGO_PROFILE_DEV_DEBUG".into(), "line-tables-only".into()));
+        env.push(("CARGO_PROFILE_TEST_DEBUG".into(), "line-tables-only".into()));
+    }
+    env
+}
+
+/// A new tab in the repository's session, or a new session named after it.
+pub fn repo_place(rex: &RexCli, repo_name: &str) -> Result<Place> {
+    Ok(match rex.session_by_label(repo_name)? {
+        Some(session) => Place::Tab { session },
+        None => Place::NewSession {
+            name: repo_name.to_owned(),
+        },
+    })
+}
+
+/// The command a tab runs: the program, with the user's `PATH` restored.
+pub fn tab_command(program: &str, args: &[String]) -> Vec<String> {
+    let mut cmd = vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        r#"PATH="$KR_PATH:$PATH"; exec "$@""#.into(),
+        "kr-tab".into(),
+    ];
+    cmd.push(program.to_owned());
+    cmd.extend(args.iter().cloned());
+    cmd
+}
+
+/// Opens an interactive agent with its brief as the first message.
+pub struct Interactive<'a> {
+    /// Tab or pane label.
+    pub title: String,
+    /// Working directory.
+    pub cwd: &'a Path,
+    /// The task id, for `KR_TASK`.
+    pub task_id: &'a str,
+    /// Which agent.
+    pub agent: Agent,
+    /// Extra agent arguments, such as `--model x`.
+    pub args: Vec<String>,
+    /// The brief.
+    pub prompt: String,
+    /// Where it opens.
+    pub place: Place,
+}
+
+impl Interactive<'_> {
+    /// Starts it.
+    pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
+        let mut args = self.args;
+        args.push("--".into());
+        args.push(self.prompt);
+        let spec = Launch {
+            title: self.title,
+            cwd: self.cwd.to_path_buf(),
+            env: tab_env(home, self.task_id, self.cwd),
+            command: tab_command(&agent_bin(self.agent)?, &args),
+            place: self.place,
+        };
+        Ok(rex.open(&spec)?)
+    }
+}
+
+/// Starts a program in the background and forgets it (refreshes, follow-ups).
+pub fn spawn_detached(program: &Path, args: &[&str]) {
+    // Best effort: a refresh that does not start only makes a list older.
+    let _ = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_command_restores_path_and_keeps_arguments() {
+        let cmd = tab_command("/bin/claude", &["--".into(), "brief with spaces".into()]);
+        assert_eq!(cmd.first().map(String::as_str), Some("/bin/bash"));
+        assert_eq!(cmd.get(4).map(String::as_str), Some("/bin/claude"));
+        assert_eq!(cmd.last().map(String::as_str), Some("brief with spaces"));
+    }
+
+    #[test]
+    fn tab_env_sets_the_task_and_home() {
+        let home = Home::new("/h");
+        let env = tab_env(&home, "r-i1", Path::new("/nowhere"));
+        assert!(env.contains(&("KR_TASK".into(), "r-i1".into())));
+        assert!(env.contains(&("KR_HOME".into(), "/h".into())));
+        assert!(!env.iter().any(|(k, _)| k.starts_with("CARGO_")));
+    }
+}

@@ -61,6 +61,9 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    /// A brief template failed to parse or render.
+    #[error("brief template: {0}")]
+    Template(String),
     /// A `rex` command failed or answered something unexpected.
     #[error("rex {command}: {message}")]
     Rex {

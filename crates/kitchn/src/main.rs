@@ -1,7 +1,10 @@
 //! `kitchn`: run kitchn's brigade of coding agents in Rex.
 
 mod board;
+mod cook;
+mod launch;
 mod ops;
+mod repo;
 mod status;
 mod util;
 
@@ -20,6 +23,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Start a cook for one issue: a worktree on a new branch, and the agent
+    /// in a tab with its brief.
+    Cook {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// claude or codex.
+        #[arg(long, default_value = "claude")]
+        agent: kitchn_core::Agent,
+        /// The agent's model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Start the branch from this instead of the default branch or a stack.
+        #[arg(long)]
+        base: Option<String>,
+        /// The issue number.
+        issue: u64,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -65,6 +86,19 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board => board::run(),
+        Command::Cook {
+            dir,
+            agent,
+            model,
+            base,
+            issue,
+        } => cook::run_cook(&cook::CookArgs {
+            dir: &dir,
+            issue,
+            agent,
+            model,
+            base,
+        }),
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),

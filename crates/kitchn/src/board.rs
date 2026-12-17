@@ -583,7 +583,7 @@ impl App {
         } else if self.view == View::Tasks && self.detail.is_some() {
             "o open its terminal · r refresh · esc back to the list".to_owned()
         } else if self.view == View::Questions {
-            self.inbox.help().to_owned()
+            crate::board_questions::HELP.to_owned()
         } else {
             "⏎ details · o its terminal · f cooking/needs you/all · / search · ⇥ questions · q quit"
                 .to_owned()

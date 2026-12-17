@@ -265,6 +265,10 @@ fn render(text: &str, has_picks: bool) -> Vec<Line<'static>> {
     lines
 }
 
+/// The keys, for the board's bottom line.
+pub const HELP: &str =
+    "⏎ send · ↑↓ choose · type your own · ←→ question · ⌃o its tab · ⇥ tabs · ⌃c quit";
+
 /// The Questions tab's state.
 #[derive(Debug, Default)]
 pub struct Inbox {
@@ -272,8 +276,9 @@ pub struct Inbox {
     pub selected: usize,
     /// Drafts, by question (task, number).
     drafts: HashMap<(String, u32), String>,
-    /// Whether the draft is shown for a last look before sending.
-    confirm: bool,
+    /// The highlighted row of the picker: an option, or past the last one,
+    /// the typed answer.
+    cursor: usize,
 }
 
 impl Inbox {
@@ -298,65 +303,81 @@ impl Inbox {
             .map_or("", String::as_str)
     }
 
-    /// A key on the tab.
+    /// Moves to another question; the cursor lands on its draft, if any.
+    fn select(&mut self, index: usize, questions: &[QuestionRow]) {
+        self.selected = index.min(questions.len().saturating_sub(1));
+        self.cursor = self
+            .current(questions)
+            .filter(|q| !self.draft(q).is_empty())
+            .map_or(0, |q| picks(&q.text).len());
+    }
+
+    /// A key on the tab: ↑↓ pick a row, typing fills the last one, Enter sends
+    /// the highlighted row, ←→ change question.
     pub fn key(&mut self, key: KeyEvent, questions: &[QuestionRow]) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
             KeyCode::Char('o') if ctrl => return Action::Focus,
-            KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
-                self.confirm = false;
+            KeyCode::Left => {
+                self.select(self.selected.saturating_sub(1), questions);
                 return Action::None;
             }
-            KeyCode::Down => {
-                self.selected = (self.selected + 1).min(questions.len().saturating_sub(1));
-                self.confirm = false;
+            KeyCode::Right => {
+                self.select(self.selected.saturating_add(1), questions);
                 return Action::None;
             }
             _ => {}
         }
         let Some(q) = self.current(questions).cloned() else {
-            return if matches!(key.code, KeyCode::Esc) {
+            return if key.code == KeyCode::Esc {
                 Action::Quit
             } else {
                 Action::None
             };
         };
+        let options = picks(&q.text);
+        let typed = options.len();
         match key.code {
-            KeyCode::Enter if self.confirm => {
-                let text = self.draft(&q).trim().to_owned();
-                self.drafts.remove(&(q.task.clone(), q.n));
-                self.confirm = false;
+            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down => self.cursor = self.cursor.saturating_add(1).min(typed),
+            KeyCode::Enter => {
+                let text = options.get(self.cursor).map_or_else(
+                    || self.draft(&q).trim().to_owned(),
+                    |o| o.trim_start_matches("★ ").to_owned(),
+                );
+                if text.is_empty() {
+                    return Action::None;
+                }
+                if self.cursor >= typed {
+                    self.drafts.remove(&(q.task.clone(), q.n));
+                }
+                self.cursor = 0;
                 return Action::Send {
                     task: q.task,
                     n: q.n,
                     text,
                 };
             }
-            KeyCode::Enter => self.confirm = !self.draft(&q).trim().is_empty(),
-            KeyCode::Esc if self.confirm => self.confirm = false,
             KeyCode::Esc => self.draft_mut(&q).clear(),
             KeyCode::Char('u') if ctrl => self.draft_mut(&q).clear(),
             KeyCode::Backspace => {
-                self.confirm = false;
+                self.cursor = typed;
                 self.draft_mut(&q).pop();
             }
-            KeyCode::Char(c) if c.is_ascii_digit() && self.draft(&q).is_empty() => {
-                let pick = c
-                    .to_digit(10)
-                    .and_then(|d| usize::try_from(d).ok())
-                    .and_then(|d| picks(&q.text).into_iter().nth(d.checked_sub(1)?));
-                match pick {
-                    Some(p) => {
-                        p.trim_start_matches("★ ").clone_into(self.draft_mut(&q));
-                        self.confirm = true;
+            KeyCode::Char(c)
+                if c.is_ascii_digit() && self.draft(&q).is_empty() && self.cursor < typed =>
+            {
+                match c.to_digit(10).and_then(|d| usize::try_from(d).ok()) {
+                    Some(d) if (1..=typed).contains(&d) => self.cursor = d - 1,
+                    _ => {
+                        self.cursor = typed;
+                        self.draft_mut(&q).push(c);
                     }
-                    None => self.draft_mut(&q).push(c),
                 }
             }
             KeyCode::Char(c) if !ctrl => {
-                self.confirm = false;
+                self.cursor = typed;
                 self.draft_mut(&q).push(c);
             }
             _ => {}
@@ -364,17 +385,8 @@ impl Inbox {
         Action::None
     }
 
-    /// The keys, for the board's bottom line.
-    #[must_use]
-    pub const fn help(&self) -> &'static str {
-        if self.confirm {
-            "⏎ send · esc keep editing · ↑↓ another question"
-        } else {
-            "type to answer · 1–9 quick answer · ⏎ review · ↑↓ question · ⌃o its tab · ⇥ tabs · ⌃c quit"
-        }
-    }
-
-    /// Draws the tab.
+    /// Draws the tab: the list and the question side by side, the answer
+    /// picker full width below.
     pub fn draw(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
         if questions.is_empty() {
             frame.render_widget(
@@ -389,25 +401,36 @@ impl Inbox {
             );
             return;
         }
-        let narrow = area.width < 100;
-        let (list_area, detail_area) = if narrow {
+        let Some(q) = self.current(questions) else {
+            return;
+        };
+        let options = picks(&q.text);
+        let width = usize::from(area.width.saturating_sub(8).max(1));
+        let typed_rows = self.draft(q).chars().count().div_ceil(width).max(1);
+        let picker_h = u16::try_from(options.len() + typed_rows)
+            .unwrap_or(u16::MAX)
+            .saturating_add(4)
+            .max(area.height * 2 / 5)
+            .min(area.height.saturating_sub(6));
+        let [top, picker] =
+            Layout::vertical([Constraint::Min(6), Constraint::Length(picker_h)]).areas(area);
+        let (list_area, detail_area) = if area.width < 100 {
             let list_h = u16::try_from(questions.len())
                 .unwrap_or(u16::MAX)
                 .saturating_add(2)
-                .min(area.height / 3);
+                .min(top.height / 3);
             let [l, d] =
-                Layout::vertical([Constraint::Length(list_h), Constraint::Min(8)]).areas(area);
+                Layout::vertical([Constraint::Length(list_h), Constraint::Min(4)]).areas(top);
             (l, d)
         } else {
             let [l, d] =
                 Layout::horizontal([Constraint::Percentage(36), Constraint::Percentage(64)])
-                    .areas(area);
+                    .areas(top);
             (l, d)
         };
         self.draw_list(frame, list_area, questions, now);
-        if let Some(q) = self.current(questions) {
-            self.draw_detail(frame, detail_area, q, now);
-        }
+        draw_question(frame, detail_area, q, now, !options.is_empty());
+        self.draw_picker(frame, picker, q, &options);
     }
 
     fn draw_list(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
@@ -486,145 +509,105 @@ impl Inbox {
         );
     }
 
-    fn draw_detail(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str) {
-        let options = picks(&q.text);
-        let chip = |i: usize, p: &str| {
-            vec![
-                Span::from(format!(" {} ", i + 1))
-                    .fg(Color::Black)
-                    .bg(Color::Cyan),
-                Span::from(format!(" {p} ")).fg(Color::Cyan),
-            ]
+    /// The answer picker, as Claude Code asks: numbered options with a ❯
+    /// cursor, the last row for a typed answer, the terminal's own blinking
+    /// cursor where typing goes.
+    fn draw_picker(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, options: &[String]) {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Cyan))
+            .padding(ratatui::widgets::Padding::new(1, 1, 1, 0))
+            .title(
+                Line::from(format!(" answer {} · Q{} ", q.who, q.n))
+                    .bold()
+                    .fg(Color::Cyan),
+            );
+        let inner = block.inner(area);
+        let typed = options.len();
+        let row = |i: usize, label: Vec<Span<'static>>| {
+            let on = i == self.cursor.min(typed);
+            let mut spans = vec![
+                if on {
+                    Span::from("❯ ").fg(Color::Cyan).bold()
+                } else {
+                    Span::from("  ")
+                },
+                Span::from(format!("{}. ", i + 1)).dim(),
+            ];
+            spans.extend(
+                label
+                    .into_iter()
+                    .map(|s| if on { s.fg(Color::Cyan).bold() } else { s }),
+            );
+            Line::from(spans)
         };
-        let inline: usize = options.iter().map(|p| p.chars().count() + 7).sum();
-        // One row when they fit, else one per line.
-        let chips: Vec<Line> = if inline <= usize::from(area.width) {
-            vec![Line::from(
-                options
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(i, p)| {
-                        let mut c = chip(i, p);
-                        c.push(Span::from("  "));
-                        c
-                    })
-                    .collect::<Vec<_>>(),
-            )]
-        } else {
-            options
-                .iter()
-                .enumerate()
-                .map(|(i, p)| Line::from(chip(i, p)))
-                .collect()
-        };
-        let chips_h = if options.is_empty() {
-            0
-        } else {
-            u16::try_from(
-                chips
-                    .iter()
-                    .map(|l| l.width().div_ceil(usize::from(area.width.max(1))).max(1))
-                    .sum::<usize>(),
-            )
-            .unwrap_or(1)
-            .saturating_add(1)
-        };
-        let inner = usize::from(area.width.saturating_sub(4).max(1));
-        let rendered = render(&q.text, !options.is_empty());
-        let text_rows = rendered
+        let mut lines: Vec<Line> = options
             .iter()
-            .map(|l| l.width().div_ceil(inner).max(1))
-            .sum::<usize>();
-        let question_h = u16::try_from(text_rows)
-            .unwrap_or(u16::MAX)
-            .saturating_add(3)
-            .min(area.height.saturating_mul(3) / 5);
-        let draft_rows = self
-            .draft(q)
-            .chars()
-            .count()
-            .div_ceil(inner.saturating_sub(2).max(1));
-        let answer_h = u16::try_from(draft_rows)
-            .unwrap_or(u16::MAX)
-            .saturating_add(4)
-            .max(if area.height < 30 { 5 } else { 8 });
-        let [question_area, chips_area, answer_area, _] = Layout::vertical([
-            Constraint::Length(question_h),
-            Constraint::Length(chips_h),
-            Constraint::Length(answer_h),
-            Constraint::Min(0),
-        ])
-        .areas(area);
-        frame.render_widget(
-            Paragraph::new(
-                std::iter::once(Line::raw(""))
-                    .chain(rendered)
-                    .collect::<Vec<_>>(),
-            )
-            .wrap(Wrap { trim: true })
-            .block(
-                Block::bordered()
-                    .border_type(BorderType::Rounded)
-                    .title(Line::from(vec![
-                        Span::from(format!(" {} ", q.who)).bold(),
-                        Span::from(format!("· Q{} · asked {} ago ", q.n, ago(&q.asked_at, now)))
-                            .dim(),
-                    ])),
-            ),
-            question_area,
-        );
-        if !options.is_empty() {
-            frame.render_widget(Paragraph::new(chips).wrap(Wrap { trim: false }), chips_area);
-        }
-        self.draw_answer(frame, answer_area, q, !options.is_empty());
-    }
-
-    /// The answer box: big, bright, the one place keys go.
-    fn draw_answer(&self, frame: &mut Frame, answer_area: Rect, q: &QuestionRow, has_picks: bool) {
-        let draft = self.draft(q);
-        let (title, color, body) = if self.confirm {
-            (
-                format!(" send to {}? ⏎ yes · esc edit ", q.who),
-                Color::Green,
-                Line::from(draft.to_owned()).bold(),
-            )
-        } else if draft.is_empty() {
-            (
-                " ✎ your answer ".to_owned(),
-                Color::Cyan,
-                Line::from(vec![
-                    Span::from("▏").fg(Color::Cyan),
-                    Span::from(if has_picks {
-                        "type an answer, or press a number"
-                    } else {
-                        "type an answer"
-                    })
-                    .dim(),
-                ]),
-            )
-        } else {
-            (
-                " ✎ your answer · ⏎ review ".to_owned(),
-                Color::Cyan,
-                Line::from(vec![
-                    Span::from(draft.to_owned()),
-                    Span::from("▏").fg(Color::Cyan),
-                ]),
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(vec![Line::raw(""), body])
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::bordered()
-                        .border_type(BorderType::Thick)
-                        .border_style(Style::new().fg(color))
-                        .padding(ratatui::widgets::Padding::horizontal(2))
-                        .title(Line::from(title).bold().fg(color)),
+            .enumerate()
+            .map(|(i, o)| match o.strip_prefix("★ ") {
+                Some(rec) => row(
+                    i,
+                    vec![
+                        Span::from(rec.to_owned()),
+                        Span::from(" (recommended)").dim(),
+                    ],
                 ),
-            answer_area,
+                None => row(i, vec![Span::from(o.clone())]),
+            })
+            .collect();
+        let draft = self.draft(q);
+        let on_typed = self.cursor >= typed;
+        let typed_line = if draft.is_empty() {
+            let hint = if options.is_empty() {
+                "Type your answer."
+            } else {
+                "Type something."
+            };
+            row(typed, vec![Span::from(hint).dim()])
+        } else {
+            row(typed, vec![Span::from(draft.to_owned())])
+        };
+        lines.push(typed_line);
+        let lead = 5 + typed.saturating_add(1).to_string().len();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block),
+            area,
         );
+        if on_typed {
+            // The real cursor, so the terminal blinks it.
+            let width = usize::from(inner.width.max(1));
+            let at = lead + draft.chars().count();
+            let row_y = u16::try_from(typed + at / width).unwrap_or(u16::MAX);
+            let col = u16::try_from(at % width).unwrap_or(0);
+            if row_y < inner.height {
+                frame.set_cursor_position((inner.x + col, inner.y + row_y));
+            }
+        }
     }
+}
+
+/// The selected question in full, as light markdown.
+fn draw_question(frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str, has_picks: bool) {
+    frame.render_widget(
+        Paragraph::new(
+            std::iter::once(Line::raw(""))
+                .chain(render(&q.text, has_picks))
+                .collect::<Vec<_>>(),
+        )
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .padding(ratatui::widgets::Padding::horizontal(1))
+                .title(Line::from(vec![
+                    Span::from(format!(" {} ", q.who)).bold(),
+                    Span::from(format!("· Q{} · asked {} ago ", q.n, ago(&q.asked_at, now))).dim(),
+                ])),
+        ),
+        area,
+    );
 }
 
 #[cfg(test)]
@@ -680,6 +663,7 @@ mod tests {
         );
         let qs = [q(1, text)];
         let mut inbox = Inbox::default();
+        press(&mut inbox, &qs, KeyCode::Char('3'));
         press(&mut inbox, &qs, KeyCode::Char('1'));
         assert_eq!(
             press(&mut inbox, &qs, KeyCode::Enter),
@@ -700,15 +684,10 @@ mod tests {
     }
 
     #[test]
-    fn typing_then_two_enters_sends_and_drafts_stay_per_question() {
+    fn enter_sends_the_highlighted_option_and_typing_takes_the_last_row() {
         let qs = [q(1, "Push? (yes / not yet)"), q(2, "Which name?")];
         let mut inbox = Inbox::default();
         press(&mut inbox, &qs, KeyCode::Down);
-        for c in "Reviewer".chars() {
-            press(&mut inbox, &qs, KeyCode::Char(c));
-        }
-        press(&mut inbox, &qs, KeyCode::Up);
-        assert_eq!(press(&mut inbox, &qs, KeyCode::Char('2')), Action::None);
         assert_eq!(
             press(&mut inbox, &qs, KeyCode::Enter),
             Action::Send {
@@ -717,8 +696,22 @@ mod tests {
                 text: "not yet".into()
             }
         );
-        press(&mut inbox, &qs, KeyCode::Down);
-        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        press(&mut inbox, &qs, KeyCode::Right);
+        for c in "Reviewer".chars() {
+            press(&mut inbox, &qs, KeyCode::Char(c));
+        }
+        press(&mut inbox, &qs, KeyCode::Left);
+        press(&mut inbox, &qs, KeyCode::Char('2'));
+        press(&mut inbox, &qs, KeyCode::Up);
+        assert_eq!(
+            press(&mut inbox, &qs, KeyCode::Enter),
+            Action::Send {
+                task: "eu-sous".into(),
+                n: 1,
+                text: "yes".into()
+            }
+        );
+        press(&mut inbox, &qs, KeyCode::Right);
         assert_eq!(
             press(&mut inbox, &qs, KeyCode::Enter),
             Action::Send {
@@ -730,16 +723,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_answer_is_never_sent_and_esc_backs_out() {
+    fn an_empty_answer_is_never_sent_and_esc_clears_the_draft() {
         let qs = [q(1, "Which name?")];
         let mut inbox = Inbox::default();
         assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
-        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
         press(&mut inbox, &qs, KeyCode::Char('x'));
-        press(&mut inbox, &qs, KeyCode::Enter);
         press(&mut inbox, &qs, KeyCode::Esc);
-        assert_eq!(press(&mut inbox, &qs, KeyCode::Char('y')), Action::None);
-        assert_eq!(inbox.draft(&qs[0]), "xy");
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        press(&mut inbox, &qs, KeyCode::Char('7'));
+        assert_eq!(inbox.draft(&qs[0]), "7");
         assert_eq!(
             press(&mut Inbox::default(), &[], KeyCode::Esc),
             Action::Quit

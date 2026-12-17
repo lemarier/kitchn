@@ -74,6 +74,23 @@ pub enum Action {
     Quit,
 }
 
+/// An option's first sentence, cut to 70 characters.
+fn short(option: &str) -> String {
+    let first = option
+        .split_inclusive(". ")
+        .next()
+        .unwrap_or(option)
+        .trim()
+        .trim_end_matches(['.', ';', ',', ' ']);
+    if first.chars().count() > 70 {
+        let mut c: String = first.chars().take(69).collect();
+        c.push('…');
+        c
+    } else {
+        first.to_owned()
+    }
+}
+
 /// Lettered options: "(a) yes, push it (recommended); (b) not yet; (c) no".
 /// A recommended one is marked with ★ and its note dropped.
 fn lettered(text: &str) -> Vec<String> {
@@ -92,21 +109,77 @@ fn lettered(text: &str) -> Vec<String> {
         .filter_map(|(i, &(_, start))| {
             let end = markers.get(i + 1).map_or(text.len(), |m| m.0);
             let raw = text.get(start..end)?.trim();
-            let recommended = raw.contains("(recommended)");
-            let option = raw
-                .replace("(recommended)", "")
-                .trim()
-                .trim_end_matches([';', ',', '.', ' '])
-                .trim_end_matches(" or")
-                .trim()
-                .to_owned();
+            let lead = raw
+                .strip_prefix("recommended:")
+                .or_else(|| raw.strip_prefix("recommended,"));
+            let recommended = raw.contains("(recommended)") || lead.is_some();
+            let option = short(
+                lead.unwrap_or(raw)
+                    .replace("(recommended)", "")
+                    .trim()
+                    .trim_end_matches([';', ',', '.', ' '])
+                    .trim_end_matches(" or")
+                    .trim(),
+            );
+            let letter = char::from(b'a'.saturating_add(u8::try_from(i).unwrap_or(0)));
             (!option.is_empty()).then(|| {
                 if recommended {
-                    format!("★ {option}")
+                    format!("★ {letter} · {option}")
                 } else {
-                    option
+                    format!("{letter} · {option}")
                 }
             })
+        })
+        .collect()
+}
+
+/// Options labelled with capitals: "A (recommended): amend the ADR. More.
+/// B: a full store. C: keep it in the web page." Each becomes "A · amend the
+/// ADR", its first sentence, cut to fit; the recommended one starred.
+fn labelled(text: &str) -> Vec<String> {
+    let mut found: Vec<(char, usize, usize, bool)> = Vec::new();
+    let mut from = 0;
+    for letter in 'A'..='I' {
+        let at_start = |at: usize| {
+            at == 0
+                || text.get(..at).is_some_and(|before| {
+                    before.ends_with('\n')
+                        || before.ends_with(". ")
+                        || before.ends_with("? ")
+                        || before.ends_with(": ")
+                        || before.ends_with("; ")
+                })
+        };
+        let candidates = [
+            (format!("{letter} (recommended): "), true),
+            (format!("{letter}: "), false),
+        ];
+        let hit = candidates
+            .iter()
+            .filter_map(|(m, rec)| {
+                let rest = text.get(from..)?;
+                rest.match_indices(m.as_str())
+                    .map(|(i, _)| from + i)
+                    .find(|&at| at_start(at))
+                    .map(|at| (at, at + m.len(), *rec))
+            })
+            .min_by_key(|h| h.0);
+        let Some((start, end, rec)) = hit else { break };
+        found.push((letter, start, end, rec));
+        from = end;
+    }
+    if found.len() < 2 {
+        return Vec::new();
+    }
+    found
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(letter, _, end, rec))| {
+            let stop = found.get(i + 1).map_or(text.len(), |n| n.1);
+            let body = text.get(end..stop)?.trim();
+            let short = short(body);
+            let star = if rec { "★ " } else { "" };
+            Some(format!("{star}{letter} · {short}"))
         })
         .collect()
 }
@@ -119,6 +192,10 @@ pub fn picks(text: &str) -> Vec<String> {
     let lettered = lettered(text);
     if !lettered.is_empty() {
         return lettered;
+    }
+    let labelled = labelled(text);
+    if !labelled.is_empty() {
+        return labelled;
     }
     let listed = text
         .rfind('(')
@@ -775,9 +852,9 @@ mod tests {
         assert_eq!(
             picks(text),
             [
-                "★ yes, push and open the PR",
-                "not yet, run one more inspection first",
-                "no, hold it"
+                "★ a · yes, push and open the PR",
+                "b · not yet, run one more inspection first",
+                "c · no, hold it"
             ]
         );
         let qs = [q(1, text)];
@@ -789,10 +866,35 @@ mod tests {
             Action::Send {
                 task: "eu-sous".into(),
                 n: 1,
-                text: "yes, push and open the PR".into()
+                text: "a · yes, push and open the PR".into()
             }
         );
         assert!(lettered("Only (a) one option").is_empty());
+    }
+
+    #[test]
+    fn capital_options_become_short_picks() {
+        let text = "Where should the text live? Context here. A (recommended): amend ADR-036 with a table. It is small. B: full store now. C: keep it in the web catalogue, as the notices do. Which one: A, B or C?";
+        assert_eq!(
+            picks(text),
+            [
+                "★ A · amend ADR-036 with a table",
+                "B · full store now",
+                "C · keep it in the web catalogue, as the notices do"
+            ]
+        );
+        assert!(labelled("Plan A: only one.").is_empty());
+        assert_eq!(
+            picks(
+                "Where? Options: (a) recommended: a small table. More words; (b) the full version now; (c) wait."
+            ),
+            [
+                "★ a · a small table",
+                "b · the full version now",
+                "c · wait"
+            ]
+        );
+        assert!(labelled("").is_empty());
     }
 
     #[test]

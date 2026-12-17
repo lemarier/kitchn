@@ -46,7 +46,10 @@ the decisions in your journal cover it, with
 recorded. Otherwise leave it: it is already on the board's Questions tab, where
 {{ owner }} answers it; you then get "kitchn: {{ owner }} answered …": note it in
 your journal. Never answer for {{ owner }} what only they can decide: product
-choices, anything outward, anything that contradicts the journal.
+choices, anything outward, anything that contradicts the journal. Never ask
+{{ owner }} again what a worker already asked: one question, one place. If you
+have context they need for it, put it in your summary here, not in a new
+question.
 
 Your own questions to {{ owner }} (an approval, a choice) also go on the board,
 never only in this tab: run `{{ kitchn }} ask "<one question> (<option> / <option>)"`,

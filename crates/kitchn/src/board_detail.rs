@@ -77,6 +77,26 @@ impl Stage {
     }
 }
 
+/// The pipeline on one line, the current step highlighted with `label`.
+#[must_use]
+pub fn pipeline(current: Stage, label: &str) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, (name, stages)) in PIPELINE.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::from(" → ").dim());
+        }
+        if stages.contains(&current) {
+            spans.push(Span::styled(
+                format!(" {label} "),
+                Style::new().fg(Color::Black).bg(current.color()).bold(),
+            ));
+        } else {
+            spans.push(Span::from((*name).to_owned()).dim());
+        }
+    }
+    Line::from(spans)
+}
+
 /// A cook's stage from its state, its latest inspection's verdict (or
 /// state), its fix round and its pull request.
 #[must_use]
@@ -102,7 +122,7 @@ pub fn stage(state: &TaskState, inspection: &str, fix_round: u32, pr: Option<u64
 
 /// How long ago `start` was, both ISO UTC times ("12m", "1h 05m"); "?" if
 /// either cannot be read.
-fn since(start: &str, now: &str) -> String {
+pub fn since(start: &str, now: &str) -> String {
     let secs = |t: &str| -> Option<i64> {
         let (date, time) = t.trim_end_matches('Z').split_once('T')?;
         let d: Vec<i64> = date
@@ -280,24 +300,10 @@ impl Detail {
 
     /// The pipeline, the current step highlighted.
     fn strip(&self) -> Line<'static> {
-        let Some(current) = self.stage else {
-            return Line::from(self.stage_label.clone()).bold();
-        };
-        let mut spans = Vec::new();
-        for (i, (name, stages)) in PIPELINE.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::from(" → ").dim());
-            }
-            if stages.contains(&current) {
-                spans.push(Span::styled(
-                    format!(" {} ", self.stage_label),
-                    Style::new().fg(Color::Black).bg(current.color()).bold(),
-                ));
-            } else {
-                spans.push(Span::from((*name).to_owned()).dim());
-            }
-        }
-        Line::from(spans)
+        self.stage.map_or_else(
+            || Line::from(self.stage_label.clone()).bold(),
+            |current| pipeline(current, &self.stage_label),
+        )
     }
 
     /// Who and where, on one line.

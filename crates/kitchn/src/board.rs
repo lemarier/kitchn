@@ -19,7 +19,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, BorderType, Paragraph, TableState, Wrap};
 
 use crate::board_questions::{Action as InboxAction, Inbox, QuestionRow};
 use ratatui::{DefaultTerminal, Frame};
@@ -74,6 +74,25 @@ struct TaskRow {
     /// A cook's stage (cooking → … → PR), else its state.
     stage: String,
     stage_color: Color,
+    /// A cook's stage, for the pipeline.
+    step: Option<crate::board_detail::Stage>,
+    /// What the work is, from its branch: "coordinator board a proposal".
+    title: String,
+    /// Its latest ping: (when, what, next).
+    ping: Option<(String, String, Option<String>)>,
+    /// When it was last heard from (ISO UTC).
+    heard: Option<String>,
+    /// Its report's outcome line, if any.
+    outcome: Option<String>,
+}
+
+/// A branch read as words: `david/coordinator-board-a-proposal` → `coordinator board a proposal`.
+fn branch_title(branch: &str) -> String {
+    branch
+        .rsplit('/')
+        .next()
+        .unwrap_or(branch)
+        .replace(['-', '_'], " ")
 }
 
 /// A repository's sous-chef.
@@ -88,6 +107,8 @@ struct SousRow {
 struct Snapshot {
     tasks: Vec<TaskRow>,
     questions: Vec<QuestionRow>,
+    /// Answered questions, newest answer first.
+    answered: Vec<QuestionRow>,
     sous: Vec<SousRow>,
     free: String,
     errors: Vec<String>,
@@ -187,15 +208,39 @@ fn sous_questions(home: &Home, sous: &[SousRow]) -> Vec<QuestionRow> {
             kitchn_core::questions(home, &id)
                 .into_iter()
                 .filter(kitchn_core::Question::is_open)
-                .map(|q| QuestionRow {
-                    task: q.task.to_string(),
-                    who: format!("sous-chef · {}", s.name),
-                    n: q.n,
-                    asked_at: q.asked_at,
-                    text: q.text,
-                })
+                .map(|q| QuestionRow::new(&q, format!("sous-chef · {}", s.name)))
         })
         .collect()
+}
+
+/// The answered questions of the tasks on the board and of the sous-chefs,
+/// newest answer first; the last 200.
+fn answered_questions(home: &Home, open: &[TaskMeta], sous: &[SousRow]) -> Vec<QuestionRow> {
+    let askers = open
+        .iter()
+        .map(|m| (m.id.clone(), what(m)))
+        .chain(sous.iter().filter_map(|s| {
+            Some((
+                kitchn_core::TaskId::new(&format!("{}-sous", s.name)).ok()?,
+                format!("sous-chef · {}", s.name),
+            ))
+        }));
+    let mut answered: Vec<QuestionRow> = askers
+        .flat_map(|(id, who)| {
+            kitchn_core::questions(home, &id)
+                .into_iter()
+                .filter(|q| !q.is_open())
+                .map(move |q| QuestionRow::new(&q, who.clone()))
+        })
+        .collect();
+    answered.sort_by(|a, b| {
+        b.answer
+            .as_ref()
+            .map(|x| &x.at)
+            .cmp(&a.answer.as_ref().map(|x| &x.at))
+    });
+    answered.truncate(200);
+    answered
 }
 
 /// A cook's inspections, folded into its row: the latest verdict and how many.
@@ -238,16 +283,11 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                         .iter()
                         .find(|m| m.id == q.task)
                         .map_or_else(|| q.task.to_string(), what);
-                    QuestionRow {
-                        task: q.task.to_string(),
-                        who,
-                        n: q.n,
-                        asked_at: q.asked_at,
-                        text: q.text,
-                    }
+                    QuestionRow::new(&q, who)
                 })
                 .collect();
             snap.questions.extend(sous_questions(home, &snap.sous));
+            snap.answered = answered_questions(home, &open, &snap.sous);
             snap.questions.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
             let cooks: Vec<_> = open
                 .iter()
@@ -269,12 +309,14 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                     snap.errors.push(format!("{}: {e}", m.id));
                     TaskState::Failed
                 });
+                let mut step = None;
                 let (stage_label, stage_color) = if m.role == Role::Cook {
                     let round = m
                         .extra_str("fix_round")
                         .and_then(|r| r.parse().ok())
                         .unwrap_or(0);
                     let st = crate::board_detail::stage(&state, &inspection, round, m.pr);
+                    step = Some(st);
                     (st.label(round, m.pr), st.color())
                 } else {
                     (
@@ -282,7 +324,20 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                         state_style(&state).fg.unwrap_or(Color::Gray),
                     )
                 };
+                let recent = kitchn_core::recent_activity(home, &m.id, 40);
+                let ping = recent
+                    .iter()
+                    .rev()
+                    .find(|a| a.kind == kitchn_core::ActivityKind::Ping)
+                    .map(|a| (a.at.clone(), a.text.clone(), a.next.clone()));
                 snap.tasks.push(TaskRow {
+                    step,
+                    title: m.branch.as_deref().map(branch_title).unwrap_or_default(),
+                    ping,
+                    heard: recent.last().map(|a| a.at.clone()),
+                    outcome: (m.role == Role::Cook)
+                        .then(|| field(&output_path(home, &m), "Outcome:"))
+                        .flatten(),
                     stage: stage_label,
                     stage_color,
                     id: m.id.to_string(),
@@ -419,6 +474,7 @@ struct App {
     /// The search, and whether it is being typed.
     query: String,
     searching: bool,
+
     /// The Setup tab's form, and the one being made (it asks gh for the
     /// accounts, which takes a moment, so it is made off the UI thread).
     setup: Option<crate::setup_tui::Form>,
@@ -477,6 +533,47 @@ impl App {
             frame.render_widget(Paragraph::new("reading tasks…").dim(), body);
             return;
         };
+        self.draw_head(frame, head, snap);
+
+        match self.view {
+            View::Tasks if self.detail.is_some() => match &self.detail {
+                Some(DetailPane::Ready(d)) => d.draw(frame, body),
+                Some(DetailPane::Loading { label, .. }) => frame.render_widget(
+                    Paragraph::new(format!("reading {label}…"))
+                        .dim()
+                        .block(Block::bordered().title(format!(" {label} "))),
+                    body,
+                ),
+                None => {}
+            },
+            View::Tasks => self.draw_tasks(frame, body),
+            View::Questions => {
+                if let Some(snap) = &self.snap {
+                    self.inbox.draw(
+                        frame,
+                        body,
+                        self.inbox.shown(&snap.questions, &snap.answered),
+                        &crate::util::now_utc(),
+                    );
+                }
+            }
+            View::Setup => {
+                if let Some(form) = &self.setup {
+                    form.draw_in(frame, body);
+                } else {
+                    frame.render_widget(
+                        Paragraph::new("reading settings and GitHub accounts…").dim(),
+                        body,
+                    );
+                }
+                return;
+            }
+        }
+        self.draw_foot(frame, foot);
+    }
+
+    /// The top: counts and sous-chefs on one line, a gap, then the tabs.
+    fn draw_head(&self, frame: &mut Frame, head: ratatui::layout::Rect, snap: &Snapshot) {
         let count = |f: fn(&TaskState) -> bool| snap.tasks.iter().filter(|r| f(&r.state)).count();
         let ago = self.at.map_or(0, |t| t.elapsed().as_secs());
         let mut spans = vec![
@@ -494,7 +591,7 @@ impl App {
         if !snap.errors.is_empty() {
             spans.push(Span::from(format!("   {} unreadable", snap.errors.len())).red());
         }
-        let sous: Vec<Span> = std::iter::once(Span::from("sous-chefs ").dim())
+        let sous: Vec<Span> = std::iter::once(Span::from("   sous-chef ").dim())
             .chain(snap.sous.iter().map(|s| {
                 if s.alive {
                     Span::from(format!("● {}  ", s.name)).green()
@@ -529,41 +626,13 @@ impl App {
             setup_tab,
         ]);
         frame.render_widget(
-            Paragraph::new(vec![Line::from(spans), Line::from(sous), tabs]),
+            Paragraph::new(vec![
+                Line::from(spans.into_iter().chain(sous).collect::<Vec<_>>()),
+                Line::raw(""),
+                tabs,
+            ]),
             head,
         );
-
-        match self.view {
-            View::Tasks if self.detail.is_some() => match &self.detail {
-                Some(DetailPane::Ready(d)) => d.draw(frame, body),
-                Some(DetailPane::Loading { label, .. }) => frame.render_widget(
-                    Paragraph::new(format!("reading {label}…"))
-                        .dim()
-                        .block(Block::bordered().title(format!(" {label} "))),
-                    body,
-                ),
-                None => {}
-            },
-            View::Tasks => self.draw_tasks(frame, body),
-            View::Questions => {
-                if let Some(snap) = &self.snap {
-                    self.inbox
-                        .draw(frame, body, &snap.questions, &crate::util::now_utc());
-                }
-            }
-            View::Setup => {
-                if let Some(form) = &self.setup {
-                    form.draw_in(frame, body);
-                } else {
-                    frame.render_widget(
-                        Paragraph::new("reading settings and GitHub accounts…").dim(),
-                        body,
-                    );
-                }
-                return;
-            }
-        }
-        self.draw_foot(frame, foot);
     }
 
     /// The bottom line: the search or answer being typed, a message, or keys.
@@ -583,7 +652,7 @@ impl App {
         } else if self.view == View::Tasks && self.detail.is_some() {
             "o open its terminal · r refresh · esc back to the list".to_owned()
         } else if self.view == View::Questions {
-            crate::board_questions::HELP.to_owned()
+            crate::board_questions::help(self.inbox.history).to_owned()
         } else {
             "⏎ details · o its terminal · f cooking/needs you/all · / search · ⇥ questions · q quit"
                 .to_owned()
@@ -593,8 +662,6 @@ impl App {
 
     fn draw_tasks(&mut self, frame: &mut Frame, body: ratatui::layout::Rect) {
         let Some(snap) = &self.snap else { return };
-        // A one-project board needs no REPO column.
-        let repo_width = if self.title == ALL_PROJECTS { 9 } else { 0 };
         let shown = visible(&snap.tasks, self.filter, &self.query);
         if shown.is_empty() {
             let others: Vec<String> = Filter::ALL
@@ -624,71 +691,62 @@ impl App {
                     Line::from(format!("f to switch: {}", others.join(" · "))).dim(),
                 ])
                 .centered()
-                .block(Block::bordered().title(self.filter_title(&snap.tasks))),
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .title(self.filter_title(&snap.tasks)),
+                ),
                 body,
             );
             return;
         }
-        // Narrow (a phone, a side pane): drop the agent and inspection columns.
-        let keep = |i: usize| body.width >= 90 || !matches!(i, 2 | 4);
-        let pick = |cells: Vec<Span<'static>>| -> Vec<Span<'static>> {
-            cells
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| keep(*i))
-                .map(|(_, c)| c)
-                .collect()
+        let selected = self.table.selected().unwrap_or(0).min(shown.len() - 1);
+        self.table.select(Some(selected));
+        let now = crate::util::now_utc();
+        let all_projects = self.title == ALL_PROJECTS;
+        // Wide: the cards and the selected task side by side, as gh-dash or
+        // lazygit do. Narrow: the cards alone.
+        let (list, preview) = if body.width >= 120 {
+            let [l, p] =
+                Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+                    .areas(body);
+            (l, Some(p))
+        } else {
+            (body, None)
         };
-        let rows = shown.iter().map(|r| {
-            let verdict = match r.inspection.split_whitespace().next() {
-                Some("sound") => Style::new().fg(Color::Green),
-                Some("revise" | "blocked" | "failed") => Style::new().fg(Color::Yellow),
-                _ => Style::new().dim(),
-            };
-            Row::new(pick(vec![
-                Span::from(r.repo.clone()).dim(),
-                if r.is_cook {
-                    Span::from(r.what.clone()).bold()
-                } else {
-                    Span::from(r.what.clone()).dim()
-                },
-                Span::from(r.agent.clone()).dim(),
-                Span::styled(r.stage.clone(), Style::new().fg(r.stage_color)),
-                Span::styled(r.inspection.clone(), verdict),
-                Span::from(r.detail.clone()),
-            ]))
-        });
-        let widths = [
-            Constraint::Length(repo_width),
-            Constraint::Length(13),
-            Constraint::Length(6),
-            Constraint::Length(18),
-            Constraint::Length(11),
-            Constraint::Fill(1),
-        ];
-        let header = ["REPO", "TASK", "AGENT", "STAGE", "INSPECTION", "DETAIL"];
-        let table = Table::new(
-            rows,
-            widths
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| keep(*i))
-                .map(|(_, w)| w),
-        )
-        .header(
-            Row::new(
-                header
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(i, _)| keep(*i))
-                    .map(|(_, h)| h),
-            )
-            .bold()
-            .underlined(),
-        )
-        .row_highlight_style(Style::new().reversed())
-        .block(Block::bordered().title(self.filter_title(&snap.tasks)));
-        frame.render_stateful_widget(table, body, &mut self.table);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .padding(ratatui::widgets::Padding::new(1, 1, 1, 0))
+            .title(self.filter_title(&snap.tasks));
+        let inner = block.inner(list);
+        frame.render_widget(block, list);
+        let width = usize::from(inner.width);
+        let cards: Vec<Vec<Line>> = shown
+            .iter()
+            .enumerate()
+            .map(|(i, r)| card(r, i == selected, width, &now, all_projects))
+            .collect();
+        // Scroll so the selected card is on screen.
+        let heights: Vec<usize> = cards.iter().map(|c| c.len() + 1).collect();
+        let room = usize::from(inner.height);
+        let mut first = 0;
+        while first < selected
+            && heights
+                .get(first..=selected)
+                .map_or(0, |h| h.iter().sum::<usize>())
+                > room
+        {
+            first += 1;
+        }
+        let lines: Vec<Line> = cards
+            .into_iter()
+            .skip(first)
+            .flat_map(|c| c.into_iter().chain(std::iter::once(Line::raw(""))))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+        if let (Some(area), Some(r)) = (preview, shown.get(selected)) {
+            draw_preview(frame, area, r, &now);
+        }
     }
 
     /// " Cooking 5 · Needs you 4 · All 13 ", the current one highlighted.
@@ -713,7 +771,9 @@ impl App {
     }
 
     fn selected_question(&self) -> Option<&QuestionRow> {
-        self.inbox.current(&self.snap.as_ref()?.questions)
+        let snap = self.snap.as_ref()?;
+        self.inbox
+            .current(self.inbox.shown(&snap.questions, &snap.answered))
     }
 
     fn selected_block(&self) -> Option<String> {
@@ -939,7 +999,8 @@ impl App {
         if self.table.selected().is_none() && !snap.tasks.is_empty() {
             self.table.select(Some(0));
         }
-        self.inbox.clamp(snap.questions.len());
+        self.inbox
+            .clamp(self.inbox.shown(&snap.questions, &snap.answered).len());
         self.snap = Some(snap);
         self.at = Some(Instant::now());
     }
@@ -999,13 +1060,12 @@ impl App {
         }
     }
 
-    /// A key while the answer line is open.
     /// A key on the Questions tab; true to quit the board.
     fn questions_key(&mut self, key: event::KeyEvent, refresh: &mpsc::Sender<()>) -> bool {
         let questions = self
             .snap
             .as_ref()
-            .map(|s| s.questions.clone())
+            .map(|s| self.inbox.shown(&s.questions, &s.answered).to_vec())
             .unwrap_or_default();
         match self.inbox.key(key, &questions) {
             InboxAction::None => {}
@@ -1061,6 +1121,169 @@ pub fn run(project: Option<String>) -> Result<()> {
     result
 }
 
+/// A ping without the "i100: " or "#111: " its cook put in front.
+fn without_tag(text: &str) -> &str {
+    match text.split_once(": ") {
+        Some((tag, rest))
+            if !tag.contains(' ')
+                && tag
+                    .trim_start_matches(['i', '#'])
+                    .chars()
+                    .all(|c| c.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => text,
+    }
+}
+
+/// One task as a card: who and where it stands, what it is, its latest word.
+fn card(r: &TaskRow, on: bool, width: usize, now: &str, all_projects: bool) -> Vec<Line<'static>> {
+    let bar = || {
+        if on {
+            Span::from("▌ ").fg(Color::Cyan)
+        } else {
+            Span::from("  ")
+        }
+    };
+    let name = if on {
+        Span::from(r.what.clone()).bold().fg(Color::Cyan)
+    } else if r.is_cook {
+        Span::from(r.what.clone()).bold()
+    } else {
+        Span::from(r.what.clone())
+    };
+    let mut head = vec![bar(), name];
+    if all_projects {
+        head.push(Span::from(format!(" · {}", r.repo)).dim());
+    }
+    head.push(Span::from("  "));
+    head.push(Span::styled(
+        format!("● {}", r.stage),
+        Style::new().fg(r.stage_color),
+    ));
+    if !r.inspection.is_empty() {
+        let verdict = match r.inspection.split_whitespace().next() {
+            Some("sound") => Color::Green,
+            Some("revise" | "blocked" | "failed") => Color::Yellow,
+            _ => Color::Gray,
+        };
+        head.push(Span::from("  inspection ").dim());
+        head.push(Span::from(r.inspection.clone()).fg(verdict));
+    }
+    if let Some(at) = &r.heard {
+        let ago = crate::board_detail::since(at, now);
+        if ago != "?" {
+            let used: usize = head.iter().map(Span::width).sum();
+            let tail = format!("{ago} ago");
+            let pad = width.saturating_sub(used + tail.chars().count());
+            head.push(Span::from(" ".repeat(pad)));
+            head.push(Span::from(tail).dim());
+        }
+    }
+    let cut = |text: &str, room: usize| -> String {
+        if text.chars().count() <= room {
+            text.to_owned()
+        } else {
+            let mut s: String = text.chars().take(room.saturating_sub(1)).collect();
+            s.push('…');
+            s
+        }
+    };
+    let room = width.saturating_sub(4);
+    let mut lines = vec![Line::from(head)];
+    let subtitle = if r.title.is_empty() {
+        r.detail.clone()
+    } else {
+        r.title.clone()
+    };
+    if !subtitle.is_empty() {
+        lines.push(Line::from(vec![bar(), Span::from(cut(&subtitle, room))]));
+    }
+    let word = r
+        .ping
+        .as_ref()
+        .map(|(_, text, _)| without_tag(text).to_owned())
+        .or_else(|| r.outcome.clone());
+    if let Some(word) = word {
+        lines.push(Line::from(vec![
+            bar(),
+            Span::from("↳ ").dim(),
+            Span::from(cut(&word, room.saturating_sub(2))).dim(),
+        ]));
+    }
+    lines
+}
+
+/// The selected task, beside the cards: its pipeline, its latest word and
+/// next step, its report's outcome, where it lives.
+fn draw_preview(frame: &mut Frame, area: ratatui::layout::Rect, r: &TaskRow, now: &str) {
+    let label = |l: &str| Span::from(format!("{l:<10}")).dim();
+    let mut lines = vec![Line::raw("")];
+    match r.step {
+        Some(step) => lines.push(crate::board_detail::pipeline(step, &r.stage)),
+        None => lines.push(Line::from(Span::styled(
+            r.stage.clone(),
+            Style::new().fg(r.stage_color).bold(),
+        ))),
+    }
+    lines.push(Line::raw(""));
+    if !r.title.is_empty() {
+        lines.push(Line::from(r.title.clone()).bold());
+        lines.push(Line::raw(""));
+    }
+    if let Some((at, text, next)) = &r.ping {
+        let ago = crate::board_detail::since(at, now);
+        lines.push(Line::from(vec![label("said"), Span::from(text.clone())]));
+        if ago != "?" {
+            lines.push(Line::from(vec![
+                label(""),
+                Span::from(format!("{ago} ago")).dim(),
+            ]));
+        }
+        if let Some(next) = next {
+            lines.push(Line::from(vec![
+                label("next"),
+                Span::from(next.clone()).fg(Color::Cyan),
+            ]));
+        }
+        lines.push(Line::raw(""));
+    }
+    if !r.inspection.is_empty() {
+        lines.push(Line::from(vec![
+            label("inspection"),
+            Span::from(r.inspection.clone()).fg(Color::Yellow),
+        ]));
+    }
+    if let Some(outcome) = &r.outcome {
+        lines.push(Line::from(vec![
+            label("report"),
+            Span::from(outcome.clone()),
+        ]));
+    }
+    if !r.detail.is_empty() {
+        lines.push(Line::from(vec![
+            label("branch"),
+            Span::from(r.detail.clone()).dim(),
+        ]));
+    }
+    lines.push(Line::from(vec![
+        label("agent"),
+        Span::from(r.agent.clone()).dim(),
+    ]));
+    lines.push(Line::raw(""));
+    lines.push(Line::from("⏎ full detail · o its terminal").dim());
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .padding(ratatui::widgets::Padding::horizontal(2))
+                .title(Line::from(format!(" {} ", r.what)).bold()),
+        ),
+        area,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,7 +1322,53 @@ mod tests {
             is_cook,
             stage: String::new(),
             stage_color: Color::Gray,
+            step: None,
+            title: String::new(),
+            ping: None,
+            heard: None,
+            outcome: None,
         }
+    }
+
+    #[test]
+    fn a_ping_loses_its_task_tag() {
+        assert_eq!(without_tag("i100: suites green"), "suites green");
+        assert_eq!(without_tag("#111: committed"), "committed");
+        assert_eq!(without_tag("Note: keep this"), "Note: keep this");
+        assert_eq!(without_tag(""), "");
+    }
+
+    #[test]
+    fn branches_read_as_titles() {
+        assert_eq!(
+            branch_title("david/coordinator-board-a-proposal"),
+            "coordinator board a proposal"
+        );
+        assert_eq!(branch_title("plain_name"), "plain name");
+        assert_eq!(branch_title(""), "");
+    }
+
+    #[test]
+    fn a_card_shows_its_stage_title_and_latest_word() {
+        let mut r = row("i100", TaskState::Working, true);
+        r.stage = "fixing".into();
+        r.title = "coordinator board".into();
+        r.ping = Some(("2026-12-17T10:00:00Z".into(), "suites green".into(), None));
+        r.heard = Some("2026-12-17T10:00:00Z".into());
+        let text: Vec<String> = card(&r, true, 80, "2026-12-17T10:08:00Z", false)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            text[0].contains("cook i100")
+                && text[0].contains("● fixing")
+                && text[0].ends_with("8m ago"),
+            "{text:?}"
+        );
+        assert_eq!(text[1].trim_start_matches(['▌', ' ']), "coordinator board");
+        assert!(text[2].contains("↳ suites green"));
+        let bare = row("x", TaskState::Done, false);
+        assert_eq!(card(&bare, false, 80, "", false).len(), 2);
     }
 
     fn ids(rows: &[&TaskRow]) -> Vec<String> {

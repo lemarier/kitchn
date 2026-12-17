@@ -157,6 +157,72 @@ fn beat(
 }
 
 /// `kitchn heartbeat [--confirm]`.
+/// The pull request number in `gh pr list --json number --jq '.[0].number // empty'`
+/// output, if any.
+fn pr_number(out: &str) -> Option<u64> {
+    out.trim().parse().ok()
+}
+
+/// Records the pull request of each cook whose branch has one but whose task
+/// does not know it (someone else pushed and opened it: the sous-chef, the
+/// owner). Read-only on GitHub; uses each project's own `gh` account.
+fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
+    for meta in open
+        .iter()
+        .filter(|m| m.role == Role::Cook && m.pr.is_none())
+    {
+        let Some(branch) = meta.branch.as_deref() else {
+            continue;
+        };
+        let project = meta
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let gh = crate::account::wrapper_dir(home, project)
+            .ok()
+            .flatten()
+            .map_or_else(|| std::path::PathBuf::from("gh"), |d| d.join("gh"));
+        let out = std::process::Command::new(gh)
+            .args([
+                "pr",
+                "list",
+                "-R",
+                &meta.repo,
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--json",
+                "number",
+                "--jq",
+                ".[0].number // empty",
+            ])
+            .output();
+        let Some(n) = out
+            .ok()
+            .and_then(|o| pr_number(&String::from_utf8_lossy(&o.stdout)))
+        else {
+            continue;
+        };
+        if !confirm {
+            println!("{}: PR #{n} found for {branch}", meta.id);
+            continue;
+        }
+        let mut updated = meta.clone();
+        updated.pr = Some(n);
+        match home.save(&updated) {
+            Ok(()) => note(
+                home,
+                meta,
+                ActivityKind::Event,
+                &format!("PR #{n} found for its branch"),
+            ),
+            Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
+        }
+    }
+}
+
 pub fn run_heartbeat(confirm: bool) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
@@ -166,6 +232,7 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
         .map_or(0, |d| d.as_secs());
     let cutoff = utc_from_unix(now.saturating_sub(u64::from(quiet) * 60));
     let (open, _) = home.open_tasks()?;
+    link_prs(&home, &open, confirm);
     for meta in open
         .iter()
         .filter(|m| m.role == Role::Cook && m.block.is_some())
@@ -190,6 +257,13 @@ mod tests {
     use super::*;
 
     const CUT: &str = "2026-12-17T10:00:00Z";
+
+    #[test]
+    fn a_pr_number_is_read_from_gh_output() {
+        assert_eq!(pr_number("113\n"), Some(113));
+        assert_eq!(pr_number(""), None);
+        assert_eq!(pr_number("no pull requests"), None);
+    }
 
     #[test]
     fn recent_activity_needs_nothing() {

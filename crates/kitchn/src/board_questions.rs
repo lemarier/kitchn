@@ -27,6 +27,38 @@ pub struct QuestionRow {
     pub asked_at: String,
     /// The question.
     pub text: String,
+    /// Its answer, once given.
+    pub answer: Option<Answer>,
+}
+
+/// How a question was answered.
+#[derive(Debug, Clone)]
+pub struct Answer {
+    /// The answer.
+    pub text: String,
+    /// Who answered: `owner`, `sous-chef`.
+    pub by: String,
+    /// When (ISO UTC).
+    pub at: String,
+}
+
+impl QuestionRow {
+    /// The board's row for a stored question, asked by `who`.
+    #[must_use]
+    pub fn new(q: &kitchn_core::Question, who: String) -> Self {
+        Self {
+            task: q.task.to_string(),
+            who,
+            n: q.n,
+            asked_at: q.asked_at.clone(),
+            text: q.text.clone(),
+            answer: q.answer.clone().map(|text| Answer {
+                text,
+                by: q.answered_by.clone().unwrap_or_default(),
+                at: q.answered_at.clone().unwrap_or_default(),
+            }),
+        }
+    }
 }
 
 /// What a key asks the board to do.
@@ -266,8 +298,14 @@ fn render(text: &str, has_picks: bool) -> Vec<Line<'static>> {
 }
 
 /// The keys, for the board's bottom line.
-pub const HELP: &str =
-    "⏎ send · ↑↓ choose · type your own · ←→ question · ⌃o its tab · ⇥ tabs · ⌃c quit";
+#[must_use]
+pub const fn help(history: bool) -> &'static str {
+    if history {
+        "↑↓ question · ⌃a back to open questions · ⌃o its tab · ⇥ tabs · ⌃c quit"
+    } else {
+        "⏎ send · ↑↓ choose · type your own · ←→ question · ⌃a answered · ⌃o its tab · ⇥ tabs"
+    }
+}
 
 /// The Questions tab's state.
 #[derive(Debug, Default)]
@@ -279,6 +317,8 @@ pub struct Inbox {
     /// The highlighted row of the picker: an option, or past the last one,
     /// the typed answer.
     cursor: usize,
+    /// Showing the answered questions instead of the open ones.
+    pub history: bool,
 }
 
 impl Inbox {
@@ -286,6 +326,16 @@ impl Inbox {
     #[must_use]
     pub fn current<'a>(&self, questions: &'a [QuestionRow]) -> Option<&'a QuestionRow> {
         questions.get(self.selected).or_else(|| questions.last())
+    }
+
+    /// The list on show: the open questions, or the answered ones.
+    #[must_use]
+    pub fn shown<'a>(
+        &self,
+        open: &'a [QuestionRow],
+        answered: &'a [QuestionRow],
+    ) -> &'a [QuestionRow] {
+        if self.history { answered } else { open }
     }
 
     /// Keeps the selection on the list after it changed.
@@ -319,6 +369,26 @@ impl Inbox {
         match key.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
             KeyCode::Char('o') if ctrl => return Action::Focus,
+            KeyCode::Char('a') if ctrl => {
+                self.history = !self.history;
+                self.selected = 0;
+                self.cursor = 0;
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Left if self.history => {
+                self.selected = self.selected.saturating_sub(1);
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Right if self.history => {
+                self.select(self.selected.saturating_add(1), questions);
+                return Action::None;
+            }
+            KeyCode::Esc if self.history => {
+                self.history = false;
+                self.selected = 0;
+                return Action::None;
+            }
+            _ if self.history => return Action::None,
             KeyCode::Left => {
                 self.select(self.selected.saturating_sub(1), questions);
                 return Action::None;
@@ -392,8 +462,18 @@ impl Inbox {
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::raw(""),
-                    Line::from("No open questions").bold(),
-                    Line::from("cooks and sous-chefs ask here; you answer here").dim(),
+                    Line::from(if self.history {
+                        "No answered questions yet"
+                    } else {
+                        "No open questions"
+                    })
+                    .bold(),
+                    Line::from(if self.history {
+                        "⌃a back to the open ones"
+                    } else {
+                        "cooks and sous-chefs ask here; you answer here · ⌃a answered ones"
+                    })
+                    .dim(),
                 ])
                 .centered()
                 .block(Block::bordered().border_type(BorderType::Rounded)),
@@ -429,8 +509,13 @@ impl Inbox {
             (l, d)
         };
         self.draw_list(frame, list_area, questions, now);
-        draw_question(frame, detail_area, q, now, !options.is_empty());
-        self.draw_picker(frame, picker, q, &options);
+        if let Some(answer) = &q.answer {
+            draw_question(frame, detail_area, q, now, false);
+            draw_answered(frame, picker, answer, now);
+        } else {
+            draw_question(frame, detail_area, q, now, !options.is_empty());
+            self.draw_picker(frame, picker, q, &options);
+        }
     }
 
     fn draw_list(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
@@ -500,11 +585,13 @@ impl Inbox {
             lines.push(Line::raw(""));
         }
         frame.render_widget(
-            Paragraph::new(lines).block(
-                Block::bordered()
-                    .border_type(BorderType::Rounded)
-                    .title(format!(" {} waiting ", questions.len())),
-            ),
+            Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Rounded).title(
+                if self.history {
+                    format!(" {} answered · ⌃a open ones ", questions.len())
+                } else {
+                    format!(" {} waiting · ⌃a answered ", questions.len())
+                },
+            )),
             area,
         );
     }
@@ -588,6 +675,37 @@ impl Inbox {
     }
 }
 
+/// An answer already given, read-only.
+fn draw_answered(frame: &mut Frame, area: Rect, answer: &Answer, now: &str) {
+    let by = match answer.by.as_str() {
+        "owner" | "" => "you".to_owned(),
+        other => other.to_owned(),
+    };
+    frame.render_widget(
+        Paragraph::new(
+            std::iter::once(Line::raw(""))
+                .chain(render(&answer.text, false))
+                .collect::<Vec<_>>(),
+        )
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(Color::Green))
+                .padding(ratatui::widgets::Padding::horizontal(1))
+                .title(
+                    Line::from(format!(
+                        " ✓ answered by {by} · {} ago ",
+                        ago(&answer.at, now)
+                    ))
+                    .bold()
+                    .fg(Color::Green),
+                ),
+        ),
+        area,
+    );
+}
+
 /// The selected question in full, as light markdown.
 fn draw_question(frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str, has_picks: bool) {
     frame.render_widget(
@@ -622,6 +740,7 @@ mod tests {
             n,
             asked_at: "2026-12-17T10:00:00Z".into(),
             text: text.into(),
+            answer: None,
         }
     }
 
@@ -720,6 +839,36 @@ mod tests {
                 text: "Reviewer".into()
             }
         );
+    }
+
+    #[test]
+    fn the_answered_list_is_read_only_and_toggles_back() {
+        let open = [q(1, "Push? (yes / not yet)")];
+        let mut done = q(2, "Which name?");
+        done.answer = Some(Answer {
+            text: "Reviewer".into(),
+            by: "owner".into(),
+            at: "2026-12-17T10:05:00Z".into(),
+        });
+        let answered = [done];
+        let mut inbox = Inbox::default();
+        let ctrl_a = KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: ratatui::crossterm::event::KeyEventState::NONE,
+        };
+        inbox.key(ctrl_a, &open);
+        assert!(inbox.history);
+        assert_eq!(inbox.shown(&open, &answered)[0].n, 2);
+        assert_eq!(
+            press(&mut inbox, &answered, KeyCode::Char('x')),
+            Action::None
+        );
+        assert_eq!(press(&mut inbox, &answered, KeyCode::Enter), Action::None);
+        press(&mut inbox, &answered, KeyCode::Esc);
+        assert!(!inbox.history);
+        assert_eq!(inbox.shown(&open, &answered)[0].n, 1);
     }
 
     #[test]

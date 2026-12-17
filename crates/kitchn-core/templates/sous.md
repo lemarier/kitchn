@@ -62,6 +62,11 @@ Without asking:
 - `{{ kitchn }} status`, `next`, `wait`, `inspect`, `fix`, `deliver`, `disk`,
   `tidy`, `clean` (preview), `dishwash` (preview).
 - `{{ kitchn }} answer <task> "<answer>"` within your authority (see Questions).
+- `{{ kitchn }} procs [<task>]`: what a task launched, how long, how much CPU.
+- `{{ kitchn }} stop <task> <pid>`: stop one process a task launched, when the
+  watchdog reports one stuck or hogging the machine. Tell the cook why.
+- `{{ kitchn }} tell <task> "<order>"`: an order typed into a worker's tab
+  (narrow your tests, commit and report, stop and wait…), recorded in its feed.
 - `{{ kitchn }} peek <task>`: a task's activity feed and latest screen. Use it when
   the heartbeat says a cook is quiet, or before deciding anything about one.
 - Type a message into a worker's tab (`rex send`, then `rex send-key ... enter`),

@@ -135,10 +135,45 @@ pub struct Interactive<'a> {
     pub place: Place,
 }
 
+/// Claude Code settings for kitchn's tabs, as JSON:
+/// - no end-of-turn "next:" suggestions and no recap after time away: nobody
+///   reads them in an agent's tab (the board and feed say what is next), and
+///   suggestions cost tokens;
+/// - hooks that log every command the agent launches and when it ends
+///   (`kitchn hook`), so kitchn knows what a task runs.
+#[must_use]
+pub fn claude_settings(kitchn: &str) -> String {
+    let hook = |phase: &str| {
+        serde_json::json!([{ "hooks": [{
+            "type": "command",
+            "command": format!("'{}' hook {phase}", kitchn.replace('\'', r"'\''")),
+            "timeout": 5
+        }]}])
+    };
+    serde_json::json!({
+        "promptSuggestionEnabled": false,
+        "awaySummaryEnabled": false,
+        "hooks": { "PreToolUse": hook("pre"), "PostToolUse": hook("post") }
+    })
+    .to_string()
+}
+
+/// `args` with kitchn's Claude Code settings first (Claude only).
+#[must_use]
+pub fn agent_args(agent: Agent, args: Vec<String>) -> Vec<String> {
+    match agent {
+        Agent::Claude => ["--settings".to_owned(), claude_settings(&kitchn_exe())]
+            .into_iter()
+            .chain(args)
+            .collect(),
+        Agent::Codex => args,
+    }
+}
+
 impl Interactive<'_> {
     /// Starts it.
     pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
-        let mut args = self.args;
+        let mut args = agent_args(self.agent, self.args);
         args.push("--".into());
         args.push(self.prompt);
         let spec = Launch {
@@ -238,6 +273,24 @@ mod tests {
         }
         assert_eq!(cmd.get(bash + 4).map(String::as_str), Some("/bin/claude"));
         assert_eq!(cmd.last().map(String::as_str), Some("brief with spaces"));
+    }
+
+    #[test]
+    fn claude_gets_quiet_settings_codex_is_untouched() {
+        let a = agent_args(Agent::Claude, vec!["--continue".into()]);
+        assert_eq!(a.first().map(String::as_str), Some("--settings"));
+        assert_eq!(a.last().map(String::as_str), Some("--continue"));
+        let v: serde_json::Value =
+            serde_json::from_str(&claude_settings("/k it/kitchn")).unwrap_or_default();
+        let pre = v
+            .pointer("/hooks/PreToolUse/0/hooks/0/command")
+            .and_then(|c| c.as_str());
+        assert_eq!(pre, Some("'/k it/kitchn' hook pre"));
+        assert_eq!(
+            v.get("promptSuggestionEnabled"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert_eq!(agent_args(Agent::Codex, vec!["resume".into()]), ["resume"]);
     }
 
     #[test]

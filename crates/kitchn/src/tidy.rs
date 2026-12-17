@@ -239,7 +239,7 @@ pub fn reopen(id: &str) -> Result<()> {
         .filter(|w| w.is_dir())
         .with_context(|| format!("{id} has no worktree"))?;
     let resume: Vec<String> = match meta.agent {
-        Agent::Claude => vec!["--continue".into()],
+        Agent::Claude => crate::launch::agent_args(Agent::Claude, vec!["--continue".into()]),
         Agent::Codex => vec!["resume".into(), "--last".into()],
     };
     let name = meta

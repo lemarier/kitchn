@@ -8,11 +8,13 @@ mod board_detail;
 mod cook;
 mod fix;
 mod heartbeat;
+mod hook;
 mod inspect;
 mod launch;
 mod next;
 mod ops;
 mod peek;
+mod procs;
 mod repo;
 mod setup;
 mod setup_tui;
@@ -21,7 +23,6 @@ mod status;
 mod tidy;
 mod util;
 mod watch;
-mod watchdog;
 
 use std::process::ExitCode;
 
@@ -173,10 +174,11 @@ enum Command {
         #[arg(value_parser = ["edit"])]
         edit: Option<String>,
     },
-    /// Stop test runs in cooks' worktrees past the settings' maxTestMinutes
-    /// and tell their sous-chef (a preview without --confirm).
+    /// Alert each task's sous-chef once about a process it launched that runs
+    /// past the settings' processAlertMinutes; stops nothing (a preview
+    /// without --confirm).
     Watchdog {
-        /// Stop them; without it, only list them.
+        /// Send the alerts; without it, only list them.
         #[arg(long)]
         confirm: bool,
     },
@@ -204,6 +206,37 @@ enum Command {
         /// Screen lines to show.
         #[arg(long, default_value_t = 40)]
         lines: usize,
+    },
+    /// What each task launched (processes started in its worktree and their
+    /// children), with run time, CPU and memory.
+    Procs {
+        /// Only this task.
+        id: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop one process a task launched (never anything else).
+    Stop {
+        /// The task.
+        task: String,
+        /// The process, from kitchn procs.
+        pid: u32,
+    },
+    /// Give a worker an order: typed into its tab, recorded in its feed.
+    Tell {
+        /// The task.
+        task: String,
+        /// The order.
+        text: String,
+    },
+    /// Claude Code / Codex hook: logs a command an agent launches (pre) or
+    /// that ended (post). Run by the agents, not by hand; always succeeds.
+    #[command(hide = true)]
+    Hook {
+        /// pre or post.
+        #[arg(value_parser = ["pre", "post"])]
+        phase: String,
     },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
@@ -270,10 +303,17 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board { project } => board::run(project),
+        Command::Hook { phase } => {
+            hook::run_hook(&phase);
+            Ok(())
+        }
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
         Command::Ping { task, text } => activity::run_ping(task.as_deref(), &text),
-        Command::Watchdog { confirm } => watchdog::run_watchdog(confirm),
+        Command::Watchdog { confirm } => procs::run_watchdog(confirm),
+        Command::Procs { id, json } => procs::run_procs(id.as_deref(), json),
+        Command::Stop { task, pid } => procs::run_stop(&task, pid),
+        Command::Tell { task, text } => ask::run_tell(&task, &text),
         Command::Setup { project, yes } => setup::run_setup(yes, project.as_deref()),
         Command::Config { edit } => setup::run_config(edit.is_some()),
         Command::Fix {

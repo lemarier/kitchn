@@ -29,8 +29,9 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
 - Suggested next steps (push, pull request, follow-up issues) go in your
   report, not in a question: the sous-chef brings them to {{ owner }}.
 - Run the repository's checks before you report. Prefer the narrowest tests
-  that cover your change; a test run past {{ max_test_minutes }} minutes is
-  stopped by kitchn. Never leave a long run going while you wait.
+  that cover your change. Anything you launch that runs past
+  {{ process_alert_minutes }} minutes is reported to the sous-chef, who may stop
+  it or send you an order ("Order from the sous-chef: …"): follow it.
 
 ## Progress
 

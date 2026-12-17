@@ -69,6 +69,34 @@ pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
 
 /// `kitchn answer`: types the answer into the worker's tab and records it.
 /// `--by owner` (the board) also tells the sous-chef, so its journal keeps up.
+/// `kitchn tell TASK TEXT`: an order typed into a worker's tab as "Order
+/// from the sous-chef: …", and recorded in its feed.
+pub fn run_tell(task: &str, text: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let meta = home.load(&TaskId::new(task)?)?;
+    let text = one_line(text);
+    if text.is_empty() {
+        bail!("an empty order says nothing");
+    }
+    let block = meta
+        .block
+        .clone()
+        .with_context(|| format!("{task} has no tab"))?;
+    if !rex.pane_exists(&block)? {
+        bail!("{task}'s tab is closed: kitchn reopen {task}, then tell it again");
+    }
+    rex.send_line(&block, &format!("Order from the sous-chef: {text}"))?;
+    crate::activity::note(
+        &home,
+        &meta,
+        kitchn_core::ActivityKind::Event,
+        &format!("order: {text}"),
+    );
+    println!("told {task}");
+    Ok(())
+}
+
 pub fn run_answer(id: &str, text: &str, by: &str) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();

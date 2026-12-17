@@ -155,7 +155,7 @@ end)
 -- Finished inspection panes close once their result reached its reader
 -- (delivered to the cook, or the cook reported after it); kitchn tidy.
 rex.every(60, function() kitchn_detached({ "tidy", "--confirm" }) end)
--- Test runs past the settings' maxTestMinutes are stopped; the sous-chef is told.
+-- Long runs a task launched: one alert each to its sous-chef (nothing stopped).
 rex.every(60, function() kitchn_detached({ "watchdog", "--confirm" }) end)
 -- Cooks' latest messages into their feeds; quiet ones asked for a status.
 rex.every(300, function() kitchn_detached({ "heartbeat", "--confirm" }) end)

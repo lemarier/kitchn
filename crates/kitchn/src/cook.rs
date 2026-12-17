@@ -162,7 +162,7 @@ fn render_brief(
         "cook.md",
         &CookBrief {
             owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
-            max_test_minutes: Config::load(home).map_or(30, |c| c.max_test_minutes),
+            process_alert_minutes: Config::load(home).map_or(30, |c| c.process_alert_minutes),
             slug: repo.slug.clone(),
             issue: issue.number,
             worktree: wt.display().to_string(),

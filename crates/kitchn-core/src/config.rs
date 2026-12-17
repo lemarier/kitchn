@@ -35,9 +35,9 @@ pub struct Config {
     pub build_jobs: u16,
     /// Parallel tests per test binary (`RUST_TEST_THREADS`); 0: a quarter of the cores.
     pub test_threads: u16,
-    /// A test process in a cook's worktree running longer than this is
-    /// stopped and its sous-chef told; 0: never.
-    pub max_test_minutes: u32,
+    /// A process a task launched that runs longer than this is reported to
+    /// its sous-chef (once); 0: never. Nothing is stopped automatically.
+    pub process_alert_minutes: u32,
     /// A working cook with no ping, screen change or question for this long
     /// is asked for a status; still quiet after as long again, its sous-chef
     /// is told. 0: never.
@@ -90,7 +90,7 @@ impl Default for Config {
             board_share: 80,
             build_jobs: 0,
             test_threads: 0,
-            max_test_minutes: 30,
+            process_alert_minutes: 30,
             quiet_minutes: 30,
             gh_user: None,
             projects: BTreeMap::new(),

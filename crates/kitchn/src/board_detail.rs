@@ -107,6 +107,8 @@ pub struct Detail {
     pub questions: Vec<Question>,
     pub feed: Vec<Activity>,
     pub screen: Vec<String>,
+    /// What it launched, now.
+    pub procs: Vec<crate::procs::Proc>,
 }
 
 impl Detail {
@@ -139,7 +141,9 @@ impl Detail {
             .and_then(|b| rex.screen_tail(b, 14).ok().flatten())
             .map(|t| t.lines().map(str::to_owned).collect())
             .unwrap_or_default();
+        let procs = crate::procs::of_task(&meta).unwrap_or_default();
         Self {
+            procs,
             questions: questions(home, &meta.id)
                 .into_iter()
                 .rev()
@@ -257,6 +261,43 @@ impl Detail {
             .collect()
     }
 
+    /// Its processes: work first (long ones in red), then the agent and shells.
+    fn proc_lines(&self) -> Vec<Line<'static>> {
+        if self.procs.is_empty() {
+            return vec![Line::from("nothing running").dim()];
+        }
+        let mut sorted: Vec<&crate::procs::Proc> = self.procs.iter().collect();
+        // Busiest first: what eats the machine is what you want to see.
+        sorted.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.secs.cmp(&a.secs)));
+        sorted
+            .iter()
+            .map(|p| {
+                let long = !p.is_agent() && p.secs > 30 * 60 && p.cpu > 20.0;
+                let time = Span::styled(
+                    format!("{:>8} ", p.running_for()),
+                    if long {
+                        Style::new().fg(Color::Red).bold()
+                    } else {
+                        Style::new().dim()
+                    },
+                );
+                let cpu = Span::styled(format!("{:>5.0}% ", p.cpu), Style::new().dim());
+                let name: String = p.command.chars().take(70).collect();
+                let name = if p.cpu < 1.0 {
+                    Span::from(name).dim()
+                } else {
+                    Span::from(name)
+                };
+                Line::from(vec![
+                    Span::from(format!("{:>6} ", p.pid)).dim(),
+                    time,
+                    cpu,
+                    name,
+                ])
+            })
+            .collect()
+    }
+
     /// Draws the view in `area`.
     pub fn draw(&self, frame: &mut Frame, area: Rect) {
         let [top, bottom] =
@@ -286,9 +327,17 @@ impl Detail {
         } else {
             self.screen.iter().map(|l| Line::from(l.clone())).collect()
         };
+        let [procs_area, screen_area] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(bottom);
+        frame.render_widget(
+            Paragraph::new(self.proc_lines())
+                .block(Block::bordered().title(" running (what it launched) ")),
+            procs_area,
+        );
         frame.render_widget(
             Paragraph::new(screen).block(Block::bordered().title(" screen (live, r to refresh) ")),
-            bottom,
+            screen_area,
         );
     }
 }

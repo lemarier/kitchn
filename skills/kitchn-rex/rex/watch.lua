@@ -7,7 +7,15 @@
 -- its sous-chef (kr sous tell), refresh kr next, watch the disk.
 
 local HOME = os.getenv("HOME")
+-- Bash kr: still runs sous and next until they are ported to kitchn.
 local KR = HOME .. "/.claude/skills/kitchn-rex/bin/kr"
+-- The Rust kitchn, once installed (cargo install); commands it has replace kr's.
+local KITCHN = os.getenv("KITCHN_BIN") or (HOME .. "/.cargo/bin/kitchn")
+local function installed(path)
+  local ok, f = pcall(function() return io.open(path, "r") end)
+  if ok and f then f:close() return true end
+  return false
+end
 local ENV = {
   -- The server's own PATH has no rex; the app keeps it under Versions/Current.
   PATH = HOME .. "/.local/bin:/opt/homebrew/bin:" .. HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS" .. ":"
@@ -69,6 +77,17 @@ local function kr_detached(args)
   rex.exec.start(argv, { env = ENV, detach = true, stdout = false, stderr = false })
 end
 
+-- kitchn when installed; with fallback, kr's copy of the command otherwise.
+local function kitchn_detached(args, fallback)
+  if not installed(KITCHN) then
+    if fallback then kr_detached(args) end
+    return
+  end
+  local argv = { KITCHN }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  rex.exec.start(argv, { env = ENV, detach = true, stdout = false, stderr = false })
+end
+
 -- Events for each repository's sous-chef, sent in batches (kr sous tell),
 -- which also reopens a closed sous-chef: activity brings it back.
 local pending = {} -- root -> list of lines
@@ -98,7 +117,7 @@ local function check(tasks, quiet)
     -- An inspection someone else started goes back to its cook (kr deliver
     -- skips the ones the cook asked for itself, and ones already delivered).
     if t.role == "inspector" and t.state == "done" and before ~= "done" then
-      kr_detached({ "deliver", t.id })
+      kitchn_detached({ "deliver", t.id }, true)
     end
   end
 end
@@ -130,5 +149,9 @@ end)
 
 -- Disk: log what the cooks' build output uses (to measure git-cow), and when
 -- the disk is nearly full, tell the owner and clean idle worktrees.
-rex.every(600, function() kr_detached({ "disk", "--log", "--guard" }) end)
-rex.after(5, function() kr_detached({ "disk", "--log", "--guard" }) end)
+-- Finished inspection panes close once their result reached its reader
+-- (delivered to the cook, or the cook reported after it); kitchn tidy.
+rex.every(60, function() kitchn_detached({ "tidy", "--confirm" }) end)
+
+rex.every(600, function() kitchn_detached({ "disk", "--log", "--guard" }, true) end)
+rex.after(5, function() kitchn_detached({ "disk", "--log", "--guard" }, true) end)

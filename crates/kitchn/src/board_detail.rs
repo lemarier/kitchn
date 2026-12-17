@@ -77,6 +77,38 @@ impl Stage {
     }
 }
 
+/// `text` on one line (whitespace folded), cut to `max` characters with "…".
+#[must_use]
+pub fn clip(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
+/// A ping without the "i100: " or "#111: " its cook put in front.
+#[must_use]
+pub fn without_tag(text: &str) -> &str {
+    match text.split_once(": ") {
+        Some((tag, rest))
+            if !tag.is_empty()
+                && !tag.contains(' ')
+                && tag
+                    .trim_start_matches(['i', '#'])
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+                && tag.chars().any(|c| c.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => text,
+    }
+}
+
 /// The pipeline on one line, the current step highlighted with `label`.
 #[must_use]
 pub fn pipeline(current: Stage, label: &str) -> Line<'static> {
@@ -393,7 +425,7 @@ impl Detail {
     }
 
     /// Its result so far: report summary, inspection, checkpoint.
-    fn result_lines(&self) -> Vec<Line<'static>> {
+    fn result_lines(&self, width: usize) -> Vec<Line<'static>> {
         let key = |k: &str| Span::from(format!("{k:<11}")).dim();
         let mut lines = Vec::new();
         match &self.report {
@@ -405,11 +437,12 @@ impl Detail {
                 }
                 first.push(Span::from(format!(" · {} lines", r.lines)).dim());
                 lines.push(Line::from(first));
-                lines.extend(
-                    r.gist.iter().map(|g| {
-                        Line::from(vec![Span::from(" ".repeat(11)), Span::from(g.clone())])
-                    }),
-                );
+                lines.extend(r.gist.iter().map(|g| {
+                    Line::from(vec![
+                        Span::from(" ".repeat(11)),
+                        Span::from(clip(g, width.saturating_sub(11).saturating_mul(2))),
+                    ])
+                }));
             }
             None => lines.push(Line::from(vec![
                 key("report"),
@@ -439,16 +472,29 @@ impl Detail {
                 Span::from(format!("{head}{dirty}")),
             ]));
         }
-        for q in self.questions.iter().filter(|q| !q.is_open()) {
+        let answered: Vec<_> = self.questions.iter().filter(|q| !q.is_open()).collect();
+        if !answered.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        let room = width.saturating_sub(11);
+        for q in answered {
+            let ask = q.text.split_inclusive("? ").next().unwrap_or(&q.text);
             lines.push(Line::from(vec![
-                key(&format!("Q{} done", q.n)),
-                Span::from(q.text.clone()).dim(),
+                key(&format!("Q{} ✓", q.n)),
+                Span::from(clip(without_tag(ask), room)).dim(),
             ]));
+            if let Some(answer) = &q.answer {
+                lines.push(Line::from(vec![
+                    Span::from(" ".repeat(11)),
+                    Span::from("→ ").fg(Color::Green),
+                    Span::from(clip(answer, room.saturating_sub(2))).fg(Color::Green),
+                ]));
+            }
         }
         lines
     }
 
-    fn feed_lines(&self) -> Vec<Line<'static>> {
+    fn feed_lines(&self, width: usize) -> Vec<Line<'static>> {
         if self.feed.is_empty() {
             return vec![
                 Line::from("nothing recorded yet").dim(),
@@ -456,38 +502,30 @@ impl Detail {
                     .dim(),
             ];
         }
+        // One line an entry; a ping (the cook's own words) may take two.
+        let room = width.saturating_sub(8);
         self.feed
             .iter()
             .rev()
             .map(|a| {
-                let color = match a.kind {
-                    ActivityKind::Ping => Color::Green,
-                    ActivityKind::Question => Color::Magenta,
-                    ActivityKind::Guard => Color::Red,
-                    ActivityKind::Screen => Color::Gray,
-                    _ => Color::Cyan,
+                let (icon, color, max) = match a.kind {
+                    ActivityKind::Ping => ("●", Color::Green, room.saturating_mul(2)),
+                    ActivityKind::Question => ("?", Color::Magenta, room),
+                    ActivityKind::Guard => ("!", Color::Red, room),
+                    ActivityKind::Screen => ("›", Color::DarkGray, room),
+                    _ => ("◆", Color::Cyan, room),
                 };
                 let time = a.at.get(11..16).unwrap_or_default().to_owned();
-                let head = a
-                    .head
-                    .as_ref()
-                    .map_or_else(String::new, |h| format!(" @{h}"));
+                let text = clip(without_tag(&a.text), max);
+                let body = match a.kind {
+                    ActivityKind::Ping => Span::from(text),
+                    ActivityKind::Guard | ActivityKind::Screen => Span::from(text).dim(),
+                    _ => Span::from(text).fg(Color::Gray),
+                };
                 Line::from(vec![
                     Span::from(format!("{time} ")).dim(),
-                    Span::styled(format!("{:<8}", a.kind.to_string()), Style::new().fg(color)),
-                    // The agent's own words (pings) in full; screen reads cut short.
-                    if a.kind == ActivityKind::Screen {
-                        let short: String = a.text.chars().take(180).collect();
-                        let cut = if a.text.chars().count() > 180 {
-                            "…"
-                        } else {
-                            ""
-                        };
-                        Span::from(format!("{short}{cut}")).dim()
-                    } else {
-                        Span::from(a.text.clone())
-                    },
-                    Span::from(head).dim(),
+                    Span::from(format!("{icon} ")).fg(color),
+                    body,
                 ])
             })
             .collect()
@@ -501,6 +539,7 @@ impl Detail {
             .runs
             .iter()
             .rev()
+            .take(6)
             .map(|r| {
                 let what = if r.description.is_empty() {
                     r.command.clone()
@@ -523,7 +562,21 @@ impl Detail {
                 } else {
                     Span::from("   ")
                 };
-                Line::from(vec![since, tag, Span::from(what)])
+                // A foreground command this old was most likely killed
+                // before its end was logged.
+                let stale = !r.background
+                    && crate::board_questions::minutes_between(&r.started_at, &now)
+                        .is_some_and(|m| m > 20);
+                if stale {
+                    Line::from(vec![
+                        since,
+                        tag,
+                        Span::from(what).dim(),
+                        Span::from("  no end seen").dim(),
+                    ])
+                } else {
+                    Line::from(vec![since, tag, Span::from(what)])
+                }
             })
             .collect();
         if !self.hooked {
@@ -553,12 +606,24 @@ impl Detail {
         let boxed = |title: &str| {
             Block::bordered()
                 .border_type(BorderType::Rounded)
+                .padding(ratatui::widgets::Padding::horizontal(1))
                 .title(format!(" {title} "))
         };
         let now = self.now_lines();
         let now_h = rows(&now, area.width.saturating_sub(2)).saturating_add(2);
-        let result = self.result_lines();
         let narrow = area.width < NARROW;
+        let (result_w, feed_w) = if narrow {
+            (
+                usize::from(area.width.saturating_sub(4)),
+                usize::from(area.width.saturating_sub(4)),
+            )
+        } else {
+            (
+                usize::from(area.width * 2 / 5).saturating_sub(4),
+                usize::from(area.width * 3 / 5).saturating_sub(4),
+            )
+        };
+        let result = self.result_lines(result_w);
         let head_lines = vec![self.strip(), self.identity()];
         let head_h = rows(&head_lines, area.width);
         let [head, now_area, rest] = Layout::vertical([
@@ -574,21 +639,21 @@ impl Detail {
                 .block(boxed("now").border_style(Style::new().fg(Color::Cyan))),
             now_area,
         );
-        let feed = Paragraph::new(self.feed_lines())
+        let feed = Paragraph::new(self.feed_lines(feed_w))
             .wrap(Wrap { trim: true })
-            .block(boxed("activity (newest first)"));
+            .block(boxed("activity · newest first"));
         let run_lines = self.run_lines();
         let run_h = u16::try_from(run_lines.len())
             .unwrap_or(1)
             .saturating_add(2)
             .min(10);
         let result_block = Paragraph::new(result.clone())
-            .wrap(Wrap { trim: true })
+            .wrap(Wrap { trim: false })
             .block(boxed("result"));
         let running = Paragraph::new(run_lines).block(boxed("running · o opens its terminal"));
         if narrow {
             // One column: what it did, the feed, what runs.
-            let result_h = rows(&result, rest.width.saturating_sub(2)).saturating_add(2);
+            let result_h = rows(&result, rest.width.saturating_sub(4)).saturating_add(2);
             let [result_area, feed_area, run_area] = Layout::vertical([
                 Constraint::Length(result_h.min(rest.height / 3)),
                 Constraint::Min(4),
@@ -614,6 +679,13 @@ impl Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_folds_and_cuts() {
+        assert_eq!(clip("a  b\n c", 10), "a b c");
+        assert_eq!(clip("abcdef ghij", 8), "abcdef…");
+        assert_eq!(clip("", 5), "");
+    }
 
     #[test]
     fn rows_count_wrapping() {

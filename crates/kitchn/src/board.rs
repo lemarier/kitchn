@@ -21,7 +21,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, TableState, Wrap};
 
-use crate::board_questions::{Action as InboxAction, Inbox, QuestionRow};
+use crate::board_questions::{Action as InboxAction, Click, Inbox, QuestionRow};
 use ratatui::{DefaultTerminal, Frame};
 
 const REFRESH: Duration = Duration::from_secs(5);
@@ -481,6 +481,17 @@ struct App {
     setup_rx: Option<mpsc::Receiver<crate::setup_tui::Form>>,
     /// The task opened with Enter on the Tasks tab.
     detail: Option<DetailPane>,
+    /// Where the last frame put the tabs and the task cards, for clicks.
+    hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, Hit)>>,
+}
+
+/// A clickable thing on the board (the Questions tab keeps its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    /// A tab in the header.
+    View(View),
+    /// A task card, by position in the shown list.
+    Task(usize),
 }
 
 /// The detail view: being read (off the UI thread), or read.
@@ -519,10 +530,12 @@ impl App {
             // Ready before the Setup tab is first shown.
             setup_rx: Some(load_setup(project)),
             detail: None,
+            hits: std::cell::RefCell::default(),
         }
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        self.hits.borrow_mut().clear();
         let [head, body, foot] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(3),
@@ -618,8 +631,23 @@ impl App {
         } else {
             Span::from(" Setup ").dim()
         };
+        let tasks_tab = tab("Tasks", snap.tasks.len(), self.view == View::Tasks);
+        // Where each tab sits, for clicks.
+        let row = head.y.saturating_add(2);
+        let mut x = head.x;
+        for (span, view) in [
+            (&tasks_tab, View::Tasks),
+            (&q_tab, View::Questions),
+            (&setup_tab, View::Setup),
+        ] {
+            let w = u16::try_from(span.width()).unwrap_or(0);
+            self.hits
+                .borrow_mut()
+                .push((ratatui::layout::Rect::new(x, row, w, 1), Hit::View(view)));
+            x = x.saturating_add(w).saturating_add(1);
+        }
         let tabs = Line::from(vec![
-            tab("Tasks", snap.tasks.len(), self.view == View::Tasks),
+            tasks_tab,
             Span::from(" "),
             q_tab,
             Span::from(" "),
@@ -737,6 +765,19 @@ impl App {
                 > room
         {
             first += 1;
+        }
+        let mut y = inner.y;
+        for (i, h) in heights.iter().enumerate().skip(first) {
+            let h = u16::try_from(*h).unwrap_or(1).saturating_sub(1);
+            if y >= inner.bottom() {
+                break;
+            }
+            let h = h.min(inner.bottom() - y);
+            self.hits.borrow_mut().push((
+                ratatui::layout::Rect::new(inner.x, y, inner.width, h),
+                Hit::Task(i),
+            ));
+            y = y.saturating_add(h).saturating_add(1);
         }
         let lines: Vec<Line> = cards
             .into_iter()
@@ -887,22 +928,22 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
         if !event::poll(Duration::from_millis(tick))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => key,
+            Event::Mouse(m) => match app.mouse(m) {
+                Some(key) => key,
+                None => continue,
+            },
+            _ => continue,
         };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
         app.message.clear();
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            app.view = if key.code == KeyCode::Tab {
+            let view = if key.code == KeyCode::Tab {
                 app.view.next()
             } else {
                 app.view.previous()
             };
-            if app.view == View::Setup && app.setup.is_none() && app.setup_rx.is_none() {
-                app.setup_rx = Some(load_setup(app.project.clone()));
-            }
+            app.switch(view);
             continue;
         }
         if app.view == View::Setup {
@@ -1101,6 +1142,64 @@ impl App {
         }
     }
 
+    /// Shows `view`, starting to read the settings if it is Setup.
+    fn switch(&mut self, view: View) {
+        self.view = view;
+        if view == View::Setup && self.setup.is_none() && self.setup_rx.is_none() {
+            self.setup_rx = Some(load_setup(self.project.clone()));
+        }
+    }
+
+    /// A mouse event: the wheel moves like ↑↓, a right click goes back, a
+    /// click picks what it lands on (a second click on it opens or sends).
+    /// Returns the key it stands for, if any.
+    fn mouse(&mut self, m: event::MouseEvent) -> Option<event::KeyEvent> {
+        use event::{KeyModifiers, MouseButton, MouseEventKind};
+        let key = |code| Some(event::KeyEvent::new(code, KeyModifiers::NONE));
+        match m.kind {
+            MouseEventKind::ScrollDown => key(KeyCode::Down),
+            MouseEventKind::ScrollUp => key(KeyCode::Up),
+            MouseEventKind::Down(MouseButton::Right) => key(KeyCode::Esc),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self
+                    .hits
+                    .borrow()
+                    .iter()
+                    .find(|(r, _)| r.contains(ratatui::layout::Position::new(m.column, m.row)))
+                    .map(|(_, h)| *h);
+                match hit {
+                    Some(Hit::View(v)) => {
+                        self.detail = None;
+                        self.switch(v);
+                        None
+                    }
+                    Some(Hit::Task(i)) if self.table.selected() == Some(i) => key(KeyCode::Enter),
+                    Some(Hit::Task(i)) => {
+                        self.table.select(Some(i));
+                        None
+                    }
+                    None if self.view == View::Questions => {
+                        let questions = self
+                            .snap
+                            .as_ref()
+                            .map(|s| self.inbox.shown(&s.questions, &s.answered).to_vec())
+                            .unwrap_or_default();
+                        match self.inbox.hit(m.column, m.row) {
+                            Some(Click::Question(i)) => {
+                                self.inbox.select(i, &questions);
+                                None
+                            }
+                            Some(Click::Pick(i)) if self.inbox.choose(i) => key(KeyCode::Enter),
+                            Some(Click::Pick(_)) | None => None,
+                        }
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// A key on the Questions tab; true to quit the board.
     fn questions_key(&mut self, key: event::KeyEvent, refresh: &mpsc::Sender<()>) -> bool {
         let questions = self
@@ -1157,25 +1256,19 @@ pub fn run(project: Option<String>) -> Result<()> {
         }
     }
     let mut terminal = ratatui::init();
+    // Clicks and the wheel. Terminals still select text with Shift (or
+    // Option) held while dragging.
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::EnableMouseCapture
+    );
     let result = event_loop(&mut terminal, project);
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::DisableMouseCapture
+    );
     ratatui::restore();
     result
-}
-
-/// A ping without the "i100: " or "#111: " its cook put in front.
-fn without_tag(text: &str) -> &str {
-    match text.split_once(": ") {
-        Some((tag, rest))
-            if !tag.contains(' ')
-                && tag
-                    .trim_start_matches(['i', '#'])
-                    .chars()
-                    .all(|c| c.is_ascii_digit()) =>
-        {
-            rest
-        }
-        _ => text,
-    }
 }
 
 /// One task as a card: who and where it stands, what it is, its latest word.
@@ -1244,7 +1337,7 @@ fn card(r: &TaskRow, on: bool, width: usize, now: &str, all_projects: bool) -> V
     let word = r
         .ping
         .as_ref()
-        .map(|(_, text, _)| without_tag(text).to_owned())
+        .map(|(_, text, _)| crate::board_detail::without_tag(text).to_owned())
         .or_else(|| r.outcome.clone());
     if let Some(word) = word {
         lines.push(Line::from(vec![
@@ -1373,10 +1466,19 @@ mod tests {
 
     #[test]
     fn a_ping_loses_its_task_tag() {
-        assert_eq!(without_tag("i100: suites green"), "suites green");
-        assert_eq!(without_tag("#111: committed"), "committed");
-        assert_eq!(without_tag("Note: keep this"), "Note: keep this");
-        assert_eq!(without_tag(""), "");
+        assert_eq!(
+            crate::board_detail::without_tag("i100: suites green"),
+            "suites green"
+        );
+        assert_eq!(
+            crate::board_detail::without_tag("#111: committed"),
+            "committed"
+        );
+        assert_eq!(
+            crate::board_detail::without_tag("Note: keep this"),
+            "Note: keep this"
+        );
+        assert_eq!(crate::board_detail::without_tag(""), "");
     }
 
     #[test]

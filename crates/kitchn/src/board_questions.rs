@@ -82,6 +82,15 @@ impl QuestionRow {
     }
 }
 
+/// What a click landed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    /// A question in the list, by position.
+    Question(usize),
+    /// A row of the answer picker: an option, or the typed answer.
+    Pick(usize),
+}
+
 /// What a key asks the board to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -250,8 +259,10 @@ pub fn picks(text: &str) -> Vec<String> {
     }
 }
 
-/// How long ago `at` was, from `now` (both ISO UTC): "12m", "3h", "2d".
-fn ago(at: &str, now: &str) -> String {
+/// Whole minutes from `at` to `now` (both ISO UTC), if both read and `at`
+/// is not later.
+#[must_use]
+pub fn minutes_between(at: &str, now: &str) -> Option<i64> {
     let minutes = |t: &str| -> Option<i64> {
         let (date, time) = t.trim_end_matches('Z').split_once('T')?;
         let d: Vec<i64> = date
@@ -272,14 +283,18 @@ fn ago(at: &str, now: &str) -> String {
         let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * (mo - 3) + 2) / 5 + da;
         Some((days * 24 + hh) * 60 + mm)
     };
-    match (minutes(at), minutes(now)) {
-        (Some(a), Some(b)) if b >= a => match b - a {
-            m if m < 1 => "now".into(),
-            m if m < 60 => format!("{m}m"),
-            m if m < 60 * 48 => format!("{}h", m / 60),
-            m => format!("{}d", m / (60 * 24)),
-        },
-        _ => String::new(),
+    let (a, b) = (minutes(at)?, minutes(now)?);
+    (b >= a).then_some(b - a)
+}
+
+/// How long ago `at` was, from `now` (both ISO UTC): "12m", "3h", "2d".
+fn ago(at: &str, now: &str) -> String {
+    match minutes_between(at, now) {
+        Some(m) if m < 1 => "now".into(),
+        Some(m) if m < 60 => format!("{m}m"),
+        Some(m) if m < 60 * 48 => format!("{}h", m / 60),
+        Some(m) => format!("{}d", m / (60 * 24)),
+        None => String::new(),
     }
 }
 
@@ -426,6 +441,8 @@ pub struct Inbox {
     cursor: usize,
     /// Showing the answered questions instead of the open ones.
     pub history: bool,
+    /// Where the last frame put each clickable thing.
+    hits: std::cell::RefCell<Vec<(Rect, Click)>>,
 }
 
 impl Inbox {
@@ -460,8 +477,26 @@ impl Inbox {
             .map_or("", String::as_str)
     }
 
+    /// What sits at a screen cell, from the last frame.
+    #[must_use]
+    pub fn hit(&self, column: u16, row: u16) -> Option<Click> {
+        self.hits
+            .borrow()
+            .iter()
+            .find(|(r, _)| r.contains(ratatui::layout::Position::new(column, row)))
+            .map(|(_, c)| *c)
+    }
+
+    /// Puts the picker's cursor on row `i`; true when it was already there
+    /// (a second click sends).
+    pub fn choose(&mut self, i: usize) -> bool {
+        let again = self.cursor == i;
+        self.cursor = i;
+        again
+    }
+
     /// Moves to another question; the cursor lands on its draft, if any.
-    fn select(&mut self, index: usize, questions: &[QuestionRow]) {
+    pub fn select(&mut self, index: usize, questions: &[QuestionRow]) {
         self.selected = index.min(questions.len().saturating_sub(1));
         self.cursor = self
             .current(questions)
@@ -565,6 +600,7 @@ impl Inbox {
     /// Draws the tab: the list and the question side by side, the answer
     /// picker full width below.
     pub fn draw(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
+        self.hits.borrow_mut().clear();
         if questions.is_empty() {
             frame.render_widget(
                 Paragraph::new(vec![
@@ -627,11 +663,25 @@ impl Inbox {
 
     fn draw_list(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
         let width = usize::from(area.width.saturating_sub(4));
+        let inner = Block::bordered().inner(area);
         let mut lines = Vec::new();
         let compact = area.height
             < u16::try_from(questions.len().saturating_mul(3))
                 .unwrap_or(u16::MAX)
                 .saturating_add(2);
+        let mut hits = self.hits.borrow_mut();
+        let each: u16 = if compact { 1 } else { 3 };
+        for i in 0..questions.len() {
+            let y = u16::try_from(i).unwrap_or(u16::MAX).saturating_mul(each);
+            if y < inner.height {
+                let h = each.min(2).min(inner.height - y);
+                hits.push((
+                    Rect::new(inner.x, inner.y + y, inner.width, h),
+                    Click::Question(i),
+                ));
+            }
+        }
+        drop(hits);
         for (i, q) in questions.iter().enumerate().filter(|_| compact) {
             let on = i == self.selected;
             let head = format!("Q{} {} · ", q.n, q.who);
@@ -762,6 +812,25 @@ impl Inbox {
             row(typed, vec![Span::from(draft.to_owned())])
         };
         lines.push(typed_line);
+        {
+            let mut hits = self.hits.borrow_mut();
+            let mut y = 0u16;
+            for (i, line) in lines.iter().enumerate() {
+                let h = u16::try_from(
+                    line.width()
+                        .div_ceil(usize::from(inner.width.max(1)))
+                        .max(1),
+                )
+                .unwrap_or(1);
+                if y < inner.height {
+                    hits.push((
+                        Rect::new(inner.x, inner.y + y, inner.width, h.min(inner.height - y)),
+                        Click::Pick(i),
+                    ));
+                }
+                y = y.saturating_add(h);
+            }
+        }
         let lead = 5 + typed.saturating_add(1).to_string().len();
         frame.render_widget(
             Paragraph::new(lines)
@@ -1008,6 +1077,34 @@ mod tests {
         press(&mut inbox, &answered, KeyCode::Esc);
         assert!(!inbox.history);
         assert_eq!(inbox.shown(&open, &answered)[0].n, 1);
+    }
+
+    #[test]
+    fn a_click_chooses_and_a_second_click_on_it_says_send() {
+        let mut inbox = Inbox::default();
+        assert!(!inbox.choose(2));
+        assert!(inbox.choose(2));
+        assert!(!inbox.choose(0));
+        assert_eq!(inbox.hit(0, 0), None);
+    }
+
+    #[test]
+    fn a_drawn_picker_maps_clicks_to_its_rows() {
+        let qs = [q(1, "Push? (yes / not yet)")];
+        let inbox = Inbox::default();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut picks_at = Vec::new();
+        term.draw(|f| inbox.draw(f, f.area(), &qs, "2026-12-17T10:05:00Z"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for row in 0..30 {
+            if let Some(Click::Pick(i)) = inbox.hit(10, row) {
+                picks_at.push(i);
+            }
+        }
+        picks_at.dedup();
+        assert_eq!(picks_at, [0, 1, 2]);
+        assert!(matches!(inbox.hit(5, 1), Some(Click::Question(0))));
     }
 
     #[test]

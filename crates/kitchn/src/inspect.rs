@@ -58,6 +58,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let rex = RexCli::from_env();
     let subject_id = TaskId::new(args.subject)?;
     let subject = collect(&home, &home.load(&subject_id)?)?;
+    crate::account::use_root(&home, &subject.root)?;
     let artifact_path = output_path(&home, &subject);
     let artifact = fs::read_to_string(&artifact_path).unwrap_or_default();
     if artifact.trim().is_empty() {

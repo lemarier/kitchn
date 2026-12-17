@@ -153,6 +153,7 @@ fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
         .and_then(|n| n.to_str())
         .context("checkout has no folder name")?
         .to_owned();
+    crate::account::use_project(home, &name)?;
     let slug = match Sous::new(home, &name)
         .meta()
         .map(|m| m.repo)
@@ -183,6 +184,7 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
     Ok(Briefs::new()?.render(
         "sous.md",
         &SousBrief {
+            owner: kitchn_core::Config::load(home)?.owner,
             slug: slug.to_owned(),
             name: sous.name.clone(),
             root: root.display().to_string(),
@@ -217,7 +219,7 @@ fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta)
             window,
             direction: SplitDirection::Above,
             // Rex gives the new pane (the board) this share.
-            ratio: 66,
+            ratio: kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90)),
         },
     })?;
     meta.board_block = Some(pane.block);

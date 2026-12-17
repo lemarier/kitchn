@@ -213,6 +213,7 @@ pub fn reopen(id: &str) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let mut meta = home.load(&id.parse()?)?;
+    crate::account::use_root(&home, &meta.root)?;
     if meta.role != Role::Cook {
         anyhow::bail!(
             "{id} is a {}; only a cook's conversation can be reopened",

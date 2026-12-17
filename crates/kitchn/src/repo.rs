@@ -9,7 +9,12 @@ use kitchn_core::{Home, TaskId};
 
 /// Runs a program and returns its standard output.
 pub fn run(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let mut cmd = Command::new(program);
+    // gh runs as the project's account once one is chosen (account::use_project).
+    let mut cmd = if program == "gh" {
+        Command::new(crate::account::gh_program())
+    } else {
+        Command::new(program)
+    };
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -52,6 +57,7 @@ impl Repo {
             .and_then(|n| n.to_str())
             .context("checkout has no folder name")?
             .to_owned();
+        crate::account::use_project(&kitchn_core::Home::from_env()?, &name)?;
         let slug = run(
             "gh",
             &[
@@ -258,6 +264,17 @@ pub fn exclude_add(worktree: &Path, pattern: &str) -> Result<()> {
 }
 
 /// Whether a program is on `PATH`.
+/// The first `program` on PATH, skipping kitchn's own gh wrappers.
+pub fn which(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(program))
+        .find(|p| {
+            p.is_file()
+                && !std::fs::read(p).is_ok_and(|b| b.starts_with(b"#!/bin/sh\n# kitchn: gh as"))
+        })
+}
+
 pub fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))

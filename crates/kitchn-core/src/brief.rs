@@ -75,6 +75,8 @@ pub struct StackInfo {
 /// What a cook's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct CookBrief {
+    /// The owner's name.
+    pub owner: String,
     /// `owner/name`.
     pub slug: String,
     /// The issue number.
@@ -137,6 +139,8 @@ pub struct InspectBrief {
 /// What a sous-chef's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct SousBrief {
+    /// The owner's name.
+    pub owner: String,
     /// `owner/name`.
     pub slug: String,
     /// The project's name (its checkout's folder).
@@ -222,6 +226,7 @@ mod tests {
 
     fn cook(stack: Option<StackInfo>) -> CookBrief {
         CookBrief {
+            owner: "Dana".into(),
             slug: "o/r".into(),
             issue: 7,
             worktree: "/w".into(),
@@ -330,6 +335,7 @@ mod tests {
             .render(
                 "sous.md",
                 &SousBrief {
+                    owner: "Dana".into(),
                     slug: "o/eu".into(),
                     name: "eu".into(),
                     root: "/r/eu".into(),

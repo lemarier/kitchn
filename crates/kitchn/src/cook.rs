@@ -6,8 +6,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, Briefs, COOK_REPORT, Card, CookBrief, Home, Reader, RexCli, Role, StackInfo, TaskId,
-    TaskMeta, install_standards, role_card, standards_for, state_of,
+    Agent, Briefs, COOK_REPORT, Card, Config, CookBrief, Home, Reader, RexCli, Role, StackInfo,
+    TaskId, TaskMeta, install_standards, role_card, standards_for, state_of,
 };
 use serde::Deserialize;
 
@@ -64,10 +64,7 @@ fn disk_check(home: &Home) {
                 .ok()
         })
         .map(|kb| kb / 1_048_576);
-    let min = std::env::var("KR_MIN_FREE_GB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+    let min = Config::load(home).map_or(30, |c| c.min_free_gb);
     if let Some(gb) = free_gb.filter(|gb| *gb < min) {
         eprintln!(
             "kitchn: only {gb}G free on the disk; each Rust cook can build several GB. Free space with: kitchn clean"
@@ -164,6 +161,7 @@ fn render_brief(
     Ok(Briefs::new()?.render(
         "cook.md",
         &CookBrief {
+            owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
             slug: repo.slug.clone(),
             issue: issue.number,
             worktree: wt.display().to_string(),
@@ -262,7 +260,8 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let id = TaskId::new(&format!("{}-i{}", repo.name, args.issue))?;
     refuse_open(&home, &rex, &id)?;
 
-    let prefix = std::env::var("KR_BRANCH_PREFIX").unwrap_or_else(|_| "david/".into());
+    let config = Config::load(&home)?;
+    let prefix = config.branch_prefix.clone();
     let branch = format!("{prefix}{}", slugify(&issue.title, 32));
     repo.git(&["fetch", "-q", "origin"])?;
     let (base, stack) = choose_base(&repo, &home, args.issue, &issue.body, args.base.clone())?;

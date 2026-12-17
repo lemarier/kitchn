@@ -1,5 +1,6 @@
 //! `kitchn`: run kitchn's brigade of coding agents in Rex.
 
+mod account;
 mod ask;
 mod board;
 mod cook;
@@ -9,6 +10,8 @@ mod launch;
 mod next;
 mod ops;
 mod repo;
+mod setup;
+mod setup_tui;
 mod sous;
 mod status;
 mod tidy;
@@ -149,6 +152,22 @@ enum Command {
         #[arg(long)]
         again: bool,
     },
+    /// Set kitchn up: your settings, a check of the tools it needs, the
+    /// standards, and its palette in Rex (asked first).
+    Setup {
+        /// A project (its checkout's folder name, as on the board): set its
+        /// GitHub account, branch prefix and agent.
+        project: Option<String>,
+        /// Keep current settings and answer yes (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show the settings, or open them in your editor.
+    Config {
+        /// Open them in $VISUAL, $EDITOR, VS Code or the system's editor.
+        #[arg(value_parser = ["edit"])]
+        edit: Option<String>,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -181,7 +200,7 @@ enum Command {
         /// Append the line to disk.log.
         #[arg(long)]
         log: bool,
-        /// Under `KR_MIN_FREE_GB` (30), notify and clean idle worktrees.
+        /// Under the settings' minFreeGb (30), notify and clean idle worktrees.
         #[arg(long)]
         guard: bool,
     },
@@ -214,6 +233,8 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board { project } => board::run(project),
+        Command::Setup { project, yes } => setup::run_setup(yes, project.as_deref()),
+        Command::Config { edit } => setup::run_config(edit.is_some()),
         Command::Fix {
             id,
             agent,

@@ -7,6 +7,7 @@
 
 mod assets;
 mod brief;
+mod config;
 mod error;
 mod home;
 mod question;
@@ -18,6 +19,7 @@ pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{
     Briefs, CookBrief, Finding, FixBrief, InspectBrief, SousBrief, StackInfo, demote_headings,
 };
+pub use config::{Config, ProjectConfig, valid_login};
 pub use error::{Error, Result};
 pub use home::Home;
 pub use question::{Question, answer, ask, open_questions, questions};

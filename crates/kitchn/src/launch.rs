@@ -43,22 +43,30 @@ pub fn legacy_kr() -> PathBuf {
 }
 
 /// Environment every worker tab gets.
+/// PATH for tabs: this one, after the project's gh wrapper when it has one.
+fn kr_path() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    match crate::account::current_dir() {
+        Some(dir) => format!("{}:{path}", dir.display()),
+        None => path,
+    }
+}
+
 pub fn tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
     let mut env = vec![
         ("KR_TASK".to_owned(), task_id.to_owned()),
-        (
-            "KR_PATH".to_owned(),
-            std::env::var("PATH").unwrap_or_default(),
-        ),
+        ("KR_PATH".to_owned(), kr_path()),
         ("KR_HOME".to_owned(), home.root().display().to_string()),
     ];
-    if let Ok(prefix) = std::env::var("KR_BRANCH_PREFIX") {
-        env.push(("KR_BRANCH_PREFIX".into(), prefix));
+    if let Some(dir) = crate::account::current_dir() {
+        env.extend(crate::account::tab_env(&dir));
     }
-    // KR_LEAN_DEBUG=1: line tables instead of full debug info, the bulk of a dev
+
+    // lean debug (settings, or KR_LEAN_DEBUG=1): line tables instead of full debug info, the bulk of a dev
     // target/. Opt-in: a profile different from the main checkout's makes Cargo
     // rebuild every dependency, which undoes git-cow's warm start.
-    if cwd.join("Cargo.toml").is_file() && std::env::var_os("KR_LEAN_DEBUG").is_some() {
+    let lean = kitchn_core::Config::load(home).is_ok_and(|c| c.lean_debug);
+    if cwd.join("Cargo.toml").is_file() && lean {
         env.push(("CARGO_PROFILE_DEV_DEBUG".into(), "line-tables-only".into()));
         env.push(("CARGO_PROFILE_TEST_DEBUG".into(), "line-tables-only".into()));
     }

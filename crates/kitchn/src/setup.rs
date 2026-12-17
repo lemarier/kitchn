@@ -1,0 +1,487 @@
+//! `kitchn setup` and `kitchn config`: settings, a check of the tools kitchn
+//! needs, the standards, and kitchn's palette in Rex.
+
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{Agent, Config, Home, ProjectConfig, install_standards};
+
+use crate::repo::on_path;
+
+/// The palette script, built into the binary.
+const PALETTE_LUA: &str = include_str!("../../../skills/kitchn-rex/rex/kitchn.lua");
+/// Marks the block `kitchn setup` manages in Rex's init.lua.
+const BEGIN: &str = "-- >>> kitchn (managed by kitchn setup; edit outside this block)";
+const END: &str = "-- <<< kitchn";
+
+/// Asks on the terminal; an empty answer keeps `default`.
+fn ask(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    question: &str,
+    default: &str,
+) -> Result<String> {
+    write!(out, "{question} [{default}]: ")?;
+    out.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let answer = line.trim();
+    Ok(if answer.is_empty() {
+        default.to_owned()
+    } else {
+        answer.to_owned()
+    })
+}
+
+fn yes(input: &mut impl BufRead, out: &mut impl Write, question: &str) -> Result<bool> {
+    Ok(ask(input, out, question, "y/N")?
+        .to_ascii_lowercase()
+        .starts_with('y'))
+}
+
+/// The settings, asked one by one with the current values as defaults.
+fn ask_settings(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    current: &Config,
+) -> Result<Config> {
+    let mut c = current.clone();
+    c.owner = ask(
+        input,
+        out,
+        "Your name, as agents address you",
+        &current.owner,
+    )?;
+    let fresh = Config::for_name(&c.owner);
+    let prefix_default = if c.owner == current.owner {
+        current.branch_prefix.clone()
+    } else {
+        fresh.branch_prefix
+    };
+    c.branch_prefix = ask(input, out, "Branch prefix for new work", &prefix_default)?;
+    let agent = ask(
+        input,
+        out,
+        "Default agent (claude or codex)",
+        current.default_agent.as_str(),
+    )?;
+    c.default_agent = agent.parse::<Agent>().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let gb = ask(
+        input,
+        out,
+        "Warn below this many GB free",
+        &current.min_free_gb.to_string(),
+    )?;
+    c.min_free_gb = gb.parse().context("a whole number of GB")?;
+    Ok(c)
+}
+
+/// A tool kitchn uses, and whether it was found.
+#[derive(Debug, Clone)]
+pub struct Tool {
+    /// Its name.
+    pub name: &'static str,
+    /// Found (and, for gh, logged in).
+    pub found: bool,
+    /// kitchn cannot work without it.
+    pub needed: bool,
+    /// What kitchn uses it for.
+    pub what: &'static str,
+}
+
+impl Tool {
+    /// ✓ found, ✗ missing and needed, · missing and optional.
+    #[must_use]
+    pub const fn mark(&self) -> &'static str {
+        match (self.found, self.needed) {
+            (true, _) => "✓",
+            (false, true) => "✗",
+            (false, false) => "·",
+        }
+    }
+}
+
+/// The tools kitchn uses, checked now.
+pub fn tool_checks() -> Vec<Tool> {
+    let gh_auth = || {
+        Command::new("gh")
+            .args(["auth", "status"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let rex = kitchn_core::RexCli::from_env();
+    let env = |v: &str| std::env::var_os(v).is_some();
+    vec![
+        Tool {
+            name: "rex",
+            found: rex.bin().is_file() || on_path("rex"),
+            needed: true,
+            what: "runs the agents' tabs",
+        },
+        Tool {
+            name: "git",
+            found: on_path("git"),
+            needed: true,
+            what: "worktrees and branches",
+        },
+        Tool {
+            name: "gh",
+            found: on_path("gh") && gh_auth(),
+            needed: true,
+            what: "issues and PRs (logged in)",
+        },
+        Tool {
+            name: "claude",
+            found: on_path("claude") || env("KR_CLAUDE_BIN"),
+            needed: true,
+            what: "Claude Code",
+        },
+        Tool {
+            name: "codex",
+            found: on_path("codex") || env("KR_CODEX_BIN"),
+            needed: false,
+            what: "Codex, for inspections",
+        },
+        Tool {
+            name: "git-cow",
+            found: on_path("git-cow"),
+            needed: false,
+            what: "fast worktrees",
+        },
+    ]
+}
+
+/// One line per tool; false when a needed one is missing.
+fn print_tools(out: &mut impl Write, tools: &[Tool]) -> Result<bool> {
+    for t in tools {
+        let optional = if !t.found && !t.needed {
+            " (optional)"
+        } else {
+            ""
+        };
+        writeln!(out, "  {} {:<8} {}{optional}", t.mark(), t.name, t.what)?;
+    }
+    Ok(tools.iter().all(|t| t.found || !t.needed))
+}
+
+/// Rex's init.lua with kitchn's block set to load `palette` (added, or
+/// replaced in place); an older hand-written kitchn line is commented out.
+pub fn with_palette_block(init: &str, palette: &Path) -> String {
+    let block = format!(
+        "{BEGIN}\ndofile({:?})\n{END}\n",
+        palette.display().to_string()
+    );
+    if let (Some(a), Some(b)) = (init.find(BEGIN), init.find(END))
+        && a < b
+    {
+        let end = b + END.len();
+        let rest = init
+            .get(end..)
+            .unwrap_or_default()
+            .strip_prefix('\n')
+            .unwrap_or_else(|| init.get(end..).unwrap_or_default());
+        return format!("{}{block}{rest}", init.get(..a).unwrap_or_default());
+    }
+    let mut text: String = init
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("dofile(") && l.contains("kitchn-rex/rex/kitchn.lua") {
+                format!("-- (replaced by kitchn setup) {l}")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text + &block
+}
+
+fn rex_init() -> PathBuf {
+    std::env::var_os("HOME")
+        .map_or_else(PathBuf::new, PathBuf::from)
+        .join(".config/rex/init.lua")
+}
+
+/// Writes the palette script and, when `load`, kitchn's block in Rex's
+/// init.lua (backing up the old file). Returns what happened, for the user.
+fn install_palette(home: &Home, load: bool) -> Result<String> {
+    let palette = home.root().join("rex").join("kitchn.lua");
+    if let Some(dir) = palette.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&palette, PALETTE_LUA).with_context(|| format!("writing {}", palette.display()))?;
+    let init_path = rex_init();
+    let init = fs::read_to_string(&init_path).unwrap_or_default();
+    let updated = with_palette_block(&init, &palette);
+    if updated == init {
+        return Ok(format!("already loaded from {}", init_path.display()));
+    }
+    if !load {
+        return Ok("skipped".into());
+    }
+    if let Some(dir) = init_path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if !init.is_empty() {
+        fs::write(init_path.with_extension("lua.before-kitchn"), &init)
+            .context("backing up init.lua")?;
+    }
+    fs::write(&init_path, updated).with_context(|| format!("writing {}", init_path.display()))?;
+    Ok(format!(
+        "added to {} (reload Rex's config to see it)",
+        init_path.display()
+    ))
+}
+
+/// Whether Rex's init.lua already loads this palette.
+fn palette_loaded(home: &Home) -> bool {
+    let palette = home.root().join("rex").join("kitchn.lua");
+    let init = fs::read_to_string(rex_init()).unwrap_or_default();
+    with_palette_block(&init, &palette) == init
+}
+
+/// `kitchn setup`: a form on a terminal, questions otherwise; `--yes` keeps
+/// the current settings and loads the palette.
+pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
+    use std::io::IsTerminal;
+    let home = Home::from_env()?;
+    let current = Config::read(&home).with_context(|| {
+        format!(
+            "{} is broken; fix it (kitchn config edit) before setup",
+            Config::path(&home).display()
+        )
+    })?;
+    if let Some(p) = project {
+        return setup_project(&home, current, p);
+    }
+    let tools = tool_checks();
+    let (config, load_palette) = if assume_yes {
+        (current, true)
+    } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let form = crate::setup_tui::Form::new(
+            &current,
+            &tools,
+            home.root(),
+            palette_loaded(&home),
+            &crate::account::accounts(),
+            None,
+        );
+        let Some(done) = crate::setup_tui::run(form)? else {
+            println!("setup cancelled; nothing changed");
+            return Ok(());
+        };
+        done
+    } else {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut out = std::io::stdout();
+        let c = ask_settings(&mut input, &mut out, &current)?;
+        let load = yes(
+            &mut input,
+            &mut out,
+            &format!("Load kitchn's palette in Rex ({})?", rex_init().display()),
+        )?;
+        (c, load)
+    };
+    let mut out = std::io::stdout();
+    writeln!(out, "kitchn setup · {}", home.root().display())?;
+    let path = config.save(&home)?;
+    writeln!(out, "  settings  {} (kitchn config edit)", path.display())?;
+    let standards = install_standards(home.root())?;
+    writeln!(out, "  standards {}", standards.display())?;
+    writeln!(out, "  palette   {}", install_palette(&home, load_palette)?)?;
+    writeln!(out, "\nTools:")?;
+    if !print_tools(&mut out, &tools)? {
+        bail!("a required tool is missing (✗ above)");
+    }
+    writeln!(
+        out,
+        "\nReady. Per project (a GitHub account, a prefix): kitchn setup <project>"
+    )?;
+    Ok(())
+}
+
+/// What `chosen` changes from `global`, as a project's overrides.
+fn overrides(global: &Config, chosen: &Config) -> ProjectConfig {
+    let mut p = ProjectConfig::default();
+    if chosen.gh_user != global.gh_user {
+        p.gh_user.clone_from(&chosen.gh_user);
+    }
+    if chosen.branch_prefix != global.branch_prefix {
+        p.branch_prefix = Some(chosen.branch_prefix.clone());
+    }
+    if chosen.default_agent != global.default_agent {
+        p.default_agent = Some(chosen.default_agent);
+    }
+    p
+}
+
+/// `kitchn setup <project>`: that project's account, prefix and agent.
+fn setup_project(home: &Home, mut global: Config, project: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        bail!(
+            "kitchn setup {project} needs a terminal; or edit \"projects\" with kitchn config edit"
+        );
+    }
+    let merged = global.for_project(project);
+    let form = crate::setup_tui::Form::new(
+        &merged,
+        &[],
+        home.root(),
+        true,
+        &crate::account::accounts(),
+        Some(project),
+    );
+    let Some((chosen, _)) = crate::setup_tui::run(form)? else {
+        println!("setup cancelled; nothing changed");
+        return Ok(());
+    };
+    let p = overrides(&global, &chosen);
+    if p == ProjectConfig::default() {
+        global.projects.remove(project);
+    } else {
+        global.projects.insert(project.to_owned(), p);
+    }
+    let path = global.save(home)?;
+    let eff = global.for_project(project);
+    println!(
+        "{project}: GitHub {} · branches {}… · cooks with {}\nsaved in {}",
+        eff.gh_user.as_deref().unwrap_or("(gh's active account)"),
+        eff.branch_prefix,
+        eff.default_agent,
+        path.display()
+    );
+    if eff.gh_user.is_some() {
+        println!("New tabs use it; tabs already open keep the account they started with.");
+    }
+    Ok(())
+}
+
+/// The editor for the settings: `$VISUAL`, `$EDITOR`, VS Code, else the
+/// system's text editor.
+fn editor() -> Vec<String> {
+    for var in ["VISUAL", "EDITOR"] {
+        if let Ok(e) = std::env::var(var)
+            && !e.trim().is_empty()
+        {
+            return e.split_whitespace().map(str::to_owned).collect();
+        }
+    }
+    if on_path("code") {
+        return vec!["code".into(), "--wait".into()];
+    }
+    vec!["open".into(), "-t".into(), "-W".into()]
+}
+
+/// `kitchn config [edit]`.
+pub fn run_config(edit: bool) -> Result<()> {
+    let home = Home::from_env()?;
+    let path = Config::path(&home);
+    if !path.is_file() {
+        Config::read(&home)
+            .unwrap_or_else(|_| Config::from_git())
+            .save(&home)?;
+    }
+    if !edit {
+        println!("{}", fs::read_to_string(&path)?.trim_end());
+        println!("# {}", path.display());
+        return Ok(());
+    }
+    let cmd = editor();
+    let (program, args) = cmd.split_first().context("no editor")?;
+    let status = Command::new(program)
+        .args(args)
+        .arg(&path)
+        .status()
+        .with_context(|| format!("starting {program}"))?;
+    if !status.success() {
+        bail!("{program} exited with {status}");
+    }
+    Config::load(&home).with_context(|| {
+        format!(
+            "{} is not valid now; run kitchn config edit again",
+            path.display()
+        )
+    })?;
+    println!("saved {}", path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_keep_only_what_differs() {
+        let global = Config::for_name("Dana");
+        let mut chosen = global.clone();
+        assert_eq!(overrides(&global, &chosen), ProjectConfig::default());
+        chosen.gh_user = Some("work".into());
+        chosen.default_agent = Agent::Codex;
+        let p = overrides(&global, &chosen);
+        assert_eq!(
+            (p.gh_user.as_deref(), p.branch_prefix, p.default_agent),
+            (Some("work"), None, Some(Agent::Codex))
+        );
+    }
+
+    #[test]
+    fn palette_block_is_added_once_and_replaced_in_place() {
+        let p = Path::new("/h/.kitchn-rex/rex/kitchn.lua");
+        let first = with_palette_block("rex.theme = 'x'\n", p);
+        assert!(first.starts_with("rex.theme = 'x'\n\n-- >>> kitchn"));
+        assert_eq!(
+            with_palette_block(&first, p),
+            first,
+            "running setup twice changes nothing"
+        );
+        let moved = with_palette_block(&first, Path::new("/other/kitchn.lua"));
+        assert_eq!(moved.matches(BEGIN).count(), 1);
+        assert!(moved.contains("/other/kitchn.lua") && !moved.contains("/h/.kitchn-rex"));
+    }
+
+    #[test]
+    fn old_hand_written_line_is_commented_out() {
+        let init = "-- kitchn-rex: palette\ndofile(os.getenv(\"HOME\") .. \"/.claude/skills/kitchn-rex/rex/kitchn.lua\")\n";
+        let out = with_palette_block(init, Path::new("/k.lua"));
+        assert!(out.contains("-- (replaced by kitchn setup) dofile("));
+        assert!(out.ends_with("dofile(\"/k.lua\")\n-- <<< kitchn\n"));
+    }
+
+    #[test]
+    fn empty_init_gets_just_the_block() {
+        let out = with_palette_block("", Path::new("/k.lua"));
+        assert!(out.starts_with(BEGIN));
+    }
+
+    #[test]
+    fn settings_questions_keep_defaults_and_follow_a_new_name() {
+        let current = Config::for_name("Dana");
+        let mut out = Vec::new();
+        let kept = ask_settings(&mut "\n\n\n\n".as_bytes(), &mut out, &current)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(kept, current);
+        let changed = ask_settings(&mut "Lee\n\ncodex\n50\n".as_bytes(), &mut out, &current)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (
+                changed.owner.as_str(),
+                changed.branch_prefix.as_str(),
+                changed.default_agent,
+                changed.min_free_gb
+            ),
+            ("Lee", "lee/", Agent::Codex, 50)
+        );
+        assert!(ask_settings(&mut "Lee\n\nnobody\n".as_bytes(), &mut out, &current).is_err());
+    }
+}

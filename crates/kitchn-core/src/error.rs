@@ -19,6 +19,9 @@ pub enum Error {
     /// An agent name kitchn does not know.
     #[error("unknown agent {0:?}: use claude or codex")]
     UnknownAgent(String),
+    /// A setting kitchn cannot use.
+    #[error("invalid setting: {0}")]
+    Invalid(String),
     /// Neither `KR_HOME` nor `HOME` is set.
     #[error("no home directory: set KR_HOME or HOME")]
     NoHome,

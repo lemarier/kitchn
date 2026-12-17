@@ -249,6 +249,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
     let rex = RexCli::from_env();
     let id = TaskId::new(&args.id)?;
     let meta = home.load(&id)?;
+    crate::account::use_root(&home, &meta.root)?;
     if meta.role != Role::Cook {
         bail!("{id} is not a cook");
     }

@@ -159,10 +159,9 @@ fn du_kb(dir: &Path) -> u64 {
 }
 
 fn min_free_gb() -> u64 {
-    std::env::var("KR_MIN_FREE_GB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30)
+    Home::from_env()
+        .and_then(|h| kitchn_core::Config::load(&h))
+        .map_or(30, |c| c.min_free_gb)
 }
 
 /// Free space and each open cook's `target/`; `--log` appends to

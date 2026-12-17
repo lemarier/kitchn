@@ -24,10 +24,10 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
 - Stay within the issue's scope. If the issue is unclear or needs a decision,
   do not guess and do not ask in this terminal (nobody watches it): run
   `{{ kitchn }} ask "<one question, with the options you see>"`, then stop. The
-  repository's sous-chef answers, or asks David, and the answer is typed into
+  repository's sous-chef answers, or asks {{ owner }}, and the answer is typed into
   this terminal as "Answer from …".
 - Suggested next steps (push, pull request, follow-up issues) go in your
-  report, not in a question: the sous-chef brings them to David.
+  report, not in a question: the sous-chef brings them to {{ owner }}.
 - Run the repository's checks before you report.
 
 ## Commits

@@ -7,6 +7,11 @@ use kitchn_core::{Home, RexCli, TaskId, TaskMeta, answer, ask};
 
 use crate::util::now_utc;
 
+/// The owner's name, from the settings.
+fn owner(home: &Home) -> String {
+    kitchn_core::Config::load(home).map_or_else(|_| "the owner".into(), |c| c.owner)
+}
+
 /// One line: Rex types text as keys, and a newline would send it early.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -40,11 +45,12 @@ pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
     tell_sous(
         &meta,
         &format!(
-            "kitchn question from {} ({}), Q{}: {} | Answer it if your authority and the journal's decisions cover it, else ask David; then reply with: kitchn answer {} \"<answer>\"",
+            "kitchn question from {} ({}), Q{}: {} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {} \"<answer>\"",
             label(&meta),
             meta.id,
             q.n,
             q.text,
+            owner(&home),
             meta.id
         ),
     )?;
@@ -70,9 +76,9 @@ pub fn run_answer(id: &str, text: &str, by: &str) -> Result<()> {
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
     }
     let who = if by == "owner" {
-        "David"
+        owner(&home)
     } else {
-        "the sous-chef"
+        "the sous-chef".to_owned()
     };
     rex.send_line(&block, &format!("Answer from {who}: {text}"))?;
     let Some(answered) = answer(&home, &mut meta, &text, by, &now_utc())? else {
@@ -84,7 +90,8 @@ pub fn run_answer(id: &str, text: &str, by: &str) -> Result<()> {
         tell_sous(
             &meta,
             &format!(
-                "kitchn: David answered {} ({}) {}: {text}",
+                "kitchn: {} answered {} ({}) {}: {text}",
+                owner(&home),
                 label(&meta),
                 meta.id,
                 qs.join(", ")

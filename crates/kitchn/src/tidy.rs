@@ -7,7 +7,8 @@
 //!
 //! A finished cook's tab closes too, more carefully: a final report whose
 //! head is the worktree's head, quiet for ten minutes, and a screen that does
-//! not end on a question to the owner. Its last screen is saved first, the
+//! not end on a question still open: an unanswered `kitchn ask`, or a question
+//! in its last message while it has commits GitHub does not. Its last screen is saved first, the
 //! worktree stays, and `kitchn reopen` brings the conversation back.
 
 use std::fs;
@@ -92,6 +93,9 @@ pub fn asks_question(tail: &str) -> bool {
 }
 
 fn cook_verdict(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<Verdict> {
+    if meta.done.is_some() {
+        return Ok(Verdict::Close("marked done"));
+    }
     let report_path = output_path(home, meta);
     let report = fs::read_to_string(&report_path).unwrap_or_default();
     let Some(head) = report_head(&report) else {
@@ -120,11 +124,26 @@ fn cook_verdict(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<Verdict>
     let Some(block) = meta.block.as_ref() else {
         return Ok(Verdict::Keep("no pane".into()));
     };
-    if rex
-        .screen_tail(block, 40)?
-        .is_some_and(|t| asks_question(&t))
+    if kitchn_core::questions(home, &meta.id)
+        .iter()
+        .any(|q| q.answered_at.is_none())
     {
         return Ok(Verdict::Keep("it asked you something".into()));
+    }
+    // A question left in its terminal (the stop hook's last message, else
+    // the screen) matters only while it has work GitHub does not: once its
+    // commits are pushed, whatever it asked was settled elsewhere.
+    let asked = match crate::hook::last_turn(home, &meta.id) {
+        Some(turn) => turn.asks(),
+        None => rex
+            .screen_tail(block, 40)?
+            .is_some_and(|t| asks_question(&t)),
+    };
+    let unpushed = crate::push::preview(meta, String::new()).is_none_or(|p| !p.commits.is_empty());
+    if asked && unpushed {
+        return Ok(Verdict::Keep(
+            "it asked in its terminal and has commits GitHub does not".into(),
+        ));
     }
     Ok(Verdict::Close("finished and quiet"))
 }
@@ -397,6 +416,7 @@ mod tests {
             subject: None,
             created_at: None,
             released_at: None,
+            done: None,
             extra: std::collections::BTreeMap::new(),
         }
     }

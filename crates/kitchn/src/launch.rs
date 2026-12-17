@@ -140,7 +140,8 @@ pub struct Interactive<'a> {
 ///   reads them in an agent's tab (the board and feed say what is next), and
 ///   suggestions cost tokens;
 /// - hooks that log every command the agent launches and when it ends
-///   (`kitchn hook`), so kitchn knows what a task runs.
+///   (`kitchn hook`), so kitchn knows what a task runs, and one at the end
+///   of each turn, so kitchn knows it is idle and what it said last.
 #[must_use]
 pub fn claude_settings(kitchn: &str) -> String {
     let hook = |phase: &str| {
@@ -156,7 +157,11 @@ pub fn claude_settings(kitchn: &str) -> String {
         // The next-steps plugin draws a "next:" list and asks the model for it
         // after every turn: tokens spent on a list nobody reads in a tab.
         "enabledPlugins": { "next-steps@claude-community": false },
-        "hooks": { "PreToolUse": hook("pre"), "PostToolUse": hook("post") }
+        "hooks": {
+            "PreToolUse": hook("pre"),
+            "PostToolUse": hook("post"),
+            "Stop": hook("stop")
+        }
     })
     .to_string()
 }
@@ -183,6 +188,8 @@ pub fn codex_hook_args(kitchn: &str) -> Vec<String> {
         format!("hooks.PreToolUse={}", toml("pre")),
         "-c".to_owned(),
         format!("hooks.PostToolUse={}", toml("post")),
+        "-c".to_owned(),
+        format!("hooks.Stop={}", toml("stop")),
     ]
 }
 
@@ -372,7 +379,12 @@ mod tests {
             .and_then(|x| x.get("command"))
             .and_then(toml::Value::as_str);
         assert_eq!(cmd, Some(r#"'/k "it"/kitchn' hook pre"#));
-        assert_eq!(codex_hook_args("").len(), 5);
+        let args = codex_hook_args("");
+        assert_eq!(args.len(), 7);
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("hooks.Stop=") && a.contains("hook stop"))
+        );
     }
 
     #[test]

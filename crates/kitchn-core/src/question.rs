@@ -299,6 +299,7 @@ mod tests {
             subject: None,
             created_at: None,
             released_at: None,
+            done: None,
             extra: BTreeMap::new(),
         };
         home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));

@@ -126,6 +126,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         subject: Some(subject_id.clone()),
         created_at: Some(crate::util::now_utc()),
         released_at: None,
+        done: None,
         extra,
     };
     home.save(&meta)?;

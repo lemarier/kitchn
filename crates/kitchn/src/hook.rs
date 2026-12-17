@@ -1,7 +1,10 @@
-//! `kitchn hook pre|post`: Claude Code's Bash hooks in kitchn's tabs. They
-//! log every command the agent launches and when it ends, in
-//! `tasks/<id>/runs.jsonl`, so kitchn knows what a task is running without
-//! guessing from process names. A run with a start and no end is running.
+//! `kitchn hook pre|post|stop`: the agent's hooks in kitchn's tabs (Claude
+//! Code and Codex). pre and post log every command the agent launches and
+//! when it ends, in `tasks/<id>/runs.jsonl`, so kitchn knows what a task is
+//! running without guessing from process names: a run with a start and no end
+//! is running. stop saves the end of each turn and its last message in
+//! `tasks/<id>/turn.json`, so kitchn knows a worker is idle and what it said
+//! last without reading its screen.
 //!
 //! A hook must never get in the agent's way: it reads its input, appends one
 //! line, prints nothing and always succeeds.
@@ -21,6 +24,87 @@ struct HookInput {
     tool_use_id: String,
     #[serde(default)]
     tool_input: ToolInput,
+    /// Stop: the turn's last message, when the agent passes it.
+    #[serde(default)]
+    last_assistant_message: Option<String>,
+    /// Stop: Claude Code's transcript, to read the last message from.
+    #[serde(default)]
+    transcript_path: Option<String>,
+}
+
+/// The end of an agent's latest turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    /// When it ended.
+    pub at: String,
+    /// Its last message, cut to 4000 characters; empty when unknown.
+    #[serde(default)]
+    pub message: String,
+}
+
+impl Turn {
+    /// Whether the message ends by asking something: one of its last lines
+    /// ends with `?`.
+    #[must_use]
+    pub fn asks(&self) -> bool {
+        self.message
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(3)
+            .any(|l| l.ends_with('?'))
+    }
+}
+
+/// The text of the last assistant message in a Claude Code transcript (JSON
+/// lines), read from its end.
+fn last_message_in(transcript: &str) -> Option<String> {
+    transcript.lines().rev().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if v.get("type")?.as_str()? != "assistant" {
+            return None;
+        }
+        let text: Vec<&str> = v
+            .pointer("/message/content")?
+            .as_array()?
+            .iter()
+            .filter(|c| c.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|c| c.get("text")?.as_str())
+            .collect();
+        (!text.is_empty()).then(|| text.join("\n"))
+    })
+}
+
+/// The last 256 KiB of a file, where a transcript's last turn is.
+fn tail_of(path: &str) -> String {
+    use std::io::{Seek as _, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)));
+    let mut bytes = Vec::new();
+    let _ = f.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// When a task's agent last started or finished a command.
+#[must_use]
+pub fn last_run_at(home: &Home, id: &TaskId) -> Option<String> {
+    let path = home.task_dir(id).join("runs.jsonl");
+    tail_of(&path.to_string_lossy())
+        .lines()
+        .rev()
+        .find_map(|l| match serde_json::from_str::<RunEvent>(l).ok()? {
+            RunEvent::Start { at, .. } | RunEvent::End { at, .. } => Some(at),
+        })
+}
+
+/// A task's latest turn end, if its agent has a stop hook.
+#[must_use]
+pub fn last_turn(home: &Home, id: &TaskId) -> Option<Turn> {
+    serde_json::from_str(&fs::read_to_string(home.task_dir(id).join("turn.json")).ok()?).ok()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -151,6 +235,22 @@ pub fn run_hook(phase: &str) {
     };
     let Ok(id) = TaskId::new(&task) else { return };
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
+    if phase == "stop" {
+        let message = input
+            .last_assistant_message
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| last_message_in(&tail_of(input.transcript_path.as_deref()?)))
+            .unwrap_or_default();
+        let turn = Turn {
+            at: now_utc(),
+            message: message.chars().take(4000).collect(),
+        };
+        if let Ok(json) = serde_json::to_string(&turn) {
+            let _ = fs::write(home.task_dir(&id).join("turn.json"), json);
+        }
+        return;
+    }
     let Some(ev) = event(phase, &input, &now_utc()) else {
         return;
     };
@@ -167,6 +267,36 @@ pub fn run_hook(phase: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_transcript_gives_its_last_assistant_text() {
+        let t = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"first"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Should I push?"},{"type":"tool_use"}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":"ok"}}"#,
+            "\n",
+            "not json\n",
+        );
+        assert_eq!(last_message_in(t).as_deref(), Some("Should I push?"));
+        assert_eq!(last_message_in(""), None);
+        assert_eq!(
+            last_message_in(r#"{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn a_turn_asks_when_it_ends_on_a_question() {
+        let turn = |m: &str| Turn {
+            at: "t".into(),
+            message: m.into(),
+        };
+        assert!(turn("Done.\nShould I push the fix?\n").asks());
+        assert!(!turn("Why? Because.\nAll pushed.\nDone.\nNext.").asks());
+        assert!(!turn("").asks());
+    }
+
     fn input(_tool: &str, id: &str, command: &str, background: bool) -> HookInput {
         HookInput {
             tool_use_id: id.into(),
@@ -175,6 +305,7 @@ mod tests {
                 description: String::new(),
                 run_in_background: background,
             },
+            ..HookInput::default()
         }
     }
 

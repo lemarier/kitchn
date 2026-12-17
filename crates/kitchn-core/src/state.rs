@@ -156,6 +156,10 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
         });
     }
 
+    // Marked done by hand (`kitchn done`): the sous-chef judged it finished.
+    if meta.done.is_some() {
+        return Ok(TaskState::Done);
+    }
     // Interactive: settled when its final file exists and it stopped working.
     let final_file = if meta.role == Role::Gardener {
         dir.join("plan/outcome.md")
@@ -250,6 +254,7 @@ mod tests {
             subject: None,
             created_at: None,
             released_at: None,
+            done: None,
             extra: BTreeMap::new(),
         };
         home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));

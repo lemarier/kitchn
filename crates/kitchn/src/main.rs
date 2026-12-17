@@ -9,6 +9,7 @@ mod board_questions;
 mod briefs;
 mod ci;
 mod cook;
+mod done;
 mod fix;
 mod heartbeat;
 mod hook;
@@ -235,6 +236,13 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Mark a cook finished by hand: it counts as done and tidy closes its tab.
+    Done {
+        /// The task id.
+        task: String,
+        /// Why it is done.
+        why: String,
+    },
     /// The exact brief a task or a project's sous-chef was started with.
     Brief {
         /// A task id, or a project name for its sous-chef.
@@ -278,8 +286,8 @@ enum Command {
     /// that ended (post). Run by the agents, not by hand; always succeeds.
     #[command(hide = true)]
     Hook {
-        /// pre or post.
-        #[arg(value_parser = ["pre", "post"])]
+        /// pre, post or stop.
+        #[arg(value_parser = ["pre", "post", "stop"])]
         phase: String,
     },
     /// Open tasks and their state (the same table and JSON as `kr status`).
@@ -353,6 +361,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),
+        Command::Done { task, why } => done::run_done(&task, &why),
         Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
         Command::Ping { task, text, next } => {
             activity::run_ping(task.as_deref(), &text, next.as_deref())

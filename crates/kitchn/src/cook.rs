@@ -335,6 +335,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         subject: None,
         created_at: Some(now_utc()),
         released_at: None,
+        done: None,
         extra,
     })?;
     if let Ok(m) = home.load(&id) {

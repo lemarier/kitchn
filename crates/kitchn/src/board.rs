@@ -1468,6 +1468,7 @@ mod tests {
             subject: None,
             created_at: None,
             released_at: None,
+            done: None,
             extra: std::collections::BTreeMap::new(),
         }
     }

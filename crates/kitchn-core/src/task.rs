@@ -267,9 +267,21 @@ pub struct TaskMeta {
     /// When the task was released; a released task is closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_at: Option<String>,
+    /// Marked finished by hand (`kitchn done`): it counts as done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<MarkedDone>,
     /// Fields kitchn does not model, kept as they are.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A task marked finished by hand, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkedDone {
+    /// When (UTC, RFC 3339).
+    pub at: String,
+    /// Why it is done, in the marker's words.
+    pub why: String,
 }
 
 impl TaskMeta {
@@ -310,6 +322,29 @@ fn lenient_u64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hand_marked_done_reads_and_writes() {
+        let base = serde_json::json!({
+            "id": "eu-i1", "role": "cook", "repo": "x/eu", "root": "/r", "agent": "claude"
+        });
+        let plain: TaskMeta =
+            serde_json::from_value(base.clone()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(plain.done, None);
+        let mut marked = base.clone();
+        marked["done"] = serde_json::json!({ "at": "t", "why": "pushed to PR #113" });
+        let m: TaskMeta = serde_json::from_value(marked).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            m.done.as_ref().map(|d| d.why.as_str()),
+            Some("pushed to PR #113")
+        );
+        assert!(!m.extra.contains_key("done"));
+        let back = serde_json::to_value(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back["done"]["at"], "t");
+        let mut bad = base;
+        bad["done"] = serde_json::json!("yes");
+        assert!(serde_json::from_value::<TaskMeta>(bad).is_err());
+    }
 
     #[test]
     fn task_id_accepts_kr_ids() {

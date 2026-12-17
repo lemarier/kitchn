@@ -286,6 +286,85 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
     }
 }
 
+/// Minutes a worker may sit idle after its turn before its sous-chef looks.
+const IDLE_MINUTES: i64 = 5;
+
+/// How long a worker has been idle: its last turn ended `turn_at` and it ran
+/// nothing after (`last_run_at`). None when it ran something since.
+fn idle_for(turn_at: &str, last_run_at: Option<&str>, now: &str) -> Option<i64> {
+    if last_run_at.is_some_and(|run| run > turn_at) {
+        return None;
+    }
+    crate::board_questions::minutes_between(turn_at, now)
+}
+
+/// What the sous-chef is told about an idle cook.
+fn idle_message(meta: &TaskMeta, minutes: i64, said: &str, unpushed: Option<usize>) -> String {
+    let label = crate::ask::label(meta);
+    let id = &meta.id;
+    let said =
+        crate::board_detail::clip(&said.split_whitespace().collect::<Vec<_>>().join(" "), 400);
+    let work = match (unpushed, meta.pr) {
+        (Some(0), Some(pr)) => format!("Everything is pushed to PR #{pr}."),
+        (Some(0), None) => "Nothing to push, and no pull request.".to_owned(),
+        (Some(n), Some(pr)) => format!("{n} commits not on PR #{pr} yet."),
+        (Some(n), None) => format!("{n} commits not pushed, no pull request."),
+        (None, _) => "Its branch could not be read.".to_owned(),
+    };
+    format!(
+        "kitchn heartbeat: {label} ({id}) has been idle {minutes} min since its last turn. It said: \"{said}\" {work} If its work is finished, mark it done with kitchn done {id} \"<why>\" and kitchn tidy closes its tab. If it waits on something, give the order with kitchn tell or bring it to the owner with kitchn ask."
+    )
+}
+
+/// Cooks idle past [`IDLE_MINUTES`] since their last turn (from the stop
+/// hook), with no open question: their sous-chef is told once per turn.
+fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
+    let now = now_utc();
+    for meta in open.iter().filter(|m| {
+        m.role == Role::Cook
+            && m.block.is_some()
+            && m.done.is_none()
+            && m.extra_str("closed_at").is_none()
+    }) {
+        let Some(turn) = crate::hook::last_turn(home, &meta.id) else {
+            continue;
+        };
+        if meta.extra_str("idle_told").as_deref() == Some(turn.at.as_str())
+            || kitchn_core::questions(home, &meta.id)
+                .iter()
+                .any(|q| q.answered_at.is_none())
+        {
+            continue;
+        }
+        let last_run = crate::hook::last_run_at(home, &meta.id);
+        let Some(minutes) =
+            idle_for(&turn.at, last_run.as_deref(), &now).filter(|m| *m >= IDLE_MINUTES)
+        else {
+            continue;
+        };
+        let unpushed = crate::push::preview(meta, String::new()).map(|p| p.commits.len());
+        let text = idle_message(meta, minutes, &turn.message, unpushed);
+        if !confirm {
+            println!("would tell the sous-chef: {text}");
+            continue;
+        }
+        if crate::sous::tell(&meta.root, &text).is_ok() {
+            if let Ok(mut fresh) = home.load(&meta.id) {
+                fresh
+                    .extra
+                    .insert("idle_told".into(), turn.at.clone().into());
+                let _ = home.save(&fresh);
+            }
+            crate::activity::note(
+                home,
+                meta,
+                kitchn_core::ActivityKind::Guard,
+                &format!("idle {minutes} min after its turn: sous-chef told"),
+            );
+        }
+    }
+}
+
 pub fn run_heartbeat(confirm: bool) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
@@ -299,6 +378,8 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
     // Read again: PRs found above count for the CI watch.
     let (open, _) = home.open_tasks()?;
     crate::ci::watch(&home, &open, confirm);
+    let (open, _) = home.open_tasks()?;
+    check_idle(&home, &open, confirm);
     let (open, _) = home.open_tasks()?;
     for meta in open
         .iter()
@@ -348,6 +429,40 @@ mod tests {
             Some("2026-12-17T10:05:00Z"),
             now
         ));
+    }
+
+    #[test]
+    fn idle_counts_from_the_turn_unless_it_ran_something_since() {
+        let now = "2026-12-17T12:10:00Z";
+        assert_eq!(idle_for("2026-12-17T12:00:00Z", None, now), Some(10));
+        assert_eq!(
+            idle_for("2026-12-17T12:00:00Z", Some("2026-12-17T11:59:00Z"), now),
+            Some(10)
+        );
+        assert_eq!(
+            idle_for("2026-12-17T12:00:00Z", Some("2026-12-17T12:01:00Z"), now),
+            None
+        );
+        assert_eq!(idle_for("garbage", None, now), None);
+    }
+
+    #[test]
+    fn the_idle_message_says_what_is_left_to_push() {
+        let mut m: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "eu-i105", "role": "cook", "repo": "x/eu", "root": "/r", "agent": "claude"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        m.issue = Some(105);
+        m.pr = Some(113);
+        let text = idle_message(&m, 7, "Should I push\n the fix?", Some(0));
+        assert!(
+            text.contains("cook #105 (eu-i105) has been idle 7 min"),
+            "{text}"
+        );
+        assert!(text.contains("\"Should I push the fix?\""));
+        assert!(text.contains("Everything is pushed to PR #113."));
+        assert!(idle_message(&m, 7, "", Some(2)).contains("2 commits not on PR #113 yet."));
+        assert!(idle_message(&m, 7, "", None).contains("could not be read"));
     }
 
     #[test]

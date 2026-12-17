@@ -32,4 +32,4 @@ pub use question::{
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
 pub use state::{COOK_REPORT, PLAN_DIR, TaskState, collect, output_path, state_of};
-pub use task::{Agent, BlockId, Role, TaskId, TaskMeta};
+pub use task::{Agent, BlockId, MarkedDone, Role, TaskId, TaskMeta};

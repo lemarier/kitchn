@@ -255,7 +255,9 @@ pub fn clean(confirm: bool) -> Result<()> {
                 s @ (TaskState::Working | TaskState::Blocked(_)) => {
                     Some(format!("{} is {s}", m.id))
                 }
-                TaskState::Done | TaskState::Failed => None,
+                TaskState::Done | TaskState::Failed => m
+                    .extra_str("protected_at")
+                    .map(|_| format!("{} is protected", m.id)),
             },
             _ => None,
         };
@@ -292,6 +294,30 @@ pub fn clean(confirm: bool) -> Result<()> {
     Ok(())
 }
 
+/// `kitchn protect`: keeps a task's worktree (and its build output) from
+/// dishwash and clean until the owner decides on it; `--off` lifts that.
+pub fn protect(off: bool, ids: &[String]) -> Result<()> {
+    protect_in(&Home::from_env()?, off, ids)
+}
+
+fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
+    for raw in ids {
+        let id = TaskId::new(raw)?;
+        let mut m = home.load(&id)?;
+        if off {
+            m.extra.remove("protected_at");
+            println!("unprotected {id}");
+        } else {
+            if m.extra_str("protected_at").is_none() {
+                m.extra.insert("protected_at".into(), now_utc().into());
+            }
+            println!("protected   {id}");
+        }
+        home.save(&m)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +346,53 @@ mod tests {
         let p = tmp.path().join("i.md");
         fs::write(&p, "VERDICT :   sound\n").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(verdict(&p).as_deref(), Some("sound"));
+    }
+
+    #[test]
+    fn protect_marks_and_unmarks_and_rejects_unknown_tasks() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        let meta = kitchn_core::TaskMeta {
+            id: id.clone(),
+            role: Role::Cook,
+            repo: "o/r".into(),
+            root: PathBuf::from("/r"),
+            worktree: None,
+            agent: kitchn_core::Agent::Claude,
+            window: None,
+            block: None,
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            extra: BTreeMap::new(),
+        };
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let ids = vec!["r-i1".to_owned()];
+        protect_in(&home, false, &ids).unwrap_or_else(|e| unreachable!("{e}"));
+        let first = home
+            .load(&id)
+            .ok()
+            .and_then(|m| m.extra_str("protected_at"));
+        assert!(first.is_some());
+        protect_in(&home, false, &ids).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            home.load(&id)
+                .ok()
+                .and_then(|m| m.extra_str("protected_at")),
+            first,
+            "protecting twice keeps the first time"
+        );
+        protect_in(&home, true, &ids).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            home.load(&id)
+                .ok()
+                .and_then(|m| m.extra_str("protected_at"))
+                .is_none()
+        );
+        assert!(protect_in(&home, false, &["nope".to_owned()]).is_err());
     }
 }

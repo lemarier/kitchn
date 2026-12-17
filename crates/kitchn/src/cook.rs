@@ -312,6 +312,8 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
 
     let mut extra = BTreeMap::new();
     extra.insert("base".into(), base.into());
+    // Kept from dishwash and clean until the owner decides on it.
+    extra.insert("protected_at".into(), now_utc().into());
     if let Some(s) = &stack {
         extra.insert(
             "stack_on".into(),

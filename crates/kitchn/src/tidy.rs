@@ -9,7 +9,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use anyhow::Result;
-use kitchn_core::{Home, Rex, RexCli, Role, TaskMeta, TaskState, collect, output_path, state_of};
+use kitchn_core::{
+    Home, Rex, RexCli, Role, TaskId, TaskMeta, TaskState, collect, output_path, state_of,
+};
 
 use crate::util::{now_utc, say};
 
@@ -24,6 +26,20 @@ pub enum Verdict {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Whether a later inspection of the same subject exists (`…-inspect-<n+1>`).
+fn later_round(home: &Home, meta: &TaskMeta) -> bool {
+    let id = meta.id.as_str();
+    let Some((stem, n)) = id.rsplit_once("-inspect-") else {
+        return false;
+    };
+    let Ok(n) = n.parse::<u32>() else {
+        return false;
+    };
+    n.checked_add(1)
+        .and_then(|next| TaskId::new(&format!("{stem}-inspect-{next}")).ok())
+        .is_some_and(|next| home.task_dir(&next).join("meta.json").is_file())
 }
 
 /// Whether an inspection's pane may close.
@@ -49,21 +65,24 @@ pub fn judge(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<Verdict> {
     };
     let requester = collect(home, &requester)?;
     let report = output_path(home, &requester);
-    let final_report = fs::read_to_string(&report).is_ok_and(|t| {
-        !t.trim().is_empty()
-            && !t
-                .lines()
-                .any(|l| l.trim_start().starts_with("Outcome:") && l.contains("draft"))
-    });
+    let text = fs::read_to_string(&report).unwrap_or_default();
+    let draft = text
+        .lines()
+        .any(|l| l.trim_start().starts_with("Outcome:") && l.contains("draft"));
     let after = match (modified(&report), modified(&output_path(home, meta))) {
         (Some(r), Some(i)) => r > i,
         _ => false,
     };
-    if final_report && after {
-        Ok(Verdict::Close("its cook reported after it"))
-    } else {
-        Ok(Verdict::Keep(format!("{by} has not reported after it")))
+    if !text.trim().is_empty() && after && !draft {
+        return Ok(Verdict::Close("its cook reported after it"));
     }
+    // A cook that updated its report and asked for another round has used this one.
+    if after && later_round(home, meta) {
+        return Ok(Verdict::Close(
+            "its cook acted on it and asked for another round",
+        ));
+    }
+    Ok(Verdict::Keep(format!("{by} has not reported after it")))
 }
 
 /// `kitchn tidy`: shows what would close; `--confirm` closes it.
@@ -72,7 +91,10 @@ pub fn run(confirm: bool) -> Result<()> {
     let rex = RexCli::from_env();
     let (tasks, _) = home.open_tasks()?;
     let mut closed = 0_u32;
-    for meta in tasks.iter().filter(|m| m.role == Role::Inspector) {
+    let live = tasks
+        .iter()
+        .filter(|m| m.role == Role::Inspector && m.extra_str("closed_at").is_none());
+    for meta in live {
         let verdict = judge(&home, &rex, meta)?;
         let Verdict::Close(why) = verdict else {
             if let Verdict::Keep(why) = verdict {
@@ -112,7 +134,7 @@ pub fn run(confirm: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kitchn_core::{Agent, ProgramStatus, TaskId};
+    use kitchn_core::{Agent, ProgramStatus};
     use std::path::PathBuf;
 
     struct Gone;
@@ -209,5 +231,26 @@ mod tests {
         let mut m = meta("r-i1-inspect-1", Role::Inspector);
         m.extra.insert("closed_at".into(), "x".into());
         assert!(matches!(judge(&home, &Gone, &m), Ok(Verdict::Keep(_))));
+    }
+
+    #[test]
+    fn earlier_round_closes_once_the_cook_moved_on() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut cook = meta("r-i1", Role::Cook);
+        cook.block = None;
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut first = meta("r-i1-inspect-1", Role::Inspector);
+        first.extra.insert("requested_by".into(), "r-i1".into());
+        finished(&home, &first, "Verdict: revise\n");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(output_path(&home, &cook), "Outcome: draft\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // Draft after round 1 but no round 2 yet: the cook may still be reading it.
+        assert!(matches!(judge(&home, &Gone, &first), Ok(Verdict::Keep(_))));
+        let mut second = meta("r-i1-inspect-2", Role::Inspector);
+        second.extra.insert("requested_by".into(), "r-i1".into());
+        home.save(&second).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(judge(&home, &Gone, &first), Ok(Verdict::Close(_))));
     }
 }

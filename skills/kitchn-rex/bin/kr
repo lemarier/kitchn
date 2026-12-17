@@ -490,7 +490,7 @@ EOF
     --arg branch "$branch" --arg base "$base" --arg wt "$wt" --arg agent "$agent" --arg win "$win" --arg block "$block" \
     --arg si "$stack_issue" --arg sb "$stack_branch" \
     '{id:$id, role:"cook", repo:$repo, root:$root, issue:($issue|tonumber), branch:$branch, base:$base,
-      worktree:$wt, agent:$agent, window:$win, block:$block}
+      worktree:$wt, agent:$agent, window:$win, block:$block, protected_at:(now | todate)}
       + (if $sb != "" then {stack_on: {issue: ($si|tonumber), branch: $sb}} else {} end)')"
   printf '%s\t%s\t%s\n' "$id" "$block" "$wt"
   next_touch "$ROOT"
@@ -1350,6 +1350,8 @@ cmd_dishwash() {
   for id in $ids; do
     s=$(state_of "$id"); wt=$(meta "$id" worktree); role=$(meta "$id" role); why=""
     case "$s" in done|failed) ;; *) why="worker is $s" ;; esac
+    [ -z "$why" ] && [ -n "$(meta "$id" protected_at)" ] &&
+      why="protected until you decide on it (kitchn protect --off $id)"
     shared=""
     for other in $(open_tasks); do
       [ "$other" != "$id" ] && [ "$(meta "$other" worktree)" = "$wt" ] && shared="$other"
@@ -1620,6 +1622,7 @@ cmd_clean() {
     if [ -n "$id" ] && [ -z "$(meta "$id" released_at)" ]; then
       st=$(state_of "$id")
       case "$st" in done|failed) ;; *) why="$id is $st" ;; esac
+      [ -z "$why" ] && [ -n "$(meta "$id" protected_at)" ] && why="$id is protected"
     fi
     kb=$(du -sk "$wt/target" 2>/dev/null | cut -f1) || true; kb=${kb:-0}
     if [ -n "$why" ]; then

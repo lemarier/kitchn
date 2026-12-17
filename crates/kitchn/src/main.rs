@@ -61,6 +61,16 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Keep tasks' worktrees from dishwash and clean until you decide on them
+    /// (new cooks start protected).
+    Protect {
+        /// Lift the protection.
+        #[arg(long)]
+        off: bool,
+        /// The tasks.
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -106,6 +116,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board => board::run(),
+        Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Inspect {
             agent,

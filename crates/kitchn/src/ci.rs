@@ -373,12 +373,8 @@ fn local_head(worktree: &Path) -> Option<String> {
 /// The code host of a task, with its project's `gh` account.
 #[must_use]
 pub fn host_for(home: &Home, meta: &TaskMeta) -> crate::code_host::CodeHost {
-    let project = meta
-        .root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let gh = crate::account::wrapper_dir(home, project)
+    let project = crate::workspace::project_of(home, &meta.root);
+    let gh = crate::account::wrapper_dir(home, &project)
         .ok()
         .flatten()
         .map_or_else(|| PathBuf::from("gh"), |d| d.join("gh"));

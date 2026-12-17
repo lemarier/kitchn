@@ -116,12 +116,9 @@ pub fn current_dir() -> Option<PathBuf> {
     GH.get().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-/// [`use_project`] for the checkout at `root` (its folder name).
+/// [`use_project`] for the checkout at `root` (its project).
 pub fn use_root(home: &Home, root: &Path) -> Result<()> {
-    match root.file_name().and_then(|n| n.to_str()) {
-        Some(name) => use_project(home, name),
-        None => Ok(()),
-    }
+    use_project(home, &crate::workspace::project_of(home, root))
 }
 
 /// From now on this process's `gh` calls use `project`'s account.

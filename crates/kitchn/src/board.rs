@@ -28,12 +28,10 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// The board's title when it shows every project.
 const ALL_PROJECTS: &str = "all projects";
 
-/// The project a board shows: a checkout's folder name (`eu-fstp`), or all.
-fn project_of(m: &TaskMeta) -> &str {
-    m.root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
+/// The project a board shows: a checkout's folder name (`eu-fstp`), its
+/// workspace's (see [`crate::workspace`]), or all.
+fn project_of(m: &TaskMeta) -> String {
+    crate::workspace::project_of_root(&m.root)
 }
 
 /// Whether a task belongs on a board for `project` (`None`: every project).
@@ -45,7 +43,7 @@ fn on_board(project: Option<&str>, m: &TaskMeta) -> bool {
 fn known_projects(home: &Home) -> Vec<String> {
     let mut names: Vec<String> = home
         .open_tasks()
-        .map(|(open, _)| open.iter().map(|m| project_of(m).to_owned()).collect())
+        .map(|(open, _)| open.iter().map(project_of).collect())
         .unwrap_or_default();
     if let Ok(dirs) = fs::read_dir(home.root().join("sous")) {
         names.extend(
@@ -534,6 +532,8 @@ struct App {
     /// The search, and whether it is being typed.
     query: String,
     searching: bool,
+    /// This board's project is a workspace: a new cook names its repository.
+    workspace: bool,
     /// The new cook being typed (`n`), when the line is open.
     new_cook: Option<String>,
     /// A cook being started: its outcome, when it comes.
@@ -590,6 +590,12 @@ impl App {
             filter: Filter::Cooking,
             query: String::new(),
             searching: false,
+            workspace: project.as_deref().is_some_and(|p| {
+                Home::from_env()
+                    .ok()
+                    .and_then(|h| crate::sous::Sous::new(&h, p).meta())
+                    .is_some_and(|m| m.repo.starts_with(crate::workspace::PREFIX))
+            }),
             new_cook: None,
             cook_rx: None,
             setup: None,
@@ -734,7 +740,14 @@ impl App {
         if let Some(draft) = &self.new_cook {
             let mut spans = vec![Span::from("new cook › ").bold().fg(Color::Cyan)];
             if draft.is_empty() {
-                spans.push(Span::from("an issue number, or what to do in words").dim());
+                spans.push(
+                    Span::from(if self.workspace {
+                        "<repo>: an issue number, or what to do in words"
+                    } else {
+                        "an issue number, or what to do in words"
+                    })
+                    .dim(),
+                );
             } else {
                 spans.push(Span::from(draft.clone()));
             }
@@ -1093,7 +1106,14 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
 /// The Setup tab's form: this project's overrides, or the global settings.
 /// Where a project is hosted, when it is not GitHub (from its sous-chef's record).
 fn not_github(home: &Home, project: &str) -> Option<String> {
-    let repo = crate::sous::Sous::new(home, project).meta()?.repo;
+    let meta = crate::sous::Sous::new(home, project).meta()?;
+    if meta.repo.starts_with(crate::workspace::PREFIX) {
+        return Some(format!(
+            "a workspace of {} repositories, each with its own code host",
+            crate::workspace::members(&meta.root).len()
+        ));
+    }
+    let repo = meta.repo;
     match crate::code_host::CodeHost::from_repo(&repo, "gh".into()) {
         crate::code_host::CodeHost::GitHub { .. } => None,
         other => Some(other.describe()),

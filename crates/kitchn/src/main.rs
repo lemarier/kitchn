@@ -31,6 +31,7 @@ mod status;
 mod tidy;
 mod util;
 mod watch;
+mod workspace;
 
 use std::process::ExitCode;
 
@@ -57,9 +58,12 @@ enum Command {
     /// Start a cook for an issue or a written task: a worktree on a new branch, and the agent
     /// in a tab with its brief.
     Cook {
-        /// A folder inside the repository.
+        /// A folder inside the repository, or a workspace folder.
         #[arg(short = 'C', default_value = ".")]
         dir: std::path::PathBuf,
+        /// In a workspace: the repository to work in (else "<repo>: <task>").
+        #[arg(long)]
+        repo: Option<String>,
         /// claude or codex (default: the cook station in kitchn's settings).
         #[arg(long)]
         agent: Option<kitchn_core::Agent>,
@@ -447,25 +451,36 @@ fn run(cli: Cli) -> Result<()> {
             model,
         }),
         Command::Boot { dir } => boot::run_boot(&dir),
-        Command::Cook {
-            dir,
-            agent,
-            model,
-            base,
-            from,
-            what,
-        } => cook::run_cook(&cook::CookArgs {
-            dir: &dir,
-            order: cook::Order::from_cli(what, from.as_deref())?,
-            agent,
-            model,
-            base,
-        }),
+        cmd @ Command::Cook { .. } => run_cook(cmd),
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
     }
+}
+
+/// `kitchn cook`, in a repository or a workspace.
+fn run_cook(cmd: Command) -> Result<()> {
+    let Command::Cook {
+        dir,
+        repo,
+        agent,
+        model,
+        base,
+        from,
+        what,
+    } = cmd
+    else {
+        anyhow::bail!("not a cook command");
+    };
+    let (dir, order) = cook::Order::in_dir(&dir, repo.as_deref(), what, from.as_deref())?;
+    cook::run_cook(&cook::CookArgs {
+        dir: &dir,
+        order,
+        agent,
+        model,
+        base,
+    })
 }
 
 fn main() -> ExitCode {

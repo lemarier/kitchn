@@ -44,12 +44,7 @@ fn place_for(rex: &RexCli, subject: &TaskMeta) -> Result<Place> {
             ratio: 40,
         });
     }
-    let name = subject
-        .root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("kitchn");
-    repo_place(rex, name)
+    repo_place(rex, &crate::workspace::project_of_root(&subject.root))
 }
 
 /// `kitchn inspect`.

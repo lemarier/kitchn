@@ -176,7 +176,10 @@ impl CodeHost {
     /// The code host a task's `repo` names (see the module docs).
     #[must_use]
     pub fn from_repo(repo: &str, gh: PathBuf) -> Self {
-        if let Some(name) = repo.strip_prefix("local/") {
+        if let Some(name) = repo
+            .strip_prefix("local/")
+            .or_else(|| repo.strip_prefix(crate::workspace::PREFIX))
+        {
             return Self::Local {
                 name: name.to_owned(),
             };

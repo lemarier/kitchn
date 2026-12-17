@@ -330,12 +330,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         resume.push(text.to_owned());
     }
     let resume = crate::launch::agent_args(meta.agent, resume);
-    let name = meta
-        .root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("kitchn")
-        .to_owned();
+    let name = crate::workspace::project_of_root(&meta.root);
     let title = meta
         .issue
         .map_or_else(|| format!("cook {id}"), |n| format!("cook #{n}"));

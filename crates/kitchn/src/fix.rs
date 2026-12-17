@@ -195,12 +195,7 @@ fn relaunch(
     if let Some(b) = &meta.block {
         rex.close_block(b)?;
     }
-    let name = meta
-        .root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("kitchn")
-        .to_owned();
+    let name = crate::workspace::project_of_root(&meta.root);
     let issue = meta.issue.unwrap_or_default();
     let pane = Interactive {
         title: format!("fix #{issue} (round {round})"),

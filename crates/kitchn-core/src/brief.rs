@@ -168,6 +168,9 @@ pub struct SousBrief {
     pub host: String,
     /// Skills the agent uses for this repository.
     pub skills: Vec<String>,
+    /// A workspace's repositories, one line each (`name · where it is hosted`);
+    /// empty for a single repository.
+    pub members: Vec<String>,
 }
 
 /// Findings from another task, for a fix round.
@@ -360,6 +363,10 @@ mod tests {
     }
 
     fn sous(host: &str, skills: &[&str]) -> String {
+        sous_in(host, skills, &[])
+    }
+
+    fn sous_in(host: &str, skills: &[&str], members: &[&str]) -> String {
         Briefs::new()
             .and_then(|b| {
                 b.render(
@@ -376,6 +383,7 @@ mod tests {
                         standards: vec!["planning.md".into()],
                         host: host.into(),
                         skills: skills.iter().map(|s| (*s).to_owned()).collect(),
+                        members: members.iter().map(|s| (*s).to_owned()).collect(),
                     },
                 )
             })
@@ -391,6 +399,28 @@ mod tests {
             text.contains("Use these skills for this repository's work: `standards-drafting`.")
         );
         assert!(!text.contains("next -C"), "kitchn next is GitHub only");
+    }
+
+    #[test]
+    fn a_workspace_sous_brief_lists_its_repositories() {
+        let text = sous_in(
+            "azure",
+            &["audit"],
+            &[
+                "shop-api · Azure DevOps acme/Shop/shop-api · az",
+                "shop-web · Azure DevOps acme/Shop/shop-web · az",
+            ],
+        );
+        assert!(text.contains("## This workspace"));
+        assert!(text.contains("A workspace of 2 repositories in /r/eu"));
+        assert!(text.contains("--repo <name>"));
+        assert!(text.contains("- shop-web · Azure DevOps acme/Shop/shop-web · az"));
+        assert!(
+            text.contains("Hosted on Azure DevOps: work items"),
+            "no slug for a workspace"
+        );
+        assert!(text.contains("this workspace's work: `audit`"));
+        assert!(!text.contains("## This repository"));
     }
 
     #[test]

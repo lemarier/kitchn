@@ -85,7 +85,7 @@ impl<'a> Sous<'a> {
             .and_then(|t| serde_json::from_str(&t).ok())
     }
 
-    fn save(&self, meta: &SousMeta) -> Result<()> {
+    pub(crate) fn save(&self, meta: &SousMeta) -> Result<()> {
         let dir = self.dir();
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let tmp = dir.join("meta.json.tmp");
@@ -149,11 +149,28 @@ fn alive(rex: &RexCli, block: Option<&BlockId>) -> bool {
 /// The project behind a folder: its checkout, name, and GitHub name (from the
 /// sous-chef's record when there is one, to spare a `gh` call).
 fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
+    // A workspace folder, or a checkout inside a booted one: the workspace.
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !crate::workspace::members(&dir).is_empty() {
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("the workspace has no folder name")?
+            .to_owned();
+        crate::account::use_project(home, &name)?;
+        let slug = format!("{}{name}", crate::workspace::PREFIX);
+        return Ok((dir, name, slug));
+    }
     let root = PathBuf::from(
-        run("git", &["rev-parse", "--show-toplevel"], Some(dir))
-            .with_context(|| format!("not a git checkout: {}", dir.display()))?
+        run("git", &["rev-parse", "--show-toplevel"], Some(&dir))
+            .with_context(|| format!("not a git checkout or a folder of them: {}", dir.display()))?
             .trim(),
     );
+    if let Some(ws) = crate::workspace::holding(home, &root)
+        && let Some(parent) = root.parent()
+    {
+        return project(home, parent).map(|(r, _, s)| (r, ws, s));
+    }
     let name = root
         .file_name()
         .and_then(|n| n.to_str())
@@ -171,8 +188,36 @@ fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
     Ok((root, name, slug))
 }
 
+/// The code host all of a workspace's repositories share, else "mixed".
+fn one_kind(members: &[(String, crate::code_host::CodeHost)]) -> String {
+    let mut kinds: Vec<&str> = members.iter().map(|(_, h)| h.kind()).collect();
+    kinds.dedup();
+    match kinds.as_slice() {
+        [one] => (*one).to_owned(),
+        _ => "mixed".to_owned(),
+    }
+}
+
+/// A workspace's repositories and where each is hosted; empty for a repository.
+fn workspace_members(root: &Path, slug: &str) -> Vec<(String, crate::code_host::CodeHost)> {
+    if !slug.starts_with(crate::workspace::PREFIX) {
+        return Vec::new();
+    }
+    crate::workspace::members(root)
+        .into_iter()
+        .filter_map(|m| {
+            let name = m.file_name()?.to_str()?.to_owned();
+            Some((
+                name,
+                crate::code_host::CodeHost::detect(&m, crate::account::gh_program()),
+            ))
+        })
+        .collect()
+}
+
 fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String> {
     let standards_dir = install_standards(home.root())?;
+    let members = workspace_members(root, slug);
     Ok(Briefs::new()?.render(
         "sous.md",
         &SousBrief {
@@ -188,12 +233,20 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
                 .into_iter()
                 .map(String::from)
                 .collect(),
-            host: crate::code_host::CodeHost::from_repo(slug, crate::account::gh_program())
-                .kind()
-                .to_owned(),
+            host: if members.is_empty() {
+                crate::code_host::CodeHost::from_repo(slug, crate::account::gh_program())
+                    .kind()
+                    .to_owned()
+            } else {
+                one_kind(&members)
+            },
             skills: kitchn_core::Config::load(home)
                 .map(|c| c.for_project(&sous.name).skills)
                 .unwrap_or_default(),
+            members: members
+                .iter()
+                .map(|(name, host)| format!("{name} · {}", host.describe()))
+                .collect(),
         },
     )?)
 }

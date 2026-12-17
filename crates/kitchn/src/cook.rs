@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
@@ -78,6 +78,35 @@ impl Order {
             None => what.unwrap_or_default(),
         };
         Self::parse(&what)
+    }
+
+    /// [`Self::from_cli`] run from `dir`: in a workspace, the repository
+    /// comes from `--repo` or a `<repo>: ` prefix, and its checkout is the
+    /// folder to cook in.
+    ///
+    /// # Errors
+    /// As [`Self::from_cli`] and [`crate::workspace::pick`].
+    pub fn in_dir(
+        dir: &Path,
+        repo: Option<&str>,
+        what: Option<String>,
+        from: Option<&Path>,
+    ) -> Result<(PathBuf, Self)> {
+        let members = crate::workspace::members(dir);
+        if members.is_empty() {
+            if repo.is_some() {
+                bail!("--repo is for a workspace (a folder of repositories)");
+            }
+            return Ok((dir.to_path_buf(), Self::from_cli(what, from)?));
+        }
+        let text = match from {
+            Some(path) => {
+                fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+            }
+            None => what.unwrap_or_default(),
+        };
+        let (checkout, rest) = crate::workspace::pick(&members, repo, text.trim())?;
+        Ok((checkout, Self::parse(&rest)?))
     }
 
     /// The issue it works on; a written task as one.
@@ -284,7 +313,7 @@ fn render_brief(
             issue_body: issue.body.clone(),
             host: repo.host.kind().to_owned(),
             skills: Config::load(home)
-                .map(|c| c.for_project(&repo.name).skills)
+                .map(|c| c.for_project(&repo.project).skills)
                 .unwrap_or_default(),
         },
     )?)
@@ -349,7 +378,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let id = TaskId::new(&format!("{}-{key}", repo.name))?;
     refuse_open(&home, &rex, &id)?;
 
-    let config = Config::load(&home)?.for_project(&repo.name);
+    let config = Config::load(&home)?.for_project(&repo.project);
     let (station_agent, station_model) = config.station(kitchn_core::Post::Cook);
     let agent = args.agent.or(station_agent).unwrap_or(Agent::Claude);
     let model = args.model.clone().or(station_model);
@@ -393,7 +422,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
             .flat_map(|m| ["--model".to_owned(), m.clone()])
             .collect(),
         prompt: brief,
-        place: repo_place(&rex, &repo.name)?,
+        place: repo_place(&rex, &repo.project)?,
     }
     .open(&rex, &home)?;
 

@@ -42,8 +42,11 @@ pub fn probe(program: &str, args: &[&str], cwd: Option<&Path>) -> Option<String>
 pub struct Repo {
     /// The main checkout.
     pub root: PathBuf,
-    /// Its folder name, used in task ids and session names.
+    /// Its folder name, used in task ids and worktree folders.
     pub name: String,
+    /// The project it belongs to: its workspace, else its own name (settings,
+    /// accounts, the Rex session its tabs open in).
+    pub project: String,
     /// What tasks keep as their `repo` (see [`CodeHost::repo`]).
     pub slug: String,
     /// Where its issues and change requests live.
@@ -61,12 +64,15 @@ impl Repo {
             .and_then(|n| n.to_str())
             .context("checkout has no folder name")?
             .to_owned();
-        crate::account::use_project(&kitchn_core::Home::from_env()?, &name)?;
+        let home = kitchn_core::Home::from_env()?;
+        let project = crate::workspace::project_of(&home, &root);
+        crate::account::use_project(&home, &project)?;
         let host = CodeHost::detect(&root, crate::account::gh_program());
         let slug = host.repo();
         Ok(Self {
             root,
             name,
+            project,
             slug,
             host,
         })

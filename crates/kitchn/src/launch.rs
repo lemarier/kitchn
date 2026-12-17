@@ -216,12 +216,9 @@ pub fn station(
     root: &Path,
     post: kitchn_core::Post,
 ) -> Result<(Option<Agent>, Option<String>)> {
-    let name = root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
+    let name = crate::workspace::project_of(home, root);
     Ok(kitchn_core::Config::load(home)?
-        .for_project(name)
+        .for_project(&name)
         .station(post))
 }
 

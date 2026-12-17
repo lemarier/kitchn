@@ -1518,8 +1518,8 @@ sous_ensure() { # extra-text
   return 0
 }
 
-# The project's board (kitchn board NAME) in a pane under the sous-chef, so its
-# tab holds the project's questions and work. Needs the Rust kitchn installed;
+# The project's board (kitchn board NAME) as the sous-chef tab's main pane: two
+# thirds on top, the agent in the bottom third. Needs the Rust kitchn installed;
 # re-added when its pane is gone.
 sous_board() { # sous-dir
   local d=$1 kb bb sb sw
@@ -1529,7 +1529,7 @@ sous_board() { # sous-dir
   [ -n "$sb" ] && [ -n "$sw" ] || return 0
   bb=$(sous_meta "$NAME" board_block)
   if [ -n "$bb" ] && rex block inspect -s "$bb" "$bb" >/dev/null 2>&1; then return 0; fi
-  read -r _ bb < <(KR_ANCHOR=$sb KR_ANCHOR_WIN=$sw KR_SPLIT=below KR_RATIO=35 \
+  read -r _ bb < <(KR_ANCHOR=$sb KR_ANCHOR_WIN=$sw KR_SPLIT=above KR_RATIO=66 \
     launch_tab "board · $NAME" "$ROOT" "$NAME-board" "$kb" board "$NAME") || return 0
   [ -n "$bb" ] || return 0
   jq --arg b "$bb" '.board_block = $b' "$d/meta.json" >"$d/meta.json.tmp" && mv "$d/meta.json.tmp" "$d/meta.json"

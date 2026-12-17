@@ -198,7 +198,8 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
     )?)
 }
 
-/// The project's board in a pane under the sous-chef; re-added when gone.
+/// The project's board above the sous-chef, as the tab's main pane (the top
+/// two thirds; the agent keeps the bottom third); re-added when gone.
 fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
     let (Some(block), Some(window)) = (meta.block.clone(), meta.window.clone()) else {
         return Ok(());
@@ -214,8 +215,9 @@ fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta)
         place: Place::Split {
             anchor: block,
             window,
-            direction: SplitDirection::Below,
-            ratio: 35,
+            direction: SplitDirection::Above,
+            // Rex gives the new pane (the board) this share.
+            ratio: 66,
         },
     })?;
     meta.board_block = Some(pane.block);

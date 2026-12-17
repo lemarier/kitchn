@@ -317,6 +317,8 @@ pub enum SplitDirection {
     Left,
     /// Underneath.
     Below,
+    /// On top.
+    Above,
 }
 
 impl fmt::Display for SplitDirection {
@@ -325,6 +327,7 @@ impl fmt::Display for SplitDirection {
             Self::Right => "right",
             Self::Left => "left",
             Self::Below => "below",
+            Self::Above => "above",
         })
     }
 }

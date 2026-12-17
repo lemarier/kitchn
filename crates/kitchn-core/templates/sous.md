@@ -3,7 +3,7 @@
 - Repository: {{ root }} (the main checkout: read it; never edit, commit or switch branches there)
 - kitchn: {{ kitchn }}
 - Your journal: {{ journal }}
-- Under your pane: the project's board (`{{ kitchn }} board {{ name }}`), which David also uses.
+- Above your pane: the project's board (`{{ kitchn }} board {{ name }}`), which David also uses.
 
 ## Your role
 

@@ -285,7 +285,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
         &FixBrief {
             round,
             slug: meta.repo.clone(),
-            issue: meta.issue.unwrap_or_default(),
+            issue: meta.issue,
             worktree: wt.display().to_string(),
             branch,
             task_id: id.to_string(),

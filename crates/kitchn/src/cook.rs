@@ -1,4 +1,5 @@
-//! `kitchn cook`: a cook for one issue, in its own worktree and Rex tab.
+//! `kitchn cook`: a cook for one issue or one written task, in its own
+//! worktree and Rex tab.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,8 +19,8 @@ use crate::util::{now_utc, say};
 pub struct CookArgs<'a> {
     /// A folder inside the repository.
     pub dir: &'a Path,
-    /// The issue number.
-    pub issue: u64,
+    /// What to cook.
+    pub order: Order,
     /// Which agent cooks (default: the cook station's).
     pub agent: Option<Agent>,
     /// `--model` for the agent (default: the cook station's).
@@ -29,6 +30,108 @@ pub struct CookArgs<'a> {
 }
 
 type IssueView = crate::code_host::Issue;
+
+/// What a cook works on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Order {
+    /// An issue on the code host.
+    Issue(u64),
+    /// A task in the owner's words: no issue needed.
+    Written(String),
+}
+
+impl Order {
+    /// A number (`12`, `#12`) is an issue; any other text is a written task.
+    ///
+    /// # Errors
+    /// When it is empty, or its words make no name.
+    pub fn parse(what: &str) -> Result<Self> {
+        let what = what.trim();
+        if let Ok(n) = what.trim_start_matches('#').parse::<u64>() {
+            return Ok(Self::Issue(n));
+        }
+        if slugify(what, 24).is_empty() {
+            bail!("say what to cook: an issue number, or a task in a few words");
+        }
+        Ok(Self::Written(what.to_owned()))
+    }
+
+    /// The part of its task id, worktree and tab after the project:
+    /// `i12`, or the task's first words.
+    #[must_use]
+    pub fn key(&self) -> String {
+        match self {
+            Self::Issue(n) => format!("i{n}"),
+            Self::Written(text) => slugify(text, 24),
+        }
+    }
+
+    /// From `kitchn cook`'s arguments: the task in a file, else the words given.
+    ///
+    /// # Errors
+    /// When the file cannot be read or the order is empty.
+    pub fn from_cli(what: Option<String>, from: Option<&Path>) -> Result<Self> {
+        let what = match from {
+            Some(path) => {
+                fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+            }
+            None => what.unwrap_or_default(),
+        };
+        Self::parse(&what)
+    }
+
+    /// The issue it works on; a written task as one.
+    fn issue(&self, repo: &Repo) -> Result<IssueView> {
+        match self {
+            Self::Issue(n) => fetch_issue(repo, *n),
+            Self::Written(text) => Ok(written_issue(text)),
+        }
+    }
+
+    /// What its branch starts from: an issue may stack on another's branch;
+    /// a written task starts from `base` or the default branch.
+    fn base(
+        &self,
+        repo: &Repo,
+        home: &Home,
+        body: &str,
+        base: Option<String>,
+    ) -> Result<(String, Option<StackInfo>)> {
+        match self {
+            Self::Issue(n) => choose_base(repo, home, *n, body, base),
+            Self::Written(_) => Ok((base.unwrap_or_else(|| repo.default_base()), None)),
+        }
+    }
+
+    /// Its tab's title: `cook #12`, `cook: apply the HAS`.
+    #[must_use]
+    pub fn tab(&self) -> String {
+        match self {
+            Self::Issue(n) => format!("cook #{n}"),
+            Self::Written(text) => {
+                format!(
+                    "cook: {}",
+                    text.split_whitespace()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            }
+        }
+    }
+}
+
+/// A written task as the brief's issue: its first line as the title.
+fn written_issue(text: &str) -> IssueView {
+    let title = text.lines().next().unwrap_or(text).trim();
+    IssueView {
+        number: 0,
+        title: crate::board_detail::clip(title, 80),
+        body: text.to_owned(),
+        open: true,
+        url: String::new(),
+    }
+}
 
 /// Refuses when the task id is open already: one live task per id.
 pub fn refuse_open(home: &Home, rex: &RexCli, id: &TaskId) -> Result<()> {
@@ -156,7 +259,7 @@ fn render_brief(
             owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
             process_alert_minutes: Config::load(home).map_or(30, |c| c.process_alert_minutes),
             slug: repo.slug.clone(),
-            issue: issue.number,
+            issue: (issue.number > 0).then_some(issue.number),
             worktree: wt.display().to_string(),
             branch: branch.to_owned(),
             base: base.to_owned(),
@@ -222,10 +325,10 @@ fn after_start(repo: &Repo, args: &CookArgs<'_>, agent: Agent, stack: Option<&St
     spawn_detached(Path::new(&kitchn_exe()), &["next", "-C", &root, "--json"]);
     spawn_detached(Path::new(&kitchn_exe()), &["souschef", "-C", &root]);
     let stacked = stack.map_or_else(String::new, |s| format!(", stacked on #{}", s.issue));
+    let tab = args.order.tab();
     say(&format!(
-        "Cook #{n} started with {agent}{stacked}: tab \"cook #{n}\" in {}",
-        repo.name,
-        n = args.issue
+        "{tab} started with {agent}{stacked}: tab \"{tab}\" in {}",
+        repo.name
     ));
 }
 
@@ -234,8 +337,9 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
-    let issue = fetch_issue(&repo, args.issue)?;
-    let id = TaskId::new(&format!("{}-i{}", repo.name, args.issue))?;
+    let issue = args.order.issue(&repo)?;
+    let key = args.order.key();
+    let id = TaskId::new(&format!("{}-{key}", repo.name))?;
     refuse_open(&home, &rex, &id)?;
 
     let config = Config::load(&home)?.for_project(&repo.name);
@@ -245,14 +349,12 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let prefix = config.branch_prefix.clone();
     let branch = format!("{prefix}{}", slugify(&issue.title, 32));
     repo.git(&["fetch", "-q", "origin"])?;
-    let (base, stack) = choose_base(&repo, &home, args.issue, &issue.body, args.base.clone())?;
+    let (base, stack) = args
+        .order
+        .base(&repo, &home, &issue.body, args.base.clone())?;
     ensure_new_branch(&repo, &branch)?;
 
-    let wt = home
-        .root()
-        .join("worktrees")
-        .join(&repo.name)
-        .join(format!("i{}", args.issue));
+    let wt = home.root().join("worktrees").join(&repo.name).join(&key);
     let tdir = home.task_dir(&id);
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
     if let Some(parent) = wt.parent() {
@@ -275,7 +377,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     let pane = Interactive {
-        title: format!("cook #{}", args.issue),
+        title: args.order.tab(),
         cwd: &wt,
         task_id: id.as_str(),
         agent,
@@ -307,7 +409,10 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         agent,
         window: Some(pane.window),
         block: Some(pane.block.clone()),
-        issue: Some(args.issue),
+        issue: match args.order {
+            Order::Issue(n) => Some(n),
+            Order::Written(_) => None,
+        },
         pr: None,
         branch: Some(branch),
         subject: None,
@@ -334,4 +439,37 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
 
     after_start(&repo, args, agent, stack.as_ref());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_is_an_issue_and_words_are_a_task() {
+        assert_eq!(Order::parse("12").ok(), Some(Order::Issue(12)));
+        assert_eq!(Order::parse(" #7 ").ok(), Some(Order::Issue(7)));
+        let task = Order::parse("Apply the HAS comments on clause 6")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(task.key(), "apply-the-has-comments-on");
+        assert_eq!(task.tab(), "cook: Apply the HAS comments");
+        assert_eq!(Order::Issue(12).key(), "i12");
+        assert_eq!(Order::Issue(12).tab(), "cook #12");
+    }
+
+    #[test]
+    fn an_empty_order_is_refused() {
+        assert!(Order::parse("  ").is_err());
+        assert!(Order::parse("!!! ???").is_err());
+    }
+
+    #[test]
+    fn a_written_task_reads_as_its_brief_issue() {
+        let i = written_issue("Apply the HAS comments\n\nClause 6 first.");
+        assert_eq!(
+            (i.number, i.title.as_str(), i.open),
+            (0, "Apply the HAS comments", true)
+        );
+        assert!(i.body.contains("Clause 6 first."));
+    }
 }

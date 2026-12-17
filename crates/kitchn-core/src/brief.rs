@@ -81,8 +81,8 @@ pub struct CookBrief {
     pub process_alert_minutes: u32,
     /// `owner/name`.
     pub slug: String,
-    /// The issue number.
-    pub issue: u64,
+    /// The issue number; None for a written task.
+    pub issue: Option<u64>,
     /// The cook's worktree.
     pub worktree: String,
     /// Its branch.
@@ -181,8 +181,8 @@ pub struct FixBrief {
     pub round: u32,
     /// `owner/name`.
     pub slug: String,
-    /// The issue number.
-    pub issue: u64,
+    /// The issue number; None for a written task.
+    pub issue: Option<u64>,
     /// The cook's worktree.
     pub worktree: String,
     /// Its branch.
@@ -231,7 +231,7 @@ mod tests {
             owner: "Dana".into(),
             process_alert_minutes: 30,
             slug: "o/r".into(),
-            issue: 7,
+            issue: Some(7),
             worktree: "/w".into(),
             branch: "david/x".into(),
             base: "origin/main".into(),
@@ -268,6 +268,23 @@ mod tests {
             text.contains("Body with <b>html</b> & {{ braces }}"),
             "issue text must stay verbatim"
         );
+    }
+
+    #[test]
+    fn a_written_task_brief_has_no_issue_number() {
+        let mut brief = cook(None);
+        brief.issue = None;
+        brief.issue_url = String::new();
+        let text = Briefs::new()
+            .and_then(|b| b.render("cook.md", &brief))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            text.starts_with("# Cook brief: o/r\n"),
+            "{}",
+            text.lines().next().unwrap_or_default()
+        );
+        assert!(text.contains("## Task (written by Dana; no issue)"));
+        assert!(!text.contains("## Issue"));
     }
 
     #[test]
@@ -365,7 +382,7 @@ mod tests {
         FixBrief {
             round: 2,
             slug: "o/r".into(),
-            issue: 7,
+            issue: Some(7),
             worktree: "/w".into(),
             branch: "david/x".into(),
             task_id: "r-i7".into(),

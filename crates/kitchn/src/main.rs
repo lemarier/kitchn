@@ -60,8 +60,12 @@ enum Command {
         /// Start the branch from this instead of the default branch or a stack.
         #[arg(long)]
         base: Option<String>,
-        /// The issue number.
-        issue: u64,
+        /// The task, written out instead of on the command line.
+        #[arg(long, conflicts_with = "what")]
+        from: Option<std::path::PathBuf>,
+        /// An issue number, or the task in words: "apply the HAS comments on clause 6".
+        #[arg(required_unless_present = "from")]
+        what: Option<String>,
     },
     /// Have the other agent check a finished result, read only, in a pane
     /// under the subject's tab.
@@ -438,10 +442,11 @@ fn run(cli: Cli) -> Result<()> {
             agent,
             model,
             base,
-            issue,
+            from,
+            what,
         } => cook::run_cook(&cook::CookArgs {
             dir: &dir,
-            issue,
+            order: cook::Order::from_cli(what, from.as_deref())?,
             agent,
             model,
             base,

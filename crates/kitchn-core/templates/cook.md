@@ -1,4 +1,4 @@
-# Cook brief: {{ slug }} #{{ issue }}
+# Cook brief: {{ slug }}{% if issue %} #{{ issue }}{% endif %}
 
 - Worktree: {{ worktree }}
 - Branch: {{ branch }} (from {{ base }} at {{ base_sha }})
@@ -18,7 +18,7 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
 ## Authority
 
 - Edit files in your worktree and commit on your branch. Stay within the
-  issue's scope.
+  task's scope.
 - Never push, open or comment on pull requests, change issues, merge, delete
   branches, or touch other worktrees: the sous-chef does those once {{ owner }}
   approves. Suggest them in your report.
@@ -56,7 +56,7 @@ status, answer with a ping and carry on.
 ## Commits
 
 {% include "parts/commits.md" %}{% include "parts/cook-finish.md" %}
-## Issue
+## {% if issue %}Issue{% else %}Task (written by {{ owner }}; no issue){% endif %}
 
 {{ issue_title }}
 {{ issue_url }}

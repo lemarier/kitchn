@@ -1,4 +1,4 @@
-# Fix round {{ round }}: {{ slug }} #{{ issue }}
+# Fix round {{ round }}: {{ slug }}{% if issue %} #{{ issue }}{% endif %}
 
 - Worktree: {{ worktree }}
 - Branch: {{ branch }} (keep committing on it; never rewrite its history)

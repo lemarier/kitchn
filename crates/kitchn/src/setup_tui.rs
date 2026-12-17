@@ -39,6 +39,14 @@ impl Field {
         Self::MinFree,
         Self::Palette,
     ];
+    /// The global settings, inside the board.
+    const GLOBAL_NO_PALETTE: [Self; 5] = [
+        Self::Owner,
+        Self::GhUser,
+        Self::Prefix,
+        Self::Agent,
+        Self::MinFree,
+    ];
     /// One project's overrides.
     const PROJECT: [Self; 3] = [Self::GhUser, Self::Prefix, Self::Agent];
 
@@ -73,6 +81,17 @@ impl Field {
     }
 }
 
+/// kitchn's palette in Rex's init.lua.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Palette {
+    /// Add it on save.
+    Load,
+    /// Leave init.lua alone.
+    Skip,
+    /// It is there already.
+    Loaded,
+}
+
 /// What happened after a key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -92,8 +111,7 @@ pub struct Form {
     prefix_edited: bool,
     agent: Agent,
     min_free: String,
-    palette: bool,
-    palette_already: bool,
+    palette: Palette,
     focus: usize,
     error: Option<String>,
     tools: Vec<Tool>,
@@ -103,6 +121,8 @@ pub struct Form {
     accounts: Vec<GhAccount>,
     gh: usize,
     project: Option<String>,
+    /// Inside the board: no palette field, Esc discards.
+    embedded: bool,
 }
 
 impl Form {
@@ -130,18 +150,37 @@ impl Form {
             accounts: accounts.to_vec(),
             gh,
             project: project.map(str::to_owned),
+            embedded: false,
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
             agent: current.default_agent,
             min_free: current.min_free_gb.to_string(),
-            palette: true,
-            palette_already,
+            palette: if palette_already {
+                Palette::Loaded
+            } else {
+                Palette::Load
+            },
             focus: 0,
             error: None,
             tools: tools.to_vec(),
             home: home.display().to_string(),
         }
+    }
+
+    /// For the board's Setup tab: no palette field; Esc discards edits.
+    #[must_use]
+    pub fn embedded(mut self) -> Self {
+        self.embedded = true;
+        if self.project.is_none() {
+            self.fields = &Field::GLOBAL_NO_PALETTE;
+        }
+        self
+    }
+
+    /// Shows a message under the form (e.g. why saving failed).
+    pub fn set_error(&mut self, message: String) {
+        self.error = Some(message);
     }
 
     fn field(&self) -> Field {
@@ -168,7 +207,13 @@ impl Form {
                     Agent::Codex => Agent::Claude,
                 };
             }
-            Field::Palette => self.palette = !self.palette,
+            Field::Palette => {
+                self.palette = match self.palette {
+                    Palette::Load => Palette::Skip,
+                    Palette::Skip => Palette::Load,
+                    Palette::Loaded => Palette::Loaded,
+                };
+            }
             Field::GhUser => {
                 let n = self.accounts.len() + 1;
                 self.gh = if forward {
@@ -227,7 +272,7 @@ impl Form {
             .and_then(|i| self.accounts.get(i))
             .map(|a| a.login.clone());
         c.min_free_gb = min_free_gb;
-        Ok((c, self.palette && !self.palette_already))
+        Ok((c, self.palette == Palette::Load))
     }
 
     /// Applies a key.
@@ -292,39 +337,47 @@ impl Form {
                 Style::new().fg(Color::Red),
             )),
             Field::GhUser => {
-                let active = self
-                    .accounts
-                    .iter()
-                    .find(|a| a.active)
-                    .map_or("?", |a| a.login.as_str());
-                let mut spans = vec![chip(self.gh == 0, &format!("gh's active ({active})"))];
-                spans.extend(self.accounts.iter().enumerate().map(|(i, a)| {
-                    let label = if a.ok() {
-                        a.login.clone()
-                    } else {
-                        format!("{} ✗", a.login)
-                    };
-                    chip(self.gh == i + 1, &label)
-                }));
-                Line::from(spans)
+                // One chip with arrows; the full list is in the right panel.
+                let label = match self.gh.checked_sub(1).and_then(|i| self.accounts.get(i)) {
+                    Some(a) if a.ok() => a.login.clone(),
+                    Some(a) => format!("{} ✗", a.login),
+                    None => {
+                        let active = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.active)
+                            .map_or("?", |a| a.login.as_str());
+                        format!("gh's active ({active})")
+                    }
+                };
+                Line::from(vec![
+                    Span::styled("‹", Style::new().fg(DIM)),
+                    chip(true, &label),
+                    Span::styled("›", Style::new().fg(DIM)),
+                ])
             }
             Field::Agent => Line::from(vec![
                 chip(self.agent == Agent::Claude, "claude"),
                 chip(self.agent == Agent::Codex, "codex"),
             ]),
-            Field::Palette if self.palette_already => Line::from(Span::styled(
+            Field::Palette if self.palette == Palette::Loaded => Line::from(Span::styled(
                 "✓ already loaded",
                 Style::new().fg(Color::Green),
             )),
             Field::Palette => Line::from(vec![
-                chip(self.palette, "load it"),
-                chip(!self.palette, "skip"),
+                chip(self.palette == Palette::Load, "load it"),
+                chip(self.palette == Palette::Skip, "skip"),
             ]),
         }
     }
 
+    /// The form as a whole screen.
     fn draw(&self, frame: &mut Frame) {
-        let full = frame.area();
+        self.draw_in(frame, frame.area());
+    }
+
+    /// The form as a card centered in `full` (the board's Setup tab).
+    pub fn draw_in(&self, frame: &mut Frame, full: Rect) {
         // A card, not the whole terminal: centered, at most 104 x 24.
         let w = full.width.min(104);
         let h = full.height.min(24);
@@ -370,7 +423,11 @@ impl Form {
                 .areas(body);
         self.draw_form(frame, form);
         self.draw_tools(frame, tools);
-        let keys = "↑↓ move · type to edit · ←→/space choose · ⏎ next · ctrl-s save · esc cancel";
+        let keys = if self.embedded {
+            "↑↓ move · type to edit · ←→/space choose · ctrl-s save · esc discard · ⇥ other tabs"
+        } else {
+            "↑↓ move · type to edit · ←→/space choose · ⏎ next · ctrl-s save · esc cancel"
+        };
         let line = self.error.as_ref().map_or_else(
             || Line::from(Span::styled(keys, Style::new().fg(DIM))),
             |e| Line::from(Span::styled(e.as_str(), Style::new().fg(Color::Red).bold())),
@@ -545,11 +602,11 @@ fn event_loop(
     }
 }
 
-/// Shows the form; `None` when cancelled.
-pub fn run(mut form: Form) -> Result<Option<(Config, bool)>> {
-    let base = Config::default();
+/// Shows the form; `None` when cancelled. Settings it has no field for
+/// (other projects, leanDebug, boardShare…) are kept from `base`.
+pub fn run(mut form: Form, base: &Config) -> Result<Option<(Config, bool)>> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, &mut form, &base);
+    let result = event_loop(&mut terminal, &mut form, base);
     ratatui::restore();
     result
 }
@@ -664,6 +721,17 @@ mod tests {
             (c.default_agent, c.min_free_gb, palette),
             (Agent::Codex, 305, false)
         );
+    }
+
+    #[test]
+    fn saving_keeps_settings_the_form_does_not_show() {
+        let mut base = Config::for_name("Dana");
+        base.board_share = 70;
+        base.projects
+            .insert("eu".into(), kitchn_core::ProjectConfig::default());
+        let f = Form::new(&base, &[], Path::new("/h"), false, &accounts(), None);
+        let (c, _) = f.result(&base).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((c.board_share, c.projects.len()), (70, 1));
     }
 
     #[test]

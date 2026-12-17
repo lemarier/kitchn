@@ -31,6 +31,13 @@ pub struct Config {
     /// The board's share of a sous-chef tab, in percent (the agent gets the
     /// rest, below it).
     pub board_share: u8,
+    /// Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`); 0: half the cores.
+    pub build_jobs: u16,
+    /// Parallel tests per test binary (`RUST_TEST_THREADS`); 0: a quarter of the cores.
+    pub test_threads: u16,
+    /// A test process in a cook's worktree running longer than this is
+    /// stopped and its sous-chef told; 0: never.
+    pub max_test_minutes: u32,
     /// The GitHub account (`gh auth status`) kitchn and its agents use;
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +84,9 @@ impl Default for Config {
             min_free_gb: 30,
             lean_debug: false,
             board_share: 80,
+            build_jobs: 0,
+            test_threads: 0,
+            max_test_minutes: 30,
             gh_user: None,
             projects: BTreeMap::new(),
         }
@@ -136,6 +146,27 @@ impl Config {
             }
         }
         c
+    }
+
+    /// Compile jobs per tab: the setting, else half of `cores` (at least 2).
+    #[must_use]
+    pub fn jobs(&self, cores: u16) -> u16 {
+        if self.build_jobs > 0 {
+            self.build_jobs
+        } else {
+            (cores / 2).max(2)
+        }
+    }
+
+    /// Test threads per test binary: the setting, else a quarter of `cores`
+    /// (at least 2).
+    #[must_use]
+    pub fn threads(&self, cores: u16) -> u16 {
+        if self.test_threads > 0 {
+            self.test_threads
+        } else {
+            (cores / 4).max(2)
+        }
     }
 
     /// Refuses settings kitchn cannot use safely.
@@ -296,6 +327,16 @@ mod tests {
             text.contains(r#""projects":{"eu":{"ghUser":"dana-work","defaultAgent":"codex"}}"#),
             "{text}"
         );
+    }
+
+    #[test]
+    fn job_limits_follow_the_cores_unless_set() {
+        let mut c = Config::default();
+        assert_eq!((c.jobs(12), c.threads(12)), (6, 3));
+        assert_eq!((c.jobs(1), c.threads(1)), (2, 2));
+        c.build_jobs = 3;
+        c.test_threads = 1;
+        assert_eq!((c.jobs(12), c.threads(12)), (3, 1));
     }
 
     #[test]

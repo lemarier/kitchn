@@ -65,7 +65,18 @@ pub fn tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> 
     // lean debug (settings, or KR_LEAN_DEBUG=1): line tables instead of full debug info, the bulk of a dev
     // target/. Opt-in: a profile different from the main checkout's makes Cargo
     // rebuild every dependency, which undoes git-cow's warm start.
-    let lean = kitchn_core::Config::load(home).is_ok_and(|c| c.lean_debug);
+    let config = kitchn_core::Config::load(home).unwrap_or_default();
+    // Several agents build and test at once: cap each one's share of the cores.
+    let cores = std::thread::available_parallelism()
+        .ok()
+        .and_then(|n| u16::try_from(n.get()).ok())
+        .unwrap_or(8);
+    env.push(("CARGO_BUILD_JOBS".into(), config.jobs(cores).to_string()));
+    env.push((
+        "RUST_TEST_THREADS".into(),
+        config.threads(cores).to_string(),
+    ));
+    let lean = config.lean_debug;
     if cwd.join("Cargo.toml").is_file() && lean {
         env.push(("CARGO_PROFILE_DEV_DEBUG".into(), "line-tables-only".into()));
         env.push(("CARGO_PROFILE_TEST_DEBUG".into(), "line-tables-only".into()));
@@ -83,14 +94,24 @@ pub fn repo_place(rex: &RexCli, repo_name: &str) -> Result<Place> {
     })
 }
 
-/// The command a tab runs: the program, with the user's `PATH` restored.
+/// macOS's tool to run a program at a lower priority.
+const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
+
+/// The command a tab runs: the program, with the user's `PATH` restored, at
+/// "utility" priority where macOS has it, so agents' builds and tests yield to
+/// the apps you are using (children inherit it).
 pub fn tab_command(program: &str, args: &[String]) -> Vec<String> {
-    let mut cmd = vec![
+    let mut cmd: Vec<String> = if Path::new(TASKPOLICY).is_file() {
+        vec![TASKPOLICY.into(), "-c".into(), "utility".into()]
+    } else {
+        Vec::new()
+    };
+    cmd.extend([
         "/bin/bash".into(),
         "-c".into(),
         r#"PATH="$KR_PATH:$PATH"; exec "$@""#.into(),
         "kr-tab".into(),
-    ];
+    ]);
     cmd.push(program.to_owned());
     cmd.extend(args.iter().cloned());
     cmd
@@ -205,8 +226,17 @@ mod tests {
     #[test]
     fn tab_command_restores_path_and_keeps_arguments() {
         let cmd = tab_command("/bin/claude", &["--".into(), "brief with spaces".into()]);
-        assert_eq!(cmd.first().map(String::as_str), Some("/bin/bash"));
-        assert_eq!(cmd.get(4).map(String::as_str), Some("/bin/claude"));
+        let bash = cmd
+            .iter()
+            .position(|a| a == "/bin/bash")
+            .unwrap_or(usize::MAX);
+        if Path::new(TASKPOLICY).is_file() {
+            assert_eq!(
+                cmd.get(..3),
+                Some(&[TASKPOLICY.to_owned(), "-c".into(), "utility".into()][..])
+            );
+        }
+        assert_eq!(cmd.get(bash + 4).map(String::as_str), Some("/bin/claude"));
         assert_eq!(cmd.last().map(String::as_str), Some("brief with spaces"));
     }
 
@@ -216,6 +246,10 @@ mod tests {
         let env = tab_env(&home, "r-i1", Path::new("/nowhere"));
         assert!(env.contains(&("KR_TASK".into(), "r-i1".into())));
         assert!(env.contains(&("KR_HOME".into(), "/h".into())));
-        assert!(!env.iter().any(|(k, _)| k.starts_with("CARGO_")));
+        assert!(!env.iter().any(|(k, _)| k.starts_with("CARGO_PROFILE")));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "CARGO_BUILD_JOBS" && v.parse::<u16>().is_ok_and(|n| n >= 2))
+        );
     }
 }

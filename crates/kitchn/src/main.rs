@@ -17,6 +17,7 @@ mod status;
 mod tidy;
 mod util;
 mod watch;
+mod watchdog;
 
 use std::process::ExitCode;
 
@@ -168,6 +169,13 @@ enum Command {
         #[arg(value_parser = ["edit"])]
         edit: Option<String>,
     },
+    /// Stop test runs in cooks' worktrees past the settings' maxTestMinutes
+    /// and tell their sous-chef (a preview without --confirm).
+    Watchdog {
+        /// Stop them; without it, only list them.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -233,6 +241,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board { project } => board::run(project),
+        Command::Watchdog { confirm } => watchdog::run_watchdog(confirm),
         Command::Setup { project, yes } => setup::run_setup(yes, project.as_deref()),
         Command::Config { edit } => setup::run_config(edit.is_some()),
         Command::Fix {

@@ -290,6 +290,83 @@ fn state_style(s: &TaskState) -> Style {
 enum View {
     Tasks,
     Questions,
+    Setup,
+}
+
+impl View {
+    const fn next(self) -> Self {
+        match self {
+            Self::Tasks => Self::Questions,
+            Self::Questions => Self::Setup,
+            Self::Setup => Self::Tasks,
+        }
+    }
+
+    const fn previous(self) -> Self {
+        match self {
+            Self::Tasks => Self::Setup,
+            Self::Questions => Self::Tasks,
+            Self::Setup => Self::Questions,
+        }
+    }
+}
+
+/// Which tasks the Tasks tab lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    /// Running, or waiting on a question.
+    Cooking,
+    /// Cooks that finished or failed (decide: PR, fix, close) or wait on you.
+    NeedsYou,
+    /// Everything open.
+    All,
+}
+
+impl Filter {
+    const ALL: [Self; 3] = [Self::Cooking, Self::NeedsYou, Self::All];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Cooking => "Cooking",
+            Self::NeedsYou => "Needs you",
+            Self::All => "All",
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Cooking => Self::NeedsYou,
+            Self::NeedsYou => Self::All,
+            Self::All => Self::Cooking,
+        }
+    }
+
+    fn keeps(self, r: &TaskRow) -> bool {
+        match self {
+            Self::Cooking => matches!(r.state, TaskState::Working | TaskState::Blocked(_)),
+            Self::NeedsYou => {
+                matches!(r.state, TaskState::Blocked(_))
+                    || (r.is_cook && matches!(r.state, TaskState::Done | TaskState::Failed))
+            }
+            Self::All => true,
+        }
+    }
+}
+
+/// Rows of `tasks` that `filter` keeps and `query` matches (any word, any case).
+fn visible<'a>(tasks: &'a [TaskRow], filter: Filter, query: &str) -> Vec<&'a TaskRow> {
+    let q = query.trim().to_lowercase();
+    tasks
+        .iter()
+        .filter(|r| filter.keeps(r))
+        .filter(|r| {
+            q.is_empty()
+                || [&r.id, &r.what, &r.detail, &r.agent, &r.inspection]
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&q))
+                || r.state.to_string().contains(&q)
+        })
+        .collect()
 }
 
 struct App {
@@ -303,6 +380,13 @@ struct App {
     message: String,
     /// The project shown, or "all projects".
     title: String,
+    project: Option<String>,
+    filter: Filter,
+    /// The search, and whether it is being typed.
+    query: String,
+    searching: bool,
+    /// The Setup tab's form, made when first shown.
+    setup: Option<crate::setup_tui::Form>,
 }
 
 impl App {
@@ -356,10 +440,17 @@ impl App {
         if open_q > 0 && self.view != View::Questions {
             q_tab = q_tab.magenta().bold();
         }
+        let setup_tab = if self.view == View::Setup {
+            Span::from(" Setup ").reversed().bold()
+        } else {
+            Span::from(" Setup ").dim()
+        };
         let tabs = Line::from(vec![
             tab("Tasks", snap.tasks.len(), self.view == View::Tasks),
             Span::from(" "),
             q_tab,
+            Span::from(" "),
+            setup_tab,
         ]);
         frame.render_widget(
             Paragraph::new(vec![Line::from(spans), Line::from(sous), tabs]),
@@ -369,6 +460,26 @@ impl App {
         match self.view {
             View::Tasks => self.draw_tasks(frame, body),
             View::Questions => self.draw_questions(frame, body),
+            View::Setup => {
+                if let Some(form) = &self.setup {
+                    form.draw_in(frame, body);
+                }
+                return;
+            }
+        }
+        self.draw_foot(frame, foot);
+    }
+
+    /// The bottom line: the search or answer being typed, a message, or keys.
+    fn draw_foot(&self, frame: &mut Frame, foot: ratatui::layout::Rect) {
+        if self.searching {
+            let line = Line::from(vec![
+                Span::from("search › ").bold(),
+                Span::from(self.query.clone()),
+                Span::from("▏").dim(),
+            ]);
+            frame.render_widget(Paragraph::new(line), foot);
+            return;
         }
 
         if let Some(input) = &self.input {
@@ -385,7 +496,8 @@ impl App {
         } else if self.view == View::Questions {
             "⇥ tasks · ↑↓ select · ⏎/a answer · o open its tab · r refresh · q quit".to_owned()
         } else {
-            "⇥ questions · ↑↓ select · ⏎ open its tab · r refresh · q quit".to_owned()
+            "f cooking/needs you/all · / search · ⏎ open its tab · ⇥ questions · r refresh · q quit"
+                .to_owned()
         };
         frame.render_widget(Paragraph::new(help).dim(), foot);
     }
@@ -394,7 +506,41 @@ impl App {
         let Some(snap) = &self.snap else { return };
         // A one-project board needs no REPO column.
         let repo_width = if self.title == ALL_PROJECTS { 9 } else { 0 };
-        let rows = snap.tasks.iter().map(|r| {
+        let shown = visible(&snap.tasks, self.filter, &self.query);
+        if shown.is_empty() {
+            let others: Vec<String> = Filter::ALL
+                .iter()
+                .filter(|f| **f != self.filter)
+                .map(|f| {
+                    format!(
+                        "{} {}",
+                        f.label(),
+                        visible(&snap.tasks, *f, &self.query).len()
+                    )
+                })
+                .collect();
+            let what = if self.query.is_empty() {
+                format!("nothing in {}", self.filter.label())
+            } else {
+                format!(
+                    "nothing matches \"{}\" in {}",
+                    self.query,
+                    self.filter.label()
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::raw(""),
+                    Line::from(what).bold(),
+                    Line::from(format!("f to switch: {}", others.join(" · "))).dim(),
+                ])
+                .centered()
+                .block(Block::bordered().title(self.filter_title(&snap.tasks))),
+                body,
+            );
+            return;
+        }
+        let rows = shown.iter().map(|r| {
             let verdict = match r.inspection.split_whitespace().next() {
                 Some("sound") => Style::new().fg(Color::Green),
                 Some("revise" | "blocked" | "failed") => Style::new().fg(Color::Yellow),
@@ -430,7 +576,7 @@ impl App {
                 .underlined(),
         )
         .row_highlight_style(Style::new().reversed())
-        .block(Block::bordered().title(" open tasks "));
+        .block(Block::bordered().title(self.filter_title(&snap.tasks)));
         frame.render_stateful_widget(table, body, &mut self.table);
     }
 
@@ -486,6 +632,27 @@ impl App {
         );
     }
 
+    /// " Cooking 5 · Needs you 4 · All 13 ", the current one highlighted.
+    fn filter_title(&self, tasks: &[TaskRow]) -> Line<'static> {
+        let mut spans = vec![Span::from(" ")];
+        for (i, f) in Filter::ALL.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::from(" · ").dim());
+            }
+            let text = format!("{} {}", f.label(), visible(tasks, *f, &self.query).len());
+            spans.push(if *f == self.filter {
+                Span::from(text).bold().reversed()
+            } else {
+                Span::from(text).dim()
+            });
+        }
+        if !self.query.is_empty() {
+            spans.push(Span::from(format!("  / {}", self.query)).yellow());
+        }
+        spans.push(Span::from(" "));
+        Line::from(spans)
+    }
+
     fn selected_question(&self) -> Option<&QuestionRow> {
         self.snap
             .as_ref()?
@@ -496,7 +663,11 @@ impl App {
     fn selected_block(&self) -> Option<String> {
         let snap = self.snap.as_ref()?;
         match self.view {
-            View::Tasks => snap.tasks.get(self.table.selected()?)?.block.clone(),
+            View::Tasks => visible(&snap.tasks, self.filter, &self.query)
+                .get(self.table.selected()?)?
+                .block
+                .clone(),
+            View::Setup => None,
             View::Questions => {
                 let task = &self.selected_question()?.task;
                 snap.tasks.iter().find(|r| r.id == *task)?.block.clone()
@@ -541,6 +712,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
     let (tx, rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
     let title = project.clone().unwrap_or_else(|| ALL_PROJECTS.into());
+    let project_name = project.clone();
     spawn_reader(refresh_rx, tx, project)?;
     let mut app = App {
         snap: None,
@@ -551,22 +723,15 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
         input: None,
         message: String::new(),
         title,
+        project: project_name,
+        filter: Filter::Cooking,
+        query: String::new(),
+        searching: false,
+        setup: None,
     };
     loop {
         while let Ok(snap) = rx.try_recv() {
-            if app.table.selected().is_none() && !snap.tasks.is_empty() {
-                app.table.select(Some(0));
-            }
-            if app
-                .questions
-                .selected()
-                .is_none_or(|i| i >= snap.questions.len())
-            {
-                app.questions
-                    .select((!snap.questions.is_empty()).then_some(0));
-            }
-            app.snap = Some(snap);
-            app.at = Some(Instant::now());
+            app.take(snap);
         }
         terminal.draw(|f| app.draw(f))?;
         if !event::poll(Duration::from_millis(250))? {
@@ -583,20 +748,39 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             app.answer_key(key.code, &refresh_tx);
             continue;
         }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            app.view = if key.code == KeyCode::Tab {
+                app.view.next()
+            } else {
+                app.view.previous()
+            };
+            if app.view == View::Setup && app.setup.is_none() {
+                app.setup = Some(setup_form(app.project.as_deref()));
+            }
+            continue;
+        }
+        if app.view == View::Setup {
+            app.setup_key(key);
+            continue;
+        }
+        if app.searching {
+            app.search_key(key.code);
+            continue;
+        }
         let list = match app.view {
             View::Tasks => &mut app.table,
-            View::Questions => &mut app.questions,
+            View::Questions | View::Setup => &mut app.questions,
         };
         match key.code {
+            KeyCode::Esc if !app.query.is_empty() => app.query.clear(),
             KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
             KeyCode::Down | KeyCode::Char('j') => list.select_next(),
             KeyCode::Up | KeyCode::Char('k') => list.select_previous(),
-            KeyCode::Tab | KeyCode::BackTab => {
-                app.view = match app.view {
-                    View::Tasks => View::Questions,
-                    View::Questions => View::Tasks,
-                };
+            KeyCode::Char('f') if app.view == View::Tasks => {
+                app.filter = app.filter.next();
+                app.table.select(Some(0));
             }
+            KeyCode::Char('/') if app.view == View::Tasks => app.searching = true,
             KeyCode::Char('r') => {
                 let _ = refresh_tx.send(());
                 app.message = "refreshing…".into();
@@ -616,7 +800,94 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
     }
 }
 
+/// The Setup tab's form: this project's overrides, or the global settings.
+fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
+    let home = Home::from_env().unwrap_or_else(|_| Home::new("/"));
+    let global = kitchn_core::Config::read(&home).unwrap_or_default();
+    let shown = project.map_or_else(|| global.clone(), |p| global.for_project(p));
+    crate::setup_tui::Form::new(
+        &shown,
+        &crate::setup::tool_checks(),
+        home.root(),
+        true,
+        &crate::account::accounts(),
+        project,
+    )
+    .embedded()
+}
+
 impl App {
+    /// A fresh snapshot, keeping the selections in range.
+    fn take(&mut self, snap: Snapshot) {
+        if self.table.selected().is_none() && !snap.tasks.is_empty() {
+            self.table.select(Some(0));
+        }
+        if self
+            .questions
+            .selected()
+            .is_none_or(|i| i >= snap.questions.len())
+        {
+            self.questions
+                .select((!snap.questions.is_empty()).then_some(0));
+        }
+        self.snap = Some(snap);
+        self.at = Some(Instant::now());
+    }
+
+    /// A key while the search line is open.
+    fn search_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.searching = false;
+                self.query.clear();
+            }
+            KeyCode::Enter => self.searching = false,
+            KeyCode::Backspace => {
+                self.query.pop();
+            }
+            KeyCode::Char(c) => self.query.push(c),
+            _ => {}
+        }
+        self.table.select(Some(0));
+    }
+
+    /// A key on the Setup tab.
+    fn setup_key(&mut self, key: event::KeyEvent) {
+        use crate::setup_tui::Outcome;
+        let Some(form) = self.setup.as_mut() else {
+            return;
+        };
+        match form.key(key) {
+            Outcome::Continue => {}
+            Outcome::Cancel => {
+                self.setup = Some(setup_form(self.project.as_deref()));
+                self.message = "changes discarded".into();
+            }
+            Outcome::Save => {
+                let saved = Home::from_env()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|home| {
+                        let mut global = kitchn_core::Config::read(&home)?;
+                        let shown = self
+                            .project
+                            .as_deref()
+                            .map_or_else(|| global.clone(), |p| global.for_project(p));
+                        let chosen = form.result(&shown).map_err(anyhow::Error::msg)?;
+                        crate::setup::save_choice(
+                            &home,
+                            &mut global,
+                            self.project.as_deref(),
+                            chosen.0,
+                        )
+                    });
+                match saved {
+                    Ok(said) => self.message = said,
+                    Err(e) => form.set_error(e.to_string()),
+                }
+            }
+        }
+    }
+
     /// A key while the answer line is open.
     fn answer_key(&mut self, code: KeyCode, refresh: &mpsc::Sender<()>) {
         let Some(input) = self.input.as_mut() else {
@@ -703,6 +974,57 @@ mod tests {
             released_at: None,
             extra: std::collections::BTreeMap::new(),
         }
+    }
+
+    fn row(id: &str, state: TaskState, is_cook: bool) -> TaskRow {
+        TaskRow {
+            id: id.into(),
+            repo: "eu".into(),
+            what: format!("cook {id}"),
+            agent: "claude".into(),
+            state,
+            inspection: String::new(),
+            detail: format!("david/{id}-branch"),
+            block: None,
+            is_cook,
+        }
+    }
+
+    fn ids(rows: &[&TaskRow]) -> Vec<String> {
+        rows.iter().map(|r| r.id.clone()).collect()
+    }
+
+    #[test]
+    fn cooking_shows_running_and_waiting_needs_you_shows_finished_cooks() {
+        let tasks = [
+            row("a", TaskState::Working, true),
+            row("b", TaskState::Done, true),
+            row("c", TaskState::Blocked("question".into()), true),
+            row("d", TaskState::Done, false),
+            row("e", TaskState::Failed, true),
+        ];
+        assert_eq!(ids(&visible(&tasks, Filter::Cooking, "")), ["a", "c"]);
+        assert_eq!(ids(&visible(&tasks, Filter::NeedsYou, "")), ["b", "c", "e"]);
+        assert_eq!(visible(&tasks, Filter::All, "").len(), 5);
+    }
+
+    #[test]
+    fn search_matches_any_column_in_any_case() {
+        let tasks = [
+            row("a", TaskState::Working, true),
+            row("b", TaskState::Working, true),
+        ];
+        assert_eq!(ids(&visible(&tasks, Filter::All, "B-BRANCH")), ["b"]);
+        assert_eq!(visible(&tasks, Filter::All, "working").len(), 2);
+        assert!(visible(&tasks, Filter::All, "nothing like it").is_empty());
+        assert!(visible(&[], Filter::Cooking, "").is_empty());
+    }
+
+    #[test]
+    fn tabs_cycle_both_ways() {
+        assert_eq!(View::Tasks.next().next().next(), View::Tasks);
+        assert_eq!(View::Tasks.previous(), View::Setup);
+        assert_eq!(Filter::All.next(), Filter::Cooking);
     }
 
     #[test]

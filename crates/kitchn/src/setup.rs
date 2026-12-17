@@ -275,7 +275,7 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
             &crate::account::accounts(),
             None,
         );
-        let Some(done) = crate::setup_tui::run(form)? else {
+        let Some(done) = crate::setup_tui::run(form, &current)? else {
             println!("setup cancelled; nothing changed");
             return Ok(());
         };
@@ -325,6 +325,40 @@ fn overrides(global: &Config, chosen: &Config) -> ProjectConfig {
     p
 }
 
+/// Saves what a setup form chose: the global settings, or `project`'s
+/// overrides (only what differs from the global ones). Says what changed.
+pub fn save_choice(
+    home: &Home,
+    global: &mut Config,
+    project: Option<&str>,
+    chosen: Config,
+) -> Result<String> {
+    let Some(project) = project else {
+        let path = chosen.save(home)?;
+        *global = chosen;
+        return Ok(format!("saved {}", path.display()));
+    };
+    let p = overrides(global, &chosen);
+    if p == ProjectConfig::default() {
+        global.projects.remove(project);
+    } else {
+        global.projects.insert(project.to_owned(), p);
+    }
+    let path = global.save(home)?;
+    let eff = global.for_project(project);
+    let mut said = format!(
+        "{project}: GitHub {} · branches {}… · cooks with {} (saved in {})",
+        eff.gh_user.as_deref().unwrap_or("(gh's active account)"),
+        eff.branch_prefix,
+        eff.default_agent,
+        path.display()
+    );
+    if eff.gh_user.is_some() {
+        said.push_str("; new tabs use it, open ones keep theirs");
+    }
+    Ok(said)
+}
+
 /// `kitchn setup <project>`: that project's account, prefix and agent.
 fn setup_project(home: &Home, mut global: Config, project: &str) -> Result<()> {
     use std::io::IsTerminal;
@@ -342,28 +376,11 @@ fn setup_project(home: &Home, mut global: Config, project: &str) -> Result<()> {
         &crate::account::accounts(),
         Some(project),
     );
-    let Some((chosen, _)) = crate::setup_tui::run(form)? else {
+    let Some((chosen, _)) = crate::setup_tui::run(form, &merged)? else {
         println!("setup cancelled; nothing changed");
         return Ok(());
     };
-    let p = overrides(&global, &chosen);
-    if p == ProjectConfig::default() {
-        global.projects.remove(project);
-    } else {
-        global.projects.insert(project.to_owned(), p);
-    }
-    let path = global.save(home)?;
-    let eff = global.for_project(project);
-    println!(
-        "{project}: GitHub {} · branches {}… · cooks with {}\nsaved in {}",
-        eff.gh_user.as_deref().unwrap_or("(gh's active account)"),
-        eff.branch_prefix,
-        eff.default_agent,
-        path.display()
-    );
-    if eff.gh_user.is_some() {
-        println!("New tabs use it; tabs already open keep the account they started with.");
-    }
+    println!("{}", save_choice(home, &mut global, Some(project), chosen)?);
     Ok(())
 }
 

@@ -134,26 +134,6 @@ fn since(start: &str, now: &str) -> String {
     }
 }
 
-/// An agent's screen without its input box and footer: the conversation,
-/// trailing blank lines dropped. A screen with no input box is kept whole.
-fn conversation(screen: &str) -> Vec<String> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let prompt = lines.iter().rposition(|l| l.trim_start().starts_with('❯'));
-    let end = prompt
-        .and_then(|p| {
-            lines
-                .get(..p)?
-                .iter()
-                .rposition(|l| l.trim_start().starts_with('─'))
-        })
-        .unwrap_or(lines.len());
-    let mut kept: Vec<String> = lines.iter().take(end).map(|l| (*l).to_owned()).collect();
-    while kept.last().is_some_and(|l| l.trim().is_empty()) {
-        kept.pop();
-    }
-    kept
-}
-
 /// Rows `lines` take at `width` columns, wrapped.
 fn rows(lines: &[Line<'_>], width: u16) -> u16 {
     let w = usize::from(width.max(1));
@@ -228,7 +208,10 @@ pub struct Detail {
     pub report: Option<ReportSummary>,
     pub questions: Vec<Question>,
     pub feed: Vec<Activity>,
-    pub screen: Vec<String>,
+    /// Whether its tab is open.
+    pub tab_open: bool,
+    /// Whether its agent is in the middle of a turn (from its tab's footer).
+    pub mid_turn: bool,
     /// Commands the agent launched that have not ended (from its hooks).
     pub runs: Vec<crate::hook::OpenRun>,
     /// Whether its tab logs commands (tabs opened before the hooks do not).
@@ -258,12 +241,13 @@ impl Detail {
             .ok()
             .filter(|t| !t.trim().is_empty())
             .map(|t| ReportSummary::parse(&t));
-        let screen = meta
+        // Only the tab's footer is read: Rex shows the screen itself.
+        let tail = meta
             .block
             .as_ref()
-            .and_then(|b| rex.screen_tail(b, 40).ok().flatten())
-            .map(|t| conversation(&t))
-            .unwrap_or_default();
+            .and_then(|b| rex.screen_tail(b, 6).ok().flatten());
+        let tab_open = tail.is_some();
+        let mid_turn = tail.is_some_and(|t| t.contains("esc to interrupt"));
         let busy = crate::procs::of_task(&meta)
             .unwrap_or_default()
             .into_iter()
@@ -285,7 +269,8 @@ impl Detail {
             stage_label,
             inspection,
             report,
-            screen,
+            tab_open,
+            mid_turn,
         }
     }
 
@@ -338,11 +323,6 @@ impl Detail {
         Line::from(spans)
     }
 
-    /// Whether its agent is in the middle of a turn (from its screen).
-    fn mid_turn(&self) -> bool {
-        self.screen.iter().any(|l| l.contains("esc to interrupt"))
-    }
-
     /// The latest ping, its next step, what it is doing, what it waits on.
     fn now_lines(&self) -> Vec<Line<'static>> {
         let now = crate::util::now_utc();
@@ -366,9 +346,9 @@ impl Detail {
         }
         let doing = self.runs.last().map_or_else(
             || {
-                if self.screen.is_empty() {
+                if !self.tab_open {
                     Span::from("its tab is closed").dim()
-                } else if self.mid_turn() {
+                } else if self.mid_turn {
                     Span::from("working")
                 } else {
                     Span::from("idle at its prompt").fg(Color::Yellow)
@@ -588,75 +568,42 @@ impl Detail {
             .wrap(Wrap { trim: true })
             .block(boxed("activity (newest first)"));
         let run_lines = self.run_lines();
+        let run_h = u16::try_from(run_lines.len())
+            .unwrap_or(1)
+            .saturating_add(2)
+            .min(10);
+        let result_block = Paragraph::new(result.clone())
+            .wrap(Wrap { trim: true })
+            .block(boxed("result"));
+        let running = Paragraph::new(run_lines).block(boxed("running · o opens its terminal"));
         if narrow {
-            // One column: what it did, then what runs; its screen is one key away.
+            // One column: what it did, the feed, what runs.
             let result_h = rows(&result, rest.width.saturating_sub(2)).saturating_add(2);
-            let run_h = u16::try_from(run_lines.len())
-                .unwrap_or(1)
-                .saturating_add(2)
-                .min(8);
             let [result_area, feed_area, run_area] = Layout::vertical([
                 Constraint::Length(result_h.min(rest.height / 3)),
                 Constraint::Min(4),
                 Constraint::Length(run_h),
             ])
             .areas(rest);
-            frame.render_widget(
-                Paragraph::new(result)
-                    .wrap(Wrap { trim: true })
-                    .block(boxed("result")),
-                result_area,
-            );
+            frame.render_widget(result_block, result_area);
             frame.render_widget(feed, feed_area);
-            frame.render_widget(Paragraph::new(run_lines).block(boxed("running")), run_area);
+            frame.render_widget(running, run_area);
             return;
         }
-        let [middle, bottom] =
-            Layout::vertical([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(rest);
+        let [main, run_area] =
+            Layout::vertical([Constraint::Min(6), Constraint::Length(run_h)]).areas(rest);
         let [result_area, feed_area] =
-            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .areas(middle);
-        frame.render_widget(
-            Paragraph::new(result)
-                .wrap(Wrap { trim: true })
-                .block(boxed("result")),
-            result_area,
-        );
+            Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .areas(main);
+        frame.render_widget(result_block, result_area);
         frame.render_widget(feed, feed_area);
-        let [run_area, screen_area] =
-            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .areas(bottom);
-        frame.render_widget(Paragraph::new(run_lines).block(boxed("running")), run_area);
-        let screen: Vec<Line> = if self.screen.is_empty() {
-            vec![Line::from("its tab is closed").dim()]
-        } else {
-            // The end of the conversation: where the agent is now.
-            let h = usize::from(screen_area.height.saturating_sub(2));
-            let skip = self.screen.len().saturating_sub(h);
-            self.screen
-                .iter()
-                .skip(skip)
-                .map(|l| Line::from(l.clone()))
-                .collect()
-        };
-        frame.render_widget(
-            Paragraph::new(screen).block(boxed("screen · o opens its terminal")),
-            screen_area,
-        );
+        frame.render_widget(running, run_area);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_screen_keeps_the_conversation_only() {
-        let screen = "⏺ Tests pass.\n\n✻ Done\n\n────\n❯ \n────\n  Est. usage: $8\n";
-        assert_eq!(conversation(screen), ["⏺ Tests pass.", "", "✻ Done"]);
-        assert_eq!(conversation("plain shell\n$ ls\n"), ["plain shell", "$ ls"]);
-        assert!(conversation("").is_empty());
-    }
 
     #[test]
     fn rows_count_wrapping() {

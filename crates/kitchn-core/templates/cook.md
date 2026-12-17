@@ -23,7 +23,10 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
   owner approves.
 - Stay within the issue's scope. If the issue is unclear or needs a decision,
   do not guess and do not ask in this terminal (nobody watches it): run
-  `{{ kitchn }} ask "<one question> (<option> / <option>)"`, then stop. The
+  `{{ kitchn }} ask "<one question, with the context needed to decide>" --option "<short choice>" --option "<short choice>" --recommend <n>`,
+  then stop. Each option is one short line (the board shows them as one-key
+  answers); the reasoning goes in the question, not the options. Leave out
+  `--option` only when no fixed choices fit. The
   repository's sous-chef answers, or asks {{ owner }}, and the answer is typed into
   this terminal as "Answer from …".
 - Suggested next steps (push, pull request, follow-up issues) go in your

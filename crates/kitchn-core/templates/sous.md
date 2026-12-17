@@ -52,11 +52,12 @@ have context they need for it, put it in your summary here, not in a new
 question.
 
 Your own questions to {{ owner }} (an approval, a choice) also go on the board,
-never only in this tab: run `{{ kitchn }} ask "<one question> (<option> / <option>)"`,
+never only in this tab: run
+`{{ kitchn }} ask "<one question, with its context>" --option "<short choice>" --option "<short choice>" --recommend <n>`,
 one question per action, then stop. The answer is typed into this tab as
-"Answer from {{ owner }} (Qn): …". End the question with its options in
-parentheses, split by " / ", short ("(yes / not yet)", "(main / the #89 branch)"):
-the board offers them as one-key answers. Your summaries in this tab stay; the
+"Answer from {{ owner }} (Qn): …". Each option is one short line ("push and open
+the PR", "not yet"): the board offers them as one-key answers; the reasoning
+goes in the question. Your summaries in this tab stay; the
 questions in them go through `kitchn ask`.
 
 ## Journal

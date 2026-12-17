@@ -29,6 +29,11 @@ pub struct QuestionRow {
     pub text: String,
     /// Its answer, once given.
     pub answer: Option<Answer>,
+    /// The quick answers: the asker's own (`--option`), else read from the
+    /// text. A recommended one starts with ★.
+    pub options: Vec<String>,
+    /// Whether the options were read from the text (so the text lists them).
+    pub parsed: bool,
 }
 
 /// How a question was answered.
@@ -52,6 +57,22 @@ impl QuestionRow {
             n: q.n,
             asked_at: q.asked_at.clone(),
             text: q.text.clone(),
+            options: if q.options.is_empty() {
+                picks(&q.text)
+            } else {
+                q.options
+                    .iter()
+                    .zip(1..)
+                    .map(|(o, n)| {
+                        if q.recommended == Some(n) {
+                            format!("★ {o}")
+                        } else {
+                            o.clone()
+                        }
+                    })
+                    .collect()
+            },
+            parsed: q.options.is_empty(),
             answer: q.answer.clone().map(|text| Answer {
                 text,
                 by: q.answered_by.clone().unwrap_or_default(),
@@ -384,6 +405,15 @@ pub const fn help(history: bool) -> &'static str {
     }
 }
 
+/// "12m ago", "just now", or nothing when the time cannot be read.
+fn ago_phrase(at: &str, now: &str) -> String {
+    match ago(at, now).as_str() {
+        "" => String::new(),
+        "now" => "just now".into(),
+        a => format!("{a} ago"),
+    }
+}
+
 /// The Questions tab's state.
 #[derive(Debug, Default)]
 pub struct Inbox {
@@ -436,7 +466,7 @@ impl Inbox {
         self.cursor = self
             .current(questions)
             .filter(|q| !self.draft(q).is_empty())
-            .map_or(0, |q| picks(&q.text).len());
+            .map_or(0, |q| q.options.len());
     }
 
     /// A key on the tab: ↑↓ pick a row, typing fills the last one, Enter sends
@@ -483,7 +513,7 @@ impl Inbox {
                 Action::None
             };
         };
-        let options = picks(&q.text);
+        let options = q.options.clone();
         let typed = options.len();
         match key.code {
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
@@ -561,7 +591,7 @@ impl Inbox {
         let Some(q) = self.current(questions) else {
             return;
         };
-        let options = picks(&q.text);
+        let options = q.options.clone();
         let width = usize::from(area.width.saturating_sub(8).max(1));
         let typed_rows = self.draft(q).chars().count().div_ceil(width).max(1);
         let picker_h = u16::try_from(options.len() + typed_rows)
@@ -590,7 +620,7 @@ impl Inbox {
             draw_question(frame, detail_area, q, now, false);
             draw_answered(frame, picker, answer, now);
         } else {
-            draw_question(frame, detail_area, q, now, !options.is_empty());
+            draw_question(frame, detail_area, q, now, q.parsed && !options.is_empty());
             self.draw_picker(frame, picker, q, &options);
         }
     }
@@ -772,8 +802,8 @@ fn draw_answered(frame: &mut Frame, area: Rect, answer: &Answer, now: &str) {
                 .padding(ratatui::widgets::Padding::horizontal(1))
                 .title(
                     Line::from(format!(
-                        " ✓ answered by {by} · {} ago ",
-                        ago(&answer.at, now)
+                        " ✓ answered by {by} · {} ",
+                        ago_phrase(&answer.at, now)
                     ))
                     .bold()
                     .fg(Color::Green),
@@ -798,7 +828,12 @@ fn draw_question(frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str, has_
                 .padding(ratatui::widgets::Padding::horizontal(1))
                 .title(Line::from(vec![
                     Span::from(format!(" {} ", q.who)).bold(),
-                    Span::from(format!("· Q{} · asked {} ago ", q.n, ago(&q.asked_at, now))).dim(),
+                    Span::from(format!(
+                        "· Q{} · asked {} ",
+                        q.n,
+                        ago_phrase(&q.asked_at, now)
+                    ))
+                    .dim(),
                 ])),
         ),
         area,
@@ -818,6 +853,8 @@ mod tests {
             asked_at: "2026-12-17T10:00:00Z".into(),
             text: text.into(),
             answer: None,
+            options: picks(text),
+            parsed: true,
         }
     }
 
@@ -1030,5 +1067,14 @@ mod tests {
         assert_eq!(ago("2026-12-17T10:00:00Z", "2026-12-17T13:30:00Z"), "3h");
         assert_eq!(ago("2026-12-14T10:00:00Z", "2026-12-17T10:00:00Z"), "3d");
         assert_eq!(ago("bad", "2026-12-17T10:00:00Z"), "");
+        assert_eq!(
+            ago_phrase("2026-12-17T10:00:00Z", "2026-12-17T10:00:00Z"),
+            "just now"
+        );
+        assert_eq!(
+            ago_phrase("2026-12-17T10:00:00Z", "2026-12-17T10:12:00Z"),
+            "12m ago"
+        );
+        assert_eq!(ago_phrase("bad", "2026-12-17T10:00:00Z"), "");
     }
 }

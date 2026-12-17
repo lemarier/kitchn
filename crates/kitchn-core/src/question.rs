@@ -32,6 +32,35 @@ pub struct Question {
     /// Who answered: `sous-chef` or `owner`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
+    /// The answers the asker offers, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// Which option the asker recommends, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<u32>,
+}
+
+/// A question being asked: its text and the answers it offers.
+#[derive(Debug, Clone, Copy)]
+pub struct Asking<'a> {
+    /// The question.
+    pub text: &'a str,
+    /// The answers offered, in order (may be empty: a free answer).
+    pub options: &'a [String],
+    /// Which option is recommended, from 1.
+    pub recommended: Option<u32>,
+}
+
+impl<'a> Asking<'a> {
+    /// A question with no offered answers.
+    #[must_use]
+    pub const fn text(text: &'a str) -> Self {
+        Self {
+            text,
+            options: &[],
+            recommended: None,
+        }
+    }
 }
 
 impl Question {
@@ -85,8 +114,8 @@ fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
 ///
 /// # Errors
 /// When the task or its questions cannot be written.
-pub fn ask(home: &Home, meta: &mut TaskMeta, text: &str, now: &str) -> Result<Question> {
-    let q = record(home, &meta.id, text, now)?;
+pub fn ask(home: &Home, meta: &mut TaskMeta, asking: Asking<'_>, now: &str) -> Result<Question> {
+    let q = record(home, &meta.id, asking, now)?;
     meta.extra.insert("question_at".into(), now.into());
     home.save(meta)?;
     Ok(q)
@@ -97,17 +126,24 @@ pub fn ask(home: &Home, meta: &mut TaskMeta, text: &str, now: &str) -> Result<Qu
 ///
 /// # Errors
 /// When the questions cannot be written.
-pub fn record(home: &Home, id: &TaskId, text: &str, now: &str) -> Result<Question> {
+pub fn record(home: &Home, id: &TaskId, asking: Asking<'_>, now: &str) -> Result<Question> {
     let mut all = questions(home, id);
     let n = all.iter().map(|q| q.n).max().unwrap_or(0).saturating_add(1);
     let q = Question {
         n,
         task: id.clone(),
         asked_at: now.to_owned(),
-        text: text.trim().to_owned(),
+        text: asking.text.trim().to_owned(),
         answered_at: None,
         answer: None,
         answered_by: None,
+        options: asking
+            .options
+            .iter()
+            .map(|o| o.trim().to_owned())
+            .filter(|o| !o.is_empty())
+            .collect(),
+        recommended: asking.recommended,
     };
     all.push(q.clone());
     write_all(home, id, &all)?;
@@ -207,7 +243,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let mut m = task(&home);
-        let q = ask(&home, &mut m, " Push the O-23 fix? ", "t1")
+        let q = ask(&home, &mut m, Asking::text(" Push the O-23 fix? "), "t1")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!((q.n, q.text.as_str()), (1, "Push the O-23 fix?"));
         assert_eq!(
@@ -250,9 +286,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
-        let q = record(&home, &id, "Push #107?", "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        let q = record(&home, &id, Asking::text("Push #107?"), "t1")
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(q.n, 1);
-        let q2 = record(&home, &id, "Restart #75?", "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        let q2 = record(&home, &id, Asking::text("Restart #75?"), "t1")
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             answer_open(&home, &id, Some(1), "yes", "owner", "t2").unwrap_or_default(),
             Some(vec![1])
@@ -284,13 +322,34 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let mut m = task(&home);
-        ask(&home, &mut m, "one", "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        ask(&home, &mut m, Asking::text("one"), "t1").unwrap_or_else(|e| unreachable!("{e}"));
         let p = path(&home, &m.id);
         let mut text = fs::read_to_string(&p).unwrap_or_default();
         text.push_str("not json\n");
         fs::write(&p, text).unwrap_or_else(|e| unreachable!("{e}"));
-        let q = ask(&home, &mut m, "two", "t2").unwrap_or_else(|e| unreachable!("{e}"));
+        let q =
+            ask(&home, &mut m, Asking::text("two"), "t2").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(q.n, 2);
         assert_eq!(questions(&home, &m.id).len(), 2);
+    }
+
+    #[test]
+    fn offered_answers_are_kept_trimmed_and_old_records_still_read() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let options = [" push it ".to_owned(), String::new(), "not yet".to_owned()];
+        let asking = Asking {
+            text: "Push #107?",
+            options: &options,
+            recommended: Some(1),
+        };
+        let q = record(&home, &id, asking, "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(q.options, ["push it", "not yet"]);
+        assert_eq!(questions(&home, &id), [q]);
+        let old: Question =
+            serde_json::from_str(r#"{"n":1,"task":"eu-sous","asked_at":"t","text":"Go?"}"#)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(old.options.is_empty() && old.recommended.is_none());
     }
 }

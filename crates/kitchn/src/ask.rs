@@ -30,7 +30,50 @@ fn tell_sous(meta: &TaskMeta, text: &str) -> Result<()> {
 
 /// `kitchn ask`: records the question, marks the task as waiting, and hands
 /// the question to the sous-chef. The task is `--task`, else `KR_TASK`.
-pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
+/// The offered answers, each on one line, checked: at most nine, each short,
+/// and a recommendation that names one of them.
+fn checked_options(options: &[String], recommend: Option<u32>) -> Result<Vec<String>> {
+    let options: Vec<String> = options.iter().map(|o| one_line(o)).collect();
+    if options.iter().any(String::is_empty) {
+        bail!("an --option is empty");
+    }
+    if options.len() > 9 {
+        bail!("at most 9 options (one key each); got {}", options.len());
+    }
+    if let Some(long) = options.iter().find(|o| o.chars().count() > 120) {
+        bail!("an option is longer than 120 characters; keep the detail in the question: {long}");
+    }
+    if let Some(n) = recommend {
+        let count = u32::try_from(options.len()).unwrap_or(u32::MAX);
+        if n == 0 || n > count {
+            bail!("--recommend {n} names no option (there are {count})");
+        }
+    }
+    Ok(options)
+}
+
+/// "1) push it (recommended) · 2) not yet", for the sous-chef's message.
+fn options_line(options: &[String], recommend: Option<u32>) -> String {
+    options
+        .iter()
+        .zip(1..)
+        .map(|(o, n)| {
+            if recommend == Some(n) {
+                format!("{n}) {o} (recommended)")
+            } else {
+                format!("{n}) {o}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+pub fn run_ask(
+    task: Option<&str>,
+    text: &str,
+    options: &[String],
+    recommend: Option<u32>,
+) -> Result<()> {
     let home = Home::from_env()?;
     let raw = task
         .map(str::to_owned)
@@ -40,9 +83,15 @@ pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
     if text.is_empty() {
         bail!("the question is empty");
     }
+    let options = checked_options(options, recommend)?;
+    let asking = kitchn_core::Asking {
+        text: &text,
+        options: &options,
+        recommended: recommend,
+    };
     if crate::sous::of_task(&home, &raw).is_some() {
         // The sous-chef asks the owner: on the board, not in its terminal.
-        let q = kitchn_core::record_question(&home, &TaskId::new(&raw)?, &text, &now_utc())?;
+        let q = kitchn_core::record_question(&home, &TaskId::new(&raw)?, asking, &now_utc())?;
         println!(
             "Asked {} on the board's Questions tab (Q{}). Stop here: the answer will be typed into this terminal.",
             owner(&home),
@@ -51,7 +100,7 @@ pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
         return Ok(());
     }
     let mut meta = home.load(&TaskId::new(&raw)?)?;
-    let q = ask(&home, &mut meta, &text, &now_utc())?;
+    let q = ask(&home, &mut meta, asking, &now_utc())?;
     crate::activity::note(
         &home,
         &meta,
@@ -61,11 +110,16 @@ pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
     tell_sous(
         &meta,
         &format!(
-            "kitchn question from {} ({}), Q{}: {} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {} \"<answer>\"",
+            "kitchn question from {} ({}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {} \"<answer>\"",
             label(&meta),
             meta.id,
             q.n,
             q.text,
+            if options.is_empty() {
+                String::new()
+            } else {
+                format!(" | options: {}", options_line(&options, recommend))
+            },
             owner(&home),
             meta.id
         ),
@@ -178,6 +232,34 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: &str) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|o| (*o).to_owned()).collect()
+    }
+
+    #[test]
+    fn options_are_kept_on_one_line_with_their_recommendation() {
+        let o = checked_options(&opts(&["push\n it", "not yet"]), Some(1))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(o, ["push it", "not yet"]);
+        assert_eq!(
+            options_line(&o, Some(1)),
+            "1) push it (recommended) · 2) not yet"
+        );
+        assert_eq!(
+            checked_options(&[], None).unwrap_or_else(|e| unreachable!("{e}")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn bad_options_are_refused() {
+        assert!(checked_options(&opts(&["a", " "]), None).is_err());
+        assert!(checked_options(&opts(&["a", "b"]), Some(3)).is_err());
+        assert!(checked_options(&opts(&["a", "b"]), Some(0)).is_err());
+        assert!(checked_options(&opts(&["a"; 10]), None).is_err());
+        assert!(checked_options(&["x".repeat(121)], None).is_err());
+    }
 
     #[test]
     fn one_line_joins_lines_and_spaces() {

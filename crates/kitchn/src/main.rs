@@ -104,6 +104,13 @@ enum Command {
         task: Option<String>,
         /// The question.
         text: String,
+        /// An answer to offer (repeat it: --option "push it" --option "not yet").
+        /// The board shows them as one-key picks.
+        #[arg(long = "option")]
+        options: Vec<String>,
+        /// Which option you recommend, from 1.
+        #[arg(long)]
+        recommend: Option<u32>,
     },
     /// Answer a worker's open question: typed into its tab and recorded.
     Answer {
@@ -354,7 +361,12 @@ fn run(cli: Cli) -> Result<()> {
             SousAction::Off => sous::switch(&dir, false),
             SousAction::List => sous::list(),
         },
-        Command::Ask { task, text } => ask::run_ask(task.as_deref(), &text),
+        Command::Ask {
+            task,
+            text,
+            options,
+            recommend,
+        } => ask::run_ask(task.as_deref(), &text, &options, recommend),
         Command::Answer {
             by,
             question,

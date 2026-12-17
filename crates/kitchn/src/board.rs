@@ -23,6 +23,8 @@ use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 const REFRESH: Duration = Duration::from_secs(5);
+/// The board's title when it shows every project.
+const ALL_PROJECTS: &str = "all projects";
 
 /// The project a board shows: a checkout's folder name (`eu-fstp`), or all.
 fn project_of(m: &TaskMeta) -> &str {
@@ -390,6 +392,8 @@ impl App {
 
     fn draw_tasks(&mut self, frame: &mut Frame, body: ratatui::layout::Rect) {
         let Some(snap) = &self.snap else { return };
+        // A one-project board needs no REPO column.
+        let repo_width = if self.title == ALL_PROJECTS { 9 } else { 0 };
         let rows = snap.tasks.iter().map(|r| {
             let verdict = match r.inspection.split_whitespace().next() {
                 Some("sound") => Style::new().fg(Color::Green),
@@ -412,7 +416,7 @@ impl App {
         let table = Table::new(
             rows,
             [
-                Constraint::Length(9),
+                Constraint::Length(repo_width),
                 Constraint::Length(13),
                 Constraint::Length(6),
                 Constraint::Length(16),
@@ -536,7 +540,7 @@ fn spawn_reader(
 fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
-    let title = project.clone().unwrap_or_else(|| "all projects".into());
+    let title = project.clone().unwrap_or_else(|| ALL_PROJECTS.into());
     spawn_reader(refresh_rx, tx, project)?;
     let mut app = App {
         snap: None,

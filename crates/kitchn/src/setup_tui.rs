@@ -49,6 +49,8 @@ impl Field {
     ];
     /// One project's overrides.
     const PROJECT: [Self; 3] = [Self::GhUser, Self::Prefix, Self::Agent];
+    /// One project's overrides when it is not on GitHub: no gh account.
+    const PROJECT_NOT_GITHUB: [Self; 2] = [Self::Prefix, Self::Agent];
 
     const fn label(self) -> &'static str {
         match self {
@@ -121,6 +123,8 @@ pub struct Form {
     accounts: Vec<GhAccount>,
     gh: usize,
     project: Option<String>,
+    /// Where a project not on GitHub is hosted, for its side panel.
+    host_note: Option<String>,
     /// Inside the board: no palette field, Esc discards.
     embedded: bool,
 }
@@ -150,6 +154,7 @@ impl Form {
             accounts: accounts.to_vec(),
             gh,
             project: project.map(str::to_owned),
+            host_note: None,
             embedded: false,
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
@@ -166,6 +171,18 @@ impl Form {
             tools: tools.to_vec(),
             home: home.display().to_string(),
         }
+    }
+
+    /// For a project not on GitHub: no gh account field; `note` (where it is
+    /// hosted) in the side panel instead.
+    #[must_use]
+    pub fn hosted_on(mut self, note: Option<String>) -> Self {
+        if note.is_some() && self.project.is_some() {
+            self.fields = &Field::PROJECT_NOT_GITHUB;
+            self.focus = 0;
+        }
+        self.host_note = note;
+        self
     }
 
     /// For the board's Setup tab: no palette field; Esc discards edits.
@@ -536,7 +553,33 @@ impl Form {
         );
     }
 
+    /// Where a project not on GitHub is hosted, instead of gh's accounts.
+    fn draw_host(frame: &mut Frame, area: Rect, note: &str) {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" Code host ")
+            .border_style(Style::new().fg(DIM));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let lines = vec![
+            Line::from(note.to_owned()),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "found from the checkout's origin; no GitHub account is used",
+                Style::new().fg(DIM),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            inner.inner(ratatui::layout::Margin::new(1, 1)),
+        );
+    }
+
     fn draw_tools(&self, frame: &mut Frame, area: Rect) {
+        if let (Some(_), Some(note)) = (&self.project, &self.host_note) {
+            Self::draw_host(frame, area, note);
+            return;
+        }
         if self.project.is_some() || self.field() == Field::GhUser {
             self.draw_accounts(frame, area);
             return;
@@ -616,6 +659,41 @@ pub fn run(mut form: Form, base: &Config) -> Result<Option<(Config, bool)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_not_on_github_has_no_gh_account_field() {
+        let f = Form::new(
+            &Config::default(),
+            &[],
+            Path::new("/h"),
+            false,
+            &[],
+            Some("specs"),
+        )
+        .hosted_on(Some("GitLab git.example.org/team/specs · glab".into()));
+        assert_eq!(f.fields, &Field::PROJECT_NOT_GITHUB);
+        assert!(!f.fields.contains(&Field::GhUser));
+    }
+
+    #[test]
+    fn a_github_project_keeps_its_gh_account_field() {
+        let f = Form::new(
+            &Config::default(),
+            &[],
+            Path::new("/h"),
+            false,
+            &[],
+            Some("eu"),
+        )
+        .hosted_on(None);
+        assert!(f.fields.contains(&Field::GhUser));
+        let global = Form::new(&Config::default(), &[], Path::new("/h"), false, &[], None)
+            .hosted_on(Some("x".into()));
+        assert!(
+            global.fields.contains(&Field::GhUser),
+            "the global form is not a project's"
+        );
+    }
 
     fn press(form: &mut Form, code: KeyCode) -> Outcome {
         form.key(KeyEvent::new(code, KeyModifiers::NONE))

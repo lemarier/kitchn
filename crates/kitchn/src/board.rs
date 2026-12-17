@@ -1091,6 +1091,15 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
 }
 
 /// The Setup tab's form: this project's overrides, or the global settings.
+/// Where a project is hosted, when it is not GitHub (from its sous-chef's record).
+fn not_github(home: &Home, project: &str) -> Option<String> {
+    let repo = crate::sous::Sous::new(home, project).meta()?.repo;
+    match crate::code_host::CodeHost::from_repo(&repo, "gh".into()) {
+        crate::code_host::CodeHost::GitHub { .. } => None,
+        other => Some(other.describe()),
+    }
+}
+
 fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     let home = Home::from_env().unwrap_or_else(|_| Home::new("/"));
     let global = kitchn_core::Config::read(&home).unwrap_or_default();
@@ -1103,6 +1112,7 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
         &crate::account::accounts(),
         project,
     )
+    .hosted_on(project.and_then(|p| not_github(&home, p)))
     .embedded()
 }
 

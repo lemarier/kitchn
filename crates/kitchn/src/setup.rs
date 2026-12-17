@@ -133,8 +133,14 @@ pub fn tool_checks() -> Vec<Tool> {
         Tool {
             name: "gh",
             found: on_path("gh") && gh_auth(),
-            needed: true,
-            what: "issues and PRs (logged in)",
+            needed: false,
+            what: "GitHub issues and PRs (logged in)",
+        },
+        Tool {
+            name: "glab",
+            found: on_path("glab"),
+            needed: false,
+            what: "GitLab issues and MRs",
         },
         Tool {
             name: "claude",

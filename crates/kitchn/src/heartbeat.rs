@@ -121,7 +121,7 @@ fn beat(
             rex.send_line(
                 block,
                 &format!(
-                    "Status check from the sous-chef: nothing from you in {quiet} min. Run kitchn ping \"<one line: what you are doing and what is next>\" now, then carry on. If you are stuck, say so with kitchn ask."
+                    "Status check from the sous-chef: nothing from you in {quiet} min. Run kitchn ping \"<one line: where you are>\" --next \"<what you do next>\" now, then carry on. If you are stuck, say so with kitchn ask."
                 ),
             )?;
             note(

@@ -618,13 +618,23 @@ impl App {
             );
             return;
         }
+        // Narrow (a phone, a side pane): drop the agent and inspection columns.
+        let keep = |i: usize| body.width >= 90 || !matches!(i, 2 | 4);
+        let pick = |cells: Vec<Span<'static>>| -> Vec<Span<'static>> {
+            cells
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, c)| c)
+                .collect()
+        };
         let rows = shown.iter().map(|r| {
             let verdict = match r.inspection.split_whitespace().next() {
                 Some("sound") => Style::new().fg(Color::Green),
                 Some("revise" | "blocked" | "failed") => Style::new().fg(Color::Yellow),
                 _ => Style::new().dim(),
             };
-            Row::new(vec![
+            Row::new(pick(vec![
                 Span::from(r.repo.clone()).dim(),
                 if r.is_cook {
                     Span::from(r.what.clone()).bold()
@@ -635,23 +645,35 @@ impl App {
                 Span::styled(r.stage.clone(), Style::new().fg(r.stage_color)),
                 Span::styled(r.inspection.clone(), verdict),
                 Span::from(r.detail.clone()),
-            ])
+            ]))
         });
+        let widths = [
+            Constraint::Length(repo_width),
+            Constraint::Length(13),
+            Constraint::Length(6),
+            Constraint::Length(18),
+            Constraint::Length(11),
+            Constraint::Fill(1),
+        ];
+        let header = ["REPO", "TASK", "AGENT", "STAGE", "INSPECTION", "DETAIL"];
         let table = Table::new(
             rows,
-            [
-                Constraint::Length(repo_width),
-                Constraint::Length(13),
-                Constraint::Length(6),
-                Constraint::Length(18),
-                Constraint::Length(11),
-                Constraint::Fill(1),
-            ],
+            widths
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, w)| w),
         )
         .header(
-            Row::new(["REPO", "TASK", "AGENT", "STAGE", "INSPECTION", "DETAIL"])
-                .bold()
-                .underlined(),
+            Row::new(
+                header
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| keep(*i))
+                    .map(|(_, h)| h),
+            )
+            .bold()
+            .underlined(),
         )
         .row_highlight_style(Style::new().reversed())
         .block(Block::bordered().title(self.filter_title(&snap.tasks)));

@@ -24,7 +24,12 @@ fn checkpoint(worktree: &Path) -> Option<(String, bool)> {
 /// Records `text` in `meta`'s feed. Never fails the caller: a feed is a
 /// record, not a step; an error is only reported on stderr.
 pub fn note(home: &Home, meta: &TaskMeta, kind: ActivityKind, text: &str) {
-    let mut entry = Activity::new(&now_utc(), kind, text);
+    note_entry(home, meta, Activity::new(&now_utc(), kind, text));
+}
+
+/// Records `entry`, with the worktree's commit as its checkpoint. Never fails
+/// the caller.
+fn note_entry(home: &Home, meta: &TaskMeta, mut entry: Activity) {
     if let Some((head, dirty)) = meta
         .worktree
         .as_deref()
@@ -40,7 +45,7 @@ pub fn note(home: &Home, meta: &TaskMeta, kind: ActivityKind, text: &str) {
 
 /// `kitchn ping [--task ID] TEXT`: an agent's progress note. The task
 /// defaults to `KR_TASK`, which kitchn sets in every agent's tab.
-pub fn run_ping(task: Option<&str>, text: &str) -> Result<()> {
+pub fn run_ping(task: Option<&str>, text: &str, next: Option<&str>) -> Result<()> {
     let home = Home::from_env()?;
     let id = match task {
         Some(t) => t.to_owned(),
@@ -51,7 +56,9 @@ pub fn run_ping(task: Option<&str>, text: &str) -> Result<()> {
         anyhow::bail!("an empty ping says nothing; write one line on how it goes");
     }
     let meta = home.load(&TaskId::new(&id)?)?;
-    note(&home, &meta, ActivityKind::Ping, text);
+    let entry =
+        Activity::new(&now_utc(), ActivityKind::Ping, text).with_next(next.unwrap_or_default());
+    note_entry(&home, &meta, entry);
     println!("noted for {id}");
     Ok(())
 }
@@ -119,6 +126,6 @@ mod tests {
 
     #[test]
     fn empty_pings_are_refused() {
-        assert!(run_ping(Some("r-i1"), "   ").is_err());
+        assert!(run_ping(Some("r-i1"), "   ", None).is_err());
     }
 }

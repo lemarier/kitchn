@@ -58,13 +58,21 @@ pub fn last_message(tail: &str) -> Option<Vec<&str>> {
         })
     })?;
     let rest = lines.get(start..)?;
+    // It ends where the screen moves on: the next tool call or message, a
+    // tool's output, a status line, the input box.
     let end = rest
         .iter()
+        .skip(1)
         .position(|l| {
             let t = l.trim_start();
-            t.starts_with('✻') || t.starts_with('─') || t.starts_with("next:") || t.starts_with('❯')
+            t.starts_with('✻')
+                || t.starts_with('─')
+                || t.starts_with("next:")
+                || t.starts_with('❯')
+                || t.starts_with('⏺')
+                || t.starts_with('⎿')
         })
-        .unwrap_or(rest.len());
+        .map_or(rest.len(), |p| p + 1);
     rest.get(..end).map(<[&str]>::to_vec)
 }
 
@@ -336,6 +344,21 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_message_stops_at_the_next_tool_call() {
+        let tail = "⏺ The batch had real failures.\n  I'll look at the dates.\n\n⏺ Bash(grep -c FAILED ws2.log)\n  ⎿  130\n";
+        assert_eq!(
+            last_message(tail),
+            Some(vec![
+                "⏺ The batch had real failures.",
+                "  I'll look at the dates.",
+                ""
+            ])
+        );
+        assert_eq!(last_message("⏺ Bash(ls)\n  ⎿  a\n"), None);
+        assert_eq!(last_message("⏺ Done.\n"), Some(vec!["⏺ Done."]));
+    }
     use kitchn_core::{ProgramStatus, TaskId};
     use std::path::PathBuf;
 

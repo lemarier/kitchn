@@ -36,7 +36,7 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
 ## Progress
 
 At each milestone (plan made, a part working, tests green, committed, blocked)
-run `{{ kitchn }} ping "<one line: what is done and what is next>"`. It goes in
+run `{{ kitchn }} ping "<one line: what is done>" --next "<what you do next>"`. It goes in
 your activity feed, which the sous-chef and {{ owner }} read instead of this
 terminal, with your current commit as a checkpoint. When kitchn asks for a
 status, answer with a ping and carry on.

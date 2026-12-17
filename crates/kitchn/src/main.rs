@@ -193,6 +193,9 @@ enum Command {
         task: Option<String>,
         /// One line on how it goes.
         text: String,
+        /// What you do next.
+        #[arg(long)]
+        next: Option<String>,
     },
     /// Keep working cooks' activity current, ask quiet ones for a status,
     /// and tell the sous-chef about ones that stay quiet (a preview without
@@ -312,7 +315,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
-        Command::Ping { task, text } => activity::run_ping(task.as_deref(), &text),
+        Command::Ping { task, text, next } => {
+            activity::run_ping(task.as_deref(), &text, next.as_deref())
+        }
         Command::Watchdog { confirm } => procs::run_watchdog(confirm),
         Command::Procs { id, json } => procs::run_procs(id.as_deref(), json),
         Command::Stop { task, pid } => procs::run_stop(&task, pid),

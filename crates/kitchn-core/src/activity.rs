@@ -60,24 +60,40 @@ pub struct Activity {
     /// Uncommitted changes were present then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dirty: bool,
+    /// What the agent does next (a ping's `--next`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// `text` on one line, cut to `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", flat.get(..cut).unwrap_or_default()),
+        None => flat,
+    }
 }
 
 impl Activity {
     /// An entry; `text` is flattened to one line and cut to a sane length.
     #[must_use]
     pub fn new(at: &str, kind: Kind, text: &str) -> Self {
-        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = match one_line.char_indices().nth(MAX_TEXT) {
-            Some((cut, _)) => format!("{}…", one_line.get(..cut).unwrap_or_default()),
-            None => one_line,
-        };
         Self {
             at: at.to_owned(),
             kind,
-            text,
+            text: one_line(text, MAX_TEXT),
             head: None,
             dirty: false,
+            next: None,
         }
+    }
+
+    /// The same entry with the agent's next step (empty: none).
+    #[must_use]
+    pub fn with_next(mut self, next: &str) -> Self {
+        let next = one_line(next, MAX_TEXT / 2);
+        self.next = (!next.is_empty()).then_some(next);
+        self
     }
 
     /// The same entry as a checkpoint at `head`.
@@ -130,6 +146,24 @@ pub fn recent(home: &Home, id: &TaskId, limit: usize) -> Vec<Activity> {
 mod tests {
     use super::*;
     use crate::task::TaskId;
+
+    #[test]
+    fn a_next_step_is_kept_on_one_line_and_empty_is_none() {
+        let a = Activity::new("t", Kind::Ping, "tests green").with_next("commit\n  then report");
+        assert_eq!(a.next.as_deref(), Some("commit then report"));
+        assert_eq!(
+            Activity::new("t", Kind::Ping, "x").with_next("  ").next,
+            None
+        );
+        let long = Activity::new("t", Kind::Ping, "x").with_next(&"y".repeat(1000));
+        assert!(
+            long.next
+                .is_some_and(|n| n.chars().count() == MAX_TEXT / 2 + 1)
+        );
+        let old: Activity = serde_json::from_str(r#"{"at":"t","kind":"ping","text":"x"}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(old.next, None);
+    }
 
     fn setup() -> (tempfile::TempDir, Home, TaskId) {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));

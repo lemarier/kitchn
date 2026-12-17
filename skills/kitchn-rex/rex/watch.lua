@@ -147,7 +147,7 @@ rex.every(20, flush)
 
 -- Keep the Cook picker's saved list fresh.
 rex.every(300, function()
-  for _, r in ipairs(roots(status())) do kr_detached({ "next", "-C", r, "--json" }) end
+  for _, r in ipairs(roots(status())) do kitchn_detached({ "next", "-C", r, "--json" }, true) end
 end)
 
 -- Disk: log what the cooks' build output uses (to measure git-cow), and when

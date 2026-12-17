@@ -5,6 +5,7 @@ mod board;
 mod cook;
 mod inspect;
 mod launch;
+mod next;
 mod ops;
 mod repo;
 mod sous;
@@ -117,6 +118,15 @@ enum Command {
         #[arg(long)]
         tab: bool,
     },
+    /// Which open issue to cook next, and why the others wait.
+    Next {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// Print JSON (the palette's format).
+        #[arg(long)]
+        json: bool,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -182,6 +192,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board { project } => board::run(project),
+        Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Watch { tab } => watch::run(tab),
         Command::Sous { action, dir, force } => match action.unwrap_or(SousAction::Ensure) {
             SousAction::Ensure => sous::ensure(&dir, None, force).map(drop),

@@ -239,11 +239,11 @@ fn fetch_issue(repo: &Repo, number: u64) -> Result<IssueView> {
     Ok(issue)
 }
 
-/// Refreshes the Cook picker's list (still bash kr), starts the repository's
-/// sous-chef if it is not there, and tells the palette.
+/// Refreshes the Cook picker's list, starts the repository's sous-chef if it
+/// is not there, and tells the palette.
 fn after_start(repo: &Repo, args: &CookArgs<'_>, stack: Option<&StackInfo>) {
     let root = repo.root.display().to_string();
-    spawn_detached(&legacy_kr(), &["next", "-C", &root, "--json"]);
+    spawn_detached(Path::new(&kitchn_exe()), &["next", "-C", &root, "--json"]);
     spawn_detached(Path::new(&kitchn_exe()), &["sous", "-C", &root]);
     let stacked = stack.map_or_else(String::new, |s| format!(", stacked on #{}", s.issue));
     say(&format!(

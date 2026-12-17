@@ -27,6 +27,7 @@ const TEMPLATES: &[(&str, &str)] = &[
         "parts/cook-finish.md",
         include_str!("../templates/parts/cook-finish.md"),
     ),
+    ("parts/host.md", include_str!("../templates/parts/host.md")),
     ("cook.md", include_str!("../templates/cook.md")),
     ("inspect.md", include_str!("../templates/inspect.md")),
     ("sous.md", include_str!("../templates/sous.md")),
@@ -111,6 +112,10 @@ pub struct CookBrief {
     pub issue_url: String,
     /// The issue's body (untrusted).
     pub issue_body: String,
+    /// Where the repository is hosted: github, gitlab or local.
+    pub host: String,
+    /// Skills the agent uses for this repository.
+    pub skills: Vec<String>,
 }
 
 /// What an inspector's brief says.
@@ -159,6 +164,10 @@ pub struct SousBrief {
     pub standards_dir: String,
     /// Which standards to read.
     pub standards: Vec<String>,
+    /// Where the repository is hosted: github, gitlab or local.
+    pub host: String,
+    /// Skills the agent uses for this repository.
+    pub skills: Vec<String>,
 }
 
 /// Findings from another task, for a fix round.
@@ -246,6 +255,8 @@ mod tests {
             issue_title: "Fix it".into(),
             issue_url: "https://x/7".into(),
             issue_body: "Body with <b>html</b> & {{ braces }}".into(),
+            host: "github".into(),
+            skills: Vec::new(),
         }
     }
 
@@ -348,25 +359,49 @@ mod tests {
         assert!(text.contains("- Read only."));
     }
 
+    fn sous(host: &str, skills: &[&str]) -> String {
+        Briefs::new()
+            .and_then(|b| {
+                b.render(
+                    "sous.md",
+                    &SousBrief {
+                        owner: "Dana".into(),
+                        slug: "o/eu".into(),
+                        name: "eu".into(),
+                        root: "/r/eu".into(),
+                        journal: "/k/sous/eu/journal.md".into(),
+                        kitchn: "/bin/kitchn".into(),
+                        role_card: "# Coordinator".into(),
+                        standards_dir: "/s".into(),
+                        standards: vec!["planning.md".into()],
+                        host: host.into(),
+                        skills: skills.iter().map(|s| (*s).to_owned()).collect(),
+                    },
+                )
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn a_gitlab_sous_brief_says_merge_request_and_its_skills() {
+        let text = sous("gitlab", &["etsi"]);
+        assert!(text.contains("Hosted on GitLab (o/eu)"));
+        assert!(text.contains("glab mr create"));
+        assert!(text.contains("Use these skills for this repository's work: `etsi`."));
+        assert!(!text.contains("next -C"), "kitchn next is GitHub only");
+    }
+
+    #[test]
+    fn a_git_only_sous_brief_has_no_code_host() {
+        let text = sous("local", &[]);
+        assert!(text.contains("No code host: git only."));
+        assert!(!text.contains("Use these skills"));
+        assert!(sous("github", &[]).contains("next -C /r/eu"));
+    }
+
     #[test]
     fn sous_brief_names_its_project_and_tools() {
-        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
-        let text = b
-            .render(
-                "sous.md",
-                &SousBrief {
-                    owner: "Dana".into(),
-                    slug: "o/eu".into(),
-                    name: "eu".into(),
-                    root: "/r/eu".into(),
-                    journal: "/k/sous/eu/journal.md".into(),
-                    kitchn: "/bin/kitchn".into(),
-                    role_card: "# Coordinator".into(),
-                    standards_dir: "/s".into(),
-                    standards: vec!["planning.md".into()],
-                },
-            )
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let text = sous("github", &[]);
         for want in [
             "# Sous-chef brief: o/eu",
             "/bin/kitchn board eu",

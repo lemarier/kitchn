@@ -47,6 +47,10 @@ pub struct Config {
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gh_user: Option<String>,
+    /// Skills the briefs tell agents to use (`etsi`, …); a project's list
+    /// replaces this one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     /// Per-project overrides, by the checkout's folder name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectConfig>,
@@ -190,6 +194,9 @@ pub struct ProjectConfig {
     /// This project's stations, over the global ones.
     #[serde(skip_serializing_if = "Stations::is_unset")]
     pub stations: Stations,
+    /// Skills for this project's agents, instead of the global list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
 }
 
 /// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
@@ -227,6 +234,7 @@ impl Default for Config {
             process_alert_minutes: 30,
             quiet_minutes: 30,
             gh_user: None,
+            skills: Vec::new(),
             projects: BTreeMap::new(),
         }
     }
@@ -281,6 +289,9 @@ impl Config {
                 c.branch_prefix.clone_from(b);
             }
             c.stations = c.stations.overridden_by(&p.stations);
+            if let Some(s) = &p.skills {
+                c.skills.clone_from(s);
+            }
         }
         c
     }
@@ -451,6 +462,18 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_skills_list_replaces_the_global_one() {
+        let c: Config = serde_json::from_value(serde_json::json!({
+            "skills": ["writing"],
+            "projects": { "en-304-620-1": { "skills": ["etsi"] }, "eu": {} }
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.for_project("en-304-620-1").skills, ["etsi"]);
+        assert_eq!(c.for_project("eu").skills, ["writing"]);
+        assert!(Config::default().for_project("x").skills.is_empty());
+    }
 
     #[test]
     fn defaults_from_a_name() {

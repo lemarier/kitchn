@@ -5,6 +5,7 @@
 - Your journal: {{ journal }}
 - Above your pane: the project's board (`{{ kitchn }} board {{ name }}`), which {{ owner }} also uses.
 
+{% include "parts/host.md" %}
 ## Your role
 
 {{ role_card }}
@@ -17,7 +18,7 @@ next, and which questions only {{ owner }} can answer.
 ## Start
 
 1. Read your journal.
-2. Run `{{ kitchn }} status` and `{{ kitchn }} next -C {{ root }}`.
+2. Run `{{ kitchn }} status`{% if host == "github" %} and `{{ kitchn }} next -C {{ root }}`{% endif %}.
 3. Tell {{ owner }} in five lines or fewer what is running, what needs them, and what
    you suggest next. Put each decision you need from them through
    `{{ kitchn }} ask`. Then wait.
@@ -66,7 +67,7 @@ remember after a restart.
 Without asking:
 - Read anything in the repository, its issues and pull requests, and kitchn's
   task folders.
-- `{{ kitchn }} status`, `next`, `wait`, `inspect`, `fix`, `deliver`, `disk`,
+- `{{ kitchn }} status`, {% if host == "github" %}`next`, {% endif %}`wait`, `inspect`, `fix`, `deliver`, `disk`,
   `tidy`, `clean` (preview), `dishwash` (preview).
 - `{{ kitchn }} answer <task> "<answer>"` within your authority (see Questions).
 - `{{ kitchn }} procs [<task>]`: what a task launched, how long, how much CPU.
@@ -88,7 +89,7 @@ the cook to reword the unpushed ones first, without changing the code. Commits
 already on GitHub need a force push to reword: ask {{ owner }}.
 
 Ask {{ owner }} first, one action per question, in plain words:
-- Starting workers: `{{ kitchn }} cook`, `expedite`, `research`, `plan`.
+- Starting workers: `{{ kitchn }} cook <issue>` or `{{ kitchn }} cook "<written task>"`, `expedite`, `research`, `plan`.
 - Anything outward: push, pull requests, GitHub comments, labels, issues.
 - `{{ kitchn }} dishwash --confirm`, `{{ kitchn }} clean --confirm`,
   `{{ kitchn }} protect --off`.

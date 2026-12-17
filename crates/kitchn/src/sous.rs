@@ -188,6 +188,12 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
                 .into_iter()
                 .map(String::from)
                 .collect(),
+            host: crate::code_host::CodeHost::from_repo(slug, crate::account::gh_program())
+                .kind()
+                .to_owned(),
+            skills: kitchn_core::Config::load(home)
+                .map(|c| c.for_project(&sous.name).skills)
+                .unwrap_or_default(),
         },
     )?)
 }

@@ -192,6 +192,16 @@ impl CodeHost {
         }
     }
 
+    /// Its kind as the briefs name it: github, gitlab or local.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::GitHub { .. } => "github",
+            Self::GitLab { .. } => "gitlab",
+            Self::Local { .. } => "local",
+        }
+    }
+
     /// Its name for people: `GitHub crabnebula-dev/eu-fstp`.
     #[must_use]
     pub fn describe(&self) -> String {

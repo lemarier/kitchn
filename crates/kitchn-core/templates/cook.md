@@ -15,6 +15,7 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
 
 {{ role_card }}
 {% include "parts/standards.md" %}
+{% include "parts/host.md" %}
 ## Authority
 
 - Edit files in your worktree and commit on your branch. Stay within the

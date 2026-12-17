@@ -282,6 +282,10 @@ fn render_brief(
             issue_title: issue.title.clone(),
             issue_url: issue.url.clone(),
             issue_body: issue.body.clone(),
+            host: repo.host.kind().to_owned(),
+            skills: Config::load(home)
+                .map(|c| c.for_project(&repo.name).skills)
+                .unwrap_or_default(),
         },
     )?)
 }

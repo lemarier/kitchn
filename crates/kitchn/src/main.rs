@@ -45,10 +45,10 @@ enum Command {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
         dir: std::path::PathBuf,
-        /// claude or codex.
-        #[arg(long, default_value = "claude")]
-        agent: kitchn_core::Agent,
-        /// The agent's model.
+        /// claude or codex (default: the cook station in kitchn's settings).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the cook station's).
         #[arg(long)]
         model: Option<String>,
         /// Start the branch from this instead of the default branch or a stack.

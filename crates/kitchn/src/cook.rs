@@ -21,9 +21,9 @@ pub struct CookArgs<'a> {
     pub dir: &'a Path,
     /// The issue number.
     pub issue: u64,
-    /// Which agent cooks.
-    pub agent: Agent,
-    /// `--model` for the agent.
+    /// Which agent cooks (default: the cook station's).
+    pub agent: Option<Agent>,
+    /// `--model` for the agent (default: the cook station's).
     pub model: Option<String>,
     /// What the branch starts from, instead of the default or a stack.
     pub base: Option<String>,
@@ -239,14 +239,13 @@ fn fetch_issue(repo: &Repo, number: u64) -> Result<IssueView> {
 
 /// Refreshes the Cook picker's list, starts the repository's sous-chef if it
 /// is not there, and tells the palette.
-fn after_start(repo: &Repo, args: &CookArgs<'_>, stack: Option<&StackInfo>) {
+fn after_start(repo: &Repo, args: &CookArgs<'_>, agent: Agent, stack: Option<&StackInfo>) {
     let root = repo.root.display().to_string();
     spawn_detached(Path::new(&kitchn_exe()), &["next", "-C", &root, "--json"]);
     spawn_detached(Path::new(&kitchn_exe()), &["sous", "-C", &root]);
     let stacked = stack.map_or_else(String::new, |s| format!(", stacked on #{}", s.issue));
     say(&format!(
-        "Cook #{n} started with {}{stacked}: tab \"cook #{n}\" in {}",
-        args.agent,
+        "Cook #{n} started with {agent}{stacked}: tab \"cook #{n}\" in {}",
         repo.name,
         n = args.issue
     ));
@@ -261,7 +260,10 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let id = TaskId::new(&format!("{}-i{}", repo.name, args.issue))?;
     refuse_open(&home, &rex, &id)?;
 
-    let config = Config::load(&home)?;
+    let config = Config::load(&home)?.for_project(&repo.name);
+    let (station_agent, station_model) = config.station(kitchn_core::Post::Cook);
+    let agent = args.agent.or(station_agent).unwrap_or(Agent::Claude);
+    let model = args.model.clone().or(station_model);
     let prefix = config.branch_prefix.clone();
     let branch = format!("{prefix}{}", slugify(&issue.title, 32));
     repo.git(&["fetch", "-q", "origin"])?;
@@ -298,9 +300,8 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         title: format!("cook #{}", args.issue),
         cwd: &wt,
         task_id: id.as_str(),
-        agent: args.agent,
-        args: args
-            .model
+        agent,
+        args: model
             .iter()
             .flat_map(|m| ["--model".to_owned(), m.clone()])
             .collect(),
@@ -325,7 +326,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         repo: repo.slug.clone(),
         root: repo.root.clone(),
         worktree: Some(wt.clone()),
-        agent: args.agent,
+        agent,
         window: Some(pane.window),
         block: Some(pane.block.clone()),
         issue: Some(args.issue),
@@ -342,14 +343,16 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
             &m,
             kitchn_core::ActivityKind::Event,
             &format!(
-                "started with {} on {}",
-                args.agent,
+                "started with {agent}{} on {}",
+                model
+                    .as_deref()
+                    .map_or_else(String::new, |m| format!(" ({m})")),
                 m.branch.as_deref().unwrap_or("?")
             ),
         );
     }
     println!("{id}\t{}\t{}", pane.block, wt.display());
 
-    after_start(&repo, args, stack.as_ref());
+    after_start(&repo, args, agent, stack.as_ref());
     Ok(())
 }

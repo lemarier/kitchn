@@ -211,6 +211,10 @@ fn relaunch(
     round: u32,
     brief: String,
 ) -> Result<TaskMeta> {
+    let (station_agent, station_model) =
+        crate::launch::station(home, &meta.root, kitchn_core::Post::Cook)?;
+    // The station's model fits only the station's agent.
+    let model = station_model.filter(|_| station_agent.is_none_or(|a| a == agent));
     // Retire the previous agent's tab: its turn is over and one writer is allowed.
     if let Some(b) = &meta.block {
         rex.close_block(b)?;
@@ -227,7 +231,7 @@ fn relaunch(
         cwd: wt,
         task_id: meta.id.as_str(),
         agent,
-        args: Vec::new(),
+        args: crate::launch::model_args(model),
         prompt: brief,
         place: repo_place(rex, &name)?,
     }

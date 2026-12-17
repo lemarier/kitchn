@@ -21,8 +21,9 @@ pub struct Config {
     pub owner: String,
     /// New branches start with this (`dana/`). `KR_BRANCH_PREFIX` overrides.
     pub branch_prefix: String,
-    /// The agent that cooks unless told otherwise.
-    pub default_agent: Agent,
+    /// Which agent and model work each post.
+    #[serde(skip_serializing_if = "Stations::is_unset")]
+    pub stations: Stations,
     /// Warn and clean below this many GB free. `KR_MIN_FREE_GB` overrides.
     pub min_free_gb: u64,
     /// Line tables instead of full debug info in cooks' Rust builds.
@@ -51,6 +52,130 @@ pub struct Config {
     pub projects: BTreeMap<String, ProjectConfig>,
 }
 
+/// Who works one post: an agent and, optionally, its model. Unset fields
+/// fall back (project → global → kitchn's default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
+pub struct Station {
+    /// claude or codex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+    /// Passed to the agent as `--model`, as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Station {
+    /// `self`, with `over`'s fields where set.
+    #[must_use]
+    pub fn overridden_by(&self, over: &Self) -> Self {
+        Self {
+            agent: over.agent.or(self.agent),
+            model: over.model.clone().or_else(|| self.model.clone()),
+        }
+    }
+
+    fn is_unset(&self) -> bool {
+        self.agent.is_none() && self.model.is_none()
+    }
+}
+
+/// A post in the brigade, each with its [`Station`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Post {
+    /// The project's coordinator.
+    SousChef,
+    /// Writes code for an issue (and its fix rounds).
+    Cook,
+    /// Checks a finished result, read only.
+    Inspector,
+    /// Reviews pull requests.
+    Expediter,
+    /// Researches a question.
+    Commis,
+    /// Plans and keeps issues tidy.
+    Gardener,
+}
+
+/// Every post's station.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
+pub struct Stations {
+    /// The sous-chef (Claude only: it resumes by session id).
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub sous_chef: Station,
+    /// Cooks and their fix rounds.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub cook: Station,
+    /// Inspectors (default: the agent that did not write the result).
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub inspector: Station,
+    /// PR reviewers.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub expediter: Station,
+    /// Researchers.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub commis: Station,
+    /// Issue upkeep.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub gardener: Station,
+}
+
+impl Stations {
+    /// The station of `post`.
+    #[must_use]
+    pub const fn get(&self, post: Post) -> &Station {
+        match post {
+            Post::SousChef => &self.sous_chef,
+            Post::Cook => &self.cook,
+            Post::Inspector => &self.inspector,
+            Post::Expediter => &self.expediter,
+            Post::Commis => &self.commis,
+            Post::Gardener => &self.gardener,
+        }
+    }
+
+    /// `self`, each station overridden by `over`'s where set.
+    #[must_use]
+    pub fn overridden_by(&self, over: &Self) -> Self {
+        Self {
+            sous_chef: self.sous_chef.overridden_by(&over.sous_chef),
+            cook: self.cook.overridden_by(&over.cook),
+            inspector: self.inspector.overridden_by(&over.inspector),
+            expediter: self.expediter.overridden_by(&over.expediter),
+            commis: self.commis.overridden_by(&over.commis),
+            gardener: self.gardener.overridden_by(&over.gardener),
+        }
+    }
+
+    /// What `self` sets that `base` does not already have: a project's
+    /// overrides, from its effective stations and the global ones.
+    #[must_use]
+    pub fn beyond(&self, base: &Self) -> Self {
+        let d = |a: &Station, b: &Station| Station {
+            agent: a.agent.filter(|x| Some(*x) != b.agent),
+            model: a.model.clone().filter(|x| Some(x) != b.model.as_ref()),
+        };
+        Self {
+            sous_chef: d(&self.sous_chef, &base.sous_chef),
+            cook: d(&self.cook, &base.cook),
+            inspector: d(&self.inspector, &base.inspector),
+            expediter: d(&self.expediter, &base.expediter),
+            commis: d(&self.commis, &base.commis),
+            gardener: d(&self.gardener, &base.gardener),
+        }
+    }
+
+    /// Whether nothing is set.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One project's overrides of [`Config`]; unset fields keep the global value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -62,9 +187,18 @@ pub struct ProjectConfig {
     /// Branch prefix for this project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_prefix: Option<String>,
-    /// Default agent for this project.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_agent: Option<Agent>,
+    /// This project's stations, over the global ones.
+    #[serde(skip_serializing_if = "Stations::is_unset")]
+    pub stations: Stations,
+}
+
+/// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
+/// `opus`): it is passed to the agent as one argument.
+fn valid_model(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':' | '[' | ']'))
 }
 
 /// Whether `login` can be a GitHub login: letters, digits and single inner
@@ -84,7 +218,7 @@ impl Default for Config {
         Self {
             owner: "the owner".into(),
             branch_prefix: "kitchn/".into(),
-            default_agent: Agent::Claude,
+            stations: Stations::default(),
             min_free_gb: 30,
             lean_debug: false,
             board_share: 80,
@@ -146,11 +280,29 @@ impl Config {
             if let Some(b) = &p.branch_prefix {
                 c.branch_prefix.clone_from(b);
             }
-            if let Some(a) = p.default_agent {
-                c.default_agent = a;
-            }
+            c.stations = c.stations.overridden_by(&p.stations);
         }
         c
+    }
+
+    /// The agent and model for `post`: the station's, else kitchn's default
+    /// agent for that post (`None` for the inspector: the agent that did not
+    /// write the result, so each checks the other).
+    #[must_use]
+    pub fn station(&self, post: Post) -> (Option<Agent>, Option<String>) {
+        let s = self.stations.get(post);
+        let default = match post {
+            Post::Inspector => None,
+            Post::Expediter => Some(Agent::Codex),
+            Post::SousChef | Post::Cook | Post::Commis | Post::Gardener => Some(Agent::Claude),
+        };
+        (s.agent.or(default), s.model.clone())
+    }
+
+    /// The cook's agent: its station's, else claude.
+    #[must_use]
+    pub fn cook_agent(&self) -> Agent {
+        self.station(Post::Cook).0.unwrap_or(Agent::Claude)
     }
 
     /// Compile jobs per tab: the setting, else half of `cores` (at least 2).
@@ -179,6 +331,30 @@ impl Config {
     /// # Errors
     /// [`Error::Invalid`] naming the bad value.
     pub fn validate(&self) -> Result<()> {
+        let sous =
+            std::iter::once(&self.stations).chain(self.projects.values().map(|p| &p.stations));
+        for st in sous {
+            if st.sous_chef.agent == Some(Agent::Codex) {
+                return Err(Error::Invalid(
+                    "the sous-chef runs on claude for now (stations.sousChef.agent)".into(),
+                ));
+            }
+            let models = [
+                &st.sous_chef,
+                &st.cook,
+                &st.inspector,
+                &st.expediter,
+                &st.commis,
+                &st.gardener,
+            ];
+            if let Some(m) = models
+                .iter()
+                .filter_map(|x| x.model.as_deref())
+                .find(|m| !valid_model(m))
+            {
+                return Err(Error::Invalid(format!("{m:?} is not a model name")));
+            }
+        }
         let users = self
             .gh_user
             .iter()
@@ -307,13 +483,98 @@ mod tests {
     }
 
     #[test]
+    fn stations_fall_back_project_then_global_then_default() {
+        let mut c = Config::for_name("Dana");
+        c.stations.cook = Station {
+            agent: Some(Agent::Claude),
+            model: Some("claude-opus-5-5".into()),
+        };
+        c.stations.inspector.agent = Some(Agent::Codex);
+        c.projects.insert(
+            "eu".into(),
+            ProjectConfig {
+                stations: Stations {
+                    cook: Station {
+                        agent: None,
+                        model: Some("claude-fable-5-2".into()),
+                    },
+                    ..Stations::default()
+                },
+                ..ProjectConfig::default()
+            },
+        );
+        let eu = c.for_project("eu");
+        assert_eq!(
+            eu.station(Post::Cook),
+            (Some(Agent::Claude), Some("claude-fable-5-2".into()))
+        );
+        assert_eq!(eu.station(Post::Inspector), (Some(Agent::Codex), None));
+        assert_eq!(
+            c.for_project("x").station(Post::Cook).1.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            Config::for_name("Dana").station(Post::Inspector),
+            (None, None)
+        );
+        assert_eq!(
+            Config::for_name("Dana").station(Post::Expediter).0,
+            Some(Agent::Codex)
+        );
+    }
+
+    #[test]
+    fn beyond_keeps_only_what_differs() {
+        let global = Stations {
+            cook: Station {
+                agent: Some(Agent::Claude),
+                model: Some("a".into()),
+            },
+            ..Stations::default()
+        };
+        let eff = Stations {
+            cook: Station {
+                agent: Some(Agent::Claude),
+                model: Some("b".into()),
+            },
+            ..Stations::default()
+        };
+        assert_eq!(
+            eff.beyond(&global).cook,
+            Station {
+                agent: None,
+                model: Some("b".into())
+            }
+        );
+        assert!(global.beyond(&global).is_unset());
+    }
+
+    #[test]
+    fn a_codex_sous_chef_and_odd_models_are_refused() {
+        let mut c = Config::for_name("Dana");
+        c.stations.sous_chef.agent = Some(Agent::Codex);
+        assert!(c.validate().is_err());
+        let mut c = Config::for_name("Dana");
+        c.stations.cook.model = Some("opus; rm -rf".into());
+        assert!(c.validate().is_err());
+        c.stations.cook.model = Some("claude-opus-5-5[1m]".into());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
     fn project_overrides_only_what_they_set() {
         let mut c = Config::for_name("Dana");
         c.projects.insert(
             "eu".into(),
             ProjectConfig {
                 gh_user: Some("dana-work".into()),
-                default_agent: Some(Agent::Codex),
+                stations: Stations {
+                    cook: Station {
+                        agent: Some(Agent::Codex),
+                        model: None,
+                    },
+                    ..Stations::default()
+                },
                 ..ProjectConfig::default()
             },
         );
@@ -321,7 +582,7 @@ mod tests {
         assert_eq!(
             (
                 eu.gh_user.as_deref(),
-                eu.default_agent,
+                eu.cook_agent(),
                 eu.branch_prefix.as_str()
             ),
             (Some("dana-work"), Agent::Codex, "dana/")
@@ -329,7 +590,9 @@ mod tests {
         assert_eq!(c.for_project("other").gh_user, None);
         let text = serde_json::to_string(&c).unwrap_or_default();
         assert!(
-            text.contains(r#""projects":{"eu":{"ghUser":"dana-work","defaultAgent":"codex"}}"#),
+            text.contains(
+                r#""projects":{"eu":{"ghUser":"dana-work","stations":{"cook":{"agent":"codex"}}}}"#
+            ),
             "{text}"
         );
     }

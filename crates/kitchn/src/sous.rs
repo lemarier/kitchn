@@ -258,7 +258,11 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
         meta.uuid = uuid::Uuid::new_v4().to_string();
     }
     let label = format!("sous-chef · {name}");
-    let (args, prompt) = if session_exists(&meta.uuid) {
+    let model = kitchn_core::Config::load(&home)?
+        .for_project(&name)
+        .station(kitchn_core::Post::SousChef)
+        .1;
+    let (mut args, prompt) = if session_exists(&meta.uuid) {
         let mut text =
             "You were reopened. Read your journal, run kitchn status, and carry on.".to_owned();
         if let Some(f) = first {
@@ -280,6 +284,7 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
             text,
         )
     };
+    args.extend(model.into_iter().flat_map(|m| ["--model".to_owned(), m]));
     let pane = Interactive {
         title: label,
         cwd: &root,

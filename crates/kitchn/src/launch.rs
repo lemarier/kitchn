@@ -146,7 +146,7 @@ pub fn claude_settings(kitchn: &str) -> String {
     let hook = |phase: &str| {
         serde_json::json!([{ "hooks": [{
             "type": "command",
-            "command": format!("'{}' hook {phase}", kitchn.replace('\'', r"'\''")),
+            "command": hook_command(kitchn, phase),
             "timeout": 5
         }]}])
     };
@@ -158,7 +158,33 @@ pub fn claude_settings(kitchn: &str) -> String {
     .to_string()
 }
 
-/// `args` with kitchn's Claude Code settings first (Claude only).
+/// The hook command for `phase`, quoted for a POSIX shell.
+fn hook_command(kitchn: &str, phase: &str) -> String {
+    format!("'{}' hook {phase}", kitchn.replace('\'', r"'\''"))
+}
+
+/// Codex flags that add kitchn's hooks for one run. Codex runs only hooks
+/// the user trusted, so the run skips that check: the hooks are kitchn's own
+/// and the user's own `~/.codex` hooks are trusted already.
+#[must_use]
+pub fn codex_hook_args(kitchn: &str) -> Vec<String> {
+    let toml = |phase: &str| {
+        let cmd = hook_command(kitchn, phase)
+            .replace('\\', r"\\")
+            .replace('"', "\\\"");
+        format!(r#"[{{hooks=[{{type="command",command="{cmd}",timeout=5}}]}}]"#)
+    };
+    vec![
+        "--dangerously-bypass-hook-trust".to_owned(),
+        "-c".to_owned(),
+        format!("hooks.PreToolUse={}", toml("pre")),
+        "-c".to_owned(),
+        format!("hooks.PostToolUse={}", toml("post")),
+    ]
+}
+
+/// `args` with kitchn's agent settings first: Claude's settings (quiet tab,
+/// hooks), or Codex's hooks.
 #[must_use]
 pub fn agent_args(agent: Agent, args: Vec<String>) -> Vec<String> {
     match agent {
@@ -166,8 +192,36 @@ pub fn agent_args(agent: Agent, args: Vec<String>) -> Vec<String> {
             .into_iter()
             .chain(args)
             .collect(),
-        Agent::Codex => args,
+        Agent::Codex => codex_hook_args(&kitchn_exe())
+            .into_iter()
+            .chain(args)
+            .collect(),
     }
+}
+
+/// The agent and model of `post` for the project at `root`, from kitchn's
+/// settings (project over global).
+pub fn station(
+    home: &Home,
+    root: &Path,
+    post: kitchn_core::Post,
+) -> Result<(Option<Agent>, Option<String>)> {
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    Ok(kitchn_core::Config::load(home)?
+        .for_project(name)
+        .station(post))
+}
+
+/// `--model M` for an agent's command line, or nothing.
+#[must_use]
+pub fn model_args(model: Option<String>) -> Vec<String> {
+    model
+        .into_iter()
+        .flat_map(|m| ["--model".to_owned(), m])
+        .collect()
 }
 
 impl Interactive<'_> {
@@ -290,7 +344,32 @@ mod tests {
             v.get("promptSuggestionEnabled"),
             Some(&serde_json::Value::Bool(false))
         );
-        assert_eq!(agent_args(Agent::Codex, vec!["resume".into()]), ["resume"]);
+        let codex = agent_args(Agent::Codex, vec!["resume".into()]);
+        assert_eq!(
+            codex.first().map(String::as_str),
+            Some("--dangerously-bypass-hook-trust")
+        );
+        assert_eq!(codex.last().map(String::as_str), Some("resume"));
+    }
+
+    #[test]
+    fn codex_hooks_are_valid_toml_with_the_quoted_path() {
+        let a = codex_hook_args(r#"/k "it"/kitchn"#);
+        let pre = a
+            .get(2)
+            .and_then(|s| s.strip_prefix("hooks.PreToolUse="))
+            .unwrap_or_default();
+        let v: toml::Value =
+            toml::from_str(&format!("x = {pre}")).unwrap_or_else(|e| unreachable!("{e}"));
+        let cmd = v
+            .get("x")
+            .and_then(|x| x.get(0))
+            .and_then(|x| x.get("hooks"))
+            .and_then(|x| x.get(0))
+            .and_then(|x| x.get("command"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(cmd, Some(r#"'/k "it"/kitchn' hook pre"#));
+        assert_eq!(codex_hook_args("").len(), 5);
     }
 
     #[test]

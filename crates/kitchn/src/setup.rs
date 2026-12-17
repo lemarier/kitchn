@@ -65,10 +65,13 @@ fn ask_settings(
     let agent = ask(
         input,
         out,
-        "Default agent (claude or codex)",
-        current.default_agent.as_str(),
+        "Cooks' agent (claude or codex)",
+        current.cook_agent().as_str(),
     )?;
-    c.default_agent = agent.parse::<Agent>().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let agent = agent.parse::<Agent>().map_err(|e| anyhow::anyhow!("{e}"))?;
+    if agent != current.cook_agent() {
+        c.stations.cook.agent = Some(agent);
+    }
     let gb = ask(
         input,
         out,
@@ -319,9 +322,7 @@ fn overrides(global: &Config, chosen: &Config) -> ProjectConfig {
     if chosen.branch_prefix != global.branch_prefix {
         p.branch_prefix = Some(chosen.branch_prefix.clone());
     }
-    if chosen.default_agent != global.default_agent {
-        p.default_agent = Some(chosen.default_agent);
-    }
+    p.stations = chosen.stations.beyond(&global.stations);
     p
 }
 
@@ -350,7 +351,7 @@ pub fn save_choice(
         "{project}: GitHub {} · branches {}… · cooks with {} (saved in {})",
         eff.gh_user.as_deref().unwrap_or("(gh's active account)"),
         eff.branch_prefix,
-        eff.default_agent,
+        eff.cook_agent(),
         path.display()
     );
     if eff.gh_user.is_some() {
@@ -444,10 +445,10 @@ mod tests {
         let mut chosen = global.clone();
         assert_eq!(overrides(&global, &chosen), ProjectConfig::default());
         chosen.gh_user = Some("work".into());
-        chosen.default_agent = Agent::Codex;
+        chosen.stations.cook.agent = Some(Agent::Codex);
         let p = overrides(&global, &chosen);
         assert_eq!(
-            (p.gh_user.as_deref(), p.branch_prefix, p.default_agent),
+            (p.gh_user.as_deref(), p.branch_prefix, p.stations.cook.agent),
             (Some("work"), None, Some(Agent::Codex))
         );
     }
@@ -494,7 +495,7 @@ mod tests {
             (
                 changed.owner.as_str(),
                 changed.branch_prefix.as_str(),
-                changed.default_agent,
+                changed.cook_agent(),
                 changed.min_free_gb
             ),
             ("Lee", "lee/", Agent::Codex, 50)

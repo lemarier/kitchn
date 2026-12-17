@@ -154,7 +154,7 @@ impl Form {
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
-            agent: current.default_agent,
+            agent: current.cook_agent(),
             min_free: current.min_free_gb.to_string(),
             palette: if palette_already {
                 Palette::Loaded
@@ -265,7 +265,9 @@ impl Form {
         let mut c = base.clone();
         owner.clone_into(&mut c.owner);
         prefix.clone_into(&mut c.branch_prefix);
-        c.default_agent = self.agent;
+        if self.agent != base.cook_agent() {
+            c.stations.cook.agent = Some(self.agent);
+        }
         c.gh_user = self
             .gh
             .checked_sub(1)
@@ -718,7 +720,7 @@ mod tests {
             .result(&Config::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
-            (c.default_agent, c.min_free_gb, palette),
+            (c.cook_agent(), c.min_free_gb, palette),
             (Agent::Codex, 305, false)
         );
     }

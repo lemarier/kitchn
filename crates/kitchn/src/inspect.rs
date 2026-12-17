@@ -67,7 +67,13 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
             artifact_path.display()
         );
     }
-    let agent = args.agent.unwrap_or_else(|| subject.agent.other());
+    let (station_agent, station_model) =
+        crate::launch::station(&home, &subject.root, kitchn_core::Post::Inspector)?;
+    let agent = args
+        .agent
+        .or(station_agent)
+        .unwrap_or_else(|| subject.agent.other());
+    let model = args.model.clone().or(station_model);
     let wt = subject
         .worktree
         .clone()
@@ -132,11 +138,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         task_id: id.as_str(),
         task_dir: &tdir,
         agent,
-        args: args
-            .model
-            .iter()
-            .flat_map(|m| ["--model".to_owned(), m.clone()])
-            .collect(),
+        args: crate::launch::model_args(model),
         prompt: brief,
         out: &out,
         place,

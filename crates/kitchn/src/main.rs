@@ -6,6 +6,7 @@ mod ask;
 mod board;
 mod board_detail;
 mod board_questions;
+mod briefs;
 mod ci;
 mod cook;
 mod fix;
@@ -234,6 +235,14 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// The exact brief a task or a project's sous-chef was started with.
+    Brief {
+        /// A task id, or a project name for its sous-chef.
+        target: String,
+        /// Print only where the briefs are.
+        #[arg(long)]
+        path: bool,
+    },
     /// A task's latest activity and screen, without opening its tab.
     Peek {
         /// The task id.
@@ -343,6 +352,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
+        Command::Brief { target, path } => briefs::run_brief(&target, path),
         Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
         Command::Ping { task, text, next } => {
             activity::run_ping(task.as_deref(), &text, next.as_deref())

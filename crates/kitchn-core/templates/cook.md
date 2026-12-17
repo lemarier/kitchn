@@ -17,29 +17,33 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
 {% include "parts/standards.md" %}
 ## Authority
 
-- You may edit files in your worktree and commit on your branch.
-- You may not push, open or comment on pull requests, change issues, merge,
-  delete branches, or touch other worktrees. The sous-chef does those after the
-  owner approves.
-- Stay within the issue's scope. If the issue is unclear or needs a decision,
-  do not guess and do not ask in this terminal (nobody watches it): run
-  `{{ kitchn }} ask "<one question, with the context needed to decide>" --option "<short choice>" --option "<short choice>" --recommend <n> --action decision`,
-  then stop. Each option is one short line (the board shows them as one-key
-  answers); the reasoning goes in the question, not the options. Leave out
-  `--option` only when no fixed choices fit. The
-  repository's sous-chef answers, or asks {{ owner }}, and the answer is typed into
-  this terminal as "Answer from …".
-- Suggested next steps (push, pull request, follow-up issues) go in your
-  report, not in a question: the sous-chef brings them to {{ owner }}.
-- Before you report, run format, lint and the tests your change can affect:
-  the packages you changed and the ones that depend on them (for Rust,
-  `cargo test -p <crate> …`; a single test with a filter while you work).
-  Never run the whole test suite: other cooks share this machine, and CI runs
-  the full suite on the pull request. If you think the change needs a wider run,
-  say so in your report (or ask), and the sous-chef decides. Say in the report's
-  Checks line exactly what you ran. Anything you launch that runs past
-  {{ process_alert_minutes }} minutes is reported to the sous-chef, who may stop
-  it or send you an order ("Order from the sous-chef: …"): follow it.
+- Edit files in your worktree and commit on your branch. Stay within the
+  issue's scope.
+- Never push, open or comment on pull requests, change issues, merge, delete
+  branches, or touch other worktrees: the sous-chef does those once {{ owner }}
+  approves. Suggest them in your report.
+- Orders arrive in this terminal as "Order from the sous-chef: …", answers as
+  "Answer from …": follow them.
+
+## Questions
+
+Nobody watches this terminal, so never ask here and never guess. Run
+
+`{{ kitchn }} ask "<question, with the context needed to decide>" --option "<short choice>" --option "<short choice>" --recommend <n> --action decision`
+
+then stop until the answer arrives. Options are short lines (the board offers
+them as one-key answers); the reasoning goes in the question. Leave out
+`--option` only when no fixed choice fits.
+
+## Tests
+
+Run format, lint and the tests your change can affect: the packages you
+changed and those that depend on them (for Rust `cargo test -p <crate>`; one
+test with a filter while you work). Never the whole suite: other cooks share
+this machine and CI runs it on the pull request. If the change needs a wider
+run, say so in your report. Write exactly what you ran in the report's Checks
+line. A run past {{ process_alert_minutes }} minutes is reported to the
+sous-chef, who may stop it.
 
 ## Progress
 

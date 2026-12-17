@@ -405,7 +405,12 @@ fn render(text: &str, has_picks: bool) -> Vec<Line<'static>> {
             let lead = sentence
                 .split_once(": ")
                 .filter(|(l, _)| l.split_whitespace().count() <= 3);
-            let mut spans = Vec::new();
+            // "Why:" before a list reads as a heading, not a fact.
+            if sentence.ends_with(':') {
+                lines.push(Line::from(inline(sentence, Style::new().bold())));
+                continue;
+            }
+            let mut spans = vec![Span::from("· ").dim()];
             match lead {
                 Some((label, rest)) => {
                     spans.push(Span::from(format!("{label}: ")).fg(Color::Magenta));
@@ -636,62 +641,127 @@ impl Inbox {
         let Some(q) = self.current(questions) else {
             return;
         };
-        let options = q.options.clone();
-        let width = usize::from(area.width.saturating_sub(8).max(1));
-        let typed_rows = self.draft(q).chars().count().div_ceil(width).max(1);
-        let picker_h = u16::try_from(options.len() + typed_rows)
-            .unwrap_or(u16::MAX)
-            .saturating_add(4)
-            .max(area.height * 2 / 5)
-            .min(area.height.saturating_sub(6));
-        let [top, picker] =
-            Layout::vertical([Constraint::Min(6), Constraint::Length(picker_h)]).areas(area);
-        let (list_area, detail_area) = if area.width < 100 {
-            let list_h = u16::try_from(questions.len())
-                .unwrap_or(u16::MAX)
-                .saturating_add(2)
-                .min(top.height / 3);
-            let [l, d] =
-                Layout::vertical([Constraint::Length(list_h), Constraint::Min(4)]).areas(top);
-            (l, d)
-        } else {
-            let [l, d] =
-                Layout::horizontal([Constraint::Percentage(36), Constraint::Percentage(64)])
-                    .areas(top);
-            (l, d)
+        let area = Rect {
+            width: area.width.min(124),
+            ..area
         };
+        // The questions as a strip, one line each; the selected one below as a
+        // single card sized to what it says.
+        let list_h = u16::try_from(questions.len().min(6))
+            .unwrap_or(6)
+            .saturating_add(2)
+            .min(area.height / 3);
+        let [list_area, card_area] =
+            Layout::vertical([Constraint::Length(list_h), Constraint::Min(6)]).areas(area);
         self.draw_list(frame, list_area, questions, now);
-        if let Some(answer) = &q.answer {
-            draw_question(frame, detail_area, q, now, false);
-            draw_answered(frame, picker, answer, now);
-        } else {
-            let detail_area = match &q.push {
-                Some(push) => {
-                    let lines = push_lines(push, usize::from(detail_area.width.saturating_sub(4)));
-                    let h = u16::try_from(lines.len())
-                        .unwrap_or(u16::MAX)
-                        .saturating_add(2);
-                    let [question, preview] = Layout::vertical([
-                        Constraint::Min(4),
-                        Constraint::Length(h.min(detail_area.height.saturating_sub(4))),
-                    ])
-                    .areas(detail_area);
-                    frame.render_widget(
-                        Paragraph::new(lines).block(
-                            Block::bordered()
-                                .border_type(BorderType::Rounded)
-                                .border_style(Style::new().fg(Color::Magenta))
-                                .padding(ratatui::widgets::Padding::horizontal(1))
-                                .title(Line::from(" what a yes sends ").bold().fg(Color::Magenta)),
+        self.draw_card(frame, card_area, q, now);
+    }
+
+    /// The selected question: what it asks, its context, what a yes sends,
+    /// and the answer (the picker, or the answer given).
+    fn draw_card(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str) {
+        // Long lines read badly: keep the card to a readable width.
+        let width = area.width.min(124);
+        let area = Rect { width, ..area };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .padding(ratatui::widgets::Padding::new(2, 2, 1, 0))
+            .title(Line::from(vec![
+                Span::from(format!(" {} ", q.who)).bold(),
+                Span::from(format!(
+                    "· Q{} · asked {} ",
+                    q.n,
+                    ago_phrase(&q.asked_at, now)
+                ))
+                .dim(),
+            ]));
+        let inner = block.inner(area);
+        let room = usize::from(inner.width);
+        let options = q.options.clone();
+        let mut head = render(&q.text, q.parsed && !options.is_empty());
+        let answer = self.answer_lines(q, &options, now);
+        // The ask and the answer always show; what a yes sends lists fewer
+        // commits and files when room is short; the context takes the rest.
+        let fixed = rows_of(&answer, inner.width);
+        let ask = head
+            .first()
+            .map_or(1, |l| crate::board_detail::line_rows(l, inner.width));
+        let tail = q.push.as_ref().map_or_else(Vec::new, |push| {
+            [6, 3, 1, 0]
+                .into_iter()
+                .map(|most| {
+                    let mut t = vec![Line::raw(""), section("what a yes sends", Color::Magenta)];
+                    t.extend(push_lines(push, room, most));
+                    t
+                })
+                .find(|t| rows_of(t, inner.width) + fixed + ask + 2 <= inner.height)
+                .unwrap_or_default()
+        });
+        let budget = inner
+            .height
+            .saturating_sub(rows_of(&tail, inner.width))
+            .saturating_sub(fixed);
+        cut_to(&mut head, budget, inner.width);
+        let mut lines = head;
+        lines.extend(tail);
+        let picker_from = lines.len() + 1;
+        lines.extend(answer);
+        // Rows each line takes once wrapped, to place clicks and the cursor.
+        let heights: Vec<u16> = lines
+            .iter()
+            .map(|l| crate::board_detail::line_rows(l, inner.width))
+            .collect();
+        let total: u16 = heights.iter().sum();
+        // The card is as tall as what it says, not the whole pane.
+        let area = Rect {
+            height: area.height.min(total.saturating_add(3)),
+            ..area
+        };
+        let inner = block.inner(area);
+        // Too long: keep the answer in view, the top of the context scrolls off.
+        let scroll = total.saturating_sub(inner.height);
+        let mut y: u16 = 0;
+        let mut hits = self.hits.borrow_mut();
+        for (i, h) in heights.iter().enumerate() {
+            if i > picker_from && q.answer.is_none() {
+                let row = i - picker_from - 1;
+                if let Some(top) = y.checked_sub(scroll).filter(|t| *t < inner.height) {
+                    hits.push((
+                        Rect::new(
+                            inner.x,
+                            inner.y + top,
+                            inner.width,
+                            (*h).min(inner.height - top),
                         ),
-                        preview,
-                    );
-                    question
+                        Click::Pick(row),
+                    ));
                 }
-                None => detail_area,
-            };
-            draw_question(frame, detail_area, q, now, q.parsed && !options.is_empty());
-            self.draw_picker(frame, picker, q, &options);
+            }
+            y = y.saturating_add(*h);
+        }
+        drop(hits);
+        let typed_at = heights
+            .iter()
+            .take(lines.len().saturating_sub(1))
+            .sum::<u16>();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0))
+                .block(block),
+            area,
+        );
+        if q.answer.is_none() && self.cursor >= options.len() {
+            // The real cursor on the typed row, so the terminal blinks it.
+            let lead = 5 + options.len().saturating_add(1).to_string().len();
+            let at = lead + self.draft(q).chars().count();
+            let row = typed_at
+                .saturating_add(u16::try_from(at / room.max(1)).unwrap_or(0))
+                .checked_sub(scroll);
+            let col = u16::try_from(at % room.max(1)).unwrap_or(0);
+            if let Some(row) = row.filter(|r| *r < inner.height) {
+                frame.set_cursor_position((inner.x + col, inner.y + row));
+            }
         }
     }
 
@@ -787,20 +857,29 @@ impl Inbox {
         );
     }
 
+    /// The card's last part: the picker, or the answer already given.
+    fn answer_lines(&self, q: &QuestionRow, options: &[String], now: &str) -> Vec<Line<'static>> {
+        let mut answer = vec![Line::raw("")];
+        if let Some(given) = &q.answer {
+            let by = match given.by.as_str() {
+                "owner" | "" => "you".to_owned(),
+                other => other.to_owned(),
+            };
+            answer.push(section(
+                &format!("✓ answered by {by} · {}", ago_phrase(&given.at, now)),
+                Color::Green,
+            ));
+            answer.extend(render(&given.text, false));
+        } else {
+            answer.push(section("your answer", Color::Cyan));
+            answer.extend(self.picker_lines(q, options));
+        }
+        answer
+    }
+
     /// The answer picker, as Claude Code asks: numbered options with a ❯
-    /// cursor, the last row for a typed answer, the terminal's own blinking
-    /// cursor where typing goes.
-    fn draw_picker(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, options: &[String]) {
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(Color::Cyan))
-            .padding(ratatui::widgets::Padding::new(1, 1, 1, 0))
-            .title(
-                Line::from(format!(" answer {} · Q{} ", q.who, q.n))
-                    .bold()
-                    .fg(Color::Cyan),
-            );
-        let inner = block.inner(area);
+    /// cursor, the last row for a typed answer.
+    fn picker_lines(&self, q: &QuestionRow, options: &[String]) -> Vec<Line<'static>> {
         let typed = options.len();
         let row = |i: usize, label: Vec<Span<'static>>| {
             let on = i == self.cursor.min(typed);
@@ -819,7 +898,7 @@ impl Inbox {
             );
             Line::from(spans)
         };
-        let mut lines: Vec<Line> = options
+        let mut lines: Vec<Line<'static>> = options
             .iter()
             .enumerate()
             .map(|(i, o)| match o.strip_prefix("★ ") {
@@ -834,8 +913,7 @@ impl Inbox {
             })
             .collect();
         let draft = self.draft(q);
-        let on_typed = self.cursor >= typed;
-        let typed_line = if draft.is_empty() {
+        lines.push(if draft.is_empty() {
             let hint = if options.is_empty() {
                 "Type your answer."
             } else {
@@ -844,49 +922,48 @@ impl Inbox {
             row(typed, vec![Span::from(hint).dim()])
         } else {
             row(typed, vec![Span::from(draft.to_owned())])
-        };
-        lines.push(typed_line);
-        {
-            let mut hits = self.hits.borrow_mut();
-            let mut y = 0u16;
-            for (i, line) in lines.iter().enumerate() {
-                let h = u16::try_from(
-                    line.width()
-                        .div_ceil(usize::from(inner.width.max(1)))
-                        .max(1),
-                )
-                .unwrap_or(1);
-                if y < inner.height {
-                    hits.push((
-                        Rect::new(inner.x, inner.y + y, inner.width, h.min(inner.height - y)),
-                        Click::Pick(i),
-                    ));
-                }
-                y = y.saturating_add(h);
-            }
-        }
-        let lead = 5 + typed.saturating_add(1).to_string().len();
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(block),
-            area,
-        );
-        if on_typed {
-            // The real cursor, so the terminal blinks it.
-            let width = usize::from(inner.width.max(1));
-            let at = lead + draft.chars().count();
-            let row_y = u16::try_from(typed + at / width).unwrap_or(u16::MAX);
-            let col = u16::try_from(at % width).unwrap_or(0);
-            if row_y < inner.height {
-                frame.set_cursor_position((inner.x + col, inner.y + row_y));
-            }
-        }
+        });
+        lines
     }
 }
 
+/// Rows `lines` take wrapped at `width`.
+fn rows_of(lines: &[Line<'_>], width: u16) -> u16 {
+    lines
+        .iter()
+        .map(|l| crate::board_detail::line_rows(l, width))
+        .fold(0, u16::saturating_add)
+}
+
+/// Cuts a question's context to `budget` rows, keeping its first line (the
+/// ask) and saying there is more.
+fn cut_to(lines: &mut Vec<Line<'static>>, budget: u16, width: u16) {
+    if rows_of(lines, width) <= budget {
+        return;
+    }
+    let mut used = 1u16;
+    let keep = lines
+        .iter()
+        .take_while(|l| {
+            used = used.saturating_add(crate::board_detail::line_rows(l, width));
+            used <= budget
+        })
+        .count()
+        .max(1);
+    lines.truncate(keep);
+    lines.push(Line::from("… more in its tab: ⌃o").dim());
+}
+
+/// A section heading inside the card: "── what a yes sends".
+fn section(title: &str, color: Color) -> Line<'static> {
+    Line::from(vec![
+        Span::from("── ").fg(color),
+        Span::from(title.to_owned()).fg(color).bold(),
+    ])
+}
+
 /// The commits and files a push would send.
-fn push_lines(p: &crate::push::PushPreview, width: usize) -> Vec<Line<'static>> {
+fn push_lines(p: &crate::push::PushPreview, width: usize, most: usize) -> Vec<Line<'static>> {
     let clip = crate::board_detail::clip;
     let target =
         p.pr.map_or_else(|| p.branch.clone(), |n| format!("{} → PR #{n}", p.branch));
@@ -895,22 +972,20 @@ fn push_lines(p: &crate::push::PushPreview, width: usize) -> Vec<Line<'static>> 
         Span::from(clip(&target, width.saturating_sub(p.who.len() + 3))).bold(),
     ])];
     if p.commits.is_empty() {
-        lines.push(
-            Line::from(format!(
-                "nothing to send: {} already has every commit",
-                p.against
-            ))
-            .dim(),
-        );
+        lines.push(Line::from("nothing to send: GitHub already has every commit").dim());
         return lines;
     }
     let (add, del): (u64, u64) = p.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
     lines.push(Line::from(vec![
         Span::from(format!(
-            "{} commit{} not on {}",
+            "{} commit{} {}",
             p.commits.len(),
             if p.commits.len() == 1 { "" } else { "s" },
-            p.against
+            if p.against == "origin/HEAD" {
+                "on a branch never pushed"
+            } else {
+                "GitHub does not have yet"
+            }
         ))
         .dim(),
         Span::from(format!("  ·  {} files ", p.files.len())).dim(),
@@ -918,84 +993,26 @@ fn push_lines(p: &crate::push::PushPreview, width: usize) -> Vec<Line<'static>> 
         Span::from(" "),
         Span::from(format!("−{del}")).fg(Color::Red),
     ]));
-    for (hash, subject) in p.commits.iter().take(6) {
+    for (hash, subject) in p.commits.iter().take(most) {
         lines.push(Line::from(vec![
             Span::from(format!("{hash} ")).fg(Color::Yellow),
             Span::from(clip(subject, width.saturating_sub(hash.len() + 1))),
         ]));
     }
-    if p.commits.len() > 6 {
-        lines.push(Line::from(format!("… {} more", p.commits.len() - 6)).dim());
+    if p.commits.len() > most && most > 0 {
+        lines.push(Line::from(format!("… {} more", p.commits.len() - most)).dim());
     }
-    for (path, a, d) in p.files.iter().take(6) {
+    for (path, a, d) in p.files.iter().take(most) {
         let stat = format!("+{a} −{d}");
         lines.push(Line::from(vec![
-            Span::from(format!("  {stat:<10} ")).dim(),
+            Span::from(format!("  {stat:>9}  ")).dim(),
             Span::from(clip(path, width.saturating_sub(13))).dim(),
         ]));
     }
-    if p.files.len() > 6 {
-        lines.push(Line::from(format!("  … {} more files", p.files.len() - 6)).dim());
+    if p.files.len() > most && most > 0 {
+        lines.push(Line::from(format!("  … {} more files", p.files.len() - most)).dim());
     }
     lines
-}
-
-/// An answer already given, read-only.
-fn draw_answered(frame: &mut Frame, area: Rect, answer: &Answer, now: &str) {
-    let by = match answer.by.as_str() {
-        "owner" | "" => "you".to_owned(),
-        other => other.to_owned(),
-    };
-    frame.render_widget(
-        Paragraph::new(
-            std::iter::once(Line::raw(""))
-                .chain(render(&answer.text, false))
-                .collect::<Vec<_>>(),
-        )
-        .wrap(Wrap { trim: true })
-        .block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(Color::Green))
-                .padding(ratatui::widgets::Padding::horizontal(1))
-                .title(
-                    Line::from(format!(
-                        " ✓ answered by {by} · {} ",
-                        ago_phrase(&answer.at, now)
-                    ))
-                    .bold()
-                    .fg(Color::Green),
-                ),
-        ),
-        area,
-    );
-}
-
-/// The selected question in full, as light markdown.
-fn draw_question(frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str, has_picks: bool) {
-    frame.render_widget(
-        Paragraph::new(
-            std::iter::once(Line::raw(""))
-                .chain(render(&q.text, has_picks))
-                .collect::<Vec<_>>(),
-        )
-        .wrap(Wrap { trim: true })
-        .block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .padding(ratatui::widgets::Padding::horizontal(1))
-                .title(Line::from(vec![
-                    Span::from(format!(" {} ", q.who)).bold(),
-                    Span::from(format!(
-                        "· Q{} · asked {} ",
-                        q.n,
-                        ago_phrase(&q.asked_at, now)
-                    ))
-                    .dim(),
-                ])),
-        ),
-        area,
-    );
 }
 
 #[cfg(test)]
@@ -1200,6 +1217,24 @@ mod tests {
     }
 
     #[test]
+    fn a_long_context_is_cut_but_keeps_the_ask() {
+        let mut lines: Vec<Line<'static>> =
+            ["Go?", "", "one", "two", "three"].map(Line::from).to_vec();
+        cut_to(&mut lines, 3, 40);
+        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(text, ["Go?", "", "… more in its tab: ⌃o"]);
+        let mut short: Vec<Line<'static>> = vec![Line::from("Go?")];
+        cut_to(&mut short, 3, 40);
+        assert_eq!(short.len(), 1);
+        let mut none: Vec<Line<'static>> = ["Go?", "why"].map(Line::from).to_vec();
+        cut_to(&mut none, 0, 40);
+        assert_eq!(
+            none.first().map(ToString::to_string).as_deref(),
+            Some("Go?")
+        );
+    }
+
+    #[test]
     fn a_push_preview_lists_commits_and_sizes() {
         let p = crate::push::PushPreview {
             who: "cook #100".into(),
@@ -1209,10 +1244,13 @@ mod tests {
             commits: vec![("51e6a3b5".into(), "fix the close heading".into())],
             files: vec![("design/a.html".into(), 3, 1), ("notes.md".into(), 1, 0)],
         };
-        let text: Vec<String> = push_lines(&p, 80).iter().map(ToString::to_string).collect();
+        let text: Vec<String> = push_lines(&p, 80, 6)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         assert_eq!(text[0], "cook #100 · david/board → PR #115");
         assert!(
-            text[1].starts_with("1 commit not on origin/david/board") && text[1].ends_with("+4 −1"),
+            text[1].starts_with("1 commit GitHub does not have yet") && text[1].ends_with("+4 −1"),
             "{text:?}"
         );
         assert_eq!(text[2], "51e6a3b5 fix the close heading");
@@ -1222,7 +1260,7 @@ mod tests {
             ..p
         };
         assert!(
-            push_lines(&empty, 80)[1]
+            push_lines(&empty, 80, 6)[1]
                 .to_string()
                 .starts_with("nothing to send")
         );
@@ -1253,8 +1291,8 @@ mod tests {
             [
                 "Push #107 to GitHub?",
                 "",
-                "It is committed (58ad5f11).",
-                "Not done: the full tests."
+                "· It is committed (58ad5f11).",
+                "· Not done: the full tests."
             ]
         );
         let plain: Vec<String> = render("Which name?", false)

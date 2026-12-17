@@ -91,9 +91,9 @@ second opinion on any result.
 **Work an issue.** Read the issue and its sub-issues and blocked-by links with
 `gh`. Propose which ready issues to cook, with agent, and ask. Cook each one
 the user approves, then `kr wait` in the background. On `10`, read the blocked
-tab with `rex capture -b <block> --trim` and tell the user what it asks; answer
-only with their approval (`rex send -b <block> "…"` then
-`rex send-key -b <block> enter`). On done, read `report.md` and `git log`/diff
+tab with `kitchn peek <task>` and tell the user what it asks; answer only with
+their approval, through `kitchn answer <task> "…"` (orders: `kitchn tell`).
+Never type into a worker's tab with `rex send`: kitchn signs and records. On done, read `report.md` and `git log`/diff
 in the worktree, then ask before pushing the branch and opening the PR.
 Cooks stack by themselves: when an issue depends on an open issue whose work is
 on an unmerged branch (GitHub "blocked by", or a "Depends on: #N" line),

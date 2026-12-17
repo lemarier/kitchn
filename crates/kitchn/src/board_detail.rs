@@ -221,9 +221,32 @@ pub fn since(start: &str, now: &str) -> String {
 
 /// Rows `lines` take at `width` columns, wrapped.
 fn rows(lines: &[Line<'_>], width: u16) -> u16 {
-    let w = usize::from(width.max(1));
-    let total: usize = lines.iter().map(|l| l.width().div_ceil(w).max(1)).sum();
-    u16::try_from(total).unwrap_or(u16::MAX)
+    lines
+        .iter()
+        .map(|l| line_rows(l, width))
+        .fold(0, u16::saturating_add)
+}
+
+/// Rows one line takes when wrapped at word boundaries, as `Wrap` does.
+pub fn line_rows(line: &Line<'_>, width: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    let text = line.to_string();
+    let (mut rows, mut used) = (1usize, 0usize);
+    for word in text.split(' ') {
+        let w = word.chars().count();
+        let need = if used == 0 { w } else { used + 1 + w };
+        if need <= width {
+            used = need;
+        } else if w > width {
+            // A word longer than the line is cut across rows.
+            rows += usize::from(used > 0) + (w - 1) / width;
+            used = (w - 1) % width + 1;
+        } else {
+            rows += 1;
+            used = w;
+        }
+    }
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 /// Below this many columns the view is one column (phones, narrow panes).
@@ -818,6 +841,14 @@ mod tests {
         );
         assert_eq!(plain_command("cd /w"), "cd /w");
         assert_eq!(plain_command(""), "");
+    }
+
+    #[test]
+    fn lines_wrap_at_words() {
+        assert_eq!(line_rows(&Line::from("aaa bbb ccc"), 7), 2);
+        assert_eq!(line_rows(&Line::from(""), 7), 1);
+        assert_eq!(line_rows(&Line::from("abcdefghij"), 4), 3);
+        assert_eq!(line_rows(&Line::from("aaa bbb"), 0), 6);
     }
 
     #[test]

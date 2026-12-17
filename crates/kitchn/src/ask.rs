@@ -17,6 +17,15 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// An order without a signature the sender added itself ("Message from the
+/// sous-chef, …"): `tell` signs it once.
+fn unsigned(text: &str) -> &str {
+    ["Order from the sous-chef", "Message from the sous-chef"]
+        .iter()
+        .find_map(|sig| text.strip_prefix(sig))
+        .map_or(text, |rest| rest.trim_start_matches([':', ',', '.', ' ']))
+}
+
 /// A short label for a task: `cook #100`, else its id.
 pub fn label(meta: &TaskMeta) -> String {
     meta.issue
@@ -154,7 +163,7 @@ pub fn run_tell(task: &str, text: &str) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let meta = home.load(&TaskId::new(task)?)?;
-    let text = one_line(text);
+    let text = unsigned(&one_line(text)).to_owned();
     if text.is_empty() {
         bail!("an empty order says nothing");
     }
@@ -279,6 +288,17 @@ mod tests {
     #[test]
     fn one_line_joins_lines_and_spaces() {
         assert_eq!(one_line("Push\n the fix?\t now"), "Push the fix? now");
+    }
+
+    #[test]
+    fn an_order_is_signed_once() {
+        assert_eq!(
+            unsigned("Message from the sous-chef, finding 1 decided"),
+            "finding 1 decided"
+        );
+        assert_eq!(unsigned("Order from the sous-chef: stop"), "stop");
+        assert_eq!(unsigned("Narrow your tests."), "Narrow your tests.");
+        assert_eq!(unsigned("Message from the sous-chef"), "");
     }
 
     #[test]

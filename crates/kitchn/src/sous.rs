@@ -300,6 +300,8 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
         (vec!["--resume".to_owned(), meta.uuid.clone()], text)
     } else {
         let mut text = brief(&home, &sous, &root, &slug)?;
+        // Kept so `kitchn brief <project>` shows what it was told.
+        fs::write(sous.dir().join("brief.md"), &text).context("writing the sous-chef brief")?;
         if let Some(f) = first {
             text = format!("{text}\n\n{f}");
         }

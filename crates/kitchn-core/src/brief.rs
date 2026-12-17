@@ -30,6 +30,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("cook.md", include_str!("../templates/cook.md")),
     ("inspect.md", include_str!("../templates/inspect.md")),
     ("sous.md", include_str!("../templates/sous.md")),
+    ("fix.md", include_str!("../templates/fix.md")),
 ];
 
 /// The brief templates, parsed once.
@@ -98,8 +99,6 @@ pub struct CookBrief {
     pub standards: Vec<String>,
     /// The `kitchn` program, by absolute path.
     pub kitchn: String,
-    /// The program that runs `inspect` (bash `kr` until it is ported).
-    pub inspect: String,
     /// The cook's task id.
     pub task_id: String,
     /// The issue's title.
@@ -156,6 +155,67 @@ pub struct SousBrief {
     pub standards: Vec<String>,
 }
 
+/// Findings from another task, for a fix round.
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    /// The task that wrote them.
+    pub id: String,
+    /// Its role.
+    pub role: String,
+    /// Its agent.
+    pub agent: String,
+    /// Its output (untrusted).
+    pub text: String,
+}
+
+/// What a fix round's brief says.
+#[derive(Debug, Clone, Serialize)]
+pub struct FixBrief {
+    /// The round, from 1.
+    pub round: u32,
+    /// `owner/name`.
+    pub slug: String,
+    /// The issue number.
+    pub issue: u64,
+    /// The cook's worktree.
+    pub worktree: String,
+    /// Its branch.
+    pub branch: String,
+    /// The cook's task id.
+    pub task_id: String,
+    /// The `kitchn` program, by absolute path.
+    pub kitchn: String,
+    /// The report's file name in the worktree.
+    pub report_name: String,
+    /// The original brief, its headings one level down.
+    pub original: String,
+    /// The previous round's report (untrusted), or empty.
+    pub previous: String,
+    /// Findings from inspections and reviews.
+    pub findings: Vec<Finding>,
+    /// The pull request the threads come from.
+    pub pr: Option<u64>,
+    /// Open review threads, as Markdown, or empty.
+    pub threads: String,
+    /// The owner's note, or empty.
+    pub note: String,
+}
+
+/// A brief's headings one level down, to nest it under another heading.
+#[must_use]
+pub fn demote_headings(text: &str) -> String {
+    text.lines()
+        .map(|l| {
+            if l.starts_with('#') {
+                format!("#{l}")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,7 +234,6 @@ mod tests {
             standards_dir: "/s".into(),
             standards: vec!["working.md".into(), "rust.md".into()],
             kitchn: "/bin/kitchn".into(),
-            inspect: "/bin/kitchn".into(),
             task_id: "r-i7".into(),
             issue_title: "Fix it".into(),
             issue_url: "https://x/7".into(),
@@ -291,6 +350,64 @@ mod tests {
         ] {
             assert!(text.contains(want), "missing {want:?}");
         }
+    }
+
+    fn fix(findings: Vec<Finding>, note: &str) -> FixBrief {
+        FixBrief {
+            round: 2,
+            slug: "o/r".into(),
+            issue: 7,
+            worktree: "/w".into(),
+            branch: "david/x".into(),
+            task_id: "r-i7".into(),
+            kitchn: "/bin/kitchn".into(),
+            report_name: ".kr-report.md".into(),
+            original: demote_headings("# Cook brief\n## Authority\ntext"),
+            previous: String::new(),
+            findings,
+            pr: None,
+            threads: String::new(),
+            note: note.into(),
+        }
+    }
+
+    #[test]
+    fn fix_brief_carries_findings_and_finish_steps() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let f = Finding {
+            id: "r-i7-inspect-1".into(),
+            role: "inspector".into(),
+            agent: "codex".into(),
+            text: "1. [high] bug".into(),
+        };
+        let text = b
+            .render("fix.md", &fix(vec![f], ""))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "# Fix round 2: o/r #7",
+            "## Cook brief",
+            "### Authority",
+            "### From r-i7-inspect-1 (inspector, codex)",
+            "/bin/kitchn inspect r-i7",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
+        assert!(!text.contains("From the owner") && !text.contains("previous report"));
+    }
+
+    #[test]
+    fn fix_brief_with_only_a_note() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let text = b
+            .render("fix.md", &fix(vec![], "Rename it"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("### From the owner\n\nRename it"));
+    }
+
+    #[test]
+    fn demote_headings_leaves_text_alone() {
+        assert_eq!(demote_headings("# A\nb # c\n## D"), "## A\nb # c\n### D");
+        assert_eq!(demote_headings(""), "");
     }
 
     #[test]

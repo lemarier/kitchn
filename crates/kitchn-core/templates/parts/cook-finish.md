@@ -14,7 +14,7 @@ Limitations: <what is unverified or left out>
 
 1. When you believe the work is done and committed, write the report with
    `Outcome: draft`.
-2. Ask for an adversarial inspection: run `{{ inspect }} inspect {{ task_id }}`. It prints the
+2. Ask for an adversarial inspection: run `{{ kitchn }} inspect {{ task_id }}`. It prints the
    inspection's id. The other agent reviews your commits read-only in a pane
    under this tab; it falls back to Claude if Codex is out of credits. Wait for
    it with `{{ kitchn }} wait <inspection-id>` (it can take 5 to 15 minutes: run it in

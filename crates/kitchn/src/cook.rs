@@ -11,7 +11,7 @@ use kitchn_core::{
 };
 use serde::Deserialize;
 
-use crate::launch::{Interactive, kitchn_exe, legacy_kr, repo_place, spawn_detached};
+use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
 use crate::repo::{Repo, cook_worktree, exclude_add, run, slugify};
 use crate::util::{now_utc, say};
 
@@ -184,7 +184,6 @@ fn render_brief(
             .map(String::from)
             .collect(),
             kitchn: kitchn_exe(),
-            inspect: legacy_kr().display().to_string(),
             task_id: id.to_string(),
             issue_title: issue.title.clone(),
             issue_url: issue.url.clone(),

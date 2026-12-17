@@ -3,6 +3,7 @@
 mod ask;
 mod board;
 mod cook;
+mod fix;
 mod inspect;
 mod launch;
 mod next;
@@ -127,6 +128,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// A fresh agent fixes a cook's branch from inspections, a review, PR
+    /// threads or your note (at most two rounds without --again).
+    Fix {
+        /// The cook's task id.
+        id: String,
+        /// claude or codex (default: the cook's).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// A task whose output holds findings (repeatable).
+        #[arg(long)]
+        from: Vec<String>,
+        /// Add the open pull request's unresolved review threads.
+        #[arg(long)]
+        pr_threads: bool,
+        /// A note from you.
+        #[arg(long)]
+        note: Option<String>,
+        /// Allow a third round or more.
+        #[arg(long)]
+        again: bool,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -192,6 +214,21 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board { project } => board::run(project),
+        Command::Fix {
+            id,
+            agent,
+            from,
+            pr_threads,
+            note,
+            again,
+        } => fix::run_fix(&fix::FixArgs {
+            id,
+            agent,
+            from,
+            pr_threads,
+            note,
+            again,
+        }),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Watch { tab } => watch::run(tab),
         Command::Sous { action, dir, force } => match action.unwrap_or(SousAction::Ensure) {

@@ -77,6 +77,8 @@ pub struct StackInfo {
 pub struct CookBrief {
     /// The owner's name.
     pub owner: String,
+    /// The watchdog's limit for one test run, in minutes.
+    pub max_test_minutes: u32,
     /// `owner/name`.
     pub slug: String,
     /// The issue number.
@@ -227,6 +229,7 @@ mod tests {
     fn cook(stack: Option<StackInfo>) -> CookBrief {
         CookBrief {
             owner: "Dana".into(),
+            max_test_minutes: 30,
             slug: "o/r".into(),
             issue: 7,
             worktree: "/w".into(),

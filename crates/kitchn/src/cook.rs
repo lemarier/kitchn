@@ -162,6 +162,7 @@ fn render_brief(
         "cook.md",
         &CookBrief {
             owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
+            max_test_minutes: Config::load(home).map_or(30, |c| c.max_test_minutes),
             slug: repo.slug.clone(),
             issue: issue.number,
             worktree: wt.display().to_string(),
@@ -335,6 +336,18 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         released_at: None,
         extra,
     })?;
+    if let Ok(m) = home.load(&id) {
+        crate::activity::note(
+            &home,
+            &m,
+            kitchn_core::ActivityKind::Event,
+            &format!(
+                "started with {} on {}",
+                args.agent,
+                m.branch.as_deref().unwrap_or("?")
+            ),
+        );
+    }
     println!("{id}\t{}\t{}", pane.block, wt.display());
 
     after_start(&repo, args, stack.as_ref());

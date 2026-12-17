@@ -157,6 +157,8 @@ end)
 rex.every(60, function() kitchn_detached({ "tidy", "--confirm" }) end)
 -- Test runs past the settings' maxTestMinutes are stopped; the sous-chef is told.
 rex.every(60, function() kitchn_detached({ "watchdog", "--confirm" }) end)
+-- Cooks' latest messages into their feeds; quiet ones asked for a status.
+rex.every(300, function() kitchn_detached({ "heartbeat", "--confirm" }) end)
 
 rex.every(600, function() kitchn_detached({ "disk", "--log", "--guard" }, true) end)
 rex.after(5, function() kitchn_detached({ "disk", "--log", "--guard" }, true) end)

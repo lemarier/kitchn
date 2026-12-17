@@ -45,7 +45,7 @@ pub fn report_head(report: &str) -> Option<&str> {
 
 /// The agent's last message on a Claude Code screen: from the last `⏺` line
 /// that is not a tool call to the `✻` summary or the input box.
-fn last_message(tail: &str) -> Option<Vec<&str>> {
+pub fn last_message(tail: &str) -> Option<Vec<&str>> {
     let lines: Vec<&str> = tail.lines().collect();
     let start = lines.iter().rposition(|l| {
         l.strip_prefix("⏺ ").is_some_and(|rest| {
@@ -193,6 +193,12 @@ pub fn run(confirm: bool) -> Result<()> {
         fresh.extra.insert("closed_at".into(), now_utc().into());
         home.save(&fresh)?;
         if was_open {
+            crate::activity::note(
+                &home,
+                &fresh,
+                kitchn_core::ActivityKind::Event,
+                &format!("tab closed by tidy ({why})"),
+            );
             closed += 1;
             println!("closed {}  ({why})", meta.id);
         }
@@ -256,6 +262,12 @@ pub fn reopen(id: &str) -> Result<()> {
     meta.block = Some(pane.block.clone());
     meta.extra.remove("closed_at");
     home.save(&meta)?;
+    crate::activity::note(
+        &home,
+        &meta,
+        kitchn_core::ActivityKind::Event,
+        "tab reopened",
+    );
     println!("{id}\t{}", pane.block);
     Ok(())
 }

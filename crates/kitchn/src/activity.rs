@@ -1,0 +1,124 @@
+//! Writing a task's activity feed: `kitchn ping`, and the events kitchn's own
+//! commands record. Every entry notes the worktree's commit, as a checkpoint.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use kitchn_core::{Activity, ActivityKind, Home, TaskId, TaskMeta, record_activity};
+
+use crate::repo::probe;
+use crate::util::now_utc;
+
+/// The worktree's short commit and whether it has uncommitted changes.
+fn checkpoint(worktree: &Path) -> Option<(String, bool)> {
+    let head = probe("git", &["rev-parse", "--short", "HEAD"], Some(worktree))?;
+    let dirty = probe(
+        "git",
+        &["status", "--porcelain", "--untracked-files=no"],
+        Some(worktree),
+    )
+    .is_some_and(|s| !s.trim().is_empty());
+    Some((head.trim().to_owned(), dirty))
+}
+
+/// Records `text` in `meta`'s feed. Never fails the caller: a feed is a
+/// record, not a step; an error is only reported on stderr.
+pub fn note(home: &Home, meta: &TaskMeta, kind: ActivityKind, text: &str) {
+    let mut entry = Activity::new(&now_utc(), kind, text);
+    if let Some((head, dirty)) = meta
+        .worktree
+        .as_deref()
+        .filter(|w| w.is_dir())
+        .and_then(checkpoint)
+    {
+        entry = entry.at_commit(&head, dirty);
+    }
+    if let Err(e) = record_activity(home, &meta.id, &entry) {
+        eprintln!("kitchn: activity of {}: {e}", meta.id);
+    }
+}
+
+/// `kitchn ping [--task ID] TEXT`: an agent's progress note. The task
+/// defaults to `KR_TASK`, which kitchn sets in every agent's tab.
+pub fn run_ping(task: Option<&str>, text: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    let id = match task {
+        Some(t) => t.to_owned(),
+        None => std::env::var("KR_TASK")
+            .context("no task: pass --task, or run it in a kitchn tab (KR_TASK)")?,
+    };
+    if text.trim().is_empty() {
+        anyhow::bail!("an empty ping says nothing; write one line on how it goes");
+    }
+    let meta = home.load(&TaskId::new(&id)?)?;
+    note(&home, &meta, ActivityKind::Ping, text);
+    println!("noted for {id}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kitchn_core::recent_activity;
+
+    fn meta(home: &Home, worktree: Option<&Path>) -> TaskMeta {
+        let id = TaskId::new("r-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::create_dir_all(home.task_dir(&id)).unwrap_or_else(|e| unreachable!("{e}"));
+        serde_json::from_value(serde_json::json!({
+            "id": "r-i1", "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude",
+            "worktree": worktree.map(|w| w.display().to_string()),
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn a_note_in_a_git_worktree_is_a_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ] {
+            crate::repo::run("git", args, Some(&wt)).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let home = Home::new(tmp.path().join("home"));
+        let m = meta(&home, Some(&wt));
+        note(&home, &m, ActivityKind::Ping, "plan done");
+        let feed = recent_activity(&home, &m.id, 5);
+        assert_eq!(feed.len(), 1);
+        assert!(
+            feed.first()
+                .is_some_and(|a| a.head.as_ref().is_some_and(|h| h.len() >= 7) && !a.dirty)
+        );
+    }
+
+    #[test]
+    fn a_note_without_a_worktree_has_no_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let m = meta(&home, None);
+        note(&home, &m, ActivityKind::Event, "started");
+        assert_eq!(
+            recent_activity(&home, &m.id, 5)
+                .first()
+                .map(|a| a.head.clone()),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn empty_pings_are_refused() {
+        assert!(run_ping(Some("r-i1"), "   ").is_err());
+    }
+}

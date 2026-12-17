@@ -28,7 +28,17 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
   this terminal as "Answer from …".
 - Suggested next steps (push, pull request, follow-up issues) go in your
   report, not in a question: the sous-chef brings them to {{ owner }}.
-- Run the repository's checks before you report.
+- Run the repository's checks before you report. Prefer the narrowest tests
+  that cover your change; a test run past {{ max_test_minutes }} minutes is
+  stopped by kitchn. Never leave a long run going while you wait.
+
+## Progress
+
+At each milestone (plan made, a part working, tests green, committed, blocked)
+run `{{ kitchn }} ping "<one line: what is done and what is next>"`. It goes in
+your activity feed, which the sous-chef and {{ owner }} read instead of this
+terminal, with your current commit as a checkpoint. When kitchn asks for a
+status, answer with a ping and carry on.
 
 ## Commits
 

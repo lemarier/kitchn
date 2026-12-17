@@ -337,6 +337,12 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
     if !note.trim().is_empty() {
         what.push_str(", your note");
     }
+    crate::activity::note(
+        &home,
+        &meta,
+        kitchn_core::ActivityKind::Event,
+        &format!("fix round {round} started with {agent} ({what})"),
+    );
     say(&format!(
         "Fix round {round} for #{issue} started with {agent} ({what})"
     ));

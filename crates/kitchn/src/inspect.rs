@@ -145,6 +145,12 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
     home.save(&meta)?;
+    crate::activity::note(
+        &home,
+        &subject,
+        kitchn_core::ActivityKind::Event,
+        &format!("inspection {id} started ({agent})"),
+    );
     println!("{id}\t{}\t{}", pane.block, out.display());
     Ok(())
 }

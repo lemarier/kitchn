@@ -69,6 +69,9 @@ struct TaskRow {
     detail: String,
     block: Option<String>,
     is_cook: bool,
+    /// A cook's stage (cooking → … → PR), else its state.
+    stage: String,
+    stage_color: Color,
 }
 
 /// A repository's sous-chef.
@@ -248,7 +251,22 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                     snap.errors.push(format!("{}: {e}", m.id));
                     TaskState::Failed
                 });
+                let (stage_label, stage_color) = if m.role == Role::Cook {
+                    let round = m
+                        .extra_str("fix_round")
+                        .and_then(|r| r.parse().ok())
+                        .unwrap_or(0);
+                    let st = crate::board_detail::stage(&state, &inspection, round, m.pr);
+                    (st.label(round, m.pr), st.color())
+                } else {
+                    (
+                        state.to_string(),
+                        state_style(&state).fg.unwrap_or(Color::Gray),
+                    )
+                };
                 snap.tasks.push(TaskRow {
+                    stage: stage_label,
+                    stage_color,
                     id: m.id.to_string(),
                     repo: m.repo.rsplit('/').next().unwrap_or(&m.repo).to_owned(),
                     what: what(&m),
@@ -387,6 +405,8 @@ struct App {
     searching: bool,
     /// The Setup tab's form, made when first shown.
     setup: Option<crate::setup_tui::Form>,
+    /// The task opened with Enter on the Tasks tab.
+    detail: Option<crate::board_detail::Detail>,
 }
 
 impl App {
@@ -458,6 +478,11 @@ impl App {
         );
 
         match self.view {
+            View::Tasks if self.detail.is_some() => {
+                if let Some(d) = &self.detail {
+                    d.draw(frame, body);
+                }
+            }
             View::Tasks => self.draw_tasks(frame, body),
             View::Questions => self.draw_questions(frame, body),
             View::Setup => {
@@ -493,10 +518,12 @@ impl App {
         }
         let help = if !self.message.is_empty() {
             self.message.clone()
+        } else if self.view == View::Tasks && self.detail.is_some() {
+            "o open its terminal · r refresh · esc back to the list".to_owned()
         } else if self.view == View::Questions {
             "⇥ tasks · ↑↓ select · ⏎/a answer · o open its tab · r refresh · q quit".to_owned()
         } else {
-            "f cooking/needs you/all · / search · ⏎ open its tab · ⇥ questions · r refresh · q quit"
+            "⏎ details · o its terminal · f cooking/needs you/all · / search · ⇥ questions · q quit"
                 .to_owned()
         };
         frame.render_widget(Paragraph::new(help).dim(), foot);
@@ -554,7 +581,7 @@ impl App {
                     Span::from(r.what.clone()).dim()
                 },
                 Span::from(r.agent.clone()).dim(),
-                Span::styled(r.state.to_string(), state_style(&r.state)),
+                Span::styled(r.stage.clone(), Style::new().fg(r.stage_color)),
                 Span::styled(r.inspection.clone(), verdict),
                 Span::from(r.detail.clone()),
             ])
@@ -565,13 +592,13 @@ impl App {
                 Constraint::Length(repo_width),
                 Constraint::Length(13),
                 Constraint::Length(6),
-                Constraint::Length(16),
+                Constraint::Length(18),
                 Constraint::Length(11),
                 Constraint::Fill(1),
             ],
         )
         .header(
-            Row::new(["REPO", "TASK", "AGENT", "STATE", "INSPECTION", "DETAIL"])
+            Row::new(["REPO", "TASK", "AGENT", "STAGE", "INSPECTION", "DETAIL"])
                 .bold()
                 .underlined(),
         )
@@ -677,8 +704,9 @@ impl App {
 }
 
 fn focus(block: &str) -> String {
-    let rex = std::env::var("REX_BIN").unwrap_or_else(|_| "rex".into());
-    match Command::new(rex)
+    // The full path: a board pane's PATH may not hold `rex`.
+    let rex = RexCli::from_env();
+    match Command::new(rex.bin())
         .args(["focus", "-s", block, block])
         .status()
     {
@@ -728,6 +756,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
         query: String::new(),
         searching: false,
         setup: None,
+        detail: None,
     };
     loop {
         while let Ok(snap) = rx.try_recv() {
@@ -767,6 +796,12 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             app.search_key(key.code);
             continue;
         }
+        if app.view == View::Tasks && app.detail.is_some() {
+            if app.detail_key(key.code) {
+                return Ok(());
+            }
+            continue;
+        }
         let list = match app.view {
             View::Tasks => &mut app.table,
             View::Questions | View::Setup => &mut app.questions,
@@ -790,6 +825,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
                     app.input = Some(String::new());
                 }
             }
+            KeyCode::Enter if app.view == View::Tasks => app.open_detail(),
             KeyCode::Enter | KeyCode::Char('o') => {
                 app.message = app
                     .selected_block()
@@ -817,6 +853,51 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
 }
 
 impl App {
+    /// A key in the detail view; true to quit the board.
+    fn detail_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => self.detail = None,
+            KeyCode::Char('o') => {
+                self.message = self
+                    .selected_block()
+                    .map_or_else(|| "no terminal for this task".into(), |b| focus(&b));
+            }
+            KeyCode::Char('r') => self.open_detail(),
+            KeyCode::Char('q') => return true,
+            _ => {}
+        }
+        false
+    }
+
+    /// Reads the selected task's details and shows them.
+    fn open_detail(&mut self) {
+        let Some(snap) = &self.snap else { return };
+        let Some(row) = self.table.selected().and_then(|i| {
+            visible(&snap.tasks, self.filter, &self.query)
+                .get(i)
+                .copied()
+                .cloned()
+        }) else {
+            return;
+        };
+        let loaded = Home::from_env()
+            .map_err(anyhow::Error::from)
+            .and_then(|home| {
+                let meta = home.load(&row.id.parse()?)?;
+                Ok(crate::board_detail::Detail::read(
+                    &home,
+                    &RexCli::from_env(),
+                    meta,
+                    row.state.clone(),
+                    row.inspection.clone(),
+                ))
+            });
+        match loaded {
+            Ok(d) => self.detail = Some(d),
+            Err(e) => self.message = format!("can't read {}: {e}", row.id),
+        }
+    }
+
     /// A fresh snapshot, keeping the selections in range.
     fn take(&mut self, snap: Snapshot) {
         if self.table.selected().is_none() && !snap.tasks.is_empty() {
@@ -987,6 +1068,8 @@ mod tests {
             detail: format!("david/{id}-branch"),
             block: None,
             is_cook,
+            stage: String::new(),
+            stage_color: Color::Gray,
         }
     }
 

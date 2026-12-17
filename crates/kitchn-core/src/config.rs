@@ -38,6 +38,10 @@ pub struct Config {
     /// A test process in a cook's worktree running longer than this is
     /// stopped and its sous-chef told; 0: never.
     pub max_test_minutes: u32,
+    /// A working cook with no ping, screen change or question for this long
+    /// is asked for a status; still quiet after as long again, its sous-chef
+    /// is told. 0: never.
+    pub quiet_minutes: u32,
     /// The GitHub account (`gh auth status`) kitchn and its agents use;
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +91,7 @@ impl Default for Config {
             build_jobs: 0,
             test_threads: 0,
             max_test_minutes: 30,
+            quiet_minutes: 30,
             gh_user: None,
             projects: BTreeMap::new(),
         }

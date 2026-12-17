@@ -5,6 +5,7 @@
 //! The on-disk format is the one the bash `kr` wrote, so both tools can work
 //! on the same tasks while kitchn replaces it.
 
+mod activity;
 mod assets;
 mod brief;
 mod config;
@@ -15,6 +16,9 @@ mod rex;
 mod state;
 mod task;
 
+pub use activity::{
+    Activity, Kind as ActivityKind, recent as recent_activity, record as record_activity,
+};
 pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{
     Briefs, CookBrief, Finding, FixBrief, InspectBrief, SousBrief, StackInfo, demote_headings,

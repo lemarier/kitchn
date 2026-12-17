@@ -42,6 +42,12 @@ pub fn run_ask(task: Option<&str>, text: &str) -> Result<()> {
     }
     let mut meta = home.load(&TaskId::new(&raw)?)?;
     let q = ask(&home, &mut meta, &text, &now_utc())?;
+    crate::activity::note(
+        &home,
+        &meta,
+        kitchn_core::ActivityKind::Question,
+        &format!("asked Q{}: {}", q.n, q.text),
+    );
     tell_sous(
         &meta,
         &format!(
@@ -86,6 +92,12 @@ pub fn run_answer(id: &str, text: &str, by: &str) -> Result<()> {
         return Ok(());
     };
     let qs: Vec<String> = answered.iter().map(|n| format!("Q{n}")).collect();
+    crate::activity::note(
+        &home,
+        &meta,
+        kitchn_core::ActivityKind::Question,
+        &format!("{who} answered {}: {text}", qs.join(", ")),
+    );
     if by == "owner" {
         tell_sous(
             &meta,

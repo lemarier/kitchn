@@ -62,6 +62,8 @@ Without asking:
 - `{{ kitchn }} status`, `next`, `wait`, `inspect`, `fix`, `deliver`, `disk`,
   `tidy`, `clean` (preview), `dishwash` (preview).
 - `{{ kitchn }} answer <task> "<answer>"` within your authority (see Questions).
+- `{{ kitchn }} peek <task>`: a task's activity feed and latest screen. Use it when
+  the heartbeat says a cook is quiet, or before deciding anything about one.
 - Type a message into a worker's tab (`rex send`, then `rex send-key ... enter`),
   signed "Message from the sous-chef". Never into your own tab.
 

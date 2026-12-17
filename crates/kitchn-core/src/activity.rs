@@ -1,0 +1,183 @@
+//! A task's activity feed: what kitchn did to it and what its agent reported.
+//!
+//! Each task keeps `activity.jsonl`, appended to and never rewritten. An entry
+//! with a `head` is a checkpoint: the commit the worktree was on at that time.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::home::Home;
+use crate::task::TaskId;
+
+/// The longest entry kept, in characters; longer text is cut.
+const MAX_TEXT: usize = 600;
+
+/// Who or what wrote an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Kind {
+    /// The agent's own progress note (`kitchn ping`).
+    Ping,
+    /// Something kitchn did: started, fix round, inspection, closed…
+    Event,
+    /// A question asked or answered.
+    Question,
+    /// A guard acted: the watchdog, the heartbeat, the disk guard.
+    Guard,
+    /// The agent's latest message, read from its tab by the heartbeat.
+    Screen,
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            Self::Ping => "ping",
+            Self::Event => "event",
+            Self::Question => "question",
+            Self::Guard => "guard",
+            Self::Screen => "screen",
+        })
+    }
+}
+
+/// One entry of the feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    /// When (UTC).
+    pub at: String,
+    /// What wrote it.
+    pub kind: Kind,
+    /// One line.
+    pub text: String,
+    /// The worktree's commit then: a checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Uncommitted changes were present then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dirty: bool,
+}
+
+impl Activity {
+    /// An entry; `text` is flattened to one line and cut to a sane length.
+    #[must_use]
+    pub fn new(at: &str, kind: Kind, text: &str) -> Self {
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = match one_line.char_indices().nth(MAX_TEXT) {
+            Some((cut, _)) => format!("{}…", one_line.get(..cut).unwrap_or_default()),
+            None => one_line,
+        };
+        Self {
+            at: at.to_owned(),
+            kind,
+            text,
+            head: None,
+            dirty: false,
+        }
+    }
+
+    /// The same entry as a checkpoint at `head`.
+    #[must_use]
+    pub fn at_commit(mut self, head: &str, dirty: bool) -> Self {
+        self.head = Some(head.to_owned());
+        self.dirty = dirty;
+        self
+    }
+}
+
+fn path(home: &Home, id: &TaskId) -> PathBuf {
+    home.task_dir(id).join("activity.jsonl")
+}
+
+/// Appends `entry` to the task's feed.
+///
+/// # Errors
+/// [`Error::Write`] when the feed cannot be written.
+pub fn record(home: &Home, id: &TaskId, entry: &Activity) -> Result<()> {
+    let p = path(home, id);
+    let line = serde_json::to_string(entry).map_err(|source| Error::Record {
+        path: p.clone(),
+        source,
+    })?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .map_err(|source| Error::Write {
+            path: p.clone(),
+            source,
+        })?;
+    writeln!(f, "{line}").map_err(|source| Error::Write { path: p, source })
+}
+
+/// The task's last `limit` entries, oldest first. Unreadable lines are skipped.
+#[must_use]
+pub fn recent(home: &Home, id: &TaskId, limit: usize) -> Vec<Activity> {
+    let all: Vec<Activity> = fs::read_to_string(path(home, id))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let skip = all.len().saturating_sub(limit);
+    all.into_iter().skip(skip).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::TaskId;
+
+    fn setup() -> (tempfile::TempDir, Home, TaskId) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-i7").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(home.task_dir(&id)).unwrap_or_else(|e| unreachable!("{e}"));
+        (tmp, home, id)
+    }
+
+    #[test]
+    fn entries_append_and_read_back_in_order() {
+        let (_tmp, home, id) = setup();
+        record(&home, &id, &Activity::new("t1", Kind::Event, "started"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let ping = Activity::new("t2", Kind::Ping, "tests\ngreen").at_commit("abc123", true);
+        record(&home, &id, &ping).unwrap_or_else(|e| unreachable!("{e}"));
+        let feed = recent(&home, &id, 10);
+        assert_eq!(feed.len(), 2);
+        assert_eq!(
+            feed.get(1)
+                .map(|a| (a.text.as_str(), a.head.as_deref(), a.dirty)),
+            Some(("tests green", Some("abc123"), true))
+        );
+        assert_eq!(
+            recent(&home, &id, 1).first().map(|a| a.at.as_str()),
+            Some("t2")
+        );
+    }
+
+    #[test]
+    fn no_feed_is_empty_and_bad_lines_are_skipped() {
+        let (_tmp, home, id) = setup();
+        assert!(recent(&home, &id, 5).is_empty());
+        fs::write(
+            path(&home, &id),
+            "not json\n{\"at\":\"t\",\"kind\":\"ping\",\"text\":\"ok\"}\n",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(recent(&home, &id, 5).len(), 1);
+    }
+
+    #[test]
+    fn long_text_is_cut_and_missing_task_dir_is_an_error() {
+        let a = Activity::new("t", Kind::Ping, &"x".repeat(MAX_TEXT + 50));
+        assert_eq!(a.text.chars().count(), MAX_TEXT + 1);
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("gone").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(record(&home, &id, &a).is_err());
+    }
+}

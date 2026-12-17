@@ -127,6 +127,12 @@ pub fn run_watchdog(confirm: bool) -> Result<()> {
         }
         println!("{note}");
         if let Some(m) = meta {
+            crate::activity::note(
+                &home,
+                m,
+                kitchn_core::ActivityKind::Guard,
+                &format!("watchdog stopped {name} after {mins} min"),
+            );
             let _ = crate::sous::tell(&m.root, &note);
         }
     }

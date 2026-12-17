@@ -1,14 +1,18 @@
 //! `kitchn`: run kitchn's brigade of coding agents in Rex.
 
 mod account;
+mod activity;
 mod ask;
 mod board;
+mod board_detail;
 mod cook;
 mod fix;
+mod heartbeat;
 mod inspect;
 mod launch;
 mod next;
 mod ops;
+mod peek;
 mod repo;
 mod setup;
 mod setup_tui;
@@ -176,6 +180,31 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Note how a task goes in its activity feed (from an agent's tab; the
+    /// task defaults to `KR_TASK`). Also records the commit, as a checkpoint.
+    Ping {
+        /// The task (default: `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+        /// One line on how it goes.
+        text: String,
+    },
+    /// Keep working cooks' activity current, ask quiet ones for a status,
+    /// and tell the sous-chef about ones that stay quiet (a preview without
+    /// --confirm).
+    Heartbeat {
+        /// Act; without it, only say what it would do.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// A task's latest activity and screen, without opening its tab.
+    Peek {
+        /// The task id.
+        id: String,
+        /// Screen lines to show.
+        #[arg(long, default_value_t = 40)]
+        lines: usize,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -241,6 +270,9 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board { project } => board::run(project),
+        Command::Peek { id, lines } => peek::run_peek(&id, lines),
+        Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
+        Command::Ping { task, text } => activity::run_ping(task.as_deref(), &text),
         Command::Watchdog { confirm } => watchdog::run_watchdog(confirm),
         Command::Setup { project, yes } => setup::run_setup(yes, project.as_deref()),
         Command::Config { edit } => setup::run_config(edit.is_some()),

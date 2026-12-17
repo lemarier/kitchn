@@ -47,6 +47,7 @@ usage:
   kr inspect  [--agent claude|codex] [--model M] TASK
   kr fix      TASK [--agent A] [--from TASK]... [--pr-threads] [--note TEXT] [--again]
   kr next     [-C DIR] [--json]
+  kr sous     [ensure|on|off|tell TEXT|list] [-C DIR]   the repository's sous-chef (coordinator)
   kr deliver  INSPECTION    type an inspection's result into its cook's tab (the watcher does this)
   kr disk     [--log] [--guard]
   kr clean    [--confirm]   remove target/ from worktrees whose worker is not running (du counts git-cow clones in full)      what can be cooked now: ready, stacks, overlaps, blocked, cooking
@@ -311,8 +312,9 @@ standards() { # role checkout [stacked]
     expediter|inspector) want+=(review testing) ;;
     gardener) want+=(planning testing) ;;
     commis) want+=(research) ;;
+    sous-chef) want+=(planning review) ;;
   esac
-  if [ "$role" != commis ] && [ "$role" != gardener ]; then
+  if [ "$role" != commis ] && [ "$role" != gardener ] && [ "$role" != sous-chef ]; then
     [ -f "$wt/Cargo.toml" ] && want+=(rust)
     if grep -qsE 'embassy|cortex-m|esp-hal|stm32' "$wt/Cargo.toml" "$wt"/*/Cargo.toml "$wt"/crates/*/Cargo.toml; then want+=(embedded); fi
     { [ -f "$wt/package.json" ] || ls "$wt"/*/package.json "$wt"/packages/*/package.json >/dev/null 2>&1; } && want+=(typescript)
@@ -492,6 +494,8 @@ EOF
       + (if $sb != "" then {stack_on: {issue: ($si|tonumber), branch: $sb}} else {} end)')"
   printf '%s\t%s\t%s\n' "$id" "$block" "$wt"
   next_touch "$ROOT"
+  # The repository's coordinator: start it if it is not there (in the background).
+  ( "$KR" sous -C "$ROOT" >/dev/null 2>&1 & ) || true
   say "Cook #$issue started with $agent${stack_issue:+, stacked on #$stack_issue}: tab \"cook #$issue\" in $NAME"
 }
 
@@ -1379,6 +1383,168 @@ cmd_dishwash() {
   [ "$confirm" = 1 ] || note "preview only; rerun with --confirm after the owner approves"
 }
 
+# ---------- sous: one coordinator per repository ----------
+
+# The sous-chef (roles/sous-chef.md) is a long-lived Claude tab per repository.
+# It is not a task: kr status, dishwash and next leave it alone. Its record is
+# $KR_HOME/sous/<repo>/{meta.json,journal.md,starts,off}. kr starts it when a
+# cook starts; the watcher starts it on any other activity in the repository
+# and types each event into it. It keeps one Claude session (--session-id) and
+# resumes it when reopened. `kr sous off` stops it for a repository.
+sous_dir() { printf '%s/sous/%s' "$KR_HOME" "$1"; }
+sous_meta() { jq -r --arg k "$2" '.[$k] // empty' "$(sous_dir "$1")/meta.json" 2>/dev/null || true; }
+sous_alive() { # name
+  local b; b=$(sous_meta "$1" block)
+  [ -n "$b" ] && rex block inspect -s "$b" "$b" >/dev/null 2>&1
+}
+
+sous_brief() { # dir
+  local d=$1
+  printf '# Sous-chef brief: %s\n\n' "$SLUG"
+  printf -- '- Repository: %s (the main checkout: read it; never edit, commit or switch branches there)\n' "$ROOT"
+  printf -- '- kr: %s\n- Your journal: %s\n\n' "$KR" "$d/journal.md"
+  printf '## Your role\n\n'; role_card sous-chef
+  cat <<EOF
+
+You coordinate kitchn's work on this repository for David, the owner. Cooks
+write the code in their own tabs and worktrees; you keep the whole picture:
+what is running, what finished, what each worker waits on, which issue comes
+next, and which questions only David can answer.
+
+## Start
+
+1. Read your journal.
+2. Run \`$KR status\` and \`$KR next -C $ROOT\`.
+3. Tell David in five lines or fewer what is running, what needs him, and what
+   you suggest next. Then wait.
+
+## Events
+
+Lines that start with "kitchn events:" come from kitchn's watcher: a worker
+started, finished, failed or is blocked, or an inspection finished. For each:
+
+- A cook done: read its report (\`$KR status --json <id>\` gives .output).
+  Check the acceptance criteria and the Inspection section. If it has no
+  inspection, start one: \`$KR inspect <id>\`. Then tell David what is ready.
+- An inspection done: kitchn already handed it to the cook. Note the verdict
+  and follow up when the cook reports.
+- A worker failed or blocked: look at its tab (\`rex capture -s <block> -b <block>\`)
+  and tell David what it needs.
+- Watch for two cooks changing the same files, and for work that contradicts a
+  decision in your journal.
+
+## Journal
+
+Keep $d/journal.md: decisions (what, who, when), open questions for David,
+and what each worker waits on. Short lines, newest last. It is how you
+remember after a restart.
+
+## Authority
+
+Without asking:
+- Read anything in the repository, its issues and pull requests, and kitchn's
+  task folders.
+- \`$KR status\`, \`next\`, \`wait\`, \`inspect\`, \`fix\`, \`deliver\`, \`disk\`, \`clean\` (preview).
+- Type a message into a worker's tab (\`rex send\`, then \`rex send-key ... enter\`),
+  signed "Message from the sous-chef". Never into your own tab.
+
+Ask David first, one action per question, in plain words:
+- Starting workers: \`$KR cook\`, \`expedite\`, \`research\`, \`plan\`.
+- Anything outward: push, pull requests, GitHub comments, labels, issues.
+- \`$KR dishwash --confirm\`, \`$KR clean --confirm\`.
+
+Never: edit files or write code yourself (cooks do), merge, or add AI
+attribution anywhere.
+EOF
+  standards sous-chef "$ROOT"
+}
+
+# Starts or reopens the repository's sous-chef. Extra text goes into its first
+# message, so events that woke it are not typed into a Claude still starting.
+sous_ensure() { # extra-text
+  local d n uuid now recent prompt b sid fresh=1
+  d=$(sous_dir "$NAME"); mkdir -p "$d"
+  [ -f "$d/off" ] && { note "sous-chef is off for $NAME (kr sous on -C $ROOT)"; return 3; }
+  if sous_alive "$NAME"; then return 0; fi
+  now=$(date +%s)
+  recent=$(awk -v t=$((now - 600)) '$1 >= t' "$d/starts" 2>/dev/null | wc -l | tr -d ' ')
+  [ "${recent:-0}" -lt 3 ] || die "the $NAME sous-chef started 3 times in 10 minutes; not again (kr sous -C $ROOT --force)"
+  [ -f "$d/journal.md" ] || printf '# Sous-chef journal: %s\n\n' "$SLUG" >"$d/journal.md"
+  uuid=$(sous_meta "$NAME" uuid); [ -n "$uuid" ] || uuid=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  # Claude keeps a session under ~/.claude/projects/<dir>/<uuid>.jsonl once it has run.
+  if compgen -G "$HOME/.claude/projects/*/$uuid.jsonl" >/dev/null; then fresh=0; fi
+  if [ "$fresh" = 1 ]; then
+    prompt=$(sous_brief "$d")
+    [ -n "${1:-}" ] && prompt="$prompt"$'\n\n'"$1"
+    read -r win block < <(launch_tab "sous-chef · $NAME" "$ROOT" "$NAME-sous" \
+      "$(agent_bin claude)" --session-id "$uuid" --name "sous-chef · $NAME" -- "$prompt")
+  else
+    prompt="You were reopened. Read your journal, run $KR status, and carry on.${1:+ $1}"
+    read -r win block < <(launch_tab "sous-chef · $NAME" "$ROOT" "$NAME-sous" \
+      "$(agent_bin claude)" --resume "$uuid" -- "$prompt")
+  fi
+  [ -n "${block:-}" ] || die "could not open the $NAME sous-chef's tab"
+  jq -n --arg name "$NAME" --arg root "$ROOT" --arg repo "$SLUG" --arg uuid "$uuid" --arg w "$win" --arg b "$block" \
+    --arg at "$(date -u +%FT%TZ)" '{name:$name, root:$root, repo:$repo, uuid:$uuid, window:$w, block:$b, started_at:$at}' \
+    >"$d/meta.json"
+  echo "$now" >>"$d/starts"
+  # The watcher carries the events; start it if it is not running.
+  sid=$(rex session ls --json | jq -r --arg l "$NAME" '[.sessions[] | select(.label == $l)][0].session_id // empty')
+  KR_SESSION=${sid:-$block} "$KR" watch --tab >/dev/null 2>&1 || true
+  say "Started the $NAME sous-chef"
+  return 0
+}
+
+sous_repo() { # dir: sets ROOT NAME SLUG, from a sous record when one exists (no gh call)
+  ROOT=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || die "not a git checkout: $1"
+  NAME=$(basename "$ROOT")
+  SLUG=$(sous_meta "$NAME" repo)
+  [ -n "$SLUG" ] || repo_ctx "$ROOT"
+}
+
+cmd_sous() {
+  local sub=ensure dir=. text="" d b force=0 n
+  case "${1:-}" in ensure|on|off|tell|list) sub=$1; shift ;; esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -C) dir=$2; shift 2 ;;
+      --force) force=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) text=$1; shift ;;
+    esac
+  done
+  case "$sub" in
+    list)
+      mkdir -p "$KR_HOME/sous"
+      for d in "$KR_HOME"/sous/*/; do
+        [ -f "$d/meta.json" ] || continue
+        n=$(basename "$d")
+        jq -c --argjson alive "$(sous_alive "$n" && echo true || echo false)" \
+          --argjson off "$([ -f "$d/off" ] && echo true || echo false)" '. + {alive:$alive, off:$off}' "$d/meta.json"
+      done | jq -s .
+      ;;
+    off)
+      sous_repo "$dir"; d=$(sous_dir "$NAME"); mkdir -p "$d"; touch "$d/off"
+      b=$(sous_meta "$NAME" block); [ -n "$b" ] && rex block close -s "$b" "$b" >/dev/null 2>&1 || true
+      say "The $NAME sous-chef is off"
+      ;;
+    on)
+      sous_repo "$dir"; rm -f "$(sous_dir "$NAME")/off"; sous_ensure ;;
+    ensure)
+      sous_repo "$dir"
+      [ "$force" = 1 ] && : >"$(sous_dir "$NAME")/starts" 2>/dev/null
+      sous_ensure && printf '%s\t%s\n' "$NAME" "$(sous_meta "$NAME" block)" ;;
+    tell)
+      [ -n "$text" ] || die "usage: kr sous tell -C DIR TEXT"
+      sous_repo "$dir"
+      [ -f "$(sous_dir "$NAME")/off" ] && return 0
+      if ! sous_alive "$NAME"; then sous_ensure "$text"; return; fi # activity reopens it; the text rides in its first message
+      b=$(sous_meta "$NAME" block)
+      rex send -s "$b" -b "$b" "$text" >/dev/null && rex send-key -s "$b" -b "$b" enter >/dev/null
+      ;;
+  esac
+}
+
 # ---------- deliver: an inspection's result back to its cook ----------
 
 # A cook that runs `kr inspect` on itself waits for the result. One started by
@@ -1497,6 +1663,7 @@ case "${1:-}" in
   dishwash) shift; cmd_dishwash "$@" ;;
   clean) shift; cmd_clean "$@" ;;
   deliver) shift; cmd_deliver "$@" ;;
+  sous) shift; cmd_sous "$@" ;;
   disk) shift; cmd_disk "$@" ;;
   watch) shift; cmd_watch "$@" ;;
   -h|--help|help|"") usage ;;

@@ -3,7 +3,8 @@
 -- sweep as a backstop, and tells the owner when a worker finishes, fails or
 -- is blocked: a macOS notification, and the worker's tab marked unread.
 -- kr's state rules (kr status) decide what a state is. It also runs kitchn's
--- timers: hand inspections back to cooks, refresh kr next, watch the disk.
+-- timers: hand inspections back to cooks, send each repository's events to
+-- its sous-chef (kr sous tell), refresh kr next, watch the disk.
 
 local HOME = os.getenv("HOME")
 local KR = HOME .. "/.claude/skills/kitchn-rex/bin/kr"
@@ -68,12 +69,32 @@ local function kr_detached(args)
   rex.exec.start(argv, { env = ENV, detach = true, stdout = false, stderr = false })
 end
 
+-- Events for each repository's sous-chef, sent in batches (kr sous tell),
+-- which also reopens a closed sous-chef: activity brings it back.
+local pending = {} -- root -> list of lines
+local function queue(root, line)
+  if not root or root == "" then return end
+  pending[root] = pending[root] or {}
+  table.insert(pending[root], line)
+end
+local function flush()
+  for root, lines in pairs(pending) do
+    if #lines > 0 then
+      kr_detached({ "sous", "tell", "-C", root, "kitchn events: " .. table.concat(lines, "; ") })
+    end
+  end
+  pending = {}
+end
+
 local function check(tasks, quiet)
   for _, t in ipairs(tasks) do
     blocks[t.block] = t.id
     local before = known[t.id]
     known[t.id] = t.state
     if not quiet and before ~= t.state and worth_telling(t.state) then tell(t) end
+    if not quiet and before ~= t.state then
+      queue(t.root, what(t) .. " " .. (before and (before .. " → ") or "started, ") .. t.state .. " (" .. t.id .. ")")
+    end
     -- An inspection someone else started goes back to its cook (kr deliver
     -- skips the ones the cook asked for itself, and ones already delivered).
     if t.role == "inspector" and t.state == "done" and before ~= "done" then
@@ -99,6 +120,8 @@ rex.on("terminal.program_status_changed", function(ev)
 end)
 
 rex.every(SWEEP, function() check(status()) end)
+
+rex.every(20, flush)
 
 -- Keep the Cook picker's saved list fresh.
 rex.every(300, function()

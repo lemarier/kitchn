@@ -1,0 +1,18 @@
+//! The library behind the `kitchn` CLI: task records in kitchn's home folder,
+//! the state rules that say what a worker is doing, and the Rex client those
+//! rules read.
+//!
+//! The on-disk format is the one the bash `kr` wrote, so both tools can work
+//! on the same tasks while kitchn replaces it.
+
+mod error;
+mod home;
+mod rex;
+mod state;
+mod task;
+
+pub use error::{Error, Result};
+pub use home::Home;
+pub use rex::{ProgramStatus, Rex, RexCli, StatusRecord};
+pub use state::{COOK_REPORT, PLAN_DIR, TaskState, collect, output_path, state_of};
+pub use task::{Agent, BlockId, Role, TaskId, TaskMeta};

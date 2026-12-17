@@ -1,8 +1,0 @@
-check:
-    pnpm install --frozen-lockfile --offline
-    pnpm lint
-    cargo clippy --workspace --locked -- -D warnings
-    cargo test --workspace --locked
-
-bindings:
-    ./scripts/bindings.sh

@@ -1,0 +1,75 @@
+//! The one error type of `kitchn-core`.
+
+use std::io;
+use std::path::PathBuf;
+
+/// Everything that can go wrong in `kitchn-core`.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// A task id with characters outside `[a-z0-9._-]`, or empty.
+    #[error("invalid task id {0:?}: use lowercase letters, digits, '.', '_' and '-'")]
+    InvalidTaskId(String),
+    /// A Rex block id that does not start with `block:`.
+    #[error("invalid Rex block id {0:?}")]
+    InvalidBlockId(String),
+    /// A role name kitchn does not know.
+    #[error("unknown role {0:?}")]
+    UnknownRole(String),
+    /// An agent name kitchn does not know.
+    #[error("unknown agent {0:?}: use claude or codex")]
+    UnknownAgent(String),
+    /// Neither `KR_HOME` nor `HOME` is set.
+    #[error("no home directory: set KR_HOME or HOME")]
+    NoHome,
+    /// No task record with this id.
+    #[error("no task {0}")]
+    NoTask(String),
+    /// Reading a file or directory failed.
+    #[error("reading {path}: {source}")]
+    Read {
+        /// What was read.
+        path: PathBuf,
+        /// Why it failed.
+        #[source]
+        source: io::Error,
+    },
+    /// Writing a file or directory failed.
+    #[error("writing {path}: {source}")]
+    Write {
+        /// What was written.
+        path: PathBuf,
+        /// Why it failed.
+        #[source]
+        source: io::Error,
+    },
+    /// A task record that is not the JSON kitchn writes.
+    #[error("task record {path} is not valid: {source}")]
+    Record {
+        /// The record's path.
+        path: PathBuf,
+        /// What the parser said.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A program could not be started.
+    #[error("could not run {program}: {source}")]
+    Spawn {
+        /// The program.
+        program: String,
+        /// Why it did not start.
+        #[source]
+        source: io::Error,
+    },
+    /// A `rex` command failed or answered something unexpected.
+    #[error("rex {command}: {message}")]
+    Rex {
+        /// The subcommand, such as `block call program_status`.
+        command: String,
+        /// What went wrong.
+        message: String,
+    },
+}
+
+/// `Result` with [`Error`].
+pub type Result<T> = std::result::Result<T, Error>;

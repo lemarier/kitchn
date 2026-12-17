@@ -84,6 +84,49 @@ struct TaskRow {
     heard: Option<String>,
     /// Its report's outcome line, if any.
     outcome: Option<String>,
+    /// A cook's branch.
+    branch: Option<String>,
+    /// A finished cook's work left for the owner: commits GitHub does not
+    /// have (count), or no pull request yet. None when nothing waits.
+    waiting: Option<Waiting>,
+}
+
+/// What a finished cook's work waits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waiting {
+    /// Commits GitHub does not have.
+    Push(usize),
+    /// Pushed or never pushed, with no pull request.
+    Pr,
+}
+
+/// What waits on a finished, not hand-closed cook: read from git locally.
+fn waiting_of(m: &TaskMeta, state: &TaskState) -> Option<Waiting> {
+    if m.role != Role::Cook || *state != TaskState::Done || m.done.is_some() {
+        return None;
+    }
+    match crate::push::preview(m, String::new()).map(|p| p.commits.len()) {
+        Some(n) if n > 0 => Some(Waiting::Push(n)),
+        _ if m.pr.is_none() => Some(Waiting::Pr),
+        _ => None,
+    }
+}
+
+/// A task's latest ping (when, what, next) and when it was last heard from.
+type Ping = (String, String, Option<String>);
+fn heard_from(home: &Home, id: &kitchn_core::TaskId) -> (Option<Ping>, Option<String>) {
+    let recent = kitchn_core::recent_activity(home, id, 40);
+    let ping = recent
+        .iter()
+        .rev()
+        .find(|a| a.kind == kitchn_core::ActivityKind::Ping)
+        .map(|a| (a.at.clone(), a.text.clone(), a.next.clone()));
+    (ping, recent.last().map(|a| a.at.clone()))
+}
+
+/// An inspection verdict as plain text: no markdown marks.
+fn plain(text: &str) -> String {
+    text.replace(['*', '`'], "")
 }
 
 /// A branch read as words: `david/coordinator-board-a-proposal` → `coordinator board a proposal`.
@@ -320,7 +363,7 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
             }) {
                 let m = m.clone();
                 let inspection = if m.role == Role::Cook {
-                    inspections(home, &open, &m, rex)
+                    plain(&inspections(home, &open, &m, rex))
                 } else {
                     String::new()
                 };
@@ -343,17 +386,14 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                         state_style(&state).fg.unwrap_or(Color::Gray),
                     )
                 };
-                let recent = kitchn_core::recent_activity(home, &m.id, 40);
-                let ping = recent
-                    .iter()
-                    .rev()
-                    .find(|a| a.kind == kitchn_core::ActivityKind::Ping)
-                    .map(|a| (a.at.clone(), a.text.clone(), a.next.clone()));
+                let (ping, heard) = heard_from(home, &m.id);
                 snap.tasks.push(TaskRow {
+                    waiting: waiting_of(&m, &state),
+                    branch: m.branch.clone(),
                     step,
                     title: m.branch.as_deref().map(branch_title).unwrap_or_default(),
                     ping,
-                    heard: recent.last().map(|a| a.at.clone()),
+                    heard,
                     outcome: (m.role == Role::Cook)
                         .then(|| field(&output_path(home, &m), "Outcome:"))
                         .flatten(),
@@ -456,7 +496,8 @@ impl Filter {
             Self::Cooking => matches!(r.state, TaskState::Working | TaskState::Blocked(_)),
             Self::NeedsYou => {
                 matches!(r.state, TaskState::Blocked(_))
-                    || (r.is_cook && matches!(r.state, TaskState::Done | TaskState::Failed))
+                    || (r.is_cook && r.state == TaskState::Failed)
+                    || r.waiting.is_some()
             }
             Self::All => true,
         }
@@ -1381,7 +1422,7 @@ fn card(r: &TaskRow, on: bool, width: usize, now: &str, all_projects: bool) -> V
 /// The selected task, beside the cards: its pipeline, its latest word and
 /// next step, its report's outcome, where it lives.
 fn draw_preview(frame: &mut Frame, area: ratatui::layout::Rect, r: &TaskRow, now: &str) {
-    let label = |l: &str| Span::from(format!("{l:<10}")).dim();
+    let label = |l: &str| Span::from(format!("{l:<12}")).dim();
     let mut lines = vec![Line::raw("")];
     match r.step {
         Some(step) => lines.push(crate::board_detail::pipeline(step, &r.stage)),
@@ -1424,10 +1465,25 @@ fn draw_preview(frame: &mut Frame, area: ratatui::layout::Rect, r: &TaskRow, now
             Span::from(outcome.clone()),
         ]));
     }
-    if !r.detail.is_empty() {
+    match r.waiting {
+        Some(Waiting::Push(n)) => lines.push(Line::from(vec![
+            label("waiting"),
+            Span::from(format!(
+                "{n} commit{} not on GitHub: a push needs your yes",
+                if n == 1 { "" } else { "s" }
+            ))
+            .fg(Color::Magenta),
+        ])),
+        Some(Waiting::Pr) => lines.push(Line::from(vec![
+            label("waiting"),
+            Span::from("no pull request yet").fg(Color::Magenta),
+        ])),
+        None => {}
+    }
+    if let Some(branch) = &r.branch {
         lines.push(Line::from(vec![
             label("branch"),
-            Span::from(r.detail.clone()).dim(),
+            Span::from(branch.clone()).dim(),
         ]));
     }
     lines.push(Line::from(vec![
@@ -1491,6 +1547,8 @@ mod tests {
             ping: None,
             heard: None,
             outcome: None,
+            branch: None,
+            waiting: None,
         }
     }
 
@@ -1550,16 +1608,22 @@ mod tests {
 
     #[test]
     fn cooking_shows_running_and_waiting_needs_you_shows_finished_cooks() {
+        let waiting = |mut r: TaskRow| {
+            r.waiting = Some(Waiting::Push(1));
+            r
+        };
         let tasks = [
             row("a", TaskState::Working, true),
-            row("b", TaskState::Done, true),
+            waiting(row("b", TaskState::Done, true)),
             row("c", TaskState::Blocked("question".into()), true),
             row("d", TaskState::Done, false),
             row("e", TaskState::Failed, true),
+            row("f", TaskState::Done, true),
         ];
         assert_eq!(ids(&visible(&tasks, Filter::Cooking, "")), ["a", "c"]);
         assert_eq!(ids(&visible(&tasks, Filter::NeedsYou, "")), ["b", "c", "e"]);
-        assert_eq!(visible(&tasks, Filter::All, "").len(), 5);
+        assert_eq!(visible(&tasks, Filter::All, "").len(), 6);
+        assert_eq!(plain("**revise** (`4`)"), "revise (4)");
     }
 
     #[test]

@@ -514,13 +514,15 @@ fn gitlab_change(
                 .collect()
         })
         .unwrap_or_default();
-    let review = match approvals
-        .and_then(|a| a.get("approved"))
-        .and_then(serde_json::Value::as_bool)
-    {
-        Some(true) => "APPROVED",
-        Some(false) => "REVIEW_REQUIRED",
-        None => "",
+    // GitLab calls a merge request "approved" when none is required: only
+    // someone's approval, with none left to give, counts.
+    let left = approvals
+        .and_then(|a| a.get("approvals_left"))
+        .and_then(serde_json::Value::as_u64);
+    let review = match left {
+        Some(n) if n > 0 => "REVIEW_REQUIRED",
+        Some(_) if !approved_by.is_empty() => "APPROVED",
+        _ => "",
     };
     let conflicts = mr.get("has_conflicts").and_then(serde_json::Value::as_bool);
     Change {
@@ -660,7 +662,7 @@ mod tests {
             json!({"name": "docs", "status": "success"}),
             json!({"name": "spell", "status": "failed", "allow_failure": true}),
         ];
-        let approvals = json!({"approved": true, "approved_by": [{"user": {"username": "ana"}}]});
+        let approvals = json!({"approved": true, "approvals_left": 0, "approved_by": [{"user": {"username": "ana"}}]});
         let c = gitlab_change(&mr, &jobs, Some(&approvals), "t");
         assert_eq!(
             (c.number, c.state.as_str(), c.head.as_str()),
@@ -674,6 +676,18 @@ mod tests {
         );
         assert_eq!(c.reviews, [("ana".to_owned(), "APPROVED".to_owned())]);
         assert!(c.is_open());
+    }
+
+    #[test]
+    fn gitlab_approval_counts_only_with_an_approver() {
+        let mr = json!({"iid": 3, "state": "opened"});
+        let none_needed = json!({"approved": true, "approvals_left": 0, "approved_by": []});
+        assert_eq!(gitlab_change(&mr, &[], Some(&none_needed), "t").review, "");
+        let waiting = json!({"approved": false, "approvals_left": 1, "approved_by": []});
+        assert_eq!(
+            gitlab_change(&mr, &[], Some(&waiting), "t").review,
+            "REVIEW_REQUIRED"
+        );
     }
 
     #[test]

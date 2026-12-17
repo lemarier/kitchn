@@ -1487,7 +1487,7 @@ sous_ensure() { # extra-text
   local d n uuid now recent prompt b sid fresh=1
   d=$(sous_dir "$NAME"); mkdir -p "$d"
   [ -f "$d/off" ] && { note "sous-chef is off for $NAME (kr sous on -C $ROOT)"; return 3; }
-  if sous_alive "$NAME"; then return 0; fi
+  if sous_alive "$NAME"; then sous_board "$d"; return 0; fi
   now=$(date +%s)
   recent=$(awk -v t=$((now - 600)) '$1 >= t' "$d/starts" 2>/dev/null | wc -l | tr -d ' ')
   [ "${recent:-0}" -lt 3 ] || die "the $NAME sous-chef started 3 times in 10 minutes; not again (kr sous -C $ROOT --force)"
@@ -1510,11 +1510,29 @@ sous_ensure() { # extra-text
     --arg at "$(date -u +%FT%TZ)" '{name:$name, root:$root, repo:$repo, uuid:$uuid, window:$w, block:$b, started_at:$at}' \
     >"$d/meta.json"
   echo "$now" >>"$d/starts"
+  sous_board "$d"
   # The watcher carries the events; start it if it is not running.
   sid=$(rex session ls --json | jq -r --arg l "$NAME" '[.sessions[] | select(.label == $l)][0].session_id // empty')
   KR_SESSION=${sid:-$block} "$KR" watch --tab >/dev/null 2>&1 || true
   say "Started the $NAME sous-chef"
   return 0
+}
+
+# The project's board (kitchn board NAME) in a pane under the sous-chef, so its
+# tab holds the project's questions and work. Needs the Rust kitchn installed;
+# re-added when its pane is gone.
+sous_board() { # sous-dir
+  local d=$1 kb bb sb sw
+  kb=$(command -v kitchn || true); [ -n "$kb" ] || [ ! -x "$HOME/.cargo/bin/kitchn" ] || kb="$HOME/.cargo/bin/kitchn"
+  [ -n "$kb" ] || return 0
+  sb=$(sous_meta "$NAME" block); sw=$(sous_meta "$NAME" window)
+  [ -n "$sb" ] && [ -n "$sw" ] || return 0
+  bb=$(sous_meta "$NAME" board_block)
+  if [ -n "$bb" ] && rex block inspect -s "$bb" "$bb" >/dev/null 2>&1; then return 0; fi
+  read -r _ bb < <(KR_ANCHOR=$sb KR_ANCHOR_WIN=$sw KR_SPLIT=below KR_RATIO=35 \
+    launch_tab "board · $NAME" "$ROOT" "$NAME-board" "$kb" board "$NAME") || return 0
+  [ -n "$bb" ] || return 0
+  jq --arg b "$bb" '.board_block = $b' "$d/meta.json" >"$d/meta.json.tmp" && mv "$d/meta.json.tmp" "$d/meta.json"
 }
 
 sous_repo() { # dir: sets ROOT NAME SLUG, from a sous record when one exists (no gh call)

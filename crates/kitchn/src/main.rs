@@ -105,8 +105,11 @@ enum Command {
         /// Only these tasks.
         ids: Vec<String>,
     },
-    /// A live board of every open task, sous-chef and the disk.
-    Board,
+    /// A live board: one project's tasks, questions and sous-chef, or every project's.
+    Board {
+        /// Only this project (its checkout's folder name, such as eu-fstp).
+        project: Option<String>,
+    },
     /// Wait until the tasks stop working. Exits 10 when one is blocked, 11 when
     /// one failed, 124 when --for runs out.
     Wait {
@@ -141,7 +144,7 @@ enum Command {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
-        Command::Board => board::run(),
+        Command::Board { project } => board::run(project),
         Command::Ask { task, text } => ask::run_ask(task.as_deref(), &text),
         Command::Answer { by, id, text } => ask::run_answer(&id, &text, &by),
         Command::Protect { off, ids } => ops::protect(off, &ids),

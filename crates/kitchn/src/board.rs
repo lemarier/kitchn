@@ -24,6 +24,36 @@ use ratatui::{DefaultTerminal, Frame};
 
 const REFRESH: Duration = Duration::from_secs(5);
 
+/// The project a board shows: a checkout's folder name (`eu-fstp`), or all.
+fn project_of(m: &TaskMeta) -> &str {
+    m.root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+}
+
+/// Whether a task belongs on a board for `project` (`None`: every project).
+fn on_board(project: Option<&str>, m: &TaskMeta) -> bool {
+    project.is_none_or(|p| project_of(m) == p)
+}
+
+/// The projects kitchn knows: open tasks' checkouts and sous-chefs.
+fn known_projects(home: &Home) -> Vec<String> {
+    let mut names: Vec<String> = home
+        .open_tasks()
+        .map(|(open, _)| open.iter().map(|m| project_of(m).to_owned()).collect())
+        .unwrap_or_default();
+    if let Ok(dirs) = fs::read_dir(home.root().join("sous")) {
+        names.extend(
+            dirs.filter_map(std::result::Result::ok)
+                .filter_map(|d| d.file_name().to_str().map(str::to_owned)),
+        );
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// One row of the board.
 #[derive(Debug, Clone)]
 struct TaskRow {
@@ -124,7 +154,7 @@ fn free_disk(home: &Home) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-fn sous(home: &Home, rex: &impl Rex) -> Vec<SousRow> {
+fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
     let Ok(dirs) = fs::read_dir(home.root().join("sous")) else {
         return Vec::new();
     };
@@ -140,7 +170,7 @@ fn sous(home: &Home, rex: &impl Rex) -> Vec<SousRow> {
                 .and_then(|b| kitchn_core::BlockId::new(b).ok())
                 .is_some_and(|b| rex.program_status(&b).ok().flatten().is_some());
             let off = d.path().join("off").exists();
-            (!off).then_some(SousRow { name, alive })
+            (!off && project.is_none_or(|p| p == name)).then_some(SousRow { name, alive })
         })
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -170,15 +200,16 @@ fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &RexCli) ->
     }
 }
 
-fn snapshot(home: &Home, rex: &RexCli) -> Snapshot {
+fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
     let mut snap = Snapshot {
         free: free_disk(home),
-        sous: sous(home, rex),
+        sous: sous(home, rex, project),
         ..Snapshot::default()
     };
     match home.open_tasks() {
         Ok((open, bad)) => {
             snap.errors.extend(bad.iter().map(ToString::to_string));
+            let open: Vec<TaskMeta> = open.into_iter().filter(|m| on_board(project, m)).collect();
             snap.questions = open_questions(home, &open)
                 .into_iter()
                 .map(|q| {
@@ -268,6 +299,8 @@ struct App {
     /// The answer being typed, when the answer line is open.
     input: Option<String>,
     message: String,
+    /// The project shown, or "all projects".
+    title: String,
 }
 
 impl App {
@@ -285,7 +318,7 @@ impl App {
         let count = |f: fn(&TaskState) -> bool| snap.tasks.iter().filter(|r| f(&r.state)).count();
         let ago = self.at.map_or(0, |t| t.elapsed().as_secs());
         let mut spans = vec![
-            Span::from("kitchn").bold(),
+            Span::from(format!("kitchn · {}", self.title)).bold(),
             Span::from(format!("  {} working", count(|s| *s == TaskState::Working))).yellow(),
             Span::from(format!("  {} done", count(|s| *s == TaskState::Done))).green(),
             Span::from(format!("  {} failed", count(|s| *s == TaskState::Failed))).red(),
@@ -479,12 +512,16 @@ fn focus(block: &str) -> String {
     }
 }
 
-fn spawn_reader(refresh: mpsc::Receiver<()>, tx: mpsc::Sender<Snapshot>) -> Result<()> {
+fn spawn_reader(
+    refresh: mpsc::Receiver<()>,
+    tx: mpsc::Sender<Snapshot>,
+    project: Option<String>,
+) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     thread::spawn(move || {
         loop {
-            if tx.send(snapshot(&home, &rex)).is_err() {
+            if tx.send(snapshot(&home, &rex, project.as_deref())).is_err() {
                 return;
             }
             match refresh.recv_timeout(REFRESH) {
@@ -496,10 +533,11 @@ fn spawn_reader(refresh: mpsc::Receiver<()>, tx: mpsc::Sender<Snapshot>) -> Resu
     Ok(())
 }
 
-fn event_loop(terminal: &mut DefaultTerminal) -> Result<()> {
+fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
-    spawn_reader(refresh_rx, tx)?;
+    let title = project.clone().unwrap_or_else(|| "all projects".into());
+    spawn_reader(refresh_rx, tx, project)?;
     let mut app = App {
         snap: None,
         at: None,
@@ -508,6 +546,7 @@ fn event_loop(terminal: &mut DefaultTerminal) -> Result<()> {
         view: View::Tasks,
         input: None,
         message: String::new(),
+        title,
     };
     loop {
         while let Ok(snap) = rx.try_recv() {
@@ -616,9 +655,71 @@ fn send_answer(task: &str, text: &str) -> String {
     }
 }
 
-pub fn run() -> Result<()> {
+/// `kitchn board [PROJECT]`: one project's board, or every project's.
+pub fn run(project: Option<String>) -> Result<()> {
+    if let Some(p) = &project {
+        let known = known_projects(&Home::from_env()?);
+        if !known.contains(p) {
+            anyhow::bail!(
+                "no project {p}; known: {}",
+                if known.is_empty() {
+                    "none".into()
+                } else {
+                    known.join(", ")
+                }
+            );
+        }
+    }
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal);
+    let result = event_loop(&mut terminal, project);
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kitchn_core::{Agent, TaskId};
+
+    fn task(root: &str) -> TaskMeta {
+        TaskMeta {
+            id: TaskId::new("p-i1").unwrap_or_else(|e| unreachable!("{e}")),
+            role: Role::Cook,
+            repo: "o/p".into(),
+            root: root.into(),
+            worktree: None,
+            agent: Agent::Claude,
+            window: None,
+            block: None,
+            issue: Some(1),
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn board_filters_by_checkout_folder() {
+        let m = task("/Users/x/dev/crabnebula/eu-fstp");
+        assert!(on_board(Some("eu-fstp"), &m));
+        assert!(!on_board(Some("solar-mesa"), &m));
+        assert!(on_board(None, &m));
+    }
+
+    #[test]
+    fn task_without_folder_name_matches_no_project() {
+        assert!(!on_board(Some("eu-fstp"), &task("/")));
+    }
+
+    #[test]
+    fn known_projects_lists_sous_chefs_and_rejects_nothing_known() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        assert!(known_projects(&home).is_empty());
+        fs::create_dir_all(tmp.path().join("sous/eu-fstp")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(known_projects(&home), ["eu-fstp"]);
+    }
 }

@@ -993,10 +993,29 @@ fn push_lines(p: &crate::push::PushPreview, width: usize, most: usize) -> Vec<Li
         Span::from(" "),
         Span::from(format!("−{del}")).fg(Color::Red),
     ]));
+    let bad = p
+        .commits
+        .iter()
+        .filter(|(_, subject)| !crate::push::conventional(subject))
+        .count();
+    if bad > 0 {
+        lines.push(
+            Line::from(format!(
+                "✗ {bad} not in feat: / fix: form: have the cook reword before pushing"
+            ))
+            .fg(Color::Red),
+        );
+    }
     for (hash, subject) in p.commits.iter().take(most) {
+        let mark = if crate::push::conventional(subject) {
+            Span::from("  ")
+        } else {
+            Span::from("✗ ").fg(Color::Red)
+        };
         lines.push(Line::from(vec![
+            mark,
             Span::from(format!("{hash} ")).fg(Color::Yellow),
-            Span::from(clip(subject, width.saturating_sub(hash.len() + 1))),
+            Span::from(clip(subject, width.saturating_sub(hash.len() + 3))),
         ]));
     }
     if p.commits.len() > most && most > 0 {
@@ -1241,7 +1260,7 @@ mod tests {
             branch: "david/board".into(),
             against: "origin/david/board".into(),
             pr: Some(115),
-            commits: vec![("51e6a3b5".into(), "fix the close heading".into())],
+            commits: vec![("51e6a3b5".into(), "fix: the close heading".into())],
             files: vec![("design/a.html".into(), 3, 1), ("notes.md".into(), 1, 0)],
         };
         let text: Vec<String> = push_lines(&p, 80, 6)
@@ -1253,7 +1272,20 @@ mod tests {
             text[1].starts_with("1 commit GitHub does not have yet") && text[1].ends_with("+4 −1"),
             "{text:?}"
         );
-        assert_eq!(text[2], "51e6a3b5 fix the close heading");
+        assert_eq!(text[2], "  51e6a3b5 fix: the close heading");
+        let worded = crate::push::PushPreview {
+            commits: vec![("abc".into(), "The Guide names every reader (#107)".into())],
+            ..p.clone()
+        };
+        let text: Vec<String> = push_lines(&worded, 80, 6)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            text[2].starts_with("✗ 1 not in feat: / fix: form"),
+            "{text:?}"
+        );
+        assert_eq!(text[3], "✗ abc The Guide names every reader (#107)");
         let empty = crate::push::PushPreview {
             commits: vec![],
             files: vec![],

@@ -1,7 +1,11 @@
 {% include "parts/no-attribution.md" %}- Author and committer are the clone's configured git identity. Never change
   them, and never pass --author or set user.name or user.email.
-- Match the repository's message style: read `git log --oneline -20` and any
-  contributing rules first. Short subject; the body says why, not what.
+- Messages follow Conventional Commits, whatever older history does:
+  `<type>(<optional scope>): <subject>`, with type one of feat, fix, docs,
+  test, refactor, perf, build, ci, chore, style, revert. The subject is
+  lowercase, imperative, at most 72 characters, no trailing period:
+  `fix(programme): refuse a minimum below the profile's`. Issue and finding
+  references (#107, R-GA-01) go in the body, which says why, not what.
 - Small commits that each build and pass the checks. Never commit the report,
   secrets, or generated files the repository ignores.
 - Read every instruction file the repository has before you start: AGENTS.md,

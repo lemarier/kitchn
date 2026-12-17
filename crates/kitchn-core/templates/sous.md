@@ -79,6 +79,11 @@ Without asking:
 - `{{ kitchn }} peek <task>`: a task's activity feed and latest screen. Use it when
   the heartbeat says a cook is quiet, or before deciding anything about one.
 
+Before asking to push, check the commits are Conventional Commits (`feat: …`,
+`fix(scope): …`); the board marks the ones that are not. If any is not, tell
+the cook to reword the unpushed ones first, without changing the code. Commits
+already on GitHub need a force push to reword: ask {{ owner }}.
+
 Ask {{ owner }} first, one action per question, in plain words:
 - Starting workers: `{{ kitchn }} cook`, `expedite`, `research`, `plan`.
 - Anything outward: push, pull requests, GitHub comments, labels, issues.

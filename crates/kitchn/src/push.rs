@@ -56,6 +56,35 @@ fn parse_numstat(text: &str) -> Vec<(String, u64, u64)> {
         .collect()
 }
 
+/// Commit types a subject may start with.
+const TYPES: &[&str] = &[
+    "feat", "fix", "docs", "test", "refactor", "perf", "build", "ci", "chore", "style", "revert",
+];
+
+/// Whether a commit subject is a Conventional Commit: `type(scope)!: subject`,
+/// the subject lowercase-led, at most 72 characters in all, no final period.
+#[must_use]
+pub fn conventional(subject: &str) -> bool {
+    let Some((head, rest)) = subject.split_once(": ") else {
+        return false;
+    };
+    let head = head.strip_suffix('!').unwrap_or(head);
+    let kind = match head.split_once('(') {
+        Some((kind, scope)) => match scope.strip_suffix(')') {
+            Some(s) if !s.is_empty() && !s.contains(['(', ')', ' ']) => kind,
+            _ => return false,
+        },
+        None => head,
+    };
+    TYPES.contains(&kind)
+        && subject.chars().count() <= 72
+        && !rest.ends_with('.')
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_uppercase() && !c.is_whitespace())
+}
+
 /// The cook a question is about: its own (a cook asked), the one named with
 /// `--about`, else the first `#N` in the text that is a cook's issue or pull
 /// request.
@@ -116,6 +145,26 @@ pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conventional_subjects_pass() {
+        assert!(conventional("feat: name every reader"));
+        assert!(conventional("fix(programme): refuse a shorter minimum"));
+        assert!(conventional("refactor!: drop the old profile"));
+    }
+
+    #[test]
+    fn other_subjects_fail() {
+        assert!(!conventional(
+            "The Guide names every reader of a proposal (R-GA-01, #107)"
+        ));
+        assert!(!conventional("feature: add it"));
+        assert!(!conventional("fix: Capitalised"));
+        assert!(!conventional("fix: ends with a period."));
+        assert!(!conventional("fix(): empty scope"));
+        assert!(!conventional(&format!("fix: {}", "a".repeat(70))));
+        assert!(!conventional(""));
+    }
 
     #[test]
     fn git_output_is_read() {

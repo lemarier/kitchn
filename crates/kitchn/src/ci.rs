@@ -4,7 +4,8 @@
 //! Sparing with GitHub: one `gh pr view` per pull request per heartbeat, and
 //! only while its checks run or after the branch moved. Settled checks (green or
 //! red) on a commit are not asked about again; merged and closed pull requests
-//! never are. Logs are left to the cook (`gh run view --log-failed`).
+//! never are. Logs are left to the cook (`gh run view --log-failed`, or the
+//! code host's own).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -328,10 +329,14 @@ pub fn failure_message(
     failed: &[(String, String)],
 ) -> String {
     let short = head.get(..8).unwrap_or(head);
-    let logs = if meta.repo.split('/').next().is_some_and(|h| h.contains('.')) {
-        "glab ci trace <job>"
-    } else {
-        "gh run view --log-failed"
+    let logs = match crate::code_host::CodeHost::from_repo(&meta.repo, "gh".into()) {
+        crate::code_host::CodeHost::GitLab { .. } => "glab ci trace <job>",
+        crate::code_host::CodeHost::Azure(_) => {
+            "az pipelines runs show --id <build id>, and the link's logs"
+        }
+        crate::code_host::CodeHost::GitHub { .. } | crate::code_host::CodeHost::Local { .. } => {
+            "gh run view --log-failed"
+        }
     };
     let list = failed
         .iter()

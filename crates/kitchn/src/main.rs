@@ -3,6 +3,7 @@
 mod account;
 mod activity;
 mod ask;
+mod azure;
 mod board;
 mod board_detail;
 mod board_questions;

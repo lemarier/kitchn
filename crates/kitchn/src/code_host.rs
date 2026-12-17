@@ -1,9 +1,11 @@
 //! Where a repository is hosted: GitHub (through `gh`), any GitLab host
-//! `glab` is logged in to (gitlab.com or a self-hosted GitLab), or
-//! nowhere (plain git: cooks work from written tasks and push only a branch).
+//! `glab` is logged in to (gitlab.com or a self-hosted GitLab), Azure DevOps
+//! (through `az`), or nowhere (plain git: cooks work from written tasks and
+//! push only a branch).
 //!
 //! A task's `repo` names its code host without a network call: `owner/name` on
-//! GitHub, `host/group/name` on GitLab, `local/<folder>` for plain git.
+//! GitHub, `host/group/name` on GitLab, `dev.azure.com/org/project/name` on
+//! Azure DevOps, `local/<folder>` for plain git.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +30,8 @@ pub enum CodeHost {
         /// `group/name` (groups may nest).
         path: String,
     },
+    /// Azure DevOps, through `az` and its `azure-devops` extension.
+    Azure(crate::azure::AzureRepo),
     /// No code host: git only.
     Local {
         /// The checkout's folder name.
@@ -114,7 +118,7 @@ pub fn parse_remote(url: &str) -> Option<(String, String)> {
     (!host.is_empty() && path.contains('/')).then_some((host, path))
 }
 
-fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+pub(crate) fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     if let Some(dir) = cwd {
@@ -155,7 +159,14 @@ impl CodeHost {
             Some(root),
         )
         .ok();
-        match remote.as_deref().and_then(parse_remote) {
+        let parsed = remote.as_deref().and_then(parse_remote);
+        if let Some(az) = parsed
+            .as_ref()
+            .and_then(|(host, path)| crate::azure::AzureRepo::from_remote(host, path))
+        {
+            return Self::Azure(az);
+        }
+        match parsed {
             Some((host, slug)) if host == "github.com" => Self::GitHub { slug, gh },
             Some((host, path)) if glab_knows(&host) => Self::GitLab { host, path },
             _ => Self::Local { name },
@@ -169,6 +180,9 @@ impl CodeHost {
             return Self::Local {
                 name: name.to_owned(),
             };
+        }
+        if let Some(az) = crate::azure::AzureRepo::from_slug(repo) {
+            return Self::Azure(az);
         }
         match repo.split_once('/') {
             Some((host, path)) if host.contains('.') => Self::GitLab {
@@ -188,16 +202,18 @@ impl CodeHost {
         match self {
             Self::GitHub { slug, .. } => slug.clone(),
             Self::GitLab { host, path } => format!("{host}/{path}"),
+            Self::Azure(az) => az.slug(),
             Self::Local { name } => format!("local/{name}"),
         }
     }
 
-    /// Its kind as the briefs name it: github, gitlab or local.
+    /// Its kind as the briefs name it: github, gitlab, azure or local.
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::GitHub { .. } => "github",
             Self::GitLab { .. } => "gitlab",
+            Self::Azure(_) => "azure",
             Self::Local { .. } => "local",
         }
     }
@@ -208,6 +224,7 @@ impl CodeHost {
         match self {
             Self::GitHub { slug, .. } => format!("GitHub {slug} · gh"),
             Self::GitLab { host, path } => format!("GitLab {host}/{path} · glab"),
+            Self::Azure(az) => format!("Azure DevOps {}/{}/{} · az", az.org, az.project, az.repo),
             Self::Local { name } => format!("{name} · git only (no issues, pull requests or CI)"),
         }
     }
@@ -215,7 +232,9 @@ impl CodeHost {
     fn gh(&self, args: &[&str]) -> Result<String> {
         match self {
             Self::GitHub { gh, .. } => output(gh, args, None),
-            Self::GitLab { .. } | Self::Local { .. } => bail!("not a GitHub repository"),
+            Self::GitLab { .. } | Self::Azure(_) | Self::Local { .. } => {
+                bail!("not a GitHub repository")
+            }
         }
     }
 
@@ -265,6 +284,7 @@ impl CodeHost {
                     url: text(&v, "web_url"),
                 })
             }
+            Self::Azure(az) => az.issue(number),
             Self::Local { .. } => {
                 bail!("this repository has no issues: cook a written task instead")
             }
@@ -293,6 +313,7 @@ impl CodeHost {
                 .filter(|l| text(l, "link_type") == "is_blocked_by" && text(l, "state") == "opened")
                 .filter_map(|l| l.get("iid")?.as_u64())
                 .collect(),
+            Self::Azure(az) => az.blocked_by(number),
             Self::Local { .. } => Vec::new(),
         }
     }
@@ -348,6 +369,7 @@ impl CodeHost {
                 .find(|m| text(m, "state") == "opened")
                 .map(|m| text(m, "source_branch"))
                 .filter(|b| !b.is_empty()),
+            Self::Azure(az) => az.closing_branch(number),
             Self::Local { .. } => None,
         }
     }
@@ -388,6 +410,7 @@ impl CodeHost {
                 .get("iid")?
                 .as_u64()
             }
+            Self::Azure(az) => az.change_for_branch(branch, any_state),
             Self::Local { .. } => None,
         }
     }
@@ -411,6 +434,7 @@ impl CodeHost {
                 Ok(crate::ci::from_github(&json, checked_at)?)
             }
             Self::GitLab { .. } => self.gitlab_change(number, checked_at),
+            Self::Azure(az) => az.change(number, checked_at),
             Self::Local { .. } => bail!("this repository has no pull requests"),
         }
     }
@@ -444,6 +468,7 @@ impl CodeHost {
                     self.gitlab(&format!("merge_requests/{number}/discussions?per_page=100"))?;
                 Ok(gitlab_threads(&all))
             }
+            Self::Azure(az) => az.review_threads(number),
             Self::Local { .. } => bail!("this repository has no pull requests"),
         }
     }

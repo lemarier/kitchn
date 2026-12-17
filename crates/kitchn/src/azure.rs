@@ -1,0 +1,575 @@
+//! Azure DevOps, read through `az` and its `azure-devops` extension: work
+//! items stand for issues, pull requests for change requests, and a pull
+//! request's build policies for its checks.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::code_host::{Change, Issue};
+
+/// Where a repository lives in Azure DevOps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AzureRepo {
+    /// The organization (`dev.azure.com/<org>`).
+    pub org: String,
+    /// The project inside it.
+    pub project: String,
+    /// The repository's name.
+    pub repo: String,
+}
+
+/// Work item states that mean it is finished (the default processes' words).
+const CLOSED_STATES: [&str; 3] = ["Closed", "Done", "Removed"];
+
+impl AzureRepo {
+    /// From a remote's host and path (see [`crate::code_host::parse_remote`]):
+    /// `dev.azure.com` + `org/project/_git/repo`, `ssh.dev.azure.com` +
+    /// `v3/org/project/repo`, `org.visualstudio.com` + `project/_git/repo`,
+    /// `vs-ssh.visualstudio.com` + `v3/org/project/repo`.
+    #[must_use]
+    pub fn from_remote(host: &str, path: &str) -> Option<Self> {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let (org, project, repo) = match (host, parts.as_slice()) {
+            ("dev.azure.com", [org, project, "_git", repo]) => (*org, *project, *repo),
+            ("ssh.dev.azure.com" | "vs-ssh.visualstudio.com", ["v3", org, project, repo]) => {
+                (*org, *project, *repo)
+            }
+            (h, [project, "_git", repo]) => (h.strip_suffix(".visualstudio.com")?, *project, *repo),
+            _ => return None,
+        };
+        Some(Self {
+            org: org.to_owned(),
+            project: project.replace("%20", " "),
+            repo: repo.to_owned(),
+        })
+    }
+
+    /// From a task's `repo`: `dev.azure.com/<org>/<project>/<repo>`.
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let rest = slug.strip_prefix("dev.azure.com/")?;
+        let mut parts = rest.splitn(3, '/');
+        let (org, project, repo) = (parts.next()?, parts.next()?, parts.next()?);
+        (!org.is_empty() && !project.is_empty() && !repo.is_empty() && !repo.contains('/')).then(
+            || Self {
+                org: org.to_owned(),
+                project: project.to_owned(),
+                repo: repo.to_owned(),
+            },
+        )
+    }
+
+    /// What a task's `repo` keeps.
+    #[must_use]
+    pub fn slug(&self) -> String {
+        format!("dev.azure.com/{}/{}/{}", self.org, self.project, self.repo)
+    }
+
+    fn org_url(&self) -> String {
+        format!("https://dev.azure.com/{}", self.org)
+    }
+
+    fn project_url(&self) -> String {
+        format!("{}/{}", self.org_url(), self.project.replace(' ', "%20"))
+    }
+
+    /// Runs `az <args>` against this organization and reads its JSON.
+    fn az(&self, args: &[&str]) -> Result<serde_json::Value> {
+        let org = self.org_url();
+        let mut all: Vec<&str> = args.to_vec();
+        all.extend([
+            "--org",
+            &org,
+            "--detect",
+            "false",
+            "-o",
+            "json",
+            "--only-show-errors",
+        ]);
+        let out = crate::code_host::output(Path::new("az"), &all, None)?;
+        serde_json::from_str(&out).with_context(|| format!("reading az {}", args.join(" ")))
+    }
+
+    /// A work item, as an issue.
+    ///
+    /// # Errors
+    /// When `az` fails or the work item does not exist.
+    pub fn issue(&self, number: u64) -> Result<Issue> {
+        let v = self.az(&["boards", "work-item", "show", "--id", &number.to_string()])?;
+        Ok(work_item(&v, &self.project_url()))
+    }
+
+    /// Open work items `number` waits on: its predecessors.
+    #[must_use]
+    pub fn blocked_by(&self, number: u64) -> Vec<u64> {
+        self.az(&[
+            "boards",
+            "work-item",
+            "show",
+            "--id",
+            &number.to_string(),
+            "--expand",
+            "relations",
+        ])
+        .map(|v| related(&v, "System.LinkTypes.Dependency-Reverse"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| self.issue(*n).is_ok_and(|i| i.open))
+        .collect()
+    }
+
+    /// The branch of an active pull request linked to work item `number`.
+    #[must_use]
+    pub fn closing_branch(&self, number: u64) -> Option<String> {
+        let v = self
+            .az(&[
+                "boards",
+                "work-item",
+                "show",
+                "--id",
+                &number.to_string(),
+                "--expand",
+                "relations",
+            ])
+            .ok()?;
+        linked_prs(&v).into_iter().find_map(|pr| {
+            let p = self
+                .az(&["repos", "pr", "show", "--id", &pr.to_string()])
+                .ok()?;
+            (text(&p, "status") == "active").then(|| {
+                text(&p, "sourceRefName")
+                    .trim_start_matches("refs/heads/")
+                    .to_owned()
+            })
+        })
+    }
+
+    /// The pull request from `branch`: the active one, or with `any_state`
+    /// the latest.
+    #[must_use]
+    pub fn change_for_branch(&self, branch: &str, any_state: bool) -> Option<u64> {
+        let source = format!("refs/heads/{branch}");
+        self.az(&[
+            "repos",
+            "pr",
+            "list",
+            "--project",
+            &self.project,
+            "--repository",
+            &self.repo,
+            "--source-branch",
+            &source,
+            "--status",
+            if any_state { "all" } else { "active" },
+            "--top",
+            "1",
+        ])
+        .ok()?
+        .as_array()?
+        .first()?
+        .get("pullRequestId")?
+        .as_u64()
+    }
+
+    /// A pull request now, with its policies.
+    ///
+    /// # Errors
+    /// When `az` fails.
+    pub fn change(&self, number: u64, checked_at: &str) -> Result<Change> {
+        let id = number.to_string();
+        let pr = self.az(&["repos", "pr", "show", "--id", &id])?;
+        let policies = self
+            .az(&["repos", "pr", "policy", "list", "--id", &id])
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        Ok(azure_change(
+            &pr,
+            &policies,
+            &self.project_url(),
+            checked_at,
+        ))
+    }
+
+    /// A pull request's active review threads, as Markdown.
+    ///
+    /// # Errors
+    /// When `az` fails.
+    pub fn review_threads(&self, number: u64) -> Result<String> {
+        let project = format!("project={}", self.project);
+        let repo = format!("repositoryId={}", self.repo);
+        let pr = format!("pullRequestId={number}");
+        let v = self.az(&[
+            "devops",
+            "invoke",
+            "--area",
+            "git",
+            "--resource",
+            "pullRequestThreads",
+            "--route-parameters",
+            &project,
+            &repo,
+            &pr,
+        ])?;
+        Ok(azure_threads(&v))
+    }
+}
+
+fn text(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A work item's JSON as an [`Issue`].
+fn work_item(v: &serde_json::Value, project_url: &str) -> Issue {
+    let number = v
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let field = |k: &str| {
+        v.pointer(&format!("/fields/{k}"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut body = field("System.Description");
+    let criteria = field("Microsoft.VSTS.Common.AcceptanceCriteria");
+    if !criteria.is_empty() {
+        body = format!("{body}\n\nAcceptance criteria:\n{criteria}");
+    }
+    Issue {
+        number,
+        title: field("System.Title"),
+        body,
+        open: !CLOSED_STATES.contains(&field("System.State").as_str()),
+        url: format!("{project_url}/_workitems/edit/{number}"),
+    }
+}
+
+/// Ids of work items related to this one by `rel`.
+fn related(v: &serde_json::Value, rel: &str) -> Vec<u64> {
+    relations(v)
+        .filter(|r| text(r, "rel") == rel)
+        .filter_map(|r| text(r, "url").rsplit('/').next()?.parse().ok())
+        .collect()
+}
+
+/// Pull requests linked to a work item (`vstfs:///Git/PullRequestId/<project>%2F<repo>%2F<id>`).
+fn linked_prs(v: &serde_json::Value) -> Vec<u64> {
+    relations(v)
+        .filter(|r| text(r, "rel") == "ArtifactLink")
+        .map(|r| text(r, "url"))
+        .filter(|u| u.starts_with("vstfs:///Git/PullRequestId/"))
+        .filter_map(|u| u.rsplit("%2F").next()?.parse().ok())
+        .collect()
+}
+
+fn relations(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v.get("relations")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// A reviewer's vote as the board's review words.
+fn vote_word(vote: i64) -> &'static str {
+    match vote {
+        v if v >= 5 => "APPROVED",
+        v if v <= -10 => "CHANGES_REQUESTED",
+        v if v < 0 => "COMMENTED",
+        _ => "PENDING",
+    }
+}
+
+/// A pull request and its policies as a [`Change`]. Build and status
+/// policies are its checks; the others (reviewers, linked work items) are
+/// the review's business.
+fn azure_change(
+    pr: &serde_json::Value,
+    policies: &[serde_json::Value],
+    project_url: &str,
+    checked_at: &str,
+) -> Change {
+    let number = pr
+        .get("pullRequestId")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let draft = pr.get("isDraft").and_then(serde_json::Value::as_bool) == Some(true);
+    let state = match text(pr, "status").as_str() {
+        "active" if draft => "draft",
+        "active" => "OPEN",
+        "completed" => "MERGED",
+        _ => "CLOSED",
+    };
+    let reviewers: Vec<&serde_json::Value> = pr
+        .get("reviewers")
+        .and_then(serde_json::Value::as_array)
+        .map(|r| r.iter().collect())
+        .unwrap_or_default();
+    let vote = |r: &serde_json::Value| {
+        r.get("vote")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
+    let required = |r: &serde_json::Value| {
+        r.get("isRequired").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    let review = if reviewers.iter().any(|r| vote(r) <= -10) {
+        "CHANGES_REQUESTED"
+    } else if reviewers.iter().any(|r| required(r) && vote(r) < 5) {
+        "REVIEW_REQUIRED"
+    } else if reviewers.iter().any(|r| vote(r) >= 5) {
+        "APPROVED"
+    } else {
+        ""
+    };
+    let checks: Vec<&serde_json::Value> = policies
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.pointer("/configuration/type/displayName")
+                    .and_then(serde_json::Value::as_str),
+                Some("Build" | "Status")
+            )
+        })
+        .collect();
+    let status = |p: &&serde_json::Value| text(p, "status");
+    let failed = checks
+        .iter()
+        .filter(|p| matches!(status(p).as_str(), "rejected" | "broken"))
+        .map(|p| {
+            let name = p
+                .pointer("/configuration/settings/displayName")
+                .and_then(serde_json::Value::as_str)
+                .filter(|n| !n.is_empty())
+                .unwrap_or("build")
+                .to_owned();
+            let link = p
+                .pointer("/context/buildId")
+                .and_then(serde_json::Value::as_u64)
+                .map(|b| format!("{project_url}/_build/results?buildId={b}"))
+                .unwrap_or_default();
+            (name, link)
+        })
+        .collect();
+    Change {
+        number,
+        title: text(pr, "title"),
+        url: pr
+            .pointer("/repository/webUrl")
+            .and_then(serde_json::Value::as_str)
+            .map(|u| format!("{u}/pullrequest/{number}"))
+            .unwrap_or_default(),
+        state: state.to_owned(),
+        review: review.to_owned(),
+        mergeable: match text(pr, "mergeStatus").as_str() {
+            "succeeded" => "MERGEABLE",
+            "conflicts" => "CONFLICTING",
+            _ => "UNKNOWN",
+        }
+        .to_owned(),
+        size: (0, 0, 0),
+        passed: checks.iter().filter(|p| status(p) == "approved").count(),
+        running: checks
+            .iter()
+            .filter(|p| matches!(status(p).as_str(), "queued" | "running"))
+            .count(),
+        failed,
+        reviews: reviewers
+            .iter()
+            .filter(|r| vote(r) != 0)
+            .map(|r| (text(r, "uniqueName"), vote_word(vote(r)).to_owned()))
+            .collect(),
+        head: pr
+            .pointer("/lastMergeSourceCommit/commitId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        checked_at: checked_at.to_owned(),
+    }
+}
+
+/// Active threads with people's comments, as Markdown.
+fn azure_threads(v: &serde_json::Value) -> String {
+    v.get("value")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|t| text(t, "status") == "active")
+        .filter_map(|t| {
+            let said: Vec<String> = t
+                .get("comments")?
+                .as_array()?
+                .iter()
+                .filter(|c| text(c, "commentType") == "text")
+                .map(|c| {
+                    let who = c
+                        .pointer("/author/uniqueName")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?");
+                    format!("- {who}: {}", text(c, "content"))
+                })
+                .collect();
+            if said.is_empty() {
+                return None;
+            }
+            let place = t.get("threadContext").filter(|c| !c.is_null()).map_or_else(
+                || "general".to_owned(),
+                |c| {
+                    let line = c
+                        .pointer("/rightFileStart/line")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_default();
+                    format!("{}:{line}", text(c, "filePath").trim_start_matches('/'))
+                },
+            );
+            Some(format!("### {place}\n{}", said.join("\n")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sx() -> AzureRepo {
+        AzureRepo {
+            org: "acme".into(),
+            project: "Shop".into(),
+            repo: "shop-api".into(),
+        }
+    }
+
+    #[test]
+    fn every_azure_remote_form_reads() {
+        for (host, path) in [
+            ("dev.azure.com", "acme/Shop/_git/shop-api"),
+            ("ssh.dev.azure.com", "v3/acme/Shop/shop-api"),
+            ("acme.visualstudio.com", "Shop/_git/shop-api"),
+            ("vs-ssh.visualstudio.com", "v3/acme/Shop/shop-api"),
+        ] {
+            assert_eq!(
+                AzureRepo::from_remote(host, path),
+                Some(sx()),
+                "{host} {path}"
+            );
+        }
+        let spaced = AzureRepo::from_remote("dev.azure.com", "acme/My%20Shop/_git/api");
+        assert_eq!(spaced.map(|r| r.project), Some("My Shop".into()));
+    }
+
+    #[test]
+    fn non_azure_remotes_are_refused() {
+        assert_eq!(AzureRepo::from_remote("github.com", "o/r"), None);
+        assert_eq!(AzureRepo::from_remote("dev.azure.com", "acme/Shop"), None);
+        assert_eq!(AzureRepo::from_remote("gitlab.com", "g/_git/r"), None);
+    }
+
+    #[test]
+    fn the_slug_round_trips() {
+        assert_eq!(sx().slug(), "dev.azure.com/acme/Shop/shop-api");
+        assert_eq!(AzureRepo::from_slug(&sx().slug()), Some(sx()));
+        assert_eq!(AzureRepo::from_slug("dev.azure.com/acme/Shop"), None);
+        assert_eq!(AzureRepo::from_slug("gitlab.com/a/b/c"), None);
+    }
+
+    #[test]
+    fn a_work_item_reads_as_an_issue() {
+        let v = json!({"id": 2052, "fields": {
+            "System.Title": "Findings", "System.State": "Active",
+            "System.Description": "<p>Do it</p>",
+            "Microsoft.VSTS.Common.AcceptanceCriteria": "All sources"}});
+        let i = work_item(&v, "https://dev.azure.com/acme/Shop");
+        assert_eq!(
+            (i.number, i.title.as_str(), i.open),
+            (2052, "Findings", true)
+        );
+        assert!(i.body.contains("Acceptance criteria:\nAll sources"));
+        assert_eq!(
+            i.url,
+            "https://dev.azure.com/acme/Shop/_workitems/edit/2052"
+        );
+        let done = json!({"id": 1, "fields": {"System.State": "Closed"}});
+        assert!(!work_item(&done, "u").open);
+    }
+
+    #[test]
+    fn relations_give_predecessors_and_linked_prs() {
+        let v = json!({"relations": [
+            {"rel": "System.LinkTypes.Dependency-Reverse", "url": "https://x/_apis/wit/workItems/40"},
+            {"rel": "System.LinkTypes.Hierarchy-Reverse", "url": "https://x/_apis/wit/workItems/7"},
+            {"rel": "ArtifactLink", "url": "vstfs:///Git/PullRequestId/p%2Fr%2F1573"},
+            {"rel": "ArtifactLink", "url": "vstfs:///Git/Commit/p%2Fr%2Fabc"}]});
+        assert_eq!(related(&v, "System.LinkTypes.Dependency-Reverse"), [40]);
+        assert_eq!(linked_prs(&v), [1573]);
+        assert!(linked_prs(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_pull_request_with_policies_reads_as_a_change() {
+        let pr = json!({"pullRequestId": 12, "title": "fix: export", "status": "active",
+            "isDraft": false, "mergeStatus": "conflicts",
+            "repository": {"webUrl": "https://dev.azure.com/acme/Shop/_git/shop-api"},
+            "lastMergeSourceCommit": {"commitId": "abc"},
+            "reviewers": [{"uniqueName": "ana@x", "vote": 10},
+                          {"uniqueName": "bo@x", "vote": 0, "isRequired": true}]});
+        let build = |status: &str, id: u64| {
+            json!({"status": status, "context": {"buildId": id},
+            "configuration": {"type": {"displayName": "Build"}, "settings": {"displayName": "ci"}}})
+        };
+        let policies = [
+            build("rejected", 9),
+            build("running", 10),
+            json!({"status": "rejected", "configuration": {"type": {"displayName": "Work item linking"}}}),
+        ];
+        let c = azure_change(&pr, &policies, "https://dev.azure.com/acme/Shop", "t");
+        assert_eq!(
+            c.url,
+            "https://dev.azure.com/acme/Shop/_git/shop-api/pullrequest/12"
+        );
+        assert_eq!(
+            (c.state.as_str(), c.mergeable.as_str()),
+            ("OPEN", "CONFLICTING")
+        );
+        assert_eq!(c.review, "REVIEW_REQUIRED");
+        assert_eq!((c.passed, c.running), (0, 1));
+        assert_eq!(
+            c.failed,
+            [(
+                "ci".to_owned(),
+                "https://dev.azure.com/acme/Shop/_build/results?buildId=9".to_owned()
+            )]
+        );
+        assert_eq!(c.reviews, [("ana@x".to_owned(), "APPROVED".to_owned())]);
+        assert_eq!(c.head, "abc");
+    }
+
+    #[test]
+    fn finished_and_draft_pull_requests_read() {
+        let state = |pr: serde_json::Value| azure_change(&pr, &[], "u", "t").state;
+        assert_eq!(state(json!({"status": "completed"})), "MERGED");
+        assert_eq!(state(json!({"status": "abandoned"})), "CLOSED");
+        assert_eq!(state(json!({"status": "active", "isDraft": true})), "draft");
+        let rejected = json!({"status": "active", "reviewers": [{"vote": -10}]});
+        assert_eq!(
+            azure_change(&rejected, &[], "u", "t").review,
+            "CHANGES_REQUESTED"
+        );
+    }
+
+    #[test]
+    fn only_active_threads_with_people_s_comments_count() {
+        let v = json!({"value": [
+            {"status": "active", "threadContext": {"filePath": "/api/x.go", "rightFileStart": {"line": 4}},
+             "comments": [{"commentType": "text", "author": {"uniqueName": "ana@x"}, "content": "check nil"}]},
+            {"status": "fixed", "comments": [{"commentType": "text", "author": {"uniqueName": "bo@x"}, "content": "done"}]},
+            {"status": null, "comments": [{"commentType": "system", "content": "Policy status updated"}]}]});
+        assert_eq!(azure_threads(&v), "### api/x.go:4\n- ana@x: check nil");
+        assert_eq!(azure_threads(&json!({})), "");
+    }
+}

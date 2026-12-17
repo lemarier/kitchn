@@ -6,6 +6,7 @@ mod ask;
 mod board;
 mod board_detail;
 mod board_questions;
+mod ci;
 mod cook;
 mod fix;
 mod heartbeat;

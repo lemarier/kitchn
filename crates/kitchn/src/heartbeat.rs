@@ -163,10 +163,49 @@ fn pr_number(out: &str) -> Option<u64> {
     out.trim().parse().ok()
 }
 
+/// The commit `origin/<branch>` points at, as git knows it locally (no
+/// network): set once the branch was pushed from any checkout of the repo.
+fn pushed_head(root: &std::path::Path, branch: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/origin/{branch}"),
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|h| !h.is_empty())
+}
+
+/// Whether to look for a pull request: only for a pushed branch, and again
+/// only when it moved or half an hour passed.
+fn worth_looking(
+    pushed: Option<&str>,
+    last_pushed: Option<&str>,
+    last_at: Option<&str>,
+    now: &str,
+) -> bool {
+    let Some(pushed) = pushed else { return false };
+    if last_pushed != Some(pushed) {
+        return true;
+    }
+    last_at
+        .and_then(|at| crate::board_questions::minutes_between(at, now))
+        .is_none_or(|m| m >= 30)
+}
+
 /// Records the pull request of each cook whose branch has one but whose task
 /// does not know it (someone else pushed and opened it: the sous-chef, the
-/// owner). Read-only on GitHub; uses each project's own `gh` account.
+/// owner). Read-only on GitHub, with each project's own `gh` account, and
+/// only for pushed branches (see [`worth_looking`]).
 fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
+    let now = now_utc();
     for meta in open
         .iter()
         .filter(|m| m.role == Role::Cook && m.pr.is_none())
@@ -174,6 +213,15 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
         let Some(branch) = meta.branch.as_deref() else {
             continue;
         };
+        let pushed = pushed_head(&meta.root, branch);
+        if !worth_looking(
+            pushed.as_deref(),
+            meta.extra_str("pr_looked_head").as_deref(),
+            meta.extra_str("pr_looked_at").as_deref(),
+            &now,
+        ) {
+            continue;
+        }
         let project = meta
             .root
             .file_name()
@@ -199,25 +247,40 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
                 ".[0].number // empty",
             ])
             .output();
-        let Some(n) = out
+        let found = out
             .ok()
-            .and_then(|o| pr_number(&String::from_utf8_lossy(&o.stdout)))
-        else {
-            continue;
-        };
+            .and_then(|o| pr_number(&String::from_utf8_lossy(&o.stdout)));
         if !confirm {
-            println!("{}: PR #{n} found for {branch}", meta.id);
+            match found {
+                Some(n) => println!("{}: PR #{n} found for {branch}", meta.id),
+                None => println!("{}: no PR yet for {branch}", meta.id),
+            }
             continue;
         }
-        let mut updated = meta.clone();
-        updated.pr = Some(n);
-        match home.save(&updated) {
-            Ok(()) => note(
-                home,
-                meta,
-                ActivityKind::Event,
-                &format!("PR #{n} found for its branch"),
-            ),
+        // Reread: something may have saved the task since `open` was read.
+        let Ok(mut fresh) = home.load(&meta.id) else {
+            continue;
+        };
+        fresh
+            .extra
+            .insert("pr_looked_head".into(), pushed.unwrap_or_default().into());
+        fresh
+            .extra
+            .insert("pr_looked_at".into(), now.clone().into());
+        if let Some(n) = found {
+            fresh.pr = Some(n);
+        }
+        match home.save(&fresh) {
+            Ok(()) => {
+                if let Some(n) = found {
+                    note(
+                        home,
+                        meta,
+                        ActivityKind::Event,
+                        &format!("PR #{n} found for its branch"),
+                    );
+                }
+            }
             Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
         }
     }
@@ -233,6 +296,10 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
     let cutoff = utc_from_unix(now.saturating_sub(u64::from(quiet) * 60));
     let (open, _) = home.open_tasks()?;
     link_prs(&home, &open, confirm);
+    // Read again: PRs found above count for the CI watch.
+    let (open, _) = home.open_tasks()?;
+    crate::ci::watch(&home, &open, confirm);
+    let (open, _) = home.open_tasks()?;
     for meta in open
         .iter()
         .filter(|m| m.role == Role::Cook && m.block.is_some())
@@ -257,6 +324,31 @@ mod tests {
     use super::*;
 
     const CUT: &str = "2026-12-17T10:00:00Z";
+
+    #[test]
+    fn prs_are_looked_for_only_on_pushed_branches_that_moved_or_after_a_while() {
+        let now = "2026-12-17T10:40:00Z";
+        assert!(!worth_looking(None, None, None, now));
+        assert!(worth_looking(Some("abc"), None, None, now));
+        assert!(worth_looking(
+            Some("def"),
+            Some("abc"),
+            Some("2026-12-17T10:39:00Z"),
+            now
+        ));
+        assert!(!worth_looking(
+            Some("abc"),
+            Some("abc"),
+            Some("2026-12-17T10:20:00Z"),
+            now
+        ));
+        assert!(worth_looking(
+            Some("abc"),
+            Some("abc"),
+            Some("2026-12-17T10:05:00Z"),
+            now
+        ));
+    }
 
     #[test]
     fn a_pr_number_is_read_from_gh_output() {

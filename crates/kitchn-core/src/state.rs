@@ -61,15 +61,23 @@ fn non_empty(path: &Path) -> bool {
 fn is_draft(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|t| {
         t.lines().any(|l| {
-            l.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("outcome:"))
-                && l.get(8..).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("draft"))
+            l.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("outcome:"))
+                && l.get(8..)
+                    .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("draft"))
         })
     })
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to).map_err(|source| Error::Write { path: to.to_path_buf(), source })?;
-    let entries = fs::read_dir(from).map_err(|source| Error::Read { path: from.to_path_buf(), source })?;
+    fs::create_dir_all(to).map_err(|source| Error::Write {
+        path: to.to_path_buf(),
+        source,
+    })?;
+    let entries = fs::read_dir(from).map_err(|source| Error::Read {
+        path: from.to_path_buf(),
+        source,
+    })?;
     for entry in entries.filter_map(std::result::Result::ok) {
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
         if src.is_dir() {
@@ -90,14 +98,14 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 pub fn collect(home: &Home, meta: &TaskMeta) -> Result<TaskMeta> {
     let dir = home.task_dir(&meta.id);
     let mut meta = meta.clone();
-    if let Ok(used) = fs::read_to_string(dir.join("agent.used")) {
-        if let Ok(agent) = used.parse::<Agent>() {
-            if agent != meta.agent {
-                meta.extra.insert("fallback_from".into(), meta.agent.as_str().into());
-                meta.agent = agent;
-                home.save(&meta)?;
-            }
-        }
+    if let Ok(used) = fs::read_to_string(dir.join("agent.used"))
+        && let Ok(agent) = used.parse::<Agent>()
+        && agent != meta.agent
+    {
+        meta.extra
+            .insert("fallback_from".into(), meta.agent.as_str().into());
+        meta.agent = agent;
+        home.save(&meta)?;
     }
     if let Some(wt) = &meta.worktree {
         match meta.role {
@@ -128,25 +136,46 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
     let meta = collect(home, meta)?;
     let dir = home.task_dir(&meta.id);
     let out = output_path(home, &meta);
-    let Some(block) = &meta.block else { return Ok(TaskState::Failed) };
+    let Some(block) = &meta.block else {
+        return Ok(TaskState::Failed);
+    };
 
     if meta.role.is_headless() {
         // Its runner (kr-headless) writes exit.code when the agent ends.
         if let Ok(code) = fs::read_to_string(dir.join("exit.code")) {
-            return Ok(if code.trim() == "0" && non_empty(&out) { TaskState::Done } else { TaskState::Failed });
+            return Ok(if code.trim() == "0" && non_empty(&out) {
+                TaskState::Done
+            } else {
+                TaskState::Failed
+            });
         }
-        return Ok(if rex.program_status(block)?.is_some() { TaskState::Working } else { TaskState::Failed });
+        return Ok(if rex.program_status(block)?.is_some() {
+            TaskState::Working
+        } else {
+            TaskState::Failed
+        });
     }
 
     // Interactive: settled when its final file exists and it stopped working.
-    let final_file = if meta.role == Role::Gardener { dir.join("plan/outcome.md") } else { out.clone() };
+    let final_file = if meta.role == Role::Gardener {
+        dir.join("plan/outcome.md")
+    } else {
+        out.clone()
+    };
     let finished = non_empty(&final_file) && !(meta.role == Role::Cook && is_draft(&final_file));
     let Some(status) = rex.program_status(block)? else {
-        return Ok(if finished { TaskState::Done } else { TaskState::Failed });
+        return Ok(if finished {
+            TaskState::Done
+        } else {
+            TaskState::Failed
+        });
     };
     // A folder-trust dialog reports no status: read the screen for it.
     if status.records.is_empty() {
-        let screen = rex.screen_tail(block, 15)?.unwrap_or_default().to_ascii_lowercase();
+        let screen = rex
+            .screen_tail(block, 15)?
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if screen.contains("do you trust") || screen.contains("one you trust") {
             return Ok(TaskState::Blocked("trust".into()));
         }
@@ -159,7 +188,9 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
         "error" => TaskState::Failed,
         "idle" | "done" | "none" if finished => TaskState::Done,
         // An idle planner with a plan waits for the owner's decision.
-        "idle" if meta.role == Role::Gardener && non_empty(&out) => TaskState::Blocked("owner".into()),
+        "idle" if meta.role == Role::Gardener && non_empty(&out) => {
+            TaskState::Blocked("owner".into())
+        }
         _ => TaskState::Working,
     })
 }
@@ -188,7 +219,12 @@ mod tests {
     fn agent(state: &str) -> FakeRex {
         FakeRex {
             status: Some(ProgramStatus {
-                records: vec![StatusRecord { id: None, state: state.into(), kind: Some("permission".into()), msg: None }],
+                records: vec![StatusRecord {
+                    id: None,
+                    state: state.into(),
+                    kind: Some("permission".into()),
+                    msg: None,
+                }],
             }),
             screen: "",
         }
@@ -228,9 +264,15 @@ mod tests {
     fn cook_without_report_is_working_and_with_report_is_done() {
         let (_t, home, wt) = setup();
         let m = cook(&home, &wt);
-        assert_eq!(state_of(&home, &m, &agent("idle")).ok(), Some(TaskState::Working));
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
         fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(state_of(&home, &m, &agent("idle")).ok(), Some(TaskState::Done));
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
         assert!(home.task_dir(&m.id).join("report.md").is_file());
     }
 
@@ -238,9 +280,16 @@ mod tests {
     fn draft_report_is_not_done() {
         let (_t, home, wt) = setup();
         let m = cook(&home, &wt);
-        fs::write(wt.join(COOK_REPORT), "Outcome: draft\nHead: x\n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(state_of(&home, &m, &agent("idle")).ok(), Some(TaskState::Working));
-        let gone = FakeRex { status: None, screen: "" };
+        fs::write(wt.join(COOK_REPORT), "Outcome: draft\nHead: x\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        let gone = FakeRex {
+            status: None,
+            screen: "",
+        };
         assert_eq!(state_of(&home, &m, &gone).ok(), Some(TaskState::Failed));
     }
 
@@ -248,10 +297,22 @@ mod tests {
     fn blocked_and_error_states() {
         let (_t, home, wt) = setup();
         let m = cook(&home, &wt);
-        assert_eq!(state_of(&home, &m, &agent("blocked")).ok(), Some(TaskState::Blocked("permission".into())));
-        assert_eq!(state_of(&home, &m, &agent("error")).ok(), Some(TaskState::Failed));
-        let trust = FakeRex { status: Some(ProgramStatus::default()), screen: "Do you trust the files in this folder?" };
-        assert_eq!(state_of(&home, &m, &trust).ok(), Some(TaskState::Blocked("trust".into())));
+        assert_eq!(
+            state_of(&home, &m, &agent("blocked")).ok(),
+            Some(TaskState::Blocked("permission".into()))
+        );
+        assert_eq!(
+            state_of(&home, &m, &agent("error")).ok(),
+            Some(TaskState::Failed)
+        );
+        let trust = FakeRex {
+            status: Some(ProgramStatus::default()),
+            screen: "Do you trust the files in this folder?",
+        };
+        assert_eq!(
+            state_of(&home, &m, &trust).ok(),
+            Some(TaskState::Blocked("trust".into()))
+        );
     }
 
     #[test]
@@ -261,11 +322,22 @@ mod tests {
         m.role = Role::Inspector;
         home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
         let dir = home.task_dir(&m.id);
-        assert_eq!(state_of(&home, &m, &agent("working")).ok(), Some(TaskState::Working));
+        assert_eq!(
+            state_of(&home, &m, &agent("working")).ok(),
+            Some(TaskState::Working)
+        );
         fs::write(dir.join("exit.code"), "0\n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(state_of(&home, &m, &agent("working")).ok(), Some(TaskState::Failed), "no output yet");
-        fs::write(dir.join("inspection.md"), "Verdict: sound\n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(state_of(&home, &m, &agent("working")).ok(), Some(TaskState::Done));
+        assert_eq!(
+            state_of(&home, &m, &agent("working")).ok(),
+            Some(TaskState::Failed),
+            "no output yet"
+        );
+        fs::write(dir.join("inspection.md"), "Verdict: sound\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            state_of(&home, &m, &agent("working")).ok(),
+            Some(TaskState::Done)
+        );
     }
 
     #[test]
@@ -274,7 +346,8 @@ mod tests {
         let mut m = cook(&home, &wt);
         m.agent = Agent::Codex;
         home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(home.task_dir(&m.id).join("agent.used"), "claude\n").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(home.task_dir(&m.id).join("agent.used"), "claude\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
         let after = collect(&home, &m).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(after.agent, Agent::Claude);
         assert_eq!(after.extra_str("fallback_from").as_deref(), Some("codex"));
@@ -282,7 +355,10 @@ mod tests {
 
     #[test]
     fn display_matches_kr() {
-        assert_eq!(TaskState::Blocked("owner".into()).to_string(), "blocked:owner");
+        assert_eq!(
+            TaskState::Blocked("owner".into()).to_string(),
+            "blocked:owner"
+        );
         assert!(TaskState::Failed.is_settled());
         assert!(!TaskState::Working.is_settled());
     }

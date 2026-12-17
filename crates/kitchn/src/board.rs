@@ -56,13 +56,17 @@ fn field(path: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     text.lines().find_map(|l| {
         let head = l.get(..key.len())?;
-        head.eq_ignore_ascii_case(key).then(|| l.get(key.len()..).unwrap_or_default().trim().to_owned())
+        head.eq_ignore_ascii_case(key)
+            .then(|| l.get(key.len()..).unwrap_or_default().trim().to_owned())
     })
 }
 
 fn what(m: &TaskMeta) -> String {
     match m.role {
-        Role::Cook => format!("cook #{}", m.issue.map_or_else(|| "?".into(), |n| n.to_string())),
+        Role::Cook => format!(
+            "cook #{}",
+            m.issue.map_or_else(|| "?".into(), |n| n.to_string())
+        ),
         Role::Expediter => format!("PR #{}", m.pr.map_or_else(|| "?".into(), |n| n.to_string())),
         Role::Inspector => "inspection".into(),
         Role::Gardener => "plan".into(),
@@ -74,7 +78,12 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
     let out = output_path(home, m);
     let d = match m.role {
         Role::Cook => field(&out, "Outcome:"),
-        Role::Inspector => field(&out, "Verdict:").map(|v| format!("{v} · of {}", m.subject.as_ref().map_or("?", |s| s.as_str()))),
+        Role::Inspector => field(&out, "Verdict:").map(|v| {
+            format!(
+                "{v} · of {}",
+                m.subject.as_ref().map_or("?", |s| s.as_str())
+            )
+        }),
         Role::Expediter => field(&out, "Verdict:"),
         Role::Gardener => m.extra_str("goal"),
         Role::Commis => m.extra_str("question"),
@@ -91,12 +100,19 @@ fn free_disk(home: &Home) -> String {
     let out = Command::new("df").arg("-h").arg(home.root()).output();
     out.ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|t| t.lines().nth(1).and_then(|l| l.split_whitespace().nth(3)).map(str::to_owned))
+        .and_then(|t| {
+            t.lines()
+                .nth(1)
+                .and_then(|l| l.split_whitespace().nth(3))
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| "?".into())
 }
 
 fn sous(home: &Home, rex: &impl Rex) -> Vec<SousRow> {
-    let Ok(dirs) = fs::read_dir(home.root().join("sous")) else { return Vec::new() };
+    let Ok(dirs) = fs::read_dir(home.root().join("sous")) else {
+        return Vec::new();
+    };
     let mut rows: Vec<SousRow> = dirs
         .filter_map(std::result::Result::ok)
         .filter_map(|d| {
@@ -118,29 +134,52 @@ fn sous(home: &Home, rex: &impl Rex) -> Vec<SousRow> {
 
 /// A cook's inspections, folded into its row: the latest verdict and how many.
 fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &RexCli) -> String {
-    let mine: Vec<&TaskMeta> =
-        open.iter().filter(|m| m.role == Role::Inspector && m.subject.as_ref() == Some(&cook.id)).collect();
-    let Some(last) = mine.last() else { return String::new() };
+    let mine: Vec<&TaskMeta> = open
+        .iter()
+        .filter(|m| m.role == Role::Inspector && m.subject.as_ref() == Some(&cook.id))
+        .collect();
+    let Some(last) = mine.last() else {
+        return String::new();
+    };
     let verdict = match state_of(home, last, rex) {
-        Ok(TaskState::Done) => field(&output_path(home, last), "Verdict:").unwrap_or_else(|| "?".into()),
+        Ok(TaskState::Done) => {
+            field(&output_path(home, last), "Verdict:").unwrap_or_else(|| "?".into())
+        }
         Ok(s) => s.to_string(),
         Err(_) => "?".into(),
     };
-    if mine.len() > 1 { format!("{verdict} ({})", mine.len()) } else { verdict }
+    if mine.len() > 1 {
+        format!("{verdict} ({})", mine.len())
+    } else {
+        verdict
+    }
 }
 
 fn snapshot(home: &Home, rex: &RexCli) -> Snapshot {
-    let mut snap = Snapshot { free: free_disk(home), sous: sous(home, rex), ..Snapshot::default() };
+    let mut snap = Snapshot {
+        free: free_disk(home),
+        sous: sous(home, rex),
+        ..Snapshot::default()
+    };
     match home.open_tasks() {
         Ok((open, bad)) => {
             snap.errors.extend(bad.iter().map(ToString::to_string));
-            let cooks: Vec<_> = open.iter().filter(|m| m.role == Role::Cook).map(|m| m.id.clone()).collect();
+            let cooks: Vec<_> = open
+                .iter()
+                .filter(|m| m.role == Role::Cook)
+                .map(|m| m.id.clone())
+                .collect();
             for m in open.iter().filter(|m| {
                 // A cook's inspections show in its row.
-                !(m.role == Role::Inspector && m.subject.as_ref().is_some_and(|s| cooks.contains(s)))
+                !(m.role == Role::Inspector
+                    && m.subject.as_ref().is_some_and(|s| cooks.contains(s)))
             }) {
                 let m = m.clone();
-                let inspection = if m.role == Role::Cook { inspections(home, &open, &m, rex) } else { String::new() };
+                let inspection = if m.role == Role::Cook {
+                    inspections(home, &open, &m, rex)
+                } else {
+                    String::new()
+                };
                 let state = state_of(home, &m, rex).unwrap_or_else(|e| {
                     snap.errors.push(format!("{}: {e}", m.id));
                     TaskState::Failed
@@ -190,8 +229,12 @@ struct App {
 
 impl App {
     fn draw(&mut self, frame: &mut Frame) {
-        let [head, body, foot] =
-            Layout::vertical([Constraint::Length(2), Constraint::Min(3), Constraint::Length(1)]).areas(frame.area());
+        let [head, body, foot] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
         let Some(snap) = &self.snap else {
             frame.render_widget(Paragraph::new("reading tasks…").dim(), body);
             return;
@@ -203,7 +246,11 @@ impl App {
             Span::from(format!("  {} working", count(|s| *s == TaskState::Working))).yellow(),
             Span::from(format!("  {} done", count(|s| *s == TaskState::Done))).green(),
             Span::from(format!("  {} failed", count(|s| *s == TaskState::Failed))).red(),
-            Span::from(format!("  {} blocked", count(|s| matches!(s, TaskState::Blocked(_))))).magenta(),
+            Span::from(format!(
+                "  {} blocked",
+                count(|s| matches!(s, TaskState::Blocked(_)))
+            ))
+            .magenta(),
             Span::from(format!("   disk {} free   {ago}s ago", snap.free)).dim(),
         ];
         if !snap.errors.is_empty() {
@@ -211,11 +258,17 @@ impl App {
         }
         let sous: Vec<Span> = std::iter::once(Span::from("sous-chefs ").dim())
             .chain(snap.sous.iter().map(|s| {
-                let mark = if s.alive { Span::from(format!("● {}  ", s.name)).green() } else { Span::from(format!("○ {}  ", s.name)).dim() };
-                mark
+                if s.alive {
+                    Span::from(format!("● {}  ", s.name)).green()
+                } else {
+                    Span::from(format!("○ {}  ", s.name)).dim()
+                }
             }))
             .collect();
-        frame.render_widget(Paragraph::new(vec![Line::from(spans), Line::from(sous)]), head);
+        frame.render_widget(
+            Paragraph::new(vec![Line::from(spans), Line::from(sous)]),
+            head,
+        );
 
         let rows = snap.tasks.iter().map(|r| {
             let verdict = match r.inspection.split_whitespace().next() {
@@ -225,7 +278,11 @@ impl App {
             };
             Row::new(vec![
                 Span::from(r.repo.clone()).dim(),
-                if r.is_cook { Span::from(r.what.clone()).bold() } else { Span::from(r.what.clone()).dim() },
+                if r.is_cook {
+                    Span::from(r.what.clone()).bold()
+                } else {
+                    Span::from(r.what.clone()).dim()
+                },
                 Span::from(r.agent.clone()).dim(),
                 Span::styled(r.state.to_string(), state_style(&r.state)),
                 Span::styled(r.inspection.clone(), verdict),
@@ -243,12 +300,20 @@ impl App {
                 Constraint::Fill(1),
             ],
         )
-        .header(Row::new(["REPO", "TASK", "AGENT", "STATE", "INSPECTION", "DETAIL"]).bold().underlined())
+        .header(
+            Row::new(["REPO", "TASK", "AGENT", "STATE", "INSPECTION", "DETAIL"])
+                .bold()
+                .underlined(),
+        )
         .row_highlight_style(Style::new().reversed())
         .block(Block::bordered().title(" open tasks "));
         frame.render_stateful_widget(table, body, &mut self.table);
 
-        let help = if self.message.is_empty() { "↑↓ select · ⏎ open its tab · r refresh · q quit".to_owned() } else { self.message.clone() };
+        let help = if self.message.is_empty() {
+            "↑↓ select · ⏎ open its tab · r refresh · q quit".to_owned()
+        } else {
+            self.message.clone()
+        };
         frame.render_widget(Paragraph::new(help).dim(), foot);
     }
 
@@ -260,7 +325,10 @@ impl App {
 
 fn focus(block: &str) -> String {
     let rex = std::env::var("REX_BIN").unwrap_or_else(|_| "rex".into());
-    match Command::new(rex).args(["focus", "-s", block, block]).status() {
+    match Command::new(rex)
+        .args(["focus", "-s", block, block])
+        .status()
+    {
         Ok(s) if s.success() => String::new(),
         _ => "its tab is gone".into(),
     }
@@ -287,7 +355,12 @@ fn event_loop(terminal: &mut DefaultTerminal) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
     spawn_reader(refresh_rx, tx)?;
-    let mut app = App { snap: None, at: None, table: TableState::default(), message: String::new() };
+    let mut app = App {
+        snap: None,
+        at: None,
+        table: TableState::default(),
+        message: String::new(),
+    };
     loop {
         while let Ok(snap) = rx.try_recv() {
             if app.table.selected().is_none() && !snap.tasks.is_empty() {
@@ -300,7 +373,9 @@ fn event_loop(terminal: &mut DefaultTerminal) -> Result<()> {
         if !event::poll(Duration::from_millis(250))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else { continue };
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
         if key.kind != KeyEventKind::Press {
             continue;
         }
@@ -314,7 +389,9 @@ fn event_loop(terminal: &mut DefaultTerminal) -> Result<()> {
                 app.message = "refreshing…".into();
             }
             KeyCode::Enter => {
-                app.message = app.selected_block().map_or_else(|| "no pane for this task".into(), |b| focus(&b));
+                app.message = app
+                    .selected_block()
+                    .map_or_else(|| "no pane for this task".into(), |b| focus(&b));
             }
             _ => {}
         }

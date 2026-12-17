@@ -26,8 +26,14 @@ impl TaskId {
     pub fn new(s: &str) -> Result<Self> {
         let ok = !s.is_empty()
             && !s.starts_with('.')
-            && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
-        if ok { Ok(Self(s.to_owned())) } else { Err(Error::InvalidTaskId(s.to_owned())) }
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            });
+        if ok {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(Error::InvalidTaskId(s.to_owned()))
+        }
     }
 
     /// The id as text.
@@ -236,10 +242,18 @@ pub struct TaskMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block: Option<BlockId>,
     /// The issue a cook works on.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_u64")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_u64"
+    )]
     pub issue: Option<u64>,
     /// The pull request an expediter reviews.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_u64")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_u64"
+    )]
     pub pr: Option<u64>,
     /// A cook's branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,7 +333,13 @@ mod tests {
 
     #[test]
     fn role_round_trips_and_rejects_unknown() {
-        for r in [Role::Cook, Role::Expediter, Role::Commis, Role::Gardener, Role::Inspector] {
+        for r in [
+            Role::Cook,
+            Role::Expediter,
+            Role::Commis,
+            Role::Gardener,
+            Role::Inspector,
+        ] {
             assert_eq!(r.as_str().parse::<Role>().ok(), Some(r));
         }
         assert!("chef".parse::<Role>().is_err());
@@ -350,7 +370,8 @@ mod tests {
 
     #[test]
     fn reads_numbers_written_as_text() {
-        let json = r#"{"id":"a","role":"expediter","repo":"o/r","root":"/r","agent":"codex","pr":"113"}"#;
+        let json =
+            r#"{"id":"a","role":"expediter","repo":"o/r","root":"/r","agent":"codex","pr":"113"}"#;
         let m: TaskMeta = serde_json::from_str(json).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(m.pr, Some(113));
     }

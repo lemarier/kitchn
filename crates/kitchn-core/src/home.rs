@@ -21,7 +21,9 @@ impl Home {
         if let Some(dir) = std::env::var_os("KR_HOME").filter(|v| !v.is_empty()) {
             return Ok(Self::new(dir));
         }
-        let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).ok_or(Error::NoHome)?;
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::NoHome)?;
         Ok(Self::new(PathBuf::from(home).join(".kitchn-rex")))
     }
 
@@ -75,7 +77,9 @@ impl Home {
         let path = self.task_dir(id).join("meta.json");
         let text = match fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NoTask(id.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NoTask(id.to_string()));
+            }
             Err(source) => return Err(Error::Read { path, source }),
         };
         serde_json::from_str(&text).map_err(|source| Error::Record { path, source })
@@ -88,11 +92,20 @@ impl Home {
     /// [`Error::Write`] when the folder or file cannot be written.
     pub fn save(&self, meta: &TaskMeta) -> Result<()> {
         let dir = self.task_dir(&meta.id);
-        fs::create_dir_all(&dir).map_err(|source| Error::Write { path: dir.clone(), source })?;
+        fs::create_dir_all(&dir).map_err(|source| Error::Write {
+            path: dir.clone(),
+            source,
+        })?;
         let path = dir.join("meta.json");
         let tmp = dir.join("meta.json.tmp");
-        let text = serde_json::to_string(meta).map_err(|source| Error::Record { path: path.clone(), source })?;
-        fs::write(&tmp, text).map_err(|source| Error::Write { path: tmp.clone(), source })?;
+        let text = serde_json::to_string(meta).map_err(|source| Error::Record {
+            path: path.clone(),
+            source,
+        })?;
+        fs::write(&tmp, text).map_err(|source| Error::Write {
+            path: tmp.clone(),
+            source,
+        })?;
         fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
     }
 
@@ -155,7 +168,11 @@ mod tests {
     fn empty_home_has_no_tasks() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("missing"));
-        assert!(home.task_ids().unwrap_or_else(|e| unreachable!("{e}")).is_empty());
+        assert!(
+            home.task_ids()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .is_empty()
+        );
         let id = TaskId::new("nope").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(home.load(&id), Err(Error::NoTask(_))));
     }
@@ -167,12 +184,16 @@ mod tests {
         let mut done = meta("r-i1");
         done.released_at = Some("2026-12-16T00:00:00Z".into());
         home.save(&done).unwrap_or_else(|e| unreachable!("{e}"));
-        home.save(&meta("r-i2")).unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta("r-i2"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         let bad = tmp.path().join("tasks/r-i3");
         fs::create_dir_all(&bad).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(bad.join("meta.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
         let (open, errors) = home.open_tasks().unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(open.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["r-i2"]);
+        assert_eq!(
+            open.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["r-i2"]
+        );
         assert_eq!(errors.len(), 1);
     }
 }

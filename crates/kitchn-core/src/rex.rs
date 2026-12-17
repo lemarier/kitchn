@@ -80,21 +80,237 @@ impl RexCli {
                 "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
             )
         });
-        let bin = on_path.or(app.filter(|p| p.is_file())).unwrap_or_else(|| PathBuf::from("rex"));
+        let bin = on_path
+            .or(app.filter(|p| p.is_file()))
+            .unwrap_or_else(|| PathBuf::from("rex"));
         Self { bin }
     }
 
+    /// The `rex` program this client runs.
+    #[must_use]
+    pub fn bin(&self) -> &std::path::Path {
+        &self.bin
+    }
+
     /// Runs `rex <args>`; `Ok(None)` when it exits non-zero.
-    fn run(&self, args: &[&str]) -> Result<Option<String>> {
-        let out = Command::new(&self.bin).args(args).output().map_err(|source| Error::Spawn {
-            program: self.bin.display().to_string(),
-            source,
-        })?;
+    fn run<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Result<Option<String>> {
+        let out = Command::new(&self.bin)
+            .args(args)
+            .output()
+            .map_err(|source| Error::Spawn {
+                program: self.bin.display().to_string(),
+                source,
+            })?;
         if !out.status.success() {
             return Ok(None);
         }
         Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
     }
+
+    /// Like [`RexCli::run`], but a failure is an error naming the command.
+    fn must<S: AsRef<std::ffi::OsStr>>(&self, what: &str, args: &[S]) -> Result<String> {
+        self.run(args)?.ok_or_else(|| Error::Rex {
+            command: what.into(),
+            message: "failed".into(),
+        })
+    }
+
+    /// Types `text` into a pane and presses Enter.
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when the pane is gone or Rex refuses.
+    pub fn send_line(&self, block: &BlockId, text: &str) -> Result<()> {
+        let b = block.as_str();
+        self.must("send", &["send", "-s", b, "-b", b, text])?;
+        self.must("send-key", &["send-key", "-s", b, "-b", b, "enter"])?;
+        Ok(())
+    }
+
+    /// Closes a pane; `false` when it was already gone.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run.
+    pub fn close_block(&self, block: &BlockId) -> Result<bool> {
+        let b = block.as_str();
+        Ok(self.run(&["block", "close", "-s", b, b])?.is_some())
+    }
+
+    /// Brings a pane's tab to the front; `false` when it is gone.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run.
+    pub fn focus(&self, block: &BlockId) -> Result<bool> {
+        let b = block.as_str();
+        Ok(self.run(&["focus", "-s", b, b])?.is_some())
+    }
+
+    /// The id of the session with this label, if one exists.
+    ///
+    /// # Errors
+    /// When `rex` fails or answers something unexpected.
+    pub fn session_by_label(&self, label: &str) -> Result<Option<String>> {
+        let text = self.must("session ls", &["session", "ls", "--json"])?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Rex {
+            command: "session ls".into(),
+            message: e.to_string(),
+        })?;
+        Ok(v.get("sessions")
+            .and_then(|s| s.as_array())
+            .and_then(|all| {
+                all.iter()
+                    .find(|s| s.get("label").and_then(|l| l.as_str()) == Some(label))
+                    .and_then(|s| s.get("session_id")?.as_str().map(str::to_owned))
+            }))
+    }
+
+    /// Opens a program in Rex and returns its tab and pane.
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when Rex refuses or answers without a pane.
+    pub fn open(&self, spec: &Launch) -> Result<Pane> {
+        let mut args: Vec<String> = Vec::new();
+        let what;
+        match &spec.place {
+            Place::Split {
+                anchor,
+                window,
+                direction,
+                ratio,
+            } => {
+                what = "split";
+                args.extend(
+                    [
+                        "split",
+                        "-s",
+                        anchor.as_str(),
+                        "-b",
+                        anchor.as_str(),
+                        "--split",
+                        direction.as_str(),
+                    ]
+                    .map(String::from),
+                );
+                args.extend([
+                    "--ratio".into(),
+                    ratio.to_string(),
+                    "--label".into(),
+                    spec.title.clone(),
+                ]);
+                args.push("--focus=false".into());
+                return self.finish_open(what, args, spec, |v| {
+                    Some(Pane {
+                        window: window.clone(),
+                        block: first_block(v)?,
+                    })
+                });
+            }
+            Place::Tab { session } => {
+                what = "window new";
+                args.extend(
+                    [
+                        "window",
+                        "new",
+                        spec.title.as_str(),
+                        "-s",
+                        session.as_str(),
+                        "--focus=false",
+                    ]
+                    .map(String::from),
+                );
+            }
+            Place::NewSession { name } => {
+                what = "new";
+                args.extend(
+                    ["new", name.as_str(), "--window", spec.title.as_str()].map(String::from),
+                );
+            }
+        }
+        self.finish_open(what, args, spec, |v| {
+            let w = v.get("initial_windows").and_then(|a| a.get(0)).unwrap_or(v);
+            Some(Pane {
+                window: w.get("window_id")?.as_str()?.to_owned(),
+                block: first_block(w)?,
+            })
+        })
+    }
+
+    fn finish_open(
+        &self,
+        what: &str,
+        mut args: Vec<String>,
+        spec: &Launch,
+        pick: impl Fn(&serde_json::Value) -> Option<Pane>,
+    ) -> Result<Pane> {
+        args.extend(["-c".into(), spec.cwd.display().to_string()]);
+        for (k, v) in &spec.env {
+            args.extend(["--env".into(), format!("{k}={v}")]);
+        }
+        args.extend(["--keep-open".into(), "--json".into(), "--".into()]);
+        args.extend(spec.command.iter().cloned());
+        let text = self.must(what, &args)?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Rex {
+            command: what.into(),
+            message: e.to_string(),
+        })?;
+        pick(&v).ok_or_else(|| Error::Rex {
+            command: what.into(),
+            message: format!("no pane in {text}"),
+        })
+    }
+}
+
+fn first_block(v: &serde_json::Value) -> Option<BlockId> {
+    BlockId::new(v.get("block_ids")?.get(0)?.as_str()?).ok()
+}
+
+/// A tab and pane Rex opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pane {
+    /// The tab (window) id.
+    pub window: String,
+    /// The pane (block) id.
+    pub block: BlockId,
+}
+
+/// Where a new program opens.
+#[derive(Debug, Clone)]
+pub enum Place {
+    /// A new tab in an existing session.
+    Tab {
+        /// The session id, or any pane id in it.
+        session: String,
+    },
+    /// A new session with this name, holding the tab.
+    NewSession {
+        /// The session's name.
+        name: String,
+    },
+    /// A pane split off an existing one, in its tab.
+    Split {
+        /// The pane to split.
+        anchor: BlockId,
+        /// The anchor's tab, which the new pane shares.
+        window: String,
+        /// `right`, `left` or `below`.
+        direction: String,
+        /// The new pane's share, in percent.
+        ratio: u8,
+    },
+}
+
+/// A program to open in Rex.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    /// The tab's or pane's label.
+    pub title: String,
+    /// Its working directory.
+    pub cwd: PathBuf,
+    /// Extra environment.
+    pub env: Vec<(String, String)>,
+    /// The program and its arguments.
+    pub command: Vec<String>,
+    /// Where it opens.
+    pub place: Place,
 }
 
 impl Rex for RexCli {
@@ -103,18 +319,22 @@ impl Rex for RexCli {
         let Some(text) = self.run(&["block", "call", "-s", b, "-b", b, "program_status"])? else {
             return Ok(None);
         };
-        serde_json::from_str(&text).map(Some).map_err(|e| Error::Rex {
-            command: "block call program_status".into(),
-            message: e.to_string(),
-        })
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| Error::Rex {
+                command: "block call program_status".into(),
+                message: e.to_string(),
+            })
     }
 
     fn screen_tail(&self, block: &BlockId, lines: usize) -> Result<Option<String>> {
         let b = block.as_str();
-        Ok(self.run(&["capture", "-s", b, "-b", b, "--trim"])?.map(|screen| {
-            let all: Vec<&str> = screen.lines().collect();
-            all[all.len().saturating_sub(lines)..].join("\n")
-        }))
+        Ok(self
+            .run(&["capture", "-s", b, "-b", b, "--trim"])?
+            .map(|screen| {
+                let all: Vec<&str> = screen.lines().collect();
+                all[all.len().saturating_sub(lines)..].join("\n")
+            }))
     }
 }
 
@@ -132,7 +352,8 @@ mod tests {
 
     #[test]
     fn empty_status_has_no_agent_record() {
-        let st: ProgramStatus = serde_json::from_str(r#"{"records":[]}"#).unwrap_or_else(|e| unreachable!("{e}"));
+        let st: ProgramStatus =
+            serde_json::from_str(r#"{"records":[]}"#).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(st.agent_record().is_none());
     }
 

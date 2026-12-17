@@ -35,7 +35,10 @@ pub fn run(json: bool, ids: &[String]) -> Result<()> {
                 let mut v = serde_json::to_value(m)?;
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("state".into(), state.to_string().into());
-                    obj.insert("output".into(), output_path(&home, m).display().to_string().into());
+                    obj.insert(
+                        "output".into(),
+                        output_path(&home, m).display().to_string().into(),
+                    );
                 }
                 Ok(v)
             })
@@ -48,7 +51,11 @@ pub fn run(json: bool, ids: &[String]) -> Result<()> {
         eprintln!("no open tasks");
         return Ok(());
     }
-    writeln!(out, "{:<44} {:<9} {:<7} {:<14} OUTPUT", "TASK", "ROLE", "AGENT", "STATE")?;
+    writeln!(
+        out,
+        "{:<44} {:<9} {:<7} {:<14} OUTPUT",
+        "TASK", "ROLE", "AGENT", "STATE"
+    )?;
     for m in &tasks {
         let state = state_of(&home, m, &rex)?;
         writeln!(

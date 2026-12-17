@@ -649,6 +649,7 @@ dependencies = [
  "kitchn-core",
  "ratatui",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

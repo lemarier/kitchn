@@ -13,6 +13,6 @@ mod task;
 
 pub use error::{Error, Result};
 pub use home::Home;
-pub use rex::{ProgramStatus, Rex, RexCli, StatusRecord};
+pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, StatusRecord};
 pub use state::{COOK_REPORT, PLAN_DIR, TaskState, collect, output_path, state_of};
 pub use task::{Agent, BlockId, Role, TaskId, TaskMeta};

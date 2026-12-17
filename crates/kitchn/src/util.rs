@@ -1,0 +1,86 @@
+//! Small helpers shared by the commands.
+
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Ends the program with this exit code; `kr wait`'s codes say why it stopped.
+#[derive(Debug)]
+pub struct Exit(pub u8);
+
+impl fmt::Display for Exit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "exit {}", self.0)
+    }
+}
+
+impl std::error::Error for Exit {}
+
+/// Now, in UTC, as `2026-12-17T14:05:09Z`.
+pub fn now_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    utc_from_unix(secs)
+}
+
+/// Seconds since 1970 as an RFC 3339 UTC time (civil-from-days, H. Hinnant).
+pub fn utc_from_unix(secs: u64) -> String {
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+/// One line for the palette's notification (`KR_SAY` names the file).
+pub fn say(msg: &str) {
+    if let Some(path) = std::env::var_os("KR_SAY").filter(|v| !v.is_empty()) {
+        // Best effort: the summary is a courtesy; the command's own output stands.
+        let _ = std::fs::write(path, format!("{msg}\n"));
+    }
+}
+
+/// A size in KiB as `1.5G` or `340M`.
+pub fn human_kb(kb: u64) -> String {
+    if kb >= 1_048_576 {
+        let tenths = kb * 10 / 1_048_576;
+        format!("{}.{}G", tenths / 10, tenths % 10)
+    } else {
+        format!("{}M", kb / 1_024)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_epoch_and_a_known_date() {
+        assert_eq!(utc_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc_from_unix(1_797_516_309), "2026-12-17T14:05:09Z");
+    }
+
+    #[test]
+    fn leap_day() {
+        assert_eq!(utc_from_unix(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_kb(0), "0M");
+        assert_eq!(human_kb(348_160), "340M");
+        assert_eq!(human_kb(1_572_864), "1.5G");
+    }
+}

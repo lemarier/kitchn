@@ -384,10 +384,12 @@ mod tests {
 
     #[test]
     fn a_gitlab_sous_brief_says_merge_request_and_its_skills() {
-        let text = sous("gitlab", &["etsi"]);
+        let text = sous("gitlab", &["standards-drafting"]);
         assert!(text.contains("Hosted on GitLab (o/eu)"));
         assert!(text.contains("glab mr create"));
-        assert!(text.contains("Use these skills for this repository's work: `etsi`."));
+        assert!(
+            text.contains("Use these skills for this repository's work: `standards-drafting`.")
+        );
         assert!(!text.contains("next -C"), "kitchn next is GitHub only");
     }
 

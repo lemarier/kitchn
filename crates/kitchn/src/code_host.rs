@@ -1,5 +1,5 @@
 //! Where a repository is hosted: GitHub (through `gh`), any GitLab host
-//! `glab` is logged in to (gitlab.com, a company GitLab, ETSI Forge…), or
+//! `glab` is logged in to (gitlab.com or a self-hosted GitLab), or
 //! nowhere (plain git: cooks work from written tasks and push only a branch).
 //!
 //! A task's `repo` names its code host without a network call: `owner/name` on
@@ -23,7 +23,7 @@ pub enum CodeHost {
     },
     /// A GitLab host `glab` is logged in to.
     GitLab {
-        /// `gitlab.com`, `forge.etsi.org`.
+        /// `gitlab.com`, `git.example.org`.
         host: String,
         /// `group/name` (groups may nest).
         path: String,
@@ -625,8 +625,8 @@ mod tests {
             Some(("github.com".into(), "crabnebula-dev/eu-fstp".into()))
         );
         assert_eq!(
-            r("ssh://git@forge.etsi.org:29419/lemarier/en-304-620-1.git"),
-            Some(("forge.etsi.org".into(), "lemarier/en-304-620-1".into()))
+            r("ssh://git@git.example.org:29419/team/specs.git"),
+            Some(("git.example.org".into(), "team/specs".into()))
         );
         assert_eq!(
             r("https://gitlab.com/a/b/c"),
@@ -643,15 +643,15 @@ mod tests {
     #[test]
     fn a_task_repo_names_its_code_host() {
         let gh = PathBuf::from("gh");
-        let lab = CodeHost::from_repo("forge.etsi.org/lemarier/en-304-620-1", gh.clone());
+        let lab = CodeHost::from_repo("git.example.org/team/specs", gh.clone());
         assert_eq!(
             lab,
             CodeHost::GitLab {
-                host: "forge.etsi.org".into(),
-                path: "lemarier/en-304-620-1".into()
+                host: "git.example.org".into(),
+                path: "team/specs".into()
             }
         );
-        assert_eq!(lab.repo(), "forge.etsi.org/lemarier/en-304-620-1");
+        assert_eq!(lab.repo(), "git.example.org/team/specs");
         let hub = CodeHost::from_repo("crabnebula-dev/eu-fstp", gh.clone());
         assert!(matches!(&hub, CodeHost::GitHub { slug, .. } if slug == "crabnebula-dev/eu-fstp"));
         let local = CodeHost::from_repo("local/notes", gh);
@@ -662,7 +662,7 @@ mod tests {
     #[test]
     fn a_gitlab_merge_request_reads_as_a_change() {
         let mr = json!({
-            "iid": 12, "title": "fix: clause 6", "web_url": "u", "state": "opened", "draft": false,
+            "iid": 12, "title": "fix: export page", "web_url": "u", "state": "opened", "draft": false,
             "sha": "abc", "has_conflicts": false, "changes_count": "3"
         });
         let jobs = [

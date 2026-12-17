@@ -71,7 +71,7 @@ enum Command {
         /// The task, written out instead of on the command line.
         #[arg(long, conflicts_with = "what")]
         from: Option<std::path::PathBuf>,
-        /// An issue number, or the task in words: "apply the HAS comments on clause 6".
+        /// An issue number, or the task in words: "rename the export settings page".
         #[arg(required_unless_present = "from")]
         what: Option<String>,
     },

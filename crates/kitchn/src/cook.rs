@@ -456,10 +456,10 @@ mod tests {
     fn a_number_is_an_issue_and_words_are_a_task() {
         assert_eq!(Order::parse("12").ok(), Some(Order::Issue(12)));
         assert_eq!(Order::parse(" #7 ").ok(), Some(Order::Issue(7)));
-        let task = Order::parse("Apply the HAS comments on clause 6")
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(task.key(), "apply-the-has-comments-on");
-        assert_eq!(task.tab(), "cook: Apply the HAS comments");
+        let task =
+            Order::parse("Rename the export settings page").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(task.key(), "rename-the-export");
+        assert_eq!(task.tab(), "cook: Rename the export settings");
         assert_eq!(Order::Issue(12).key(), "i12");
         assert_eq!(Order::Issue(12).tab(), "cook #12");
     }
@@ -472,11 +472,11 @@ mod tests {
 
     #[test]
     fn a_written_task_reads_as_its_brief_issue() {
-        let i = written_issue("Apply the HAS comments\n\nClause 6 first.");
+        let i = written_issue("Rename the export settings page\n\nKeep the old URL working.");
         assert_eq!(
             (i.number, i.title.as_str(), i.open),
-            (0, "Apply the HAS comments", true)
+            (0, "Rename the export settings page", true)
         );
-        assert!(i.body.contains("Clause 6 first."));
+        assert!(i.body.contains("Keep the old URL working."));
     }
 }

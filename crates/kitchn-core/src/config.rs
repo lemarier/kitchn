@@ -47,7 +47,7 @@ pub struct Config {
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gh_user: Option<String>,
-    /// Skills the briefs tell agents to use (`etsi`, …); a project's list
+    /// Skills the briefs tell agents to use (`drafting`, …); a project's list
     /// replaces this one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
@@ -467,10 +467,10 @@ mod tests {
     fn a_project_skills_list_replaces_the_global_one() {
         let c: Config = serde_json::from_value(serde_json::json!({
             "skills": ["writing"],
-            "projects": { "en-304-620-1": { "skills": ["etsi"] }, "eu": {} }
+            "projects": { "specs": { "skills": ["drafting"] }, "eu": {} }
         }))
         .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(c.for_project("en-304-620-1").skills, ["etsi"]);
+        assert_eq!(c.for_project("specs").skills, ["drafting"]);
         assert_eq!(c.for_project("eu").skills, ["writing"]);
         assert!(Config::default().for_project("x").skills.is_empty());
     }

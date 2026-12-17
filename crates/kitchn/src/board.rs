@@ -534,6 +534,10 @@ struct App {
     /// The search, and whether it is being typed.
     query: String,
     searching: bool,
+    /// The new cook being typed (`n`), when the line is open.
+    new_cook: Option<String>,
+    /// A cook being started: its outcome, when it comes.
+    cook_rx: Option<mpsc::Receiver<String>>,
 
     /// The Setup tab's form, and the one being made (it asks gh for the
     /// accounts, which takes a moment, so it is made off the UI thread).
@@ -586,6 +590,8 @@ impl App {
             filter: Filter::Cooking,
             query: String::new(),
             searching: false,
+            new_cook: None,
+            cook_rx: None,
             setup: None,
             // Ready before the Setup tab is first shown.
             setup_rx: Some(load_setup(project)),
@@ -725,6 +731,24 @@ impl App {
 
     /// The bottom line: the search or answer being typed, a message, or keys.
     fn draw_foot(&self, frame: &mut Frame, foot: ratatui::layout::Rect) {
+        if let Some(draft) = &self.new_cook {
+            let mut spans = vec![Span::from("new cook › ").bold().fg(Color::Cyan)];
+            if draft.is_empty() {
+                spans.push(Span::from("an issue number, or what to do in words").dim());
+            } else {
+                spans.push(Span::from(draft.clone()));
+            }
+            spans.push(Span::from("   ⏎ start · esc cancel").dim());
+            frame.render_widget(Paragraph::new(Line::from(spans)), foot);
+            let col = u16::try_from(11 + draft.chars().count()).unwrap_or(u16::MAX);
+            frame.set_cursor_position((
+                foot.x
+                    .saturating_add(col)
+                    .min(foot.right().saturating_sub(1)),
+                foot.y,
+            ));
+            return;
+        }
         if self.searching {
             let line = Line::from(vec![
                 Span::from("search › ").bold(),
@@ -743,7 +767,7 @@ impl App {
         } else if self.view == View::Questions {
             crate::board_questions::help(self.inbox.history).to_owned()
         } else {
-            "⏎ details · o its terminal · f cooking/needs you/all · / search · ⇥ questions · q quit"
+            "⏎ details · o its terminal · n new cook · f cooking/needs you/all · / search · ⇥ questions · q quit"
                 .to_owned()
         };
         frame.render_widget(Paragraph::new(help).dim(), foot);
@@ -1021,6 +1045,10 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             app.search_key(key.code);
             continue;
         }
+        if app.new_cook.is_some() {
+            app.new_cook_key(key.code);
+            continue;
+        }
         if app.view == View::Tasks && app.detail.is_some() {
             if app.detail_key(key.code) {
                 return Ok(());
@@ -1038,6 +1066,15 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
                 app.table.select(Some(0));
             }
             KeyCode::Char('/') if app.view == View::Tasks => app.searching = true,
+            KeyCode::Char('n') if app.view == View::Tasks => {
+                if app.project.is_some() {
+                    app.new_cook = Some(String::new());
+                } else {
+                    app.message =
+                        "open a project's board to start a cook there: kitchn board <project>"
+                            .into();
+                }
+            }
             KeyCode::Char('r') => {
                 let _ = refresh_tx.send(());
                 app.message = "refreshing…".into();
@@ -1092,6 +1129,10 @@ impl App {
 
     /// Takes what finished loading.
     fn receive(&mut self) {
+        if let Some(outcome) = self.cook_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.message = outcome;
+            self.cook_rx = None;
+        }
         if let Some(form) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.setup = Some(form);
             self.setup_rx = None;
@@ -1155,6 +1196,60 @@ impl App {
             .clamp(self.inbox.shown(&snap.questions, &snap.answered).len());
         self.snap = Some(snap);
         self.at = Some(Instant::now());
+    }
+
+    /// A key while the new-cook line is open: Enter starts it, Esc cancels.
+    fn new_cook_key(&mut self, code: KeyCode) {
+        let Some(draft) = self.new_cook.as_mut() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => self.new_cook = None,
+            KeyCode::Backspace => {
+                draft.pop();
+            }
+            KeyCode::Char(c) => draft.push(c),
+            KeyCode::Enter if !draft.trim().is_empty() => {
+                let what = draft.trim().to_owned();
+                self.new_cook = None;
+                self.start_cook(what);
+            }
+            _ => {}
+        }
+    }
+
+    /// Starts `kitchn cook` for this board's project off the UI thread.
+    fn start_cook(&mut self, what: String) {
+        let root = self.project.as_deref().and_then(|p| {
+            let home = Home::from_env().ok()?;
+            crate::sous::Sous::new(&home, p).meta().map(|m| m.root)
+        });
+        let Some(root) = root else {
+            self.message = "this project's checkout is unknown: run kitchn boot in it".into();
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.cook_rx = Some(rx);
+        self.message = format!("starting a cook: {what}…");
+        std::thread::spawn(move || {
+            let exe = std::env::current_exe()
+                .map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
+            let out = Command::new(exe)
+                .arg("cook")
+                .arg("-C")
+                .arg(&root)
+                .arg(&what)
+                .output();
+            let text = match out {
+                Ok(o) => cook_outcome(
+                    o.status.success(),
+                    &String::from_utf8_lossy(&o.stdout),
+                    &String::from_utf8_lossy(&o.stderr),
+                ),
+                Err(e) => format!("not started: {e}"),
+            };
+            let _ = tx.send(text);
+        });
     }
 
     /// A key while the search line is open.
@@ -1295,6 +1390,23 @@ impl App {
 }
 
 /// Runs `kitchn answer --by owner`, and says how it went.
+/// What the board says once `kitchn cook` ends: the tab it opened, or why not.
+fn cook_outcome(ok: bool, stdout: &str, stderr: &str) -> String {
+    if ok {
+        let id = stdout.split('\t').next().unwrap_or_default().trim();
+        return format!("cook started: {id}; it shows here in a moment");
+    }
+    let why = stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("kitchn cook failed")
+        .trim()
+        .trim_start_matches("kitchn: ")
+        .trim_start_matches("Error: ");
+    format!("not started: {why}")
+}
+
 fn send_answer(task: &str, n: u32, text: &str) -> String {
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
     match Command::new(exe)
@@ -1550,6 +1662,26 @@ mod tests {
             branch: None,
             waiting: None,
         }
+    }
+
+    #[test]
+    fn a_started_cook_names_its_task() {
+        assert_eq!(
+            cook_outcome(true, "en-i3\tblock:1\t/w\n", ""),
+            "cook started: en-i3; it shows here in a moment"
+        );
+    }
+
+    #[test]
+    fn a_refused_cook_says_why() {
+        assert_eq!(
+            cook_outcome(false, "", "warning\nError: issue #9 is not open\n"),
+            "not started: issue #9 is not open"
+        );
+        assert_eq!(
+            cook_outcome(false, "", ""),
+            "not started: kitchn cook failed"
+        );
     }
 
     #[test]

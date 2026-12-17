@@ -794,13 +794,54 @@ impl App {
 
 fn focus(block: &str) -> String {
     // The full path: a board pane's PATH may not hold `rex`.
-    let rex = RexCli::from_env();
-    match Command::new(rex.bin())
+    let cli = RexCli::from_env();
+    let rex = cli.bin();
+    let json = |args: &[&str]| -> Option<serde_json::Value> {
+        let out = Command::new(rex).args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| serde_json::from_slice(&out.stdout).ok())
+            .flatten()
+    };
+    let Some(info) = json(&["block", "inspect", "-s", block, block, "--json"]) else {
+        return "its tab is gone".into();
+    };
+    // Focus the pane within its tab, then bring that tab up in the app.
+    let _ = Command::new(rex)
         .args(["focus", "-s", block, block])
-        .status()
-    {
-        Ok(s) if s.success() => String::new(),
-        _ => "its tab is gone".into(),
+        .output();
+    let session = info
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let window = info
+        .pointer("/block/window_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let apps: Vec<String> = json(&["client", "ls", "--json"])
+        .and_then(|c| c.get("clients").and_then(|c| c.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| c.pointer("/info/kind").and_then(|k| k.as_str()) == Some("app"))
+        .filter_map(|c| c.get("client_id")?.as_str().map(str::to_owned))
+        .collect();
+    let shown = apps.iter().any(|app| {
+        Command::new(rex)
+            .args([
+                "-C",
+                app,
+                "do",
+                "session.select",
+                &format!("session_id={session}"),
+                &format!("window_id={window}"),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    if shown {
+        String::new()
+    } else {
+        "focused in Rex, but the app did not switch: turn on Remote Control in Rex Settings › General".into()
     }
 }
 

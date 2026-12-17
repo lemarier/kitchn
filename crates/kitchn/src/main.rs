@@ -2,6 +2,7 @@
 
 mod board;
 mod cook;
+mod inspect;
 mod launch;
 mod ops;
 mod repo;
@@ -40,6 +41,18 @@ enum Command {
         base: Option<String>,
         /// The issue number.
         issue: u64,
+    },
+    /// Have the other agent check a finished result, read only, in a pane
+    /// under the subject's tab.
+    Inspect {
+        /// claude or codex (default: the one that did not write it).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model.
+        #[arg(long)]
+        model: Option<String>,
+        /// The task to inspect.
+        subject: String,
     },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
@@ -86,6 +99,15 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board => board::run(),
+        Command::Inspect {
+            agent,
+            model,
+            subject,
+        } => inspect::run(&inspect::InspectArgs {
+            subject: &subject,
+            agent,
+            model,
+        }),
         Command::Cook {
             dir,
             agent,

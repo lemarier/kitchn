@@ -1,6 +1,7 @@
 //! The Rex operations kitchn reads, behind a trait so state rules can be tested
 //! without a Rex server.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -135,6 +136,15 @@ impl RexCli {
         Ok(self.run(&["block", "close", "-s", b, b])?.is_some())
     }
 
+    /// Whether the pane still exists.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run.
+    pub fn pane_exists(&self, block: &BlockId) -> Result<bool> {
+        let b = block.as_str();
+        Ok(self.run(&["block", "inspect", "-s", b, b])?.is_some())
+    }
+
     /// Brings a pane's tab to the front; `false` when it is gone.
     ///
     /// # Errors
@@ -186,10 +196,10 @@ impl RexCli {
                         "-b",
                         anchor.as_str(),
                         "--split",
-                        direction.as_str(),
                     ]
                     .map(String::from),
                 );
+                args.push(direction.to_string());
                 args.extend([
                     "--ratio".into(),
                     ratio.to_string(),
@@ -291,11 +301,32 @@ pub enum Place {
         anchor: BlockId,
         /// The anchor's tab, which the new pane shares.
         window: String,
-        /// `right`, `left` or `below`.
-        direction: String,
+        /// Where the new pane goes.
+        direction: SplitDirection,
         /// The new pane's share, in percent.
         ratio: u8,
     },
+}
+
+/// Where a split's new pane goes, beside its anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitDirection {
+    /// To the right.
+    Right,
+    /// To the left.
+    Left,
+    /// Underneath.
+    Below,
+}
+
+impl fmt::Display for SplitDirection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Below => "below",
+        })
+    }
 }
 
 /// A program to open in Rex.

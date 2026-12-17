@@ -123,6 +123,62 @@ impl Interactive<'_> {
     }
 }
 
+/// The bash runner for read-only, non-interactive workers: it reports the
+/// worker's state to Rex and writes its final message to the output file.
+pub fn headless_runner() -> PathBuf {
+    legacy_kr().with_file_name("kr-headless")
+}
+
+/// Opens a read-only worker that runs to completion and writes `out`.
+pub struct Headless<'a> {
+    /// Tab or pane label.
+    pub title: String,
+    /// The checkout it reads.
+    pub cwd: &'a Path,
+    /// The task id, for `KR_TASK`.
+    pub task_id: &'a str,
+    /// Its task folder (for `exit.code` and `agent.log`).
+    pub task_dir: &'a Path,
+    /// Which agent.
+    pub agent: Agent,
+    /// Extra agent arguments, such as `--model x`.
+    pub args: Vec<String>,
+    /// The brief.
+    pub prompt: String,
+    /// Where the final message goes.
+    pub out: &'a Path,
+    /// Where it opens.
+    pub place: Place,
+}
+
+impl Headless<'_> {
+    /// Starts it, after removing a previous run's result.
+    pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
+        let exit_file = self.task_dir.join("exit.code");
+        // A previous run's files would read as this run's result.
+        let _ = std::fs::remove_file(&exit_file);
+        let _ = std::fs::remove_file(self.out);
+        let mut args = vec![
+            self.agent.to_string(),
+            self.cwd.display().to_string(),
+            self.out.display().to_string(),
+            self.prompt,
+            exit_file.display().to_string(),
+            agent_bin(self.agent)?,
+            self.title.clone(),
+        ];
+        args.extend(self.args);
+        let spec = Launch {
+            env: tab_env(home, self.task_id, self.cwd),
+            command: tab_command(&headless_runner().display().to_string(), &args),
+            title: self.title,
+            cwd: self.cwd.to_path_buf(),
+            place: self.place,
+        };
+        Ok(rex.open(&spec)?)
+    }
+}
+
 /// Starts a program in the background and forgets it (refreshes, follow-ups).
 pub fn spawn_detached(program: &Path, args: &[&str]) {
     // Best effort: a refresh that does not start only makes a list older.

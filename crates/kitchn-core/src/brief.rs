@@ -28,6 +28,7 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/parts/cook-finish.md"),
     ),
     ("cook.md", include_str!("../templates/cook.md")),
+    ("inspect.md", include_str!("../templates/inspect.md")),
 ];
 
 /// The brief templates, parsed once.
@@ -108,6 +109,31 @@ pub struct CookBrief {
     pub issue_body: String,
 }
 
+/// What an inspector's brief says.
+#[derive(Debug, Clone, Serialize)]
+pub struct InspectBrief {
+    /// The inspected task's id.
+    pub subject: String,
+    /// Its role, which picks the focus (`cook`, `gardener`, …).
+    pub subject_role: String,
+    /// The agent that wrote it.
+    pub subject_agent: String,
+    /// The checkout to read.
+    pub worktree: String,
+    /// A cook's base, for its diff.
+    pub base: String,
+    /// A review's head commit.
+    pub head: String,
+    /// The inspector role card.
+    pub role_card: String,
+    /// Where the standards are.
+    pub standards_dir: String,
+    /// Which standards to read.
+    pub standards: Vec<String>,
+    /// The result under inspection (untrusted).
+    pub artifact: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +199,47 @@ mod tests {
                 && text.contains("builds on #3")
                 && text.contains("david/lower")
         );
+    }
+
+    fn inspect(role: &str) -> InspectBrief {
+        InspectBrief {
+            subject: "r-i7".into(),
+            subject_role: role.into(),
+            subject_agent: "claude".into(),
+            worktree: "/w".into(),
+            base: "origin/main".into(),
+            head: "abc".into(),
+            role_card: "# Inspector".into(),
+            standards_dir: "/s".into(),
+            standards: vec!["review.md".into()],
+            artifact: "Outcome: draft {{ x }}".into(),
+        }
+    }
+
+    #[test]
+    fn inspect_brief_focus_follows_the_role() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let cook = b
+            .render("inspect.md", &inspect("cook"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            cook.contains("git diff origin/main..HEAD")
+                && cook.ends_with("Outcome: draft {{ x }}\n")
+        );
+        let plan = b
+            .render("inspect.md", &inspect("gardener"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(plan.contains("This is a plan.") && !plan.contains("git diff"));
+    }
+
+    #[test]
+    fn inspect_brief_unknown_role_gets_the_general_focus() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let text = b
+            .render("inspect.md", &inspect("dishwasher"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("Check its claims against the code in this checkout."));
+        assert!(text.contains("- Read only."));
     }
 
     #[test]

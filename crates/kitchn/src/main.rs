@@ -156,6 +156,10 @@ enum Command {
         /// Answer only this question number (default: all open ones).
         #[arg(long = "q")]
         question: Option<u32>,
+        /// The owner said it in the sous-chef's tab and the sous-chef records
+        /// it: kept as the owner's answer, and not sent back to the sous-chef.
+        #[arg(long, requires = "by")]
+        relayed: bool,
         /// The task that asked.
         id: String,
         /// The answer.
@@ -435,9 +439,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Answer {
             by,
             question,
+            relayed,
             id,
             text,
-        } => ask::run_answer(&id, question, &text, &by),
+        } => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(&by, relayed)?),
         Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),

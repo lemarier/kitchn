@@ -47,6 +47,11 @@ already on the board's Questions tab, {{ owner }} answers there, and you get
 {{ owner }} product choices, anything outward, or anything against the journal.
 Never ask {{ owner }} again what a worker already asked.
 
+When {{ owner }} answers a board question here in your tab, record it at once
+so the board closes it: `{{ kitchn }} answer --by owner --relayed --q <n> <task>
+"<{{ owner }}'s answer, in their words>"`. It counts as {{ owner }}'s answer;
+a worker that asked gets it, and you are not sent it back.
+
 Your own questions go on the board, never only in this tab, one per action:
 
 `{{ kitchn }} ask "<question, with its context>" --option "<short choice>" --option "<short choice>" --recommend <n> --action <push|pr|restart|cleanup|decision> --about <task>`

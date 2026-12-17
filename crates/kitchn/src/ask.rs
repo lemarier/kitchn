@@ -185,31 +185,83 @@ pub fn run_tell(task: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: &str) -> Result<()> {
+/// Who answers a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerBy {
+    /// The sous-chef, within its authority.
+    SousChef,
+    /// The owner, on the board or from a terminal.
+    Owner,
+    /// The owner, in the sous-chef's tab; the sous-chef records it.
+    OwnerInChat,
+}
+
+impl AnswerBy {
+    /// From `--by` and `--relayed`.
+    ///
+    /// # Errors
+    /// When `--relayed` comes with anyone but the owner.
+    pub fn from_cli(by: &str, relayed: bool) -> Result<Self> {
+        match (by, relayed) {
+            ("owner", false) => Ok(Self::Owner),
+            ("owner", true) => Ok(Self::OwnerInChat),
+            ("sous-chef", false) => Ok(Self::SousChef),
+            (other, true) => {
+                bail!("--relayed records the owner's words, not {other}'s: use --by owner")
+            }
+            (other, false) => bail!("--by is sous-chef or owner, not {other}"),
+        }
+    }
+
+    /// What the question record keeps as its answerer.
+    const fn recorded(self) -> &'static str {
+        match self {
+            Self::SousChef => "sous-chef",
+            Self::Owner | Self::OwnerInChat => "owner",
+        }
+    }
+}
+
+/// Whether to type the answer into the tab of the sous-chef that asked: not
+/// when the sous-chef itself is answering (it knows), nor when it relays
+/// the owner's words from its own tab.
+fn echo_to_sous(asker: &str, by: AnswerBy, caller: Option<&str>) -> bool {
+    match by {
+        AnswerBy::Owner => true,
+        AnswerBy::OwnerInChat => false,
+        AnswerBy::SousChef => caller != Some(asker),
+    }
+}
+
+/// `kitchn answer`.
+pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let text = one_line(text);
     if text.is_empty() {
         bail!("the answer is empty");
     }
-    let who = if by == "owner" {
-        owner(&home)
-    } else {
-        "the sous-chef".to_owned()
+    let who = match by {
+        AnswerBy::Owner => owner(&home),
+        AnswerBy::OwnerInChat => format!("{} (in the sous-chef's tab)", owner(&home)),
+        AnswerBy::SousChef => "the sous-chef".to_owned(),
     };
+    let caller = std::env::var("KR_TASK").ok();
     if let Some(sous) = crate::sous::of_task(&home, id) {
-        let block = sous.block.context("the sous-chef has no tab")?;
-        if !rex.pane_exists(&block)? {
-            bail!("the sous-chef's tab is closed: kitchn souschef, then answer again");
+        if echo_to_sous(id, by, caller.as_deref()) {
+            let block = sous.block.context("the sous-chef has no tab")?;
+            if !rex.pane_exists(&block)? {
+                bail!("the sous-chef's tab is closed: kitchn souschef, then answer again");
+            }
+            let about = only.map_or_else(String::new, |n| format!(" (Q{n})"));
+            rex.send_line(&block, &format!("Answer from {who}{about}: {text}"))?;
         }
-        let about = only.map_or_else(String::new, |n| format!(" (Q{n})"));
-        rex.send_line(&block, &format!("Answer from {who}{about}: {text}"))?;
         let answered = kitchn_core::answer_open_questions(
             &home,
             &TaskId::new(id)?,
             only,
             &text,
-            by,
+            by.recorded(),
             &now_utc(),
         )?;
         let qs: Vec<String> = answered
@@ -226,7 +278,7 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: &str) -> Result<(
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
     }
     rex.send_line(&block, &format!("Answer from {who}: {text}"))?;
-    let Some(answered) = answer(&home, &mut meta, &text, by, &now_utc())? else {
+    let Some(answered) = answer(&home, &mut meta, &text, by.recorded(), &now_utc())? else {
         println!("{id} had no open question; sent it anyway");
         return Ok(());
     };
@@ -237,7 +289,8 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: &str) -> Result<(
         kitchn_core::ActivityKind::Question,
         &format!("{who} answered {}: {text}", qs.join(", ")),
     );
-    if by == "owner" {
+    // Relayed answers come from the sous-chef's tab: it knows already.
+    if by == AnswerBy::Owner {
         tell_sous(
             &meta,
             &format!(
@@ -256,6 +309,52 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: &str) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answerers_read_from_the_command_line() {
+        assert_eq!(
+            AnswerBy::from_cli("owner", true).ok(),
+            Some(AnswerBy::OwnerInChat)
+        );
+        assert_eq!(
+            AnswerBy::from_cli("owner", false).ok(),
+            Some(AnswerBy::Owner)
+        );
+        assert_eq!(
+            AnswerBy::from_cli("sous-chef", false).ok(),
+            Some(AnswerBy::SousChef)
+        );
+        assert!(AnswerBy::from_cli("sous-chef", true).is_err());
+        assert_eq!(AnswerBy::OwnerInChat.recorded(), "owner");
+    }
+
+    #[test]
+    fn the_sous_chef_is_not_told_what_it_said_itself() {
+        assert!(!echo_to_sous(
+            "acme-sous",
+            AnswerBy::SousChef,
+            Some("acme-sous")
+        ));
+        assert!(!echo_to_sous(
+            "acme-sous",
+            AnswerBy::OwnerInChat,
+            Some("acme-sous")
+        ));
+        assert!(!echo_to_sous("acme-sous", AnswerBy::OwnerInChat, None));
+    }
+
+    #[test]
+    fn the_sous_chef_hears_answers_from_elsewhere() {
+        assert!(
+            echo_to_sous("acme-sous", AnswerBy::Owner, None),
+            "the board"
+        );
+        assert!(echo_to_sous("acme-sous", AnswerBy::Owner, Some("acme-i3")));
+        assert!(
+            echo_to_sous("acme-sous", AnswerBy::Owner, Some("acme-sous")),
+            "the board may run under the sous-chef's task"
+        );
+    }
 
     fn opts(list: &[&str]) -> Vec<String> {
         list.iter().map(|o| (*o).to_owned()).collect()

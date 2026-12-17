@@ -4,12 +4,23 @@
 //! and a delivery types the file into the cook's tab. So a finished pane can
 //! close once its result is on disk, except an inspection started by hand
 //! (its reader is the owner) before it is delivered. The result stays.
+//!
+//! A finished cook's tab closes too, more carefully: a final report whose
+//! head is the worktree's head, quiet for ten minutes, and a screen that does
+//! not end on a question to the owner. Its last screen is saved first, the
+//! worktree stays, and `kitchn reopen` brings the conversation back.
 
 use std::fs;
 
-use anyhow::Result;
-use kitchn_core::{Home, Rex, RexCli, Role, TaskMeta, TaskState, output_path, state_of};
+use std::time::{Duration, SystemTime};
 
+use anyhow::{Context, Result};
+use kitchn_core::{
+    Agent, Home, Launch, Rex, RexCli, Role, TaskMeta, TaskState, output_path, state_of,
+};
+
+use crate::launch::{agent_bin, repo_place, tab_command, tab_env};
+use crate::repo;
 use crate::util::{now_utc, say};
 
 /// Why a pane may close, or why it stays.
@@ -21,10 +32,98 @@ pub enum Verdict {
     Keep(String),
 }
 
-/// Whether an inspection's pane may close.
+/// How long a finished cook's report must be unchanged before its tab closes.
+const COOK_QUIET: Duration = Duration::from_secs(600);
+
+/// The `Head:` commit a report names, if any.
+pub fn report_head(report: &str) -> Option<&str> {
+    report
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("Head:"))
+        .and_then(|h| h.split_whitespace().next())
+}
+
+/// The agent's last message on a Claude Code screen: from the last `⏺` line
+/// that is not a tool call to the `✻` summary or the input box.
+fn last_message(tail: &str) -> Option<Vec<&str>> {
+    let lines: Vec<&str> = tail.lines().collect();
+    let start = lines.iter().rposition(|l| {
+        l.strip_prefix("⏺ ").is_some_and(|rest| {
+            let word: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            !rest[word.len()..].starts_with('(')
+        })
+    })?;
+    let rest = lines.get(start..)?;
+    let end = rest
+        .iter()
+        .position(|l| {
+            let t = l.trim_start();
+            t.starts_with('✻') || t.starts_with('─') || t.starts_with("next:") || t.starts_with('❯')
+        })
+        .unwrap_or(rest.len());
+    rest.get(..end).map(<[&str]>::to_vec)
+}
+
+/// Whether the screen ends on a question: the agent's last message (or, on a
+/// screen without Claude Code's markers, its last lines) ends a line with `?`.
+pub fn asks_question(tail: &str) -> bool {
+    let ends_in_question = |l: &&str| l.trim().ends_with('?');
+    match last_message(tail) {
+        Some(message) => message.iter().any(ends_in_question),
+        None => tail
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(12)
+            .any(|l| ends_in_question(&l)),
+    }
+}
+
+fn cook_verdict(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<Verdict> {
+    let report_path = output_path(home, meta);
+    let report = fs::read_to_string(&report_path).unwrap_or_default();
+    let Some(head) = report_head(&report) else {
+        return Ok(Verdict::Keep("its report names no head".into()));
+    };
+    let Some(wt) = meta.worktree.as_ref().filter(|w| w.is_dir()) else {
+        return Ok(Verdict::Keep("no worktree".into()));
+    };
+    let actual = repo::run(
+        "git",
+        &["-C", &wt.display().to_string(), "rev-parse", "HEAD"],
+        None,
+    )
+    .unwrap_or_default();
+    if head.len() < 7 || !actual.trim().starts_with(head) {
+        return Ok(Verdict::Keep("commits after its report".into()));
+    }
+    let quiet = fs::metadata(&report_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age >= COOK_QUIET);
+    if !quiet {
+        return Ok(Verdict::Keep("reported less than 10 minutes ago".into()));
+    }
+    let Some(block) = meta.block.as_ref() else {
+        return Ok(Verdict::Keep("no pane".into()));
+    };
+    if rex
+        .screen_tail(block, 40)?
+        .is_some_and(|t| asks_question(&t))
+    {
+        return Ok(Verdict::Keep("it asked you something".into()));
+    }
+    Ok(Verdict::Close("finished and quiet"))
+}
+
+/// Whether a pane may close.
 pub fn judge(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<Verdict> {
-    if meta.role != Role::Inspector {
-        return Ok(Verdict::Keep("not an inspection".into()));
+    if !matches!(meta.role, Role::Inspector | Role::Cook) {
+        return Ok(Verdict::Keep("not an inspection or a cook".into()));
     }
     if meta.block.is_none() || meta.extra_str("closed_at").is_some() {
         return Ok(Verdict::Keep("no pane".into()));
@@ -32,6 +131,9 @@ pub fn judge(home: &Home, rex: &impl Rex, meta: &TaskMeta) -> Result<Verdict> {
     let state = state_of(home, meta, rex)?;
     if state != TaskState::Done {
         return Ok(Verdict::Keep(format!("it is {state}")));
+    }
+    if meta.role == Role::Cook {
+        return cook_verdict(home, rex, meta);
     }
     let saved = fs::read_to_string(output_path(home, meta)).is_ok_and(|t| !t.trim().is_empty());
     if !saved {
@@ -57,9 +159,9 @@ pub fn run(confirm: bool) -> Result<()> {
     let rex = RexCli::from_env();
     let (tasks, _) = home.open_tasks()?;
     let mut closed = 0_u32;
-    let live = tasks
-        .iter()
-        .filter(|m| m.role == Role::Inspector && m.extra_str("closed_at").is_none());
+    let live = tasks.iter().filter(|m| {
+        matches!(m.role, Role::Inspector | Role::Cook) && m.extra_str("closed_at").is_none()
+    });
     for meta in live {
         let verdict = judge(&home, &rex, meta)?;
         let Verdict::Close(why) = verdict else {
@@ -80,6 +182,12 @@ pub fn run(confirm: bool) -> Result<()> {
         if !matches!(judge(&home, &rex, &fresh)?, Verdict::Close(_)) {
             continue;
         }
+        if fresh.role == Role::Cook
+            && let Some(tail) = rex.screen_tail(block, 200)?
+        {
+            let path = home.task_dir(&fresh.id).join("last-screen.txt");
+            fs::write(&path, tail).with_context(|| format!("saving {}", path.display()))?;
+        }
         let was_open = rex.close_block(block)?;
         let mut fresh = fresh;
         fresh.extra.insert("closed_at".into(), now_utc().into());
@@ -90,17 +198,71 @@ pub fn run(confirm: bool) -> Result<()> {
         }
     }
     if confirm && closed > 0 {
-        say(&format!("Closed {closed} finished inspection pane(s)"));
+        say(&format!(
+            "Closed {closed} finished pane(s); kitchn reopen <id> brings a cook back"
+        ));
     } else if !confirm {
         println!("rerun with --confirm to close");
     }
     Ok(())
 }
 
+/// `kitchn reopen`: a closed cook's conversation in a new tab, resumed in
+/// its worktree (`claude --continue`, `codex resume --last`).
+pub fn reopen(id: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let mut meta = home.load(&id.parse()?)?;
+    if meta.role != Role::Cook {
+        anyhow::bail!(
+            "{id} is a {}; only a cook's conversation can be reopened",
+            meta.role
+        );
+    }
+    if let Some(block) = meta.block.as_ref()
+        && rex.pane_exists(block)?
+    {
+        rex.focus(block)?;
+        println!("{id} is still open; brought its tab to the front");
+        return Ok(());
+    }
+    let wt = meta
+        .worktree
+        .clone()
+        .filter(|w| w.is_dir())
+        .with_context(|| format!("{id} has no worktree"))?;
+    let resume: Vec<String> = match meta.agent {
+        Agent::Claude => vec!["--continue".into()],
+        Agent::Codex => vec!["resume".into(), "--last".into()],
+    };
+    let name = meta
+        .root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("kitchn")
+        .to_owned();
+    let title = meta
+        .issue
+        .map_or_else(|| format!("cook {id}"), |n| format!("cook #{n}"));
+    let pane = rex.open(&Launch {
+        title,
+        cwd: wt.clone(),
+        env: tab_env(&home, id, &wt),
+        command: tab_command(&agent_bin(meta.agent)?, &resume),
+        place: repo_place(&rex, &name)?,
+    })?;
+    meta.window = Some(pane.window);
+    meta.block = Some(pane.block.clone());
+    meta.extra.remove("closed_at");
+    home.save(&meta)?;
+    println!("{id}\t{}", pane.block);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kitchn_core::{Agent, ProgramStatus, TaskId};
+    use kitchn_core::{ProgramStatus, TaskId};
     use std::path::PathBuf;
 
     struct Gone;
@@ -199,5 +361,49 @@ mod tests {
         let mut m = meta("r-i1-inspect-1", Role::Inspector);
         m.extra.insert("closed_at".into(), "x".into());
         assert!(matches!(judge(&home, &Gone, &m), Ok(Verdict::Keep(_))));
+    }
+
+    #[test]
+    fn report_head_reads_the_first_word() {
+        assert_eq!(
+            report_head("Outcome: done\nHead: f3571a6d (see git log)\n"),
+            Some("f3571a6d")
+        );
+        assert_eq!(report_head("Outcome: done\n"), None);
+        assert_eq!(report_head("Head:\n"), None);
+    }
+
+    #[test]
+    fn asks_question_reads_claudes_last_message() {
+        let screen = "⏺ Bash(cat > .kr-report.md <<'EOF'\n  ⎿  (No output)\n\n⏺ I fixed it.\n\n  Should I push the fix to PR #113?\n\n✻ Crunched for 1m 48s\nnext:\n  1: Push\n  0: dismiss\n─────\n❯ yes push\n─────\n  Est. usage: $1.88\n  auto mode on\n  a\n  b\n  c\n  d\n  e\n  f\n  g\n";
+        assert!(asks_question(screen));
+        let earlier = "⏺ Should I start?\n\n❯ yes\n\n⏺ Read(src/main.rs)\n\n⏺ Done: all checks pass.\n\n✻ Baked for 2m\n";
+        assert!(!asks_question(earlier), "only the last message counts");
+    }
+
+    #[test]
+    fn asks_question_looks_at_the_last_lines() {
+        assert!(asks_question(
+            "Done.\nShould I push the fix to PR #113?\n\n> \n"
+        ));
+        assert!(!asks_question("All checks pass.\n"));
+        assert!(!asks_question(""));
+        let old = format!("Why?\n{}", "line\n".repeat(20));
+        assert!(
+            !asks_question(&old),
+            "a question far up the screen is history"
+        );
+    }
+
+    #[test]
+    fn cook_without_report_head_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cook = meta("r-i1", Role::Cook);
+        finished(&home, &cook, "Outcome: done\n");
+        assert!(matches!(
+            cook_verdict(&home, &Gone, &cook),
+            Ok(Verdict::Keep(_))
+        ));
     }
 }

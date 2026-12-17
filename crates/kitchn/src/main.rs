@@ -55,7 +55,8 @@ enum Command {
         /// The task to inspect.
         subject: String,
     },
-    /// Close finished inspection panes whose result reached its reader.
+    /// Close finished panes: inspections with a saved result, and cooks that
+    /// finished, went quiet and asked nothing.
     Tidy {
         /// Close them; without this, only show what would close.
         #[arg(long)]
@@ -70,6 +71,11 @@ enum Command {
         /// The tasks.
         #[arg(required = true)]
         ids: Vec<String>,
+    },
+    /// Bring a closed cook's conversation back in a new tab.
+    Reopen {
+        /// The cook's task id.
+        id: String,
     },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
@@ -118,6 +124,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Board => board::run(),
         Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Tidy { confirm } => tidy::run(confirm),
+        Command::Reopen { id } => tidy::reopen(&id),
         Command::Inspect {
             agent,
             model,

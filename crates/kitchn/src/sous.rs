@@ -209,28 +209,44 @@ fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta)
     if alive(rex, meta.board_block.as_ref()) {
         return Ok(());
     }
-    // Split a pane only once a window has sized it, or the board's share is
-    // ignored and the split comes out even.
-    if !rex.wait_laid_out(&block, std::time::Duration::from_secs(15))? {
-        eprintln!(
-            "kitchn: the sous-chef's pane is not laid out yet; its board may not get its share"
-        );
-    }
-    let pane = rex.open(&Launch {
+    let share = kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90));
+    let wait = std::time::Duration::from_secs(15);
+    // Split a pane only once a window has sized it.
+    rex.wait_laid_out(&block, wait)?;
+    let launch = Launch {
         title: format!("board · {}", sous.name),
         cwd: meta.root.clone(),
         env: tab_env(home, &format!("{}-board", sous.name), &meta.root),
         command: tab_command(&kitchn_exe(), &["board".into(), sous.name.clone()]),
         place: Place::Split {
-            anchor: block,
+            anchor: block.clone(),
             window,
             direction: SplitDirection::Above,
             // Rex gives the new pane (the board) this share.
-            ratio: kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90)),
+            ratio: share,
         },
-    })?;
+    };
+    let mut pane = rex.open(&launch)?;
+    // Rex sometimes splits a freshly made pane evenly whatever the share
+    // asked; then the board is added again once, which takes.
+    if let (Some(board), Some(agent)) = (
+        rex.wait_laid_out(&pane.block, wait)?,
+        rex.wait_laid_out(&block, wait)?,
+    ) && !share_holds(board, agent, share)
+    {
+        rex.close_block(&pane.block)?;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        pane = rex.open(&launch)?;
+    }
     meta.board_block = Some(pane.block);
     sous.save(meta)
+}
+
+/// Whether a board of `board` rows over an agent of `agent` rows is within
+/// ten points of `share` percent.
+fn share_holds(board: u16, agent: u16, share: u8) -> bool {
+    let total = u32::from(board) + u32::from(agent);
+    total == 0 || (u32::from(board) * 100 / total).abs_diff(u32::from(share)) <= 10
 }
 
 /// Starts or reopens the project's sous-chef; `first` rides in its first
@@ -393,6 +409,14 @@ pub fn list() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_even_split_misses_an_eighty_share() {
+        assert!(share_holds(58, 12, 80));
+        assert!(!share_holds(35, 35, 80));
+        assert!(share_holds(35, 35, 50));
+        assert!(share_holds(0, 0, 80));
+    }
 
     #[test]
     fn starts_are_limited_in_the_window() {

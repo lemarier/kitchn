@@ -153,6 +153,9 @@ pub fn claude_settings(kitchn: &str) -> String {
     serde_json::json!({
         "promptSuggestionEnabled": false,
         "awaySummaryEnabled": false,
+        // The next-steps plugin draws a "next:" list and asks the model for it
+        // after every turn: tokens spent on a list nobody reads in a tab.
+        "enabledPlugins": { "next-steps@claude-community": false },
         "hooks": { "PreToolUse": hook("pre"), "PostToolUse": hook("post") }
     })
     .to_string()

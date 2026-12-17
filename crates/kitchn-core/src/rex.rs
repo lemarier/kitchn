@@ -73,31 +73,40 @@ struct PaneSize {
     desired: Vec<serde_json::Value>,
 }
 
-/// Whether `size` (from `block call size`) is of a pane a window has laid
-/// out. A pane Rex just made keeps a default size until then.
-fn laid_out(size: &str) -> bool {
-    serde_json::from_str::<PaneSize>(size).is_ok_and(|s| s.rows > 0 && !s.desired.is_empty())
+/// The rows of a pane a window has laid out, from `block call size`; `None`
+/// while it keeps the default size Rex gives a new pane.
+fn laid_out_rows(size: &str) -> Option<u16> {
+    serde_json::from_str::<PaneSize>(size)
+        .ok()
+        .filter(|s| s.rows > 0 && !s.desired.is_empty())
+        .map(|s| s.rows)
 }
 
 impl RexCli {
     /// Waits, up to `limit`, for a window to lay `block` out, so a split of
     /// it gets the share asked for (a split of a pane not laid out yet comes
-    /// out even). False when no window did in time (the Rex app is closed).
+    /// out even). Its rows, or `None` when no window did in time (the Rex app
+    /// is closed).
     ///
     /// # Errors
     /// [`Error::Rex`] when `rex` cannot run.
-    pub fn wait_laid_out(&self, block: &BlockId, limit: std::time::Duration) -> Result<bool> {
+    pub fn wait_laid_out(
+        &self,
+        block: &BlockId,
+        limit: std::time::Duration,
+    ) -> Result<Option<u16>> {
         let b = block.as_str();
         let start = std::time::Instant::now();
         loop {
-            if self
+            if let Some(rows) = self
                 .run(&["block", "call", "-s", b, "-b", b, "size"])?
-                .is_some_and(|s| laid_out(&s))
+                .as_deref()
+                .and_then(laid_out_rows)
             {
-                return Ok(true);
+                return Ok(Some(rows));
             }
             if start.elapsed() >= limit {
-                return Ok(false);
+                return Ok(None);
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
@@ -418,10 +427,13 @@ mod tests {
     fn a_pane_is_laid_out_once_a_window_sized_it() {
         let placed =
             r#"{"columns":177,"rows":12,"desired":[{"client_id":"c","columns":177,"rows":12}]}"#;
-        assert!(laid_out(placed));
-        assert!(!laid_out(r#"{"columns":80,"rows":24,"desired":[]}"#));
-        assert!(!laid_out(r#"{"columns":80,"rows":24}"#));
-        assert!(!laid_out("not json"));
+        assert_eq!(laid_out_rows(placed), Some(12));
+        assert_eq!(
+            laid_out_rows(r#"{"columns":80,"rows":24,"desired":[]}"#),
+            None
+        );
+        assert_eq!(laid_out_rows(r#"{"columns":80,"rows":24}"#), None);
+        assert_eq!(laid_out_rows("not json"), None);
     }
 
     #[test]

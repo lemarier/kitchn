@@ -322,7 +322,10 @@ fn fetch_issue(repo: &Repo, number: u64) -> Result<IssueView> {
 /// is not there, and tells the palette.
 fn after_start(repo: &Repo, args: &CookArgs<'_>, agent: Agent, stack: Option<&StackInfo>) {
     let root = repo.root.display().to_string();
-    spawn_detached(Path::new(&kitchn_exe()), &["next", "-C", &root, "--json"]);
+    // The Cook picker's list reads GitHub's issues.
+    if let crate::code_host::CodeHost::GitHub { .. } = repo.host {
+        spawn_detached(Path::new(&kitchn_exe()), &["next", "-C", &root, "--json"]);
+    }
     spawn_detached(Path::new(&kitchn_exe()), &["souschef", "-C", &root]);
     let stacked = stack.map_or_else(String::new, |s| format!(", stacked on #{}", s.issue));
     let tab = args.order.tab();

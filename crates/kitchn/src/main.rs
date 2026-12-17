@@ -6,6 +6,7 @@ mod ask;
 mod board;
 mod board_detail;
 mod board_questions;
+mod boot;
 mod briefs;
 mod ci;
 mod code_host;
@@ -45,7 +46,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start a cook for one issue: a worktree on a new branch, and the agent
+    /// Start kitchn on this repository: where it is hosted, the watcher, and
+    /// its sous-chef with the board in Rex (again: reopens them).
+    Boot {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// Start a cook for an issue or a written task: a worktree on a new branch, and the agent
     /// in a tab with its brief.
     Cook {
         /// A folder inside the repository.
@@ -437,6 +445,7 @@ fn run(cli: Cli) -> Result<()> {
             agent,
             model,
         }),
+        Command::Boot { dir } => boot::run_boot(&dir),
         Command::Cook {
             dir,
             agent,

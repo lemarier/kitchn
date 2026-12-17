@@ -29,6 +29,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     ),
     ("cook.md", include_str!("../templates/cook.md")),
     ("inspect.md", include_str!("../templates/inspect.md")),
+    ("sous.md", include_str!("../templates/sous.md")),
 ];
 
 /// The brief templates, parsed once.
@@ -132,6 +133,27 @@ pub struct InspectBrief {
     pub standards: Vec<String>,
     /// The result under inspection (untrusted).
     pub artifact: String,
+}
+
+/// What a sous-chef's brief says.
+#[derive(Debug, Clone, Serialize)]
+pub struct SousBrief {
+    /// `owner/name`.
+    pub slug: String,
+    /// The project's name (its checkout's folder).
+    pub name: String,
+    /// The main checkout.
+    pub root: String,
+    /// Its journal file.
+    pub journal: String,
+    /// The `kitchn` program, by absolute path.
+    pub kitchn: String,
+    /// The sous-chef role card.
+    pub role_card: String,
+    /// Where the standards are.
+    pub standards_dir: String,
+    /// Which standards to read.
+    pub standards: Vec<String>,
 }
 
 #[cfg(test)]
@@ -240,6 +262,35 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("Check its claims against the code in this checkout."));
         assert!(text.contains("- Read only."));
+    }
+
+    #[test]
+    fn sous_brief_names_its_project_and_tools() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let text = b
+            .render(
+                "sous.md",
+                &SousBrief {
+                    slug: "o/eu".into(),
+                    name: "eu".into(),
+                    root: "/r/eu".into(),
+                    journal: "/k/sous/eu/journal.md".into(),
+                    kitchn: "/bin/kitchn".into(),
+                    role_card: "# Coordinator".into(),
+                    standards_dir: "/s".into(),
+                    standards: vec!["planning.md".into()],
+                },
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "# Sous-chef brief: o/eu",
+            "/bin/kitchn board eu",
+            "/bin/kitchn answer <task>",
+            "/s/planning.md",
+            "Never: edit files",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
     }
 
     #[test]

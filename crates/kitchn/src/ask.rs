@@ -2,12 +2,9 @@
 //! repository's sous-chef, so the owner manages one tab per project (and the
 //! board's Questions tab) instead of every worker's terminal.
 
-use std::process::Command;
-
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, RexCli, TaskId, TaskMeta, answer, ask};
 
-use crate::launch::legacy_kr;
 use crate::util::now_utc;
 
 /// One line: Rex types text as keys, and a newline would send it early.
@@ -23,18 +20,7 @@ pub fn label(meta: &TaskMeta) -> String {
 
 /// Types a line into the repository's sous-chef (reopening it if closed).
 fn tell_sous(meta: &TaskMeta, text: &str) -> Result<()> {
-    let root = meta.root.display().to_string();
-    let out = Command::new(legacy_kr())
-        .args(["sous", "tell", "-C", &root, text])
-        .output()
-        .context("running kr sous tell")?;
-    if !out.status.success() {
-        bail!(
-            "the sous-chef did not get it: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
+    crate::sous::tell(&meta.root, text).context("the sous-chef did not get it")
 }
 
 /// `kitchn ask`: records the question, marks the task as waiting, and hands

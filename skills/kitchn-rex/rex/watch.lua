@@ -21,6 +21,8 @@ local ENV = {
   PATH = HOME .. "/.local/bin:/opt/homebrew/bin:" .. HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS" .. ":"
     .. (os.getenv("PATH") or "/usr/bin:/bin"),
   REX_BLOCK = false,
+  -- The home this watcher serves (kitchn watch passes its own); default ~/.kitchn-rex.
+  KR_HOME = os.getenv("KR_HOME") or false,
 }
 local SWEEP = 30
 
@@ -28,7 +30,8 @@ local known = {}  -- task id -> last state seen
 local blocks = {} -- block id -> task id
 
 local function status(ids)
-  local argv = { KR, "status", "--json" }
+  -- kitchn status gives the same JSON as kr's, several times faster.
+  local argv = { installed(KITCHN) and KITCHN or KR, "status", "--json" }
   for _, id in ipairs(ids or {}) do argv[#argv + 1] = id end
   local r = rex.exec(argv, { env = ENV, timeout = 30 })
   if not r or not r.ok then
@@ -99,7 +102,7 @@ end
 local function flush()
   for root, lines in pairs(pending) do
     if #lines > 0 then
-      kr_detached({ "sous", "tell", "-C", root, "kitchn events: " .. table.concat(lines, "; ") })
+      kitchn_detached({ "sous", "tell", "-C", root, "kitchn events: " .. table.concat(lines, "; ") }, true)
     end
   end
   pending = {}

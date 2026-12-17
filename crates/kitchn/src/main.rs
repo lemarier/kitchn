@@ -7,9 +7,11 @@ mod inspect;
 mod launch;
 mod ops;
 mod repo;
+mod sous;
 mod status;
 mod tidy;
 mod util;
+mod watch;
 
 use std::process::ExitCode;
 
@@ -97,6 +99,24 @@ enum Command {
         /// The answer.
         text: String,
     },
+    /// The project's sous-chef: start or reopen it (default), say something to
+    /// it, turn it on or off, or list every project's.
+    Sous {
+        #[command(subcommand)]
+        action: Option<SousAction>,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".", global = true)]
+        dir: std::path::PathBuf,
+        /// Start it even after 3 starts in 10 minutes.
+        #[arg(long, global = true)]
+        force: bool,
+    },
+    /// Run kitchn's Rex watcher (events, hand-backs, tidy, disk).
+    Watch {
+        /// Start it in its own tab instead of this terminal.
+        #[arg(long)]
+        tab: bool,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -141,10 +161,35 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum SousAction {
+    /// Start or reopen it, with its board.
+    Ensure,
+    /// Type a line into it (a closed one is reopened with the line).
+    Tell {
+        /// The line.
+        text: String,
+    },
+    /// Turn it on again.
+    On,
+    /// Turn it off and close its tab.
+    Off,
+    /// Every project's sous-chef, as JSON.
+    List,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board { project } => board::run(project),
+        Command::Watch { tab } => watch::run(tab),
+        Command::Sous { action, dir, force } => match action.unwrap_or(SousAction::Ensure) {
+            SousAction::Ensure => sous::ensure(&dir, None, force).map(drop),
+            SousAction::Tell { text } => sous::tell(&dir, &text),
+            SousAction::On => sous::switch(&dir, true),
+            SousAction::Off => sous::switch(&dir, false),
+            SousAction::List => sous::list(),
+        },
         Command::Ask { task, text } => ask::run_ask(task.as_deref(), &text),
         Command::Answer { by, id, text } => ask::run_answer(&id, &text, &by),
         Command::Protect { off, ids } => ops::protect(off, &ids),

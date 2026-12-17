@@ -403,13 +403,54 @@ struct App {
     /// The search, and whether it is being typed.
     query: String,
     searching: bool,
-    /// The Setup tab's form, made when first shown.
+    /// The Setup tab's form, and the one being made (it asks gh for the
+    /// accounts, which takes a moment, so it is made off the UI thread).
     setup: Option<crate::setup_tui::Form>,
+    setup_rx: Option<mpsc::Receiver<crate::setup_tui::Form>>,
     /// The task opened with Enter on the Tasks tab.
-    detail: Option<crate::board_detail::Detail>,
+    detail: Option<DetailPane>,
+}
+
+/// The detail view: being read (off the UI thread), or read.
+enum DetailPane {
+    Loading {
+        label: String,
+        rx: mpsc::Receiver<std::result::Result<crate::board_detail::Detail, String>>,
+    },
+    Ready(Box<crate::board_detail::Detail>),
+}
+
+/// Makes the Setup tab's form off the UI thread.
+fn load_setup(project: Option<String>) -> mpsc::Receiver<crate::setup_tui::Form> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(setup_form(project.as_deref()));
+    });
+    rx
 }
 
 impl App {
+    fn new(project: Option<String>) -> Self {
+        Self {
+            snap: None,
+            at: None,
+            table: TableState::default(),
+            questions: TableState::default(),
+            view: View::Tasks,
+            input: None,
+            message: String::new(),
+            title: project.clone().unwrap_or_else(|| ALL_PROJECTS.into()),
+            project: project.clone(),
+            filter: Filter::Cooking,
+            query: String::new(),
+            searching: false,
+            setup: None,
+            // Ready before the Setup tab is first shown.
+            setup_rx: Some(load_setup(project)),
+            detail: None,
+        }
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
         let [head, body, foot] = Layout::vertical([
             Constraint::Length(3),
@@ -478,16 +519,26 @@ impl App {
         );
 
         match self.view {
-            View::Tasks if self.detail.is_some() => {
-                if let Some(d) = &self.detail {
-                    d.draw(frame, body);
-                }
-            }
+            View::Tasks if self.detail.is_some() => match &self.detail {
+                Some(DetailPane::Ready(d)) => d.draw(frame, body),
+                Some(DetailPane::Loading { label, .. }) => frame.render_widget(
+                    Paragraph::new(format!("reading {label}…"))
+                        .dim()
+                        .block(Block::bordered().title(format!(" {label} "))),
+                    body,
+                ),
+                None => {}
+            },
             View::Tasks => self.draw_tasks(frame, body),
             View::Questions => self.draw_questions(frame, body),
             View::Setup => {
                 if let Some(form) = &self.setup {
                     form.draw_in(frame, body);
+                } else {
+                    frame.render_widget(
+                        Paragraph::new("reading settings and GitHub accounts…").dim(),
+                        body,
+                    );
                 }
                 return;
             }
@@ -739,31 +790,22 @@ fn spawn_reader(
 fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
-    let title = project.clone().unwrap_or_else(|| ALL_PROJECTS.into());
-    let project_name = project.clone();
+    let mut app = App::new(project.clone());
     spawn_reader(refresh_rx, tx, project)?;
-    let mut app = App {
-        snap: None,
-        at: None,
-        table: TableState::default(),
-        questions: TableState::default(),
-        view: View::Tasks,
-        input: None,
-        message: String::new(),
-        title,
-        project: project_name,
-        filter: Filter::Cooking,
-        query: String::new(),
-        searching: false,
-        setup: None,
-        detail: None,
-    };
     loop {
         while let Ok(snap) = rx.try_recv() {
             app.take(snap);
         }
+        app.receive();
         terminal.draw(|f| app.draw(f))?;
-        if !event::poll(Duration::from_millis(250))? {
+        // Poll faster while something loads, so it shows the moment it is read.
+        let tick =
+            if app.setup_rx.is_some() || matches!(app.detail, Some(DetailPane::Loading { .. })) {
+                50
+            } else {
+                250
+            };
+        if !event::poll(Duration::from_millis(tick))? {
             continue;
         }
         let Event::Key(key) = event::read()? else {
@@ -783,8 +825,8 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             } else {
                 app.view.previous()
             };
-            if app.view == View::Setup && app.setup.is_none() {
-                app.setup = Some(setup_form(app.project.as_deref()));
+            if app.view == View::Setup && app.setup.is_none() && app.setup_rx.is_none() {
+                app.setup_rx = Some(load_setup(app.project.clone()));
             }
             continue;
         }
@@ -869,7 +911,27 @@ impl App {
         false
     }
 
-    /// Reads the selected task's details and shows them.
+    /// Takes what finished loading.
+    fn receive(&mut self) {
+        if let Some(form) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.setup = Some(form);
+            self.setup_rx = None;
+        }
+        if let Some(DetailPane::Loading { rx, .. }) = &self.detail {
+            match rx.try_recv() {
+                Ok(Ok(d)) => self.detail = Some(DetailPane::Ready(Box::new(d))),
+                Ok(Err(e)) => {
+                    self.detail = None;
+                    self.message = e;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.detail = None,
+            }
+        }
+    }
+
+    /// Shows the selected task's details: at once as "reading…", filled in
+    /// when read.
     fn open_detail(&mut self) {
         let Some(snap) = &self.snap else { return };
         let Some(row) = self.table.selected().and_then(|i| {
@@ -880,22 +942,24 @@ impl App {
         }) else {
             return;
         };
-        let loaded = Home::from_env()
-            .map_err(anyhow::Error::from)
-            .and_then(|home| {
-                let meta = home.load(&row.id.parse()?)?;
-                Ok(crate::board_detail::Detail::read(
-                    &home,
-                    &RexCli::from_env(),
-                    meta,
-                    row.state.clone(),
-                    row.inspection.clone(),
-                ))
-            });
-        match loaded {
-            Ok(d) => self.detail = Some(d),
-            Err(e) => self.message = format!("can't read {}: {e}", row.id),
-        }
+        let label = row.what.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let loaded = Home::from_env()
+                .map_err(anyhow::Error::from)
+                .and_then(|home| {
+                    let meta = home.load(&row.id.parse()?)?;
+                    Ok(crate::board_detail::Detail::read(
+                        &home,
+                        &RexCli::from_env(),
+                        meta,
+                        row.state.clone(),
+                        row.inspection.clone(),
+                    ))
+                });
+            let _ = tx.send(loaded.map_err(|e| format!("can't read {}: {e}", row.id)));
+        });
+        self.detail = Some(DetailPane::Loading { label, rx });
     }
 
     /// A fresh snapshot, keeping the selections in range.
@@ -941,7 +1005,8 @@ impl App {
         match form.key(key) {
             Outcome::Continue => {}
             Outcome::Cancel => {
-                self.setup = Some(setup_form(self.project.as_deref()));
+                self.setup = None;
+                self.setup_rx = Some(load_setup(self.project.clone()));
                 self.message = "changes discarded".into();
             }
             Outcome::Save => {

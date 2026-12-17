@@ -90,6 +90,9 @@ enum Command {
     Reopen {
         /// The cook's task id.
         id: String,
+        /// The first message the reopened cook gets.
+        #[arg(long)]
+        say: Option<String>,
     },
     /// Ask the repository's sous-chef a question (from a worker's tab), then
     /// stop: the answer is typed into the tab.
@@ -344,7 +347,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Answer { by, id, text } => ask::run_answer(&id, &text, &by),
         Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Tidy { confirm } => tidy::run(confirm),
-        Command::Reopen { id } => tidy::reopen(&id),
+        Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
         Command::Inspect {
             agent,
             model,

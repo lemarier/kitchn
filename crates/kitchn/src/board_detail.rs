@@ -96,6 +96,44 @@ pub fn stage(state: &TaskState, inspection: &str, fix_round: u32, pr: Option<u64
     }
 }
 
+/// How long ago `start` was, both ISO UTC times ("12m", "1h 05m"); "?" if
+/// either cannot be read.
+fn since(start: &str, now: &str) -> String {
+    let secs = |t: &str| -> Option<i64> {
+        let (date, time) = t.trim_end_matches('Z').split_once('T')?;
+        let d: Vec<i64> = date
+            .split('-')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let h: Vec<i64> = time
+            .split(':')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let (&[y, mo, da], &[hh, mm, ss]) = (d.as_slice(), h.as_slice()) else {
+            return None;
+        };
+        // Days since the epoch (proleptic Gregorian), for differences only.
+        let (y, mo) = if mo <= 2 { (y - 1, mo + 12) } else { (y, mo) };
+        let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * (mo - 3) + 2) / 5 + da;
+        Some(((days * 24 + hh) * 60 + mm) * 60 + ss)
+    };
+    match (secs(start), secs(now)) {
+        (Some(a), Some(b)) if b >= a => {
+            let m = (b - a) / 60;
+            if m >= 60 {
+                format!("{}h {:02}m", m / 60, m % 60)
+            } else if m > 0 {
+                format!("{m}m")
+            } else {
+                format!("{}s", b - a)
+            }
+        }
+        _ => "?".into(),
+    }
+}
+
 /// Everything the detail view shows, read when it opens.
 pub struct Detail {
     pub meta: TaskMeta,
@@ -107,8 +145,12 @@ pub struct Detail {
     pub questions: Vec<Question>,
     pub feed: Vec<Activity>,
     pub screen: Vec<String>,
-    /// What it launched, now.
-    pub procs: Vec<crate::procs::Proc>,
+    /// Commands the agent launched that have not ended (from its hooks).
+    pub runs: Vec<crate::hook::OpenRun>,
+    /// Whether its tab logs commands (tabs opened before the hooks do not).
+    pub hooked: bool,
+    /// Its processes using CPU now (the agent itself left out).
+    pub busy: Vec<crate::procs::Proc>,
 }
 
 impl Detail {
@@ -141,9 +183,15 @@ impl Detail {
             .and_then(|b| rex.screen_tail(b, 14).ok().flatten())
             .map(|t| t.lines().map(str::to_owned).collect())
             .unwrap_or_default();
-        let procs = crate::procs::of_task(&meta).unwrap_or_default();
+        let busy = crate::procs::of_task(&meta)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.is_agent() && p.cpu >= 5.0)
+            .collect();
         Self {
-            procs,
+            runs: crate::hook::task_runs(home, &meta.id),
+            hooked: home.task_dir(&meta.id).join("runs.jsonl").exists(),
+            busy,
             questions: questions(home, &meta.id)
                 .into_iter()
                 .rev()
@@ -261,41 +309,59 @@ impl Detail {
             .collect()
     }
 
-    /// Its processes: work first (long ones in red), then the agent and shells.
-    fn proc_lines(&self) -> Vec<Line<'static>> {
-        if self.procs.is_empty() {
-            return vec![Line::from("nothing running").dim()];
-        }
-        let mut sorted: Vec<&crate::procs::Proc> = self.procs.iter().collect();
-        // Busiest first: what eats the machine is what you want to see.
-        sorted.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.secs.cmp(&a.secs)));
-        sorted
+    /// What it is running: the commands its hooks logged, then the
+    /// processes busy now.
+    fn run_lines(&self) -> Vec<Line<'static>> {
+        let now = crate::util::now_utc();
+        let mut lines: Vec<Line<'static>> = self
+            .runs
             .iter()
-            .map(|p| {
-                let long = !p.is_agent() && p.secs > 30 * 60 && p.cpu > 20.0;
-                let time = Span::styled(
-                    format!("{:>8} ", p.running_for()),
-                    if long {
-                        Style::new().fg(Color::Red).bold()
-                    } else {
-                        Style::new().dim()
-                    },
-                );
-                let cpu = Span::styled(format!("{:>5.0}% ", p.cpu), Style::new().dim());
-                let name: String = p.command.chars().take(70).collect();
-                let name = if p.cpu < 1.0 {
-                    Span::from(name).dim()
+            .rev()
+            .map(|r| {
+                let what = if r.description.is_empty() {
+                    r.command.clone()
                 } else {
-                    Span::from(name)
+                    r.description.clone()
                 };
-                Line::from(vec![
-                    Span::from(format!("{:>6} ", p.pid)).dim(),
-                    time,
-                    cpu,
-                    name,
-                ])
+                let what: String = what
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(80)
+                    .collect();
+                let since = Span::styled(
+                    format!("{:>8} ", since(&r.started_at, &now)),
+                    Style::new().dim(),
+                );
+                let tag = if r.background {
+                    Span::from("bg ").fg(Color::Blue)
+                } else {
+                    Span::from("   ")
+                };
+                Line::from(vec![since, tag, Span::from(what)])
             })
-            .collect()
+            .collect();
+        if !self.hooked {
+            lines.push(Line::from("its tab predates kitchn's hooks: busy processes only").dim());
+        } else if lines.is_empty() {
+            lines.push(Line::from("no command running").dim());
+        }
+        if !self.busy.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from("busy now").bold());
+            let mut busy: Vec<&crate::procs::Proc> = self.busy.iter().collect();
+            busy.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+            lines.extend(busy.iter().map(|p| {
+                Line::from(vec![
+                    Span::styled(format!("{:>8} ", p.running_for()), Style::new().dim()),
+                    Span::styled(format!("{:>4.0}% ", p.cpu), Style::new().fg(Color::Yellow)),
+                    Span::from(format!("{} ", p.program())),
+                    Span::from(format!("pid {}", p.pid)).dim(),
+                ])
+            }));
+        }
+        lines
     }
 
     /// Draws the view in `area`.
@@ -331,8 +397,7 @@ impl Detail {
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
                 .areas(bottom);
         frame.render_widget(
-            Paragraph::new(self.proc_lines())
-                .block(Block::bordered().title(" running (what it launched) ")),
+            Paragraph::new(self.run_lines()).block(Block::bordered().title(" running ")),
             procs_area,
         );
         frame.render_widget(
@@ -345,6 +410,18 @@ impl Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn since_reads_iso_times() {
+        assert_eq!(
+            since("2026-12-17T10:00:00Z", "2026-12-17T11:05:30Z"),
+            "1h 05m"
+        );
+        assert_eq!(since("2026-12-31T23:59:00Z", "2027-01-01T00:11:00Z"), "12m");
+        assert_eq!(since("2026-12-17T10:00:00Z", "2026-12-17T10:00:40Z"), "40s");
+        assert_eq!(since("garbage", "2026-12-17T10:00:00Z"), "?");
+        assert_eq!(since("2026-12-17T11:00:00Z", "2026-12-17T10:00:00Z"), "?");
+    }
 
     #[test]
     fn stages_follow_the_cooks_life() {

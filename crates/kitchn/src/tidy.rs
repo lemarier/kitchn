@@ -11,6 +11,7 @@
 //! worktree stays, and `kitchn reopen` brings the conversation back.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use std::time::{Duration, SystemTime};
 
@@ -215,7 +216,59 @@ pub fn run(confirm: bool) -> Result<()> {
 
 /// `kitchn reopen`: a closed cook's conversation in a new tab, resumed in
 /// its worktree (`claude --continue`, `codex resume --last`).
-pub fn reopen(id: &str) -> Result<()> {
+/// Claude Code's folder of conversations started in `dir`.
+fn claude_sessions_dir(dir: &Path) -> Option<PathBuf> {
+    let key: String = dir
+        .to_str()?
+        .chars()
+        .map(|c| if c == '/' || c == '.' { '-' } else { c })
+        .collect();
+    Some(
+        std::env::var_os("HOME")
+            .map(PathBuf::from)?
+            .join(".claude/projects")
+            .join(key),
+    )
+}
+
+/// Whether a conversation file was a cook's: its first prompt is a cook
+/// brief or a fix-round brief (an inspector's starts otherwise).
+fn is_cook_conversation(text: &str) -> bool {
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("user"))
+        .and_then(|v| {
+            let c = v.pointer("/message/content")?;
+            c.as_str().map(str::to_owned).or_else(|| {
+                c.as_array()?
+                    .iter()
+                    .find_map(|x| x.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+            })
+        })
+        .is_some_and(|first| first.starts_with("# Cook brief") || first.starts_with("# Fix round"))
+}
+
+/// The id of the newest cook conversation in `wt` (inspectors can have run
+/// Claude in the same folder, so "the latest" is not enough).
+fn cook_session(wt: &Path) -> Option<String> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> =
+        std::fs::read_dir(claude_sessions_dir(wt)?)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+            .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files
+        .into_iter()
+        .find(|(_, p)| std::fs::read_to_string(p).is_ok_and(|t| is_cook_conversation(&t)))
+        .and_then(|(_, p)| p.file_stem()?.to_str().map(str::to_owned))
+}
+
+/// Reopens a closed cook's tab on its conversation; `say` is its first
+/// message.
+pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let mut meta = home.load(&id.parse()?)?;
@@ -238,10 +291,18 @@ pub fn reopen(id: &str) -> Result<()> {
         .clone()
         .filter(|w| w.is_dir())
         .with_context(|| format!("{id} has no worktree"))?;
-    let resume: Vec<String> = match meta.agent {
-        Agent::Claude => crate::launch::agent_args(Agent::Claude, vec!["--continue".into()]),
+    let mut resume: Vec<String> = match meta.agent {
+        Agent::Claude => cook_session(&wt)
+            .map_or_else(|| vec!["--continue".into()], |s| vec!["--resume".into(), s]),
         Agent::Codex => vec!["resume".into(), "--last".into()],
     };
+    if let Some(text) = say.filter(|t| !t.trim().is_empty()) {
+        if meta.agent == Agent::Claude {
+            resume.push("--".into());
+        }
+        resume.push(text.to_owned());
+    }
+    let resume = crate::launch::agent_args(meta.agent, resume);
     let name = meta
         .root
         .file_name()
@@ -323,6 +384,23 @@ mod tests {
         fs::write(dir.join("exit.code"), "0").unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(output_path(home, m), text).unwrap_or_else(|e| unreachable!("{e}"));
         home.save(m).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_cook_conversation_is_told_from_an_inspectors() {
+        let line = |text: &str| {
+            serde_json::json!({"type": "user", "message": {"content": text}}).to_string()
+        };
+        let first = r#"{"type":"summary"}"#;
+        assert!(is_cook_conversation(&format!(
+            "{first}\n{}",
+            line("# Cook brief: o/r #9")
+        )));
+        assert!(is_cook_conversation(&line("# Fix round 1: x #9")));
+        assert!(!is_cook_conversation(&line("# Inspector brief: r-i9")));
+        assert!(!is_cook_conversation(""));
+        let dir = claude_sessions_dir(Path::new("/Users/x/.kitchn-rex/worktrees/r/i9"));
+        assert!(dir.is_some_and(|d| d.ends_with("-Users-x--kitchn-rex-worktrees-r-i9")));
     }
 
     #[test]

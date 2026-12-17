@@ -64,7 +64,45 @@ pub struct RexCli {
     bin: PathBuf,
 }
 
+/// A pane's size, as `block call size` gives it.
+#[derive(Debug, Deserialize)]
+struct PaneSize {
+    rows: u16,
+    /// The sizes the app's windows want; empty until a window lays it out.
+    #[serde(default)]
+    desired: Vec<serde_json::Value>,
+}
+
+/// Whether `size` (from `block call size`) is of a pane a window has laid
+/// out. A pane Rex just made keeps a default size until then.
+fn laid_out(size: &str) -> bool {
+    serde_json::from_str::<PaneSize>(size).is_ok_and(|s| s.rows > 0 && !s.desired.is_empty())
+}
+
 impl RexCli {
+    /// Waits, up to `limit`, for a window to lay `block` out, so a split of
+    /// it gets the share asked for (a split of a pane not laid out yet comes
+    /// out even). False when no window did in time (the Rex app is closed).
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when `rex` cannot run.
+    pub fn wait_laid_out(&self, block: &BlockId, limit: std::time::Duration) -> Result<bool> {
+        let b = block.as_str();
+        let start = std::time::Instant::now();
+        loop {
+            if self
+                .run(&["block", "call", "-s", b, "-b", b, "size"])?
+                .is_some_and(|s| laid_out(&s))
+            {
+                return Ok(true);
+            }
+            if start.elapsed() >= limit {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
     /// `REX_BIN`, else `rex` on `PATH`, else the copy inside Rex.app.
     #[must_use]
     pub fn from_env() -> Self {
@@ -375,6 +413,16 @@ impl Rex for RexCli {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pane_is_laid_out_once_a_window_sized_it() {
+        let placed =
+            r#"{"columns":177,"rows":12,"desired":[{"client_id":"c","columns":177,"rows":12}]}"#;
+        assert!(laid_out(placed));
+        assert!(!laid_out(r#"{"columns":80,"rows":24,"desired":[]}"#));
+        assert!(!laid_out(r#"{"columns":80,"rows":24}"#));
+        assert!(!laid_out("not json"));
+    }
 
     #[test]
     fn parses_claude_and_kitchn_records() {

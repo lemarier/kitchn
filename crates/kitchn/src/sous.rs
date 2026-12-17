@@ -209,6 +209,13 @@ fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta)
     if alive(rex, meta.board_block.as_ref()) {
         return Ok(());
     }
+    // Split a pane only once a window has sized it, or the board's share is
+    // ignored and the split comes out even.
+    if !rex.wait_laid_out(&block, std::time::Duration::from_secs(15))? {
+        eprintln!(
+            "kitchn: the sous-chef's pane is not laid out yet; its board may not get its share"
+        );
+    }
     let pane = rex.open(&Launch {
         title: format!("board · {}", sous.name),
         cwd: meta.root.clone(),

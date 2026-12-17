@@ -144,6 +144,8 @@ state_of() {
       if [ -s "$final" ]; then echo "done"
       # An idle gardener with a plan is waiting for the owner's decision.
       elif [ "$role" = gardener ] && [ "$st" = idle ] && [ -s "$out" ]; then echo "blocked:owner"
+      # A cook that asked the sous-chef (kitchn ask) waits for the answer.
+      elif [ -n "$(meta "$id" question_at)" ]; then echo "blocked:question"
       else echo working; fi ;;
     *) echo working ;;
   esac
@@ -473,8 +475,13 @@ cmd_cook() {
 - You may not push, open or comment on pull requests, change issues, merge,
   delete branches, or touch other worktrees. The sous-chef does those after the
   owner approves.
-- Stay within the issue's scope. If the issue is unclear or needs a product
-  decision, stop and ask in this terminal instead of guessing.
+- Stay within the issue's scope. If the issue is unclear or needs a decision,
+  do not guess and do not ask in this terminal (nobody watches it): run
+  `kitchn ask "<one question, with the options you see>"`, then stop. The
+  repository's sous-chef answers, or asks David, and the answer is typed into
+  this terminal as "Answer from …".
+- Suggested next steps (push, pull request, follow-up issues) go in your
+  report, not in a question: the sous-chef brings them to David.
 - Run the repository's checks before you report.
 EOF
     printf '\n## Commits\n\n'; commit_rules
@@ -1432,6 +1439,18 @@ started, finished, failed or is blocked, or an inspection finished. For each:
   and follow up when the cook reports.
 - A worker failed or blocked: look at its tab (\`rex capture -s <block> -b <block>\`)
   and tell David what it needs.
+
+## Questions
+
+Workers do not ask in their own terminals; they ask you. Lines that start with
+"kitchn question from" carry one. Answer it yourself when your authority and
+the decisions in your journal cover it; otherwise ask David in this tab, one
+question at a time, with the worker's options. Then reply with
+\`kitchn answer <task> "<answer>"\`: it is typed into the worker's tab and
+recorded. David may also answer from the board (\`kitchn board\`, Questions
+tab); you then get "kitchn: David answered …": note it in your journal.
+Never answer for David what only he can decide: product choices, anything
+outward, anything that contradicts the journal.
 - Watch for two cooks changing the same files, and for work that contradicts a
   decision in your journal.
 
@@ -1449,6 +1468,7 @@ Without asking:
 - \`$KR status\`, \`next\`, \`wait\`, \`inspect\`, \`fix\`, \`deliver\`, \`disk\`, \`clean\` (preview).
 - Type a message into a worker's tab (\`rex send\`, then \`rex send-key ... enter\`),
   signed "Message from the sous-chef". Never into your own tab.
+- \`kitchn answer <task> "<answer>"\` within your authority (see Questions).
 
 Ask David first, one action per question, in plain words:
 - Starting workers: \`$KR cook\`, \`expedite\`, \`research\`, \`plan\`.

@@ -191,6 +191,10 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
         "idle" if meta.role == Role::Gardener && non_empty(&out) => {
             TaskState::Blocked("owner".into())
         }
+        // A cook that asked the sous-chef (kitchn ask) waits for the answer.
+        "idle" | "done" | "none" if meta.extra_str("question_at").is_some() => {
+            TaskState::Blocked("question".into())
+        }
         _ => TaskState::Working,
     })
 }
@@ -291,6 +295,28 @@ mod tests {
             screen: "",
         };
         assert_eq!(state_of(&home, &m, &gone).ok(), Some(TaskState::Failed));
+    }
+
+    #[test]
+    fn idle_cook_with_a_question_is_blocked_until_it_reports() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.extra
+            .insert("question_at".into(), "2026-12-17T00:00:00Z".into());
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Blocked("question".into()))
+        );
+        assert_eq!(
+            state_of(&home, &m, &agent("working")).ok(),
+            Some(TaskState::Working)
+        );
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
     }
 
     #[test]

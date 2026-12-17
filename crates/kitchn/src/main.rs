@@ -1,5 +1,6 @@
 //! `kitchn`: run kitchn's brigade of coding agents in Rex.
 
+mod ask;
 mod board;
 mod cook;
 mod inspect;
@@ -77,6 +78,25 @@ enum Command {
         /// The cook's task id.
         id: String,
     },
+    /// Ask the repository's sous-chef a question (from a worker's tab), then
+    /// stop: the answer is typed into the tab.
+    Ask {
+        /// The asking task (default: `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+        /// The question.
+        text: String,
+    },
+    /// Answer a worker's open question: typed into its tab and recorded.
+    Answer {
+        /// Who answers: sous-chef or owner (owner also tells the sous-chef).
+        #[arg(long, default_value = "sous-chef", value_parser = ["sous-chef", "owner"])]
+        by: String,
+        /// The task that asked.
+        id: String,
+        /// The answer.
+        text: String,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -122,6 +142,8 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board => board::run(),
+        Command::Ask { task, text } => ask::run_ask(task.as_deref(), &text),
+        Command::Answer { by, id, text } => ask::run_answer(&id, &text, &by),
         Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id } => tidy::reopen(&id),

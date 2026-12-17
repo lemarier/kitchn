@@ -1,4 +1,5 @@
-//! `kitchn board`: a live table of open tasks, sous-chefs and free disk.
+//! `kitchn board`: a live table of open tasks, sous-chefs and free disk, and a
+//! Questions tab where the owner answers workers' open questions.
 //!
 //! A background thread reads the tasks every few seconds (state rules ask Rex
 //! about each pane), so the screen never waits on Rex.
@@ -11,12 +12,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use kitchn_core::{Home, Rex, RexCli, Role, TaskMeta, TaskState, output_path, state_of};
+use kitchn_core::{
+    Home, Rex, RexCli, Role, TaskMeta, TaskState, open_questions, output_path, state_of,
+};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 const REFRESH: Duration = Duration::from_secs(5);
@@ -24,6 +27,7 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// One row of the board.
 #[derive(Debug, Clone)]
 struct TaskRow {
+    id: String,
     repo: String,
     what: String,
     agent: String,
@@ -42,10 +46,21 @@ struct SousRow {
     alive: bool,
 }
 
+/// An open question from a worker.
+#[derive(Debug, Clone)]
+struct QuestionRow {
+    task: String,
+    who: String,
+    n: u32,
+    asked_at: String,
+    text: String,
+}
+
 /// Everything on screen, read in one pass.
 #[derive(Debug, Clone, Default)]
 struct Snapshot {
     tasks: Vec<TaskRow>,
+    questions: Vec<QuestionRow>,
     sous: Vec<SousRow>,
     free: String,
     errors: Vec<String>,
@@ -164,6 +179,22 @@ fn snapshot(home: &Home, rex: &RexCli) -> Snapshot {
     match home.open_tasks() {
         Ok((open, bad)) => {
             snap.errors.extend(bad.iter().map(ToString::to_string));
+            snap.questions = open_questions(home, &open)
+                .into_iter()
+                .map(|q| {
+                    let who = open
+                        .iter()
+                        .find(|m| m.id == q.task)
+                        .map_or_else(|| q.task.to_string(), what);
+                    QuestionRow {
+                        task: q.task.to_string(),
+                        who,
+                        n: q.n,
+                        asked_at: q.asked_at,
+                        text: q.text,
+                    }
+                })
+                .collect();
             let cooks: Vec<_> = open
                 .iter()
                 .filter(|m| m.role == Role::Cook)
@@ -185,6 +216,7 @@ fn snapshot(home: &Home, rex: &RexCli) -> Snapshot {
                     TaskState::Failed
                 });
                 snap.tasks.push(TaskRow {
+                    id: m.id.to_string(),
                     repo: m.repo.rsplit('/').next().unwrap_or(&m.repo).to_owned(),
                     what: what(&m),
                     agent: m.agent.to_string(),
@@ -220,17 +252,28 @@ fn state_style(s: &TaskState) -> Style {
     }
 }
 
+/// Which tab of the board is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Tasks,
+    Questions,
+}
+
 struct App {
     snap: Option<Snapshot>,
     at: Option<Instant>,
     table: TableState,
+    questions: TableState,
+    view: View,
+    /// The answer being typed, when the answer line is open.
+    input: Option<String>,
     message: String,
 }
 
 impl App {
     fn draw(&mut self, frame: &mut Frame) {
         let [head, body, foot] = Layout::vertical([
-            Constraint::Length(2),
+            Constraint::Length(3),
             Constraint::Min(3),
             Constraint::Length(1),
         ])
@@ -265,11 +308,55 @@ impl App {
                 }
             }))
             .collect();
+        let tab = |name: &str, n: usize, on: bool| {
+            let label = format!(" {name} ({n}) ");
+            if on {
+                Span::from(label).reversed().bold()
+            } else {
+                Span::from(label).dim()
+            }
+        };
+        let open_q = snap.questions.len();
+        let mut q_tab = tab("Questions", open_q, self.view == View::Questions);
+        if open_q > 0 && self.view != View::Questions {
+            q_tab = q_tab.magenta().bold();
+        }
+        let tabs = Line::from(vec![
+            tab("Tasks", snap.tasks.len(), self.view == View::Tasks),
+            Span::from(" "),
+            q_tab,
+        ]);
         frame.render_widget(
-            Paragraph::new(vec![Line::from(spans), Line::from(sous)]),
+            Paragraph::new(vec![Line::from(spans), Line::from(sous), tabs]),
             head,
         );
 
+        match self.view {
+            View::Tasks => self.draw_tasks(frame, body),
+            View::Questions => self.draw_questions(frame, body),
+        }
+
+        if let Some(input) = &self.input {
+            let line = Line::from(vec![
+                Span::from("answer › ").bold(),
+                Span::from(input.clone()),
+                Span::from("▏").dim(),
+            ]);
+            frame.render_widget(Paragraph::new(line), foot);
+            return;
+        }
+        let help = if !self.message.is_empty() {
+            self.message.clone()
+        } else if self.view == View::Questions {
+            "⇥ tasks · ↑↓ select · ⏎/a answer · o open its tab · r refresh · q quit".to_owned()
+        } else {
+            "⇥ questions · ↑↓ select · ⏎ open its tab · r refresh · q quit".to_owned()
+        };
+        frame.render_widget(Paragraph::new(help).dim(), foot);
+    }
+
+    fn draw_tasks(&mut self, frame: &mut Frame, body: ratatui::layout::Rect) {
+        let Some(snap) = &self.snap else { return };
         let rows = snap.tasks.iter().map(|r| {
             let verdict = match r.inspection.split_whitespace().next() {
                 Some("sound") => Style::new().fg(Color::Green),
@@ -295,7 +382,7 @@ impl App {
                 Constraint::Length(9),
                 Constraint::Length(13),
                 Constraint::Length(6),
-                Constraint::Length(9),
+                Constraint::Length(16),
                 Constraint::Length(11),
                 Constraint::Fill(1),
             ],
@@ -308,18 +395,76 @@ impl App {
         .row_highlight_style(Style::new().reversed())
         .block(Block::bordered().title(" open tasks "));
         frame.render_stateful_widget(table, body, &mut self.table);
+    }
 
-        let help = if self.message.is_empty() {
-            "↑↓ select · ⏎ open its tab · r refresh · q quit".to_owned()
-        } else {
-            self.message.clone()
-        };
-        frame.render_widget(Paragraph::new(help).dim(), foot);
+    fn draw_questions(&mut self, frame: &mut Frame, body: ratatui::layout::Rect) {
+        let Some(snap) = &self.snap else { return };
+        if snap.questions.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No open questions.")
+                    .dim()
+                    .block(Block::bordered().title(" questions ")),
+                body,
+            );
+            return;
+        }
+        let [list, full] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(7)]).areas(body);
+        let rows = snap.questions.iter().map(|q| {
+            Row::new(vec![
+                Span::from(q.asked_at.get(11..16).unwrap_or_default().to_owned()).dim(),
+                Span::from(q.who.clone()).bold(),
+                Span::from(format!("Q{}", q.n)).dim(),
+                Span::from(q.text.clone()),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(6),
+                Constraint::Length(13),
+                Constraint::Length(4),
+                Constraint::Fill(1),
+            ],
+        )
+        .header(
+            Row::new(["UTC", "FROM", "", "QUESTION"])
+                .bold()
+                .underlined(),
+        )
+        .row_highlight_style(Style::new().reversed())
+        .block(
+            Block::bordered()
+                .title(" open questions (answers go to the worker and its sous-chef) "),
+        );
+        frame.render_stateful_widget(table, list, &mut self.questions);
+        let text = self.selected_question().map_or_else(String::new, |q| {
+            format!("{} ({}) asks:\n{}", q.who, q.task, q.text)
+        });
+        frame.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .block(Block::bordered()),
+            full,
+        );
+    }
+
+    fn selected_question(&self) -> Option<&QuestionRow> {
+        self.snap
+            .as_ref()?
+            .questions
+            .get(self.questions.selected()?)
     }
 
     fn selected_block(&self) -> Option<String> {
         let snap = self.snap.as_ref()?;
-        snap.tasks.get(self.table.selected()?)?.block.clone()
+        match self.view {
+            View::Tasks => snap.tasks.get(self.table.selected()?)?.block.clone(),
+            View::Questions => {
+                let task = &self.selected_question()?.task;
+                snap.tasks.iter().find(|r| r.id == *task)?.block.clone()
+            }
+        }
     }
 }
 
@@ -359,12 +504,23 @@ fn event_loop(terminal: &mut DefaultTerminal) -> Result<()> {
         snap: None,
         at: None,
         table: TableState::default(),
+        questions: TableState::default(),
+        view: View::Tasks,
+        input: None,
         message: String::new(),
     };
     loop {
         while let Ok(snap) = rx.try_recv() {
             if app.table.selected().is_none() && !snap.tasks.is_empty() {
                 app.table.select(Some(0));
+            }
+            if app
+                .questions
+                .selected()
+                .is_none_or(|i| i >= snap.questions.len())
+            {
+                app.questions
+                    .select((!snap.questions.is_empty()).then_some(0));
             }
             app.snap = Some(snap);
             app.at = Some(Instant::now());
@@ -380,21 +536,83 @@ fn event_loop(terminal: &mut DefaultTerminal) -> Result<()> {
             continue;
         }
         app.message.clear();
+        if app.input.is_some() {
+            app.answer_key(key.code, &refresh_tx);
+            continue;
+        }
+        let list = match app.view {
+            View::Tasks => &mut app.table,
+            View::Questions => &mut app.questions,
+        };
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-            KeyCode::Down | KeyCode::Char('j') => app.table.select_next(),
-            KeyCode::Up | KeyCode::Char('k') => app.table.select_previous(),
+            KeyCode::Down | KeyCode::Char('j') => list.select_next(),
+            KeyCode::Up | KeyCode::Char('k') => list.select_previous(),
+            KeyCode::Tab | KeyCode::BackTab => {
+                app.view = match app.view {
+                    View::Tasks => View::Questions,
+                    View::Questions => View::Tasks,
+                };
+            }
             KeyCode::Char('r') => {
                 let _ = refresh_tx.send(());
                 app.message = "refreshing…".into();
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('a') if app.view == View::Questions => {
+                if app.selected_question().is_some() {
+                    app.input = Some(String::new());
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('o') => {
                 app.message = app
                     .selected_block()
                     .map_or_else(|| "no pane for this task".into(), |b| focus(&b));
             }
             _ => {}
         }
+    }
+}
+
+impl App {
+    /// A key while the answer line is open.
+    fn answer_key(&mut self, code: KeyCode, refresh: &mpsc::Sender<()>) {
+        let Some(input) = self.input.as_mut() else {
+            return;
+        };
+        match code {
+            KeyCode::Esc => self.input = None,
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            KeyCode::Enter => {
+                let text = input.trim().to_owned();
+                self.input = None;
+                let Some(q) = self.selected_question().cloned() else {
+                    return;
+                };
+                if text.is_empty() {
+                    self.message = "empty answer: not sent".into();
+                    return;
+                }
+                self.message = send_answer(&q.task, &text);
+                let _ = refresh.send(());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs `kitchn answer --by owner`, and says how it went.
+fn send_answer(task: &str, text: &str) -> String {
+    let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
+    match Command::new(exe)
+        .args(["answer", "--by", "owner", task, text])
+        .output()
+    {
+        Ok(out) if out.status.success() => format!("answered {task}; its sous-chef was told"),
+        Ok(out) => format!("not sent: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        Err(e) => format!("not sent: {e}"),
     }
 }
 

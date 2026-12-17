@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 
 /// One open question, as the board lists it.
 #[derive(Debug, Clone)]
@@ -641,31 +641,29 @@ impl Inbox {
         let Some(q) = self.current(questions) else {
             return;
         };
-        let area = Rect {
-            width: area.width.min(124),
-            ..area
+        // Two or more waiting: a strip to pick from, one line each. With one,
+        // the card's title says it all.
+        let card_area = if questions.len() > 1 || self.history {
+            let list_h = u16::try_from(questions.len().min(6))
+                .unwrap_or(6)
+                .saturating_add(2)
+                .min(area.height / 3);
+            let [list_area, card_area] =
+                Layout::vertical([Constraint::Length(list_h), Constraint::Min(6)]).areas(area);
+            self.draw_list(frame, list_area, questions, now);
+            card_area
+        } else {
+            area
         };
-        // The questions as a strip, one line each; the selected one below as a
-        // single card sized to what it says.
-        let list_h = u16::try_from(questions.len().min(6))
-            .unwrap_or(6)
-            .saturating_add(2)
-            .min(area.height / 3);
-        let [list_area, card_area] =
-            Layout::vertical([Constraint::Length(list_h), Constraint::Min(6)]).areas(area);
-        self.draw_list(frame, list_area, questions, now);
         self.draw_card(frame, card_area, q, now);
     }
 
-    /// The selected question: what it asks, its context, what a yes sends,
-    /// and the answer (the picker, or the answer given).
+    /// The selected question filling the pane: what it asks, its context and
+    /// what a yes sends at the top; the answer pinned at the bottom.
     fn draw_card(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str) {
-        // Long lines read badly: keep the card to a readable width.
-        let width = area.width.min(124);
-        let area = Rect { width, ..area };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .padding(ratatui::widgets::Padding::new(2, 2, 1, 0))
+            .padding(ratatui::widgets::Padding::new(2, 2, 1, 1))
             .title(Line::from(vec![
                 Span::from(format!(" {} ", q.who)).bold(),
                 Span::from(format!(
@@ -676,91 +674,70 @@ impl Inbox {
                 .dim(),
             ]));
         let inner = block.inner(area);
+        frame.render_widget(block, area);
         let room = usize::from(inner.width);
         let options = q.options.clone();
-        let mut head = render(&q.text, q.parsed && !options.is_empty());
-        let answer = self.answer_lines(q, &options, now);
-        // The ask and the answer always show; what a yes sends lists fewer
-        // commits and files when room is short; the context takes the rest.
-        let fixed = rows_of(&answer, inner.width);
-        let ask = head
-            .first()
-            .map_or(1, |l| crate::board_detail::line_rows(l, inner.width));
+        let answer = hang_all(self.answer_lines(q, &options, now), room);
+        let answer_h = u16::try_from(answer.len())
+            .unwrap_or(u16::MAX)
+            .min(inner.height.saturating_sub(2));
+        let [top, bottom] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(answer_h)]).areas(inner);
+        // The ask always shows; what a yes sends lists fewer commits and
+        // files when room is short; the context takes the rest.
+        let mut head = hang_all(render(&q.text, q.parsed && !options.is_empty()), room);
+        let ask = u16::from(!head.is_empty());
         let tail = q.push.as_ref().map_or_else(Vec::new, |push| {
             [6, 3, 1, 0]
                 .into_iter()
                 .map(|most| {
                     let mut t = vec![Line::raw(""), section("what a yes sends", Color::Magenta)];
-                    t.extend(push_lines(push, room, most));
+                    t.extend(hang_all(push_lines(push, room, most), room));
                     t
                 })
-                .find(|t| rows_of(t, inner.width) + fixed + ask + 2 <= inner.height)
+                .find(|t| u16::try_from(t.len()).unwrap_or(u16::MAX) + ask + 2 <= top.height)
                 .unwrap_or_default()
         });
-        let budget = inner
+        let budget = top
             .height
-            .saturating_sub(rows_of(&tail, inner.width))
-            .saturating_sub(fixed);
+            .saturating_sub(u16::try_from(tail.len()).unwrap_or(u16::MAX));
         cut_to(&mut head, budget, inner.width);
-        let mut lines = head;
-        lines.extend(tail);
-        let picker_from = lines.len() + 1;
-        lines.extend(answer);
-        // Rows each line takes once wrapped, to place clicks and the cursor.
-        let heights: Vec<u16> = lines
-            .iter()
-            .map(|l| crate::board_detail::line_rows(l, inner.width))
-            .collect();
-        let total: u16 = heights.iter().sum();
-        // The card is as tall as what it says, not the whole pane.
-        let area = Rect {
-            height: area.height.min(total.saturating_add(3)),
-            ..area
-        };
-        let inner = block.inner(area);
-        // Too long: keep the answer in view, the top of the context scrolls off.
-        let scroll = total.saturating_sub(inner.height);
-        let mut y: u16 = 0;
-        let mut hits = self.hits.borrow_mut();
-        for (i, h) in heights.iter().enumerate() {
-            if i > picker_from && q.answer.is_none() {
-                let row = i - picker_from - 1;
-                if let Some(top) = y.checked_sub(scroll).filter(|t| *t < inner.height) {
-                    hits.push((
-                        Rect::new(
-                            inner.x,
-                            inner.y + top,
-                            inner.width,
-                            (*h).min(inner.height - top),
-                        ),
-                        Click::Pick(row),
-                    ));
+        head.extend(tail);
+        frame.render_widget(Paragraph::new(head), top);
+        // Each answer line is one row (wrapped above), so clicks and the
+        // cursor map directly. Picker rows start after the blank and heading.
+        if q.answer.is_none() {
+            let mut hits = self.hits.borrow_mut();
+            let mut pick = 0usize;
+            for (i, line) in answer.iter().enumerate().skip(2) {
+                let y = u16::try_from(i).unwrap_or(u16::MAX);
+                if y >= bottom.height {
+                    break;
                 }
+                // A wrapped option's next rows belong to it.
+                pick = picker_row(line).unwrap_or(pick);
+                hits.push((
+                    Rect::new(bottom.x, bottom.y + y, bottom.width, 1),
+                    Click::Pick(pick),
+                ));
             }
-            y = y.saturating_add(*h);
         }
-        drop(hits);
-        let typed_at = heights
-            .iter()
-            .take(lines.len().saturating_sub(1))
-            .sum::<u16>();
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0))
-                .block(block),
-            area,
-        );
+        frame.render_widget(Paragraph::new(answer.clone()), bottom);
         if q.answer.is_none() && self.cursor >= options.len() {
-            // The real cursor on the typed row, so the terminal blinks it.
-            let lead = 5 + options.len().saturating_add(1).to_string().len();
-            let at = lead + self.draft(q).chars().count();
-            let row = typed_at
-                .saturating_add(u16::try_from(at / room.max(1)).unwrap_or(0))
-                .checked_sub(scroll);
-            let col = u16::try_from(at % room.max(1)).unwrap_or(0);
-            if let Some(row) = row.filter(|r| *r < inner.height) {
-                frame.set_cursor_position((inner.x + col, inner.y + row));
+            // The real cursor after the typed text, so the terminal blinks it.
+            let last = answer.len().saturating_sub(1);
+            let col = if self.draft(q).is_empty() {
+                // Before the "Type something." hint: `❯ 4. `.
+                4 + options.len().saturating_add(1).to_string().len()
+            } else {
+                answer.last().map_or(0, Line::width)
+            };
+            let row = u16::try_from(last).unwrap_or(u16::MAX);
+            if row < bottom.height {
+                let col = u16::try_from(col)
+                    .unwrap_or(0)
+                    .min(bottom.width.saturating_sub(1));
+                frame.set_cursor_position((bottom.x + col, bottom.y + row));
             }
         }
     }
@@ -952,6 +929,91 @@ fn cut_to(lines: &mut Vec<Line<'static>>, budget: u16, width: u16) {
         .max(1);
     lines.truncate(keep);
     lines.push(Line::from("… more in its tab: ⌃o").dim());
+}
+
+/// The option number a picker row starts with (`❯ 2. …` → 1), if it starts one.
+fn picker_row(line: &Line<'_>) -> Option<usize> {
+    let text = line.to_string();
+    let n: String = text
+        .trim_start_matches(['❯', ' '])
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    n.parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// Wraps each line to `width`, see [`hang`].
+fn hang_all(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    lines.into_iter().flat_map(|l| hang(l, width)).collect()
+}
+
+/// How far a line's wrapped rows are indented: past its leading spaces, a
+/// `❯ ` cursor, and a bullet (`· `, `• `) or an option number (`2. `).
+fn indent_of(text: &str) -> usize {
+    let after = text.trim_start_matches(' ');
+    let pad = text.chars().count() - after.chars().count();
+    let (body, cursor) = after.strip_prefix("❯ ").map_or((after, 0), |b| (b, 2));
+    let digits = body.chars().take_while(char::is_ascii_digit).count();
+    let marker = if ["· ", "• "].iter().any(|m| body.starts_with(m)) {
+        2
+    } else if digits > 0 && body.chars().nth(digits) == Some('.') {
+        digits + 2
+    } else {
+        0
+    };
+    pad + cursor + marker
+}
+
+/// One line wrapped at words to `width`, its continuation rows indented under
+/// its text (see [`indent_of`]), each word keeping its style and the spacing
+/// between words kept.
+fn hang(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if line.width() <= width || width < 8 {
+        return vec![line];
+    }
+    let text = line.to_string();
+    let indent = indent_of(&text).min(width / 2);
+    let pad = text.chars().count() - text.trim_start_matches(' ').chars().count();
+    // Words with their style; None is one space.
+    let mut tokens: Vec<Option<(String, Style)>> = Vec::new();
+    for span in &line.spans {
+        for (i, piece) in span.content.split(' ').enumerate() {
+            if i > 0 {
+                tokens.push(None);
+            }
+            if !piece.is_empty() {
+                tokens.push(Some((piece.to_owned(), span.style)));
+            }
+        }
+    }
+    let first = tokens
+        .iter()
+        .position(Option::is_some)
+        .unwrap_or(tokens.len());
+    let mut rows = Vec::new();
+    let mut row = vec![Span::from(" ".repeat(pad))];
+    let (mut used, mut spaces, mut has_word) = (pad, 0usize, false);
+    for token in tokens.into_iter().skip(first) {
+        let Some((word, style)) = token else {
+            spaces += 1;
+            continue;
+        };
+        let w = word.chars().count();
+        if has_word && used + spaces + w > width {
+            rows.push(Line::from(std::mem::take(&mut row)));
+            row.push(Span::from(" ".repeat(indent)));
+            used = indent;
+        } else if spaces > 0 {
+            row.push(Span::from(" ".repeat(spaces)));
+            used += spaces;
+        }
+        spaces = 0;
+        row.push(Span::styled(word, style));
+        used += w;
+        has_word = true;
+    }
+    rows.push(Line::from(row));
+    rows
 }
 
 /// A section heading inside the card: "── what a yes sends".
@@ -1218,7 +1280,7 @@ mod tests {
 
     #[test]
     fn a_drawn_picker_maps_clicks_to_its_rows() {
-        let qs = [q(1, "Push? (yes / not yet)")];
+        let qs = [q(1, "Push? (yes / not yet)"), q(2, "Other?")];
         let inbox = Inbox::default();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30))
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -1233,6 +1295,34 @@ mod tests {
         picks_at.dedup();
         assert_eq!(picks_at, [0, 1, 2]);
         assert!(matches!(inbox.hit(5, 1), Some(Click::Question(0))));
+    }
+
+    #[test]
+    fn wrapped_rows_hang_under_their_text() {
+        let text = |ls: Vec<Line<'static>>| ls.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            text(hang(Line::from("· one two three four"), 12)),
+            ["· one two", "  three four"]
+        );
+        assert_eq!(
+            text(hang(
+                Line::from(vec![Span::from("  2. "), Span::from("push it and wait")]),
+                14
+            )),
+            ["  2. push it", "     and wait"]
+        );
+        assert_eq!(text(hang(Line::from("short"), 12)), ["short"]);
+        assert_eq!(
+            text(hang(Line::from("+1 −1  a/b.html c"), 16)),
+            ["+1 −1  a/b.html", "c"]
+        );
+    }
+
+    #[test]
+    fn picker_rows_are_numbered_from_zero() {
+        assert_eq!(picker_row(&Line::from("❯ 2. push")), Some(1));
+        assert_eq!(picker_row(&Line::from("  10. other")), Some(9));
+        assert_eq!(picker_row(&Line::from("     and wait")), None);
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod launch;
 mod ops;
 mod repo;
 mod status;
+mod tidy;
 mod util;
 
 use std::process::ExitCode;
@@ -54,6 +55,12 @@ enum Command {
         /// The task to inspect.
         subject: String,
     },
+    /// Close finished inspection panes whose result reached its reader.
+    Tidy {
+        /// Close them; without this, only show what would close.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -99,6 +106,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, ids } => status::run(json, &ids),
         Command::Board => board::run(),
+        Command::Tidy { confirm } => tidy::run(confirm),
         Command::Inspect {
             agent,
             model,

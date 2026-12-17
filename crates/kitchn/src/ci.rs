@@ -15,7 +15,10 @@ use serde::Deserialize;
 use crate::activity::note;
 use crate::util::now_utc;
 
-/// The pull request's state and checks, as `gh pr view --json` gives them.
+/// What one `gh pr view` asks for: the checks, and what the board shows.
+const FIELDS: &str = "number,title,url,state,isDraft,headRefOid,reviewDecision,mergeable,additions,deletions,changedFiles,statusCheckRollup,latestReviews";
+
+/// The pull request, as `gh pr view --json` gives it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrView {
@@ -23,6 +26,161 @@ struct PrView {
     head_ref_oid: String,
     #[serde(default)]
     status_check_rollup: Vec<Check>,
+    #[serde(default)]
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    review_decision: Option<String>,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(default)]
+    changed_files: u64,
+    #[serde(default)]
+    latest_reviews: Vec<Review>,
+}
+
+/// A reviewer's latest review.
+#[derive(Debug, Deserialize)]
+struct Review {
+    #[serde(default)]
+    author: Option<Author>,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Author {
+    #[serde(default)]
+    login: String,
+}
+
+/// A pull request as the board shows it, from the copy the heartbeat saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrInfo {
+    /// Its number.
+    pub number: u64,
+    /// Its title.
+    pub title: String,
+    /// Its page.
+    pub url: String,
+    /// OPEN, MERGED, CLOSED; "draft" when an open draft.
+    pub state: String,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty.
+    pub review: String,
+    /// MERGEABLE, CONFLICTING, UNKNOWN.
+    pub mergeable: String,
+    /// Lines added, removed, and files changed.
+    pub size: (u64, u64, u64),
+    /// Checks that passed.
+    pub passed: usize,
+    /// Checks still running.
+    pub running: usize,
+    /// Failed checks: (name, link).
+    pub failed: Vec<(String, String)>,
+    /// Each reviewer's latest review: (login, state).
+    pub reviews: Vec<(String, String)>,
+    /// When the copy was taken (ISO UTC).
+    pub checked_at: String,
+}
+
+impl PrInfo {
+    /// Reads a saved `gh pr view` answer.
+    ///
+    /// # Errors
+    /// When it is not that JSON.
+    pub fn parse(json: &str, checked_at: &str) -> serde_json::Result<Self> {
+        let pr: PrView = serde_json::from_str(json)?;
+        let failed = failed_checks(&pr.status_check_rollup);
+        let running = pr
+            .status_check_rollup
+            .iter()
+            .filter(|c| is_running(c))
+            .count();
+        let passed = pr
+            .status_check_rollup
+            .len()
+            .saturating_sub(running + failed.len());
+        Ok(Self {
+            number: pr.number,
+            title: pr.title,
+            url: pr.url,
+            state: if pr.is_draft && pr.state == "OPEN" {
+                "draft".into()
+            } else {
+                pr.state
+            },
+            review: pr.review_decision.unwrap_or_default(),
+            mergeable: pr.mergeable.unwrap_or_default(),
+            size: (pr.additions, pr.deletions, pr.changed_files),
+            passed,
+            running,
+            failed,
+            reviews: pr
+                .latest_reviews
+                .into_iter()
+                .map(|r| (r.author.map(|a| a.login).unwrap_or_default(), r.state))
+                .collect(),
+            checked_at: checked_at.to_owned(),
+        })
+    }
+}
+
+/// Where the heartbeat keeps a task's latest `gh pr view` answer.
+fn saved_path(home: &Home, id: &kitchn_core::TaskId) -> PathBuf {
+    home.task_dir(id).join("pr.json")
+}
+
+/// The task's pull request as last fetched, if any.
+#[must_use]
+pub fn saved(home: &Home, meta: &TaskMeta) -> Option<PrInfo> {
+    let json = std::fs::read_to_string(saved_path(home, &meta.id)).ok()?;
+    PrInfo::parse(&json, &meta.extra_str("ci_checked_at").unwrap_or_default()).ok()
+}
+
+fn is_running(c: &Check) -> bool {
+    match (&c.status, &c.state) {
+        (Some(status), _) => status != "COMPLETED",
+        (None, Some(state)) => matches!(state.as_str(), "PENDING" | "EXPECTED"),
+        (None, None) => false,
+    }
+}
+
+fn failed_checks(checks: &[Check]) -> Vec<(String, String)> {
+    checks
+        .iter()
+        .filter(|c| {
+            let outcome = c
+                .conclusion
+                .as_deref()
+                .or(c.state.as_deref())
+                .unwrap_or_default();
+            matches!(
+                outcome,
+                "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "ERROR"
+            )
+        })
+        .map(|c| {
+            (
+                c.name
+                    .clone()
+                    .or_else(|| c.context.clone())
+                    .unwrap_or_default(),
+                c.details_url
+                    .clone()
+                    .or_else(|| c.target_url.clone())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 /// One check: a GitHub Actions job (`CheckRun`) or a commit status.
@@ -83,41 +241,8 @@ pub fn verdict(json: &str) -> serde_json::Result<(String, Verdict)> {
     if pr.state != "OPEN" {
         return Ok((pr.head_ref_oid, Verdict::Closed));
     }
-    let failed: Vec<(String, String)> = pr
-        .status_check_rollup
-        .iter()
-        .filter(|c| {
-            let outcome = c
-                .conclusion
-                .as_deref()
-                .or(c.state.as_deref())
-                .unwrap_or_default();
-            matches!(
-                outcome,
-                "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "ERROR"
-            )
-        })
-        .map(|c| {
-            (
-                c.name
-                    .clone()
-                    .or_else(|| c.context.clone())
-                    .unwrap_or_default(),
-                c.details_url
-                    .clone()
-                    .or_else(|| c.target_url.clone())
-                    .unwrap_or_default(),
-            )
-        })
-        .collect();
-    let running = pr
-        .status_check_rollup
-        .iter()
-        .any(|c| match (&c.status, &c.state) {
-            (Some(status), _) => status != "COMPLETED",
-            (None, Some(state)) => matches!(state.as_str(), "PENDING" | "EXPECTED"),
-            (None, None) => false,
-        });
+    let failed = failed_checks(&pr.status_check_rollup);
+    let running = pr.status_check_rollup.iter().any(is_running);
     let v = if !failed.is_empty() {
         Verdict::Red(failed)
     } else if running {
@@ -135,16 +260,86 @@ pub fn worth_asking(
     last_state: Option<&str>,
     last_head: Option<&str>,
     local_head: Option<&str>,
+    minutes_since: Option<i64>,
 ) -> bool {
     match last_state {
         Some("closed") => false,
-        Some("green" | "red") => match (last_head, local_head) {
+        Some("green" | "red") => {
             // The branch moved since: there may be a new run.
-            (Some(seen), Some(now)) => !now.starts_with(seen) && !seen.starts_with(now),
-            _ => false,
-        },
+            let moved = matches!((last_head, local_head),
+                (Some(seen), Some(now)) if !now.starts_with(seen) && !seen.starts_with(now));
+            // Reviews and merges happen without commits: a look every half hour.
+            moved || minutes_since.is_none_or(|m| m >= 30)
+        }
         _ => true,
     }
+}
+
+/// Asks GitHub about the task's pull request (one call) and saves the answer
+/// for the board.
+fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> Option<String> {
+    let out = Command::new(gh_for(home, meta))
+        .args([
+            "pr",
+            "view",
+            &pr.to_string(),
+            "-R",
+            &meta.repo,
+            "--json",
+            FIELDS,
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let json = String::from_utf8_lossy(&out.stdout).into_owned();
+    let _ = std::fs::write(saved_path(home, &meta.id), &json);
+    Some(json)
+}
+
+/// Fetches the task's pull request now (the board's `g`), records its checks'
+/// state, and returns it. Tells no one: the heartbeat does that.
+///
+/// # Errors
+/// When the task has no pull request or GitHub does not answer.
+pub fn refresh(home: &Home, id: &kitchn_core::TaskId) -> anyhow::Result<PrInfo> {
+    let mut meta = home.load(id)?;
+    let pr = meta
+        .pr
+        .ok_or_else(|| anyhow::anyhow!("{id} has no pull request"))?;
+    let json = fetch(home, &meta, pr)
+        .ok_or_else(|| anyhow::anyhow!("GitHub did not answer for PR #{pr}"))?;
+    let (head, v) = verdict(&json)?;
+    let now = now_utc();
+    meta.extra.insert("ci_state".into(), v.word().into());
+    meta.extra.insert("ci_head".into(), head.into());
+    meta.extra
+        .insert("ci_checked_at".into(), now.clone().into());
+    home.save(&meta)?;
+    Ok(PrInfo::parse(&json, &now)?)
+}
+
+/// `kitchn attach <task> <pr>`: ties a pull request to a cook by hand; the
+/// next heartbeat reads it and watches its checks.
+///
+/// # Errors
+/// When the task cannot be read or written.
+pub fn attach(id: &str, pr: u64) -> anyhow::Result<()> {
+    let home = Home::from_env()?;
+    let mut meta = home.load(&id.parse()?)?;
+    meta.pr = Some(pr);
+    for key in ["ci_state", "ci_head", "ci_told", "ci_checked_at"] {
+        meta.extra.remove(key);
+    }
+    home.save(&meta)?;
+    let _ = std::fs::remove_file(saved_path(&home, &meta.id));
+    note(
+        &home,
+        &meta,
+        ActivityKind::Event,
+        &format!("PR #{pr} attached"),
+    );
+    println!("{id}: PR #{pr} attached; the next heartbeat reads it");
+    Ok(())
 }
 
 /// The message for the sous-chef when checks fail.
@@ -205,29 +400,18 @@ pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
     for meta in open.iter().filter(|m| m.role == Role::Cook) {
         let Some(pr) = meta.pr else { continue };
         let local = meta.worktree.as_deref().and_then(local_head);
+        let age = meta
+            .extra_str("ci_checked_at")
+            .and_then(|at| crate::board_questions::minutes_between(&at, &now_utc()));
         if !worth_asking(
             meta.extra_str("ci_state").as_deref(),
             meta.extra_str("ci_head").as_deref(),
             local.as_deref(),
+            age,
         ) {
             continue;
         }
-        let out = Command::new(gh_for(home, meta))
-            .args([
-                "pr",
-                "view",
-                &pr.to_string(),
-                "-R",
-                &meta.repo,
-                "--json",
-                "state,headRefOid,statusCheckRollup",
-            ])
-            .output();
-        let Some((head, v)) = out
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| verdict(&String::from_utf8_lossy(&o.stdout)).ok())
-        else {
+        let Some((head, v)) = fetch(home, meta, pr).and_then(|json| verdict(&json).ok()) else {
             continue;
         };
         let told = meta.extra_str("ci_told").is_some_and(|t| t == head);
@@ -336,12 +520,69 @@ mod tests {
 
     #[test]
     fn github_is_asked_only_while_running_or_after_a_new_commit() {
-        assert!(worth_asking(None, None, Some("abc")));
-        assert!(worth_asking(Some("running"), Some("abc"), Some("abc")));
-        assert!(!worth_asking(Some("green"), Some("abc123"), Some("abc123")));
-        assert!(!worth_asking(Some("red"), Some("abc123"), Some("abc123")));
-        assert!(worth_asking(Some("red"), Some("abc123"), Some("def456")));
-        assert!(!worth_asking(Some("closed"), Some("abc"), Some("def")));
-        assert!(!worth_asking(Some("green"), Some("abc"), None));
+        assert!(worth_asking(None, None, Some("abc"), None));
+        assert!(worth_asking(
+            Some("running"),
+            Some("abc"),
+            Some("abc"),
+            Some(5)
+        ));
+        assert!(!worth_asking(
+            Some("green"),
+            Some("abc123"),
+            Some("abc123"),
+            Some(5)
+        ));
+        assert!(!worth_asking(
+            Some("red"),
+            Some("abc123"),
+            Some("abc123"),
+            Some(29)
+        ));
+        assert!(worth_asking(
+            Some("red"),
+            Some("abc123"),
+            Some("def456"),
+            Some(1)
+        ));
+        assert!(!worth_asking(
+            Some("closed"),
+            Some("abc"),
+            Some("def"),
+            Some(999)
+        ));
+        assert!(!worth_asking(Some("green"), Some("abc"), None, Some(10)));
+    }
+
+    #[test]
+    fn settled_checks_are_looked_at_again_after_half_an_hour() {
+        assert!(worth_asking(
+            Some("green"),
+            Some("abc"),
+            Some("abc"),
+            Some(30)
+        ));
+        assert!(worth_asking(Some("green"), Some("abc"), Some("abc"), None));
+    }
+
+    #[test]
+    fn a_saved_pr_reads_for_the_board() {
+        let json = format!(
+            r#"{{"number":115,"title":"Coordinator board","url":"https://x/115","state":"OPEN","isDraft":false,"headRefOid":"82602d8c","reviewDecision":"CHANGES_REQUESTED","mergeable":"MERGEABLE","additions":120,"deletions":7,"changedFiles":9,"statusCheckRollup":[{PASS},{FAIL},{RUNNING}],"latestReviews":[{{"author":{{"login":"dana"}},"state":"CHANGES_REQUESTED"}}]}}"#
+        );
+        let p = PrInfo::parse(&json, "t").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (p.number, p.state.as_str(), p.size),
+            (115, "OPEN", (120, 7, 9))
+        );
+        assert_eq!((p.passed, p.running, p.failed.len()), (1, 1, 1));
+        assert_eq!(
+            p.reviews,
+            [("dana".to_owned(), "CHANGES_REQUESTED".to_owned())]
+        );
+        let draft = PrInfo::parse(r#"{"state":"OPEN","isDraft":true,"headRefOid":"a"}"#, "t")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(draft.state, "draft");
+        assert!(PrInfo::parse("{}", "t").is_err());
     }
 }

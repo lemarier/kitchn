@@ -27,8 +27,8 @@ pub use config::{Config, Post, ProjectConfig, Station, Stations, valid_login};
 pub use error::{Error, Result};
 pub use home::Home;
 pub use question::{
-    Asking, Question, answer, answer_open as answer_open_questions, ask, open_questions, questions,
-    record as record_question,
+    AskAction, Asking, Question, answer, answer_open as answer_open_questions, ask, open_questions,
+    questions, record as record_question,
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
 pub use state::{COOK_REPORT, PLAN_DIR, TaskState, collect, output_path, state_of};

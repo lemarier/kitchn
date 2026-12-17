@@ -38,6 +38,65 @@ pub struct Question {
     /// Which option the asker recommends, from 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended: Option<u32>,
+    /// What answering yes would do, so the board can show what it touches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<AskAction>,
+    /// The task it is about, when not the asker (a sous-chef asking about a cook).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+}
+
+/// What a question asks permission for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum AskAction {
+    /// Push commits to an existing branch or pull request.
+    Push,
+    /// Push a branch and open its pull request.
+    Pr,
+    /// Restart a worker.
+    Restart,
+    /// Remove a worktree, branch or tab.
+    Cleanup,
+    /// A choice that changes no outside state.
+    Decision,
+}
+
+impl AskAction {
+    /// Its name on the command line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::Pr => "pr",
+            Self::Restart => "restart",
+            Self::Cleanup => "cleanup",
+            Self::Decision => "decision",
+        }
+    }
+}
+
+impl std::fmt::Display for AskAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AskAction {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "push" => Ok(Self::Push),
+            "pr" => Ok(Self::Pr),
+            "restart" => Ok(Self::Restart),
+            "cleanup" => Ok(Self::Cleanup),
+            "decision" => Ok(Self::Decision),
+            other => Err(Error::Invalid(format!(
+                "unknown action {other:?}: use push, pr, restart, cleanup or decision"
+            ))),
+        }
+    }
 }
 
 /// A question being asked: its text and the answers it offers.
@@ -49,6 +108,10 @@ pub struct Asking<'a> {
     pub options: &'a [String],
     /// Which option is recommended, from 1.
     pub recommended: Option<u32>,
+    /// What answering yes would do.
+    pub action: Option<AskAction>,
+    /// The task it is about, when not the asker.
+    pub about: Option<&'a str>,
 }
 
 impl<'a> Asking<'a> {
@@ -59,6 +122,8 @@ impl<'a> Asking<'a> {
             text,
             options: &[],
             recommended: None,
+            action: None,
+            about: None,
         }
     }
 }
@@ -144,6 +209,8 @@ pub fn record(home: &Home, id: &TaskId, asking: Asking<'_>, now: &str) -> Result
             .filter(|o| !o.is_empty())
             .collect(),
         recommended: asking.recommended,
+        action: asking.action,
+        about: asking.about.map(str::to_owned),
     };
     all.push(q.clone());
     write_all(home, id, &all)?;
@@ -343,9 +410,17 @@ mod tests {
             text: "Push #107?",
             options: &options,
             recommended: Some(1),
+            action: Some(AskAction::Push),
+            about: Some("eu-i107"),
         };
         let q = record(&home, &id, asking, "t1").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(q.options, ["push it", "not yet"]);
+        assert_eq!(
+            (q.action, q.about.as_deref()),
+            (Some(AskAction::Push), Some("eu-i107"))
+        );
+        assert_eq!("pr".parse::<AskAction>().ok(), Some(AskAction::Pr));
+        assert!("merge".parse::<AskAction>().is_err());
         assert_eq!(questions(&home, &id), [q]);
         let old: Question =
             serde_json::from_str(r#"{"n":1,"task":"eu-sous","asked_at":"t","text":"Go?"}"#)

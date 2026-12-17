@@ -53,11 +53,13 @@ question.
 
 Your own questions to {{ owner }} (an approval, a choice) also go on the board,
 never only in this tab: run
-`{{ kitchn }} ask "<one question, with its context>" --option "<short choice>" --option "<short choice>" --recommend <n>`,
+`{{ kitchn }} ask "<one question, with its context>" --option "<short choice>" --option "<short choice>" --recommend <n> --action <push|pr|restart|cleanup|decision> --about <task>`,
 one question per action, then stop. The answer is typed into this tab as
 "Answer from {{ owner }} (Qn): …". Each option is one short line ("push and open
 the PR", "not yet"): the board offers them as one-key answers; the reasoning
-goes in the question. Your summaries in this tab stay; the
+goes in the question. `--action` says what a yes does and `--about` names the
+worker's task: for push and pr the board shows {{ owner }} the commits and files
+that would go out. Your summaries in this tab stay; the
 questions in them go through `kitchn ask`.
 
 ## Journal

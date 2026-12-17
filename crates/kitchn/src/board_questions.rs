@@ -34,6 +34,12 @@ pub struct QuestionRow {
     pub options: Vec<String>,
     /// Whether the options were read from the text (so the text lists them).
     pub parsed: bool,
+    /// What a yes would do, as the asker said.
+    pub action: Option<kitchn_core::AskAction>,
+    /// The task it is about, when not the asker.
+    pub about: Option<String>,
+    /// For a push or a pull request: what it would send.
+    pub push: Option<crate::push::PushPreview>,
 }
 
 /// How a question was answered.
@@ -73,6 +79,9 @@ impl QuestionRow {
                     .collect()
             },
             parsed: q.options.is_empty(),
+            action: q.action,
+            about: q.about.clone(),
+            push: None,
             answer: q.answer.clone().map(|text| Answer {
                 text,
                 by: q.answered_by.clone().unwrap_or_default(),
@@ -656,6 +665,31 @@ impl Inbox {
             draw_question(frame, detail_area, q, now, false);
             draw_answered(frame, picker, answer, now);
         } else {
+            let detail_area = match &q.push {
+                Some(push) => {
+                    let lines = push_lines(push, usize::from(detail_area.width.saturating_sub(4)));
+                    let h = u16::try_from(lines.len())
+                        .unwrap_or(u16::MAX)
+                        .saturating_add(2);
+                    let [question, preview] = Layout::vertical([
+                        Constraint::Min(4),
+                        Constraint::Length(h.min(detail_area.height.saturating_sub(4))),
+                    ])
+                    .areas(detail_area);
+                    frame.render_widget(
+                        Paragraph::new(lines).block(
+                            Block::bordered()
+                                .border_type(BorderType::Rounded)
+                                .border_style(Style::new().fg(Color::Magenta))
+                                .padding(ratatui::widgets::Padding::horizontal(1))
+                                .title(Line::from(" what a yes sends ").bold().fg(Color::Magenta)),
+                        ),
+                        preview,
+                    );
+                    question
+                }
+                None => detail_area,
+            };
             draw_question(frame, detail_area, q, now, q.parsed && !options.is_empty());
             self.draw_picker(frame, picker, q, &options);
         }
@@ -851,6 +885,61 @@ impl Inbox {
     }
 }
 
+/// The commits and files a push would send.
+fn push_lines(p: &crate::push::PushPreview, width: usize) -> Vec<Line<'static>> {
+    let clip = crate::board_detail::clip;
+    let target =
+        p.pr.map_or_else(|| p.branch.clone(), |n| format!("{} → PR #{n}", p.branch));
+    let mut lines = vec![Line::from(vec![
+        Span::from(format!("{} · ", p.who)).dim(),
+        Span::from(clip(&target, width.saturating_sub(p.who.len() + 3))).bold(),
+    ])];
+    if p.commits.is_empty() {
+        lines.push(
+            Line::from(format!(
+                "nothing to send: {} already has every commit",
+                p.against
+            ))
+            .dim(),
+        );
+        return lines;
+    }
+    let (add, del): (u64, u64) = p.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
+    lines.push(Line::from(vec![
+        Span::from(format!(
+            "{} commit{} not on {}",
+            p.commits.len(),
+            if p.commits.len() == 1 { "" } else { "s" },
+            p.against
+        ))
+        .dim(),
+        Span::from(format!("  ·  {} files ", p.files.len())).dim(),
+        Span::from(format!("+{add}")).fg(Color::Green),
+        Span::from(" "),
+        Span::from(format!("−{del}")).fg(Color::Red),
+    ]));
+    for (hash, subject) in p.commits.iter().take(6) {
+        lines.push(Line::from(vec![
+            Span::from(format!("{hash} ")).fg(Color::Yellow),
+            Span::from(clip(subject, width.saturating_sub(hash.len() + 1))),
+        ]));
+    }
+    if p.commits.len() > 6 {
+        lines.push(Line::from(format!("… {} more", p.commits.len() - 6)).dim());
+    }
+    for (path, a, d) in p.files.iter().take(6) {
+        let stat = format!("+{a} −{d}");
+        lines.push(Line::from(vec![
+            Span::from(format!("  {stat:<10} ")).dim(),
+            Span::from(clip(path, width.saturating_sub(13))).dim(),
+        ]));
+    }
+    if p.files.len() > 6 {
+        lines.push(Line::from(format!("  … {} more files", p.files.len() - 6)).dim());
+    }
+    lines
+}
+
 /// An answer already given, read-only.
 fn draw_answered(frame: &mut Frame, area: Rect, answer: &Answer, now: &str) {
     let by = match answer.by.as_str() {
@@ -924,6 +1013,9 @@ mod tests {
             answer: None,
             options: picks(text),
             parsed: true,
+            action: None,
+            about: None,
+            push: None,
         }
     }
 
@@ -1105,6 +1197,35 @@ mod tests {
         picks_at.dedup();
         assert_eq!(picks_at, [0, 1, 2]);
         assert!(matches!(inbox.hit(5, 1), Some(Click::Question(0))));
+    }
+
+    #[test]
+    fn a_push_preview_lists_commits_and_sizes() {
+        let p = crate::push::PushPreview {
+            who: "cook #100".into(),
+            branch: "david/board".into(),
+            against: "origin/david/board".into(),
+            pr: Some(115),
+            commits: vec![("51e6a3b5".into(), "fix the close heading".into())],
+            files: vec![("design/a.html".into(), 3, 1), ("notes.md".into(), 1, 0)],
+        };
+        let text: Vec<String> = push_lines(&p, 80).iter().map(ToString::to_string).collect();
+        assert_eq!(text[0], "cook #100 · david/board → PR #115");
+        assert!(
+            text[1].starts_with("1 commit not on origin/david/board") && text[1].ends_with("+4 −1"),
+            "{text:?}"
+        );
+        assert_eq!(text[2], "51e6a3b5 fix the close heading");
+        let empty = crate::push::PushPreview {
+            commits: vec![],
+            files: vec![],
+            ..p
+        };
+        assert!(
+            push_lines(&empty, 80)[1]
+                .to_string()
+                .starts_with("nothing to send")
+        );
     }
 
     #[test]

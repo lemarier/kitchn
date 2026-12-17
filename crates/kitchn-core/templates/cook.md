@@ -23,7 +23,7 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
   owner approves.
 - Stay within the issue's scope. If the issue is unclear or needs a decision,
   do not guess and do not ask in this terminal (nobody watches it): run
-  `{{ kitchn }} ask "<one question, with the context needed to decide>" --option "<short choice>" --option "<short choice>" --recommend <n>`,
+  `{{ kitchn }} ask "<one question, with the context needed to decide>" --option "<short choice>" --option "<short choice>" --recommend <n> --action decision`,
   then stop. Each option is one short line (the board shows them as one-key
   answers); the reasoning goes in the question, not the options. Leave out
   `--option` only when no fixed choices fit. The

@@ -213,6 +213,22 @@ fn sous_questions(home: &Home, sous: &[SousRow]) -> Vec<QuestionRow> {
         .collect()
 }
 
+/// For a question about a push or a pull request: what it would send, read
+/// from git. Older questions without an action count when they say "push".
+fn push_preview(q: &QuestionRow, open: &[TaskMeta]) -> Option<crate::push::PushPreview> {
+    use kitchn_core::AskAction;
+    let pushes = match q.action {
+        Some(AskAction::Push | AskAction::Pr) => true,
+        None => q.text.to_lowercase().contains("push"),
+        Some(_) => false,
+    };
+    if !pushes {
+        return None;
+    }
+    let cook = crate::push::subject(&q.task, q.about.as_deref(), &q.text, open)?;
+    crate::push::preview(cook, what(cook))
+}
+
 /// The answered questions of the tasks on the board and of the sous-chefs,
 /// newest answer first; the last 200.
 fn answered_questions(home: &Home, open: &[TaskMeta], sous: &[SousRow]) -> Vec<QuestionRow> {
@@ -287,6 +303,9 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                 })
                 .collect();
             snap.questions.extend(sous_questions(home, &snap.sous));
+            for q in &mut snap.questions {
+                q.push = push_preview(q, &open);
+            }
             snap.answered = answered_questions(home, &open, &snap.sous);
             snap.questions.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
             let cooks: Vec<_> = open
@@ -678,7 +697,8 @@ impl App {
         let help = if !self.message.is_empty() {
             self.message.clone()
         } else if self.view == View::Tasks && self.detail.is_some() {
-            "o open its terminal · r refresh · esc back to the list".to_owned()
+            "o open its terminal · g refresh its PR from GitHub · r refresh · esc back to the list"
+                .to_owned()
         } else if self.view == View::Questions {
             crate::board_questions::help(self.inbox.history).to_owned()
         } else {
@@ -981,7 +1001,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
                 let _ = refresh_tx.send(());
                 app.message = "refreshing…".into();
             }
-            KeyCode::Enter if app.view == View::Tasks => app.open_detail(),
+            KeyCode::Enter if app.view == View::Tasks => app.open_detail(false),
             KeyCode::Enter | KeyCode::Char('o') => {
                 app.message = app
                     .selected_block()
@@ -1018,7 +1038,11 @@ impl App {
                     .selected_block()
                     .map_or_else(|| "no terminal for this task".into(), |b| focus(&b));
             }
-            KeyCode::Char('r') => self.open_detail(),
+            KeyCode::Char('r') => self.open_detail(false),
+            KeyCode::Char('g') => {
+                self.message = "asking GitHub about its pull request…".into();
+                self.open_detail(true);
+            }
             KeyCode::Char('q') => return true,
             _ => {}
         }
@@ -1046,7 +1070,7 @@ impl App {
 
     /// Shows the selected task's details: at once as "reading…", filled in
     /// when read.
-    fn open_detail(&mut self) {
+    fn open_detail(&mut self, refresh_pr: bool) {
         let Some(snap) = &self.snap else { return };
         let Some(row) = self.table.selected().and_then(|i| {
             visible(&snap.tasks, self.filter, &self.query)
@@ -1062,7 +1086,12 @@ impl App {
             let loaded = Home::from_env()
                 .map_err(anyhow::Error::from)
                 .and_then(|home| {
-                    let meta = home.load(&row.id.parse()?)?;
+                    let id = row.id.parse()?;
+                    if refresh_pr {
+                        // One GitHub call; the view then reads the fresh copy.
+                        crate::ci::refresh(&home, &id)?;
+                    }
+                    let meta = home.load(&id)?;
                     Ok(crate::board_detail::Detail::read(
                         &home,
                         &RexCli::from_env(),

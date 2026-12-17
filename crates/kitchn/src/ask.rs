@@ -68,12 +68,21 @@ fn options_line(options: &[String], recommend: Option<u32>) -> String {
         .join(" · ")
 }
 
-pub fn run_ask(
-    task: Option<&str>,
-    text: &str,
-    options: &[String],
-    recommend: Option<u32>,
-) -> Result<()> {
+/// What a question offers beside its text.
+#[derive(Debug, Default)]
+pub struct Offer {
+    /// The answers offered.
+    pub options: Vec<String>,
+    /// Which one is recommended, from 1.
+    pub recommend: Option<u32>,
+    /// What a yes would do.
+    pub action: Option<kitchn_core::AskAction>,
+    /// The task it is about, when not the asker.
+    pub about: Option<String>,
+}
+
+pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
+    let (options, recommend) = (&offer.options, offer.recommend);
     let home = Home::from_env()?;
     let raw = task
         .map(str::to_owned)
@@ -84,10 +93,16 @@ pub fn run_ask(
         bail!("the question is empty");
     }
     let options = checked_options(options, recommend)?;
+    if let Some(about) = &offer.about {
+        home.load(&TaskId::new(about)?)
+            .with_context(|| format!("--about {about}: no such task"))?;
+    }
     let asking = kitchn_core::Asking {
         text: &text,
         options: &options,
         recommended: recommend,
+        action: offer.action,
+        about: offer.about.as_deref(),
     };
     if crate::sous::of_task(&home, &raw).is_some() {
         // The sous-chef asks the owner: on the board, not in its terminal.

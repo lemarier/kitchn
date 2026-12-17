@@ -109,6 +109,35 @@ pub fn without_tag(text: &str) -> &str {
     }
 }
 
+/// A shell command without its set-up: `cd …`, `S=…` assignments and
+/// `source …` steps dropped, so what it runs shows.
+#[must_use]
+pub fn plain_command(command: &str) -> String {
+    let steps: Vec<&str> = command
+        .split([';', '\n'])
+        .flat_map(|s| s.split("&&"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_setup = |s: &str| {
+        s.starts_with("cd ")
+            || s.starts_with("source ")
+            || s.starts_with("export ")
+            || (s.split_once('=').is_some_and(|(k, v)| {
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    && !v.contains(' ')
+            }))
+    };
+    let kept: Vec<&str> = steps.iter().copied().filter(|s| !is_setup(s)).collect();
+    if kept.is_empty() {
+        steps.join("; ")
+    } else {
+        kept.join("; ")
+    }
+}
+
 /// The pipeline on one line, the current step highlighted with `label`.
 #[must_use]
 pub fn pipeline(current: Stage, label: &str) -> Line<'static> {
@@ -274,6 +303,8 @@ pub struct Detail {
     pub hooked: bool,
     /// Its processes using CPU now (the agent itself left out).
     pub busy: Vec<crate::procs::Proc>,
+    /// Its pull request, as the heartbeat last saved it.
+    pub pr: Option<crate::ci::PrInfo>,
 }
 
 impl Detail {
@@ -310,6 +341,7 @@ impl Detail {
             .filter(|p| !p.is_agent() && p.cpu >= 5.0)
             .collect();
         Self {
+            pr: crate::ci::saved(home, &meta),
             runs: crate::hook::task_runs(home, &meta.id),
             hooked: home.task_dir(&meta.id).join("runs.jsonl").exists(),
             busy,
@@ -531,6 +563,82 @@ impl Detail {
             .collect()
     }
 
+    /// The pull request: state, review, checks, size, reviewers.
+    fn pr_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(pr) = &self.pr else {
+            return Vec::new();
+        };
+        let key = |k: &str| Span::from(format!("{k:<9}")).dim();
+        let word = |w: &str, c: Color| Span::from(w.to_lowercase().replace('_', " ")).fg(c);
+        let state = match pr.state.as_str() {
+            "MERGED" => word("merged", Color::Magenta),
+            "CLOSED" => word("closed", Color::Red),
+            "draft" => word("draft", Color::Gray),
+            _ => word("open", Color::Green),
+        };
+        let mut lines = vec![
+            Line::from(vec![
+                Span::from(format!("#{} ", pr.number)).bold(),
+                Span::from(clip(&pr.title, width.saturating_sub(8))).bold(),
+            ]),
+            Line::from(vec![
+                key("state"),
+                state,
+                Span::from("  ·  ").dim(),
+                Span::from(format!("+{} −{}", pr.size.0, pr.size.1)),
+                Span::from(format!(" in {} files", pr.size.2)).dim(),
+            ]),
+        ];
+        let review = match pr.review.as_str() {
+            "APPROVED" => word("approved", Color::Green),
+            "CHANGES_REQUESTED" => word("changes requested", Color::Yellow),
+            "REVIEW_REQUIRED" => word("review required", Color::Cyan),
+            "" => Span::from("none yet").dim(),
+            other => word(other, Color::Gray),
+        };
+        let mut review_line = vec![key("review"), review];
+        for (who, st) in &pr.reviews {
+            review_line.push(Span::from(format!("  {who} ")).dim());
+            review_line.push(Span::from(st.to_lowercase().replace('_', " ")).dim());
+        }
+        lines.push(Line::from(review_line));
+        let mut checks = vec![
+            key("checks"),
+            Span::from(format!("{} ✓", pr.passed)).fg(Color::Green),
+        ];
+        if pr.running > 0 {
+            checks.push(Span::from(format!("  {} running", pr.running)).fg(Color::Yellow));
+        }
+        if !pr.failed.is_empty() {
+            checks.push(Span::from(format!("  {} ✗", pr.failed.len())).fg(Color::Red));
+        }
+        lines.push(Line::from(checks));
+        for (name, _) in pr.failed.iter().take(4) {
+            lines.push(Line::from(vec![
+                Span::from(" ".repeat(9)),
+                Span::from("✗ ").fg(Color::Red),
+                Span::from(clip(name, width.saturating_sub(11))),
+            ]));
+        }
+        if !pr.mergeable.is_empty() && pr.mergeable != "MERGEABLE" && pr.state != "MERGED" {
+            let (text, color) = match pr.mergeable.as_str() {
+                "CONFLICTING" => ("conflicts with its base", Color::Red),
+                _ => ("mergeability not known yet", Color::Gray),
+            };
+            lines.push(Line::from(vec![key("merge"), Span::from(text).fg(color)]));
+        }
+        let ago = if pr.checked_at.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "checked {} ago · ",
+                since(&pr.checked_at, &crate::util::now_utc())
+            )
+        };
+        lines.push(Line::from(format!("{ago}g refreshes · {}", pr.url)).dim());
+        lines
+    }
+
     /// What it is running: the commands its hooks logged, then the
     /// processes busy now.
     fn run_lines(&self) -> Vec<Line<'static>> {
@@ -542,7 +650,7 @@ impl Detail {
             .take(6)
             .map(|r| {
                 let what = if r.description.is_empty() {
-                    r.command.clone()
+                    plain_command(&r.command)
                 } else {
                     r.description.clone()
                 };
@@ -624,6 +732,15 @@ impl Detail {
             )
         };
         let result = self.result_lines(result_w);
+        let pr = self.pr_lines(result_w);
+        let pr_h = if pr.is_empty() {
+            0
+        } else {
+            rows(&pr, u16::try_from(result_w).unwrap_or(u16::MAX)).saturating_add(2)
+        };
+        let pr_block = Paragraph::new(pr)
+            .wrap(Wrap { trim: false })
+            .block(boxed("pull request").border_style(Style::new().fg(Color::Magenta)));
         let head_lines = vec![self.strip(), self.identity()];
         let head_h = rows(&head_lines, area.width);
         let [head, now_area, rest] = Layout::vertical([
@@ -654,12 +771,16 @@ impl Detail {
         if narrow {
             // One column: what it did, the feed, what runs.
             let result_h = rows(&result, rest.width.saturating_sub(4)).saturating_add(2);
-            let [result_area, feed_area, run_area] = Layout::vertical([
+            let [pr_area, result_area, feed_area, run_area] = Layout::vertical([
+                Constraint::Length(pr_h),
                 Constraint::Length(result_h.min(rest.height / 3)),
                 Constraint::Min(4),
                 Constraint::Length(run_h),
             ])
             .areas(rest);
+            if pr_h > 0 {
+                frame.render_widget(pr_block, pr_area);
+            }
             frame.render_widget(result_block, result_area);
             frame.render_widget(feed, feed_area);
             frame.render_widget(running, run_area);
@@ -667,9 +788,14 @@ impl Detail {
         }
         let [main, run_area] =
             Layout::vertical([Constraint::Min(6), Constraint::Length(run_h)]).areas(rest);
-        let [result_area, feed_area] =
+        let [left, feed_area] =
             Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
                 .areas(main);
+        let [pr_area, result_area] =
+            Layout::vertical([Constraint::Length(pr_h), Constraint::Min(3)]).areas(left);
+        if pr_h > 0 {
+            frame.render_widget(pr_block, pr_area);
+        }
         frame.render_widget(result_block, result_area);
         frame.render_widget(feed, feed_area);
         frame.render_widget(running, run_area);
@@ -679,6 +805,20 @@ impl Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_lose_their_set_up() {
+        assert_eq!(
+            plain_command("cd /w/i89; S=/tmp/s; FSTP_OPS=pay timeout 1600 cargo test -p x"),
+            "FSTP_OPS=pay timeout 1600 cargo test -p x"
+        );
+        assert_eq!(
+            plain_command("cd /w && source env.sh && make test"),
+            "make test"
+        );
+        assert_eq!(plain_command("cd /w"), "cd /w");
+        assert_eq!(plain_command(""), "");
+    }
 
     #[test]
     fn clip_folds_and_cuts() {

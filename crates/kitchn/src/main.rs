@@ -17,6 +17,7 @@ mod next;
 mod ops;
 mod peek;
 mod procs;
+mod push;
 mod repo;
 mod setup;
 mod setup_tui;
@@ -112,6 +113,20 @@ enum Command {
         /// Which option you recommend, from 1.
         #[arg(long)]
         recommend: Option<u32>,
+        /// What a yes would do: push, pr, restart, cleanup or decision. The
+        /// board shows what it touches (for push and pr: the commits and files).
+        #[arg(long)]
+        action: Option<kitchn_core::AskAction>,
+        /// The task it is about, when not your own (a sous-chef asking about a cook).
+        #[arg(long)]
+        about: Option<String>,
+    },
+    /// Tie a pull request to a cook by hand; the heartbeat then watches it.
+    Attach {
+        /// The cook's task.
+        id: String,
+        /// The pull request number.
+        pr: u64,
     },
     /// Answer a worker's open question: typed into its tab and recorded.
     Answer {
@@ -367,7 +382,19 @@ fn run(cli: Cli) -> Result<()> {
             text,
             options,
             recommend,
-        } => ask::run_ask(task.as_deref(), &text, &options, recommend),
+            action,
+            about,
+        } => ask::run_ask(
+            task.as_deref(),
+            &text,
+            &ask::Offer {
+                options,
+                recommend,
+                action,
+                about,
+            },
+        ),
+        Command::Attach { id, pr } => ci::attach(&id, pr),
         Command::Answer {
             by,
             question,

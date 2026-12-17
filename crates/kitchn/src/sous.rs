@@ -1,4 +1,4 @@
-//! `kitchn sous`: each repository's sous-chef, a Claude that coordinates
+//! `kitchn souschef`: each repository's sous-chef, a Claude that coordinates
 //! kitchn's work there and is always present: started with the first cook,
 //! reopened when activity arrives, with the project's board under its pane.
 //!
@@ -94,7 +94,7 @@ impl<'a> Sous<'a> {
         fs::rename(&tmp, dir.join("meta.json")).context("saving the sous-chef record")
     }
 
-    /// Whether the owner turned it off (`kitchn sous off`).
+    /// Whether the owner turned it off (`kitchn souschef off`).
     pub fn is_off(&self) -> bool {
         self.dir().join("off").exists()
     }
@@ -120,7 +120,7 @@ impl<'a> Sous<'a> {
         };
         if recent.len() >= MAX_STARTS {
             bail!(
-                "the {} sous-chef started {MAX_STARTS} times in 10 minutes; not again (kitchn sous --force)",
+                "the {} sous-chef started {MAX_STARTS} times in 10 minutes; not again (kitchn souschef --force)",
                 self.name
             );
         }
@@ -265,7 +265,7 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
     let sous = Sous::new(&home, &name);
     if sous.is_off() {
         eprintln!(
-            "kitchn: the {name} sous-chef is off (kitchn sous on -C {})",
+            "kitchn: the {name} sous-chef is off (kitchn souschef on -C {})",
             root.display()
         );
         return Ok(false);

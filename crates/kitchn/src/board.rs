@@ -1103,7 +1103,7 @@ impl App {
                     self.message = "empty answer: not sent".into();
                     return;
                 }
-                self.message = send_answer(&q.task, &text);
+                self.message = send_answer(&q.task, q.n, &text);
                 let _ = refresh.send(());
             }
             _ => {}
@@ -1112,10 +1112,10 @@ impl App {
 }
 
 /// Runs `kitchn answer --by owner`, and says how it went.
-fn send_answer(task: &str, text: &str) -> String {
+fn send_answer(task: &str, n: u32, text: &str) -> String {
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
     match Command::new(exe)
-        .args(["answer", "--by", "owner", task, text])
+        .args(["answer", "--by", "owner", "--q", &n.to_string(), task, text])
         .output()
     {
         Ok(out) if out.status.success() && task.ends_with("-sous") => {

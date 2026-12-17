@@ -107,7 +107,7 @@ pub fn run_tell(task: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run_answer(id: &str, text: &str, by: &str) -> Result<()> {
+pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: &str) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let text = one_line(text);
@@ -122,11 +122,18 @@ pub fn run_answer(id: &str, text: &str, by: &str) -> Result<()> {
     if let Some(sous) = crate::sous::of_task(&home, id) {
         let block = sous.block.context("the sous-chef has no tab")?;
         if !rex.pane_exists(&block)? {
-            bail!("the sous-chef's tab is closed: kitchn sous, then answer again");
+            bail!("the sous-chef's tab is closed: kitchn souschef, then answer again");
         }
-        rex.send_line(&block, &format!("Answer from {who}: {text}"))?;
-        let answered =
-            kitchn_core::answer_open_questions(&home, &TaskId::new(id)?, &text, by, &now_utc())?;
+        let about = only.map_or_else(String::new, |n| format!(" (Q{n})"));
+        rex.send_line(&block, &format!("Answer from {who}{about}: {text}"))?;
+        let answered = kitchn_core::answer_open_questions(
+            &home,
+            &TaskId::new(id)?,
+            only,
+            &text,
+            by,
+            &now_utc(),
+        )?;
         let qs: Vec<String> = answered
             .unwrap_or_default()
             .iter()

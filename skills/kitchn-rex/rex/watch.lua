@@ -102,7 +102,7 @@ end
 local function flush()
   for root, lines in pairs(pending) do
     if #lines > 0 then
-      kitchn_detached({ "sous", "tell", "-C", root, "kitchn events: " .. table.concat(lines, "; ") }, true)
+      kitchn_detached({ "souschef", "tell", "-C", root, "kitchn events: " .. table.concat(lines, "; ") }, true)
     end
   end
   pending = {}

@@ -126,7 +126,7 @@ pub fn answer(
     by: &str,
     now: &str,
 ) -> Result<Option<Vec<u32>>> {
-    let Some(open) = answer_open(home, &meta.id, text, by, now)? else {
+    let Some(open) = answer_open(home, &meta.id, None, text, by, now)? else {
         return Ok(None);
     };
     meta.extra.remove("question_at");
@@ -134,24 +134,26 @@ pub fn answer(
     Ok(Some(open))
 }
 
-/// Answers every open question under `id` (see [`record`]). `None` when
-/// nothing was open.
+/// Answers the open questions under `id` (see [`record`]): question `only`,
+/// or all of them. `None` when nothing matching was open.
 ///
 /// # Errors
 /// When the questions cannot be written.
 pub fn answer_open(
     home: &Home,
     id: &TaskId,
+    only: Option<u32>,
     text: &str,
     by: &str,
     now: &str,
 ) -> Result<Option<Vec<u32>>> {
     let mut all = questions(home, id);
-    let open: Vec<u32> = all.iter().filter(|q| q.is_open()).map(|q| q.n).collect();
+    let picked = |q: &Question| q.is_open() && only.is_none_or(|n| q.n == n);
+    let open: Vec<u32> = all.iter().filter(|q| picked(q)).map(|q| q.n).collect();
     if open.is_empty() {
         return Ok(None);
     }
-    for q in all.iter_mut().filter(|q| q.is_open()) {
+    for q in all.iter_mut().filter(|q| picked(q)) {
         q.answered_at = Some(now.to_owned());
         q.answer = Some(text.trim().to_owned());
         q.answered_by = Some(by.to_owned());
@@ -250,13 +252,23 @@ mod tests {
         let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
         let q = record(&home, &id, "Push #107?", "t1").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(q.n, 1);
+        let q2 = record(&home, &id, "Restart #75?", "t1").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
-            answer_open(&home, &id, "yes", "owner", "t2").unwrap_or_default(),
+            answer_open(&home, &id, Some(1), "yes", "owner", "t2").unwrap_or_default(),
             Some(vec![1])
         );
         assert_eq!(
-            answer_open(&home, &id, "again", "owner", "t3").unwrap_or_default(),
+            answer_open(&home, &id, Some(1), "again", "owner", "t3").unwrap_or_default(),
             None
+        );
+        assert!(
+            questions(&home, &id)
+                .iter()
+                .any(|q| q.n == q2.n && q.is_open())
+        );
+        assert_eq!(
+            answer_open(&home, &id, None, "no", "owner", "t4").unwrap_or_default(),
+            Some(vec![2])
         );
         assert_eq!(
             questions(&home, &id)

@@ -94,8 +94,9 @@ enum Command {
         #[arg(long)]
         say: Option<String>,
     },
-    /// Ask the repository's sous-chef a question (from a worker's tab), then
-    /// stop: the answer is typed into the tab.
+    /// Ask a question, then stop: from a worker's tab it goes to the
+    /// sous-chef; from the sous-chef's tab, to the owner on the board's
+    /// Questions tab. The answer is typed into the asking tab.
     Ask {
         /// The asking task (default: `KR_TASK`).
         #[arg(long)]
@@ -108,6 +109,9 @@ enum Command {
         /// Who answers: sous-chef or owner (owner also tells the sous-chef).
         #[arg(long, default_value = "sous-chef", value_parser = ["sous-chef", "owner"])]
         by: String,
+        /// Answer only this question number (default: all open ones).
+        #[arg(long = "q")]
+        question: Option<u32>,
         /// The task that asked.
         id: String,
         /// The answer.
@@ -115,6 +119,7 @@ enum Command {
     },
     /// The project's sous-chef: start or reopen it (default), say something to
     /// it, turn it on or off, or list every project's.
+    #[command(name = "souschef", alias = "sous")]
     Sous {
         #[command(subcommand)]
         action: Option<SousAction>,
@@ -349,7 +354,12 @@ fn run(cli: Cli) -> Result<()> {
             SousAction::List => sous::list(),
         },
         Command::Ask { task, text } => ask::run_ask(task.as_deref(), &text),
-        Command::Answer { by, id, text } => ask::run_answer(&id, &text, &by),
+        Command::Answer {
+            by,
+            question,
+            id,
+            text,
+        } => ask::run_answer(&id, question, &text, &by),
         Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),

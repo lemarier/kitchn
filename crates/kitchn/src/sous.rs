@@ -166,21 +166,7 @@ fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
         .filter(|r| !r.is_empty())
     {
         Some(s) => s,
-        None => run(
-            "gh",
-            &[
-                "repo",
-                "view",
-                "--json",
-                "nameWithOwner",
-                "-q",
-                ".nameWithOwner",
-            ],
-            Some(&root),
-        )
-        .context("gh cannot resolve the repository")?
-        .trim()
-        .to_owned(),
+        None => crate::code_host::CodeHost::detect(&root, crate::account::gh_program()).repo(),
     };
     Ok((root, name, slug))
 }

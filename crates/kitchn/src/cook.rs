@@ -9,7 +9,6 @@ use kitchn_core::{
     Agent, Briefs, COOK_REPORT, Card, Config, CookBrief, Home, Reader, RexCli, Role, StackInfo,
     TaskId, TaskMeta, install_standards, role_card, standards_for, state_of,
 };
-use serde::Deserialize;
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
 use crate::repo::{Repo, cook_worktree, exclude_add, run, slugify};
@@ -29,14 +28,7 @@ pub struct CookArgs<'a> {
     pub base: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct IssueView {
-    number: u64,
-    title: String,
-    body: String,
-    state: String,
-    url: String,
-}
+type IssueView = crate::code_host::Issue;
 
 /// Refuses when the task id is open already: one live task per id.
 pub fn refuse_open(home: &Home, rex: &RexCli, id: &TaskId) -> Result<()> {
@@ -216,22 +208,8 @@ fn ensure_new_branch(repo: &Repo, branch: &str) -> Result<()> {
 
 /// The issue, refused unless it is open.
 fn fetch_issue(repo: &Repo, number: u64) -> Result<IssueView> {
-    let n = number.to_string();
-    let json = run(
-        "gh",
-        &[
-            "issue",
-            "view",
-            &n,
-            "-R",
-            &repo.slug,
-            "--json",
-            "number,title,body,state,url",
-        ],
-        None,
-    )?;
-    let issue: IssueView = serde_json::from_str(&json).context("reading the issue")?;
-    if issue.state != "OPEN" {
+    let issue = repo.host.issue(number)?;
+    if !issue.open {
         bail!("issue #{number} is not open");
     }
     Ok(issue)

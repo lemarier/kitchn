@@ -8,6 +8,7 @@ mod board_detail;
 mod board_questions;
 mod briefs;
 mod ci;
+mod code_host;
 mod cook;
 mod done;
 mod fix;

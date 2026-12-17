@@ -16,7 +16,7 @@ use crate::activity::note;
 use crate::util::now_utc;
 
 /// What one `gh pr view` asks for: the checks, and what the board shows.
-const FIELDS: &str = "number,title,url,state,isDraft,headRefOid,reviewDecision,mergeable,additions,deletions,changedFiles,statusCheckRollup,latestReviews";
+pub const FIELDS: &str = "number,title,url,state,isDraft,headRefOid,reviewDecision,mergeable,additions,deletions,changedFiles,statusCheckRollup,latestReviews";
 
 /// The pull request, as `gh pr view --json` gives it.
 #[derive(Debug, Deserialize)]
@@ -63,87 +63,72 @@ struct Author {
     login: String,
 }
 
-/// A pull request as the board shows it, from the copy the heartbeat saved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrInfo {
-    /// Its number.
-    pub number: u64,
-    /// Its title.
-    pub title: String,
-    /// Its page.
-    pub url: String,
-    /// OPEN, MERGED, CLOSED; "draft" when an open draft.
-    pub state: String,
-    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty.
-    pub review: String,
-    /// MERGEABLE, CONFLICTING, UNKNOWN.
-    pub mergeable: String,
-    /// Lines added, removed, and files changed.
-    pub size: (u64, u64, u64),
-    /// Checks that passed.
-    pub passed: usize,
-    /// Checks still running.
-    pub running: usize,
-    /// Failed checks: (name, link).
-    pub failed: Vec<(String, String)>,
-    /// Each reviewer's latest review: (login, state).
-    pub reviews: Vec<(String, String)>,
-    /// When the copy was taken (ISO UTC).
-    pub checked_at: String,
+/// A pull or merge request as the board shows it, from the copy the
+/// heartbeat saved.
+pub type PrInfo = crate::code_host::Change;
+
+/// Reads a `gh pr view --json FIELDS` answer as a [`PrInfo`].
+///
+/// # Errors
+/// When it is not that JSON.
+pub fn from_github(json: &str, checked_at: &str) -> serde_json::Result<PrInfo> {
+    let pr: PrView = serde_json::from_str(json)?;
+    let failed = failed_checks(&pr.status_check_rollup);
+    let running = pr
+        .status_check_rollup
+        .iter()
+        .filter(|c| is_running(c))
+        .count();
+    let passed = pr
+        .status_check_rollup
+        .len()
+        .saturating_sub(running + failed.len());
+    Ok(PrInfo {
+        number: pr.number,
+        title: pr.title,
+        url: pr.url,
+        state: if pr.is_draft && pr.state == "OPEN" {
+            "draft".into()
+        } else {
+            pr.state
+        },
+        review: pr.review_decision.unwrap_or_default(),
+        mergeable: pr.mergeable.unwrap_or_default(),
+        size: (pr.additions, pr.deletions, pr.changed_files),
+        passed,
+        running,
+        failed,
+        reviews: pr
+            .latest_reviews
+            .into_iter()
+            .map(|r| (r.author.map(|a| a.login).unwrap_or_default(), r.state))
+            .collect(),
+        head: pr.head_ref_oid,
+        checked_at: checked_at.to_owned(),
+    })
 }
 
-impl PrInfo {
-    /// Reads a saved `gh pr view` answer.
-    ///
-    /// # Errors
-    /// When it is not that JSON.
-    pub fn parse(json: &str, checked_at: &str) -> serde_json::Result<Self> {
-        let pr: PrView = serde_json::from_str(json)?;
-        let failed = failed_checks(&pr.status_check_rollup);
-        let running = pr
-            .status_check_rollup
-            .iter()
-            .filter(|c| is_running(c))
-            .count();
-        let passed = pr
-            .status_check_rollup
-            .len()
-            .saturating_sub(running + failed.len());
-        Ok(Self {
-            number: pr.number,
-            title: pr.title,
-            url: pr.url,
-            state: if pr.is_draft && pr.state == "OPEN" {
-                "draft".into()
-            } else {
-                pr.state
-            },
-            review: pr.review_decision.unwrap_or_default(),
-            mergeable: pr.mergeable.unwrap_or_default(),
-            size: (pr.additions, pr.deletions, pr.changed_files),
-            passed,
-            running,
-            failed,
-            reviews: pr
-                .latest_reviews
-                .into_iter()
-                .map(|r| (r.author.map(|a| a.login).unwrap_or_default(), r.state))
-                .collect(),
-            checked_at: checked_at.to_owned(),
-        })
-    }
-}
-
-/// Where the heartbeat keeps a task's latest `gh pr view` answer.
+/// Where the heartbeat keeps a task's latest copy of its change request.
 fn saved_path(home: &Home, id: &kitchn_core::TaskId) -> PathBuf {
+    home.task_dir(id).join("change.json")
+}
+
+/// Where an older kitchn kept the raw `gh pr view` answer.
+fn legacy_path(home: &Home, id: &kitchn_core::TaskId) -> PathBuf {
     home.task_dir(id).join("pr.json")
 }
 
-/// The task's pull request as last fetched, if any.
+/// The task's pull or merge request as last fetched, if any.
 #[must_use]
 pub fn saved(home: &Home, meta: &TaskMeta) -> Option<PrInfo> {
-    let json = std::fs::read_to_string(saved_path(home, &meta.id)).ok()?;
-    PrInfo::parse(&json, &meta.extra_str("ci_checked_at").unwrap_or_default()).ok()
+    if let Some(c) = std::fs::read_to_string(saved_path(home, &meta.id))
+        .ok()
+        .and_then(|j| serde_json::from_str(&j).ok())
+    {
+        return Some(c);
+    }
+    let json = std::fs::read_to_string(legacy_path(home, &meta.id)).ok()?;
+    from_github(&json, &meta.extra_str("ci_checked_at").unwrap_or_default()).ok()
 }
 
 fn is_running(c: &Check) -> bool {
@@ -231,29 +216,31 @@ impl Verdict {
     }
 }
 
-/// Reads `gh pr view --json state,headRefOid,statusCheckRollup` output: the
-/// head it is about and its verdict.
+/// Where a change request's checks stand.
+#[must_use]
+pub fn verdict_of(c: &PrInfo) -> Verdict {
+    if !c.is_open() {
+        Verdict::Closed
+    } else if !c.failed.is_empty() {
+        Verdict::Red(c.failed.clone())
+    } else if c.running > 0 {
+        Verdict::Running
+    } else {
+        Verdict::Green
+    }
+}
+
+/// Reads a `gh pr view` answer: the head it is about and its verdict.
+#[cfg(test)]
 ///
 /// # Errors
 /// When the output is not that JSON.
 pub fn verdict(json: &str) -> serde_json::Result<(String, Verdict)> {
-    let pr: PrView = serde_json::from_str(json)?;
-    if pr.state != "OPEN" {
-        return Ok((pr.head_ref_oid, Verdict::Closed));
-    }
-    let failed = failed_checks(&pr.status_check_rollup);
-    let running = pr.status_check_rollup.iter().any(is_running);
-    let v = if !failed.is_empty() {
-        Verdict::Red(failed)
-    } else if running {
-        Verdict::Running
-    } else {
-        Verdict::Green
-    };
-    Ok((pr.head_ref_oid, v))
+    let c = from_github(json, "")?;
+    Ok((c.head.clone(), verdict_of(&c)))
 }
 
-/// Whether to ask GitHub this round: not for closed pull requests, not for
+/// Whether to ask the code host this round: not for closed pull requests, not for
 /// settled checks on the commit the branch is still at.
 #[must_use]
 pub fn worth_asking(
@@ -275,25 +262,15 @@ pub fn worth_asking(
     }
 }
 
-/// Asks GitHub about the task's pull request (one call) and saves the answer
+/// Asks the code host about the task's change request and saves the answer
 /// for the board.
-fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> Option<String> {
-    let out = Command::new(gh_for(home, meta))
-        .args([
-            "pr",
-            "view",
-            &pr.to_string(),
-            "-R",
-            &meta.repo,
-            "--json",
-            FIELDS,
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let json = String::from_utf8_lossy(&out.stdout).into_owned();
-    let _ = std::fs::write(saved_path(home, &meta.id), &json);
-    Some(json)
+fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> Option<PrInfo> {
+    let c = host_for(home, meta).change(pr, &now_utc()).ok()?;
+    if let Ok(json) = serde_json::to_string(&c) {
+        let _ = std::fs::write(saved_path(home, &meta.id), json);
+        let _ = std::fs::remove_file(legacy_path(home, &meta.id));
+    }
+    Some(c)
 }
 
 /// Fetches the task's pull request now (the board's `g`), records its checks'
@@ -306,16 +283,15 @@ pub fn refresh(home: &Home, id: &kitchn_core::TaskId) -> anyhow::Result<PrInfo> 
     let pr = meta
         .pr
         .ok_or_else(|| anyhow::anyhow!("{id} has no pull request"))?;
-    let json = fetch(home, &meta, pr)
-        .ok_or_else(|| anyhow::anyhow!("GitHub did not answer for PR #{pr}"))?;
-    let (head, v) = verdict(&json)?;
-    let now = now_utc();
-    meta.extra.insert("ci_state".into(), v.word().into());
-    meta.extra.insert("ci_head".into(), head.into());
+    let c = fetch(home, &meta, pr)
+        .ok_or_else(|| anyhow::anyhow!("the code host did not answer for #{pr}"))?;
     meta.extra
-        .insert("ci_checked_at".into(), now.clone().into());
+        .insert("ci_state".into(), verdict_of(&c).word().into());
+    meta.extra.insert("ci_head".into(), c.head.clone().into());
+    meta.extra
+        .insert("ci_checked_at".into(), c.checked_at.clone().into());
     home.save(&meta)?;
-    Ok(PrInfo::parse(&json, &now)?)
+    Ok(c)
 }
 
 /// `kitchn attach <task> <pr>`: ties a pull request to a cook by hand; the
@@ -332,6 +308,7 @@ pub fn attach(id: &str, pr: u64) -> anyhow::Result<()> {
     }
     home.save(&meta)?;
     let _ = std::fs::remove_file(saved_path(&home, &meta.id));
+    let _ = std::fs::remove_file(legacy_path(&home, &meta.id));
     note(
         &home,
         &meta,
@@ -351,6 +328,11 @@ pub fn failure_message(
     failed: &[(String, String)],
 ) -> String {
     let short = head.get(..8).unwrap_or(head);
+    let logs = if meta.repo.split('/').next().is_some_and(|h| h.contains('.')) {
+        "glab ci trace <job>"
+    } else {
+        "gh run view --log-failed"
+    };
     let list = failed
         .iter()
         .map(|(name, url)| {
@@ -363,7 +345,7 @@ pub fn failure_message(
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "kitchn: CI failed on PR #{pr} ({}, {}) at {short}: {list} | Have the cook fix it: kitchn tell {} \"CI failed on PR #{pr} at {short}: {list}. Read the logs with gh run view --log-failed, fix it, run the matching checks locally, push, then ping.\" If its tab is closed, use kitchn reopen {} --say \"…\" instead. Pushing still needs David's approval unless the journal already gives it.",
+        "kitchn: CI failed on PR #{pr} ({}, {}) at {short}: {list} | Have the cook fix it: kitchn tell {} \"CI failed on PR #{pr} at {short}: {list}. Read the failed logs ({logs}), fix it, run the matching checks locally, push, then ping.\" If its tab is closed, use kitchn reopen {} --say \"…\" instead. Pushing still needs David's approval unless the journal already gives it.",
         meta.id,
         meta.branch.as_deref().unwrap_or("?"),
         meta.id,
@@ -383,16 +365,19 @@ fn local_head(worktree: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn gh_for(home: &Home, meta: &TaskMeta) -> PathBuf {
+/// The code host of a task, with its project's `gh` account.
+#[must_use]
+pub fn host_for(home: &Home, meta: &TaskMeta) -> crate::code_host::CodeHost {
     let project = meta
         .root
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    crate::account::wrapper_dir(home, project)
+    let gh = crate::account::wrapper_dir(home, project)
         .ok()
         .flatten()
-        .map_or_else(|| PathBuf::from("gh"), |d| d.join("gh"))
+        .map_or_else(|| PathBuf::from("gh"), |d| d.join("gh"));
+    crate::code_host::CodeHost::from_repo(&meta.repo, gh)
 }
 
 /// One heartbeat's look at every cook's pull request.
@@ -411,9 +396,10 @@ pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
         ) {
             continue;
         }
-        let Some((head, v)) = fetch(home, meta, pr).and_then(|json| verdict(&json).ok()) else {
+        let Some(c) = fetch(home, meta, pr) else {
             continue;
         };
+        let (head, v) = (c.head.clone(), verdict_of(&c));
         let told = meta.extra_str("ci_told").is_some_and(|t| t == head);
         let was = meta.extra_str("ci_state");
         if !confirm {
@@ -570,7 +556,7 @@ mod tests {
         let json = format!(
             r#"{{"number":115,"title":"Coordinator board","url":"https://x/115","state":"OPEN","isDraft":false,"headRefOid":"82602d8c","reviewDecision":"CHANGES_REQUESTED","mergeable":"MERGEABLE","additions":120,"deletions":7,"changedFiles":9,"statusCheckRollup":[{PASS},{FAIL},{RUNNING}],"latestReviews":[{{"author":{{"login":"dana"}},"state":"CHANGES_REQUESTED"}}]}}"#
         );
-        let p = PrInfo::parse(&json, "t").unwrap_or_else(|e| unreachable!("{e}"));
+        let p = from_github(&json, "t").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             (p.number, p.state.as_str(), p.size),
             (115, "OPEN", (120, 7, 9))
@@ -580,9 +566,9 @@ mod tests {
             p.reviews,
             [("dana".to_owned(), "CHANGES_REQUESTED".to_owned())]
         );
-        let draft = PrInfo::parse(r#"{"state":"OPEN","isDraft":true,"headRefOid":"a"}"#, "t")
+        let draft = from_github(r#"{"state":"OPEN","isDraft":true,"headRefOid":"a"}"#, "t")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(draft.state, "draft");
-        assert!(PrInfo::parse("{}", "t").is_err());
+        assert!(from_github("{}", "t").is_err());
     }
 }

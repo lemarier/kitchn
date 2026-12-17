@@ -12,7 +12,7 @@ use kitchn_core::{
 };
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
-use crate::repo::{probe, run};
+
 use crate::util::say;
 use serde::Deserialize;
 
@@ -36,29 +36,9 @@ pub struct FixArgs {
     pub again: bool,
 }
 
-/// The open pull request whose head is `branch`.
-fn open_pr(slug: &str, branch: &str) -> Option<u64> {
-    probe(
-        "gh",
-        &[
-            "pr",
-            "list",
-            "-R",
-            slug,
-            "--head",
-            branch,
-            "--state",
-            "open",
-            "--json",
-            "number",
-            "--jq",
-            ".[0].number // empty",
-        ],
-        None,
-    )?
-    .trim()
-    .parse()
-    .ok()
+/// The open pull or merge request whose source is `branch`.
+fn open_pr(home: &Home, meta: &TaskMeta, branch: &str) -> Option<u64> {
+    crate::ci::host_for(home, meta).change_for_branch(branch, false)
 }
 
 /// The latest inspection of the cook with a saved result.
@@ -132,29 +112,25 @@ fn threads_markdown(threads: &[Thread]) -> String {
         .join("\n")
 }
 
-/// Unresolved review threads of a pull request, as Markdown.
-fn review_threads(slug: &str, pr: u64) -> Result<String> {
+/// Unresolved review threads of a GitHub pull request, as Markdown.
+pub fn github_threads(host: &crate::code_host::CodeHost, slug: &str, pr: u64) -> Result<String> {
     let (o, n) = slug.split_once('/').context("odd repository name")?;
     let query = "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){
         reviewThreads(first:100){nodes{isResolved path line comments(first:20){nodes{author{login} body}}}}}}}";
-    let json = run(
-        "gh",
-        &[
-            "api",
-            "graphql",
-            "-f",
-            &format!("o={o}"),
-            "-f",
-            &format!("n={n}"),
-            "-F",
-            &format!("p={pr}"),
-            "-f",
-            &format!("query={query}"),
-            "--jq",
-            ".data.repository.pullRequest.reviewThreads.nodes",
-        ],
-        None,
-    )?;
+    let json = host.gh_run(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("o={o}"),
+        "-f",
+        &format!("n={n}"),
+        "-F",
+        &format!("p={pr}"),
+        "-f",
+        &format!("query={query}"),
+        "--jq",
+        ".data.repository.pullRequest.reviewThreads.nodes",
+    ])?;
     let threads: Vec<Thread> = serde_json::from_str(&json).context("reading the review threads")?;
     Ok(threads_markdown(&threads))
 }
@@ -189,7 +165,7 @@ fn gather(
     }
     let threads = if args.pr_threads {
         let p = pr.with_context(|| format!("no open PR for {branch}"))?;
-        review_threads(&meta.repo, p)?
+        crate::ci::host_for(home, meta).review_threads(p)?
     } else {
         String::new()
     };
@@ -282,7 +258,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
     }
     let agent = args.agent.unwrap_or(meta.agent);
 
-    let pr = open_pr(&meta.repo, &branch);
+    let pr = open_pr(&home, &meta, &branch);
     let (sources, threads, note) = gather(&home, args, &meta, &id, &branch, pr)?;
 
     // Keep the previous report; the new agent writes a fresh one.

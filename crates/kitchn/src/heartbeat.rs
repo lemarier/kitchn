@@ -156,13 +156,6 @@ fn beat(
     Ok(())
 }
 
-/// `kitchn heartbeat [--confirm]`.
-/// The pull request number in `gh pr list --json number --jq '.[0].number // empty'`
-/// output, if any.
-fn pr_number(out: &str) -> Option<u64> {
-    out.trim().parse().ok()
-}
-
 /// The commit `origin/<branch>` points at, as git knows it locally (no
 /// network): set once the branch was pushed from any checkout of the repo.
 fn pushed_head(root: &std::path::Path, branch: &str) -> Option<String> {
@@ -222,34 +215,7 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
         ) {
             continue;
         }
-        let project = meta
-            .root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let gh = crate::account::wrapper_dir(home, project)
-            .ok()
-            .flatten()
-            .map_or_else(|| std::path::PathBuf::from("gh"), |d| d.join("gh"));
-        let out = std::process::Command::new(gh)
-            .args([
-                "pr",
-                "list",
-                "-R",
-                &meta.repo,
-                "--head",
-                branch,
-                "--state",
-                "all",
-                "--json",
-                "number",
-                "--jq",
-                ".[0].number // empty",
-            ])
-            .output();
-        let found = out
-            .ok()
-            .and_then(|o| pr_number(&String::from_utf8_lossy(&o.stdout)));
+        let found = crate::ci::host_for(home, meta).change_for_branch(branch, true);
         if !confirm {
             match found {
                 Some(n) => println!("{}: PR #{n} found for {branch}", meta.id),
@@ -463,13 +429,6 @@ mod tests {
         assert!(text.contains("Everything is pushed to PR #113."));
         assert!(idle_message(&m, 7, "", Some(2)).contains("2 commits not on PR #113 yet."));
         assert!(idle_message(&m, 7, "", None).contains("could not be read"));
-    }
-
-    #[test]
-    fn a_pr_number_is_read_from_gh_output() {
-        assert_eq!(pr_number("113\n"), Some(113));
-        assert_eq!(pr_number(""), None);
-        assert_eq!(pr_number("no pull requests"), None);
     }
 
     #[test]

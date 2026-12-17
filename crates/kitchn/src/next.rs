@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use kitchn_core::{Home, RexCli, Role, TaskState, state_of};
 use serde::{Deserialize, Serialize};
 
-use crate::repo::{Repo, probe, run};
+use crate::repo::{Repo, probe};
 
 const QUERY: &str = "query($o:String!,$n:String!){repository(owner:$o,name:$n){
   issues(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:ASC}){nodes{number title body
@@ -391,30 +391,39 @@ fn cache_path(home: &Home, root: &Path) -> std::path::PathBuf {
     ))
 }
 
+/// `kitchn next` reads GitHub's issue graph; other hosts are refused plainly.
+fn github_only(repo: &Repo) -> Result<()> {
+    match &repo.host {
+        crate::code_host::CodeHost::GitHub { .. } => Ok(()),
+        other => anyhow::bail!(
+            "kitchn next reads GitHub issues only for now ({}): say what to cook, or cook an issue by number",
+            other.describe()
+        ),
+    }
+}
+
 /// `kitchn next`: prints the list (a table, or JSON) and saves it.
 pub fn run_next(dir: &Path, json: bool) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(dir)?;
+    github_only(&repo)?;
     let (owner, name) = repo.slug.split_once('/').context("odd repository name")?;
     let (o, n) = (owner.to_owned(), name.to_owned());
+    let host = repo.host.clone();
     let gh = thread::spawn(move || {
-        run(
-            "gh",
-            &[
-                "api",
-                "graphql",
-                "-f",
-                &format!("o={o}"),
-                "-f",
-                &format!("n={n}"),
-                "-f",
-                &format!("query={QUERY}"),
-                "--jq",
-                ".data.repository",
-            ],
-            None,
-        )
+        host.gh_run(&[
+            "api",
+            "graphql",
+            "-f",
+            &format!("o={o}"),
+            "-f",
+            &format!("n={n}"),
+            "-f",
+            &format!("query={QUERY}"),
+            "--jq",
+            ".data.repository",
+        ])
     });
 
     let base = repo.default_base();

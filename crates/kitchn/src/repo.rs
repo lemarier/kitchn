@@ -1,4 +1,4 @@
-//! The repository a command works on: git, `gh`, branches and worktrees.
+//! The repository a command works on: git, its code host, branches and worktrees.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +6,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, TaskId};
+
+use crate::code_host::CodeHost;
 
 /// Runs a program and returns its standard output.
 pub fn run(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
@@ -35,19 +37,21 @@ pub fn probe(program: &str, args: &[&str], cwd: Option<&Path>) -> Option<String>
     run(program, args, cwd).ok()
 }
 
-/// A checkout and the GitHub repository behind it.
+/// A checkout and where it is hosted.
 #[derive(Debug, Clone)]
 pub struct Repo {
     /// The main checkout.
     pub root: PathBuf,
     /// Its folder name, used in task ids and session names.
     pub name: String,
-    /// `owner/name` on GitHub.
+    /// What tasks keep as their `repo` (see [`CodeHost::repo`]).
     pub slug: String,
+    /// Where its issues and change requests live.
+    pub host: CodeHost,
 }
 
 impl Repo {
-    /// The checkout containing `dir`, and its GitHub name from `gh`.
+    /// The checkout containing `dir`, and where it is hosted (from `origin`).
     pub fn resolve(dir: &Path) -> Result<Self> {
         let root = run("git", &["rev-parse", "--show-toplevel"], Some(dir))
             .with_context(|| format!("not a git checkout: {}", dir.display()))?;
@@ -58,22 +62,14 @@ impl Repo {
             .context("checkout has no folder name")?
             .to_owned();
         crate::account::use_project(&kitchn_core::Home::from_env()?, &name)?;
-        let slug = run(
-            "gh",
-            &[
-                "repo",
-                "view",
-                "--json",
-                "nameWithOwner",
-                "-q",
-                ".nameWithOwner",
-            ],
-            Some(&root),
-        )
-        .context("gh cannot resolve the repository")?
-        .trim()
-        .to_owned();
-        Ok(Self { root, name, slug })
+        let host = CodeHost::detect(&root, crate::account::gh_program());
+        let slug = host.repo();
+        Ok(Self {
+            root,
+            name,
+            slug,
+            host,
+        })
     }
 
     /// `git -C <root> <args>`.
@@ -101,40 +97,11 @@ impl Repo {
     /// Open issues this issue waits on: GitHub's "blocked by" links, else
     /// "Depends on: #N" lines in its body that name open issues.
     pub fn issue_deps(&self, issue: u64, body: &str) -> Vec<u64> {
-        let path = format!("repos/{}/issues/{issue}/dependencies/blocked_by", self.slug);
-        let linked: Vec<u64> = probe(
-            "gh",
-            &[
-                "api",
-                &path,
-                "--jq",
-                ".[] | select(.state == \"open\") | .number",
-            ],
-            None,
-        )
-        .map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect())
-        .unwrap_or_default();
+        let linked = self.host.blocked_by(issue);
         let mut deps = if linked.is_empty() {
             deps_in_body(body)
                 .into_iter()
-                .filter(|d| {
-                    probe(
-                        "gh",
-                        &[
-                            "issue",
-                            "view",
-                            &d.to_string(),
-                            "-R",
-                            &self.slug,
-                            "--json",
-                            "state",
-                            "--jq",
-                            ".state",
-                        ],
-                        None,
-                    )
-                    .is_some_and(|s| s.trim() == "OPEN")
-                })
+                .filter(|d| self.host.issue_open(*d) == Some(true))
                 .collect()
         } else {
             linked
@@ -154,42 +121,7 @@ impl Repo {
         {
             return Some(b);
         }
-        let pr = probe(
-            "gh",
-            &[
-                "issue",
-                "view",
-                &issue.to_string(),
-                "-R",
-                &self.slug,
-                "--json",
-                "closedByPullRequestsReferences",
-                "--jq",
-                "[.closedByPullRequestsReferences[] | .number][0] // empty",
-            ],
-            None,
-        )?;
-        let pr = pr.trim();
-        if pr.is_empty() {
-            return None;
-        }
-        probe(
-            "gh",
-            &[
-                "pr",
-                "view",
-                pr,
-                "-R",
-                &self.slug,
-                "--json",
-                "state,headRefName",
-                "--jq",
-                "select(.state == \"OPEN\") | .headRefName",
-            ],
-            None,
-        )
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        self.host.closing_branch(issue)
     }
 }
 

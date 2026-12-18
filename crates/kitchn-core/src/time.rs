@@ -13,6 +13,22 @@ pub fn now_utc() -> String {
     utc_from_unix(secs)
 }
 
+/// Now, in UTC to the millisecond, as `2026-12-17T14:05:09.123Z`: for
+/// records whose order within a second matters (`kitchn done`, a ping).
+#[must_use]
+pub fn now_utc_millis() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    millis_from(now.as_secs(), now.subsec_millis())
+}
+
+/// `secs` and `millis` (below 1000) as `2026-12-17T14:05:09.123Z`.
+fn millis_from(secs: u64, millis: u32) -> String {
+    let whole = utc_from_unix(secs);
+    format!("{}.{millis:03}Z", whole.strip_suffix('Z').unwrap_or(&whole))
+}
+
 /// Now, in UTC to the nanosecond, as `2026-12-17T14:05:09.123456789Z`.
 #[must_use]
 pub fn now_utc_precise() -> String {
@@ -147,6 +163,43 @@ mod tests {
     fn unix_epoch_and_a_known_date() {
         assert_eq!(utc_from_unix(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc_from_unix(1_797_516_309), "2026-12-17T14:05:09Z");
+    }
+
+    #[test]
+    fn millisecond_times_read_back_to_the_millisecond() {
+        let at = millis_from(951_782_400, 7);
+        assert_eq!(at, "2000-02-29T00:00:00.007Z");
+        assert_eq!(
+            unix_nanos_from_utc(&at),
+            Some(951_782_400 * 1_000_000_000 + 7_000_000)
+        );
+        assert_eq!(unix_from_utc(&at), Some(951_782_400));
+    }
+
+    #[test]
+    fn millisecond_times_keep_their_order_within_a_second() {
+        let (early, late) = (millis_from(10, 0), millis_from(10, 999));
+        assert!(unix_nanos_from_utc(&early) < unix_nanos_from_utc(&late));
+        // A whole-second record of that second reads as its start.
+        assert_eq!(
+            unix_nanos_from_utc(&utc_from_unix(10)),
+            unix_nanos_from_utc(&early)
+        );
+    }
+
+    #[test]
+    fn now_in_milliseconds_has_three_digits_and_is_now() {
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let at = now_utc_millis();
+        let frac = at
+            .strip_suffix('Z')
+            .and_then(|b| b.split_once('.'))
+            .map(|(_, f)| f.len());
+        assert_eq!(frac, Some(3), "{at}");
+        let secs = unix_from_utc(&at).unwrap_or_default();
+        assert!(secs >= before && secs <= before + 1, "{at}");
     }
 
     #[test]

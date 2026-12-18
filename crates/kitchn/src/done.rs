@@ -1,7 +1,9 @@
 //! `kitchn done <task> "<why>"`: the sous-chef (or the owner) marks a cook
 //! finished by hand, when its work is settled but it never wrote a final
-//! report, or its tab waits on a question settled elsewhere. The task then
-//! counts as done and `kitchn tidy` closes its tab; its worktree stays.
+//! report, or its tab waits on something settled elsewhere. The task then
+//! counts as done and `kitchn tidy` closes its tab unless something keeps it
+//! (work it runs, an inspection, an unanswered question, or news after the
+//! mark); its worktree stays.
 
 use anyhow::{Result, bail};
 use kitchn_core::{ActivityKind, Home, TaskId};
@@ -23,9 +25,9 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
             return Some(done.why.clone());
         }
         meta.done = Some(kitchn_core::MarkedDone {
-            // To the nanosecond: tidy tells a ping just after the mark
+            // To the millisecond: tidy tells a ping just after the mark
             // from one just before it.
-            at: kitchn_core::now_utc_precise(),
+            at: kitchn_core::now_utc_millis(),
             why: why.clone(),
         });
         None

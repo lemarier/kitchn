@@ -43,4 +43,6 @@ pub use state::{
     stage, state_of, state_why,
 };
 pub use task::{Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, TaskId, TaskMeta};
-pub use time::{now_utc, now_utc_precise, unix_from_utc, unix_nanos_from_utc, utc_from_unix};
+pub use time::{
+    now_utc, now_utc_millis, now_utc_precise, unix_from_utc, unix_nanos_from_utc, utc_from_unix,
+};

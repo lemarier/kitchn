@@ -918,16 +918,13 @@ mod tests {
 
     /// A context draft from `task` with `text` (padded), made from `commit`.
     fn draft_context(m: &Memory, task: &str, commit: &str, text: &str) {
-        m.start_context_run(
-            &kitchn_core::ContextRunStart {
-                task,
-                commit,
-                branch: "main",
-                root: "/src/kitchen".into(),
-                now: NOW,
-            },
-            || Ok::<(), kitchn_core::Error>(()),
-        )
+        m.start_context_run(&kitchn_core::ContextRunStart {
+            task,
+            commit,
+            branch: "main",
+            root: "/src/kitchen".into(),
+            now: NOW,
+        })
         .unwrap_or_else(|e| unreachable!("{e}"));
         m.draft_context(task, &padded(text), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));

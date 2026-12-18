@@ -15,8 +15,9 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use kitchn_core::{
     AcceptedContext, Agent, Briefs, Card, Config, ContextBrief, ContextDraft, ContextDraftKey,
-    ContextRun, ContextRunStart, Home, Memory, MemoryFile, Post, RexCli, TaskId, TaskState,
-    install_standards, line_diff, output_path, role_card, standards_for, state_of, unix_from_utc,
+    ContextRun, ContextRunStart, ContextRunState, Home, Memory, MemoryFile, Post, RexCli, TaskId,
+    TaskState, install_standards, line_diff, output_path, role_card, standards_for, state_of,
+    unix_from_utc,
 };
 
 use crate::memory::Caller;
@@ -125,55 +126,54 @@ fn start(
     let brief = brief(home, repo, &memory, &wt, &sha, &branch)?;
     let mut extra = BTreeMap::new();
     extra.insert("context".into(), serde_json::Value::Bool(true));
-    let mut out = None;
-    // A pane that may be running keeps its run; the error is said after.
-    let mut opened_with = None;
-    memory.start_context_run(
-        &ContextRunStart {
-            task: id.as_str(),
-            commit: &sha,
-            branch: &branch,
-            root: repo.root.clone(),
-            now: &now,
+    // On record before anything opens: a launch that dies half-way leaves
+    // the run, so no second worker starts over it.
+    memory.start_context_run(&ContextRunStart {
+        task: id.as_str(),
+        commit: &sha,
+        branch: &branch,
+        root: repo.root.clone(),
+        now: &now,
+    })?;
+    let opened = prepare_brief(
+        home,
+        repo,
+        Start {
+            id: &id,
+            wt: &wt,
+            base_sha: &sha,
+            question: "",
+            agent,
+            model,
+            title: format!("context ({agent})"),
         },
-        || -> Result<()> {
-            let prepared = prepare_brief(
-                home,
-                repo,
-                Start {
-                    id: &id,
-                    wt: &wt,
-                    base_sha: &sha,
-                    question: "",
-                    agent,
-                    model,
-                    title: format!("context ({agent})"),
-                },
-                brief,
-                extra,
-            )?;
-            out = Some(prepared.out.clone());
-            match crate::research::open(home, &rex, prepared, place) {
-                Ok(_) => Ok(()),
-                Err(e)
-                    if crate::research::opened_unsaved(&e).is_some()
-                        || crate::launch::open_unconfirmed(&e) =>
-                {
-                    opened_with = Some(e);
-                    Ok(())
-                }
-                // Not opened: research::open released its task; no run.
-                Err(e) => Err(e),
-            }
-        },
-    )?;
-    if let Some(e) = opened_with {
-        return Err(e.context(format!(
-            "{id} is recorded as the context run; check it with kitchn context show"
-        )));
+        brief,
+        extra,
+    )
+    .and_then(|prepared| {
+        let out = prepared.out.clone();
+        crate::research::open(home, &rex, prepared, place).map(|_| out)
+    });
+    match opened {
+        Ok(out) => {
+            memory.context_run_opened(id.as_str())?;
+            Ok((id, out))
+        }
+        // A pane that may be running keeps its run as starting.
+        Err(e)
+            if crate::research::opened_unsaved(&e).is_some()
+                || crate::launch::open_unconfirmed(&e) =>
+        {
+            Err(e.context(format!(
+                "{id} is recorded as the context run; check it with kitchn context show"
+            )))
+        }
+        // Not opened: research::open released its task; the run ends.
+        Err(e) => {
+            memory.fail_context_run(id.as_str(), &format!("not opened: {e:#}"), &now_utc())?;
+            Err(e)
+        }
     }
-    let out = out.context("the context run was recorded without its task")?;
-    Ok((id, out))
 }
 
 /// The context commis's brief.
@@ -515,7 +515,12 @@ fn showing(
     }
     if let Some(t) = &run.task {
         out.push(String::new());
-        out.push(format!("at work: {t}"));
+        out.push(match run.state {
+            ContextRunState::Running => format!("at work: {t}"),
+            ContextRunState::Starting => {
+                format!("starting: {t} (its launch was not seen to finish: kitchn peek {t})")
+            }
+        });
     }
     if let (Some(at), Some(why)) = (&run.failed_at, &run.failure) {
         out.push(format!("last run failed {at}: {why}"));
@@ -670,16 +675,13 @@ mod tests {
         let memory =
             kitchn_core::Memory::new(&home, "shop", 4096).unwrap_or_else(|e| unreachable!("{e}"));
         memory
-            .start_context_run(
-                &ContextRunStart {
-                    task: "shop-context-1",
-                    commit: "c1",
-                    branch: "main",
-                    root: "/r".into(),
-                    now: T0,
-                },
-                || Ok::<(), kitchn_core::Error>(()),
-            )
+            .start_context_run(&ContextRunStart {
+                task: "shop-context-1",
+                commit: "c1",
+                branch: "main",
+                root: "/r".into(),
+                now: T0,
+            })
             .unwrap_or_else(|e| unreachable!("{e}"));
         let got = collect(&home, &rex, "shop");
         assert!(
@@ -690,6 +692,21 @@ mod tests {
             memory.context_run().ok().and_then(|r| r.task).as_deref(),
             Some("shop-context-1")
         );
+    }
+
+    #[test]
+    fn show_says_a_run_whose_launch_was_not_seen_to_finish() {
+        let mut run = ContextRun {
+            task: Some("shop-context-1".into()),
+            state: ContextRunState::Starting,
+            ..ContextRun::default()
+        };
+        let text = showing("shop", None, None, &run);
+        assert!(text.contains("starting: shop-context-1"), "{text}");
+        run.state = ContextRunState::Running;
+        let text = showing("shop", None, None, &run);
+        assert!(text.contains("at work: shop-context-1"), "{text}");
+        assert!(!showing("shop", None, None, &ContextRun::default()).contains("shop-context"));
     }
 
     #[test]

@@ -141,6 +141,33 @@ pub struct ContextRun {
     /// per staleness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub told_stale: Option<String>,
+    /// Whether its worker was seen open: `starting` from before the launch
+    /// until it returns. A record without it is running.
+    #[serde(skip_serializing_if = "RunState::is_running")]
+    pub state: RunState,
+}
+
+/// Where a context run's launch stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunState {
+    /// Its worker was seen open (or the record predates this field).
+    #[default]
+    Running,
+    /// Recorded before its worker opened; kept when the launch's outcome
+    /// is uncertain, so a second worker is never started over it.
+    Starting,
+}
+
+impl RunState {
+    /// Whether the worker was seen open.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        match self {
+            Self::Running => true,
+            Self::Starting => false,
+        }
+    }
 }
 
 /// A run to record as started.
@@ -255,30 +282,42 @@ impl Memory {
         Ok(self.context_draft()?.map(|d| Busy::Pending(d.task)))
     }
 
-    /// Records a run as started, unless one is at work or a draft waits.
-    /// `save` (the task's record) runs under the same lock first: the run
-    /// is recorded only with its task saved, and at most one at a time.
+    /// Records a run as starting, before its worker is opened, unless one
+    /// is at work or a draft waits: at most one at a time, and a launch
+    /// that dies half-way leaves its run on record. Mark it opened with
+    /// [`Self::context_run_opened`], or end it with
+    /// [`Self::fail_context_run`] when it was not opened.
     ///
     /// # Errors
-    /// [`Error::Invalid`] naming what is in the way; `save`'s error; a
-    /// write error.
-    pub fn start_context_run<E: From<Error>>(
-        &self,
-        start: &RunStart<'_>,
-        save: impl FnOnce() -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
+    /// [`Error::Invalid`] naming what is in the way; a write error.
+    pub fn start_context_run(&self, start: &RunStart<'_>) -> Result<()> {
         let _lock = self.lock()?;
         let mut run = self.context_run()?;
         if let Some(busy) = self.busy(&run)? {
-            return Err(Error::Invalid(busy.to_string()).into());
+            return Err(Error::Invalid(busy.to_string()));
         }
-        save()?;
         run.task = Some(start.task.to_owned());
         run.commit = Some(start.commit.to_owned());
         run.branch = Some(start.branch.to_owned());
         run.root = Some(start.root.clone());
         run.started_at = Some(start.now.to_owned());
-        Ok(self.put_json(RUN, &run)?)
+        run.state = RunState::Starting;
+        self.put_json(RUN, &run)
+    }
+
+    /// Records that `task`'s worker opened; another run's record is left
+    /// alone.
+    ///
+    /// # Errors
+    /// When the state cannot be read or written.
+    pub fn context_run_opened(&self, task: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut run = self.context_run()?;
+        if run.task.as_deref() != Some(task) {
+            return Ok(());
+        }
+        run.state = RunState::Running;
+        self.put_json(RUN, &run)
     }
 
     /// Ends the run of `task` without a draft: it ended with nothing.
@@ -483,6 +522,7 @@ fn clear_task(run: &mut ContextRun) {
     run.branch = None;
     run.root = None;
     run.started_at = None;
+    run.state = RunState::Running;
 }
 
 /// The overview in a commis's final message: trimmed, and without a code
@@ -592,16 +632,13 @@ mod tests {
     }
 
     fn start(m: &Memory, task: &str, commit: &str) -> Result<()> {
-        m.start_context_run(
-            &RunStart {
-                task,
-                commit,
-                branch: "main",
-                root: PathBuf::from("/src/shop"),
-                now: NOW,
-            },
-            || Ok::<(), Error>(()),
-        )
+        m.start_context_run(&RunStart {
+            task,
+            commit,
+            branch: "main",
+            root: PathBuf::from("/src/shop"),
+            now: NOW,
+        })
     }
 
     fn key(m: &Memory) -> DraftKey {
@@ -798,21 +835,46 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_save_records_no_run() {
+    fn a_run_is_on_record_as_starting_before_its_worker_opens() {
         let (_tmp, m) = mem(4096);
-        let failed = m.start_context_run(
-            &RunStart {
-                task: "shop-context-1",
-                commit: "c1",
-                branch: "main",
-                root: PathBuf::from("/src/shop"),
-                now: NOW,
-            },
-            || Err(Error::Invalid("no record".into())),
-        );
-        assert!(failed.is_err());
-        assert_eq!(ok(m.context_run()).task, None);
+        ok(start(&m, "shop-context-1", "c1"));
+        let run = ok(m.context_run());
+        assert_eq!(run.state, RunState::Starting);
+        assert_eq!(run.task.as_deref(), Some("shop-context-1"));
+        // A second start is refused while the first may be opening.
+        assert!(start(&m, "shop-context-2", "c1").is_err());
+        // Another task's opening changes nothing; its own marks it running.
+        ok(m.context_run_opened("shop-context-9"));
+        assert_eq!(ok(m.context_run()).state, RunState::Starting);
+        ok(m.context_run_opened("shop-context-1"));
+        assert_eq!(ok(m.context_run()).state, RunState::Running);
+    }
+
+    #[test]
+    fn a_launch_that_did_not_open_ends_its_run() {
+        let (_tmp, m) = mem(4096);
+        ok(start(&m, "shop-context-1", "c1"));
+        ok(m.fail_context_run("shop-context-1", "not opened: rex refused", NOW));
+        let run = ok(m.context_run());
+        assert_eq!(run.task, None);
+        assert_eq!(run.failure.as_deref(), Some("not opened: rex refused"));
         ok(start(&m, "shop-context-2", "c1"));
+    }
+
+    #[test]
+    fn a_run_record_without_a_state_reads_as_running() {
+        let run: ContextRun = ok(serde_json::from_str(r#"{"task":"shop-context-1"}"#)
+            .map_err(|e| Error::Invalid(e.to_string())));
+        assert_eq!(run.state, RunState::Running);
+        let written = ok(serde_json::to_string(&run).map_err(|e| Error::Invalid(e.to_string())));
+        assert!(!written.contains("state"), "{written}");
+        let starting = ContextRun {
+            state: RunState::Starting,
+            ..run
+        };
+        let written =
+            ok(serde_json::to_string(&starting).map_err(|e| Error::Invalid(e.to_string())));
+        assert!(written.contains(r#""state":"starting""#), "{written}");
     }
 
     #[test]

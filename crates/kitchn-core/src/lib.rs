@@ -33,7 +33,8 @@ pub use home::{Home, HouseLock};
 pub use memory::{
     AcceptedContext, Busy as ContextBusy, ContextDraft, ContextRun, DiffLine,
     DraftKey as ContextDraftKey, Fact, FileState as MemoryFileState, MAX_FACT_CHARS, Memory,
-    MemoryFile, Proposal, ProposalId, RunStart as ContextRunStart, entry_line, line_diff,
+    MemoryFile, Proposal, ProposalId, RunStart as ContextRunStart, RunState as ContextRunState,
+    entry_line, line_diff,
 };
 pub use question::{
     AskAction, Asking, Pick, Question, answer, answer_open as answer_open_questions, ask,

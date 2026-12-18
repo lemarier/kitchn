@@ -93,6 +93,8 @@ pub enum MemorySel {
     Entry,
     /// A proposed fact.
     Proposal,
+    /// The project context's draft.
+    ContextDraft,
 }
 
 /// What the Memory tab asks `y` to confirm.
@@ -253,10 +255,16 @@ fn memory_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
         ],
         (false, None) => vec![Some(views), Some(key("q", "quit", 3))],
         (true, None) => vec![
-            only(selected == Some(MemorySel::Proposal), key("⏎", "accept", 0)),
+            only(
+                matches!(
+                    selected,
+                    Some(MemorySel::Proposal | MemorySel::ContextDraft)
+                ),
+                key("⏎", "accept", 0),
+            ),
             match selected {
                 Some(MemorySel::Entry) => Some(key("d", "delete", 0)),
-                Some(MemorySel::Proposal) => Some(key("d", "reject", 1)),
+                Some(MemorySel::Proposal | MemorySel::ContextDraft) => Some(key("d", "reject", 1)),
                 Some(MemorySel::File) | None => None,
             },
             Some(key("e", "edit file", 1)),
@@ -483,6 +491,11 @@ mod tests {
 
     #[test]
     fn memory_keys_follow_the_selected_row() {
+        assert_eq!(
+            line(memory(Some(MemorySel::ContextDraft), None)),
+            line(memory(Some(MemorySel::Proposal), None)),
+            "the context draft takes the proposal's keys"
+        );
         assert_eq!(
             line(memory(Some(MemorySel::Proposal), None)),
             "⏎ accept · d reject · e edit file · ↑↓ select · r refresh · ⇥ views · q quit"

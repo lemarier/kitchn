@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::home::Home;
 
+mod context;
+pub use context::{AcceptedContext, Busy, ContextDraft, ContextRun, DiffLine, RunStart, line_diff};
+
 /// The longest fact, in characters: memory holds short notes, not documents.
 pub const MAX_FACT_CHARS: usize = 400;
 

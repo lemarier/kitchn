@@ -1,12 +1,17 @@
-//! The board's Memory tab: one project's memory files with their entries,
-//! and the facts workers proposed. Enter accepts a proposal, `d` deletes an
-//! entry or rejects a proposal (after a `y`), `e` opens the file in `$EDITOR`.
+//! The board's Memory tab: one project's context (and its draft, as a diff
+//! against the accepted one), its memory files with their entries, and the
+//! facts workers proposed. Enter accepts a proposal or the context draft,
+//! `d` deletes an entry or rejects a proposal or the draft (after a `y`), `e`
+//! opens a file in `$EDITOR`.
 //!
 //! The files are small and local, so they are read on the UI thread.
 
 use std::path::Path;
 
-use kitchn_core::{Home, Memory, MemoryFile, MemoryFileState, Proposal};
+use kitchn_core::{
+    AcceptedContext, Config, ContextDraft, ContextRun, DiffLine, Home, Memory, MemoryFile,
+    MemoryFileState, Proposal, line_diff, unix_from_utc,
+};
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
@@ -19,6 +24,16 @@ use crate::board_keys::{Confirming, MemorySel};
 /// One line of the tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
+    /// The project context's heading: where the accepted one was made from
+    /// (none yet: `None`), and how many commits old it is when stale.
+    Context {
+        from: Option<String>,
+        stale: Option<u64>,
+    },
+    /// The draft waiting for a decision.
+    ContextDraft(Box<ContextDraft>),
+    /// One line of the draft's diff against the accepted context.
+    Diff(DiffLine),
     /// A memory file: its size, and whether it is over the cap.
     File {
         file: MemoryFile,
@@ -40,7 +55,8 @@ impl Row {
             Self::File { .. } => Some(MemorySel::File),
             Self::Entry { .. } => Some(MemorySel::Entry),
             Self::Proposal(_) => Some(MemorySel::Proposal),
-            Self::Proposals(_) => None,
+            Self::ContextDraft(_) => Some(MemorySel::ContextDraft),
+            Self::Proposals(_) | Self::Context { .. } | Self::Diff(_) => None,
         }
     }
 
@@ -49,7 +65,9 @@ impl Row {
         match self {
             Self::File { file, .. } | Self::Entry { file, .. } => Some(*file),
             Self::Proposal(p) => Some(p.role),
-            Self::Proposals(_) => None,
+            Self::Proposals(_) | Self::Context { .. } | Self::ContextDraft(_) | Self::Diff(_) => {
+                None
+            }
         }
     }
 }
@@ -76,6 +94,47 @@ pub fn rows(files: &[MemoryFileState], proposals: &[Proposal], cap: u64) -> Vec<
             .cloned()
             .map(|p| Row::Proposal(Box::new(p))),
     );
+    out
+}
+
+/// The context's rows: its heading, then a draft and its diff. None when
+/// there is neither an accepted context nor a draft. `now` in seconds.
+#[must_use]
+pub fn context_rows(
+    accepted: Option<&AcceptedContext>,
+    draft: Option<&ContextDraft>,
+    run: &ContextRun,
+    cfg: &Config,
+    now: u64,
+) -> Vec<Row> {
+    if accepted.is_none() && draft.is_none() {
+        return Vec::new();
+    }
+    let from = accepted.map(|c| {
+        format!(
+            "{} at {}, accepted by {}",
+            c.draft.branch,
+            c.draft.commit.get(..12).unwrap_or(&c.draft.commit),
+            c.accepted_by
+        )
+    });
+    let stale = accepted.and_then(|c| {
+        run.behind.filter(|b| {
+            crate::context::stale(
+                *b,
+                &c.draft.made_at,
+                now,
+                cfg.context_refresh_commits,
+                cfg.context_refresh_days,
+            )
+        })
+    });
+    let mut out = vec![Row::Context { from, stale }];
+    if let Some(d) = draft {
+        out.push(Row::ContextDraft(Box::new(d.clone())));
+        let old = accepted.map(|c| c.draft.text.as_str()).unwrap_or_default();
+        out.extend(line_diff(old, &d.text).into_iter().map(Row::Diff));
+    }
     out
 }
 
@@ -188,9 +247,25 @@ impl MemoryTab {
             }
         }
         let Some(m) = &self.memory else { return };
-        match m.files().and_then(|f| Ok((f, m.proposals()?))) {
-            Ok((files, proposals)) => {
-                self.rows = rows(&files, &proposals, m.cap());
+        let cfg = Home::from_env()
+            .ok()
+            .and_then(|h| Config::load(&h).ok())
+            .unwrap_or_default();
+        let now = unix_from_utc(&crate::util::now_utc()).unwrap_or(0);
+        let read = m.files().and_then(|f| {
+            let context = context_rows(
+                m.context()?.as_ref(),
+                m.context_draft()?.as_ref(),
+                &m.context_run()?,
+                &cfg,
+                now,
+            );
+            Ok((context, f, m.proposals()?))
+        });
+        match read {
+            Ok((context, files, proposals)) => {
+                self.rows = context;
+                self.rows.extend(rows(&files, &proposals, m.cap()));
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -206,12 +281,12 @@ impl MemoryTab {
         }
     }
 
-    /// Pending proposals, for the tab's label.
+    /// Pending proposals and context draft, for the tab's label.
     #[must_use]
     pub fn pending(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| matches!(r, Row::Proposal(_)))
+            .filter(|r| matches!(r, Row::Proposal(_) | Row::ContextDraft(_)))
             .count()
     }
 
@@ -296,9 +371,26 @@ impl MemoryTab {
                     self.reload();
                     Action::Say(said)
                 }
-                Some(Row::File { .. } | Row::Entry { .. } | Row::Proposals(_)) | None => {
-                    Action::None
+                Some(Row::ContextDraft(_)) => {
+                    let said = match memory.accept_context(self.approver, &crate::util::now_utc()) {
+                        Ok(c) => format!(
+                            "context from {} at {} accepted: every brief carries it now",
+                            c.draft.branch,
+                            c.draft.commit.get(..12).unwrap_or(&c.draft.commit)
+                        ),
+                        Err(e) => format!("not accepted: {e}"),
+                    };
+                    self.reload();
+                    Action::Say(said)
                 }
+                Some(
+                    Row::File { .. }
+                    | Row::Entry { .. }
+                    | Row::Proposals(_)
+                    | Row::Context { .. }
+                    | Row::Diff(_),
+                )
+                | None => Action::None,
             },
             KeyCode::Char('d') => match self.current().cloned() {
                 Some(row @ Row::Entry { .. }) => {
@@ -309,7 +401,14 @@ impl MemoryTab {
                     self.confirm = Some((Confirming::Reject, row));
                     Action::Say("reject this proposal? y rejects, any other key keeps it".into())
                 }
-                Some(Row::File { .. } | Row::Proposals(_)) | None => Action::None,
+                Some(row @ Row::ContextDraft(_)) => {
+                    self.confirm = Some((Confirming::Reject, row));
+                    Action::Say(
+                        "reject this context draft? y rejects (to give a reason: kitchn context reject --why), any other key keeps it".into(),
+                    )
+                }
+                Some(Row::File { .. } | Row::Proposals(_) | Row::Context { .. } | Row::Diff(_))
+                | None => Action::None,
             },
             KeyCode::Char('e') => Action::Edit(
                 self.current()
@@ -333,6 +432,18 @@ impl MemoryTab {
             },
             (Confirming::Reject, Row::Proposal(p)) => match memory.reject(&p.id) {
                 Ok(_) => format!("rejected {}", p.id),
+                Err(e) => format!("not rejected: {e}"),
+            },
+            // Only the draft that was on screen: a newer one is not rejected
+            // unseen.
+            (Confirming::Reject, Row::ContextDraft(d)) => match memory.context_draft() {
+                Ok(Some(now)) if now == *d => {
+                    match memory.reject_context(self.approver, "rejected on the board") {
+                        Ok(_) => format!("rejected the context draft from {}", d.task),
+                        Err(e) => format!("not rejected: {e}"),
+                    }
+                }
+                Ok(_) => "the draft changed: nothing done".into(),
                 Err(e) => format!("not rejected: {e}"),
             },
             (Confirming::Delete | Confirming::Reject, _) => {
@@ -396,6 +507,36 @@ impl MemoryTab {
                 }
                 Row::Entry { line, .. } => Line::from(format!("  {line}")),
                 Row::Proposals(n) => Line::from(format!("Proposals ({n})")).bold().magenta(),
+                Row::Context { from, stale } => {
+                    let mut spans = vec![Span::from("Context").bold()];
+                    spans.push(
+                        Span::from(match from {
+                            Some(f) => format!("  {f}"),
+                            None => "  none accepted yet".to_owned(),
+                        })
+                        .dim(),
+                    );
+                    if let Some(n) = stale {
+                        spans.push(Span::from(format!("  context: {n} commits old")).yellow());
+                    }
+                    Line::from(spans)
+                }
+                Row::ContextDraft(d) => Line::from(vec![
+                    Span::from("  draft ").magenta().bold(),
+                    Span::from(format!(
+                        "from {} ({} at {}, {} / {} bytes)",
+                        d.task,
+                        d.branch,
+                        d.commit.get(..12).unwrap_or(&d.commit),
+                        d.text.len(),
+                        memory.cap()
+                    )),
+                ]),
+                Row::Diff(l) => match l {
+                    DiffLine::Same(_) => Line::from(format!("    {l}")).dim(),
+                    DiffLine::Removed(_) => Line::from(format!("    {l}")).red(),
+                    DiffLine::Added(_) => Line::from(format!("    {l}")).green(),
+                },
                 Row::Proposal(p) => Line::from(vec![
                     Span::from(format!("  {} ", p.id)).dim(),
                     Span::from(format!("{} → {}: ", p.task, p.role.file_name())),
@@ -548,6 +689,7 @@ mod tests {
                 Row::Entry { line, .. } => line.clone(),
                 Row::Proposals(n) => format!("proposals {n}"),
                 Row::Proposal(p) => p.text.as_str().to_owned(),
+                Row::Context { .. } | Row::ContextDraft(_) | Row::Diff(_) => "context".into(),
             })
             .collect();
         assert_eq!(
@@ -566,6 +708,126 @@ mod tests {
             ]
         );
         assert_eq!((t.pending(), t.over_cap()), (1, false));
+    }
+
+    /// A context draft from `task` with `text`, made from `commit`.
+    fn draft_context(m: &Memory, task: &str, commit: &str, text: &str) {
+        m.start_context_run(&kitchn_core::ContextRunStart {
+            task,
+            commit,
+            branch: "main",
+            root: "/src/kitchen".into(),
+            now: NOW,
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        m.draft_context(task, text, NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn the_context_draft_shows_as_a_diff_and_enter_accepts_it() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        draft_context(&m, "kitchen-context-1", "c1", "# Kitchen\nold");
+        m.accept_context("owner", NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        draft_context(&m, "kitchen-context-2", "c2", "# Kitchen\nnew");
+        let mut t = MemoryTab::over(m);
+        assert_eq!(t.pending(), 2, "the proposal and the draft");
+        let head: Vec<&Row> = t.rows.iter().take(5).collect();
+        assert!(
+            matches!(head.first(), Some(Row::Context { from: Some(f), stale: None }) if f == "main at c1, accepted by owner"),
+            "{head:?}"
+        );
+        assert!(matches!(head.get(1), Some(Row::ContextDraft(d)) if d.commit == "c2"));
+        assert_eq!(
+            head.get(2..),
+            Some(
+                &[
+                    &Row::Diff(DiffLine::Same("# Kitchen".into())),
+                    &Row::Diff(DiffLine::Removed("old".into())),
+                    &Row::Diff(DiffLine::Added("new".into())),
+                ][..]
+            )
+        );
+        select(&mut t, MemorySel::ContextDraft);
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(
+            said.starts_with("context from main at c2 accepted"),
+            "{said}"
+        );
+        let m = mem(&t);
+        assert_eq!(
+            m.context()
+                .ok()
+                .flatten()
+                .map(|c| (c.draft.text, c.accepted_by)),
+            Some(("# Kitchen\nnew".to_owned(), "owner".to_owned()))
+        );
+        assert_eq!(t.pending(), 1);
+    }
+
+    #[test]
+    fn d_rejects_the_context_draft_after_y_and_keeps_the_accepted_one() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        draft_context(&m, "kitchen-context-1", "c1", "first");
+        let mut t = MemoryTab::over(m);
+        assert!(matches!(
+            t.rows.first(),
+            Some(Row::Context { from: None, .. })
+        ));
+        select(&mut t, MemorySel::ContextDraft);
+        assert!(matches!(t.key(KeyCode::Char('d')), Action::Say(_)));
+        assert_eq!(t.key(KeyCode::Char('n')), Action::Say("kept".into()));
+        assert!(mem(&t).context_draft().ok().flatten().is_some());
+        select(&mut t, MemorySel::ContextDraft);
+        t.key(KeyCode::Char('d'));
+        assert_eq!(
+            t.key(KeyCode::Char('y')),
+            Action::Say("rejected the context draft from kitchen-context-1".into())
+        );
+        let m = mem(&t);
+        assert_eq!(m.context_draft().ok().flatten(), None);
+        assert_eq!(m.context().ok().flatten(), None);
+        assert!(!t.rows.iter().any(|r| matches!(r, Row::Context { .. })));
+    }
+
+    #[test]
+    fn a_stale_context_says_how_many_commits_old() {
+        let accepted = AcceptedContext {
+            draft: ContextDraft {
+                text: "x".into(),
+                branch: "main".into(),
+                commit: "c1".into(),
+                root: "/r".into(),
+                task: "t".into(),
+                made_at: "2026-12-01T00:00:00Z".into(),
+            },
+            accepted_by: "owner".into(),
+            accepted_at: NOW.into(),
+        };
+        let run = |behind| ContextRun {
+            behind: Some(behind),
+            ..ContextRun::default()
+        };
+        let now = unix_from_utc("2026-12-02T00:00:00Z").unwrap_or(0);
+        let head = |behind| {
+            context_rows(Some(&accepted), None, &run(behind), &Config::default(), now)
+                .into_iter()
+                .next()
+        };
+        assert!(matches!(
+            head(50),
+            Some(Row::Context {
+                stale: Some(50),
+                ..
+            })
+        ));
+        assert!(matches!(head(49), Some(Row::Context { stale: None, .. })));
+        assert!(context_rows(None, None, &run(80), &Config::default(), now).is_empty());
     }
 
     #[test]

@@ -84,6 +84,15 @@ with `{{ kitchn }} ask --action decision`. Add a fact yourself with
 them all. Keep entries short and true; a file over its cap refuses new ones
 until pruned.
 
+The project context is an overview every brief carries ahead of the memory,
+once accepted. `{{ kitchn }} context` starts a read-only commis that drafts it
+from the default branch; the heartbeat starts a refresh when it goes stale.
+Lines that start with "kitchn context draft" announce a draft: read it with
+`{{ kitchn }} context show` (a diff against the accepted one), then
+`{{ kitchn }} context accept`, or `{{ kitchn }} context reject --why "<reason>"`.
+Accept only what the repository bears out; bring a large change to {{ owner }}
+with `{{ kitchn }} ask --action decision`.
+
 ## Journal
 
 Keep {{ journal }}: decisions (what, who, when), open questions for {{ owner }},

@@ -84,6 +84,16 @@ pub enum Error {
         /// The cap (`memoryMaxBytes`).
         cap: u64,
     },
+    /// A context draft is over the memory cap.
+    #[error(
+        "the context draft is {size} bytes, over the {cap}-byte cap: reject it with a reason and run kitchn context again"
+    )]
+    ContextFull {
+        /// The draft's size.
+        size: u64,
+        /// The cap (`memoryMaxBytes`).
+        cap: u64,
+    },
     /// A brief template failed to parse or render.
     #[error("brief template: {0}")]
     Template(String),

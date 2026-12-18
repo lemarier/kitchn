@@ -1,6 +1,7 @@
-//! A demo house for the board's audit and its redesign previews: two
-//! projects (`acme`, `demo`), cooks in every state, open questions, issues
-//! with blockers, memory facts and proposals, usage near a limit.
+//! A demo house for `kitchn board --demo`, the board's snapshot frames and
+//! the docs: two projects (`acme`, `demo`), cooks in every state, open
+//! questions, issues with blockers, memory facts and proposals, usage near
+//! a limit.
 //!
 //! Nothing here reads or writes kitchn's home: every value is made up and
 //! fixed, and the clock is frozen at [`NOW_SECS`], so each frame draws the same.
@@ -33,7 +34,7 @@ fn id(s: &str) -> Option<TaskId> {
     TaskId::new(s).ok()
 }
 
-/// What the rich detail shows of a task beyond its row: the live board
+/// What the detail pane shows of a task beyond its row: the live board
 /// reads these from the task's report, git and its activity feed.
 #[derive(Debug, Default)]
 pub(super) struct Extra {
@@ -46,7 +47,7 @@ pub(super) struct Extra {
     /// Its pull request, as the heartbeat last saved it.
     pub(super) pr: Option<crate::ci::PrInfo>,
     /// Lines added, removed and files changed on its branch.
-    pub(super) diff: Option<(u64, u64, u64)>,
+    pub(super) diff: Option<(u64, u64, usize)>,
     /// Commands it runs now: (started minutes ago, what).
     pub(super) running: Vec<(u64, String)>,
 }
@@ -146,7 +147,10 @@ impl Spec {
             state: self.state.clone(),
             inspection: self.inspection.to_owned(),
             detail,
-            block: None,
+            // Live and blocked tasks have a terminal; the demo's only says
+            // what bringing it up would do.
+            block: (self.state.is_live() || matches!(self.state, TaskState::Blocked(_)))
+                .then(|| format!("block:demo-{}", self.id)),
             is_cook: cook,
             stage,
             stage_color,
@@ -158,6 +162,7 @@ impl Spec {
             heard: self.heard.map(ago),
             outcome: self.outcome.map(str::to_owned),
             branch: self.branch.map(str::to_owned),
+            pr: m.pr,
             waiting: self.waiting,
         })
     }
@@ -331,6 +336,7 @@ fn question(task: &str, n: u32, minutes: u64, text: &str) -> Option<Question> {
         asked_at: ago(minutes),
         text: text.to_owned(),
         answered_at: None,
+        delivering: false,
         answer: None,
         answered_by: None,
         options: Vec::new(),
@@ -425,9 +431,9 @@ fn acme_answered() -> Option<Vec<QuestionRow>> {
     ])
 }
 
-/// Open questions, answered ones (newest answer first) and how many open
-/// ones a sous-chef asks the owner, on the board for `project`.
-fn questions(project: Option<&str>) -> (Vec<QuestionRow>, Vec<QuestionRow>, usize) {
+/// Open questions and answered ones (newest answer first), on the board
+/// for `project`; a sous-chef's are to the owner.
+fn questions(project: Option<&str>) -> (Vec<QuestionRow>, Vec<QuestionRow>) {
     let on = |p: &str| project.is_none_or(|x| x == p);
     let mut open = Vec::new();
     let mut done = Vec::new();
@@ -446,7 +452,9 @@ fn questions(project: Option<&str>) -> (Vec<QuestionRow>, Vec<QuestionRow>, usiz
             .map(|q| QuestionRow::new(&q, "sous-chef · demo".into())),
         );
     }
-    let owner = open.iter().filter(|q| q.task.ends_with("-sous")).count();
+    for q in open.iter_mut().chain(done.iter_mut()) {
+        q.to_owner = q.task.ends_with("-sous");
+    }
     open.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
     done.sort_by(|a, b| {
         b.answer
@@ -454,7 +462,7 @@ fn questions(project: Option<&str>) -> (Vec<QuestionRow>, Vec<QuestionRow>, usiz
             .map(|x| &x.at)
             .cmp(&a.answer.as_ref().map(|x| &x.at))
     });
-    (open, done, owner)
+    (open, done)
 }
 
 fn usage() -> Vec<crate::usage::Reading> {
@@ -485,7 +493,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         .filter_map(Spec::row)
         .collect();
     super::sort_tasks(&mut tasks);
-    let (questions, answered, owner_questions) = questions(project);
+    let (questions, answered) = questions(project);
     // The demo's sous-chef started fresh: its session could not be resumed.
     let sous = [("acme", false), ("demo", true)]
         .into_iter()
@@ -501,7 +509,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         questions,
         answered,
         sous,
-        owner_questions,
+        decided: Vec::new(),
         folded_working: false,
         free: "182Gi".into(),
         usage: usage(),
@@ -1023,46 +1031,15 @@ impl Demo {
         .embedded()
     }
 
-    /// How many facts the project's memory holds.
-    #[must_use]
-    pub(super) fn facts(&self) -> usize {
-        self.memory.iter().map(|f| f.entries.len()).sum()
-    }
-
     /// The detail view of `task` as the live board reads it.
     #[must_use]
     pub(super) fn detail(&self, task: &str) -> Option<crate::board_detail::Detail> {
         let spec = specs().into_iter().find(|s| s.id == task)?;
         let row = spec.row()?;
         let extra = self.extra.get(task);
-        let questions = self
-            .snap
-            .questions
-            .iter()
-            .chain(&self.snap.answered)
-            .filter(|q| q.task == task)
-            .filter_map(|q| {
-                Some(Question {
-                    n: q.n,
-                    task: id(&q.task)?,
-                    asked_at: q.asked_at.clone(),
-                    text: q.text.clone(),
-                    answered_at: q.answer.as_ref().map(|a| a.at.clone()),
-                    answer: q.answer.as_ref().map(|a| a.text.clone()),
-                    answered_by: q.answer.as_ref().map(|a| a.by.clone()),
-                    options: Vec::new(),
-                    recommended: None,
-                    action: q.action,
-                    about: q.about.clone(),
-                })
-            })
-            .collect();
         Some(crate::board_detail::Detail {
             meta: spec.meta()?,
             state: row.state.clone(),
-            stage: row.step,
-            stage_label: row.stage.clone(),
-            inspection: row.inspection.clone(),
             report: extra.and_then(|e| {
                 e.report.as_ref().map(|r| ReportSummary {
                     outcome: r.outcome.clone(),
@@ -1071,7 +1048,6 @@ impl Demo {
                     lines: r.lines,
                 })
             }),
-            questions,
             feed: extra.map(|e| e.feed.clone()).unwrap_or_default(),
             tab_open: row.state.is_live(),
             mid_turn: row.state == TaskState::Working,
@@ -1088,9 +1064,10 @@ impl Demo {
                     background: false,
                 })
                 .collect(),
-            hooked: true,
             busy: Vec::new(),
             pr: extra.and_then(|e| e.pr.clone()),
+            commits: extra.map(|e| e.commits.clone()).unwrap_or_default(),
+            diff: extra.and_then(|e| e.diff),
         })
     }
 }
@@ -1147,7 +1124,8 @@ mod tests {
     #[test]
     fn memory_and_issues_are_filled() {
         let demo = house();
-        assert_eq!(demo.facts(), 12);
+        let facts: usize = demo.memory.iter().map(|f| f.entries.len()).sum();
+        assert_eq!(facts, 12);
         assert_eq!(demo.proposals.len(), 2);
         let (rows, errors) = crate::board_issues::rows(demo.issues);
         assert!(errors.is_empty());

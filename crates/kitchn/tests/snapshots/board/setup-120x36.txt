@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+          kitchn setup · acme
+          overrides for acme in ~/.kitchn-rex/config.json; the rest stays global
+
+        ╭ You ─────────────────────────────────────────────────────────╮╭ GitHub accounts (gh) ────────────────╮
+        │                                                              ││                                      │
+        │ ▌ GitHub account        ‹ dana-acme ›                        ││ ▸ ✓ dana-acme  active                │
+        │                                                              ││   ✓ dana-personal                    │
+        │   Branch prefix         dana/fix-login                       ││                                      │
+        │                                                              ││ add one: gh auth login               │
+        │   Stations  agent · model                                    ││                                      │
+        │   Sous-chef   ‹ claude › default model                       ││                                      │
+        │   Cook        ‹ codex › gpt-6-sol  overrides global          ││                                      │
+        │   Inspector   ‹ codex › default model                        ││                                      │
+        │   Expediter   ‹ codex › default model                        ││                                      │
+        │   Commis      ‹ claude › default model                       ││                                      │
+        │   Gardener    ‹ claude › default model                       ││                                      │
+        │                                                              ││                                      │
+        │                                                              ││                                      │
+        │                                                              ││                                      │
+        │                                                              ││                                      │
+        │                                                              ││                                      │
+        │                                                              ││                                      │
+        │                                                              ││                                      │
+        │ The gh login kitchn and its agents use (gh auth login adds   ││                                      │
+        │ one). ←/→ to pick.                                           ││                                      │
+        │                                                              ││                                      │
+        ╰──────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
+          ↑↓ move · type to edit · ←→/space choose · ctrl-s save · esc discard · ⇥ other tabs
+
+
+
+
+ ↑↓ move   type to edit   ←→ choose   ⌃s save   esc discard   ⇥ views

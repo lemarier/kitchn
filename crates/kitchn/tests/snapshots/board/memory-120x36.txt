@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ PROJECT MEMORY  notes from earlier work, put into every brief
+
+ ▌all.md  617 / 4096 bytes
+    - 2026-12-02 (owner): Run just check before anything is pushed.
+    - 2026-12-02 (owner): Conventional Commits; no AI attribution.
+    - 2026-12-03 (sous-chef): The gateway crate owns rate limits; never the routes.
+    - 2026-12-04 (sous-chef): Billing tests need STRIPE_MOCK=1.
+    - 2026-12-06 (owner): Use acme and demo in fixtures, never real customers.
+    - 2026-12-08 (sous-chef): Migrations go in their own commit.
+    - 2026-12-10 (sous-chef): The e2e suite is flaky under load: run it alone.
+    - 2026-12-12 (owner): Ask before touching the payments schema.
+    - 2026-12-15 (sous-chef): Release notes live in CHANGELOG.md, newest first.
+  cook.md  197 / 4096 bytes
+    - 2026-12-05 (sous-chef): Ping at each milestone with --next.
+    - 2026-12-09 (sous-chef): Write the report before asking for an inspection.
+    - 2026-12-14 (sous-chef): pnpm, never npm, in the web app.
+  inspector.md  0 / 4096 bytes
+  expediter.md  0 / 4096 bytes
+  commis.md  0 / 4096 bytes
+  gardener.md  0 / 4096 bytes
+  sous.md  0 / 4096 bytes
+  TO REVIEW                                                                                                          2
+    20261218-143000-3fa2c1 acme-i37 → cook.md: pnpm e2e --repeat 3 catches the redirect flake before CI does.
+    20261218-144500-b07e9d acme-i41 → all.md: The gateway's burst tests need GATEWAY_FAKE_CLOCK=1.
+
+
+
+
+
+
+
+
+
+ e edit file   ↑↓ select   r refresh   ⇥ views   q quit

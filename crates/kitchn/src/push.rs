@@ -196,6 +196,47 @@ pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
     })
 }
 
+/// A cook's whole work on its branch, pushed or not.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BranchWork {
+    /// Its commits past its base, newest first: (short hash, subject).
+    pub commits: Vec<(String, String)>,
+    /// The files they change: (path, lines added, lines removed).
+    pub files: Vec<(String, u64, u64)>,
+}
+
+impl BranchWork {
+    /// Lines added, lines removed and files changed, in all.
+    #[must_use]
+    pub fn size(&self) -> (u64, u64, usize) {
+        self.files
+            .iter()
+            .fold((0, 0, self.files.len()), |(a, d, n), f| {
+                (a.saturating_add(f.1), d.saturating_add(f.2), n)
+            })
+    }
+}
+
+/// `cook`'s [`BranchWork`]. `None` when git cannot read the branch or its
+/// base (an older record without a base counts from the remote's default
+/// branch).
+#[must_use]
+pub fn branch_work(cook: &TaskMeta) -> Option<BranchWork> {
+    let worktree = cook.worktree.as_deref()?;
+    let branch = cook.branch.as_deref()?;
+    let base = cook
+        .extra_str("base")
+        .unwrap_or_else(|| "origin/HEAD".to_owned());
+    let tip = format!("refs/heads/{branch}");
+    let range = format!("{base}..{tip}");
+    let commits = parse_log(&git(worktree, &["log", "--format=%h%x09%s", &range])?);
+    let files = parse_numstat(&git(
+        worktree,
+        &["diff", "--numstat", &format!("{base}...{tip}")],
+    )?);
+    Some(BranchWork { commits, files })
+}
+
 /// Whether [`preview`] counted nothing only because there is nothing to
 /// count against: `cook`'s branch reads, its repository has no remote at
 /// all, and its record names no base.
@@ -364,6 +405,35 @@ mod tests {
         gone.worktree = Some(tmp.path().join("missing"));
         assert_eq!(counted(&gone), None);
         assert!(!remote_absent(&gone));
+    }
+
+    #[test]
+    fn branch_work_counts_every_commit_past_the_base_pushed_or_not() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let m = repo_cook(tmp.path(), Some("main"));
+        sh(tmp.path(), &["switch", "-q", "-c", "feat"]);
+        // No commit yet: nothing, and no files.
+        assert_eq!(branch_work(&m), Some(BranchWork::default()));
+        std::fs::write(tmp.path().join("a.txt"), "one\ntwo\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        sh(tmp.path(), &["add", "a.txt"]);
+        sh(tmp.path(), &["commit", "-q", "-m", "feat: add a"]);
+        commit(tmp.path(), 1);
+        let work = branch_work(&m).unwrap_or_else(|| unreachable!("readable"));
+        assert_eq!(work.size(), (2, 0, 1));
+        let BranchWork { commits, files } = work;
+        assert_eq!(
+            commits.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(),
+            ["fix: step 0", "feat: add a"]
+        );
+        assert_eq!(files, [("a.txt".to_owned(), 2, 0)]);
+        // An unreadable base or branch reads as nothing known.
+        let mut lost = m.clone();
+        lost.extra.insert("base".into(), "gone".into());
+        assert_eq!(branch_work(&lost), None);
+        let mut other = m;
+        other.branch = None;
+        assert_eq!(branch_work(&other), None);
     }
 
     #[test]

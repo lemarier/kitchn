@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ NEEDS YOU                                    2 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
+  ? Q3  cook #35 is sound. Push dana/pag…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
+  ✗ #39   dark mode for the settings page    2h │
+                                                │ said      fixing finding 2: the redirect waits on the session co…  9m
+ WORKING                                      6 │ next      rerun the e2e suite three times
+  ? #44   export invoices as csv            12m │ running   Rerun the e2e suite three times                          2m
+  ● rename the export settings page         38m │
+ ▌● #37   fix the flaky login redirect t…    2m │ report    done                                 at c0ffee12 · 41 lines
+  ● #41   add rate limiter to the api ga…    1m │           The redirect test waited on a fixed sleep; it now waits …
+  ● #42   move billing webhooks onto the…    6m │ inspected revise (2)
+  ● PR #118 review                           3m │ branch    dana/fix-the-flaky-login-redirect-test   +64 −41 in 4 files
+                                                │ commits   c0ffee1 fix(auth): wait for the session cookie
+ SETTLED  f shows                             1 │           b4d2e91 test(auth): drop the fixed sleep
+                                                │ answered  Q1 Keep the old redirect helper for the a…  → no, remove it
+                                                │
+                                                │ activity    2m › Running pnpm e2e --repeat 3
+                                                │             9m ● fixing finding 2: the redirect waits on the sessi…
+                                                │            38m ◆ fix round 2 started
+                                                │            40m ◆ inspection: revise · 2 findings
+                                                │             1h ? Q1 answered by owner: no, remove it
+                                                │             1h ? Q1: Keep the old redirect helper for the admin ap…
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ o its terminal   r refresh   esc back   ⇥ views   q quit

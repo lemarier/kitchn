@@ -1,0 +1,50 @@
+ kitchn all projects    Tasks 3  Issues  Questions 3  Memory  Setup                 ● acme ● demo fresh   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ NEEDS YOU                                                    3 │ Q1  sous-chef · demo                                                                                           to you · asked 48m ago
+ ▌? demo Q1  The onboarding plan has 6 issues. Start coo…   48m │
+  ? acme Q3  cook #35 is sound. Push dana/paginate-the-a…   24m │ The onboarding plan has 6 issues. Start cooks on the 2 that are ready now?
+  ✗ acme #39   dark mode for the settings page               2h │
+                                                                │
+ WORKING                                                      7 │
+  ? acme #44   export invoices as csv                       12m │
+  ● acme rename the export settings page                    38m │
+  ● acme #37   fix the flaky login redirect test             2m │
+  ● acme #41   add rate limiter to the api gateway           1m │
+  ● acme #42   move billing webhooks onto the job queue      6m │
+  ◌ demo #7    onboarding checklist copy                        │
+  ● acme PR #118 review                                      3m │
+                                                                │
+ SETTLED  f shows                                             2 │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │ ── your answer
+                                                                │ ❯ 1. Type your answer.
+
+ 1 choose   / search   f filter   ↑↓ move   ⇥ views   r refresh   q quit

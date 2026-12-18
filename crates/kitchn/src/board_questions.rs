@@ -16,6 +16,8 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
+use crate::board::look;
+
 /// One open question, as the board lists it.
 #[derive(Debug, Clone)]
 pub struct QuestionRow {
@@ -42,6 +44,9 @@ pub struct QuestionRow {
     pub about: Option<String>,
     /// For a push or a pull request: what it would send.
     pub push: Option<crate::push::PushPreview>,
+    /// Asked of the owner by a sous-chef (not a worker asking its
+    /// sous-chef): it waits on the owner.
+    pub to_owner: bool,
 }
 
 /// How a question was answered.
@@ -84,6 +89,7 @@ impl QuestionRow {
             action: q.action,
             about: q.about.clone(),
             push: None,
+            to_owner: false,
             answer: q.answer.clone().map(|text| Answer {
                 text,
                 by: q.answered_by.clone().unwrap_or_default(),
@@ -345,7 +351,7 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
         let (styled, len) =
             if let Some(code) = from.strip_prefix('`').and_then(|r| r.split_once('`')) {
                 (
-                    Span::styled(code.0.to_owned(), base.fg(Color::Yellow)),
+                    Span::styled(code.0.to_owned(), base.fg(Color::Blue)),
                     code.0.len() + 2,
                 )
             } else if let Some(bold) = from.strip_prefix("**").and_then(|r| r.split_once("**")) {
@@ -693,10 +699,33 @@ impl Inbox {
         }
     }
 
-    /// Draws the tab: the list and the question side by side, the answer
-    /// picker full width below, and over them the confirm box when open.
-    pub fn draw(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
-        self.draw_tab(frame, area, questions, now);
+    /// Draws the tab: the list beside the selected question (the question
+    /// under the list on a narrow pane), and over them the confirm box when
+    /// open. `others` counts the list not shown (the answered ones, or the
+    /// open ones while the answered show).
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        questions: &[QuestionRow],
+        others: usize,
+        now: &str,
+    ) {
+        self.hits.borrow_mut().clear();
+        self.draw_tab(frame, area, questions, others, now);
+        self.draw_box(frame, area);
+    }
+
+    /// Draws one question in full in `area`, its answer picker live: the
+    /// Tasks list's detail pane. The confirm box is drawn apart, over the
+    /// whole board ([`Self::draw_box`]).
+    pub fn draw_question(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str) {
+        self.hits.borrow_mut().clear();
+        self.draw_card(frame, area, q, now);
+    }
+
+    /// The confirm box over `area`, if it is open.
+    pub fn draw_box(&self, frame: &mut Frame, area: Rect) {
         if let Some(p) = &self.confirm {
             // Nothing under the box takes a click while it is open.
             self.hits.borrow_mut().clear();
@@ -704,69 +733,72 @@ impl Inbox {
         }
     }
 
-    fn draw_tab(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
-        self.hits.borrow_mut().clear();
+    fn draw_tab(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        questions: &[QuestionRow],
+        others: usize,
+        now: &str,
+    ) {
         if questions.is_empty() {
+            let (title, hint) = if self.history {
+                ("No answered questions yet.", " shows the open ones")
+            } else {
+                (
+                    "No open questions.",
+                    " shows the answered ones; cooks and sous-chefs ask here",
+                )
+            };
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::raw(""),
-                    Line::from(if self.history {
-                        "No answered questions yet"
-                    } else {
-                        "No open questions"
-                    })
-                    .bold(),
-                    Line::from(if self.history {
-                        "⌃a back to the open ones"
-                    } else {
-                        "cooks and sous-chefs ask here; you answer here · ⌃a answered ones"
-                    })
-                    .dim(),
-                ])
-                .centered()
-                .block(Block::bordered().border_type(BorderType::Rounded)),
-                area,
+                    Line::from(title).bold(),
+                    Line::raw(""),
+                    Line::from(vec![
+                        Span::from("⌃a").fg(Color::Cyan).bold(),
+                        Span::from(look::cut(hint, usize::from(area.width).saturating_sub(4)))
+                            .dim(),
+                    ]),
+                ]),
+                look::inset(area, 1),
             );
             return;
         }
         let Some(q) = self.current(questions) else {
             return;
         };
-        // Two or more waiting: a strip to pick from, one line each. With one,
-        // the card's title says it all.
-        let card_area = if questions.len() > 1 || self.history {
-            let list_h = u16::try_from(questions.len().min(6))
-                .unwrap_or(6)
-                .saturating_add(2)
-                .min(area.height / 3);
-            let [list_area, card_area] =
-                Layout::vertical([Constraint::Length(list_h), Constraint::Min(6)]).areas(area);
-            self.draw_list(frame, list_area, questions, now);
-            card_area
-        } else {
-            area
-        };
-        self.draw_card(frame, card_area, q, now);
+        let p = look::panes(area, questions.len() * 2 + 4);
+        self.draw_list(frame, p.list, questions, others, now);
+        p.rule(frame);
+        self.draw_card(frame, p.detail, q, now);
     }
 
-    /// The selected question filling the pane: what it asks, its context and
-    /// what a yes sends at the top; the answer pinned at the bottom.
+    /// The selected question filling the pane: who asks and when, what it
+    /// asks, its context and what a yes sends at the top; the answer pinned
+    /// at the bottom.
     fn draw_card(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str) {
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .padding(ratatui::widgets::Padding::new(2, 2, 1, 1))
-            .title(Line::from(vec![
-                Span::from(format!(" {} ", q.who)).bold(),
-                Span::from(format!(
-                    "· Q{} · asked {} ",
-                    q.n,
-                    ago_phrase(&q.asked_at, now)
-                ))
-                .dim(),
-            ]));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let room = usize::from(inner.width);
+        let room = usize::from(area.width);
+        let to = if q.to_owner {
+            "to you"
+        } else {
+            "to its sous-chef"
+        };
+        let head = look::spread(
+            vec![
+                Span::from(format!("Q{}  ", q.n)).fg(Color::Magenta).bold(),
+                Span::from(q.who.clone()).bold(),
+            ],
+            vec![Span::from(format!("{to} · asked {}", ago_phrase(&q.asked_at, now))).dim()],
+            room,
+        );
+        let [head_area, _, inner] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new(head), head_area);
         let options = q.options.clone();
         let answer = hang_all(self.answer_lines(q, &options, now), room);
         let answer_h = u16::try_from(answer.len())
@@ -833,96 +865,99 @@ impl Inbox {
         }
     }
 
-    fn draw_list(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
-        let width = usize::from(area.width.saturating_sub(4));
-        let inner = Block::bordered().inner(area);
-        let mut lines = Vec::new();
-        let compact = area.height
-            < u16::try_from(questions.len().saturating_mul(3))
-                .unwrap_or(u16::MAX)
-                .saturating_add(2);
+    /// The list: a heading with the count, each question on two lines (who
+    /// and whom it waits on, then its text), one line each when short of
+    /// room, and the other list's count below.
+    fn draw_list(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        questions: &[QuestionRow],
+        others: usize,
+        now: &str,
+    ) {
+        let room = usize::from(area.width);
+        let (title, color, other) = if self.history {
+            ("ANSWERED", Color::Green, "OPEN")
+        } else {
+            ("WAITING", Color::Magenta, "ANSWERED")
+        };
+        let mut lines = vec![look::spread(
+            vec![Span::from(title).fg(color).bold()],
+            vec![Span::from(questions.len().to_string()).fg(color)],
+            room,
+        )];
+        // Two lines each where they fit, with the heading and the foot.
+        let compact = usize::from(area.height) < questions.len() * 2 + 3;
+        let each = if compact { 1 } else { 2 };
+        let room_rows = usize::from(area.height).saturating_sub(3).max(1);
+        let first = (self.selected * each + each).saturating_sub(room_rows) / each;
         let mut hits = self.hits.borrow_mut();
-        let each: u16 = if compact { 1 } else { 3 };
-        for i in 0..questions.len() {
-            let y = u16::try_from(i).unwrap_or(u16::MAX).saturating_mul(each);
-            if y < inner.height {
-                let h = each.min(2).min(inner.height - y);
-                hits.push((
-                    Rect::new(inner.x, inner.y + y, inner.width, h),
-                    Click::Question(i),
-                ));
+        for (i, q) in questions.iter().enumerate().skip(first) {
+            let on = i == self.selected;
+            let y = area
+                .y
+                .saturating_add(u16::try_from(lines.len()).unwrap_or(u16::MAX));
+            if y >= area.bottom() {
+                break;
             }
+            let h = u16::try_from(each).unwrap_or(1).min(area.bottom() - y);
+            hits.push((Rect::new(area.x, y, area.width, h), Click::Question(i)));
+            let glyph = if q.answer.is_some() {
+                Span::from("✓ ").fg(Color::Green).bold()
+            } else {
+                Span::from("? ").fg(Color::Magenta).bold()
+            };
+            let who = Span::from(format!("Q{} {}", q.n, q.who));
+            let drafted = if self.draft(q).is_empty() { "" } else { "✎ " };
+            let to = match (&q.answer, q.to_owner) {
+                (Some(a), _) => format!("{} {:>3}", a.by, ago(&a.at, now)),
+                (None, true) => format!("{drafted}→ you {:>3}", ago(&q.asked_at, now)),
+                (None, false) => format!("{drafted}→ sous {:>3}", ago(&q.asked_at, now)),
+            };
+            if compact {
+                lines.push(look::spread(
+                    vec![
+                        look::marker(on),
+                        glyph,
+                        Span::from(format!("Q{} ", q.n)).bold(),
+                        if on {
+                            Span::from(first_line(&q.text)).fg(Color::Cyan).bold()
+                        } else {
+                            Span::from(first_line(&q.text))
+                        },
+                    ],
+                    vec![Span::from(to).dim()],
+                    room,
+                ));
+                continue;
+            }
+            lines.push(look::spread(
+                vec![
+                    look::marker(on),
+                    glyph,
+                    if on { who.fg(Color::Cyan).bold() } else { who },
+                ],
+                vec![Span::from(to).dim()],
+                room,
+            ));
+            lines.push(Line::from(vec![
+                Span::raw("    "),
+                Span::from(look::cut(&first_line(&q.text), room.saturating_sub(4))).dim(),
+            ]));
         }
         drop(hits);
-        for (i, q) in questions.iter().enumerate().filter(|_| compact) {
-            let on = i == self.selected;
-            let head = format!("Q{} {} · ", q.n, q.who);
-            let room = width.saturating_sub(head.chars().count() + 2);
-            let gist: String = q.text.chars().take(room).collect();
-            let style = if on {
-                Style::new().fg(Color::Cyan).bold()
-            } else {
-                Style::new()
-            };
-            lines.push(Line::from(vec![
-                Span::styled(if on { "▌ " } else { "  " }, style),
-                Span::styled(head, style),
-                if on {
-                    Span::from(gist)
-                } else {
-                    Span::from(gist).dim()
-                },
-            ]));
-        }
-        for (i, q) in questions.iter().enumerate().filter(|_| !compact) {
-            let on = i == self.selected;
-            let bar = if on {
-                Span::from("▌ ").fg(Color::Cyan)
-            } else {
-                Span::from("  ")
-            };
-            let who = if on {
-                Span::from(q.who.clone()).bold().fg(Color::Cyan)
-            } else {
-                Span::from(q.who.clone()).bold()
-            };
-            let drafted = if self.draft(q).is_empty() {
-                Span::from("")
-            } else {
-                Span::from("  ✎").fg(Color::Yellow)
-            };
-            lines.push(Line::from(vec![
-                bar.clone(),
-                who,
-                Span::from(format!("  Q{} · {}", q.n, ago(&q.asked_at, now))).dim(),
-                drafted,
-            ]));
-            let gist: String = q.text.chars().take(width.saturating_sub(2)).collect();
-            let gist = if q.text.chars().count() > width.saturating_sub(2) {
-                format!("{}…", gist.trim_end())
-            } else {
-                gist
-            };
-            lines.push(Line::from(vec![
-                bar,
-                if on {
-                    Span::from(gist)
-                } else {
-                    Span::from(gist).dim()
-                },
-            ]));
-            lines.push(Line::raw(""));
-        }
-        frame.render_widget(
-            Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Rounded).title(
-                if self.history {
-                    format!(" {} answered · ⌃a open ones ", questions.len())
-                } else {
-                    format!(" {} waiting · ⌃a answered ", questions.len())
-                },
-            )),
-            area,
-        );
+        lines.push(Line::raw(""));
+        lines.push(look::spread(
+            vec![
+                Span::from(other).dim().bold(),
+                Span::from("  ⌃a").fg(Color::Cyan).bold(),
+                Span::from(" shows").dim(),
+            ],
+            vec![Span::from(others.to_string()).dim()],
+            room,
+        ));
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     /// The card's last part: the picker, or the answer already given.
@@ -1300,7 +1335,7 @@ fn push_lines(p: &crate::push::PushPreview, width: usize, most: usize) -> Vec<Li
         };
         lines.push(Line::from(vec![
             mark,
-            Span::from(format!("{hash} ")).fg(Color::Yellow),
+            Span::from(format!("{hash} ")).dim(),
             Span::from(clip(subject, width.saturating_sub(hash.len() + 3))),
         ]));
     }
@@ -1338,6 +1373,7 @@ mod tests {
             action: None,
             about: None,
             push: None,
+            to_owner: true,
         }
     }
 
@@ -1366,7 +1402,7 @@ mod tests {
     fn drawn(inbox: &Inbox, qs: &[QuestionRow], width: u16, height: u16) -> Vec<String> {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        term.draw(|f| inbox.draw(f, f.area(), qs, "2026-12-17T10:05:00Z"))
+        term.draw(|f| inbox.draw(f, f.area(), qs, 0, "2026-12-17T10:05:00Z"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let buf = term.backend().buffer();
         (0..buf.area.height)
@@ -1378,7 +1414,7 @@ mod tests {
     fn box_text(rows: &[String]) -> String {
         rows.iter()
             .filter_map(|r| {
-                let inner = r.split('│').nth(2)?;
+                let inner = r.split('│').nth(1)?;
                 Some(inner.trim().to_owned())
             })
             .collect()
@@ -1720,10 +1756,11 @@ mod tests {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let mut picks_at = Vec::new();
-        term.draw(|f| inbox.draw(f, f.area(), &qs, "2026-12-17T10:05:00Z"))
+        term.draw(|f| inbox.draw(f, f.area(), &qs, 0, "2026-12-17T10:05:00Z"))
             .unwrap_or_else(|e| unreachable!("{e}"));
+        // The picker is in the detail, right of the list.
         for row in 0..30 {
-            if let Some(Click::Pick(i)) = inbox.hit(10, row) {
+            if let Some(Click::Pick(i)) = inbox.hit(80, row) {
                 picks_at.push(i);
             }
         }

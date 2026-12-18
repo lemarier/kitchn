@@ -17,8 +17,9 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
+use crate::board::look;
 use crate::board_keys::{Confirming, MemorySel};
 
 /// One line of the tab.
@@ -632,101 +633,124 @@ impl MemoryTab {
 
     /// Draws the tab in `area`.
     pub fn draw(&self, frame: &mut Frame, area: Rect) {
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(" Project memory · notes from earlier work, put into every brief ");
+        let title = Line::from(vec![
+            Span::from("PROJECT MEMORY").bold(),
+            Span::styled(
+                look::cut(
+                    "  notes from earlier work, put into every brief",
+                    usize::from(area.width).saturating_sub(14),
+                ),
+                look::quiet(),
+            ),
+        ]);
         let Some(memory) = &self.memory else {
             let text = self.error.clone().unwrap_or_else(|| {
                 "Memory belongs to a project: open its board (kitchn board <project>).".into()
             });
             frame.render_widget(
-                Paragraph::new(text)
-                    .dim()
-                    .wrap(Wrap { trim: true })
-                    .block(block),
+                Paragraph::new(vec![title, Line::default(), Line::from(text).dim()])
+                    .wrap(Wrap { trim: true }),
                 area,
             );
             return;
         };
-        let mut lines: Vec<Line> = Vec::with_capacity(self.rows.len() + 2);
+        let mut lines: Vec<Line> = Vec::with_capacity(self.rows.len() + 4);
+        lines.push(title);
+        lines.push(Line::default());
         if let Some(e) = &self.error {
-            lines.push(Line::from(e.clone()).red());
+            lines.push(Line::from(e.clone()).fg(look::BAD));
         }
         self.note_drawn();
-        // Inside the border: the diff is split into screen lines this wide.
-        self.drawn_width
-            .set(usize::from(area.width.saturating_sub(2)).max(8));
+        // Past the marker: the diff is split into screen lines this wide.
+        let width = usize::from(area.width.saturating_sub(2)).max(8);
+        self.drawn_width.set(width);
         let mut selected_end = 0;
         for (i, row) in self.rows.iter().enumerate() {
             let on = i == self.selected;
-            let mut line = match row {
-                Row::File { file, bytes, over } => {
-                    let mut spans = vec![
-                        Span::from(file.file_name()).bold(),
-                        Span::from(format!("  {bytes} / {} bytes", memory.cap())).dim(),
-                    ];
-                    if *over {
-                        spans.push(Span::from("  over the cap: prune it").red().bold());
-                    }
-                    Line::from(spans)
-                }
-                Row::Entry { line, .. } => Line::from(format!("  {line}")),
-                Row::Proposals(n) => Line::from(format!("Proposals ({n})")).bold().magenta(),
-                Row::Context { from, stale } => {
-                    let mut spans = vec![Span::from("Context").bold()];
-                    spans.push(
-                        Span::from(match from {
-                            Some(f) => format!("  {f}"),
-                            None => "  none accepted yet".to_owned(),
-                        })
-                        .dim(),
-                    );
-                    if let Some(n) = stale {
-                        spans.push(Span::from(format!("  context: {n} commits old")).yellow());
-                    }
-                    Line::from(spans)
-                }
-                Row::ContextDraft(d) => Line::from(vec![
-                    Span::from("  draft ").magenta().bold(),
-                    Span::from(format!(
-                        "from {} ({} at {}, {} / {} bytes)",
-                        d.task,
-                        d.branch,
-                        d.commit.get(..12).unwrap_or(&d.commit),
-                        d.text.len(),
-                        memory.cap()
-                    )),
-                ]),
-                Row::Diff { line, text } => match line {
-                    DiffLine::Same(_) => Line::from(text.clone()).dim(),
-                    DiffLine::Removed(_) => Line::from(text.clone()).red(),
-                    DiffLine::Added(_) => Line::from(text.clone()).green(),
-                },
-                Row::Proposal(p) => Line::from(vec![
-                    Span::from(format!("  {} ", p.id)).dim(),
-                    Span::from(format!("{} → {}: ", p.task, p.role.file_name())),
-                    Span::from(p.text.as_str().to_owned()),
-                ]),
-            };
-            if on && row.sel().is_some() {
-                line = line.reversed();
+            let mut line = row_line(row, memory.cap(), width);
+            let selected = on && row.sel().is_some();
+            if selected && !matches!(row, Row::Diff { .. }) {
+                line = line.fg(look::ACCENT).bold();
             }
+            line.spans.insert(0, look::marker(selected));
             lines.push(line);
             if on {
                 selected_end = lines.len();
             }
         }
         if let Some((text, _)) = &self.reason {
-            lines.push(Line::from(format!("reason: {text}▏")).yellow().bold());
+            lines.push(
+                Line::from(format!("  reason: {text}▏"))
+                    .fg(look::ASK)
+                    .bold(),
+            );
             selected_end = lines.len();
         }
         // Keep the selection (or the reason being typed) on screen.
-        let room = usize::from(area.height.saturating_sub(2));
+        let room = usize::from(area.height);
         let skip = selected_end.saturating_sub(room);
         frame.render_widget(
-            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()).block(block),
+            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
             area,
         );
+    }
+}
+
+/// One row of the tab as a line at most `width` columns wide; `cap` is a
+/// memory file's size limit.
+fn row_line(row: &Row, cap: u64, width: usize) -> Line<'static> {
+    match row {
+        Row::File { file, bytes, over } => {
+            let mut spans = vec![
+                Span::from(file.file_name()).bold(),
+                Span::from(format!("  {bytes} / {cap} bytes")).dim(),
+            ];
+            if *over {
+                spans.push(Span::from("  over the cap: prune it").fg(look::BAD).bold());
+            }
+            Line::from(spans)
+        }
+        Row::Entry { line, .. } => Line::from(look::cut(&format!("  {line}"), width)),
+        Row::Proposals(n) => look::heading("TO REVIEW", *n, look::ASK, width),
+        Row::Context { from, stale } => {
+            let mut spans = vec![Span::from("Context").bold()];
+            spans.push(
+                Span::from(match from {
+                    Some(f) => format!("  {f}"),
+                    None => "  none accepted yet".to_owned(),
+                })
+                .dim(),
+            );
+            if let Some(n) = stale {
+                spans.push(Span::from(format!("  context: {n} commits old")).fg(look::ASK));
+            }
+            Line::from(spans)
+        }
+        Row::ContextDraft(d) => Line::from(vec![
+            Span::from("  draft ").fg(look::ASK).bold(),
+            Span::from(format!(
+                "from {} ({} at {}, {} / {} bytes)",
+                d.task,
+                d.branch,
+                d.commit.get(..12).unwrap_or(&d.commit),
+                d.text.len(),
+                cap
+            )),
+        ]),
+        Row::Diff { line, text } => match line {
+            DiffLine::Same(_) => Line::from(text.clone()).dim(),
+            DiffLine::Removed(_) => Line::from(text.clone()).red(),
+            DiffLine::Added(_) => Line::from(text.clone()).green(),
+        },
+        Row::Proposal(p) => {
+            let id = format!("  {} ", p.id);
+            let rest = format!("{} → {}: {}", p.task, p.role.file_name(), p.text.as_str());
+            let room = width.saturating_sub(look::width(&id));
+            Line::from(vec![
+                Span::from(id).dim(),
+                Span::from(look::cut(&rest, room)),
+            ])
+        }
     }
 }
 

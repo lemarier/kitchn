@@ -346,19 +346,19 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
             TaskState::Failed
         });
     };
-    // A folder-trust dialog reports no status: read the screen for it.
-    if status.records.is_empty() {
-        let screen = rex
-            .screen_tail(block, 15)?
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if screen.contains("do you trust") || screen.contains("one you trust") {
-            return Ok(TaskState::Blocked("trust".into()));
-        }
-    }
     let (state, kind) = status
         .agent_record()
         .map_or(("none", None), |r| (r.state.as_str(), r.kind.clone()));
+    // A folder-trust dialog reports no status, and Codex keeps its last
+    // status on its command center: read the screen for them.
+    let codex_unsettled =
+        meta.agent == Agent::Codex && !finished && !matches!(state, "blocked" | "error");
+    if status.records.is_empty() || codex_unsettled {
+        let screen = rex.screen_tail(block, 15)?.unwrap_or_default();
+        if let Some(kind) = stalled_screen(meta.agent, &screen) {
+            return Ok(TaskState::Blocked(kind.into()));
+        }
+    }
     Ok(match state {
         "blocked" => TaskState::Blocked(kind.unwrap_or_else(|| "unknown".into())),
         "error" => TaskState::Failed,
@@ -373,6 +373,37 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
         }
         _ => TaskState::Working,
     })
+}
+
+/// The block an agent's screen shows that no status reports: `trust` for
+/// its folder-trust prompt, `stalled` for Codex's agent command center,
+/// where no task runs. Codex's screens are matched on whole lines of its
+/// own interface, not on words a conversation could quote.
+fn stalled_screen(agent: Agent, screen: &str) -> Option<&'static str> {
+    let screen = screen.to_lowercase();
+    match agent {
+        Agent::Claude => {
+            (screen.contains("do you trust") || screen.contains("one you trust")).then_some("trust")
+        }
+        Agent::Codex => {
+            let lines = || {
+                screen
+                    .lines()
+                    .map(|l| l.trim_start_matches(['›', '>', ' ']))
+            };
+            // Its trust prompt also offers "Back to Agent Command Center".
+            if lines().any(|l| l.starts_with("trust this folder?"))
+                && lines().any(|l| l.starts_with("1. trust and continue"))
+            {
+                Some("trust")
+            } else if lines().any(|l| l.starts_with("agent command center") && l.contains("group:"))
+            {
+                Some("stalled")
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -615,6 +646,74 @@ mod tests {
             state_of(&home, &m, &trust).ok(),
             Some(TaskState::Blocked("trust".into()))
         );
+    }
+
+    const CODEX_TRUST: &str = include_str!("../tests/fixtures/screens/codex-trust.txt");
+    const CODEX_COMMAND_CENTER: &str =
+        include_str!("../tests/fixtures/screens/codex-command-center.txt");
+
+    fn codex_cook(home: &Home, wt: &Path) -> TaskMeta {
+        let mut m = cook(home, wt);
+        m.agent = Agent::Codex;
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        m
+    }
+
+    #[test]
+    fn codex_trust_and_command_center_screens_are_blocked() {
+        let (_t, home, wt) = setup();
+        let m = codex_cook(&home, &wt);
+        // No status yet: the trust prompt, not "Back to Agent Command Center".
+        let trust = FakeRex {
+            status: Some(ProgramStatus::default()),
+            screen: CODEX_TRUST,
+        };
+        assert_eq!(
+            state_of(&home, &m, &trust).ok(),
+            Some(TaskState::Blocked("trust".into()))
+        );
+        // A stale working status on the command center is still stalled.
+        let mut center = agent("working");
+        center.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(
+            state_of(&home, &m, &center).ok(),
+            Some(TaskState::Blocked("stalled".into()))
+        );
+    }
+
+    #[test]
+    fn codex_screens_quoted_in_a_conversation_are_not_blocks() {
+        let (_t, home, wt) = setup();
+        let m = codex_cook(&home, &wt);
+        let mut quoting = agent("working");
+        quoting.screen = "• The cook stalled on Agent command center and on\n  \"Trust this folder?\", so do you trust it?";
+        assert_eq!(state_of(&home, &m, &quoting).ok(), Some(TaskState::Working));
+        // An agent's own block is kept, whatever its screen shows.
+        let mut blocked = agent("blocked");
+        blocked.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(
+            state_of(&home, &m, &blocked).ok(),
+            Some(TaskState::Blocked("permission".into()))
+        );
+    }
+
+    #[test]
+    fn codex_screens_on_a_claude_pane_and_a_finished_codex_cook() {
+        let (_t, home, wt) = setup();
+        // Claude's own pane never shows Codex's screens.
+        let claude = cook(&home, &wt);
+        let mut center = agent("working");
+        center.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(
+            state_of(&home, &claude, &center).ok(),
+            Some(TaskState::Working)
+        );
+        // A Codex cook whose report is in stays done on its command center.
+        let m = codex_cook(&home, &wt);
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut idle = agent("idle");
+        idle.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(state_of(&home, &m, &idle).ok(), Some(TaskState::Done));
     }
 
     #[test]

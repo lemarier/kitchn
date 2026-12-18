@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use anyhow::Result;
 use kitchn_core::{ActivityKind, Home, Rex, RexCli, TaskId, recent_activity, state_of};
 
+use crate::human::{Cell, Glyph, Look, Table, Tone};
 use crate::util::now_utc;
 
 /// How many activity entries peek shows.
@@ -23,7 +24,9 @@ const FEED: usize = 12;
 /// error.
 pub fn run_peek(id: &str, lines: usize) -> Result<()> {
     let home = Home::from_env()?;
+    let look = crate::human::Look::stdout();
     let (head, screen) = peek(
+        &look,
         &home,
         &RexCli::from_env(),
         &TaskId::new(id)?,
@@ -45,10 +48,23 @@ fn label(kind: ActivityKind) -> String {
     }
 }
 
+/// The colour of an activity kind: questions wait on someone, events are
+/// detail.
+fn tone(kind: ActivityKind) -> Tone {
+    if kind == ActivityKind::Question {
+        Tone::Owner
+    } else if kind == ActivityKind::Ping {
+        Tone::Work
+    } else {
+        Tone::Dim
+    }
+}
+
 /// Peek's text for task `id`: its state and activity, then the last
 /// `lines` of its pane, captured now (`now` gives the capture time), or why
 /// they could not be.
 fn peek(
+    look: &Look,
     home: &Home,
     rex: &impl Rex,
     id: &TaskId,
@@ -58,32 +74,70 @@ fn peek(
     let meta = home.load(id)?;
     // Reading a Codex cook's state captures its screen too: a refusal there
     // still leaves the activity to read.
-    let state = state_of(home, &meta, rex)
-        .map_or_else(|e| format!("state unavailable ({e:#})"), |s| s.to_string());
+    let state = state_of(home, &meta, rex);
+    let feed = recent_activity(home, id, FEED);
+    let (glyph, state) = match state {
+        Ok(s) => (Glyph::of_state(&s), s.to_string()),
+        Err(e) => (Glyph::Failed, format!("state unavailable ({e:#})")),
+    };
+    let heard = feed
+        .last()
+        .map(|a| a.at.as_str())
+        .or(meta.created_at.as_deref())
+        .map(|at| look.ago(at))
+        .filter(|a| !a.is_empty())
+        .map_or_else(String::new, |a| match a.as_str() {
+            "now" => " · heard just now".to_owned(),
+            _ => format!(" · heard {a} ago"),
+        });
     let mut out = String::new();
     writeln!(
         out,
-        "{id} · {} · {state} · {}",
-        meta.role,
-        meta.branch.as_deref().unwrap_or("-")
+        "{}",
+        look.summary(
+            glyph,
+            &format!(
+                "{} · {} · {state} · {}{heard}",
+                crate::human::id_named(&meta),
+                meta.role,
+                meta.agent
+            )
+        )
     )?;
-    writeln!(out, "\n── activity (latest last)")?;
-    let feed = recent_activity(home, id, FEED);
+    if let Some(branch) = &meta.branch {
+        writeln!(out, "  branch {branch}")?;
+    }
+    writeln!(
+        out,
+        "\n{}   {}",
+        look.section("ACTIVITY"),
+        look.paint(Tone::Dim, "newest last")
+    )?;
     if feed.is_empty() {
-        writeln!(out, "(nothing recorded)")?;
+        writeln!(out, "  nothing recorded")?;
     }
+    let mut table = Table::default();
     for a in &feed {
-        let head = a.head.as_deref().map_or_else(String::new, |h| {
-            format!(" @{h}{}", if a.dirty { "+" } else { "" })
+        let checkpoint = a.head.as_deref().map_or_else(String::new, |h| {
+            format!("{h}{}", if a.dirty { "+" } else { "" })
         });
-        writeln!(out, "{}  {:<8}{head}  {}", a.at, label(a.kind), a.text)?;
+        table.row(vec![
+            Cell::new(look.ago(&a.at)).right(),
+            Cell::new(label(a.kind)).tone(tone(a.kind)),
+            Cell::new(checkpoint).tone(Tone::Dim),
+            Cell::new(a.text.as_str()),
+        ]);
     }
-    Ok((out, screen(home, rex, id, lines, &now)))
+    for line in table.lines(look, 2) {
+        writeln!(out, "{line}")?;
+    }
+    Ok((out, screen(look, home, rex, id, lines, &now)))
 }
 
 /// The screen section: the pane the record names now (a reopen or a fix
 /// round may have moved the task to a new one since it was first read).
 fn screen(
+    look: &Look,
     home: &Home,
     rex: &impl Rex,
     id: &TaskId,
@@ -96,7 +150,8 @@ fn screen(
             let tail = rex.screen_tail(&b, lines)?;
             writeln!(
                 out,
-                "\n── screen of {b}, captured {} (last {lines} lines)",
+                "\n{}   {b}, captured {} (last {lines} lines)",
+                look.section("SCREEN"),
                 now()
             )?;
             match tail {
@@ -104,7 +159,7 @@ fn screen(
                 None => writeln!(out, "(its tab is closed)")?,
             }
         }
-        None => writeln!(out, "\n── screen\n(no tab)")?,
+        None => writeln!(out, "\n{}\n(no tab)", look.section("SCREEN"))?,
     }
     Ok(out)
 }
@@ -191,9 +246,13 @@ mod tests {
 
     const AT: &str = "2026-12-18T10:34:52Z";
 
+    fn look() -> Look {
+        Look::plain(AT, "/nowhere")
+    }
+
     /// Peek's whole text, as `run_peek` prints it.
     fn whole(home: &Home, rex: &impl Rex, id: &TaskId, lines: usize) -> Result<String> {
-        let (head, screen) = peek(home, rex, id, lines, || AT.into())?;
+        let (head, screen) = peek(&look(), home, rex, id, lines, || AT.into())?;
         Ok(head + &screen?)
     }
 
@@ -206,7 +265,7 @@ mod tests {
         let text = whole(&home, &rex, &id, 40).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.ends_with(
-                "\n── screen of block:2, captured 2026-12-18T10:34:52Z (last 40 lines)\nscreen 2\n"
+                "\nSCREEN   block:2, captured 2026-12-18T10:34:52Z (last 40 lines)\nscreen 2\n"
             ),
             "{text}"
         );
@@ -227,7 +286,7 @@ mod tests {
         let text = whole(&home, &rex, &id, 40).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.ends_with(
-                "── screen of block:3, captured 2026-12-18T10:34:52Z (last 40 lines)\nscreen 3\n"
+                "SCREEN   block:3, captured 2026-12-18T10:34:52Z (last 40 lines)\nscreen 3\n"
             ),
             "{text}"
         );
@@ -242,16 +301,16 @@ mod tests {
         let note = Activity::new("2026-12-18T10:00:10Z", ActivityKind::Screen, "Labels fixed");
         record_activity(&home, &id, &note).unwrap_or_else(|e| unreachable!("{e}"));
         let text = whole(&home, &panes(), &id, 40).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(
-            text.contains("\n2026-12-18T10:00:10Z  said      Labels fixed\n"),
-            "{text}"
-        );
+        assert!(text.contains("\n  34m  said  Labels fixed\n"), "{text}");
         // Only the screen section's header says "screen".
-        let screens: Vec<&str> = text.lines().filter(|l| l.contains("screen")).collect();
+        let screens: Vec<&str> = text
+            .lines()
+            .filter(|l| l.to_lowercase().contains("screen"))
+            .collect();
         assert_eq!(
             screens,
             [
-                "── screen of block:2, captured 2026-12-18T10:34:52Z (last 40 lines)",
+                "SCREEN   block:2, captured 2026-12-18T10:34:52Z (last 40 lines)",
                 "screen 2"
             ]
         );
@@ -269,7 +328,7 @@ mod tests {
         );
         let id = cook(&home, None);
         let text = whole(&home, &panes(), &id, 5).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(text.ends_with("\n── screen\n(no tab)\n"), "{text}");
+        assert!(text.ends_with("\nSCREEN\n(no tab)\n"), "{text}");
     }
 
     #[test]
@@ -279,12 +338,12 @@ mod tests {
         let id = cook(&home, Some("block:refused"));
         let note = Activity::new("2026-12-18T10:00:10Z", ActivityKind::Ping, "tests green");
         record_activity(&home, &id, &note).unwrap_or_else(|e| unreachable!("{e}"));
-        let (head, screen) =
-            peek(&home, &panes(), &id, 5, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(head.starts_with("shop-i3 · cook · "), "{head}");
-        assert!(
-            head.ends_with("2026-12-18T10:00:10Z  ping      tests green\n"),
-            "{head}"
+        let (head, screen) = peek(&look(), &home, &panes(), &id, 5, || AT.into())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            head,
+            "shop-i3 (#3 fix) · cook · working · claude · heard 34m ago\n  branch d/fix\n\n\
+             ACTIVITY   newest last\n  34m  ping  tests green\n"
         );
         let err = screen.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("refused"), "{err}");
@@ -299,16 +358,13 @@ mod tests {
         let note = Activity::new("2026-12-18T10:00:10Z", ActivityKind::Ping, "tests green");
         record_activity(&home, &id, &note).unwrap_or_else(|e| unreachable!("{e}"));
         let rex = panes();
-        let (head, screen) =
-            peek(&home, &rex, &id, 5, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        let (head, screen) = peek(&look(), &home, &rex, &id, 5, || AT.into())
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
-            head.starts_with("shop-i3 · cook · state unavailable ("),
+            head.starts_with("shop-i3 (#3 fix) · cook · state unavailable ("),
             "{head}"
         );
-        assert!(
-            head.ends_with("2026-12-18T10:00:10Z  ping      tests green\n"),
-            "{head}"
-        );
+        assert!(head.ends_with("  34m  ping  tests green\n"), "{head}");
         assert!(screen.is_err());
         // The state's capture came first, then the screen's.
         assert_eq!(rex.captures.borrow().len(), 2);

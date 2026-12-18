@@ -38,10 +38,11 @@ fn a_cooks_question_is_answered_into_its_pane() {
         let run = k.kitchn(&["status"]).ok("kitchn status");
         run.stdout
             .lines()
-            .find(|l| l.starts_with(&id) && l.contains("blocked:question"))
+            .find(|l| l.trim_start().starts_with(&id) && l.contains("blocked:question"))
             .map(str::to_owned)
     });
-    assert!(status.contains("cook"), "{status}");
+    // With its agent and state.
+    assert!(status.contains("  claude  blocked:question"), "{status}");
 
     // The sous-chef answers: typed into the cook's pane, and recorded.
     k.kitchn_as("shop-sous", &["answer", &id, "with tax"])

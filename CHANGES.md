@@ -29,7 +29,9 @@ them.
 - A worker that asks a question in its terminal is sent back once to ask it
   with `kitchn ask` (setting `askGuard`), and kitchn ships as macOS release
   binaries installed with `install.sh`.
-- `kitchn board` is redrawn as one list of what needs you, what works and
-  what settled, beside the focused item: answer a question there, or read a
-  cook's report, inspection, branch and commits; only the keys that work on
-  it show.
+- `kitchn board` lists what needs you, works and settled beside the
+  focused item, where you answer or read a cook's work.
+- `kitchn status`, `next`, `peek`, `memory list`, `dishwash` and the other
+  everyday commands start with a one-line summary, group and align their rows,
+  and end with the next step; `--json` and `kitchn cook`'s line for scripts
+  are unchanged, and an error is one line (`--verbose` for its causes).

@@ -1,0 +1,4 @@
+shop-show-the-cart-total (show the cart total) is done: settled by hand
+  its worktree and branch stay until kitchn dishwash
+
+next: kitchn tidy closes its tab

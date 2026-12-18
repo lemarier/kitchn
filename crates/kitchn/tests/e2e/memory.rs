@@ -54,7 +54,7 @@ fn facts_reach_the_next_brief_and_only_the_owner_accepts_a_cooks() {
         .unwrap_or_default()
         .to_owned();
     assert!(
-        proposal.contains(&format!("from {first} (cook) for cook.md")),
+        proposal.contains(&format!("  cook.md  from {first} (cook)  ")),
         "{proposal}"
     );
     let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();

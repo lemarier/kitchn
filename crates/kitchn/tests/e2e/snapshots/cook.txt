@@ -1,0 +1,1 @@
+shop-show-the-cart-total	block:<id>	<root>/kr/worktrees/shop/show-the-cart-total

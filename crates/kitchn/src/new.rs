@@ -9,24 +9,48 @@ use anyhow::Result;
 use kitchn_core::Home;
 
 use crate::code_host::{CodeHost, parse_remote};
+use crate::human::{Glyph, Look, report};
 use crate::repo::{Repo, probe};
 use crate::trust::{TrustFiles, station_agents, untrusted_lines};
 
-/// Prints a line for each agent of `project`'s stations that does not trust
-/// the main checkout of the repository at `root` yet (`root` may be a
-/// linked worktree). Reads only; unreadable settings mean kitchn's
-/// defaults.
-fn print_trust(home: &Home, project: &str, root: &Path) {
+/// A line for each agent of `project`'s stations that does not trust the
+/// main checkout of the repository at `root` yet (`root` may be a linked
+/// worktree). Reads only; unreadable settings mean kitchn's defaults.
+fn trust_lines(home: &Home, project: &str, root: &Path) -> Vec<String> {
     let Some(files) = TrustFiles::from_env() else {
-        return;
+        return Vec::new();
     };
     let config = kitchn_core::Config::load(home)
         .unwrap_or_default()
         .for_project(project);
     let main = crate::workspace::main_checkout(root);
-    for line in untrusted_lines(&files, &station_agents(&config), &main) {
-        println!("  {line}");
-    }
+    untrusted_lines(&files, &station_agents(&config), &main)
+}
+
+/// What `kitchn new` says when the project's sous-chef is off: nothing was
+/// opened, and how to turn it on.
+fn off_report(look: &Look, name: &str, dir: &Path, facts: &[(&str, String)]) -> String {
+    report(
+        look,
+        Glyph::Warn,
+        &format!("{name}'s sous-chef is off: its sous-chef and board were not opened"),
+        facts,
+        &format!(
+            "kitchn souschef on{}, then kitchn new again",
+            crate::human::in_dir(dir)
+        ),
+    )
+}
+
+/// The settings row on a first run, before `kitchn setup`.
+fn first_time(home: &Home) -> Option<(&'static str, String)> {
+    (!home.root().join("config.json").exists()).then(|| {
+        (
+            "settings",
+            "kitchn's defaults for now: kitchn setup sets your name and the agents, and checks the tools"
+                .to_owned(),
+        )
+    })
 }
 
 /// What to tell the owner about a repository kitchn treats as git only.
@@ -65,22 +89,31 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
         .iter()
         .map(|m| CodeHost::detect(m, crate::account::gh_program()))
         .collect();
-    println!(
-        "{name} · a workspace of {} repositories: {}",
-        members.len(),
-        host_counts(&hosts).join(", ")
-    );
-    println!(
-        "  cook in one of them: kitchn cook --repo <name> \"<task>\", or \"<name>: <task>\" (n on the board)"
-    );
+    let mut facts = vec![(
+        "repositories",
+        format!("{}: {}", members.len(), host_counts(&hosts).join(", ")),
+    )];
+    facts.extend(first_time(home));
     // The workspace's own settings: its sous-chef, which makes members
     // known as its own, may not be saved yet.
     for m in members {
-        print_trust(home, name, m);
+        facts.extend(trust_lines(home, name, m).into_iter().map(|l| ("trust", l)));
     }
     crate::watch::ensure_running(home)?;
-    crate::sous::ensure(dir, None, false)?;
-    println!("sous-chef and board are open in Rex: one for the whole workspace");
+    let text = if crate::sous::ensure(dir, None, false)? {
+        report(
+            &Look::stdout(),
+            Glyph::Done,
+            &format!(
+                "{name} is ready: one sous-chef and board for the whole workspace, open in Rex"
+            ),
+            &facts,
+            "cook in one of them: kitchn cook --repo <name> \"<task>\", or \"<name>: <task>\" (n on the board)",
+        )
+    } else {
+        off_report(&Look::stdout(), name, dir, &facts)
+    };
+    print!("{text}");
     Ok(())
 }
 
@@ -93,25 +126,39 @@ pub fn run_new(dir: &Path) -> Result<()> {
         return boot_workspace(&home, &dir, &members);
     }
     let repo = Repo::resolve(&dir)?;
-    println!("{} · {}", repo.name, repo.host.describe());
+    let mut facts = vec![("repository", repo.host.describe())];
     if let CodeHost::Local { .. } = repo.host {
         let remote = probe("git", &["remote", "get-url", "origin"], Some(&repo.root));
         if let Some(hint) = local_hint(remote.as_deref()) {
-            println!("  {hint}");
+            facts.push(("hint", hint));
         }
-        println!("  cooks work from written tasks: kitchn cook \"<what to do>\"");
+        facts.push((
+            "tasks",
+            "cooks work from written tasks: kitchn cook \"<what to do>\"".to_owned(),
+        ));
     }
-    if !home.root().join("config.json").exists() {
-        println!(
-            "  first time: kitchn setup sets your name, the agents and checks the tools; defaults meanwhile"
-        );
-    }
-    print_trust(&home, &repo.project, &repo.root);
-    crate::watch::ensure_running(&home)?;
-    crate::sous::ensure(&repo.root, None, false)?;
-    println!(
-        "sous-chef and board are open in Rex: tell the sous-chef what to cook, or press n on the board"
+    facts.extend(first_time(&home));
+    facts.extend(
+        trust_lines(&home, &repo.project, &repo.root)
+            .into_iter()
+            .map(|l| ("trust", l)),
     );
+    crate::watch::ensure_running(&home)?;
+    let text = if crate::sous::ensure(&repo.root, None, false)? {
+        report(
+            &Look::stdout(),
+            Glyph::Done,
+            &format!(
+                "{} is ready: its sous-chef and board are open in Rex",
+                repo.name
+            ),
+            &facts,
+            "tell the sous-chef what to cook, or press n on the board",
+        )
+    } else {
+        off_report(&Look::stdout(), &repo.name, &repo.root, &facts)
+    };
+    print!("{text}");
     Ok(())
 }
 
@@ -146,5 +193,19 @@ mod tests {
     fn no_remote_gets_no_hint() {
         assert_eq!(local_hint(None), None);
         assert_eq!(local_hint(Some("/srv/notes.git")), None);
+    }
+
+    #[test]
+    fn an_off_sous_chef_is_said_and_how_to_turn_it_on() {
+        let look = Look::plain("2026-12-18T15:00:00Z", "/h");
+        let facts = [("repository", "GitHub acme/shop · gh".to_owned())];
+        assert_eq!(
+            off_report(&look, "shop", Path::new("/src/shop"), &facts),
+            "shop's sous-chef is off: its sous-chef and board were not opened\n\
+             \n\
+             \x20 repository  GitHub acme/shop · gh\n\
+             \n\
+             next: kitchn souschef on -C /src/shop, then kitchn new again\n"
+        );
     }
 }

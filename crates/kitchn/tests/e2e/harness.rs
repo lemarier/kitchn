@@ -430,6 +430,40 @@ impl Kitchen {
             .collect()
     }
 
+    /// Has the fake gh print `out` for every call with all of `args`.
+    pub fn gh_answer(&self, args: &[&str], out: &str) {
+        write(
+            &self.fakes().join("answers.json"),
+            &json!([{"args": args, "out": out}]).to_string(),
+        );
+    }
+
+    /// Runs `kitchn args` as the owner on a terminal (a pseudo-terminal
+    /// `script` opens), with `env` added; what the terminal showed.
+    pub fn kitchn_on_terminal(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+        let exe = env!("CARGO_BIN_EXE_kitchn");
+        let mut cmd = Command::new("script");
+        if cfg!(target_os = "macos") {
+            cmd.args(["-q", "/dev/null", exe]).args(args);
+        } else {
+            let quoted: Vec<String> = std::iter::once(exe)
+                .chain(args.iter().copied())
+                .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+                .collect();
+            cmd.args(["-qec", &quoted.join(" "), "/dev/null"]);
+        }
+        cmd.env_clear()
+            .envs(self.base_env())
+            .env("KR_HOME", self.kr_home())
+            .env("REX_BLOCK", &self.owner_block)
+            .envs(env.iter().copied())
+            .current_dir(&self.repo)
+            .stdin(Stdio::null());
+        let out = Run::from(&output_within(&mut cmd)).ok("kitchn on a terminal");
+        // macOS's script echoes the end of its empty input as "^D".
+        out.stdout.replace("\r\n", "\n").replace("^D\u{8}\u{8}", "")
+    }
+
     /// Serves these issues from the fake gh.
     pub fn gh_issues(&self, issues: &Value) {
         write(&self.fakes().join("issues.json"), &issues.to_string());

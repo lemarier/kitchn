@@ -5,6 +5,8 @@ use std::io::Write;
 use std::fs;
 
 use anyhow::{Context, Result};
+
+use crate::human::{self, Cell, Glyph, Look, Table, Tone};
 use kitchn_core::{
     Home, Observation, RexCli, TaskId, TaskMeta, TaskState, output_path, state_of, state_why,
 };
@@ -136,7 +138,7 @@ pub fn load_tasks(home: &Home, ids: &[String]) -> Result<Vec<TaskMeta>> {
         .collect()
 }
 
-pub fn run(json: bool, record: bool, ids: &[String]) -> Result<()> {
+pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let tasks = load_tasks(&home, ids)?;
@@ -175,28 +177,259 @@ pub fn run(json: bool, record: bool, ids: &[String]) -> Result<()> {
         writeln!(out)?;
         return Ok(());
     }
-    if tasks.is_empty() {
-        eprintln!("no open tasks");
-        return Ok(());
-    }
-    writeln!(
-        out,
-        "{:<44} {:<9} {:<7} {:<14} OUTPUT",
-        "TASK", "ROLE", "AGENT", "STATE"
-    )?;
-    for m in &tasks {
-        let state = steady_state(&home, m, state_of(&home, m, &rex))?;
-        writeln!(
-            out,
-            "{:<44} {:<9} {:<7} {:<14} {}",
-            m.id,
-            m.role,
-            m.agent,
-            state,
-            output_path(&home, m).display()
-        )?;
-    }
+    let rows = tasks
+        .into_iter()
+        .map(|meta| {
+            let state = steady_state(&home, &meta, state_of(&home, &meta, &rex))?;
+            let heard = kitchn_core::recent_activity(&home, &meta.id, 1)
+                .pop()
+                .map(|a| a.at)
+                .or_else(|| meta.created_at.clone());
+            let output = output_path(&home, &meta);
+            Ok(Row {
+                meta,
+                state,
+                heard,
+                output,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let asks = if ids.is_empty() {
+        owner_questions(&home)
+    } else {
+        Vec::new()
+    };
+    // Named tasks are all shown.
+    let list = List {
+        all: list.all || !ids.is_empty(),
+        ..list
+    };
+    write!(out, "{}", render(&Look::stdout(), &rows, &asks, list))?;
     Ok(())
+}
+
+/// How many settled tasks plain `status` shows without `--all`, newest
+/// first.
+const SETTLED_SHOWN: usize = 10;
+
+/// The widest a task id is shown, cut in its middle past it: the title
+/// gets the rest of the line.
+const ID_CELLS: usize = 32;
+
+/// What plain `status` lists beyond its default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct List {
+    /// Each task's output path.
+    pub paths: bool,
+    /// Every settled task, not only the newest [`SETTLED_SHOWN`].
+    pub all: bool,
+}
+
+/// A sous-chef's open question to the owner.
+#[derive(Debug)]
+struct Asked {
+    /// The sous-chef's project.
+    project: String,
+    n: u32,
+    text: String,
+    at: String,
+}
+
+/// Every sous-chef's open questions to the owner, oldest first.
+fn owner_questions(home: &Home) -> Vec<Asked> {
+    let Ok(dirs) = fs::read_dir(home.root().join("sous")) else {
+        return Vec::new();
+    };
+    let mut asks: Vec<Asked> = dirs
+        .filter_map(std::result::Result::ok)
+        .filter_map(|d| d.file_name().to_str().map(str::to_owned))
+        .filter_map(|project| Some((crate::sous::task_id(&project).ok()?, project)))
+        .flat_map(|(id, project)| {
+            kitchn_core::questions(home, &id)
+                .into_iter()
+                .filter(kitchn_core::Question::is_open)
+                .map(move |q| Asked {
+                    project: project.clone(),
+                    n: q.n,
+                    text: q.text,
+                    at: q.asked_at,
+                })
+        })
+        .collect();
+    asks.sort_by(|a, b| a.at.cmp(&b.at));
+    asks
+}
+
+/// A task as plain `status` shows it.
+#[derive(Debug)]
+struct Row {
+    meta: TaskMeta,
+    state: TaskState,
+    /// When it was last heard from (its latest activity, else its start).
+    heard: Option<String>,
+    output: std::path::PathBuf,
+}
+
+/// Where a task is grouped. What needs the owner are the sous-chefs'
+/// questions, not tasks: a cook's question goes to its sous-chef.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// Failed, or held by a prompt in its tab.
+    Stuck,
+    /// At work, or waiting on its sous-chef's answer.
+    Working,
+    Settled,
+}
+
+impl Group {
+    const ALL: [Self; 3] = [Self::Stuck, Self::Working, Self::Settled];
+
+    fn of(state: &TaskState) -> Self {
+        match state {
+            TaskState::Blocked(kind) if kind == "question" => Self::Working,
+            TaskState::Blocked(_) | TaskState::Failed => Self::Stuck,
+            TaskState::Working | TaskState::Starting => Self::Working,
+            TaskState::Done => Self::Settled,
+        }
+    }
+
+    const fn heading(self) -> &'static str {
+        match self {
+            Self::Stuck => "STUCK",
+            Self::Working => "WORKING",
+            Self::Settled => "SETTLED",
+        }
+    }
+
+    fn count(self, n: usize) -> String {
+        match self {
+            Self::Stuck => format!("{n} stuck"),
+            Self::Working => format!("{n} working"),
+            Self::Settled => format!("{n} settled"),
+        }
+    }
+}
+
+/// A task's row: glyph, id, title, agent, state in its group's colour,
+/// when it was last heard from, and with `paths` its output path.
+fn task_cells(look: &Look, r: &Row, group: Group, paths: bool) -> Vec<Cell> {
+    let tone = match group {
+        Group::Stuck if r.state == TaskState::Failed => Tone::Failed,
+        Group::Stuck => Tone::Owner,
+        Group::Working => Tone::Work,
+        Group::Settled => Tone::Done,
+    };
+    let mut cells = vec![
+        look.glyph_cell(Glyph::of_state(&r.state)),
+        Cell::new(r.meta.id.as_str()),
+        Cell::new(human::named(&r.meta)),
+        Cell::new(r.meta.agent.to_string()),
+        Cell::new(r.state.to_string()).tone(tone),
+        Cell::new(r.heard.as_deref().map(|h| look.ago(h)).unwrap_or_default()).right(),
+    ];
+    if paths {
+        cells.push(Cell::new(look.path(&r.output)));
+    }
+    cells
+}
+
+/// The next step: answer the first question to the owner, else look at
+/// the first stuck task.
+fn next_step(rows: &[Row], asks: &[Asked]) -> Option<String> {
+    let stuck = rows.iter().find(|r| Group::of(&r.state) == Group::Stuck);
+    match (asks.first(), stuck) {
+        (Some(q), _) => Some(format!(
+            "kitchn board to answer Q{} ({}'s sous-chef)",
+            q.n, q.project
+        )),
+        (None, Some(r)) => Some(format!("kitchn peek {} to see why it stopped", r.meta.id)),
+        (None, None) => None,
+    }
+}
+
+/// Plain `status`: a summary, the sous-chefs' questions to the owner, the
+/// tasks grouped by what they need, and the next step.
+fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
+    if rows.is_empty() && asks.is_empty() {
+        return format!("Nothing open.\n{}\n", look.next("kitchn cook \"<task>\""));
+    }
+    let counts: Vec<(Group, usize)> = Group::ALL
+        .iter()
+        .map(|g| {
+            (
+                *g,
+                rows.iter().filter(|r| Group::of(&r.state) == *g).count(),
+            )
+        })
+        .collect();
+    let mut summary: Vec<String> = Vec::new();
+    match asks.len() {
+        0 => {}
+        1 => summary.push("1 question needs you".into()),
+        n => summary.push(format!("{n} questions need you")),
+    }
+    summary.extend(
+        counts
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(g, n)| g.count(*n)),
+    );
+    let mut text = format!("{}\n\n", summary.join(" · "));
+    let mut table = Table::with_flex(2).capped(1, ID_CELLS);
+    let mut hidden = 0;
+    let mut headings = Vec::new();
+    if !asks.is_empty() {
+        headings.push((0, "NEEDS YOU"));
+    }
+    for q in asks {
+        table.row(vec![
+            look.glyph_cell(Glyph::Asks),
+            Cell::new(format!("Q{}", q.n)).tone(Tone::Owner),
+            Cell::new(format!("{}'s sous-chef: {}", q.project, q.text)),
+            Cell::new(""),
+            Cell::new(""),
+            Cell::new(look.ago(&q.at)).right(),
+        ]);
+    }
+    for (group, n) in &counts {
+        if *n == 0 {
+            continue;
+        }
+        headings.push((table.len(), group.heading()));
+        let mut shown: Vec<&Row> = rows
+            .iter()
+            .filter(|r| Group::of(&r.state) == *group)
+            .collect();
+        if *group == Group::Settled && !list.all {
+            // Newest first; RFC 3339 times sort as text.
+            shown.sort_by(|a, b| b.heard.cmp(&a.heard));
+            hidden = shown.len().saturating_sub(SETTLED_SHOWN);
+            shown.truncate(SETTLED_SHOWN);
+        }
+        for r in shown {
+            table.row(task_cells(look, r, *group, list.paths));
+        }
+    }
+    for (i, line) in table.lines(look, 2).iter().enumerate() {
+        if let Some((_, heading)) = headings.iter().find(|(at, _)| *at == i) {
+            text.push_str(&look.section(heading));
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    if hidden > 0 {
+        let more = format!("and {hidden} more: kitchn status --all");
+        text.push_str("  ");
+        text.push_str(&look.paint(Tone::Dim, &more));
+        text.push('\n');
+    }
+    if let Some(next) = next_step(rows, asks) {
+        text.push('\n');
+        text.push_str(&look.next(&next));
+        text.push('\n');
+    }
+    text
 }
 
 #[cfg(test)]
@@ -333,5 +566,215 @@ mod tests {
             failed.event.as_deref(),
             Some("state working → failed (exit code 1, no result)")
         );
+    }
+
+    fn row(id: &str, issue: Option<u64>, state: TaskState, heard: &str) -> Row {
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": id, "role": "cook", "repo": "acme/shop", "root": "/r", "agent": "claude",
+            "issue": issue, "branch": format!("dana/{id}-work"),
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        Row {
+            output: format!("/Users/dana/.kitchn-rex/tasks/{id}/report.md").into(),
+            meta,
+            state,
+            heard: Some(heard.into()),
+        }
+    }
+
+    fn rows() -> Vec<Row> {
+        vec![
+            row("shop-i9", Some(9), TaskState::Done, "2026-12-18T11:00:00Z"),
+            row(
+                "shop-i4",
+                Some(4),
+                TaskState::Blocked("question".into()),
+                "2026-12-18T14:48:00Z",
+            ),
+            row("shop-tax", None, TaskState::Working, "2026-12-18T14:58:00Z"),
+            row(
+                "shop-i7",
+                Some(7),
+                TaskState::Failed,
+                "2026-12-16T15:00:00Z",
+            ),
+        ]
+    }
+
+    const NOW: &str = "2026-12-18T15:00:00Z";
+
+    fn asked(project: &str, n: u32, text: &str) -> Asked {
+        Asked {
+            project: project.into(),
+            n,
+            text: text.into(),
+            at: "2026-12-18T14:36:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn plain_status_puts_the_owners_questions_first_and_a_cooks_under_working() {
+        let look = Look::plain(NOW, "/Users/dana");
+        let asks = [asked("shop", 3, "push #4 and open its PR?")];
+        assert_eq!(
+            render(&look, &rows(), &asks, List::default()),
+            "1 question needs you · 1 stuck · 2 working · 1 settled\n\
+             \n\
+             NEEDS YOU\n\
+             \x20 Q3        shop's sous-chef: push #4 and open its PR?                            24m\n\
+             STUCK\n\
+             \x20 shop-i7   #7 shop i7 work                             claude  failed             2d\n\
+             WORKING\n\
+             \x20 shop-i4   #4 shop i4 work                             claude  blocked:question  12m\n\
+             \x20 shop-tax  shop tax work                               claude  working            2m\n\
+             SETTLED\n\
+             \x20 shop-i9   #9 shop i9 work                             claude  done               4h\n\
+             \n\
+             next: kitchn board to answer Q3 (shop's sous-chef)\n"
+        );
+    }
+
+    #[test]
+    fn a_cooks_question_alone_needs_nobody_but_its_sous_chef() {
+        let look = Look::plain(NOW, "/h");
+        let one = [row(
+            "shop-i4",
+            Some(4),
+            TaskState::Blocked("question".into()),
+            NOW,
+        )];
+        let text = render(&look, &one, &[], List::default());
+        assert!(text.starts_with("1 working\n\nWORKING\n"), "{text}");
+        assert!(!text.contains("next:"), "{text}");
+        let failed = [row("shop-i7", Some(7), TaskState::Failed, NOW)];
+        assert!(
+            render(&look, &failed, &[], List::default())
+                .ends_with("\nnext: kitchn peek shop-i7 to see why it stopped\n")
+        );
+    }
+
+    #[test]
+    fn a_sous_chefs_question_shows_with_no_task_open() {
+        let look = Look::plain(NOW, "/h");
+        let asks = [asked("shop", 1, "start the next cook?")];
+        assert_eq!(
+            render(&look, &[], &asks, List::default()),
+            "1 question needs you\n\nNEEDS YOU\n  Q1  shop's sous-chef: start the next cook?  24m\n\
+             \nnext: kitchn board to answer Q1 (shop's sous-chef)\n"
+        );
+    }
+
+    #[test]
+    fn paths_show_only_when_asked_and_from_the_home_folder() {
+        let look = Look::plain(NOW, "/Users/dana");
+        let one = [row("shop-tax", None, TaskState::Working, NOW)];
+        assert_eq!(
+            render(
+                &look,
+                &one,
+                &[],
+                List {
+                    paths: true,
+                    all: false
+                }
+            ),
+            "1 working\n\nWORKING\n  shop-tax  shop tax work  claude  working  now  \
+             ~/.kitchn-rex/tasks/shop-tax/report.md\n"
+        );
+        assert!(!render(&look, &one, &[], List::default()).contains("report.md"));
+    }
+
+    #[test]
+    fn nothing_open_says_what_to_do() {
+        let look = Look::plain(NOW, "/h");
+        assert_eq!(
+            render(&look, &[], &[], List::default()),
+            "Nothing open.\nnext: kitchn cook \"<task>\"\n"
+        );
+    }
+
+    #[test]
+    fn on_a_terminal_rows_carry_glyphs_and_colour() {
+        let look = Look {
+            fancy: true,
+            ..Look::plain(NOW, "/h")
+        };
+        let text = render(&look, &rows(), &[], List::default());
+        assert!(text.contains("\x1b[31m✗\x1b[0m"), "{text}");
+        assert!(text.contains("\x1b[31mfailed\x1b[0m"), "{text}");
+        assert!(text.contains("\x1b[1mSTUCK\x1b[0m"), "{text}");
+    }
+
+    /// Twelve settled plans of a big house, a minute apart, the newest
+    /// last, under ids as long as real ones get.
+    fn big_house() -> Vec<Row> {
+        (1..=12)
+            .map(|n| {
+                let id = format!("en-304-620-1-draft-answers-to-the-review-{n:02}-inspect-1");
+                let mut r = row(
+                    &id,
+                    None,
+                    TaskState::Done,
+                    &format!("2026-12-18T14:{:02}:00Z", 40 + n),
+                );
+                r.meta.role = kitchn_core::Role::Gardener;
+                r.meta.extra.insert(
+                    "goal".into(),
+                    format!("plan the answers to review round {n}").into(),
+                );
+                r
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settled_shows_the_newest_ten_and_says_how_to_see_the_rest() {
+        let look = Look {
+            width: Some(100),
+            ..Look::plain(NOW, "/h")
+        };
+        assert_eq!(
+            render(&look, &big_house(), &[], List::default()),
+            "12 settled\n\
+             \n\
+             SETTLED\n\
+             \x20 en-304-620-1-dra…ew-12-inspect-1  plan the answers to review round 12  claude  done   8m\n\
+             \x20 en-304-620-1-dra…ew-11-inspect-1  plan the answers to review round 11  claude  done   9m\n\
+             \x20 en-304-620-1-dra…ew-10-inspect-1  plan the answers to review round 10  claude  done  10m\n\
+             \x20 en-304-620-1-dra…ew-09-inspect-1  plan the answers to review round 9   claude  done  11m\n\
+             \x20 en-304-620-1-dra…ew-08-inspect-1  plan the answers to review round 8   claude  done  12m\n\
+             \x20 en-304-620-1-dra…ew-07-inspect-1  plan the answers to review round 7   claude  done  13m\n\
+             \x20 en-304-620-1-dra…ew-06-inspect-1  plan the answers to review round 6   claude  done  14m\n\
+             \x20 en-304-620-1-dra…ew-05-inspect-1  plan the answers to review round 5   claude  done  15m\n\
+             \x20 en-304-620-1-dra…ew-04-inspect-1  plan the answers to review round 4   claude  done  16m\n\
+             \x20 en-304-620-1-dra…ew-03-inspect-1  plan the answers to review round 3   claude  done  17m\n\
+             \x20 and 2 more: kitchn status --all\n"
+        );
+    }
+
+    #[test]
+    fn all_lists_every_settled_task_and_a_long_id_leaves_the_title_room() {
+        let look = Look {
+            width: Some(80),
+            ..Look::plain(NOW, "/h")
+        };
+        let text = render(
+            &look,
+            &big_house(),
+            &[],
+            List {
+                paths: false,
+                all: true,
+            },
+        );
+        assert_eq!(text.lines().filter(|l| l.contains("  done  ")).count(), 12);
+        assert!(!text.contains("more: kitchn status --all"), "{text}");
+        // In the order the records were read; the title takes what is left.
+        let first = text.lines().nth(3).unwrap_or_default();
+        assert_eq!(
+            first,
+            "  en-304-620-1-dra…ew-01-inspect-1  plan the answers to revi…  claude  done  19m"
+        );
+        assert!(crate::human::cells(first) <= 80);
     }
 }

@@ -1,0 +1,2 @@
+Nothing open.
+next: kitchn cook "<task>"

@@ -26,6 +26,7 @@ mod fix;
 mod headless;
 mod heartbeat;
 mod hook;
+mod human;
 mod inspect;
 mod issue;
 mod keepalive;
@@ -69,6 +70,10 @@ use clap::{Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// On an error, print each cause it went through, not only the first
+    /// and the last.
+    #[arg(long, global = true)]
+    verbose: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -536,6 +541,13 @@ enum Command {
         /// watcher's mode). Only with --json.
         #[arg(long, requires = "json")]
         record: bool,
+        /// Show each task's output path too.
+        #[arg(long, conflicts_with = "json")]
+        paths: bool,
+        /// Show every settled task, not only the 10 newest (--json always
+        /// has every task).
+        #[arg(long)]
+        all: bool,
         /// Only these tasks.
         ids: Vec<String>,
     },
@@ -669,6 +681,9 @@ enum MemoryAction {
         /// Only the pending proposals.
         #[arg(long)]
         proposals: bool,
+        /// Say which folder the files are in.
+        #[arg(long)]
+        path: bool,
     },
     /// Keep a proposed fact (the sous-chef or the owner).
     Accept {
@@ -739,7 +754,7 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Status { json, record, ids } => status::run(json, record, &ids),
+        cmd @ Command::Status { .. } => run_status(cmd),
         Command::Board { demo: true, .. } => board::run_demo(),
         Command::Board { project, .. } => board::run(project),
         // The agents' hook and status line: main runs them, outside the error path.
@@ -838,6 +853,20 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 /// `kitchn context`.
+fn run_status(cmd: Command) -> Result<()> {
+    let Command::Status {
+        json,
+        record,
+        paths,
+        all,
+        ids,
+    } = cmd
+    else {
+        anyhow::bail!("not a status command");
+    };
+    status::run(json, record, status::List { paths, all }, &ids)
+}
+
 fn run_context(cmd: Command) -> Result<()> {
     let Command::Context {
         action,
@@ -864,7 +893,11 @@ fn run_memory(cmd: Command) -> Result<()> {
     match cmd {
         Command::Remember { text, role, dir } => memory::run_remember(&text, role, &dir),
         Command::Memory { action, dir } => match action {
-            MemoryAction::List { role, proposals } => memory::run_list(role, proposals, &dir),
+            MemoryAction::List {
+                role,
+                proposals,
+                path,
+            } => memory::run_list(role, proposals, path, &dir),
             MemoryAction::Accept { id, edit } => memory::run_accept(&id, edit.as_deref(), &dir),
             MemoryAction::Reject { id, why } => memory::run_reject(&id, why.as_deref(), &dir),
         },
@@ -1040,6 +1073,7 @@ fn main() -> ExitCode {
             usage::run_status_line();
             return ExitCode::SUCCESS;
         }
+        let verbose = cli.verbose;
         match run(cli) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -1050,7 +1084,7 @@ fn main() -> ExitCode {
                 if pipe::is_broken_pipe(&e) {
                     return ExitCode::from(pipe::CLOSED);
                 }
-                eprintln!("kitchn: {e:#}");
+                eprintln!("{}", human::error_line(&e, verbose));
                 ExitCode::from(2)
             }
         }

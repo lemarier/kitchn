@@ -1,0 +1,11 @@
+shop remembers 1 fact · 1 proposal waits for a decision
+
+TO REVIEW
+  <proposal>  cook.md  from shop-show-the-cart-total (cook)  <age>  Carts need a session cookie.
+
+ALL.MD  57 / 4096 B
+  <date>  owner  Run the cart tests before pushing.
+
+empty: cook.md · inspector.md · expediter.md · commis.md · gardener.md · sous.md
+
+next: kitchn memory accept <proposal>  (or kitchn memory reject <proposal> --why "<reason>")

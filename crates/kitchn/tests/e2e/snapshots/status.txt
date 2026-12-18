@@ -1,0 +1,8 @@
+1 question needs you · 1 working
+
+NEEDS YOU
+  Q1  shop's sous-chef: Push the cart branch?  <age>
+WORKING
+  shop-show-the-cart-total  show the cart total  claude  blocked:question  <age>
+
+next: kitchn board to answer Q1 (shop's sous-chef)

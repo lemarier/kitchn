@@ -2116,6 +2116,7 @@ mod tests {
             command: crate::Command::Answer {
                 question, id, text, ..
             },
+            ..
         }) = parsed
         else {
             unreachable!("not an answer: {parsed:?}")

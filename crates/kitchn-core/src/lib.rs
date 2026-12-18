@@ -31,5 +31,7 @@ pub use question::{
     questions, record as record_question,
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
-pub use state::{COOK_REPORT, PLAN_DIR, TaskState, collect, observe, output_path, state_of};
+pub use state::{
+    COOK_REPORT, PLAN_DIR, Staged, TaskState, collect, observe, output_path, stage, state_of,
+};
 pub use task::{Agent, BlockId, MarkedDone, Role, TaskId, TaskMeta};

@@ -95,7 +95,8 @@ impl Home {
     ///
     /// # Errors
     /// [`Error::NoTask`] without a record, [`Error::Read`] or [`Error::Record`]
-    /// when it cannot be read or parsed.
+    /// when it cannot be read or parsed, [`Error::WrongId`] when it names
+    /// another task than its folder.
     pub fn load(&self, id: &TaskId) -> Result<TaskMeta> {
         let path = self.task_dir(id).join("meta.json");
         let text = match fs::read_to_string(&path) {
@@ -105,7 +106,17 @@ impl Home {
             }
             Err(source) => return Err(Error::Read { path, source }),
         };
-        serde_json::from_str(&text).map_err(|source| Error::Record { path, source })
+        let meta: TaskMeta = serde_json::from_str(&text).map_err(|source| Error::Record {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.id != *id {
+            return Err(Error::WrongId {
+                path,
+                found: meta.id.to_string(),
+            });
+        }
+        Ok(meta)
     }
 
     /// Writes a task's record through a temporary file, so a reader never sees
@@ -373,5 +384,31 @@ mod tests {
         fs::write(&file, "").unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(&file);
         assert!(matches!(home.lock(), Err(Error::Write { .. })));
+    }
+
+    #[test]
+    fn a_record_naming_another_task_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let a = TaskId::new("r-a").unwrap_or_else(|e| unreachable!("{e}"));
+        let b = TaskId::new("r-b").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut m = meta("r-b");
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(home.load(&b).map(|l| l.id).ok(), Some(b.clone()));
+        // b's record copied into a's folder.
+        let dir = home.task_dir(&a);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::copy(home.task_dir(&b).join("meta.json"), dir.join("meta.json"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(home.load(&a), Err(Error::WrongId { found, .. }) if found == "r-b"));
+        let (open, bad) = home.open_tasks().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            open.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["r-b"]
+        );
+        assert_eq!(bad.len(), 1);
+        m.id = a.clone();
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(home.load(&a).is_ok());
     }
 }

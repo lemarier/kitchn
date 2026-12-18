@@ -226,6 +226,14 @@ fn label(m: &TaskMeta) -> String {
         .map_or_else(|| m.id.to_string(), |i| format!("cook #{i}"))
 }
 
+/// A process as `kitchn procs --json` lists it.
+#[derive(Serialize)]
+struct Listed<'a> {
+    #[serde(flatten)]
+    proc: &'a Proc,
+    kind: ProcKind,
+}
+
 /// `kitchn procs [ID] [--json]`.
 pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
     let home = Home::from_env()?;
@@ -244,7 +252,19 @@ pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
         }
     }
     if json {
-        let v: BTreeMap<_, _> = all.iter().map(|(k, (_, p))| (k, p)).collect();
+        let v: BTreeMap<_, Vec<Listed<'_>>> = all
+            .iter()
+            .map(|(k, (_, mine))| {
+                let listed = mine
+                    .iter()
+                    .map(|p| Listed {
+                        proc: p,
+                        kind: kind_of(p, mine),
+                    })
+                    .collect();
+                (k, listed)
+            })
+            .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -254,7 +274,11 @@ pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
     for (task, (what, mine)) in &all {
         println!("{what} ({task})");
         for p in mine {
-            let tag = if p.is_agent() { "◆" } else { " " };
+            let tag = match kind_of(p, mine) {
+                ProcKind::Agent => "◆",
+                ProcKind::Helper => "·",
+                ProcKind::Work => " ",
+            };
             let cmd: String = p.command.chars().take(110).collect();
             println!(
                 "  {tag} {:>6} {:>8} {:>6.0}% {:>6}M  {cmd}",
@@ -312,13 +336,70 @@ fn lineage<'a>(p: &'a Proc, mine: &'a [Proc]) -> Vec<&'a Proc> {
 /// Programs the agents run for themselves, not as a command.
 const AGENT_TOOLS: &[&str] = &["caffeinate", "rg"];
 
-/// One of an agent's own helpers, by identity: a tool server (MCP) or one of
-/// its tools.
+/// The settings that mark the agent harness's own git watcher: a long-lived
+/// `git -c protocol.ext.allow=never -c core.alternateRefsCommand=…` it keeps
+/// on the checkout, and the `sh -c 'exec 3<&0; "$@" & …' sh git …` shells
+/// that run and stop it. An agent's commands set neither.
+const HARNESS_GIT_SAFE: &str = "protocol.ext.allow=never";
+const HARNESS_GIT_REFS: &str = "core.alternateRefsCommand=";
+
+/// Whether `p` is the agent harness's git watcher or one of its shells, by
+/// their arguments: they run git with both settings.
+fn is_harness_git(p: &Proc) -> bool {
+    let words = || p.command.split_whitespace();
+    words().any(|w| w == "git" || w.ends_with("/git"))
+        && words().any(|w| w == HARNESS_GIT_SAFE)
+        && words().any(|w| w.starts_with(HARNESS_GIT_REFS))
+}
+
+/// One of an agent's own helpers, by identity: a tool server (MCP), one of
+/// its tools, or the harness's git watcher.
 fn is_agent_helper(p: &Proc) -> bool {
     let command = p.command.to_ascii_lowercase();
     AGENT_TOOLS.contains(&p.program())
+        || is_harness_git(p)
         || command.contains("mcp")
         || command.contains("modelcontextprotocol")
+}
+
+/// What one of a task's processes is. `kitchn procs`, the watchdog and
+/// tidy all go by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcKind {
+    /// An agent kitchn launched, or what runs it (the pane's shell).
+    Agent,
+    /// An agent's own helper or what runs under one: a tool server, a tool,
+    /// the harness's git watcher.
+    Helper,
+    /// Work the task started: a command, or what it left running.
+    Work,
+}
+
+/// What `p` is among `mine`, the processes of its task.
+pub fn kind_of(p: &Proc, mine: &[Proc]) -> ProcKind {
+    let runs_an_agent = mine
+        .iter()
+        .filter(|a| a.is_agent())
+        .any(|a| lineage(a, mine).iter().any(|q| q.pid == p.pid));
+    if runs_an_agent {
+        return ProcKind::Agent;
+    }
+    if is_agent_helper(p) {
+        return ProcKind::Helper;
+    }
+    match origin(p, mine) {
+        Origin::AgentHelper => ProcKind::Helper,
+        Origin::Command(_) | Origin::NoAgent => ProcKind::Work,
+    }
+}
+
+/// The task's work among `mine`: every process but its agents and their
+/// helpers.
+pub fn work(mine: &[Proc]) -> Vec<&Proc> {
+    mine.iter()
+        .filter(|p| kind_of(p, mine) == ProcKind::Work)
+        .collect()
 }
 
 /// How a process came to run, as its lineage shows.
@@ -348,22 +429,9 @@ fn origin<'a>(p: &'a Proc, mine: &'a [Proc]) -> Origin<'a> {
 /// shell, nor an agent's helper; and only the top one of each such tree (a
 /// hung `cargo test`, not also its test binary).
 fn long_running(mine: &[Proc], limit: u64) -> Vec<&Proc> {
-    let above_agents: BTreeSet<u32> = mine
-        .iter()
-        .filter(|p| p.is_agent())
-        .flat_map(|a| lineage(a, mine).into_iter().map(|q| q.pid))
-        .collect();
-    let long: BTreeSet<u32> = mine
-        .iter()
-        .filter(|p| {
-            p.secs > limit
-                && !above_agents.contains(&p.pid)
-                && !is_shell(p)
-                && match origin(p, mine) {
-                    Origin::Command(_) | Origin::NoAgent => true,
-                    Origin::AgentHelper => false,
-                }
-        })
+    let long: BTreeSet<u32> = work(mine)
+        .into_iter()
+        .filter(|p| p.secs > limit && !is_shell(p))
         .map(|p| p.pid)
         .collect();
     mine.iter()
@@ -1056,6 +1124,65 @@ mod tests {
             "{text}"
         );
         assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    /// The harness's git watcher and the shell that runs it, as `ps` shows
+    /// them.
+    const HARNESS_GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f -c submodule.recurse=false -c gc.auto=0";
+    const HARNESS_SH: &str = "/bin/sh -c exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /usr/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref; }; f -c gc.auto=0";
+
+    #[test]
+    fn the_harness_git_watcher_is_an_agent_helper_wherever_it_runs() {
+        let (_t, home, _) = setup(&[]);
+        // Under the agent, and left over without one: never task work.
+        let m = machine(&[
+            proc(259, 200, 7_000, HARNESS_SH),
+            proc(260, 259, 7_000, HARNESS_GIT),
+            proc(262, 259, 7_000, HARNESS_SH),
+            proc(261, 1, 7_000, HARNESS_GIT),
+        ]);
+        let mut cwds = m.cwds.clone();
+        cwds.insert(261, PathBuf::from(WT));
+        let mine = owned(&m.procs, &cwds, Path::new(WT));
+        let kinds: Vec<(u32, ProcKind)> = mine.iter().map(|p| (p.pid, kind_of(p, &mine))).collect();
+        assert_eq!(
+            kinds,
+            [
+                (100, ProcKind::Agent),
+                (200, ProcKind::Agent),
+                (250, ProcKind::Helper),
+                (259, ProcKind::Helper),
+                (260, ProcKind::Helper),
+                (262, ProcKind::Helper),
+                (261, ProcKind::Helper),
+            ]
+        );
+        assert!(work(&mine).is_empty());
+        let m = Machine { cwds, ..m };
+        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    #[test]
+    fn a_git_the_agent_runs_and_a_long_background_child_are_work() {
+        let fetch = proc(300, 200, 9_000, "git fetch origin");
+        let alias = proc(
+            301,
+            200,
+            9_000,
+            "git -c core.alternateRefsCommand=true fetch",
+        );
+        let script = proc(302, 200, 25_200, "/bin/bash ./long-backfill.sh");
+        let m = machine(&[fetch, alias, script]);
+        let mine = owned(&m.procs, &m.cwds, Path::new(WT));
+        let pids: Vec<u32> = work(&mine).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [300, 301, 302]);
+        let named = proc(
+            1,
+            0,
+            1,
+            "/usr/bin/gitx -c protocol.ext.allow=never -c core.alternateRefsCommand=x",
+        );
+        assert!(!is_harness_git(&named), "it runs git");
     }
 
     #[test]

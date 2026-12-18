@@ -919,6 +919,10 @@ mod tests {
 
     /// Every template rendered with `memory`, by name.
     fn every_brief(memory: &str) -> Vec<(&'static str, String)> {
+        every_brief_with(&Notes::memory(memory))
+    }
+
+    fn every_brief_with(notes: &Notes) -> Vec<(&'static str, String)> {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let plan = PlanBrief {
             slug: "acme/app".into(),
@@ -981,42 +985,21 @@ mod tests {
             (name, text.unwrap_or_else(|e| unreachable!("{name}: {e}")))
         };
         vec![
-            r(
-                "cook.md",
-                b.render("cook.md", &cook(None), &Notes::memory(memory)),
-            ),
-            r(
-                "fix.md",
-                b.render("fix.md", &fix(vec![], ""), &Notes::memory(memory)),
-            ),
+            r("cook.md", b.render("cook.md", &cook(None), notes)),
+            r("fix.md", b.render("fix.md", &fix(vec![], ""), notes)),
             r(
                 "inspect.md",
-                b.render("inspect.md", &inspect("cook"), &Notes::memory(memory)),
+                b.render("inspect.md", &inspect("cook"), notes),
             ),
             r(
                 "expedite.md",
-                b.render("expedite.md", &expedite("github"), &Notes::memory(memory)),
+                b.render("expedite.md", &expedite("github"), notes),
             ),
-            r(
-                "research.md",
-                b.render("research.md", &research, &Notes::memory(memory)),
-            ),
-            r(
-                "context.md",
-                b.render("context.md", &context, &Notes::memory(memory)),
-            ),
-            r(
-                "plan.md",
-                b.render("plan.md", &plan, &Notes::memory(memory)),
-            ),
-            r(
-                "issue-draft.md",
-                b.render("issue-draft.md", &draft, &Notes::memory(memory)),
-            ),
-            r(
-                "sous.md",
-                b.render("sous.md", &sous, &Notes::memory(memory)),
-            ),
+            r("research.md", b.render("research.md", &research, notes)),
+            r("context.md", b.render("context.md", &context, notes)),
+            r("plan.md", b.render("plan.md", &plan, notes)),
+            r("issue-draft.md", b.render("issue-draft.md", &draft, notes)),
+            r("sous.md", b.render("sous.md", &sous, notes)),
         ]
     }
 
@@ -1129,6 +1112,60 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(without_memory(&both), none);
         assert_eq!(without_memory(&only), none);
+    }
+
+    #[test]
+    fn every_template_carries_context_then_memory_ahead_of_its_task() {
+        let notes = Notes {
+            context: "Made from main at abc.\n\n# Shop overview".into(),
+            memory: "From all.md:\n\n- a note".into(),
+        };
+        let briefs = every_brief_with(&notes);
+        assert_eq!(
+            briefs.len(),
+            TEMPLATES
+                .iter()
+                .filter(|(n, _)| !n.starts_with("parts/"))
+                .count()
+        );
+        let at = |t: &str, s: &str| t.find(s).unwrap_or(usize::MAX);
+        for (name, text) in briefs {
+            assert_eq!(text.matches("## Project context").count(), 1, "{name}");
+            assert!(
+                at(&text, MEMORY_START) < at(&text, "## Project context"),
+                "{name}"
+            );
+            assert!(
+                at(&text, "# Shop overview") < at(&text, "## Project memory"),
+                "{name}"
+            );
+            assert!(
+                at(&text, "## Project memory") < at(&text, MEMORY_END),
+                "{name}"
+            );
+            for task in ["## Question\n", "## Goal", "## Intent", "## Task (written"] {
+                if let Some(u) = text.find(task) {
+                    assert!(at(&text, MEMORY_END) < u, "{name}: notes before {task}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sous_brief_keeps_the_update_notes_and_context_notices() {
+        let briefs = every_brief_with(&Notes::default());
+        let sous = briefs
+            .iter()
+            .find(|(n, _)| *n == "sous.md")
+            .map(|(_, t)| t.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        for line in [
+            "A line \"kitchn <version> is installed: …\" carries kitchn's update notes",
+            "\"context is N commits old: run kitchn context\"",
+            "Lines that start with \"kitchn context draft\" announce a draft",
+        ] {
+            assert!(sous.contains(line), "{line}");
+        }
     }
 
     #[test]

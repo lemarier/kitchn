@@ -67,15 +67,18 @@ pub fn find(sessions: &Path, cwd: &Path, tag: &str, since: SystemTime) -> Option
     }
 }
 
-/// Whether Codex still has the rollout of session `id`
-/// (`rollout-<time>-<id>.jsonl`).
-pub fn exists(sessions: &Path, id: &str) -> bool {
+/// Whether Codex still has session `id` (`rollout-<time>-<id>.jsonl`) and
+/// it is still the one kitchn found: interactive, in `cwd`, with `tag` in
+/// its first message.
+pub fn confirm(sessions: &Path, id: &str, cwd: &Path, tag: &str) -> bool {
     let suffix = format!("-{id}.jsonl");
     !id.is_empty()
+        && !tag.is_empty()
         && rollouts(sessions).iter().any(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(&suffix))
+                && session_with_tag(p, cwd, tag).as_deref() == Some(id)
         })
 }
 
@@ -285,9 +288,22 @@ mod tests {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let eu = Path::new("/r/eu");
         assert_eq!(find(tmp.path(), eu, TAG, an_hour_ago).as_deref(), Some(ID));
-        assert!(exists(tmp.path(), ID) && exists(tmp.path(), other));
-        assert!(!exists(tmp.path(), "01a288c0-0000-7000-8000-000000000000"));
-        assert!(!exists(tmp.path(), ""));
+        assert!(confirm(tmp.path(), ID, eu, TAG));
+        assert!(
+            !confirm(tmp.path(), other, eu, TAG),
+            "no tag in its first message"
+        );
+        assert!(
+            !confirm(tmp.path(), ID, Path::new("/two/eu"), TAG),
+            "another checkout"
+        );
+        assert!(!confirm(
+            tmp.path(),
+            "01a288c0-0000-7000-8000-000000000000",
+            eu,
+            TAG
+        ));
+        assert!(!confirm(tmp.path(), "", eu, TAG) && !confirm(tmp.path(), ID, eu, ""));
         let tomorrow = SystemTime::now() + Duration::from_hours(24);
         assert_eq!(
             find(tmp.path(), eu, TAG, tomorrow),

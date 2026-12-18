@@ -78,16 +78,19 @@ pub struct CodexSous {
 
 impl CodexSous {
     /// Its session id in Codex's `sessions` folder: the recorded one while
-    /// Codex still has it, else the one found now. `None` (start fresh) when
-    /// Codex no longer has it.
+    /// Codex still has it for `root`, else the one found now. `None` (start
+    /// fresh) when Codex no longer has it, it is another checkout's, or the
+    /// record's start time is out of range.
     fn session(&self, sessions: &Path, root: &Path) -> Option<String> {
         match &self.id {
-            Some(id) => crate::codex_session::exists(sessions, id).then(|| id.clone()),
+            Some(id) => {
+                crate::codex_session::confirm(sessions, id, root, &self.tag).then(|| id.clone())
+            }
             None => crate::codex_session::find(
                 sessions,
                 root,
                 &self.tag,
-                UNIX_EPOCH + std::time::Duration::from_secs(self.since),
+                UNIX_EPOCH.checked_add(std::time::Duration::from_secs(self.since))?,
             ),
         }
     }
@@ -102,19 +105,26 @@ struct Opening {
     resumes: bool,
 }
 
-/// How the sous-chef in `meta` opens on `agent`, updating `meta`: a session
-/// of another agent is dropped, a new one gets an id (Claude) or a tag
-/// (Codex). `claude_ran` says whether a Claude session id has run;
+/// Whether `meta` is the record of a sous-chef in another checkout than
+/// `root` (two checkouts with the same folder name share a record).
+fn other_checkout(meta: &SousMeta, root: &Path) -> bool {
+    !meta.root.as_os_str().is_empty() && meta.root != root
+}
+
+/// How the sous-chef in `meta` opens on `agent` in the checkout `root`,
+/// updating `meta`: a session of another agent or another checkout is
+/// dropped, a new one gets an id (Claude) or a tag (Codex). `claude_ran` says whether a Claude session id has run;
 /// `codex_found` finds a Codex session.
 fn opening(
     meta: &mut SousMeta,
     agent: Agent,
+    root: &Path,
     label: &str,
     now: u64,
     claude_ran: impl Fn(&str) -> bool,
     codex_found: impl Fn(&CodexSous) -> Option<String>,
 ) -> Opening {
-    if meta.agent.unwrap_or(Agent::Claude) != agent {
+    if meta.agent.unwrap_or(Agent::Claude) != agent || other_checkout(meta, root) {
         meta.uuid.clear();
         meta.codex = None;
     }
@@ -192,6 +202,15 @@ impl<'a> Sous<'a> {
         fs::read_to_string(self.dir().join("meta.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
+    }
+
+    /// Keeps the record of a sous-chef in another checkout, before this one
+    /// replaces it: `meta.<that checkout>.json`, next to it.
+    fn keep_other(&self, meta: &SousMeta) -> Result<()> {
+        let slug = crate::repo::slugify(&meta.root.display().to_string(), 80);
+        let path = self.dir().join(format!("meta.{slug}.json"));
+        fs::write(&path, serde_json::to_string(meta)?)
+            .with_context(|| format!("keeping {}", path.display()))
     }
 
     pub(crate) fn save(&self, meta: &SousMeta) -> Result<()> {
@@ -445,7 +464,14 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
     let agent = agent.unwrap_or(Agent::Claude);
     let had_codex = meta.codex.is_some() && meta.agent == Some(Agent::Codex);
     let sessions = crate::codex_session::sessions_dir();
-    let open = opening(&mut meta, agent, &label, now, session_exists, |c| {
+    if other_checkout(&meta, &root) {
+        sous.keep_other(&meta)?;
+        say(&format!(
+            "The {name} sous-chef's record is from {}: it starts fresh here",
+            meta.root.display()
+        ));
+    }
+    let open = opening(&mut meta, agent, &root, &label, now, session_exists, |c| {
         c.session(sessions.as_deref()?, &root)
     });
     let prompt = if open.resumes {
@@ -630,6 +656,10 @@ mod tests {
         assert!(sous.note_start(1_000 + START_WINDOW + 1, false).is_ok());
     }
 
+    fn r() -> &'static Path {
+        Path::new("/r/eu")
+    }
+
     fn never(_: &str) -> bool {
         false
     }
@@ -644,6 +674,7 @@ mod tests {
         let fresh = opening(
             &mut meta,
             Agent::Claude,
+            r(),
             "sous-chef · eu",
             5,
             never,
@@ -660,7 +691,15 @@ mod tests {
             ]
         );
         let uuid = meta.uuid.clone();
-        let again = opening(&mut meta, Agent::Claude, "x", 9, |u| u == uuid, not_found);
+        let again = opening(
+            &mut meta,
+            Agent::Claude,
+            r(),
+            "x",
+            9,
+            |u| u == uuid,
+            not_found,
+        );
         assert_eq!(again.args, ["--resume", uuid.as_str()]);
         assert!(again.resumes && meta.codex.is_none());
     }
@@ -668,7 +707,7 @@ mod tests {
     #[test]
     fn a_codex_sous_chef_is_tagged_then_resumed_by_the_session_found() {
         let mut meta = SousMeta::default();
-        let fresh = opening(&mut meta, Agent::Codex, "x", 100, never, not_found);
+        let fresh = opening(&mut meta, Agent::Codex, r(), "x", 100, never, not_found);
         assert_eq!(
             fresh,
             Opening {
@@ -684,7 +723,7 @@ mod tests {
         assert_eq!(meta.agent, Some(Agent::Codex));
         let id = "01a288c0-9a5f-7230-a261-ac4276efc766";
         let wanted = tag.map(|(t, _)| t).unwrap_or_default();
-        let resumed = opening(&mut meta, Agent::Codex, "x", 200, never, |c| {
+        let resumed = opening(&mut meta, Agent::Codex, r(), "x", 200, never, |c| {
             (c.tag == wanted).then(|| id.to_owned())
         });
         assert_eq!(resumed.args, ["resume", id]);
@@ -694,12 +733,140 @@ mod tests {
     #[test]
     fn a_codex_session_not_found_starts_fresh_with_a_new_tag() {
         let mut meta = SousMeta::default();
-        opening(&mut meta, Agent::Codex, "x", 100, never, not_found);
+        opening(&mut meta, Agent::Codex, r(), "x", 100, never, not_found);
         let first = meta.codex.clone();
-        let again = opening(&mut meta, Agent::Codex, "x", 300, never, not_found);
+        let again = opening(&mut meta, Agent::Codex, r(), "x", 300, never, not_found);
         assert!(!again.resumes);
         assert_ne!(meta.codex, first);
         assert_eq!(meta.codex.as_ref().map(|c| c.since), Some(300));
+    }
+
+    /// A Codex rollout of session `id` in `cwd` whose first message holds `tag`.
+    fn codex_rollout(id: &str, cwd: &str, tag: &str) -> String {
+        let meta = serde_json::json!({ "type": "session_meta",
+            "payload": { "id": id, "cwd": cwd, "source": "cli" } });
+        let first = serde_json::json!({ "type": "event_msg",
+            "payload": { "type": "item_completed",
+                "item": { "type": "UserMessage",
+                    "content": [{ "type": "text", "text": format!("brief ({tag})") }] } } });
+        format!("{meta}\n{first}\n")
+    }
+
+    #[test]
+    fn another_checkout_with_the_same_name_starts_fresh() {
+        let one = Path::new("/one/app");
+        let two = Path::new("/two/app");
+        let mut meta = SousMeta {
+            root: one.into(),
+            uuid: "u1".into(),
+            ..SousMeta::default()
+        };
+        let claude = opening(&mut meta, Agent::Claude, two, "x", 1, |_| true, not_found);
+        assert_eq!(claude.args.first().map(String::as_str), Some("--resume"));
+        assert_ne!(meta.uuid, "u1", "not /one/app's Claude session");
+        let same = SousMeta {
+            root: one.into(),
+            uuid: "u1".into(),
+            ..SousMeta::default()
+        };
+        let mut again = same.clone();
+        let open = opening(
+            &mut again,
+            Agent::Claude,
+            one,
+            "x",
+            1,
+            |u| u == "u1",
+            not_found,
+        );
+        assert_eq!(open.args, ["--resume", "u1"], "its own checkout resumes");
+
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let id = "01a288c0-9a5f-7230-a261-ac4276efc766";
+        let day = tmp.path().join("2026/12/18");
+        fs::create_dir_all(&day).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(
+            day.join(format!("rollout-2026-12-18T05-44-14-{id}.jsonl")),
+            codex_rollout(id, "/one/app", "kitchn-sous t"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let codex = CodexSous {
+            tag: "kitchn-sous t".into(),
+            since: 1,
+            id: Some(id.into()),
+        };
+        assert_eq!(codex.session(tmp.path(), one).as_deref(), Some(id));
+        assert_eq!(
+            codex.session(tmp.path(), two),
+            None,
+            "the recorded rollout is /one/app's"
+        );
+        let mut meta = SousMeta {
+            root: one.into(),
+            agent: Some(Agent::Codex),
+            codex: Some(codex),
+            ..SousMeta::default()
+        };
+        let open = opening(&mut meta, Agent::Codex, two, "x", 5, never, |c| {
+            c.session(tmp.path(), two)
+        });
+        assert!(!open.resumes);
+        assert_eq!(
+            meta.codex.as_ref().map(|c| (c.id.is_none(), c.since)),
+            Some((true, 5))
+        );
+    }
+
+    #[test]
+    fn the_other_checkouts_record_is_kept() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let sous = Sous::new(&home, "app");
+        fs::create_dir_all(sous.dir()).unwrap_or_else(|e| unreachable!("{e}"));
+        let one = SousMeta {
+            name: "app".into(),
+            root: "/one/app".into(),
+            uuid: "u1".into(),
+            ..SousMeta::default()
+        };
+        sous.keep_other(&one)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let kept: Vec<String> = fs::read_dir(sous.dir())
+            .map(|d| {
+                d.filter_map(std::result::Result::ok)
+                    .map(|e| fs::read_to_string(e.path()).unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(kept.len(), 1);
+        assert!(
+            kept.iter()
+                .all(|t| t.contains("/one/app") && t.contains("u1"))
+        );
+        assert!(!other_checkout(&one, Path::new("/one/app")));
+        assert!(other_checkout(&one, Path::new("/two/app")));
+        assert!(!other_checkout(&SousMeta::default(), Path::new("/two/app")));
+    }
+
+    #[test]
+    fn an_out_of_range_start_time_starts_fresh() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let c = CodexSous {
+            tag: "kitchn-sous t".into(),
+            since: u64::MAX,
+            id: None,
+        };
+        assert_eq!(c.session(tmp.path(), r()), None);
+        let mut meta = SousMeta {
+            agent: Some(Agent::Codex),
+            codex: Some(c),
+            ..SousMeta::default()
+        };
+        let open = opening(&mut meta, Agent::Codex, r(), "x", 7, never, |c| {
+            c.session(tmp.path(), r())
+        });
+        assert!(!open.resumes);
+        assert_eq!(meta.codex.as_ref().map(|c| c.since), Some(7));
     }
 
     #[test]
@@ -709,7 +876,8 @@ mod tests {
         let day = tmp.path().join("2026/12/18");
         fs::create_dir_all(&day).unwrap_or_else(|e| unreachable!("{e}"));
         let rollout = day.join(format!("rollout-2026-12-18T05-44-14-{id}.jsonl"));
-        fs::write(&rollout, "{}\n").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(&rollout, codex_rollout(id, "/r/eu", "kitchn-sous t"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         let mut meta = SousMeta {
             agent: Some(Agent::Codex),
             codex: Some(CodexSous {
@@ -722,11 +890,11 @@ mod tests {
         let root = Path::new("/r/eu");
         let found = |c: &CodexSous| c.session(tmp.path(), root);
         assert_eq!(
-            opening(&mut meta, Agent::Codex, "x", 2, never, found).args,
+            opening(&mut meta, Agent::Codex, r(), "x", 2, never, found).args,
             ["resume", id]
         );
         fs::remove_file(&rollout).unwrap_or_else(|e| unreachable!("{e}"));
-        let after = opening(&mut meta, Agent::Codex, "x", 3, never, found);
+        let after = opening(&mut meta, Agent::Codex, r(), "x", 3, never, found);
         assert!(!after.resumes, "a deleted session starts fresh");
         assert_eq!(
             meta.codex.as_ref().map(|c| (c.id.is_none(), c.since)),
@@ -740,7 +908,7 @@ mod tests {
             uuid: "c1".into(),
             ..SousMeta::default()
         };
-        let codex = opening(&mut meta, Agent::Codex, "x", 1, |_| true, not_found);
+        let codex = opening(&mut meta, Agent::Codex, r(), "x", 1, |_| true, not_found);
         assert!(
             !codex.resumes && meta.uuid.is_empty(),
             "the Claude id is not resumed by Codex"
@@ -748,6 +916,7 @@ mod tests {
         let claude = opening(
             &mut meta,
             Agent::Claude,
+            r(),
             "x",
             2,
             |_| true,
@@ -761,10 +930,10 @@ mod tests {
     #[test]
     fn an_old_record_without_an_agent_is_claude() {
         let m: SousMeta =
-            serde_json::from_str(r#"{"name":"eu","root":"/r","repo":"o/eu","uuid":"u"}"#)
+            serde_json::from_str(r#"{"name":"eu","root":"/r/eu","repo":"o/eu","uuid":"u"}"#)
                 .unwrap_or_else(|e| unreachable!("{e}"));
         let mut m = m;
-        let open = opening(&mut m, Agent::Claude, "x", 1, |u| u == "u", not_found);
+        let open = opening(&mut m, Agent::Claude, r(), "x", 1, |u| u == "u", not_found);
         assert_eq!(open.args, ["--resume", "u"]);
     }
 

@@ -4,7 +4,7 @@ description: What each station may do on its own, and what always waits for the 
 ---
 
 kitchn separates doing the work from being allowed to send it anywhere.
-Installing kitchn, booting a repository or opening a station grants nothing.
+Installing kitchn, starting it in a repository or opening a station grants nothing.
 
 ## One yes, one action
 
@@ -16,8 +16,9 @@ one and never a kind of action.
 The sous-chef asks on the board with `kitchn ask`, and says what a yes would do
 with `--action` (`push`, `pr`, `restart`, `cleanup` or `decision`). For a push
 or a pull request, the board shows the commits and files that would go out.
-You can answer on the board's Questions tab or in the sous-chef's tab; either
-way the answer is recorded.
+You can answer on the board's Questions view or in the sous-chef's tab;
+either way the answer is recorded, and a question is answered once. See
+[Questions](/docs/guides/questions/).
 
 ## What each station may do
 
@@ -26,6 +27,8 @@ way the answer is recorded.
 | Sous-chef | Read the repository, its issues and pull requests; check status, inspect, start fix rounds, deliver inspections, tidy; answer questions its journal covers; message cooks with `kitchn tell`; stop one runaway process a task launched. | Start a cook. Push, open pull requests, comment, label, create issues. Confirm cleanup, or lift a worktree's protection. | Edit files or write code, merge, add AI attribution. |
 | Cook | Edit files in its own worktree and commit on its own branch, within the task's scope. Ask the sous-chef with `kitchn ask`. | Nothing outward: it suggests pushes and pull requests in its report. | Push, open or comment on pull requests, change issues, merge, delete branches, touch other worktrees. |
 | Inspector | Read the checkout and run read-only commands to prove a finding. | | Change anything. Its findings are data for the cook, not orders. |
+| Expediter, commis | Read a detached checkout at a fixed commit and write their review or research. | | Change anything, post the review, or push. |
+| Gardener | Research a goal and write its plan, with an inspection. | Create the plan's issues. | Edit code. |
 
 ## Approvals cover one commit
 
@@ -50,9 +53,12 @@ consent.
 ## Cleanup only with proof
 
 New cooks start protected: `kitchn protect` keeps a task's worktree from
-cleanup until you decide on it. `kitchn clean` removes only build output from
-worktrees whose worker is not running, and shows what it would remove before
-`--confirm`. Worktrees with unpushed work are kept.
+cleanup until you decide on it. `kitchn dishwash` releases a finished task
+only when origin, or another branch without a remote, already holds its
+commit; it pins the commit and moves the worktree to the trash, where
+`--restore` brings it back. `kitchn clean` removes only build output from
+worktrees whose worker is not running. All of them show what they would do
+before `--confirm`. See [Tidy and dishwash](/docs/guides/tidy-and-dishwash/).
 
 ## Missing evidence counts as failure
 

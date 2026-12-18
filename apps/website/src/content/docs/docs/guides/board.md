@@ -1,21 +1,40 @@
 ---
 title: The board
-description: The live view above the sous-chef, the Questions tab, and the keys that drive them.
+description: The live view above the sous-chef, its views, the keys that drive them, and the status badge.
 ---
 
-The board is a live view of one project: its tasks, the questions waiting for
-you, and its sous-chef. `kitchn boot` opens it above the sous-chef in the same
-Rex tab; the `boardShare` setting is how much of the tab it takes (80% by
-default).
+The board is a live view of one project: its tasks, its open issues, the
+questions waiting for you, its memory and its settings. `kitchn new` opens it
+above the sous-chef in the same Rex tab; the `boardShare` setting is how much
+of the tab it takes (80% by default).
 
 `kitchn board` opens a board for every project; `kitchn board <project>` for
 one, by its checkout's folder name, such as `acme-web`. Quitting the board
 leaves the agents running.
 
+The bottom line always lists the keys that work where you are, and only
+those: a key shows when pressing it would do something.
+
+## Views
+
+Tab (⇥) moves through the views in this order:
+
+| View | Shows |
+| --- | --- |
+| Tasks | Open tasks and their stage. |
+| Issues | What `kitchn next` ranks: ready issues first, then the ones that wait and why. |
+| Questions | Open questions for you, one at a time, with an answer box. |
+| Memory | The project context, its memory files and the facts workers proposed. |
+| Setup | Your settings, as a form. |
+
+Starting a cook, cooking an issue and changing memory need a single
+project's board; the board of every project shows them read only.
+
 ## Tasks
 
-Each row is an open task and its stage. A cook moves through cooking, inspecting, revise or fixing,
-ready, and pull request; a cook waiting on an answer shows that too.
+Each row is an open task and its stage. A cook moves through cooking,
+inspecting, revise or fixing, ready, and pull request; a cook waiting on an
+answer shows that too.
 
 `f` cycles three filters:
 
@@ -25,44 +44,86 @@ ready, and pull request; a cook waiting on an answer shows that too.
 | Needs you | Cooks that finished or failed (decide: pull request, fix, close), and ones that wait on you. |
 | All | Everything open. |
 
-Enter opens a task's details: its stage, facts, report, questions, activity
-feed and latest screen. There, `o` jumps to its tab, `r` refreshes and `g` asks
-the code host about its pull request again. Esc goes back to the list.
+| Key | Does |
+| --- | --- |
+| `n` | Start a cook: type an issue number, or what to do in words. In a workspace, start with the repository: `acme-web: fix the footer`. Enter starts it; Esc cancels. |
+| ↑ ↓ or `j` `k` | Select a task. |
+| Enter | Open the task's details. |
+| `o` | Jump to the task's tab. |
+| `/` | Search; Esc clears it. |
+| `f` | Cycle the filter. |
+| `r` | Refresh. |
+| `q` | Quit the board (the agents keep running). |
 
-## Start a cook from the board
+The details show the task's stage, facts, report, questions, activity feed
+and latest screen. There, `o` jumps to its tab, `g` asks the code host about
+its pull request again, `r` refreshes and Esc goes back to the list.
 
-Press `n` and type an issue number, or what to do in words. In a workspace,
-start with the repository: `web: fix the footer`. Enter starts it; Esc cancels.
+## Issues
 
-The board starts cooks only on a single project's board, not on the board of
-every project.
+The Issues view reads the code host off screen, so the board stays live while
+it loads. Enter on a ready issue starts a cook for it (the board asks nothing
+more: pressing Enter is your yes). Enter on a waiting issue says why it waits,
+such as "blocked by #4". `r` reads the list again.
 
 ## Questions
 
-Tab switches between Tasks, Questions and the setup view. The Questions tab
-lists each open question as a card: who asked (`cook #42`,
-`sous-chef · acme-web`), the question, and the quick answers it offered.
+The Questions view shows each open question for you: who asked
+(`sous-chef · acme-web`, `cook #42`), the question, and the quick answers it
+offered, a recommended one marked ★. ← → move between questions.
 
 Typing goes straight into the selected question's answer, and each question
-keeps its own draft. A digit in an empty box picks a quick answer. Enter once
-shows what will be sent; Enter again sends it. The answer is typed into the
-asking tab and recorded.
+keeps its own draft. ↑ ↓ pick a quick answer; a digit in an empty box picks
+one by number.
 
-When the sous-chef asks to push or open a pull request, the question names
-the action, and the board shows the commits and files that would go out.
+### The confirm box
 
-You can also answer in the sous-chef's tab instead. It records your answer as
-yours, so the board closes the question and the worker that asked gets it.
+Enter does not send. It opens a confirm box that names the question and the
+exact answer: `Answer Q2 with: push it`. Enter there sends it; Esc goes back
+to your draft. If the window is too small to show the whole answer, the box
+says so and Enter sends nothing until you make it bigger.
 
-## Keys
+A sent question leaves the list at once. The answer is recorded, then typed
+into the asking tab. When the question is about a push or a pull request, the
+board also shows the commits and files that would go out.
+
+Ctrl-A shows the questions already answered, and back. Ctrl-O jumps to the
+tab that asked. Because typing goes into the answer, Ctrl-C quits here
+instead of `q`.
+
+See [Questions](/docs/guides/questions/) for how questions reach the board
+and why each is answered once.
+
+## Memory
+
+The Memory view shows what every brief of this project carries: the
+accepted [project context](/docs/guides/memory-and-context/) (and a new draft,
+as a diff against it), each memory file with its entries, and the facts
+workers proposed.
 
 | Key | Does |
 | --- | --- |
-| `n` | Start a cook: an issue number, or what to do in words. |
-| `j` / `k` | Move through tasks. |
-| Enter | Open the selected task's details. |
-| `o` | Jump to the selected task's tab. |
-| `/` | Search; `f` cycles the filter. |
-| Tab | Switch between Tasks, Questions and setup. |
+| Enter | Accept the selected proposal or context draft. |
+| `d` | Delete the selected entry, or reject a proposal or the context draft. `y` confirms; a context draft asks for the reason first. |
+| `e` | Open the selected memory file in your editor. |
 | `r` | Refresh. |
-| `q` | Quit the board (the agents keep running). |
+
+## Setup
+
+The Setup view is the same form as `kitchn setup`: ↑ ↓ move between fields,
+type to edit, ← → choose, Ctrl-S saves and Esc discards.
+
+## The status badge
+
+The board tells Rex how the project is doing, and Rex shows a task icon and
+a status badge on the board's pane, so you can see it from another tab. The
+board reports one of three states:
+
+| State | When |
+| --- | --- |
+| Needs you (blocked, with a question) | A task waits under "Needs you", or a sous-chef asked you something. |
+| Working | A task is working and nothing waits on you. |
+| Idle | Nothing works and nothing waits. |
+
+You come first: a board with a question for you reports "needs you" even
+while cooks are working.

@@ -3,8 +3,8 @@ title: Working with the sous-chef
 description: Start cooks, follow them, get inspections and fixes, and send finished work out.
 ---
 
-`kitchn boot` opens the project's sous-chef: a Claude Code session in its own
-Rex tab, with the board above it. You talk to it in plain words; it runs
+`kitchn new` opens the project's sous-chef: an agent (Claude Code unless your
+`sousChef` station says Codex) in its own Rex tab, with the board above it. You talk to it in plain words; it runs
 `kitchn` for you and asks before it starts anything or sends anything out.
 
 ## Talk to it
@@ -19,7 +19,11 @@ it first if it was closed. `kitchn souschef off` closes it and keeps it
 closed; `on` turns it back on; `list` shows every project's sous-chef.
 
 The sous-chef keeps a journal of your decisions, open questions and what
-each worker waits on, so it remembers after a restart.
+each worker waits on, so it remembers after a restart. A Claude sous-chef
+resumes its own session; a Codex one reopens its Codex session once kitchn
+has found it, and otherwise starts again from its brief and journal. Durable
+facts go into the project's [memory](/docs/guides/memory-and-context/), which
+every brief carries.
 
 ## Start a cook
 
@@ -27,8 +31,8 @@ A cook is one agent on one task. `kitchn cook` (the sous-chef runs it once you
 say yes) makes:
 
 - a new worktree on a new branch, named with your branch prefix,
-- a brief: the station's role card, kitchn's standards, its authority, and
-  the issue or your written task,
+- a brief: the station's role card, kitchn's standards, its authority, the
+  project's context and memory, and the issue or your written task,
 - an agent in a new Rex tab, started with that brief.
 
 The agent is the cook station's from your [settings](/docs/reference/settings/)
@@ -60,8 +64,9 @@ stays quiet.
 A cook never asks in its own terminal, because nobody watches it. It runs
 `kitchn ask` with the question and short options, then stops. The question goes
 to the sous-chef. If the sous-chef's authority and journal cover it, it answers
-with `kitchn answer`. Otherwise the question lands on the board's Questions tab
-for you, and your answer is typed into the cook's tab.
+with `kitchn answer`. Otherwise the question lands on the board's Questions
+view for you, and your answer is typed into the cook's tab. See
+[Questions](/docs/guides/questions/).
 
 Orders go the other way with `kitchn tell <task> 'text'`: typed into the
 worker's tab, signed, and recorded in its feed.
@@ -73,6 +78,10 @@ When a cook believes it is done, it writes a draft report and runs
 a Codex cook) reviews its commits read only, in a pane under the cook's tab,
 and tries to break the work. Its verdict is `sound`, `revise` or `blocked`, with
 findings it can show.
+
+`kitchn hold <task>` keeps a cook's finished inspections for the sous-chef
+instead of typing them into the cook's tab; `kitchn hold --off <task>`
+delivers what waited.
 
 The cook checks each finding against the code, fixes the real ones and
 declines the others with a reason. It inspects at most twice, then writes its
@@ -113,14 +122,31 @@ Commits and has the cook reword unpushed ones that are not. If you open a pull
 request by hand, `kitchn attach <task> <pr>` ties it to the cook so the
 heartbeat follows it.
 
+## Review, research and plans
+
+The sous-chef also starts read-only stations, each in a detached worktree so
+nothing it reads can move:
+
+- `kitchn expedite <number>` has an expediter (Codex by default) review a pull
+  or merge request at its exact head, once per head unless you pass
+  `--again`. `kitchn verdict <number>` prints the settled review at the live
+  head; reviews of older heads are marked stale.
+- `kitchn research "<question>"` has a commis answer a question about the
+  repository in `research.md`.
+- `kitchn plan "<goal>"` has Claude and Codex research a goal, then a gardener
+  writes the plan and has it inspected. `kitchn plan issues <task> --create`
+  creates its issues and a tracking issue, only after you approve.
+- `kitchn issue draft "<title>"` opens a tab that drafts an issue with you;
+  `kitchn issue new` creates one you approved.
+
+On GitHub, `kitchn next` (and the board's Issues view) ranks open issues:
+ready ones first, then those that can stack on an unmerged branch, and why the
+rest wait.
+
 ## Finish and tidy up
 
 `kitchn done <task> 'why'` marks a cook finished by hand when its work is
-settled but it sits idle. `kitchn tidy` closes finished panes: inspections with
-a saved result, and cooks that finished, went quiet and asked nothing. The
-watcher runs it for you; by hand it previews unless you pass `--confirm`.
-
-Worktrees stay until you decide. New cooks start protected
-(`kitchn protect`), and `kitchn clean` only removes build output from
-worktrees whose worker is not running. `kitchn disk` shows free space and each
-open cook's build output.
+settled but it sits idle. `kitchn tidy` closes finished tabs and
+`kitchn dishwash` moves finished worktrees to the trash, only with proof that
+nothing in them would be lost; both can be undone. See
+[Tidy and dishwash](/docs/guides/tidy-and-dishwash/).

@@ -44,7 +44,15 @@ export default defineConfig({
         },
         {
           label: "Guides",
-          items: ["docs/guides/sous-chef", "docs/guides/board", "docs/guides/code-hosts"],
+          items: [
+            "docs/guides/sous-chef",
+            "docs/guides/board",
+            "docs/guides/questions",
+            "docs/guides/memory-and-context",
+            "docs/guides/tidy-and-dishwash",
+            "docs/guides/updates",
+            "docs/guides/code-hosts",
+          ],
         },
         {
           label: "Reference",

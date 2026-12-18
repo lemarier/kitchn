@@ -16,7 +16,7 @@ export const glossary: Term[] = [
   {
     term: "Sous-chef",
     meaning:
-      "A Claude Code session in its own Rex tab, one per repository or workspace. It starts cooks with your approval, reads their reports, answers what it can and brings you the rest.",
+      "An agent in its own Rex tab, one per repository or workspace: Claude Code unless you choose Codex. It starts cooks with your approval, reads their reports, answers what it can and brings you the rest.",
     landing: true,
   },
   {
@@ -46,6 +46,19 @@ export const glossary: Term[] = [
     landing: true,
   },
   {
+    term: "Expediter",
+    meaning:
+      "An agent that reviews a pull or merge request at its exact head, read only. Codex unless you choose otherwise.",
+  },
+  {
+    term: "Commis",
+    meaning: "An agent that researches a question, read only, or drafts the project context.",
+  },
+  {
+    term: "Gardener",
+    meaning: "An agent that turns a goal into a plan and issues, created only after you approve.",
+  },
+  {
     term: "Fix round",
     meaning:
       "A fresh agent fixing a cook's branch from inspections, a review, pull request threads or your note. At most two rounds unless you allow more.",
@@ -53,13 +66,13 @@ export const glossary: Term[] = [
   {
     term: "Board",
     meaning:
-      "The live view above the sous-chef: tasks and their state, the Questions tab where you answer, and the settings.",
+      "The live view above the sous-chef: tasks and their state, open issues, the questions where you answer, the project's memory, and the settings.",
     landing: true,
   },
   {
     term: "Workspace",
     meaning:
-      "A folder of several repositories booted as one project, with one sous-chef and one board. Each task still works in one repository.",
+      "A folder of several repositories started as one project, with one sous-chef and one board. Each task still works in one repository.",
     landing: true,
   },
   {
@@ -83,6 +96,27 @@ export const glossary: Term[] = [
     term: "Brief",
     meaning:
       "The instructions a cook, inspector or sous-chef starts with: its role card, standards, authority and the task. `kitchn brief` shows it.",
+  },
+  {
+    term: "Project memory",
+    meaning:
+      "Short facts the brigade learned about a project, such as a command that must pass. Every brief carries them; workers propose, the sous-chef or you accept.",
+  },
+  {
+    term: "Project context",
+    meaning:
+      "An overview of the project a commis drafts from its default branch. Every brief carries it once you or the sous-chef accept it.",
+  },
+  {
+    term: "Tidy",
+    meaning:
+      "Closing finished tabs and panes. The worktree stays, and `kitchn reopen` brings a cook back.",
+  },
+  {
+    term: "Dishwash",
+    kitchen: "dishwasher",
+    meaning:
+      "Moving a finished task's worktree to the trash, only with proof its work is safe elsewhere. Its commit is pinned first, and `--restore` brings it back.",
   },
   {
     term: "Watcher",

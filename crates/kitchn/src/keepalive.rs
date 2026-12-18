@@ -319,11 +319,39 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
             Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
+    // Once a sweep, whatever the projects' state: open panes alone do not
+    // mean events reach them.
+    if let Err(e) = house_watcher(&home, &rex) {
+        failed.push(format!("watcher: {e:#}"));
+    }
     if failed.is_empty() {
         Ok(())
     } else {
         bail!("keep-alive: {}", failed.join("; "))
     }
+}
+
+/// Starts the house's watcher when it is not running, in the session of the
+/// first sous-chef that is on and whose pane Rex has. `Ok(false)` when there
+/// is no such pane to start it beside.
+fn house_watcher(home: &Home, rex: &RexCli) -> Result<bool> {
+    if crate::watch::watcher_pid(home).is_some() {
+        return Ok(true);
+    }
+    for name in recorded(home)? {
+        let sous = Sous::new(home, &name);
+        if sous.is_off() {
+            continue;
+        }
+        let Ok(meta) = record(&sous) else { continue };
+        if let Some(block) = meta.block.as_ref()
+            && present(rex, Some(block))?
+        {
+            crate::watch::start_tab(home, rex, block.as_str())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Records `text` in the sous-chef's activity feed. Never fails the caller:
@@ -523,6 +551,64 @@ mod tests {
         Cap::Reached { asked: false },
         Cap::Reached { asked: true },
     ];
+
+    /// A house with an open `eu` sous-chef in `block:1`, watch.pid naming
+    /// `pid`, and a fake `rex` where block:1 is there and tabs open.
+    fn house_with_open_sous(dir: &Path, pid: &str) -> (Home, RexCli) {
+        let home = Home::new(dir.join("home"));
+        let sous = Sous::new(&home, "eu");
+        sous.save(&SousMeta {
+            name: "eu".into(),
+            root: dir.join("eu"),
+            block: BlockId::new("block:1").ok(),
+            board_block: BlockId::new("block:2").ok(),
+            ..SousMeta::default()
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(home.root().join("watch.pid"), pid).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(
+            dir,
+            "  'block inspect'*) exit 0 ;;\n  'block ls'*) echo '{\"blocks\":[]}'; exit 0 ;;\n  'window new'*) echo '{\"window_id\":\"window:9\",\"block_ids\":[\"block:9\"]}'; exit 0 ;;",
+        );
+        (home, rex)
+    }
+
+    #[test]
+    fn a_sweep_with_every_pane_open_starts_a_dead_watcher() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house_with_open_sous(tmp.path(), "999999999");
+        assert!(matches!(house_watcher(&home, &rex), Ok(true)));
+        let calls = crate::test_rex::calls(tmp.path());
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with("window new kitchn watch -s block:1 ")),
+            "{calls}"
+        );
+    }
+
+    #[test]
+    fn a_sweep_leaves_a_running_watcher_alone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house_with_open_sous(tmp.path(), &std::process::id().to_string());
+        assert!(matches!(house_watcher(&home, &rex), Ok(true)));
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+    }
+
+    #[test]
+    fn with_no_open_sous_chef_there_is_nowhere_to_start_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _) = house_with_open_sous(tmp.path(), "999999999");
+        let gone = crate::test_rex::script(
+            tmp.path(),
+            "  'block inspect'*) echo 'no such block' >&2; exit 3 ;;",
+        );
+        assert!(matches!(house_watcher(&home, &gone), Ok(false)));
+        assert!(
+            !crate::test_rex::calls(tmp.path()).contains("window new"),
+            "a tab opened with no pane to host it"
+        );
+    }
 
     #[test]
     fn off_stays_closed_whatever_else_holds() {

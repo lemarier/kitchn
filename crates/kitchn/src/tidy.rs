@@ -219,6 +219,9 @@ fn cook_verdict(
     work: WorkProbe<'_>,
 ) -> Result<Verdict> {
     let report_path = report_file(home, meta);
+    if let Some(done) = &meta.done {
+        return Ok(done_verdict(home, rex, meta, done, &report_path, work));
+    }
     if let Some(why) = new_work_keeps(home, meta, kitchn_core::modified_secs(&report_path))
         .or_else(|| inspection_keeps(home, rex, meta))
     {
@@ -228,23 +231,104 @@ fn cook_verdict(
     Ok(unless_working(verdict, meta, work))
 }
 
-/// `verdict`, unless it closes a pane whose task still runs something:
-/// closing would end what the agent left running. An unreadable process
-/// list keeps the pane.
-fn unless_working(verdict: Verdict, meta: &TaskMeta, work: WorkProbe<'_>) -> Verdict {
-    if !matches!(verdict, Verdict::Close(_)) {
-        return verdict;
-    }
+/// Why what the task runs keeps its pane: closing would end what the agent
+/// left running. An unreadable process list keeps it too.
+fn work_keeps(meta: &TaskMeta, work: WorkProbe<'_>) -> Option<String> {
     match work(meta) {
-        Ok(running) if running.is_empty() => verdict,
-        Ok(running) => Verdict::Keep(format!(
+        Ok(running) if running.is_empty() => None,
+        Ok(running) => Some(format!(
             "it still runs {} (pid {}{})",
             running.first().map_or("", crate::procs::Proc::program),
             running.first().map_or(0, |p| p.pid),
             if running.len() > 1 { " and more" } else { "" }
         )),
-        Err(e) => Verdict::Keep(format!("its processes could not be read: {e:#}")),
+        Err(e) => Some(format!("its processes could not be read: {e:#}")),
     }
+}
+
+/// `verdict`, unless it closes a pane whose task still runs something.
+fn unless_working(verdict: Verdict, meta: &TaskMeta, work: WorkProbe<'_>) -> Verdict {
+    if !matches!(verdict, Verdict::Close(_)) {
+        return verdict;
+    }
+    work_keeps(meta, work).map_or(verdict, Verdict::Keep)
+}
+
+/// A cook marked done (`kitchn done`): the owner settled what came before
+/// the mark. Kept, in this order, while (a) it runs work other than its
+/// agents and their helpers, (b) an inspection of it runs or is not
+/// delivered, (c) it has an unanswered question, whenever it asked, or (d)
+/// anything of it happened strictly after the mark; else closed.
+fn done_verdict(
+    home: &Home,
+    rex: &impl Rex,
+    meta: &TaskMeta,
+    done: &kitchn_core::MarkedDone,
+    report_path: &Path,
+    work: WorkProbe<'_>,
+) -> Verdict {
+    if let Some(why) = work_keeps(meta, work).or_else(|| inspection_keeps(home, rex, meta)) {
+        return Verdict::Keep(why);
+    }
+    if kitchn_core::questions(home, &meta.id)
+        .iter()
+        .any(|q| q.answered_at.is_none())
+    {
+        return Verdict::Keep("it asked you something".into());
+    }
+    match after_done(home, meta, done, report_path) {
+        Some(what) => Verdict::Keep(format!("{what} after it was marked done")),
+        None => Verdict::Close("marked done"),
+    }
+}
+
+/// What of the cook happened strictly after its done mark, compared to the
+/// nanosecond (whole-second records read as their second's start): its
+/// report, a feed entry (not the guards' nor done's own), an order or
+/// reopen, a command its pane ran, or a turn. A mark whose time cannot be
+/// read counts as everything after it.
+fn after_done(
+    home: &Home,
+    meta: &TaskMeta,
+    done: &kitchn_core::MarkedDone,
+    report_path: &Path,
+) -> Option<&'static str> {
+    let Some(mark) = kitchn_core::unix_nanos_from_utc(&done.at) else {
+        return Some("its done mark has no readable time, so anything");
+    };
+    let after = |at: &str| kitchn_core::unix_nanos_from_utc(at).is_some_and(|t| t > mark);
+    let report = fs::metadata(report_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .is_some_and(|d| d.as_nanos() > mark);
+    if report {
+        return Some("its report was written");
+    }
+    let feed = kitchn_core::recent_activity(home, &meta.id, 50)
+        .iter()
+        .filter(|a| a.kind != kitchn_core::ActivityKind::Guard)
+        .filter(|a| {
+            !(a.kind == kitchn_core::ActivityKind::Event && a.text.starts_with(crate::done::NOTE))
+        })
+        .any(|a| after(&a.at));
+    if feed {
+        return Some("its feed has news");
+    }
+    if [kitchn_core::ORDER_AT, kitchn_core::RESUMED_AT]
+        .iter()
+        .filter_map(|k| meta.extra_str(k))
+        .any(|at| after(&at))
+    {
+        return Some("it was told something or reopened");
+    }
+    if crate::hook::last_run_at(home, &meta.id).is_some_and(|at| after(&at)) {
+        return Some("its pane ran a command");
+    }
+    if crate::hook::last_turn(home, &meta.id).is_some_and(|t| after(&t.at)) {
+        return Some("its agent took a turn");
+    }
+    None
 }
 
 /// The finished-and-quiet rules: marked done, or a final report naming the
@@ -255,9 +339,6 @@ fn finished_verdict(
     meta: &TaskMeta,
     report_path: &Path,
 ) -> Result<Verdict> {
-    if meta.done.is_some() {
-        return Ok(Verdict::Close("marked done"));
-    }
     let report = fs::read_to_string(report_path).unwrap_or_default();
     let Some(head) = report_head(&report) else {
         return Ok(Verdict::Keep("its report names no head".into()));
@@ -1032,6 +1113,181 @@ mod tests {
             cook_verdict(&home, &Gone, &cook, no_work()),
             Ok(Verdict::Close(_))
         ));
+    }
+
+    /// `secs` and `millis` as kitchn writes a done mark or a ping.
+    fn at_millis(secs: u64, millis: u32) -> String {
+        let whole = kitchn_core::utc_from_unix(secs);
+        format!("{}.{millis:03}Z", whole.trim_end_matches('Z'))
+    }
+
+    /// A closable cook (reported an hour ago) marked done at `secs.500`,
+    /// with done's own note in its feed, as `kitchn done` leaves it.
+    fn done_cook(tmp: &Path, secs: u64) -> (Home, TaskMeta) {
+        let (home, mut cook) = closable_cook(tmp);
+        cook.done = Some(kitchn_core::MarkedDone {
+            at: at_millis(secs, 500),
+            why: "settled".into(),
+        });
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        crate::activity::note(
+            &home,
+            &cook,
+            kitchn_core::ActivityKind::Event,
+            &format!("{}settled", crate::done::NOTE),
+        );
+        (home, cook)
+    }
+
+    fn now_secs() -> u64 {
+        crate::util::unix_from_utc(&now_utc()).unwrap_or(0)
+    }
+
+    fn ping_at(home: &Home, cook: &TaskMeta, at: &str) {
+        kitchn_core::record_activity(
+            home,
+            &cook.id,
+            &kitchn_core::Activity::new(at, kitchn_core::ActivityKind::Ping, "a ping"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    fn closes(v: Result<Verdict>) -> bool {
+        matches!(v.ok(), Some(Verdict::Close("marked done")))
+    }
+
+    #[test]
+    fn a_done_cook_closes_when_nothing_keeps_it() {
+        // Scenario cook_to_done: kitchn done, then kitchn tidy --confirm, at
+        // once, though the report and done's own note are recent.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = done_cook(tmp.path(), now_secs());
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+    }
+
+    #[test]
+    fn a_done_cook_is_kept_first_for_work_it_runs() {
+        // (a), ahead of an open question.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut cook) = done_cook(tmp.path(), now_secs());
+        kitchn_core::ask(
+            &home,
+            &mut cook,
+            kitchn_core::Asking::text("Which one?"),
+            &now_utc(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let script = |_: &TaskMeta| -> Result<Vec<crate::procs::Proc>> {
+            Ok(vec![crate::procs::Proc {
+                pid: 77,
+                ppid: 1,
+                secs: 5,
+                cpu: 0.0,
+                mem_mib: 1,
+                command: "sleep 300".into(),
+            }])
+        };
+        let why = kept(cook_verdict(&home, &Gone, &cook, &script));
+        assert_eq!(why, "it still runs sleep (pid 77)");
+    }
+
+    #[test]
+    fn a_done_cook_is_kept_for_an_inspection_not_delivered() {
+        // (b)
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = done_cook(tmp.path(), now_secs());
+        let mut insp = inspection(&home, &cook, Some("block:5"));
+        finished(&home, &insp, "Verdict: revise\n");
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert!(why.contains("not delivered yet"), "{why}");
+        insp.extra.insert("delivered_at".into(), now_utc().into());
+        home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+    }
+
+    #[test]
+    fn a_done_cook_is_kept_for_a_question_asked_long_before_until_answered() {
+        // (c): never filtered by time.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = now_secs();
+        let (home, mut cook) = done_cook(tmp.path(), now);
+        let two_hours_ago = kitchn_core::utc_from_unix(now.saturating_sub(7_200));
+        kitchn_core::ask(
+            &home,
+            &mut cook,
+            kitchn_core::Asking::text("Which one?"),
+            &two_hours_ago,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "it asked you something");
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let ns = kitchn_core::answer(
+            &home,
+            &held,
+            &mut cook,
+            kitchn_core::Pick::Open { except: None },
+            "this one",
+            "owner",
+            &now_utc(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::answer_delivered(&home, &held, &cook.id, &ns)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        drop(held);
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+    }
+
+    #[test]
+    fn a_done_cook_is_kept_for_a_ping_a_millisecond_after_the_mark() {
+        // (d), within the mark's own second.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = now_secs();
+        let (home, cook) = done_cook(tmp.path(), now);
+        ping_at(&home, &cook, &at_millis(now, 501));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "its feed has news after it was marked done");
+    }
+
+    #[test]
+    fn a_ping_a_millisecond_before_the_mark_or_an_old_whole_second_one_does_not_keep() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = now_secs();
+        let (home, cook) = done_cook(tmp.path(), now);
+        ping_at(&home, &cook, &at_millis(now, 499));
+        // An old record in whole seconds reads as its second's start.
+        ping_at(&home, &cook, &kitchn_core::utc_from_unix(now));
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+    }
+
+    #[test]
+    fn a_done_cook_is_kept_for_a_report_or_an_order_after_the_mark() {
+        // (d): the report's time to the nanosecond, and an order.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = now_secs();
+        let (home, mut cook) = done_cook(tmp.path(), now);
+        let report = output_path(&home, &cook);
+        let set_written = |millis: u32| {
+            let at = SystemTime::UNIX_EPOCH + Duration::new(now, millis * 1_000_000);
+            fs::File::options()
+                .write(true)
+                .open(&report)
+                .and_then(|f| f.set_modified(at))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        set_written(499);
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        set_written(501);
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "its report was written after it was marked done");
+        set_written(499);
+        cook.extra
+            .insert(kitchn_core::ORDER_AT.into(), at_millis(now, 600).into());
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(
+            why,
+            "it was told something or reopened after it was marked done"
+        );
     }
 
     #[test]

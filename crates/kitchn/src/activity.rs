@@ -56,8 +56,9 @@ pub fn run_ping(task: Option<&str>, text: &str, next: Option<&str>) -> Result<()
         anyhow::bail!("an empty ping says nothing; write one line on how it goes");
     }
     let meta = home.load(&TaskId::new(&id)?)?;
-    let entry =
-        Activity::new(&now_utc(), ActivityKind::Ping, text).with_next(next.unwrap_or_default());
+    // To the millisecond: tidy orders it against a `kitchn done` mark.
+    let entry = Activity::new(&kitchn_core::now_utc_millis(), ActivityKind::Ping, text)
+        .with_next(next.unwrap_or_default());
     note_entry(&home, &meta, entry);
     println!("noted for {id}");
     Ok(())

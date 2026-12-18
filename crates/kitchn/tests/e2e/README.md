@@ -1,0 +1,86 @@
+# End-to-end tests
+
+These tests run the real `kitchn` binary through whole workflows: `kitchn new`,
+a cook from start to the trash, questions, memory, tidy's safety rules. Nothing
+real takes part: no network, no Rex, no Claude or Codex, no GitHub. Run them
+with `just e2e`; `just test` and `just check` run them too. They need
+`python3`, `git`, `lsof` and `ps` on `PATH`.
+
+## The kitchen
+
+`harness.rs` builds a `Kitchen` for each test, in its own temporary folder:
+
+- `kr/` is `KR_HOME` and `home/` is `HOME`, so nothing reads or writes the
+  owner's `~/.kitchn-rex`, `~/.claude` or `~/.codex`;
+- `src/shop` is a git repository with one commit on `main`, pushed to the bare
+  `remote/shop.git` as `origin`. `Kitchen::on_github()` names origin
+  `git@github.com:acme/shop.git` instead, so kitchn treats it as a GitHub
+  repository; git still reaches the bare repository, through a fake `ssh` set
+  as `core.sshCommand`;
+- `fakes/` holds the fakes, their state and their logs, and is first on `PATH`.
+
+Every `kitchn` runs with a cleared environment: `PATH`, `HOME`, `KR_HOME`,
+git's settings from the kitchen only, and `REX_BLOCK` naming the owner's own
+pane. Panes get the same environment plus what kitchn passes with `--env`.
+
+kitchn already reads where its tools are from the environment, so the tests
+need no seam of their own: `REX_BIN` points at the fake `rex`, and
+`KR_CLAUDE_BIN` and `KR_CODEX_BIN` at the fake agents. `gh` is found on
+`PATH`.
+
+Dropping a `Kitchen` makes the fake Rex refuse new panes (a kitchn still running
+in the background then opens nothing) and stops every pane's process group.
+
+## The fakes
+
+They are Python scripts (`fakes/*.py`), written into the kitchen at the start.
+
+**`rex`** keeps sessions, tabs and panes in `state.json` and logs each call,
+with its exit code, to `calls.jsonl`. It answers the calls kitchn makes:
+`new`, `window new`, `split`, `session ls`, `window ls`, `block ls`,
+`block inspect`, `block close`, `block call … program_status`, `process` and `size`,
+`capture`, `send`, `send-key`, `focus` and `do`. A pane runs its command as a
+real detached process: its output is the pane's screen (`panes/<n>/screen`),
+and what kitchn types into it is appended to `panes/<n>/input`. A pane's
+program status comes from the OSC 7501 records on its screen, as in Rex. A
+missing pane exits 3, like Rex. Calls starting with a line of `refuse` exit 1
+(`Kitchen::refuse`); a pane whose command has a word in `norun` (default
+`board`, a TUI that needs a terminal) is recorded but not started.
+
+**`claude` and `codex`** are one script (`agent.py`). It logs each run (agent,
+mode, task, working folder, arguments and brief) to `agents.jsonl` and follows
+the first rule in `agents.json` whose `when` text is in its brief. A rule's
+steps can commit a file, write `.kr-report.md` naming the head, run `kitchn`
+(`ping`, `ask`, `remember`…), leave a `sleep` running in the worktree, report a
+status, or give a headless run its result; see the script's header. An
+interactive agent then reports idle and waits, as a `sleep` whose name is the
+agent's, since kitchn tells an agent from what it launched by its program's
+name. A headless agent (`claude -p`, `codex exec`) prints or writes its result
+and exits; with no rule it approves.
+
+**`gh`** serves issues and pull requests from `issues.json` and `pulls.json`
+(`Kitchen::gh_issues`), logs every call to `gh-calls.jsonl` and records writes
+(create, edit, comment, close, and non-GET `api` calls) in `gh-writes.jsonl`,
+with the repository each went to; it refuses a write to any repository but
+`acme/shop`. It
+does not evaluate `--jq`: such a call answers from `answers.json` or fails, as
+gh without a network would.
+
+## Adding a scenario
+
+1. Add `<scenario>.rs` next to the others and a `mod <scenario>;` line in
+   `main.rs`.
+2. Build a kitchen with `Kitchen::new()` (or `on_github()`), run
+   `k.start()` for `kitchn new`, and say what the agents do with
+   `k.agents(json!([...]))` before cooking.
+3. Drive kitchn as the owner with `k.kitchn(&[...])`, or as a worker with
+   `k.kitchn_as(task, &[...])`; `k.cook("<task>")` returns the task's id, pane
+   and worktree once what it started in the background has ended.
+4. Assert on what kitchn did: its output, task records (`k.task`), the panes
+   (`k.panes`, `Pane::input`), the calls (`k.rex_calls`, `k.gh_calls`), the
+   agents' briefs (`k.agent_runs`) and git.
+5. Wait for agents and background work with `wait_for`, which polls with a
+   timeout; never sleep a fixed time.
+
+A scenario that finds a bug fixes it in its own `fix:` commit naming the
+scenario.

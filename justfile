@@ -16,8 +16,13 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
+# Every test, the end-to-end ones (`just e2e`) included.
 test:
     cargo test --workspace --locked --offline
+
+# Whole workflows on the real binary, with fakes and no network (tests/e2e).
+e2e:
+    cargo test -p kitchn --test e2e --locked --offline
 
 # Temporary checks for the upstream Python bootstrap only.
 bootstrap-test:

@@ -12,7 +12,7 @@ use crate::util::now_utc;
 pub fn run_done(task: &str, why: &str) -> Result<()> {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     if why.is_empty() {
-        bail!("say why it is done: kitchn done {task} \"<why>\"");
+        bail!("kitchn done needs a reason: kitchn done {task} \"<why>\"");
     }
     let home = Home::from_env()?;
     let id = TaskId::new(task)?;
@@ -43,6 +43,9 @@ mod tests {
     #[test]
     fn an_empty_reason_is_refused() {
         let err = run_done("eu-i1", "  \n ").err().map(|e| e.to_string());
-        assert!(err.is_some_and(|e| e.contains("say why")));
+        assert_eq!(
+            err.as_deref(),
+            Some("kitchn done needs a reason: kitchn done eu-i1 \"<why>\"")
+        );
     }
 }

@@ -629,6 +629,8 @@ mod tests {
         );
 
         // Its first turn ends: drained oldest first, once.
+        // A turn ending after the notes were given (to the millisecond).
+        std::thread::sleep(Duration::from_millis(5));
         let id = ok(crate::sous::task_id(shop.name()));
         let dir = home.task_dir(&id);
         ok(fs::create_dir_all(&dir).map_err(anyhow::Error::from));
@@ -665,6 +667,8 @@ mod tests {
         // Queued while it was off, then given again in its opening message.
         ok(queue(&home, &shop, &news(), "kitchn 0.4.0 is installed"));
         ok(Notes::gather(&home, &shop, Moment::Start, &changes, v("0.4.0")).record_given(&shop));
+        // A turn ending after the notes were given (to the millisecond).
+        std::thread::sleep(Duration::from_millis(5));
         let id = ok(crate::sous::task_id(shop.name()));
         let dir = home.task_dir(&id);
         ok(fs::create_dir_all(&dir).map_err(anyhow::Error::from));

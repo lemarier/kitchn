@@ -22,6 +22,7 @@ use kitchn_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::changes::Moment;
 use crate::keepalive::{self, Cause, SousLock, Trigger, present};
 use crate::launch::{Interactive, kitchn_exe, model_args, repo_place, tab_command, tab_env};
 use crate::repo::run;
@@ -554,11 +555,15 @@ pub fn ensure_by(
     }
     // Memory proposals made while it was down, never told.
     let untold = crate::memory::untold_events(&home, &name);
+    let first_start = sous.meta().is_none();
     let mut meta = sous.meta().unwrap_or_default();
+    // What's new since it was last told; a start also the memory import.
+    let open_notes = || crate::changes::Notes::for_sous(&home, &sous, Moment::Open);
     if present(&rex, meta.block.as_ref())? {
         let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
         ensure_watcher(&home, &rex, &meta)?;
         crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
+        send_notes(&rex, &sous, meta.block.as_ref(), &open_notes())?;
         return Ok(ensured);
     }
     let now = unix_now();
@@ -572,6 +577,7 @@ pub fn ensure_by(
             let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
             ensure_watcher(&home, &rex, &meta)?;
             crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
+            send_notes(&rex, &sous, meta.block.as_ref(), &open_notes())?;
             return Ok(ensured);
         }
     }
@@ -579,7 +585,13 @@ pub fn ensure_by(
         return Ok(Ensured::Capped);
     }
     close_old_board(&rex, &mut meta)?;
-    let first = crate::memory::first_with(first, &untold);
+    let moment = if first_start {
+        Moment::FirstStart
+    } else {
+        Moment::Start
+    };
+    let notes = crate::changes::Notes::for_sous(&home, &sous, moment);
+    let first = first_with_notes(crate::memory::first_with(first, &untold).as_deref(), &notes);
     let ensured = Start {
         home: &home,
         rex: &rex,
@@ -587,10 +599,30 @@ pub fn ensure_by(
         root,
         slug,
         trigger,
+        notes: &notes,
     }
     .run(meta, first.as_deref(), now)?;
     crate::memory::mark_told(&home, &name, &untold)?;
     Ok(ensured)
+}
+
+/// A starting sous-chef's first message: `first`, then its notes' lines.
+fn first_with_notes(first: Option<&str>, notes: &crate::changes::Notes) -> Option<String> {
+    let lines: Vec<&str> = first.into_iter().chain(notes.lines()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Types the notes into an open sous-chef, when there are any.
+fn send_notes(
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    block: Option<&BlockId>,
+    notes: &crate::changes::Notes,
+) -> Result<()> {
+    match block {
+        Some(b) if !notes.lines().is_empty() => notes.send(rex, sous, b),
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// How long keep-alive leaves a start that recorded no pane to finish:
@@ -658,6 +690,9 @@ struct Start<'a> {
     root: PathBuf,
     slug: String,
     trigger: Trigger,
+    /// The notes in its opening message, recorded as given once its pane
+    /// opened, before anything else can fail.
+    notes: &'a crate::changes::Notes,
 }
 
 impl Start<'_> {
@@ -734,6 +769,7 @@ impl Start<'_> {
         meta.block = Some(pane.block);
         meta.started_at = Some(now_utc());
         sous.save(&meta)?;
+        self.notes.mark_given(sous)?;
         note_started(home, &name, self.trigger, ensured);
         ensure_board(self.rex, home, sous, &mut meta)?;
         ensure_watcher(home, self.rex, &meta)?;

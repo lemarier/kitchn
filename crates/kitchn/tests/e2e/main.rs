@@ -11,3 +11,4 @@ mod memory;
 mod new_project;
 mod questions;
 mod safety;
+mod whats_new;

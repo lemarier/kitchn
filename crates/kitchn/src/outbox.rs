@@ -856,13 +856,7 @@ mod tests {
 
         // Its first turn ends: drained oldest first, once.
         // A turn ending after the notes were given (to the millisecond).
-        std::thread::sleep(Duration::from_millis(5));
-        let id = ok(crate::sous::task_id(shop.name()));
-        let dir = home.task_dir(&id);
-        ok(fs::create_dir_all(&dir).map_err(anyhow::Error::from));
-        let turn = ok(serde_json::to_string(&crate::hook::Turn::ended("Started."))
-            .map_err(anyhow::Error::from));
-        ok(fs::write(dir.join("turn.json"), turn).map_err(anyhow::Error::from));
+        crate::changes::turn_after_the_notes(&home, &shop);
         let order = |c: &str| {
             c.lines()
                 .filter_map(|l| l.strip_prefix("send -s block:1 -b block:1 "))
@@ -894,13 +888,7 @@ mod tests {
         ok(queue(&home, &shop, &news(), "kitchn 0.4.0 is installed"));
         ok(Notes::gather(&home, &shop, Moment::Start, &changes, v("0.4.0")).record_given(&shop));
         // A turn ending after the notes were given (to the millisecond).
-        std::thread::sleep(Duration::from_millis(5));
-        let id = ok(crate::sous::task_id(shop.name()));
-        let dir = home.task_dir(&id);
-        ok(fs::create_dir_all(&dir).map_err(anyhow::Error::from));
-        let turn = ok(serde_json::to_string(&crate::hook::Turn::ended("Started."))
-            .map_err(anyhow::Error::from));
-        ok(fs::write(dir.join("turn.json"), turn).map_err(anyhow::Error::from));
+        crate::changes::turn_after_the_notes(&home, &shop);
 
         // Telling confirms the receipt, which records the version: dropped.
         assert_eq!(

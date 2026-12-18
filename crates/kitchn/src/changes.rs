@@ -668,10 +668,34 @@ pub fn run(since: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Records that the sous-chef's agent ended a turn one millisecond after
+/// its notes were given, as its stop hook would: built from the recorded
+/// time, so the order never rests on the clock moving between two reads.
+#[cfg(test)]
+pub(crate) fn turn_after_the_notes(home: &Home, sous: &Sous<'_>) {
+    let given: Given = fs::read_to_string(sous.dir().join(GIVEN))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| unreachable!("no notes given"));
+    let nanos = kitchn_core::unix_nanos_from_utc(&given.at)
+        .unwrap_or_else(|| unreachable!("{}", given.at))
+        + 1_000_000;
+    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or_else(|e| unreachable!("{e}"));
+    let millis = nanos % 1_000_000_000 / 1_000_000;
+    let whole = kitchn_core::utc_from_unix(secs);
+    let turn = crate::hook::Turn {
+        at: format!("{}.{millis:03}Z", whole.trim_end_matches('Z')),
+        message: "Started.".into(),
+    };
+    let id = crate::sous::task_id(sous.name()).unwrap_or_else(|e| unreachable!("{e}"));
+    let dir = home.task_dir(&id);
+    fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+    let text = serde_json::to_string(&turn).unwrap_or_else(|e| unreachable!("{e}"));
+    fs::write(dir.join("turn.json"), text).unwrap_or_else(|e| unreachable!("{e}"));
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::sous::SousMeta;
 
@@ -719,23 +743,12 @@ mod tests {
         read_version(&sous.dir().join(ANNOUNCED))
     }
 
-    /// The sous-chef's agent ends a turn now, as its stop hook records it.
-    fn turn_ends(home: &Home, sous: &Sous<'_>) {
-        std::thread::sleep(Duration::from_millis(5));
-        let id = crate::sous::task_id(sous.name()).unwrap_or_else(|e| unreachable!("{e}"));
-        let dir = home.task_dir(&id);
-        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
-        let turn = serde_json::to_string(&crate::hook::Turn::ended("Started."))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(dir.join("turn.json"), turn).unwrap_or_else(|e| unreachable!("{e}"));
-    }
-
     /// Gives `notes` in an opening message and sees the agent run them.
     fn give_and_receive(home: &Home, rex: &RexCli, sous: &Sous<'_>, notes: &Notes) {
         notes
             .record_given(sous)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        turn_ends(home, sous);
+        turn_after_the_notes(home, sous);
         assert_eq!(
             settle_given(home, rex, sous, None).ok(),
             Some(Receipt::Clear)

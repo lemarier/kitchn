@@ -9,8 +9,8 @@
 use std::path::Path;
 
 use kitchn_core::{
-    AcceptedContext, Config, ContextDraft, ContextRun, DiffLine, Home, Memory, MemoryFile,
-    MemoryFileState, Proposal, line_diff, unix_from_utc,
+    AcceptedContext, Config, ContextDraft, ContextDraftKey, ContextRun, DiffLine, Home, Memory,
+    MemoryFile, MemoryFileState, Proposal, line_diff, unix_from_utc,
 };
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
@@ -190,6 +190,40 @@ pub struct MemoryTab {
     rows_width: usize,
     /// A reason being typed to reject the context draft shown.
     reason: Option<(String, Box<ContextDraft>)>,
+    /// What the context rows were built from, to split them again at a
+    /// new width without reading anything new.
+    shown: Option<ShownContext>,
+    /// How many of `rows` are the context's.
+    context_len: usize,
+    /// The draft the last draw showed, by its key: Enter and d act on a
+    /// draft row only when it is this one.
+    drawn_draft: std::cell::RefCell<Option<ContextDraftKey>>,
+}
+
+/// The context as last read.
+#[derive(Debug)]
+struct ShownContext {
+    accepted: Option<AcceptedContext>,
+    draft: Option<ContextDraft>,
+    run: ContextRun,
+    cfg: Config,
+    now: u64,
+}
+
+/// Said when a key lands on a draft the screen has not shown yet.
+const NOT_DRAWN: &str =
+    "this draft is not the one on screen yet: look at it, then press the key again";
+
+impl ShownContext {
+    fn rows(&self, width: usize) -> Vec<Row> {
+        context_rows(
+            self.accepted.as_ref(),
+            self.draft.as_ref(),
+            &self.run,
+            &self.cfg,
+            (self.now, width),
+        )
+    }
 }
 
 /// The width the diff is split at before the tab is first drawn.
@@ -282,19 +316,21 @@ impl MemoryTab {
         };
         self.rows_width = width;
         let read = m.files().and_then(|f| {
-            let context = context_rows(
-                m.context()?.as_ref(),
-                m.context_draft()?.as_ref(),
-                &m.context_run()?,
-                &cfg,
-                (now, width),
-            );
-            Ok((context, f, m.proposals()?))
+            let shown = ShownContext {
+                accepted: m.context()?,
+                draft: m.context_draft()?,
+                run: m.context_run()?,
+                cfg,
+                now,
+            };
+            Ok((shown, f, m.proposals()?))
         });
         match read {
-            Ok((context, files, proposals)) => {
-                self.rows = context;
+            Ok((shown, files, proposals)) => {
+                self.rows = shown.rows(width);
+                self.context_len = self.rows.len();
                 self.rows.extend(rows(&files, &proposals, m.cap()));
+                self.shown = Some(shown);
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -408,22 +444,12 @@ impl MemoryTab {
                     self.reload();
                     Action::Say(said)
                 }
+                Some(Row::ContextDraft(d)) if !self.was_drawn(d.as_ref()) => {
+                    Action::Say(NOT_DRAWN.into())
+                }
                 Some(Row::ContextDraft(d)) => {
-                    // The draft on screen, by its key: a changed one is refused.
-                    let said = match memory.accept_context(
-                        &d.key(),
-                        self.approver,
-                        &crate::util::now_utc(),
-                    ) {
-                        Ok(c) => format!(
-                            "context from {} at {} accepted: every brief carries it now",
-                            c.draft.branch,
-                            c.draft.commit.get(..12).unwrap_or(&c.draft.commit)
-                        ),
-                        Err(e) => format!("not accepted: {e}"),
-                    };
-                    self.reload();
-                    Action::Say(said)
+                    let d = d.clone();
+                    self.accept_draft(&memory, &d)
                 }
                 Some(
                     Row::File { .. }
@@ -442,6 +468,9 @@ impl MemoryTab {
                 Some(row @ Row::Proposal(_)) => {
                     self.confirm = Some((Confirming::Reject, row));
                     Action::Say("reject this proposal? y rejects, any other key keeps it".into())
+                }
+                Some(Row::ContextDraft(d)) if !self.was_drawn(d.as_ref()) => {
+                    Action::Say(NOT_DRAWN.into())
                 }
                 Some(Row::ContextDraft(d)) => {
                     let d = d.clone();
@@ -464,12 +493,54 @@ impl MemoryTab {
         }
     }
 
-    /// Splits the diff again when the tab was drawn at another width since.
+    /// Splits the diff again when the tab was drawn at another width
+    /// since, from what was read: only `r` or a refresh reads anew.
     fn rewrap(&mut self) {
         let drawn = self.drawn_width.get();
-        if drawn != 0 && drawn != self.rows_width {
-            self.reload();
+        if drawn == 0 || drawn == self.rows_width {
+            return;
         }
+        self.rows_width = drawn;
+        let Some(shown) = &self.shown else { return };
+        let context = shown.rows(drawn);
+        let rest = self.rows.split_off(self.context_len.min(self.rows.len()));
+        self.context_len = context.len();
+        self.rows = context;
+        self.rows.extend(rest);
+        self.clamp();
+    }
+
+    /// Accepts the draft on screen, by its key: a changed one is refused.
+    fn accept_draft(&mut self, memory: &Memory, d: &ContextDraft) -> Action {
+        let said = match memory.accept_context(&d.key(), self.approver, &crate::util::now_utc()) {
+            Ok(c) => format!(
+                "context from {} at {} accepted: every brief carries it now",
+                c.draft.branch,
+                c.draft.commit.get(..12).unwrap_or(&c.draft.commit)
+            ),
+            Err(e) => format!("not accepted: {e}"),
+        };
+        self.reload();
+        Action::Say(said)
+    }
+
+    /// Notes the draft this draw shows.
+    fn note_drawn(&self) {
+        self.drawn_draft
+            .replace(self.rows.iter().find_map(|r| match r {
+                Row::ContextDraft(d) => Some(d.key()),
+                Row::File { .. }
+                | Row::Entry { .. }
+                | Row::Proposals(_)
+                | Row::Proposal(_)
+                | Row::Context { .. }
+                | Row::Diff { .. } => None,
+            }));
+    }
+
+    /// Whether `draft` is the one the last draw showed.
+    fn was_drawn(&self, draft: &ContextDraft) -> bool {
+        self.drawn_draft.borrow().as_ref() == Some(&draft.key())
     }
 
     /// A key while a rejection reason is typed: characters add to it,
@@ -582,6 +653,7 @@ impl MemoryTab {
         if let Some(e) = &self.error {
             lines.push(Line::from(e.clone()).red());
         }
+        self.note_drawn();
         // Inside the border: the diff is split into screen lines this wide.
         self.drawn_width
             .set(usize::from(area.width.saturating_sub(2)).max(8));
@@ -900,6 +972,7 @@ mod tests {
                 ][..]
             )
         );
+        let _ = screen(&t, 100, 40);
         select(&mut t, MemorySel::ContextDraft);
         let Action::Say(said) = t.key(KeyCode::Enter) else {
             unreachable!("it says")
@@ -925,6 +998,7 @@ mod tests {
         let m = mem(&t);
         draft_context(&m, "kitchen-context-1", "c1", "shown");
         let mut t = MemoryTab::over(m.clone());
+        let _ = screen(&t, 100, 40);
         // Another decider replaces it before Enter is handled.
         let shown = pending_key(&m);
         m.reject_context(&shown, "sous-chef", "redo")
@@ -942,6 +1016,7 @@ mod tests {
         assert_eq!(m.context().ok().flatten(), None);
         // The reloaded tab shows the new one; rejecting the old row does nothing.
         let mut stale = MemoryTab::over(m.clone());
+        let _ = screen(&stale, 100, 40);
         m.reject_context(&pending_key(&m), "owner", "again")
             .unwrap_or_else(|e| unreachable!("{e}"));
         draft_context(&m, "kitchen-context-3", "c3", "newest");
@@ -957,6 +1032,41 @@ mod tests {
                 .ok()
                 .flatten()
                 .is_some_and(|d| d.text == padded("newest"))
+        );
+    }
+
+    #[test]
+    fn a_resize_never_puts_an_unseen_draft_under_enter() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        draft_context(&m, "kitchen-context-1", "c1", "shown");
+        let mut t = MemoryTab::over(m.clone());
+        // Drawn at a new width, then replaced by another decider.
+        let _ = screen(&t, 30, 8);
+        m.reject_context(&pending_key(&m), "sous-chef", "redo")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        draft_context(&m, "kitchen-context-2", "c2", "unseen");
+        select(&mut t, MemorySel::ContextDraft);
+        // The next key rewraps what was shown; Enter names the shown draft.
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(said.starts_with("not accepted: "), "{said}");
+        assert_eq!(m.context().ok().flatten(), None);
+
+        // An explicit refresh reads the new draft; it is not acted on
+        // until it was drawn.
+        t.key(KeyCode::Char('r'));
+        select(&mut t, MemorySel::ContextDraft);
+        assert_eq!(t.key(KeyCode::Enter), Action::Say(NOT_DRAWN.into()));
+        assert_eq!(m.context().ok().flatten(), None);
+        let _ = screen(&t, 30, 8);
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(
+            said.starts_with("context from main at c2 accepted"),
+            "{said}"
         );
     }
 
@@ -1039,6 +1149,7 @@ mod tests {
             t.rows.first(),
             Some(Row::Context { from: None, .. })
         ));
+        let _ = screen(&t, 100, 40);
         select(&mut t, MemorySel::ContextDraft);
         assert!(matches!(t.key(KeyCode::Char('d')), Action::Say(_)));
         assert!(matches!(

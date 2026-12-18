@@ -40,6 +40,8 @@ started, finished, failed or is blocked, or an inspection finished. For each:
 - A worker failed or blocked: `{{ kitchn }} peek <id>`, then tell {{ owner }} what it needs.
 - Watch for two cooks changing the same files, and for work that contradicts a
   decision in your journal.
+- A line "kitchn <version> is installed: …" carries kitchn's update notes:
+  pass what applies on to each active cook with `{{ kitchn }} tell`.
 
 ## Questions
 

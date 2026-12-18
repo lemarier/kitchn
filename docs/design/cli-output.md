@@ -61,34 +61,38 @@ row, and `no open tasks` on stderr when empty.
 
 ```text
 TASK                                         ROLE      AGENT   STATE          OUTPUT
-acme-i33                                     cook      codex   done           /Users/dana/.kitchn-rex/tasks/acme-i33/.kr-report.md
-acme-i35                                     cook      claude  done           /Users/dana/.kitchn-rex/tasks/acme-i35/.kr-report.md
-acme-i37                                     cook      claude  working        /Users/dana/.kitchn-rex/tasks/acme-i37/.kr-report.md
-acme-i39                                     cook      codex   failed         /Users/dana/.kitchn-rex/tasks/acme-i39/.kr-report.md
+acme-i33                                     cook      codex   done           /Users/dana/.kitchn-rex/tasks/acme-i33/report.md
+acme-i35                                     cook      claude  done           /Users/dana/.kitchn-rex/tasks/acme-i35/report.md
+acme-i37                                     cook      claude  working        /Users/dana/.kitchn-rex/tasks/acme-i37/report.md
+acme-i39                                     cook      codex   failed         /Users/dana/.kitchn-rex/tasks/acme-i39/report.md
 …
 ```
 
 Proposed: grouped as the board groups them, the title instead of the path,
-the output path only with `--paths`.
+the output path only with `--paths`. As on the redesigned board, a
+sous-chef's question about a task stands in for it: Q3 is #35's push, so
+#35 is not listed again. Rows outside the current project name it.
 
 ```text
-3 need you · 6 working · 2 settled
+3 need you · 7 working · 2 settled
 
 NEEDS YOU
-  ✗ #39   dark mode for the settings page        codex    failed: restart or close it   2h
-  ↑ #35   paginate the audit log endpoint        claude   sound: push 3 commits, PR      25m
-  ? Q3    acme's sous-chef: push #35 and open its PR?                                    24m
+  ? Q1    demo's sous-chef: start cooks on the 2 ready onboarding issues?   demo        48m
+  ? Q3    acme's sous-chef: push #35 (never pushed, 3 commits) and open its PR?    24m
+  ✗ #39   dark mode for the settings page        codex    failed: restart or close it    2h
 WORKING
+  ? #44   export invoices as csv                 claude   asked its sous-chef            12m
+  ● rename the export settings page              claude   done: inspection next          38m
   ● #37   fix the flaky login redirect test      claude   fixing (round 2)                2m
   ● #41   add rate limiter to the api gateway    claude   cooking                         1m
   ● #42   move billing webhooks onto the queue   codex    inspecting                      6m
-  ? #44   export invoices as csv                 claude   asked its sous-chef            12m
-  ● rename the export settings page              claude   done: inspection next          38m
+  ◌ #7    onboarding checklist copy              claude   starting                  demo
   ● PR #118 review                               codex    working                         3m
 SETTLED
   ◎ #33   upgrade tokio to 1.48                  codex    PR #120 in review               4h
+  ✓ split the onboarding epic into issues        claude   plan written              demo  1h
 
-next: kitchn board acme    (answer Q3, then push #35)
+next: kitchn board    (answer Q1 and Q3, then restart or close #39)
 ```
 
 `no open tasks` becomes `Nothing open. next: kitchn cook "<task>"` on stdout.

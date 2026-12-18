@@ -58,7 +58,10 @@ In the demo that gives 4, and only 2 of them are the owner's to act on:
 
 Both directions count only the owner's actions: a sous-chef's question to
 the owner, a failed task, a task blocked on a permission or trust prompt,
-a sound cook waiting for a push or pull request. That gives 3 here. A cook's
+a sound cook waiting for a push or pull request; and each decision counts
+once: a question about a task stands in for that task. That gives 2 here
+(the push question, which stands for #35, and the failed #39), and 3 on the
+all-projects board with the demo sous-chef's question. A cook's
 question to its sous-chef and a finished cook awaiting inspection stay with
 the working tasks, marked as such.
 
@@ -202,6 +205,9 @@ What the owner needs first: which project needs them.
 2. The same filter problem as Tasks, with 11 tasks: at 120x36 the last three
    are off screen.
 3. `n needs a project` takes a key bar slot to say a key does not work.
+4. It reads no project's issues or memory, so `Memory (0)` reads as an empty
+   memory rather than "pick a project". The frames show exactly that: the
+   demo loads only what the live all-projects board loads.
 
 ## Empty project
 

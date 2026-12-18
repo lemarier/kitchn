@@ -4,8 +4,8 @@ Two redesigns of `kitchn board`, drawn by real rendering code over the same
 demo house as the [audit](board-audit.md). Every screen exists at 120x36 and
 200x50 under
 [`crates/kitchn/tests/snapshots/board/`](../../crates/kitchn/tests/snapshots/board/)
-(`direction-a/`, `direction-b/`, ten screens each); the most telling ones
-are inline below.
+(`direction-a/`, `direction-b/`, ten screens each). Every 120x36 frame is
+inline below; the 200x50 ones are linked under each direction.
 
 Open either one live:
 
@@ -32,8 +32,9 @@ nothing. The flags are hidden from `--help`.
   failed task, a task blocked on a permission or trust prompt, a sound cook
   waiting for its push or pull request. A cook's question to its sous-chef
   and a finished cook awaiting inspection show as working, labelled ("asked
-  its sous-chef", "done: inspection next"). The demo counts 3 where today's
-  board counts 4 different things (see the audit).
+  its sous-chef", "done: inspection next"). Each decision counts once: the
+  sous-chef's question about pushing #35 stands in for #35. The demo counts
+  2 where today's board counts 4 different things (see the audit).
 - **Written tasks by title.** A task with no issue shows its title, never
   `cook #?`.
 - **No frame around empty space.** Headings and thin separators, not boxes
@@ -42,7 +43,11 @@ nothing. The flags are hidden from `--help`.
 - **A status line of its own**, above the keys (`✓ answered the sous-chef`),
   and **a key bar with only the keys that act on the selected item**: Enter
   answers a question, `p` pushes a sound cook, `c` restarts a failed one,
-  `o` and `g` only where a terminal or a pull request exist.
+  `o` and `g` only where a terminal or a pull request exist. The bar and the
+  key handler read one table, and a test presses every listed key on every
+  screen.
+- **A push decision shows where the branch stands** (never pushed, or N
+  commits ahead of its remote) and marks commits to reword.
 - **Numbers right-aligned, ages relative and compact** (`4m`, `2h`, `3d`),
   long titles cut with an ellipsis.
 - **Memory counted as facts plus proposals** (`12+2`), proposals listed
@@ -76,20 +81,19 @@ The idea:
 
 ```text
                    │
- kitchn            │  NEEDS YOU  3
+ kitchn            │  NEEDS YOU  2
  acme              │  ▌? sous-chef · acme                  cook #35 is sound. Push dana/paginate-t…   24m   ⏎ answer
                    │   ✗ #39  dark mode for the settings…  failed: restart or close it                 2h   ⏎ open
-▌ 1 Pass         3 │   ↑ #35  paginate the audit log end…  sound: push 3 commits, open its PR         25m   p push + PR
-  2 Issues       3 │
-  3 Questions    2 │  WORKING  6
-  4 Memory    12+2 │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
-  5 Setup          │  │ #44  export invoices as csv             12m │ │ rename the export settings page         38m │
-                   │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
- sous-chef         │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
-  ● acme           │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
-                   │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
- f active          │  │ #37  fix the flaky login redirect test   2m │ │ #41  add rate limiter to the api gatew…  1m │
-                   │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │
+▌ 1 Pass         2 │
+  2 Issues       3 │  WORKING  6
+  3 Questions    2 │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+  4 Memory    12+2 │  │ #44  export invoices as csv             12m │ │ rename the export settings page         38m │
+  5 Setup          │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
+                   │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
+ sous-chef         │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+  ● acme           │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ #37  fix the flaky login redirect test   2m │ │ #41  add rate limiter to the api gatew…  1m │
+ f active          │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │
                    │  │ ↳ fixing finding 2: the redirect waits on … │ │ ↳ limiter middleware wired into the router… │
                    │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
                    │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
@@ -108,9 +112,96 @@ The idea:
                    │
                    │
                    │
+                   │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
 
- ⏎ answer   n new cook   f filter   / search   1-5 sections   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit
+```
+
+#### Needs you only (f)
+
+`direction-a/tasks-needs-you-120x36.txt`
+
+```text
+                   │
+ kitchn            │  NEEDS YOU  2
+ acme              │  ▌? sous-chef · acme                  cook #35 is sound. Push dana/paginate-t…   24m   ⏎ answer
+                   │   ✗ #39  dark mode for the settings…  failed: restart or close it                 2h   ⏎ open
+▌ 1 Pass         2 │
+  2 Issues       3 │  SETTLED  1   ◎ #33  upgrade tokio to 1 48   f shows them
+  3 Questions    2 │
+  4 Memory    12+2 │
+  5 Setup          │
+                   │
+ sous-chef         │
+  ● acme           │
+                   │
+ f needs you       │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
+
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit
+```
+
+#### Everything, settled unfolded (f again)
+
+`direction-a/tasks-all-120x36.txt`
+
+```text
+                   │
+ kitchn            │  NEEDS YOU  2
+ acme              │  ▌? sous-chef · acme                  cook #35 is sound. Push dana/paginate-t…   24m   ⏎ answer
+                   │   ✗ #39  dark mode for the settings…  failed: restart or close it                 2h   ⏎ open
+▌ 1 Pass         2 │
+  2 Issues       3 │  WORKING  6
+  3 Questions    2 │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+  4 Memory    12+2 │  │ #44  export invoices as csv             12m │ │ rename the export settings page         38m │
+  5 Setup          │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
+                   │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
+ sous-chef         │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+  ● acme           │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ #37  fix the flaky login redirect test   2m │ │ #41  add rate limiter to the api gatew…  1m │
+ f everything      │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │
+                   │  │ ↳ fixing finding 2: the redirect waits on … │ │ ↳ limiter middleware wired into the router… │
+                   │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+                   │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ #42  move billing webhooks onto the jo…  6m │ │ PR #118  review                          3m │
+                   │  │ ● inspecting · codex                  ●●○○○ │ │ ● working · codex                           │
+                   │  │ ↳ done: webhooks enqueue, worker retries w… │ │ ↳ reading the diff: 9 files, migrations fi… │
+                   │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+                   │
+                   │  SETTLED  1
+                   │   ◎ #33  upgrade tokio to 1 48        PR #120                                                   4h
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
+
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit
 ```
 
 #### A task opened (cook #37)
@@ -122,7 +213,7 @@ The idea:
  kitchn            │  esc back to the pass
  acme              │
                    │  ● #37  fix the flaky login redirect test                             acme · claude · heard 2m ago
-▌ 1 Pass         3 │  ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
+▌ 1 Pass         2 │  ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
   2 Issues       3 │
   3 Questions    2 │  said      fixing finding 2: the redirect waits on the session cookie now  9m
   4 Memory    12+2 │  next      rerun the e2e suite three times
@@ -156,6 +247,49 @@ The idea:
  o its terminal   esc back   1-5 sections   q quit
 ```
 
+#### Issues
+
+`direction-a/issues-120x36.txt`
+
+```text
+                   │
+ kitchn            │  READY TO COOK  3
+ acme              │  ▌  #45  Retry failed webhook deliveries from the dashboard                    ready · part of #40
+                   │     #48  Show the API key's rate limit in the response headers
+  1 Pass         2 │     #50  Document the export formats for finance
+▌ 2 Issues       3 │
+  3 Questions    2 │  WAITING  4
+  4 Memory    12+2 │     #46  Alert when the webhook queue backs up                                      blocked by #45
+  5 Setup          │     #49  Audit log: filter by actor                                                 blocked by #35
+                   │     #43  Remove the legacy session store                                              PR #121 open
+ sous-chef         │     #40  Billing reliability                                              tracking issue: 0/3 done
+  ● acme           │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
+
+ ⏎ cook it   ↑↓ move   r refresh   1-5 sections   q quit
+```
+
 #### Questions, just after an answer
 
 `direction-a/questions-120x36.txt`
@@ -165,7 +299,7 @@ The idea:
  kitchn            │  WAITING FOR AN ANSWER  2
  acme              │  ▌Q3  sous-chef · acme    cook #35 is sound. Push dana/paginate-the-audit-log-endpo…  to you   24m
                    │   Q1  cook #44            Which format does the invoice export need? Fina…  to its sous-chef   12m
-  1 Pass         3 │    2 answered  ⌃a shows them
+  1 Pass         2 │    2 answered  ⌃a shows them
   2 Issues       3 │
 ▌ 3 Questions    2 │  ─────────────────────────────────────────────────────────────────────────────────────────────────
   4 Memory    12+2 │  Q3  sous-chef · acme                                                                asked 24m ago
@@ -174,7 +308,8 @@ The idea:
  sous-chef         │  request?
   ● acme           │
                    │  a yes sends
-                   │  dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
+                   │  dana/paginate-the-audit-log-endpoint
+                   │  never pushed · 3 commits · 3 files · +246 −37
                    │    9c1e2a4 test(audit): cover cursor edges
                    │    51ab0f3 feat(audit): paginate with a cursor
                    │    e07d6c2 refactor(audit): split the query
@@ -193,10 +328,9 @@ The idea:
                    │
                    │
                    │
-                   │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
  ✓ answered the sous-chef
- ⏎ send   ↑↓ option   ←→ question   o its terminal   ⌃a answered   1-5 sections   q quit
+ ⏎ send   ↑↓ move   o its terminal   ⌃a answered   1-5 sections   q quit
 ```
 
 #### Memory
@@ -208,7 +342,7 @@ The idea:
  kitchn            │  TO REVIEW  2
  acme              │  ▌cook.md     pnpm e2e --repeat 3 catches the redirect flake before CI does.         acme-i37  30m
                    │   all.md      The gateway's burst tests need GATEWAY_FAKE_CLOCK=1.                   acme-i41  15m
-  1 Pass         3 │
+  1 Pass         2 │
   2 Issues       3 │  FACTS  12
   3 Questions    2 │   all.md      9 facts                                                                 617 / 4096 B
 ▌ 4 Memory    12+2 │     Run just check before anything is pushed.                                   2026-12-02 · owner
@@ -239,7 +373,7 @@ The idea:
                    │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
 
- ⏎ accept   d reject   e edit file   1-5 sections   q quit
+ ⏎ accept   ↑↓ move   d reject   e edit file   1-5 sections   q quit
 ```
 
 #### Setup
@@ -251,7 +385,7 @@ The idea:
  kitchn            │  YOU
  acme              │    GitHub account  dana-acme                                                                global
                    │    Branch prefix   dana/                                                                    global
-  1 Pass         3 │
+  1 Pass         2 │
   2 Issues       3 │  STATIONS            agent     model
   3 Questions    2 │    Sous-chef         claude    —                                                    kitchn default
   4 Memory    12+2 │    Cook              codex     gpt-6-sol                              acme (global: claude sonnet)
@@ -282,7 +416,7 @@ The idea:
                    │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
 
- ↑↓ move   ⏎ edit   ←→ agent   ⌃s save   esc discard   1-5 sections   q quit
+ ⏎ edit   ←→ agent   ⌃s save   esc discard   1-5 sections   q quit
 ```
 
 #### A project with nothing yet
@@ -325,65 +459,53 @@ The idea:
                    │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
 
- n new cook   f filter   / search   1-5 sections   q quit
+ n new cook   2 issues   A all projects   1-5 sections   q quit
 ```
 
-#### All projects, wide
+#### All projects (A)
 
-`direction-a/all-projects-200x50.txt`
+`direction-a/all-projects-120x36.txt`
 
 ```text
                    │
- kitchn            │  NEEDS YOU  4
- all projects      │  ▌? sous-chef · demo                              The onboarding plan has 6 issues. Start cooks on the 2 that are ready now?                                     48m   ⏎ answer
-                   │   ? sous-chef · acme                              cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its pull request?            24m   ⏎ answer
-▌ 1 Pass         4 │   ✗ acme #39  dark mode for the settings page     failed: restart or close it                                                                                     2h   ⏎ open
-  2 Issues       3 │   ↑ acme #35  paginate the audit log endpoint     sound: push 3 commits, open its PR                                                                             25m   p push + PR
-  3 Questions    3 │
-  4 Memory    12+2 │  WORKING  7
-  5 Setup          │  ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮
-                   │  │ acme #44  export invoices as csv    12m │ │ acme rename the export settings p…  38m │ │ acme #37  fix the flaky login redi…  2m │ │ acme #41  add rate limiter to the …  1m │
- sous-chef         │  │ ? asked its sous-chef · claude    ●○○○○ │ │ ● done: inspection next · claude  ●●○○○ │ │ ● fixing (round 2) · claude · r…  ●●●○○ │ │ ● cooking · claude                ●○○○○ │
-  ● acme           │  │ ↳ export endpoint drafted; asked which… │ │ ↳ done: page renamed, old URL redirects │ │ ↳ fixing finding 2: the redirect waits… │ │ ↳ limiter middleware wired into the ro… │
-  ● demo fresh     │  ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯
-                   │  ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮
- f everything      │  │ acme #42  move billing webhooks on…  6m │ │ demo #7  onboarding checklist copy      │ │ acme PR #118  review                 3m │
-                   │  │ ● inspecting · codex              ●●○○○ │ │ ◌ starting · claude               ●○○○○ │ │ ● working · codex                       │
-                   │  │ ↳ done: webhooks enqueue, worker retri… │ │ ↳ nothing heard yet                     │ │ ↳ reading the diff: 9 files, migration… │
-                   │  ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯
+ kitchn            │  NEEDS YOU  3
+ all projects      │  ▌? sous-chef · demo                  The onboarding plan has 6 issues. Start…   48m   ⏎ answer
+                   │   ? sous-chef · acme                  cook #35 is sound. Push dana/paginate-t…   24m   ⏎ answer
+▌ 1 Pass         3 │   ✗ acme #39  dark mode for the set…  failed: restart or close it                 2h   ⏎ open
+  2 Issues         │
+  3 Questions    3 │  WORKING  7
+  4 Memory         │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+  5 Setup          │  │ acme #44  export invoices as csv        12m │ │ acme rename the export settings page    38m │
+                   │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
+ sous-chef         │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
+  ● acme           │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+  ● demo fresh     │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ acme #37  fix the flaky login redirect…  2m │ │ acme #41  add rate limiter to the api …  1m │
+ f everything      │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │
+                   │  │ ↳ fixing finding 2: the redirect waits on … │ │ ↳ limiter middleware wired into the router… │
+                   │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+                   │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ acme #42  move billing webhooks onto t…  6m │ │ demo #7  onboarding checklist copy          │
+                   │  │ ● inspecting · codex                  ●●○○○ │ │ ◌ starting · claude                   ●○○○○ │
+                   │  │ ↳ done: webhooks enqueue, worker retries w… │ │ ↳ nothing heard yet                         │
+                   │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+                   │  ╭─────────────────────────────────────────────╮
+                   │  │ acme PR #118  review                     3m │
+                   │  │ ● working · codex                           │
+                   │  │ ↳ reading the diff: 9 files, migrations fi… │
+                   │  ╰─────────────────────────────────────────────╯
                    │
                    │  SETTLED  2
-                   │   ◎ acme #33  upgrade tokio to 1 48               PR #120                                                                                                                       4h
-                   │   ✓ demo split the onboarding epic into issues    done                                                                                                                          1h
+                   │   ◎ acme #33  upgrade tokio to 1 48   PR #120                                                   4h
+                   │   ✓ demo split the onboarding epic …  done                                                      1h
                    │
                    │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
-                   │
- claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00                                                                                         disk 182Gi free · read 0s ago
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
 
- ⏎ answer   n new cook   f filter   / search   1-5 sections   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit
 ```
+
+At 200x50: [tasks-cooking](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-cooking-200x50.txt), [tasks-needs-you](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-needs-you-200x50.txt), [tasks-all](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-all-200x50.txt), [task-detail](../../crates/kitchn/tests/snapshots/board/direction-a/task-detail-200x50.txt), [issues](../../crates/kitchn/tests/snapshots/board/direction-a/issues-200x50.txt), [questions](../../crates/kitchn/tests/snapshots/board/direction-a/questions-200x50.txt), [memory](../../crates/kitchn/tests/snapshots/board/direction-a/memory-200x50.txt), [setup](../../crates/kitchn/tests/snapshots/board/direction-a/setup-200x50.txt), [tasks-empty](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-empty-200x50.txt), [all-projects](../../crates/kitchn/tests/snapshots/board/direction-a/all-projects-200x50.txt).
 
 ### What A costs to build
 
@@ -418,23 +540,24 @@ The idea:
 `direction-b/tasks-cooking-120x36.txt`
 
 ```text
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
- NEEDS YOU                                    3 │ Q3  sous-chef · acme                                    asked 24m ago
+ NEEDS YOU                                    2 │ Q3  sous-chef · acme                                    asked 24m ago
  ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
   ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
-  ↑ #35   paginate the audit log endpoint   25m │ commits) and open its pull request?
-                                                │
- WORKING                                      6 │ a yes sends
-  ? #44   export invoices as csv            12m │ dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
-  ● rename the export settings page         38m │   9c1e2a4 test(audit): cover cursor edges
-  ● #37   fix the flaky login redirect t…    2m │   51ab0f3 feat(audit): paginate with a cursor
-  ● #41   add rate limiter to the api ga…    1m │   e07d6c2 refactor(audit): split the query
-  ● #42   move billing webhooks onto the…    6m │     +84  −31 src/audit/query.rs
-  ● PR #118 review                           3m │     +22   −6 src/audit/routes.rs
+                                                │ commits) and open its pull request?
+ WORKING                                      6 │
+  ? #44   export invoices as csv            12m │ a yes sends
+  ● rename the export settings page         38m │ dana/paginate-the-audit-log-endpoint
+  ● #37   fix the flaky login redirect t…    2m │ never pushed · 3 commits · 3 files · +246 −37
+  ● #41   add rate limiter to the api ga…    1m │   9c1e2a4 test(audit): cover cursor edges
+  ● #42   move billing webhooks onto the…    6m │   51ab0f3 feat(audit): paginate with a cursor
+  ● PR #118 review                           3m │   e07d6c2 refactor(audit): split the query
+                                                │     +84  −31 src/audit/query.rs
+ SETTLED  f shows                             1 │     +22   −6 src/audit/routes.rs
                                                 │    +140   −0 tests/audit_pages.rs
- SETTLED  f shows                             1 │
+                                                │
                                                 │   1 push and open the PR  recommended
                                                 │   2 not yet
                                                 │   3 type your own answer
@@ -451,69 +574,26 @@ The idea:
                                                 │
                                                 │
                                                 │
-                                                │
 
- ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit
 ```
 
-#### A task opened (cook #37)
+#### Needs you only (f)
 
-`direction-b/task-detail-120x36.txt`
-
-```text
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-                                                │
- NEEDS YOU                                    3 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
-  ? Q3  cook #35 is sound. Push dana/pag…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
-  ✗ #39   dark mode for the settings page    2h │
-  ↑ #35   paginate the audit log endpoint   25m │ said      fixing finding 2: the redirect waits on the session …  9m
-                                                │ next      rerun the e2e suite three times
- WORKING                                      6 │ running   Rerun the e2e suite three times  2m
-  ? #44   export invoices as csv            12m │
-  ● rename the export settings page         38m │ report    done at c0ffee12 · 41 lines
- ▌● #37   fix the flaky login redirect t…    2m │           The redirect test waited on a fixed sleep; it now waits on…
-  ● #41   add rate limiter to the api ga…    1m │ inspected revise (2)
-  ● #42   move billing webhooks onto the…    6m │ branch    dana/fix-the-flaky-login-redirect-…  +64 −41 in 4 files
-  ● PR #118 review                           3m │ commits   c0ffee1 fix(auth): wait for the session cookie
-                                                │           b4d2e91 test(auth): drop the fixed sleep
- SETTLED  f shows                             1 │ answered  Q1 Keep the old redirect helper for the ad… → no, remove it
-                                                │
-                                                │ activity    2m › Running pnpm e2e --repeat 3
-                                                │             9m ● fixing finding 2: the redirect waits on the session…
-                                                │            38m ◆ fix round 2 started
-                                                │            40m ◆ inspection: revise · 2 findings
-                                                │             1h ? Q1 answered by owner: no, remove it
-                                                │             1h ? Q1: Keep the old redirect helper for the admin app?
-                                                │
-                                                │
-                                                │
-                                                │
-                                                │
-                                                │
-                                                │
-                                                │
-                                                │
-                                                │
-
- o its terminal   j/k move   n new cook   f filter   / search   ⇥ views   q quit
-```
-
-#### Questions, just after an answer
-
-`direction-b/questions-120x36.txt`
+`direction-b/tasks-needs-you-120x36.txt`
 
 ```text
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
- WAITING                                      2 │ Q3  sous-chef · acme                                    asked 24m ago
- ▌? Q3 sous-chef · acme              → you  24m │
-     cook #35 is sound. Push dana/paginate-the… │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
-  ? Q1 cook #44                     → sous  12m │ commits) and open its pull request?
-     Which format does the invoice export need… │
+ NEEDS YOU                                    2 │ Q3  sous-chef · acme                                    asked 24m ago
+ ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
+  ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
+                                                │ commits) and open its pull request?
+ SETTLED  f shows                             1 │
                                                 │ a yes sends
- ANSWERED  ⌃a shows                           2 │ dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
+                                                │ dana/paginate-the-audit-log-endpoint
+                                                │ never pushed · 3 commits · 3 files · +246 −37
                                                 │   9c1e2a4 test(audit): cover cursor edges
                                                 │   51ab0f3 feat(audit): paginate with a cursor
                                                 │   e07d6c2 refactor(audit): split the query
@@ -537,9 +617,180 @@ The idea:
                                                 │
                                                 │
                                                 │
+
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit
+```
+
+#### Everything, settled unfolded (f again)
+
+`direction-b/tasks-all-120x36.txt`
+
+```text
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ NEEDS YOU                                    2 │ Q3  sous-chef · acme                                    asked 24m ago
+ ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
+  ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
+                                                │ commits) and open its pull request?
+ WORKING                                      6 │
+  ? #44   export invoices as csv            12m │ a yes sends
+  ● rename the export settings page         38m │ dana/paginate-the-audit-log-endpoint
+  ● #37   fix the flaky login redirect t…    2m │ never pushed · 3 commits · 3 files · +246 −37
+  ● #41   add rate limiter to the api ga…    1m │   9c1e2a4 test(audit): cover cursor edges
+  ● #42   move billing webhooks onto the…    6m │   51ab0f3 feat(audit): paginate with a cursor
+  ● PR #118 review                           3m │   e07d6c2 refactor(audit): split the query
+                                                │     +84  −31 src/audit/query.rs
+ SETTLED                                      1 │     +22   −6 src/audit/routes.rs
+  ◎ #33   upgrade tokio to 1 48              4h │    +140   −0 tests/audit_pages.rs
+                                                │
+                                                │   1 push and open the PR  recommended
+                                                │   2 not yet
+                                                │   3 type your own answer
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit
+```
+
+#### A task opened (cook #37)
+
+`direction-b/task-detail-120x36.txt`
+
+```text
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ NEEDS YOU                                    2 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
+  ? Q3  cook #35 is sound. Push dana/pag…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
+  ✗ #39   dark mode for the settings page    2h │
+                                                │ said      fixing finding 2: the redirect waits on the session …  9m
+ WORKING                                      6 │ next      rerun the e2e suite three times
+  ? #44   export invoices as csv            12m │ running   Rerun the e2e suite three times  2m
+  ● rename the export settings page         38m │
+ ▌● #37   fix the flaky login redirect t…    2m │ report    done at c0ffee12 · 41 lines
+  ● #41   add rate limiter to the api ga…    1m │           The redirect test waited on a fixed sleep; it now waits on…
+  ● #42   move billing webhooks onto the…    6m │ inspected revise (2)
+  ● PR #118 review                           3m │ branch    dana/fix-the-flaky-login-redirect-…  +64 −41 in 4 files
+                                                │ commits   c0ffee1 fix(auth): wait for the session cookie
+ SETTLED  f shows                             1 │           b4d2e91 test(auth): drop the fixed sleep
+                                                │ answered  Q1 Keep the old redirect helper for the ad… → no, remove it
+                                                │
+                                                │ activity    2m › Running pnpm e2e --repeat 3
+                                                │             9m ● fixing finding 2: the redirect waits on the session…
+                                                │            38m ◆ fix round 2 started
+                                                │            40m ◆ inspection: revise · 2 findings
+                                                │             1h ? Q1 answered by owner: no, remove it
+                                                │             1h ? Q1: Keep the old redirect helper for the admin app?
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ o its terminal   esc back   1-5 sections   q quit
+```
+
+#### Issues
+
+`direction-b/issues-120x36.txt`
+
+```text
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ READY TO COOK  3                               │ #45  Retry failed webhook deliveries from the dashboard
+ ▌  #45  Retry failed webhook deliveries fro…   │
+    #48  Show the API key's rate limit in th…   │ state     ready to cook
+    #50  Document the export formats for fin…   │ why       ready · part of #40
+                                                │
+ WAITING  4                                     │ ⏎ starts a cook on #45
+    #46  Alert when the webhook queue backs …   │
+    #49  Audit log: filter by actor             │
+    #43  Remove the legacy session store        │
+    #40  Billing reliability                    │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ ⏎ cook it   ↑↓ move   r refresh   1-5 sections   q quit
+```
+
+#### Questions, just after an answer
+
+`direction-b/questions-120x36.txt`
+
+```text
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ WAITING                                      2 │ Q3  sous-chef · acme                                    asked 24m ago
+ ▌? Q3 sous-chef · acme              → you  24m │
+     cook #35 is sound. Push dana/paginate-the… │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
+  ? Q1 cook #44                     → sous  12m │ commits) and open its pull request?
+     Which format does the invoice export need… │
+                                                │ a yes sends
+ ANSWERED  ⌃a shows                           2 │ dana/paginate-the-audit-log-endpoint
+                                                │ never pushed · 3 commits · 3 files · +246 −37
+                                                │   9c1e2a4 test(audit): cover cursor edges
+                                                │   51ab0f3 feat(audit): paginate with a cursor
+                                                │   e07d6c2 refactor(audit): split the query
+                                                │     +84  −31 src/audit/query.rs
+                                                │     +22   −6 src/audit/routes.rs
+                                                │    +140   −0 tests/audit_pages.rs
+                                                │
+                                                │   1 push and open the PR  recommended
+                                                │   2 not yet
+                                                │   3 type your own answer
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
                                                 │
  ✓ answered the sous-chef
- ⏎ send   ↑↓ option   ←→ question   o its terminal   ⌃a answered   ⇥ views   q quit
+ ⏎ send   ↑↓ move   o its terminal   ⌃a answered   1-5 sections   q quit
 ```
 
 #### Memory
@@ -547,7 +798,7 @@ The idea:
 `direction-b/memory-120x36.txt`
 
 ```text
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
  TO REVIEW                                    2 │ Proposed fact
@@ -557,11 +808,11 @@ The idea:
  FACTS                                       12 │ goes in   cook.md
     all.md                           9 ·  617 B │ from      acme-i37 (cook)
     cook.md                          3 ·  197 B │ proposed  30m ago
-    inspector.md                     0 ·    0 B │
-    expediter.md                     0 ·    0 B │
-    commis.md                        0 ·    0 B │
-    gardener.md                      0 ·    0 B │
-    sous.md                          0 ·    0 B │
+   empty: inspector.md · expediter.md · commis… │
+                                                │
+                                                │
+                                                │
+                                                │
                                                 │
                                                 │
                                                 │
@@ -582,7 +833,7 @@ The idea:
                                                 │
                                                 │
 
- ⏎ accept   d reject   e edit file   ⇥ views   q quit
+ ⏎ accept   ↑↓ move   d reject   e edit file   1-5 sections   q quit
 ```
 
 #### Setup
@@ -590,7 +841,7 @@ The idea:
 `direction-b/setup-120x36.txt`
 
 ```text
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   YOU
     GitHub account  dana-acme                                                                                   global
@@ -625,7 +876,7 @@ The idea:
 
 
 
- ↑↓ move   ⏎ edit   ←→ agent   ⌃s save   esc discard   ⇥ views   q quit
+ ⏎ edit   ←→ agent   ⌃s save   esc discard   1-5 sections   q quit
 ```
 
 #### A project with nothing yet
@@ -668,65 +919,53 @@ The idea:
 
 
 
- n new cook   2 issues   ⇥ views   q quit
+ n new cook   2 issues   A all projects   1-5 sections   q quit
 ```
 
-#### All projects, wide
+#### All projects (A)
 
-`direction-b/all-projects-200x50.txt`
+`direction-b/all-projects-120x36.txt`
 
 ```text
- kitchn all projects    Tasks 4  Issues 3  Questions 3  Memory 12+2  Setup                              ● acme ● demo fresh   claude 87% 5h · 62% wk   codex 41% 5h · 96% wk   182Gi free · read 0s ago
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-                                                                │
- NEEDS YOU                                                    4 │ Q1  sous-chef · demo                                                                                                    asked 48m ago
- ▌? Q1  The onboarding plan has 6 issues. Start cooks on…   48m │
-  ? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │ The onboarding plan has 6 issues. Start cooks on the 2 that are ready now?
-  ✗ acme #39   dark mode for the settings page               2h │
-  ↑ acme #35   paginate the audit log endpoint              25m │   1 type your own answer
-                                                                │
- WORKING                                                      7 │
-  ? acme #44   export invoices as csv                       12m │
-  ● acme rename the export settings page                    38m │
-  ● acme #37   fix the flaky login redirect test             2m │
-  ● acme #41   add rate limiter to the api gateway           1m │
-  ● acme #42   move billing webhooks onto the job queue      6m │
-  ◌ demo #7    onboarding checklist copy                        │
-  ● acme PR #118 review                                      3m │
-                                                                │
- SETTLED                                                      2 │
-  ◎ acme #33   upgrade tokio to 1 48                         4h │
-  ✓ demo split the onboarding epic into issues               1h │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
-                                                                │
+ kitchn all projects    Tasks 3  Issues   Questions 3  Memory   Setup     sous ●●   claude 87% 5h   codex 96% wk  182Gi
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ NEEDS YOU                                    3 │ Q1  sous-chef · demo                                    asked 48m ago
+ ▌? Q1  The onboarding plan has 6 issues…   48m │
+  ? Q3  cook #35 is sound. Push dana/pag…   24m │ The onboarding plan has 6 issues. Start cooks on the 2 that are ready
+  ✗ acme #39   dark mode for the setting…    2h │ now?
+                                                │
+ WORKING                                      7 │   1 type your own answer
+  ? acme #44   export invoices as csv       12m │
+  ● acme rename the export settings page    38m │
+  ● acme #37   fix the flaky login redir…    2m │
+  ● acme #41   add rate limiter to the a…    1m │
+  ● acme #42   move billing webhooks ont…    6m │
+  ◌ demo #7    onboarding checklist copy        │
+  ● acme PR #118 review                      3m │
+                                                │
+ SETTLED                                      2 │
+  ◎ acme #33   upgrade tokio to 1 48         4h │
+  ✓ demo split the onboarding epic into …    1h │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
 
- ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit
 ```
+
+At 200x50: [tasks-cooking](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-cooking-200x50.txt), [tasks-needs-you](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-needs-you-200x50.txt), [tasks-all](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-all-200x50.txt), [task-detail](../../crates/kitchn/tests/snapshots/board/direction-b/task-detail-200x50.txt), [issues](../../crates/kitchn/tests/snapshots/board/direction-b/issues-200x50.txt), [questions](../../crates/kitchn/tests/snapshots/board/direction-b/questions-200x50.txt), [memory](../../crates/kitchn/tests/snapshots/board/direction-b/memory-200x50.txt), [setup](../../crates/kitchn/tests/snapshots/board/direction-b/setup-200x50.txt), [tasks-empty](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-empty-200x50.txt), [all-projects](../../crates/kitchn/tests/snapshots/board/direction-b/all-projects-200x50.txt).
 
 ### What B costs to build
 

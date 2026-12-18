@@ -293,12 +293,22 @@ fn cook_session(wt: &Path) -> Option<String> {
         .and_then(|(_, p)| p.file_stem()?.to_str().map(str::to_owned))
 }
 
+/// The record of a cook reopened in a new pane: a running worker again, so
+/// an earlier `kitchn done` no longer stands (as for a fix round).
+fn reopened(mut meta: TaskMeta, window: String, block: kitchn_core::BlockId) -> TaskMeta {
+    meta.window = Some(window);
+    meta.block = Some(block);
+    meta.extra.remove("closed_at");
+    meta.done = None;
+    meta
+}
+
 /// Reopens a closed cook's tab on its conversation; `say` is its first
 /// message.
 pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    let mut meta = home.load(&id.parse()?)?;
+    let meta = home.load(&id.parse()?)?;
     crate::account::use_root(&home, &meta.root)?;
     if meta.role != Role::Cook {
         anyhow::bail!(
@@ -347,9 +357,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         command: tab_command(&agent_bin(meta.agent)?, &resume),
         place: repo_place(&rex, &name)?,
     })?;
-    meta.window = Some(pane.window);
-    meta.block = Some(pane.block.clone());
-    meta.extra.remove("closed_at");
+    let meta = reopened(meta, pane.window, pane.block.clone());
     home.save(&meta)?;
     crate::activity::note(
         &home,
@@ -540,5 +548,54 @@ mod tests {
             cook_verdict(&home, &Gone, &cook),
             Ok(Verdict::Keep(_))
         ));
+    }
+
+    #[test]
+    fn a_reopened_cook_is_no_longer_marked_done() {
+        let mut m = meta("r-c1", Role::Cook);
+        m.done = Some(kitchn_core::MarkedDone {
+            at: "2026-12-18T00:00:00Z".into(),
+            why: "finished".into(),
+        });
+        m.extra
+            .insert("closed_at".into(), "2026-12-18T00:00:01Z".into());
+        let block = kitchn_core::BlockId::new("block:7").unwrap_or_else(|e| unreachable!("{e}"));
+        let back = reopened(m, "window:7".into(), block.clone());
+        assert!(back.done.is_none());
+        assert!(back.extra_str("closed_at").is_none());
+        assert_eq!(back.block, Some(block));
+        assert_eq!(back.window.as_deref(), Some("window:7"));
+        // A worker in that pane reporting `working` is working, not done.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let working = Working;
+        assert_eq!(
+            kitchn_core::observe(&home, &back, &working).ok(),
+            Some(TaskState::Working)
+        );
+    }
+
+    struct Working;
+    impl Rex for Working {
+        fn program_status(
+            &self,
+            _: &kitchn_core::BlockId,
+        ) -> kitchn_core::Result<Option<ProgramStatus>> {
+            Ok(Some(ProgramStatus {
+                records: vec![kitchn_core::StatusRecord {
+                    id: None,
+                    state: "working".into(),
+                    kind: None,
+                    msg: None,
+                }],
+            }))
+        }
+        fn screen_tail(
+            &self,
+            _: &kitchn_core::BlockId,
+            _: usize,
+        ) -> kitchn_core::Result<Option<String>> {
+            Ok(None)
+        }
     }
 }

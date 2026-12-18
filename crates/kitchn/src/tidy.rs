@@ -171,8 +171,15 @@ fn last_heard(home: &Home, id: &kitchn_core::TaskId) -> Option<u64> {
 /// than ten minutes ago; its report, its feed or its pane's commands and
 /// turns were active less than ten minutes ago; or its pane ran a command
 /// or a turn since it last wrote its report.
-fn new_work_keeps(home: &Home, meta: &TaskMeta, report_written: Option<u64>) -> Option<String> {
-    let now = crate::util::unix_from_utc(&now_utc()).unwrap_or(0);
+fn new_work_keeps(
+    home: &Home,
+    meta: &TaskMeta,
+    report_written: Option<u64>,
+    now: SystemTime,
+) -> Option<String> {
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     if let Some(at) = kitchn_core::new_work_at(meta)
         && now.saturating_sub(at) < kitchn_core::RESUME_GRACE_SECS
     {
@@ -222,17 +229,18 @@ fn cook_verdict(
     rex: &impl Rex,
     meta: &TaskMeta,
     work: WorkProbe<'_>,
+    now: SystemTime,
 ) -> Result<Verdict> {
     let report_path = report_file(home, meta);
     if let Some(done) = &meta.done {
         return Ok(done_verdict(home, rex, meta, done, &report_path, work));
     }
-    if let Some(why) = new_work_keeps(home, meta, kitchn_core::modified_secs(&report_path))
+    if let Some(why) = new_work_keeps(home, meta, kitchn_core::modified_secs(&report_path), now)
         .or_else(|| inspection_keeps(home, rex, meta))
     {
         return Ok(Verdict::Keep(why));
     }
-    let verdict = finished_verdict(home, rex, meta, &report_path)?;
+    let verdict = finished_verdict(home, rex, meta, &report_path, now)?;
     Ok(unless_working(verdict, meta, work))
 }
 
@@ -357,6 +365,7 @@ fn finished_verdict(
     rex: &impl Rex,
     meta: &TaskMeta,
     report_path: &Path,
+    now: SystemTime,
 ) -> Result<Verdict> {
     let report = fs::read_to_string(report_path).unwrap_or_default();
     let Some(head) = report_head(&report) else {
@@ -377,7 +386,7 @@ fn finished_verdict(
     let quiet = fs::metadata(report_path)
         .and_then(|m| m.modified())
         .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .and_then(|t| now.duration_since(t).ok())
         .is_some_and(|age| age >= COOK_QUIET);
     if !quiet {
         return Ok(Verdict::Keep("reported less than 10 minutes ago".into()));
@@ -409,8 +418,14 @@ fn finished_verdict(
     Ok(Verdict::Close("finished and quiet"))
 }
 
-/// Whether a pane may close; `work` reads what a cook still runs.
-pub fn judge(home: &Home, rex: &impl Rex, meta: &TaskMeta, work: WorkProbe<'_>) -> Result<Verdict> {
+/// Whether a pane may close at `now`; `work` reads what a cook still runs.
+pub fn judge(
+    home: &Home,
+    rex: &impl Rex,
+    meta: &TaskMeta,
+    work: WorkProbe<'_>,
+    now: SystemTime,
+) -> Result<Verdict> {
     if !matches!(meta.role, Role::Inspector | Role::Cook) {
         return Ok(Verdict::Keep("not an inspection or a cook".into()));
     }
@@ -422,7 +437,7 @@ pub fn judge(home: &Home, rex: &impl Rex, meta: &TaskMeta, work: WorkProbe<'_>) 
         return Ok(Verdict::Keep(format!("it is {state}")));
     }
     if meta.role == Role::Cook {
-        return cook_verdict(home, rex, meta, work);
+        return cook_verdict(home, rex, meta, work, now);
     }
     // An inspection shares its cook's worktree, so what runs there keeps its
     // pane too: it may be the inspection's own.
@@ -464,7 +479,7 @@ fn close_locked(
     };
     if fresh.extra_str("closed_at").is_some()
         || !matches!(
-            judge(home, rex, &fresh, &crate::procs::work_of)?,
+            judge(home, rex, &fresh, &crate::procs::work_of, SystemTime::now())?,
             Verdict::Close(_)
         )
     {
@@ -493,7 +508,7 @@ pub fn run(confirm: bool) -> Result<()> {
         matches!(m.role, Role::Inspector | Role::Cook) && m.extra_str("closed_at").is_none()
     });
     for meta in live {
-        let verdict = judge(&home, &rex, meta, &crate::procs::work_of)?;
+        let verdict = judge(&home, &rex, meta, &crate::procs::work_of, SystemTime::now())?;
         let Verdict::Close(why) = verdict else {
             if let Verdict::Keep(why) = verdict {
                 println!("keep   {}  ({why})", meta.id);
@@ -787,7 +802,7 @@ mod tests {
             .insert("delivered_at".into(), "2026-12-17T00:00:00Z".into());
         finished(&home, &m, "Verdict: sound\n");
         assert!(matches!(
-            judge(&home, &Gone, &m, no_work()),
+            judge(&home, &Gone, &m, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
     }
@@ -810,9 +825,11 @@ mod tests {
                 command: "cargo test".into(),
             }])
         };
-        assert!(kept(judge(&home, &Gone, &m, child)).contains("pid 77"));
+        assert!(kept(judge(&home, &Gone, &m, child, fixed_now())).contains("pid 77"));
         let unreadable: WorkProbe<'_> = &|_| anyhow::bail!("ps failed");
-        assert!(kept(judge(&home, &Gone, &m, unreadable)).contains("could not be read"));
+        assert!(
+            kept(judge(&home, &Gone, &m, unreadable, fixed_now())).contains("could not be read")
+        );
     }
 
     #[test]
@@ -822,7 +839,7 @@ mod tests {
         let m = meta("r-i1-inspect-1", Role::Inspector);
         finished(&home, &m, "Verdict: sound\n");
         assert!(matches!(
-            judge(&home, &Gone, &m, no_work()),
+            judge(&home, &Gone, &m, no_work(), fixed_now()),
             Ok(Verdict::Keep(_))
         ));
     }
@@ -835,7 +852,7 @@ mod tests {
         insp.extra.insert("requested_by".into(), "r-i1".into());
         finished(&home, &insp, "Verdict: revise\n");
         assert!(matches!(
-            judge(&home, &Gone, &insp, no_work()),
+            judge(&home, &Gone, &insp, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
     }
@@ -848,7 +865,7 @@ mod tests {
         insp.extra.insert("requested_by".into(), "r-i1".into());
         finished(&home, &insp, "  \n");
         assert!(matches!(
-            judge(&home, &Gone, &insp, no_work()),
+            judge(&home, &Gone, &insp, no_work(), fixed_now()),
             Ok(Verdict::Keep(_))
         ));
     }
@@ -859,13 +876,13 @@ mod tests {
         let home = Home::new(tmp.path());
         let cook = meta("r-i1", Role::Cook);
         assert!(matches!(
-            judge(&home, &Gone, &cook, no_work()),
+            judge(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Keep(_))
         ));
         let mut m = meta("r-i1-inspect-1", Role::Inspector);
         m.extra.insert("closed_at".into(), "x".into());
         assert!(matches!(
-            judge(&home, &Gone, &m, no_work()),
+            judge(&home, &Gone, &m, no_work(), fixed_now()),
             Ok(Verdict::Keep(_))
         ));
     }
@@ -939,7 +956,7 @@ mod tests {
         let report = output_path(&home, &m);
         fs::write(&report, format!("Outcome: done\nHead: {}\n", head.trim()))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+        let hour_ago = fixed_now() - Duration::from_secs(3_600);
         fs::File::options()
             .write(true)
             .open(&report)
@@ -960,7 +977,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, cook) = closable_cook(tmp.path());
         assert!(matches!(
-            judge(&home, &Gone, &cook, no_work()),
+            judge(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close("finished and quiet"))
         ));
     }
@@ -986,13 +1003,13 @@ mod tests {
         assert!(checks.chars().count() > 4000);
         turn_said(&format!("{checks}\nShould I push the branch?"));
         assert_eq!(
-            kept(judge(&home, &Gone, &cook, no_work())),
+            kept(judge(&home, &Gone, &cook, no_work(), fixed_now())),
             "it asked in its terminal and has commits GitHub does not"
         );
         // A statement of the same length closes.
         turn_said(&checks);
         assert!(matches!(
-            judge(&home, &Gone, &cook, no_work()),
+            judge(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close("finished and quiet"))
         ));
     }
@@ -1008,21 +1025,20 @@ mod tests {
             kitchn_core::BlockId::new("block:2").unwrap_or_else(|e| unreachable!("{e}")),
         );
         home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert!(why.contains("reopened or told"), "{why}");
         cook.extra.remove(kitchn_core::RESUMED_AT);
         cook.extra
-            .insert(kitchn_core::ORDER_AT.into(), now_utc().into());
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+            .insert(kitchn_core::ORDER_AT.into(), at_now().into());
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert!(why.contains("reopened or told"), "{why}");
         // A stamp past ten minutes keeps nothing.
         cook.extra.insert(
             kitchn_core::ORDER_AT.into(),
-            crate::util::utc_from_unix(crate::util::unix_from_utc(&now_utc()).unwrap_or(0) - 601)
-                .into(),
+            crate::util::utc_from_unix(NOW_SECS - 601).into(),
         );
         assert!(matches!(
-            cook_verdict(&home, &Gone, &cook, no_work()),
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
     }
@@ -1031,8 +1047,7 @@ mod tests {
     fn a_cook_that_pinged_a_minute_ago_stays() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, cook) = closable_cook(tmp.path());
-        let minute_ago =
-            crate::util::utc_from_unix(crate::util::unix_from_utc(&now_utc()).unwrap_or(0) - 63);
+        let minute_ago = crate::util::utc_from_unix(NOW_SECS - 63);
         let ping = kitchn_core::Activity::new(
             &minute_ago,
             kitchn_core::ActivityKind::Ping,
@@ -1040,8 +1055,8 @@ mod tests {
         );
         kitchn_core::record_activity(&home, &cook.id, &ping)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
-        assert!(why.contains("active 6"), "{why}");
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
+        assert!(why.contains("active 63 s ago"), "{why}");
         // A guard's own note is not the cook being active.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, cook) = closable_cook(tmp.path());
@@ -1053,7 +1068,7 @@ mod tests {
         kitchn_core::record_activity(&home, &cook.id, &guard)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(
-            cook_verdict(&home, &Gone, &cook, no_work()),
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
     }
@@ -1064,20 +1079,19 @@ mod tests {
         let (home, cook) = closable_cook(tmp.path());
         let runs = home.task_dir(&cook.id).join("runs.jsonl");
         // 20 minutes ago: quiet since, but after its report (an hour ago).
-        let at =
-            crate::util::utc_from_unix(crate::util::unix_from_utc(&now_utc()).unwrap_or(0) - 1_200);
+        let at = crate::util::utc_from_unix(NOW_SECS - 1_200);
         let start = serde_json::json!({
             "event": "start", "id": "t1", "at": at, "command": "cargo test",
         });
         fs::write(&runs, format!("{start}\n")).unwrap_or_else(|e| unreachable!("{e}"));
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert!(why.contains("active after its last report"), "{why}");
         // A command just now: not quiet.
         let start = serde_json::json!({
-            "event": "start", "id": "t2", "at": now_utc(), "command": "python post.py",
+            "event": "start", "id": "t2", "at": at_now(), "command": "python post.py",
         });
         fs::write(&runs, format!("{start}\n")).unwrap_or_else(|e| unreachable!("{e}"));
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert!(why.contains("active 0 s ago"), "{why}");
         // Activity older than the report keeps nothing.
         let old = serde_json::json!({
@@ -1085,7 +1099,7 @@ mod tests {
         });
         fs::write(&runs, format!("{old}\n")).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(
-            cook_verdict(&home, &Gone, &cook, no_work()),
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
     }
@@ -1112,7 +1126,7 @@ mod tests {
             &kitchn_core::TaskId::new("r-c1-inspect-1").unwrap_or_else(|e| unreachable!("{e}")),
         );
         fs::write(first.join("meta.json"), "{broken").unwrap_or_else(|e| unreachable!("{e}"));
-        let why = kept(cook_verdict(&home, &Working, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Working, &cook, no_work(), fixed_now()));
         assert!(why.contains("could not be read"), "{why}");
         // With the broken one gone, the running second one still counts.
         fs::remove_dir_all(&first).unwrap_or_else(|e| unreachable!("{e}"));
@@ -1122,7 +1136,7 @@ mod tests {
             .map(|m| m.id.to_string())
             .collect();
         assert_eq!(ids, ["r-c1-inspect-2"]);
-        let why = kept(cook_verdict(&home, &Working, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Working, &cook, no_work(), fixed_now()));
         assert!(why.contains("r-c1-inspect-2 is working"), "{why}");
     }
 
@@ -1132,11 +1146,11 @@ mod tests {
         let (home, cook) = closable_cook(tmp.path());
         // Saved, its pane not open yet: starting.
         inspection(&home, &cook, None);
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert!(why.contains("r-c1-inspect-1 is starting"), "{why}");
         // Its pane runs: working.
         inspection(&home, &cook, Some("block:5"));
-        let why = kept(cook_verdict(&home, &Working, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Working, &cook, no_work(), fixed_now()));
         assert!(why.contains("is working"), "{why}");
     }
 
@@ -1146,12 +1160,12 @@ mod tests {
         let (home, cook) = closable_cook(tmp.path());
         let mut insp = inspection(&home, &cook, Some("block:5"));
         finished(&home, &insp, "Verdict: revise\n");
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert!(why.contains("not delivered yet"), "{why}");
-        insp.extra.insert("delivered_at".into(), now_utc().into());
+        insp.extra.insert("delivered_at".into(), at_now().into());
         home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(
-            cook_verdict(&home, &Gone, &cook, no_work()),
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
         // One the cook asked for itself is its own to read, and a failed
@@ -1161,7 +1175,7 @@ mod tests {
             .insert("requested_by".into(), cook.id.as_str().into());
         home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(
-            cook_verdict(&home, &Gone, &cook, no_work()),
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
     }
@@ -1190,8 +1204,21 @@ mod tests {
         (home, cook)
     }
 
+    /// The instant every test here judges at: fixed, so no record a test
+    /// writes and no age tidy computes depends on when the test runs.
+    const NOW_SECS: u64 = 1_790_000_000;
+
     fn now_secs() -> u64 {
-        crate::util::unix_from_utc(&now_utc()).unwrap_or(0)
+        NOW_SECS
+    }
+
+    fn fixed_now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(NOW_SECS)
+    }
+
+    /// [`NOW_SECS`] as kitchn writes a time.
+    fn at_now() -> String {
+        kitchn_core::utc_from_unix(NOW_SECS)
     }
 
     fn ping_at(home: &Home, cook: &TaskMeta, at: &str) {
@@ -1213,7 +1240,13 @@ mod tests {
         // once, though the report and done's own note are recent.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, cook) = done_cook(tmp.path(), now_secs());
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        assert!(closes(cook_verdict(
+            &home,
+            &Gone,
+            &cook,
+            no_work(),
+            fixed_now()
+        )));
     }
 
     #[test]
@@ -1225,7 +1258,7 @@ mod tests {
             &home,
             &mut cook,
             kitchn_core::Asking::text("Which one?"),
-            &now_utc(),
+            &at_now(),
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         let script = |_: &TaskMeta| -> Result<Vec<crate::procs::Proc>> {
@@ -1238,7 +1271,7 @@ mod tests {
                 command: "sleep 300".into(),
             }])
         };
-        let why = kept(cook_verdict(&home, &Gone, &cook, &script));
+        let why = kept(cook_verdict(&home, &Gone, &cook, &script, fixed_now()));
         assert_eq!(why, "it still runs sleep (pid 77)");
     }
 
@@ -1249,11 +1282,17 @@ mod tests {
         let (home, cook) = done_cook(tmp.path(), now_secs());
         let mut insp = inspection(&home, &cook, Some("block:5"));
         finished(&home, &insp, "Verdict: revise\n");
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert!(why.contains("not delivered yet"), "{why}");
-        insp.extra.insert("delivered_at".into(), now_utc().into());
+        insp.extra.insert("delivered_at".into(), at_now().into());
         home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        assert!(closes(cook_verdict(
+            &home,
+            &Gone,
+            &cook,
+            no_work(),
+            fixed_now()
+        )));
     }
 
     #[test]
@@ -1270,15 +1309,21 @@ mod tests {
             &two_hours_ago,
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(why, "it asked you something");
         // Answered but not yet typed into its pane: still open, so the
         // pane a retry types into stays.
         let ns = claim_answer(&home, &mut cook);
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(why, "it asked you something");
         deliver(&home, &cook, &ns);
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        assert!(closes(cook_verdict(
+            &home,
+            &Gone,
+            &cook,
+            no_work(),
+            fixed_now()
+        )));
     }
 
     #[test]
@@ -1294,11 +1339,11 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         let ns = claim_answer(&home, &mut cook);
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(why, "it asked you something");
         deliver(&home, &cook, &ns);
         assert!(matches!(
-            cook_verdict(&home, &Gone, &cook, no_work()),
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
     }
@@ -1314,7 +1359,7 @@ mod tests {
             kitchn_core::Pick::Open { except: None },
             "this one",
             "owner",
-            &now_utc(),
+            &at_now(),
         )
         .unwrap_or_else(|e| unreachable!("{e}"))
     }
@@ -1333,7 +1378,7 @@ mod tests {
         let now = now_secs();
         let (home, cook) = done_cook(tmp.path(), now);
         ping_at(&home, &cook, &at_millis(now, 501));
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(why, "its feed has news after it was marked done");
     }
 
@@ -1344,7 +1389,13 @@ mod tests {
         let (home, cook) = done_cook(tmp.path(), now);
         ping_at(&home, &cook, &at_millis(now, 499));
         ping_at(&home, &cook, &kitchn_core::utc_from_unix(now - 1));
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        assert!(closes(cook_verdict(
+            &home,
+            &Gone,
+            &cook,
+            no_work(),
+            fixed_now()
+        )));
     }
 
     /// `n` guard notes in `cook`'s feed, at `at`.
@@ -1366,7 +1417,7 @@ mod tests {
         let (home, cook) = done_cook(tmp.path(), now);
         ping_at(&home, &cook, &at_millis(now, 600));
         guards(&home, &cook, &at_millis(now, 700), 60);
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(why, "its feed has news after it was marked done");
     }
 
@@ -1376,9 +1427,9 @@ mod tests {
         let (home, cook) = closable_cook(tmp.path());
         let minute_ago = kitchn_core::utc_from_unix(now_secs().saturating_sub(60));
         ping_at(&home, &cook, &minute_ago);
-        guards(&home, &cook, &now_utc(), 60);
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
-        assert!(why.contains("active 6"), "{why}");
+        guards(&home, &cook, &at_now(), 60);
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
+        assert!(why.contains("active 60 s ago"), "{why}");
     }
 
     #[test]
@@ -1388,7 +1439,7 @@ mod tests {
         let now = now_secs();
         let (home, cook) = done_cook(tmp.path(), now);
         ping_at(&home, &cook, &kitchn_core::utc_from_unix(now));
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(why, "its feed has news after it was marked done");
     }
 
@@ -1404,17 +1455,29 @@ mod tests {
         };
         let took_a_turn = "its agent took a turn after it was marked done";
         turn_at(&at_millis(now, 499));
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        assert!(closes(cook_verdict(
+            &home,
+            &Gone,
+            &cook,
+            no_work(),
+            fixed_now()
+        )));
         turn_at(&at_millis(now, 800));
         assert_eq!(
-            kept(cook_verdict(&home, &Gone, &cook, no_work())),
+            kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now())),
             took_a_turn
         );
         turn_at(&kitchn_core::utc_from_unix(now - 1));
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        assert!(closes(cook_verdict(
+            &home,
+            &Gone,
+            &cook,
+            no_work(),
+            fixed_now()
+        )));
         turn_at(&kitchn_core::utc_from_unix(now));
         assert_eq!(
-            kept(cook_verdict(&home, &Gone, &cook, no_work())),
+            kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now())),
             took_a_turn
         );
     }
@@ -1445,14 +1508,20 @@ mod tests {
                 .unwrap_or_else(|e| unreachable!("{e}"));
         };
         set_written(499);
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        assert!(closes(cook_verdict(
+            &home,
+            &Gone,
+            &cook,
+            no_work(),
+            fixed_now()
+        )));
         set_written(501);
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(why, "its report was written after it was marked done");
         set_written(499);
         cook.extra
             .insert(kitchn_core::ORDER_AT.into(), at_millis(now, 600).into());
-        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
         assert_eq!(
             why,
             "it was told something or reopened after it was marked done"
@@ -1473,16 +1542,16 @@ mod tests {
                 command: "/bin/bash ./backfill.sh".into(),
             }])
         };
-        let why = kept(cook_verdict(&home, &Gone, &cook, &script));
+        let why = kept(cook_verdict(&home, &Gone, &cook, &script, fixed_now()));
         assert!(why.contains("still runs bash (pid 4242)"), "{why}");
         cook.done = Some(kitchn_core::MarkedDone {
-            at: now_utc(),
+            at: at_now(),
             why: "finished".into(),
         });
-        assert!(kept(cook_verdict(&home, &Gone, &cook, &script)).contains("pid 4242"));
+        assert!(kept(cook_verdict(&home, &Gone, &cook, &script, fixed_now())).contains("pid 4242"));
         let unreadable =
             |_: &TaskMeta| -> Result<Vec<crate::procs::Proc>> { anyhow::bail!("ps failed") };
-        let why = kept(cook_verdict(&home, &Gone, &cook, &unreadable));
+        let why = kept(cook_verdict(&home, &Gone, &cook, &unreadable, fixed_now()));
         assert!(why.contains("could not be read"), "{why}");
     }
 
@@ -1493,7 +1562,7 @@ mod tests {
         let cook = meta("r-i1", Role::Cook);
         finished(&home, &cook, "Outcome: done\n");
         assert!(matches!(
-            cook_verdict(&home, &Gone, &cook, no_work()),
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Keep(_))
         ));
     }

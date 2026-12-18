@@ -160,6 +160,32 @@ pub struct Item {
     overlaps: Option<Vec<Overlap>>,
 }
 
+impl Item {
+    /// The issue's number.
+    #[must_use]
+    pub const fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// The issue's title.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Where it stands.
+    #[must_use]
+    pub const fn state(&self) -> NextState {
+        self.state
+    }
+
+    /// Why it stands there: "ready", "blocked by #4", "PR #70 open".
+    #[must_use]
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+}
+
 /// Files an issue's body names: paths under a top-level entry of the
 /// checkout, without URLs or `:line` suffixes, that end in a file name.
 pub fn named_paths(body: &str, tops: &BTreeSet<String>) -> BTreeSet<String> {
@@ -420,6 +446,30 @@ fn issue_graph(host: &crate::code_host::CodeHost, owner: &str, name: &str) -> Re
 
 /// `kitchn next`: prints the list (a table, or JSON) and saves it.
 pub fn run_next(dir: &Path, json: bool) -> Result<()> {
+    let (root, items) = read(dir)?;
+    save(&Home::from_env()?, &root, &items)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else {
+        for i in &items {
+            let title: String = i.title.chars().take(60).collect();
+            println!("{:<9} #{:<5} {title:<60} {}", i.state, i.number, i.why);
+        }
+    }
+    Ok(())
+}
+
+/// The list `kitchn next` prints for the checkout at `dir`, best first.
+/// It saves nothing: the palette's copy is `kitchn next`'s to write.
+///
+/// # Errors
+/// When `dir` is not a GitHub checkout, or the host or the tasks can't be read.
+pub fn items(dir: &Path) -> Result<Vec<Item>> {
+    read(dir).map(|(_, items)| items)
+}
+
+/// The list for the checkout at `dir`, with the checkout's root.
+fn read(dir: &Path) -> Result<(std::path::PathBuf, Vec<Item>)> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(dir)?;
@@ -485,8 +535,12 @@ pub fn run_next(dir: &Path, json: bool) -> Result<()> {
         &cooks,
         &named,
     );
+    Ok((repo.root, items))
+}
 
-    let cache = cache_path(&home, &repo.root);
+/// Saves the list for the palette, which has no loading state.
+fn save(home: &Home, root: &Path, items: &[Item]) -> Result<()> {
+    let cache = cache_path(home, root);
     if let Some(parent) = cache.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -500,15 +554,6 @@ pub fn run_next(dir: &Path, json: bool) -> Result<()> {
     )
     .context("saving the list")?;
     fs::rename(&tmp, &cache).context("saving the list")?;
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&items)?);
-    } else {
-        for i in &items {
-            let title: String = i.title.chars().take(60).collect();
-            println!("{:<9} #{:<5} {title:<60} {}", i.state, i.number, i.why);
-        }
-    }
     Ok(())
 }
 

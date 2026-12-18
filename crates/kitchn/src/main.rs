@@ -6,6 +6,8 @@ mod ask;
 mod azure;
 mod board;
 mod board_detail;
+mod board_issues;
+mod board_keys;
 mod board_questions;
 mod boot;
 mod briefs;

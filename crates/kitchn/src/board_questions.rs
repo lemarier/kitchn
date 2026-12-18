@@ -424,16 +424,6 @@ fn render(text: &str, has_picks: bool) -> Vec<Line<'static>> {
     lines
 }
 
-/// The keys, for the board's bottom line.
-#[must_use]
-pub const fn help(history: bool) -> &'static str {
-    if history {
-        "↑↓ question · ⌃a back to open questions · ⌃o its tab · ⇥ tabs · ⌃c quit"
-    } else {
-        "⏎ send · ↑↓ choose · type your own · ←→ question · ⌃a answered · ⌃o its tab · ⇥ tabs"
-    }
-}
-
 /// "12m ago", "just now", or nothing when the time cannot be read.
 fn ago_phrase(at: &str, now: &str) -> String {
     match ago(at, now).as_str() {
@@ -483,6 +473,13 @@ impl Inbox {
 
     fn draft_mut(&mut self, q: &QuestionRow) -> &mut String {
         self.drafts.entry((q.task.clone(), q.n)).or_default()
+    }
+
+    /// Whether Enter sends something now: the highlighted option, or a
+    /// typed answer that is not blank.
+    #[must_use]
+    pub fn can_send(&self, q: &QuestionRow) -> bool {
+        self.cursor < q.options.len() || !self.draft(q).trim().is_empty()
     }
 
     fn draft(&self, q: &QuestionRow) -> &str {

@@ -77,16 +77,19 @@ pub struct CodexSous {
 }
 
 impl CodexSous {
-    /// Its session id: the recorded one, else the one found now.
-    fn session(&self, root: &Path) -> Option<String> {
-        self.id.clone().or_else(|| {
-            crate::codex_session::find(
-                &crate::codex_session::sessions_dir()?,
+    /// Its session id in Codex's `sessions` folder: the recorded one while
+    /// Codex still has it, else the one found now. `None` (start fresh) when
+    /// Codex no longer has it.
+    fn session(&self, sessions: &Path, root: &Path) -> Option<String> {
+        match &self.id {
+            Some(id) => crate::codex_session::exists(sessions, id).then(|| id.clone()),
+            None => crate::codex_session::find(
+                sessions,
                 root,
                 &self.tag,
                 UNIX_EPOCH + std::time::Duration::from_secs(self.since),
-            )
-        })
+            ),
+        }
     }
 }
 
@@ -441,8 +444,9 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
         .station(kitchn_core::Post::SousChef);
     let agent = agent.unwrap_or(Agent::Claude);
     let had_codex = meta.codex.is_some() && meta.agent == Some(Agent::Codex);
+    let sessions = crate::codex_session::sessions_dir();
     let open = opening(&mut meta, agent, &label, now, session_exists, |c| {
-        c.session(&root)
+        c.session(sessions.as_deref()?, &root)
     });
     let prompt = if open.resumes {
         let mut text =
@@ -508,7 +512,8 @@ fn record_codex_session(sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
     let Some(c) = meta.codex.as_mut().filter(|c| c.id.is_none()) else {
         return Ok(());
     };
-    let Some(id) = c.session(&meta.root) else {
+    let Some(id) = crate::codex_session::sessions_dir().and_then(|d| c.session(&d, &meta.root))
+    else {
         return Ok(());
     };
     c.id = Some(id);
@@ -695,6 +700,38 @@ mod tests {
         assert!(!again.resumes);
         assert_ne!(meta.codex, first);
         assert_eq!(meta.codex.as_ref().map(|c| c.since), Some(300));
+    }
+
+    #[test]
+    fn a_deleted_codex_session_is_not_resumed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let id = "01a288c0-9a5f-7230-a261-ac4276efc766";
+        let day = tmp.path().join("2026/12/18");
+        fs::create_dir_all(&day).unwrap_or_else(|e| unreachable!("{e}"));
+        let rollout = day.join(format!("rollout-2026-12-18T05-44-14-{id}.jsonl"));
+        fs::write(&rollout, "{}\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut meta = SousMeta {
+            agent: Some(Agent::Codex),
+            codex: Some(CodexSous {
+                tag: "kitchn-sous t".into(),
+                since: 1,
+                id: Some(id.into()),
+            }),
+            ..SousMeta::default()
+        };
+        let root = Path::new("/r/eu");
+        let found = |c: &CodexSous| c.session(tmp.path(), root);
+        assert_eq!(
+            opening(&mut meta, Agent::Codex, "x", 2, never, found).args,
+            ["resume", id]
+        );
+        fs::remove_file(&rollout).unwrap_or_else(|e| unreachable!("{e}"));
+        let after = opening(&mut meta, Agent::Codex, "x", 3, never, found);
+        assert!(!after.resumes, "a deleted session starts fresh");
+        assert_eq!(
+            meta.codex.as_ref().map(|c| (c.id.is_none(), c.since)),
+            Some((true, 3))
+        );
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub enum Mode {
     Issues {
         /// The board shows one project.
         project: bool,
+        /// More than one issue: ↑↓ moves the selection.
+        many: bool,
         /// The selected issue: ready to cook, or waiting. None when empty.
         selected: Option<bool>,
         /// The list is being read.
@@ -94,14 +96,18 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         ],
         Mode::Issues {
             project,
+            many,
             selected,
             loading,
         } => {
-            let mut k = Vec::with_capacity(5);
+            let mut k = Vec::with_capacity(6);
             match selected {
                 Some(true) if project && !loading => k.push(key("⏎", "cook", 0)),
                 Some(false) if !loading => k.push(key("⏎", "why it waits", 0)),
                 Some(_) | None => {}
+            }
+            if many {
+                k.push(key("↑↓", "select", 2));
             }
             if project && !loading {
                 k.push(key("r", "refresh", 2));
@@ -109,7 +115,14 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             k.extend([views, key("q", "quit", 3)]);
             k
         }
-        Mode::Questions { history: true, .. } => vec![
+        Mode::Questions {
+            history: true,
+            any: false,
+        } => vec![key("⌃a", "open questions", 0), views, key("⌃c", "quit", 2)],
+        Mode::Questions {
+            history: true,
+            any: true,
+        } => vec![
             key("↑↓", "question", 0),
             key("⌃a", "open questions", 1),
             key("⌃o", "its tab", 2),
@@ -251,6 +264,7 @@ mod tests {
     fn issues_enter_says_what_it_does_for_the_selected_issue() {
         let issues = |selected, loading| Mode::Issues {
             project: true,
+            many: false,
             selected,
             loading,
         };
@@ -273,10 +287,21 @@ mod tests {
         );
         let none = Mode::Issues {
             project: false,
+            many: false,
             selected: None,
             loading: false,
         };
         assert_eq!(bar(&keys(none), WIDE), "⇥ views · q quit");
+        let many = Mode::Issues {
+            project: true,
+            many: true,
+            selected: Some(true),
+            loading: false,
+        };
+        assert_eq!(
+            bar(&keys(many), WIDE),
+            "⏎ cook · ↑↓ select · r refresh · ⇥ views · q quit"
+        );
     }
 
     #[test]
@@ -305,11 +330,22 @@ mod tests {
             bar(
                 &keys(Mode::Questions {
                     history: true,
-                    any: false
+                    any: true
                 }),
                 WIDE
             ),
             "↑↓ question · ⌃a open questions · ⌃o its tab · ⇥ views · ⌃c quit"
+        );
+        // No answered question: nothing to move to or open.
+        assert_eq!(
+            bar(
+                &keys(Mode::Questions {
+                    history: true,
+                    any: false
+                }),
+                WIDE
+            ),
+            "⌃a open questions · ⇥ views · ⌃c quit"
         );
         assert_eq!(
             bar(&keys(Mode::Setup { ready: true }), WIDE),

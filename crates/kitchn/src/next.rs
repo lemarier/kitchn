@@ -446,7 +446,8 @@ fn issue_graph(host: &crate::code_host::CodeHost, owner: &str, name: &str) -> Re
 
 /// `kitchn next`: prints the list (a table, or JSON) and saves it.
 pub fn run_next(dir: &Path, json: bool) -> Result<()> {
-    let items = items(dir)?;
+    let (root, items) = read(dir)?;
+    save(&Home::from_env()?, &root, &items)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else {
@@ -458,12 +459,17 @@ pub fn run_next(dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The list `kitchn next` prints for the checkout at `dir`, best first; saved
-/// for the palette as `kitchn next` saves it.
+/// The list `kitchn next` prints for the checkout at `dir`, best first.
+/// It saves nothing: the palette's copy is `kitchn next`'s to write.
 ///
 /// # Errors
 /// When `dir` is not a GitHub checkout, or the host or the tasks can't be read.
 pub fn items(dir: &Path) -> Result<Vec<Item>> {
+    read(dir).map(|(_, items)| items)
+}
+
+/// The list for the checkout at `dir`, with the checkout's root.
+fn read(dir: &Path) -> Result<(std::path::PathBuf, Vec<Item>)> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(dir)?;
@@ -529,8 +535,12 @@ pub fn items(dir: &Path) -> Result<Vec<Item>> {
         &cooks,
         &named,
     );
+    Ok((repo.root, items))
+}
 
-    let cache = cache_path(&home, &repo.root);
+/// Saves the list for the palette, which has no loading state.
+fn save(home: &Home, root: &Path, items: &[Item]) -> Result<()> {
+    let cache = cache_path(home, root);
     if let Some(parent) = cache.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -544,7 +554,7 @@ pub fn items(dir: &Path) -> Result<Vec<Item>> {
     )
     .context("saving the list")?;
     fs::rename(&tmp, &cache).context("saving the list")?;
-    Ok(items)
+    Ok(())
 }
 
 #[cfg(test)]

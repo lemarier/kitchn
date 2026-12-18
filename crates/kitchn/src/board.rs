@@ -471,6 +471,9 @@ const fn no_tasks(project: bool) -> &'static str {
     }
 }
 
+/// What the foot says until the asked-for snapshot comes.
+const REFRESHING: &str = "refreshing…";
+
 /// What `n` says on the all-projects board.
 const NEEDS_PROJECT: &str = "open a project's board to start a cook: kitchn board <project>";
 
@@ -819,12 +822,12 @@ impl App {
             typing(frame, spans, Mode::Search);
             return;
         }
-        let help = if self.message.is_empty() {
-            bar(&keys(self.mode()), width)
+        if self.message.is_empty() {
+            frame.render_widget(Paragraph::new(bar(&keys(self.mode()), width)).dim(), foot);
         } else {
-            self.message.clone()
-        };
-        frame.render_widget(Paragraph::new(help).dim(), foot);
+            // A message first; the keys stay where they fit whole.
+            typing(frame, vec![Span::from(self.message.clone())], self.mode());
+        }
     }
 
     /// Where the owner is, for the key bar (not typing).
@@ -842,6 +845,7 @@ impl App {
             },
             View::Issues => Mode::Issues {
                 project: self.project.is_some(),
+                many: self.issues.len() > 1,
                 selected: self.issues.selected_ready(),
                 loading: self.issues.loading(),
             },
@@ -859,7 +863,7 @@ impl App {
         let Some(snap) = &self.snap else { return };
         let shown = visible(&snap.tasks, self.filter, &self.query);
         if shown.is_empty() {
-            self.draw_no_tasks(frame, body, &snap.tasks);
+            self.draw_no_tasks(frame, body, snap);
             return;
         }
         let selected = self.table.selected().unwrap_or(0).min(shown.len() - 1);
@@ -926,8 +930,16 @@ impl App {
 
     /// The Tasks tab with nothing to show: how to start a cook when there are
     /// no tasks, else what the other filters hold.
-    fn draw_no_tasks(&self, frame: &mut Frame, body: ratatui::layout::Rect, tasks: &[TaskRow]) {
-        let lines = if tasks.is_empty() {
+    fn draw_no_tasks(&self, frame: &mut Frame, body: ratatui::layout::Rect, snap: &Snapshot) {
+        let tasks = &snap.tasks;
+        let lines = if let (true, Some(e)) = (tasks.is_empty(), snap.errors.first()) {
+            // Not "no tasks": they could not be read.
+            vec![
+                Line::raw(""),
+                Line::from("Tasks could not be read.").bold().red(),
+                Line::from(e.clone()).dim(),
+            ]
+        } else if tasks.is_empty() {
             vec![
                 Line::raw(""),
                 Line::from(no_tasks(self.project.is_some())).bold(),
@@ -1174,7 +1186,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             }
             KeyCode::Char('r') => {
                 let _ = refresh_tx.send(());
-                app.message = "refreshing…".into();
+                app.message = REFRESHING.into();
             }
             KeyCode::Enter if app.view == View::Tasks => app.open_detail(false),
             KeyCode::Enter | KeyCode::Char('o') => {
@@ -1312,6 +1324,9 @@ impl App {
             .clamp(self.inbox.shown(&snap.questions, &snap.answered).len());
         self.snap = Some(snap);
         self.at = Some(Instant::now());
+        if self.message == REFRESHING {
+            self.message.clear();
+        }
     }
 
     /// A key while the new-cook line is open: Enter starts it, Esc cancels.
@@ -1328,30 +1343,39 @@ impl App {
             KeyCode::Enter if !draft.trim().is_empty() => {
                 let what = draft.trim().to_owned();
                 self.new_cook = None;
-                self.start_cook(what);
+                self.start_cook(what, None);
             }
             _ => {}
         }
     }
 
-    /// Starts `kitchn cook` for this board's project off the UI thread.
-    fn start_cook(&mut self, what: String) {
+    /// Starts `kitchn cook` for this board's project off the UI thread; in
+    /// a workspace `repo` names the repository. One at a time, so no
+    /// outcome goes unseen.
+    fn start_cook(&mut self, what: String, repo: Option<String>) {
+        if self.cook_rx.is_some() {
+            self.message = "a cook is still starting: wait for its answer".into();
+            return;
+        }
         let Some(root) = self.project_root() else {
             self.message = "this project's checkout is unknown: run kitchn boot in it".into();
             return;
         };
         let (tx, rx) = mpsc::channel();
         self.cook_rx = Some(rx);
-        self.message = format!("starting a cook: {what}…");
+        self.message = match &repo {
+            Some(r) => format!("starting a cook: {r}: {what}…"),
+            None => format!("starting a cook: {what}…"),
+        };
         std::thread::spawn(move || {
             let exe = std::env::current_exe()
                 .map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
-            let out = Command::new(exe)
-                .arg("cook")
-                .arg("-C")
-                .arg(&root)
-                .arg(&what)
-                .output();
+            let mut cmd = Command::new(exe);
+            cmd.arg("cook").arg("-C").arg(&root);
+            if let Some(r) = &repo {
+                cmd.arg("--repo").arg(r);
+            }
+            let out = cmd.arg(&what).output();
             let text = match out {
                 Ok(o) => cook_outcome(
                     o.status.success(),
@@ -1396,7 +1420,7 @@ impl App {
             KeyCode::Enter if self.project.is_none() => self.message = NEEDS_PROJECT.into(),
             KeyCode::Enter if self.issues.loading() => {}
             KeyCode::Enter => match self.issues.enter() {
-                Some(Enter::Cook(what)) => self.start_cook(what),
+                Some(Enter::Cook { repo, what }) => self.start_cook(what, repo),
                 Some(Enter::Waits(why)) => self.message = why,
                 None => {}
             },
@@ -1462,6 +1486,10 @@ impl App {
 
     /// Shows `view`, starting to read the settings if it is Setup.
     fn switch(&mut self, view: View) {
+        // A line being typed belongs to the Tasks tab: leaving closes it,
+        // so Enter elsewhere never acts on it unseen.
+        self.searching = false;
+        self.new_cook = None;
         self.view = view;
         if view == View::Setup && self.setup.is_none() && self.setup_rx.is_none() {
             self.setup_rx = Some(load_setup(self.project.clone()));
@@ -2046,7 +2074,7 @@ mod tests {
         assert!(lines[2].contains(" Issues (2) "), "{lines:#?}");
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("⏎ cook · r refresh · ⇥ views · q quit")
+            Some("⏎ cook · ↑↓ select · r refresh · ⇥ views · q quit")
         );
     }
 
@@ -2074,6 +2102,66 @@ mod tests {
         app.issues_key(KeyCode::Char('r'));
         assert!(!app.issues.loading());
         assert!(app.issues_key(KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn switching_tabs_closes_a_line_being_typed() {
+        let mut app = board(Some("eu"));
+        app.new_cook = Some("#12".into());
+        app.switch(View::Issues);
+        assert!(app.new_cook.is_none());
+        app.view = View::Tasks;
+        app.searching = true;
+        app.query = "log".into();
+        app.switch(View::Questions);
+        assert!(!app.searching);
+        // The search still narrows the list; only typing stopped.
+        assert_eq!(app.query, "log");
+    }
+
+    #[test]
+    fn a_second_cook_waits_for_the_first_answer() {
+        let mut app = board(Some("eu"));
+        let (_tx, rx) = mpsc::channel();
+        app.cook_rx = Some(rx);
+        app.start_cook("#5".into(), None);
+        assert_eq!(app.message, "a cook is still starting: wait for its answer");
+    }
+
+    #[test]
+    fn a_message_keeps_the_keys_that_fit_and_refreshing_clears() {
+        let mut app = board(Some("eu"));
+        app.message = "#4 waits: blocked by #9".into();
+        app.issues
+            .take(vec![(None, Ok(crate::board_issues::tests::fixture()))]);
+        app.view = View::Issues;
+        assert_eq!(
+            screen(&mut app, 100).last().map(String::as_str),
+            Some("#4 waits: blocked by #9   ⏎ cook · ↑↓ select · r refresh · ⇥ views · q quit")
+        );
+        assert_eq!(
+            screen(&mut app, 30).last().map(String::as_str),
+            Some("#4 waits: blocked by #9")
+        );
+        app.message = REFRESHING.into();
+        app.take(Snapshot::default());
+        assert!(app.message.is_empty());
+        app.message = "kept".into();
+        app.take(Snapshot::default());
+        assert_eq!(app.message, "kept");
+    }
+
+    #[test]
+    fn an_unreadable_task_store_is_not_an_empty_one() {
+        let mut app = board(Some("eu"));
+        app.take(Snapshot {
+            errors: vec!["reading tasks: permission denied".into()],
+            ..Snapshot::default()
+        });
+        let text = screen(&mut app, 100).join("\n");
+        assert!(!text.contains("No tasks yet"), "{text}");
+        assert!(text.contains("Tasks could not be read."), "{text}");
+        assert!(text.contains("reading tasks: permission denied"), "{text}");
     }
 
     #[test]

@@ -30,16 +30,6 @@ pub struct IssueRow {
 }
 
 impl IssueRow {
-    /// What `kitchn cook` takes to cook it: `#12`, or `api: #12` in a
-    /// workspace, as the new-cook line takes it.
-    #[must_use]
-    pub fn cook_text(&self) -> String {
-        match &self.repo {
-            Some(r) => format!("{r}: #{}", self.number),
-            None => format!("#{}", self.number),
-        }
-    }
-
     fn label(&self) -> String {
         match &self.repo {
             Some(r) => format!("{r} #{}", self.number),
@@ -51,8 +41,9 @@ impl IssueRow {
 /// What Enter on the selected issue does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Enter {
-    /// Start a cook with this text.
-    Cook(String),
+    /// Start a cook of `what` (`#12`), in `repo` in a workspace (given
+    /// apart, so any folder name works).
+    Cook { repo: Option<String>, what: String },
     /// Start nothing; say why it waits.
     Waits(String),
 }
@@ -171,6 +162,12 @@ impl Issues {
             .then(|| self.rows.iter().filter(|r| r.ready).count())
     }
 
+    /// How many issues are listed.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// Whether the selected issue is ready; None when there is none.
     #[must_use]
     pub fn selected_ready(&self) -> Option<bool> {
@@ -193,7 +190,10 @@ impl Issues {
     pub fn enter(&self) -> Option<Enter> {
         let r = self.rows.get(self.selected)?;
         Some(if r.ready {
-            Enter::Cook(r.cook_text())
+            Enter::Cook {
+                repo: r.repo.clone(),
+                what: format!("#{}", r.number),
+            }
         } else {
             Enter::Waits(format!("{} waits: {}", r.label(), r.why))
         })
@@ -264,17 +264,17 @@ impl Issues {
     }
 }
 
-/// One issue: its number, title and reason, cut to `width`.
+/// One issue: its number, title and reason, fit to `width` columns.
 fn row_line(r: &IssueRow, on: bool, width: usize) -> Line<'static> {
     let bar = if on {
         Span::from("▌ ").fg(Color::Cyan)
     } else {
         Span::from("  ")
     };
-    let label = format!("{:<7}", r.label());
-    let why_room = r.why.chars().count().min(width * 2 / 5);
-    let title_room = width.saturating_sub(2 + label.chars().count() + 2 + why_room);
-    let title = format!("{:<title_room$}", cut(&r.title, title_room));
+    let label = pad(&r.label(), 7);
+    let why_room = cols(&r.why).min(width * 2 / 5);
+    let title_room = width.saturating_sub(2 + cols(&label) + 2 + why_room);
+    let title = pad(&cut(&r.title, title_room), title_room);
     let title = if on {
         Span::from(title).bold().fg(Color::Cyan)
     } else {
@@ -289,16 +289,34 @@ fn row_line(r: &IssueRow, on: bool, width: usize) -> Line<'static> {
     ])
 }
 
-/// `text` cut to `room` characters, ending in "…" when cut.
+/// How many terminal columns `text` takes (a CJK character takes two).
+fn cols(text: &str) -> usize {
+    Line::raw(text).width()
+}
+
+/// `text` padded with spaces to `room` columns.
+fn pad(text: &str, room: usize) -> String {
+    format!("{text}{}", " ".repeat(room.saturating_sub(cols(text))))
+}
+
+/// `text` cut to `room` columns, ending in "…" when cut.
 fn cut(text: &str, room: usize) -> String {
-    if text.chars().count() <= room {
+    if cols(text) <= room {
         return text.to_owned();
     }
-    if room == 0 {
-        return String::new();
+    let mut s = String::new();
+    let mut used = 1;
+    for ch in text.chars() {
+        let w = cols(ch.encode_utf8(&mut [0; 4]));
+        if used + w > room {
+            break;
+        }
+        used += w;
+        s.push(ch);
     }
-    let mut s: String = text.chars().take(room - 1).collect();
-    s.push('…');
+    if room > 0 {
+        s.push('…');
+    }
     s
 }
 
@@ -329,7 +347,14 @@ pub mod tests {
     }
 
     fn numbers(rows: &[IssueRow]) -> Vec<String> {
-        rows.iter().map(IssueRow::cook_text).collect()
+        rows.iter().map(IssueRow::label).collect()
+    }
+
+    fn cook(repo: Option<&str>, what: &str) -> Enter {
+        Enter::Cook {
+            repo: repo.map(str::to_owned),
+            what: what.into(),
+        }
     }
 
     #[test]
@@ -353,8 +378,8 @@ pub mod tests {
             ),
         ]);
         assert_eq!(
-            shown.first().map(IssueRow::cook_text).as_deref(),
-            Some("api: #3")
+            shown.first().map(IssueRow::label).as_deref(),
+            Some("api #3")
         );
         assert_eq!(errors, ["web: could not read issues for o/web"]);
         let (none, errors) = rows(Vec::new());
@@ -366,7 +391,7 @@ pub mod tests {
         let mut tab = Issues::default();
         assert_eq!(tab.enter(), None);
         tab.take(vec![(None, Ok(fixture()))]);
-        assert_eq!(tab.enter(), Some(Enter::Cook("#3".into())));
+        assert_eq!(tab.enter(), Some(cook(None, "#3")));
         tab.down();
         tab.down();
         assert_eq!(tab.selected_ready(), Some(false));
@@ -415,5 +440,47 @@ pub mod tests {
         assert_eq!(cut("abcdef", 4), "abc…");
         assert_eq!(cut("abc", 0), "");
         assert_eq!(cut("abc", 3), "abc");
+        // Wide characters count two columns each.
+        assert_eq!(cut("漢字漢字", 5), "漢字…");
+        assert_eq!(cols(&pad("漢字", 6)), 6);
+    }
+
+    fn wide(n: u64) -> Item {
+        let issues: Vec<Issue> = serde_json::from_value(serde_json::json!([
+            {"number": n, "title": "漢字".repeat(20)}
+        ]))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        classify(&issues, &[], &[], &std::collections::BTreeMap::new())
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| unreachable!())
+    }
+
+    #[test]
+    fn wide_titles_fit_and_the_selection_stays_on_screen() {
+        let mut tab = Issues::default();
+        tab.take(vec![(None, Ok((1..=12).map(wide).collect()))]);
+        for _ in 0..11 {
+            tab.down();
+        }
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        term.draw(|f| tab.draw(f, f.area(), true))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = term.backend().buffer();
+        let text: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(text.iter().any(|l| l.contains("▌ #12")), "{text:#?}");
+        for (_, l) in tab.lines(true, 56) {
+            assert!(l.width() <= 56, "{l}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_issue_names_its_repository_apart() {
+        let mut tab = Issues::default();
+        tab.take(vec![(Some("api service".into()), Ok(fixture()))]);
+        assert_eq!(tab.enter(), Some(cook(Some("api service"), "#3")));
     }
 }

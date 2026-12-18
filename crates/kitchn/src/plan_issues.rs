@@ -73,6 +73,9 @@ pub struct Record {
     /// The tracking issue's page, once created.
     #[serde(default)]
     pub tracking: Option<String>,
+    /// Sub-issue or blocked-by links the code host refused (GitHub).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<String>,
 }
 
 /// A plan's issue list, checked: at least one issue, keys and titles not
@@ -90,6 +93,13 @@ pub fn parse_issues(text: &str) -> Result<Vec<Planned>> {
     for item in &items {
         if item.key.trim().is_empty() || item.title.trim().is_empty() {
             bail!("every issue needs a key and a title");
+        }
+        // The palette reads `key<TAB>title` lines and sends keys back comma separated.
+        if item.key.contains([',', '\t', '\n', '\r', ' ']) {
+            bail!("key {:?} has a comma, a space or a line break", item.key);
+        }
+        if item.title.contains(['\t', '\n', '\r']) {
+            bail!("the title of {} has a tab or a line break", item.key);
         }
         if let Some(d) = item.depends_on.iter().find(|d| !seen.contains(d.as_str())) {
             bail!(
@@ -227,7 +237,14 @@ pub fn outcome(record: &Record) -> String {
         .tracking
         .as_ref()
         .map_or_else(String::new, |t| format!("- Tracking: {t}\n"));
-    format!("Outcome: approved; issues created by kitchn plan issues.\n\n{issues}{tracking}")
+    let unlinked = if record.unlinked.is_empty() {
+        String::new()
+    } else {
+        format!("- Links not made: {}\n", record.unlinked.join("; "))
+    };
+    format!(
+        "Outcome: approved; issues created by kitchn plan issues.\n\n{issues}{tracking}{unlinked}"
+    )
 }
 
 /// A plan task, its folder, and its plan folder in the worktree.
@@ -413,6 +430,44 @@ fn notify(title: &str, body: &str) {
         .output();
 }
 
+/// Claims the plan's creation run: the record is made only if it is not
+/// there, so two runs (the palette and the gardener) never both create.
+fn reserve(path: &Path, id: &TaskId) -> Result<()> {
+    use std::io::Write as _;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut f) => {
+            let json = serde_json::to_string_pretty(&Record::default())?;
+            f.write_all(format!("{json}\n").as_bytes())
+                .with_context(|| format!("writing {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let done: Record = fs::read_to_string(path)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            let list: Vec<String> = done
+                .issues
+                .iter()
+                .map(|c| format!("#{}", c.number))
+                .collect();
+            bail!(
+                "issues for {id} were already created or are being created ({}); see {}",
+                if list.is_empty() {
+                    "none recorded yet".to_owned()
+                } else {
+                    list.join(" ")
+                },
+                path.display()
+            )
+        }
+        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+}
+
 fn save_record(path: &Path, record: &Record) -> Result<()> {
     let json = serde_json::to_string_pretty(record)?;
     fs::write(path, format!("{json}\n")).with_context(|| format!("writing {}", path.display()))
@@ -421,26 +476,17 @@ fn save_record(path: &Path, record: &Record) -> Result<()> {
 /// Creates the selected issues, then the tracking issue, then (on GitHub)
 /// the sub-issue and blocked-by links.
 fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<()> {
-    let record_path = plan.tdir.join("issues-created.json");
-    if let Ok(text) = fs::read_to_string(&record_path) {
-        let done: Record = serde_json::from_str(&text).unwrap_or_default();
-        let list: Vec<String> = done
-            .issues
-            .iter()
-            .map(|c| format!("#{}", c.number))
-            .collect();
+    if !plan.meta.is_open() {
         bail!(
-            "issues for {} were already created: {}",
-            plan.meta.id,
-            list.join(" ")
+            "{} is released: its plan can no longer create issues",
+            plan.meta.id
         );
     }
     let outcome_path = plan.pdir.join("outcome.md");
-    if outcome_path.exists() {
-        bail!(
-            "the plan already has an outcome: {}",
-            outcome_path.display()
-        );
+    for path in [&outcome_path, &plan.tdir.join("plan/outcome.md")] {
+        if path.exists() {
+            bail!("the plan already has an outcome: {}", path.display());
+        }
     }
     let items = plan.issues()?;
     let picked = select(&items, only)?;
@@ -453,6 +499,8 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
         );
     }
 
+    let record_path = plan.tdir.join("issues-created.json");
+    reserve(&record_path, &plan.meta.id)?;
     let mut record = Record::default();
     for item in picked {
         let body = issue_body(item, &record.issues);
@@ -496,7 +544,8 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
     save_record(&record_path, &record)?;
 
     if let CodeHost::GitHub { slug, .. } = &host {
-        link_github(&host, slug, tracking, &record.issues);
+        record.unlinked = link_github(&host, slug, tracking, &record.issues);
+        save_record(&record_path, &record)?;
         crate::launch::spawn_detached(
             Path::new(&kitchn_exe()),
             &[
@@ -530,15 +579,14 @@ fn github_id(host: &CodeHost, slug: &str, number: u64) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-/// Best effort: makes each issue a sub-issue of the tracking issue and
-/// records "blocked by" between them. The bodies keep "Depends on" either way.
-fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) {
+/// Makes each issue a sub-issue of the tracking issue and records "blocked
+/// by" between them; returns the links the host refused (kept in the record
+/// and the outcome). The bodies keep "Depends on" either way.
+fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) -> Vec<String> {
+    let mut failed = Vec::new();
     for c in created {
         let Some(id) = github_id(host, slug, c.number) else {
-            eprintln!(
-                "kitchn: could not read #{}; its links are skipped",
-                c.number
-            );
+            failed.push(format!("#{} (could not read it)", c.number));
             continue;
         };
         let sub = format!("sub_issue_id={id}");
@@ -553,10 +601,7 @@ fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) {
             ])
             .is_err()
         {
-            eprintln!(
-                "kitchn: could not add #{} as a sub-issue of #{parent}",
-                c.number
-            );
+            failed.push(format!("#{} as a sub-issue of #{parent}", c.number));
         }
         for d in &c.depends_on {
             let Some(dep) = created.iter().find(|x| &x.key == d) else {
@@ -574,13 +619,14 @@ fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) {
                 .is_ok()
             });
             if !linked {
-                eprintln!(
-                    "kitchn: could not mark #{} as blocked by #{}",
-                    c.number, dep.number
-                );
+                failed.push(format!("#{} blocked by #{}", c.number, dep.number));
             }
         }
     }
+    for f in &failed {
+        eprintln!("kitchn: link not made: {f}");
+    }
+    failed
 }
 
 #[cfg(test)]
@@ -637,6 +683,10 @@ mod tests {
                 r#"[{"key": "1", "title": "a", "depends_on": ["1"]}]"#,
                 "not an earlier",
             ),
+            (r#"[{"key": "1,2", "title": "a"}]"#, "a comma"),
+            (r#"[{"key": "1 a", "title": "a"}]"#, "a comma"),
+            (r#"[{"key": "1", "title": "a\nb"}]"#, "line break"),
+            (r#"[{"key": "1", "title": "a\tb"}]"#, "line break"),
         ] {
             let err = parse_issues(text)
                 .err()
@@ -706,6 +756,7 @@ mod tests {
         let record = Record {
             issues: vec![made("1", 41, &[])],
             tracking: Some("https://github.com/acme/app/issues/43".into()),
+            unlinked: Vec::new(),
         };
         let json = serde_json::to_string(&record).unwrap_or_default();
         assert_eq!(
@@ -716,8 +767,42 @@ mod tests {
             outcome(&record),
             "Outcome: approved; issues created by kitchn plan issues.\n\n- #41 item 1\n- Tracking: https://github.com/acme/app/issues/43\n"
         );
+        let unlinked = Record {
+            unlinked: vec!["#41 blocked by #40".into()],
+            ..record.clone()
+        };
+        assert!(outcome(&unlinked).ends_with("- Links not made: #41 blocked by #40\n"));
         let partial: Record = serde_json::from_str(r#"{"issues": []}"#).unwrap_or_default();
         assert_eq!(partial.tracking, None);
+    }
+
+    #[test]
+    fn only_one_run_reserves_the_record() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let path = tmp.path().join("issues-created.json");
+        let id = TaskId::new("app-plan-x").unwrap_or_else(|e| unreachable!("{e}"));
+        reserve(&path, &id).unwrap_or_else(|e| unreachable!("{e}"));
+        let empty = fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<Record>(&empty).ok(),
+            Some(Record::default())
+        );
+        let err = reserve(&path, &id)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("none recorded yet"), "{err}");
+        let one = Record {
+            issues: vec![made("1", 41, &[])],
+            ..Record::default()
+        };
+        save_record(&path, &one).unwrap_or_else(|e| unreachable!("{e}"));
+        let err = reserve(&path, &id)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("(#41)"), "{err}");
+        assert!(reserve(&tmp.path().join("no/such/dir/x.json"), &id).is_err());
     }
 
     #[test]

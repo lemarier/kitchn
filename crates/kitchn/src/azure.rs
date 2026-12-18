@@ -260,12 +260,13 @@ fn text(v: &serde_json::Value, key: &str) -> String {
         .to_owned()
 }
 
-/// Plain text as work item HTML: escaped, its line breaks kept.
+/// Plain text as work item HTML: escaped, each line break a `<br>` that
+/// keeps its newline, so "Depends on" lines read back on their own line.
 fn html_text(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-        .replace('\n', "<br>")
+        .replace('\n', "<br>\n")
 }
 
 /// A work item's JSON as an [`Issue`].
@@ -519,8 +520,11 @@ mod tests {
     fn issue_text_becomes_escaped_work_item_html() {
         assert_eq!(
             html_text("Scope:\n- a <b> & c\n"),
-            "Scope:<br>- a &lt;b&gt; &amp; c<br>"
+            "Scope:<br>\n- a &lt;b&gt; &amp; c<br>\n"
         );
+        // What a cook reads back still names the dependency.
+        let stored = html_text("Scope: page.\n\nDepends on: #41, #40\n");
+        assert_eq!(crate::repo::deps_in_body(&stored), [41, 40]);
         assert_eq!(html_text(""), "");
     }
 

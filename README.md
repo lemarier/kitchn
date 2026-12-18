@@ -230,7 +230,7 @@ kitchn souschef tell 'text'   # type a line into this project's sous-chef
 kitchn config            # show or edit your settings
 kitchn context           # draft a project overview for every brief
 kitchn context show      # the accepted one and the draft, as a diff
-kitchn context accept    # or: kitchn context reject --why '...'
+kitchn context accept <task>@<hash>   # or: kitchn context reject <task>@<hash> --why '...'
 ```
 
 `kitchn --help` lists every command.

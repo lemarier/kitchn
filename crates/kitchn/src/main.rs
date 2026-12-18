@@ -117,22 +117,14 @@ enum Command {
     /// with proof nothing in them would be lost (the work is pushed, or on
     /// another branch without origin). HEAD is pinned at
     /// refs/kitchn/kept/<task>-<time> first. `--restore <task>` brings a
-    /// trashed worktree back.
+    /// trashed worktree back. Nothing here deletes a checkout or a pin.
     Dishwash {
         /// Do it; without this, only show what would be kept or released.
         #[arg(long)]
         confirm: bool,
-        /// Delete trashed worktrees instead (`git worktree remove`); a pin
-        /// goes only when its commit is on origin or another branch.
-        #[arg(long, conflicts_with = "ids")]
-        empty_trash: bool,
-        /// With --empty-trash: only worktrees trashed more than this many
-        /// days ago.
-        #[arg(long, requires = "empty_trash", value_name = "DAYS")]
-        older_than: Option<u64>,
         /// Move this task's latest trashed worktree back and open the task
         /// again (protected), so `kitchn reopen` works.
-        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "empty_trash", "confirm"])]
+        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "confirm"])]
         restore: Option<String>,
         /// The tasks (default: every open one).
         ids: Vec<String>,
@@ -514,12 +506,6 @@ fn run(cli: Cli) -> Result<()> {
             restore: Some(task),
             ..
         } => dishwash::restore(&task),
-        Command::Dishwash {
-            confirm,
-            empty_trash: true,
-            older_than,
-            ..
-        } => dishwash::empty_trash(confirm, older_than.unwrap_or(dishwash::TRASH_DAYS)),
         Command::Dishwash { confirm, ids, .. } => dishwash::run(confirm, &ids),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }

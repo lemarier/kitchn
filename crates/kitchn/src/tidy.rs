@@ -299,6 +299,8 @@ fn reopened(mut meta: TaskMeta, window: String, block: kitchn_core::BlockId) -> 
     meta.window = Some(window);
     meta.block = Some(block);
     meta.extra.remove("closed_at");
+    // A release-only proof: an open task's checkout moves on.
+    meta.extra.remove(crate::dishwash::CHECKOUT);
     meta.done = None;
     meta
 }
@@ -589,10 +591,18 @@ mod tests {
         });
         m.extra
             .insert("closed_at".into(), "2026-12-18T00:00:01Z".into());
+        m.extra.insert(
+            crate::dishwash::CHECKOUT.into(),
+            serde_json::json!({"gitDir": "/x", "branch": null, "head": "0"}),
+        );
         let block = kitchn_core::BlockId::new("block:7").unwrap_or_else(|e| unreachable!("{e}"));
         let back = reopened(m, "window:7".into(), block.clone());
         assert!(back.done.is_none());
         assert!(back.extra_str("closed_at").is_none());
+        assert!(
+            !back.extra.contains_key(crate::dishwash::CHECKOUT),
+            "the release-only checkout proof goes"
+        );
         assert_eq!(back.block, Some(block));
         assert_eq!(back.window.as_deref(), Some("window:7"));
         // A worker in that pane reporting `working` is working, not done.

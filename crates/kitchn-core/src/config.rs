@@ -43,6 +43,9 @@ pub struct Config {
     /// is asked for a status; still quiet after as long again, its sous-chef
     /// is told. 0: never.
     pub quiet_minutes: u32,
+    /// Each project memory file's size cap, in bytes: over it, accepting an
+    /// entry is refused and briefs include only this much.
+    pub memory_max_bytes: u64,
     /// The GitHub account (`gh auth status`) kitchn and its agents use;
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,6 +298,7 @@ impl Default for Config {
             test_threads: 0,
             process_alert_minutes: 30,
             quiet_minutes: 30,
+            memory_max_bytes: 4096,
             gh_user: None,
             skills: Vec::new(),
             projects: BTreeMap::new(),
@@ -409,6 +413,11 @@ impl Config {
             {
                 return Err(Error::Invalid(format!("{m:?} is not a model name")));
             }
+        }
+        if self.memory_max_bytes == 0 {
+            return Err(Error::Invalid(
+                "memoryMaxBytes is 0: project memory needs room (default 4096)".into(),
+            ));
         }
         let users = self
             .gh_user

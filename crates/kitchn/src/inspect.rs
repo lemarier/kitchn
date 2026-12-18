@@ -216,6 +216,7 @@ fn render_brief(home: &Home, subject: &TaskMeta, wt: &Path, artifact: String) ->
                 .collect(),
             artifact,
         },
+        &crate::memory::for_brief(home, &subject.root, kitchn_core::MemoryFile::Inspector),
     )?;
     Ok(brief)
 }

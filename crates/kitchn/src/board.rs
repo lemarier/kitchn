@@ -39,7 +39,8 @@ fn on_board(project: Option<&str>, m: &TaskMeta) -> bool {
     project.is_none_or(|p| project_of(m) == p)
 }
 
-/// The projects kitchn knows: open tasks' checkouts and sous-chefs.
+/// The projects kitchn knows: open tasks' checkouts, sous-chefs, and
+/// projects that so far have only memory.
 fn known_projects(home: &Home) -> Vec<String> {
     let mut names: Vec<String> = home
         .open_tasks()
@@ -48,6 +49,13 @@ fn known_projects(home: &Home) -> Vec<String> {
     if let Ok(dirs) = fs::read_dir(home.root().join("sous")) {
         names.extend(
             dirs.filter_map(std::result::Result::ok)
+                .filter_map(|d| d.file_name().to_str().map(str::to_owned)),
+        );
+    }
+    if let Ok(dirs) = fs::read_dir(home.root().join("projects")) {
+        names.extend(
+            dirs.filter_map(std::result::Result::ok)
+                .filter(|d| d.path().join("memory").is_dir())
                 .filter_map(|d| d.file_name().to_str().map(str::to_owned)),
         );
     }
@@ -446,6 +454,7 @@ enum View {
     Tasks,
     Issues,
     Questions,
+    Memory,
     Setup,
 }
 
@@ -454,7 +463,8 @@ impl View {
         match self {
             Self::Tasks => Self::Issues,
             Self::Issues => Self::Questions,
-            Self::Questions => Self::Setup,
+            Self::Questions => Self::Memory,
+            Self::Memory => Self::Setup,
             Self::Setup => Self::Tasks,
         }
     }
@@ -464,7 +474,8 @@ impl View {
             Self::Tasks => Self::Setup,
             Self::Issues => Self::Tasks,
             Self::Questions => Self::Issues,
-            Self::Setup => Self::Questions,
+            Self::Memory => Self::Questions,
+            Self::Setup => Self::Memory,
         }
     }
 }
@@ -565,6 +576,8 @@ struct App {
     cook_rx: Option<mpsc::Receiver<String>>,
     /// The Issues tab: `kitchn next`'s list for this project.
     issues: crate::board_issues::Issues,
+    /// The Memory tab: this project's memory files and proposals.
+    memory: crate::board_memory::MemoryTab,
 
     /// The Setup tab's form, and the one being made (it asks gh for the
     /// accounts, which takes a moment, so it is made off the UI thread).
@@ -614,6 +627,7 @@ impl App {
         let blank = Self::blank(project.as_deref());
         Self {
             workspace,
+            memory: crate::board_memory::MemoryTab::new(project.as_deref()),
             // Ready before the Setup tab is first shown.
             setup_rx: Some(load_setup(project)),
             ..blank
@@ -638,6 +652,7 @@ impl App {
             new_cook: None,
             cook_rx: None,
             issues: crate::board_issues::Issues::default(),
+            memory: crate::board_memory::MemoryTab::default(),
             setup: None,
             setup_rx: None,
             detail: None,
@@ -688,6 +703,7 @@ impl App {
                     );
                 }
             }
+            View::Memory => self.memory.draw(frame, body),
             View::Setup => {
                 if let Some(form) = &self.setup {
                     form.draw_in(frame, body);
@@ -750,6 +766,14 @@ impl App {
             Span::from(" Setup ").dim()
         };
         let tasks_tab = tab("Tasks", snap.tasks.len(), self.view == View::Tasks);
+        let mut memory_tab = tab("Memory", self.memory.pending(), self.view == View::Memory);
+        if self.view != View::Memory {
+            if self.memory.over_cap() {
+                memory_tab = memory_tab.red().bold();
+            } else if self.memory.pending() > 0 {
+                memory_tab = memory_tab.magenta().bold();
+            }
+        }
         // Ready issues, once read.
         let issues_tab = match self.issues.ready() {
             Some(n) => tab("Issues", n, self.view == View::Issues),
@@ -763,6 +787,7 @@ impl App {
             (&tasks_tab, View::Tasks),
             (&issues_tab, View::Issues),
             (&q_tab, View::Questions),
+            (&memory_tab, View::Memory),
             (&setup_tab, View::Setup),
         ] {
             let w = u16::try_from(span.width()).unwrap_or(0);
@@ -777,6 +802,8 @@ impl App {
             issues_tab,
             Span::from(" "),
             q_tab,
+            Span::from(" "),
+            memory_tab,
             Span::from(" "),
             setup_tab,
         ]);
@@ -877,6 +904,7 @@ impl App {
                     terminal,
                 }
             }
+            View::Memory => self.memory.mode(),
             View::Setup => Mode::Setup {
                 ready: self.setup.is_some(),
             },
@@ -1036,7 +1064,7 @@ impl App {
                 .get(self.table.selected()?)?
                 .block
                 .clone(),
-            View::Issues | View::Setup => None,
+            View::Issues | View::Memory | View::Setup => None,
             View::Questions => {
                 let task = &self.selected_question()?.task;
                 snap.tasks.iter().find(|r| r.id == *task)?.block.clone()
@@ -1164,17 +1192,16 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             app.setup_key(key);
             continue;
         }
-        if app.view == View::Issues {
-            if app.issues_key(key.code) {
-                return Ok(());
-            }
-            continue;
-        }
-        if app.view == View::Questions {
-            if app.questions_key(key, &refresh_tx) {
-                return Ok(());
-            }
-            continue;
+        let quit = match app.view {
+            View::Issues => Some(app.issues_key(key.code)),
+            View::Questions => Some(app.questions_key(key, &refresh_tx)),
+            View::Memory => Some(app.memory_key(key.code, terminal)),
+            View::Tasks | View::Setup => None,
+        };
+        match quit {
+            Some(true) => return Ok(()),
+            Some(false) => continue,
+            None => {}
         }
         if app.searching {
             app.search_key(key.code);
@@ -1347,6 +1374,7 @@ impl App {
         self.inbox
             .clamp(self.inbox.shown(&snap.questions, &snap.answered).len());
         self.snap = Some(snap);
+        self.memory.reload();
         self.at = Some(Instant::now());
         if self.message == REFRESHING {
             self.message.clear();
@@ -1578,6 +1606,20 @@ impl App {
         }
     }
 
+    /// A key on the Memory tab; true to quit the board.
+    fn memory_key(&mut self, code: KeyCode, terminal: &mut DefaultTerminal) -> bool {
+        use crate::board_memory::Action;
+        match self.memory.key(code) {
+            Action::None => {}
+            Action::Quit => return true,
+            Action::Say(said) => self.message = said,
+            Action::Edit(file) => {
+                self.message = self.memory.edit(file, |path| edit_file(terminal, path));
+            }
+        }
+        false
+    }
+
     /// A key on the Questions tab; true to quit the board.
     fn questions_key(&mut self, key: event::KeyEvent, refresh: &mpsc::Sender<()>) -> bool {
         let questions = self
@@ -1632,6 +1674,28 @@ fn send_answer(task: &str, n: u32, text: &str) -> String {
         Ok(out) if out.status.success() => format!("answered {task}; its sous-chef was told"),
         Ok(out) => format!("not sent: {}", String::from_utf8_lossy(&out.stderr).trim()),
         Err(e) => format!("not sent: {e}"),
+    }
+}
+
+/// Opens `path` in `$EDITOR` (else vi), handing it the terminal; an error
+/// says why the editor did not finish.
+fn edit_file(terminal: &mut DefaultTerminal, path: &Path) -> std::result::Result<(), String> {
+    use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+    let editor = std::env::var("EDITOR")
+        .ok()
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| "vi".into());
+    let mut words = editor.split_whitespace();
+    let program = words.next().unwrap_or("vi");
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    let status = Command::new(program).args(words).arg(path).status();
+    *terminal = ratatui::init();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{program} ended with {s}")),
+        Err(e) => Err(format!("could not run {program}: {e}")),
     }
 }
 
@@ -1987,8 +2051,12 @@ mod tests {
     fn tabs_cycle_both_ways() {
         assert_eq!(View::Tasks.next(), View::Issues);
         assert_eq!(View::Issues.next(), View::Questions);
-        assert_eq!(View::Tasks.next().next().next().next(), View::Tasks);
+        assert_eq!(View::Questions.next(), View::Memory);
+        assert_eq!(View::Memory.next(), View::Setup);
+        assert_eq!(View::Tasks.next().next().next().next().next(), View::Tasks);
         assert_eq!(View::Tasks.previous(), View::Setup);
+        assert_eq!(View::Setup.previous(), View::Memory);
+        assert_eq!(View::Memory.previous(), View::Questions);
         assert_eq!(View::Questions.previous(), View::Issues);
         assert_eq!(Filter::All.next(), Filter::Cooking);
     }
@@ -2015,6 +2083,48 @@ mod tests {
         let mut app = App::blank(project);
         app.take(Snapshot::default());
         app
+    }
+
+    #[test]
+    fn the_memory_tab_shows_files_and_proposals_with_its_keys() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let memory = kitchn_core::Memory::new(&Home::new(tmp.path()), "eu", 4096)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        memory
+            .append(
+                kitchn_core::MemoryFile::All,
+                "- 2026-12-18 (owner): use just",
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        memory
+            .propose(
+                "eu-i3",
+                "cook",
+                kitchn_core::MemoryFile::Cook,
+                &kitchn_core::Fact::new("ci is slow").unwrap_or_else(|e| unreachable!("{e}")),
+                "2026-12-18T10:00:00Z",
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut app = board(Some("eu"));
+        app.memory = crate::board_memory::MemoryTab::over(memory);
+        let tasks = screen(&mut app, 120).join("\n");
+        assert!(tasks.contains(" Memory (1) "), "{tasks}");
+        app.switch(View::Memory);
+        let text = screen(&mut app, 120);
+        let all = text.join("\n");
+        for want in [
+            "all.md  31 / 4096 bytes",
+            "  - 2026-12-18 (owner): use just",
+            "Proposals (1)",
+            "eu-i3 → cook.md: ci is slow",
+            "  20261218-100000-",
+        ] {
+            assert!(all.contains(want), "missing {want:?}:\n{all}");
+        }
+        assert_eq!(
+            text.last().map(String::as_str),
+            Some("e edit file · ↑↓ select · r refresh · ⇥ views · q quit")
+        );
     }
 
     #[test]
@@ -2270,5 +2380,12 @@ mod tests {
         assert!(known_projects(&home).is_empty());
         fs::create_dir_all(tmp.path().join("sous/eu-fstp")).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(known_projects(&home), ["eu-fstp"]);
+        // A project the owner only remembered facts for so far.
+        fs::create_dir_all(tmp.path().join("projects/kitchen/memory"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // A project folder without memory is not one.
+        fs::create_dir_all(tmp.path().join("projects/stray"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(known_projects(&home), ["eu-fstp", "kitchen"]);
     }
 }

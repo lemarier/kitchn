@@ -8,7 +8,7 @@
 ## Your role
 
 {{ role_card }}
-{% include "parts/standards.md" %}
+{% include "parts/standards.md" %}{% include "parts/memory.md" %}
 ## Authority
 
 - Do not edit code, commit, push, or open or comment on pull requests.

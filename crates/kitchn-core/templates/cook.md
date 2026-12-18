@@ -14,7 +14,7 @@ the lower layer needs a change, stop and say so; do not fix it on your branch.
 {% endif %}## Your role
 
 {{ role_card }}
-{% include "parts/standards.md" %}
+{% include "parts/standards.md" %}{% include "parts/memory.md" %}
 {% include "parts/host.md" %}
 ## Authority
 
@@ -53,6 +53,11 @@ run `{{ kitchn }} ping "<one line: what is done>" --next "<what you do next>"`. 
 your activity feed, which the sous-chef and {{ owner }} read instead of this
 terminal, with your current commit as a checkpoint. When kitchn asks for a
 status, answer with a ping and carry on.
+
+When you learn something about this project that later work would need (a
+command, a trap, a convention), propose it for the project's memory:
+`{{ kitchn }} remember "<one line>"` (add `--role cook` when only cooks need
+it). The sous-chef decides whether it is kept.
 
 ## Commits
 

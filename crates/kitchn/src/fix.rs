@@ -341,9 +341,9 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             task_id: id.to_string(),
             kitchn: kitchn_exe(),
             report_name: COOK_REPORT.into(),
-            original: demote_headings(
+            original: demote_headings(&kitchn_core::without_memory(
                 &fs::read_to_string(tdir.join("brief.md")).unwrap_or_default(),
-            ),
+            )),
             previous: fs::read_to_string(&previous_path).unwrap_or_default(),
             findings: findings.clone(),
             pr,
@@ -351,6 +351,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             note: note.trim().to_owned(),
             inspect_by_hand: args.again || inspects_by_hand(&meta),
         },
+        &crate::memory::for_brief(&home, &meta.root, kitchn_core::MemoryFile::Cook),
     )?;
     let brief_path = tdir.join(format!("fix-round{round}.md"));
     fs::write(&brief_path, &brief).context("writing the fix brief")?;

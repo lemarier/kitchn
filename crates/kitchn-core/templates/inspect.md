@@ -6,7 +6,7 @@
 ## Your role
 
 {{ role_card }}
-{% include "parts/standards.md" %}
+{% include "parts/standards.md" %}{% include "parts/memory.md" %}
 ## Rules
 
 {% include "parts/read-only.md" %}{% if subject_role == "gardener" %}- This is a plan. Check it against the code in this checkout: the files, types and functions it names exist and behave as it assumes; every issue has testable acceptance criteria and fits one pull request; dependencies and order are right; nothing needed is missing; the decisions it asks for are real ones.

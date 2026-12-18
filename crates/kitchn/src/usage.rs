@@ -29,12 +29,24 @@ const SEVEN_DAYS: u32 = 10_080;
 const STALE_SECS: u64 = 15 * 60;
 /// An unchanged reading is saved again only after this, to keep its age true.
 const RESAVE_SECS: u64 = 60;
-/// How much of a Codex session log's end is read for its last limits.
-const CODEX_TAIL: u64 = 512 * 1024;
+/// How much of a Codex session log's end is read first for its last
+/// limits, then at most, when a long turn pushed them further back.
+const CODEX_TAILS: [u64; 2] = [512 * 1024, 8 * 1024 * 1024];
 /// How many of the newest Codex session logs are tried.
 const CODEX_FILES: usize = 5;
-/// The longest the user's own status-line command may run.
+/// How many of the latest Codex day folders are searched: a session resumed
+/// days later keeps writing to the log of the day it began.
+const CODEX_DAYS: usize = 7;
+/// The longest the user's own status-line command may take, input and
+/// output included.
 const USER_LINE_LIMIT: Duration = Duration::from_secs(5);
+/// How long the user's line may keep its output open once its command ends
+/// (a background child that inherited it).
+const USER_LINE_GRACE: Duration = Duration::from_millis(200);
+/// The most of the user's line kept.
+const USER_LINE_MAX: usize = 64 * 1024;
+/// The longest a save waits for another one to finish.
+const SAVE_WAIT: Duration = Duration::from_secs(1);
 /// Set while the user's own status line runs, so a loop ends there.
 const NESTED: &str = "KR_STATUSLINE";
 
@@ -70,11 +82,27 @@ pub struct Window {
     pub resets_at: Option<u64>,
     /// When this was read, in seconds since 1970.
     pub at: u64,
+    /// Claude's weekly limit with overage included, kept apart from the plain
+    /// weekly one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overage: bool,
 }
 
 impl Window {
-    /// "5h", "wk", "2d", "90m".
+    /// Whether `other` is a reading of the same limit.
+    fn same_limit(&self, other: &Self) -> bool {
+        self.minutes == other.minutes && self.overage == other.overage
+    }
+
+    /// "5h", "wk", "2d", "90m"; "wk+overage" for the overage limit.
     fn label(&self) -> String {
+        if self.overage {
+            return format!("{}+overage", self.length());
+        }
+        self.length()
+    }
+
+    fn length(&self) -> String {
         match self.minutes {
             FIVE_HOURS => "5h".into(),
             SEVEN_DAYS => "wk".into(),
@@ -104,7 +132,7 @@ impl Reading {
     /// none is left.
     fn current(provider: Provider, mut windows: Vec<Window>, now: u64) -> Option<Self> {
         windows.retain(|w| !w.expired(now));
-        windows.sort_by_key(|w| w.minutes);
+        windows.sort_by_key(|w| (w.minutes, w.overage));
         (!windows.is_empty()).then_some(Self { provider, windows })
     }
 
@@ -135,22 +163,18 @@ fn now_secs() -> u64 {
 struct StatusPayload {
     #[serde(default)]
     rate_limits: Option<ClaudeLimits>,
-    #[serde(default)]
-    workspace: Option<Workspace>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct Workspace {
-    #[serde(default)]
-    project_dir: Option<PathBuf>,
-}
-
+/// The limits kitchn shows; others (per-model weeks, a gateway's spend
+/// limit) are left out.
 #[derive(Debug, Default, Deserialize)]
 struct ClaudeLimits {
     #[serde(default)]
     five_hour: Option<ClaudeWindow>,
     #[serde(default)]
     seven_day: Option<ClaudeWindow>,
+    #[serde(default)]
+    seven_day_overage_included: Option<ClaudeWindow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,17 +186,22 @@ struct ClaudeWindow {
 
 impl ClaudeLimits {
     fn windows(&self, at: u64) -> Vec<Window> {
-        [(FIVE_HOURS, &self.five_hour), (SEVEN_DAYS, &self.seven_day)]
-            .into_iter()
-            .filter_map(|(minutes, w)| {
-                w.as_ref().map(|w| Window {
-                    minutes,
-                    used_percent: w.used_percentage,
-                    resets_at: w.resets_at,
-                    at,
-                })
+        [
+            (FIVE_HOURS, false, &self.five_hour),
+            (SEVEN_DAYS, false, &self.seven_day),
+            (SEVEN_DAYS, true, &self.seven_day_overage_included),
+        ]
+        .into_iter()
+        .filter_map(|(minutes, overage, w)| {
+            w.as_ref().map(|w| Window {
+                minutes,
+                used_percent: w.used_percentage,
+                resets_at: w.resets_at,
+                at,
+                overage,
             })
-            .collect()
+        })
+        .collect()
     }
 }
 
@@ -207,6 +236,8 @@ struct UnifiedWindows {
     five_hour: Option<Unified>,
     #[serde(default)]
     seven_day: Option<Unified>,
+    #[serde(default)]
+    seven_day_overage_included: Option<Unified>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,17 +257,22 @@ fn claude_stream_windows(line: &str, at: u64) -> Vec<Window> {
         return Vec::new();
     };
     let u = rate_limit_info.unified_windows;
-    [(FIVE_HOURS, u.five_hour), (SEVEN_DAYS, u.seven_day)]
-        .into_iter()
-        .filter_map(|(minutes, w)| {
-            w.map(|w| Window {
-                minutes,
-                used_percent: w.utilization * 100.0,
-                resets_at: w.resets_at,
-                at,
-            })
+    [
+        (FIVE_HOURS, false, u.five_hour),
+        (SEVEN_DAYS, false, u.seven_day),
+        (SEVEN_DAYS, true, u.seven_day_overage_included),
+    ]
+    .into_iter()
+    .filter_map(|(minutes, overage, w)| {
+        w.map(|w| Window {
+            minutes,
+            used_percent: w.utilization * 100.0,
+            resets_at: w.resets_at,
+            at,
+            overage,
         })
-        .collect()
+    })
+    .collect()
 }
 
 /// `usage/claude.json`.
@@ -258,41 +294,73 @@ fn read_claude_file(path: &Path) -> Vec<Window> {
         .unwrap_or_default()
 }
 
-/// The saved windows with `new` in place of those of the same length;
-/// `None` when nothing changed and the saved reading is recent.
-fn merged(old: &[Window], new: &[Window], now: u64) -> Option<Vec<Window>> {
-    let same = new.iter().all(|n| {
-        old.iter().any(|o| {
-            o.minutes == n.minutes
-                && o.used_percent.total_cmp(&n.used_percent).is_eq()
-                && o.resets_at == n.resets_at
-                && now.saturating_sub(o.at) < RESAVE_SECS
-        })
-    });
-    if same {
-        return None;
+/// The saved windows with each of `new` in place of the same limit's,
+/// unless the saved one was read later; `None` when nothing changed but a
+/// recent reading's time.
+fn merged(old: &[Window], new: &[Window]) -> Option<Vec<Window>> {
+    let mut out = old.to_vec();
+    let mut changed = false;
+    for n in new {
+        match out.iter_mut().find(|o| o.same_limit(n)) {
+            None => {
+                out.push(*n);
+                changed = true;
+            }
+            // A slower status line with an older reading.
+            Some(o) if n.at < o.at => {}
+            Some(o) => {
+                let same =
+                    o.used_percent.total_cmp(&n.used_percent).is_eq() && o.resets_at == n.resets_at;
+                if !same || n.at.saturating_sub(o.at) >= RESAVE_SECS {
+                    *o = *n;
+                    changed = true;
+                }
+            }
+        }
     }
-    let mut out: Vec<Window> = old
-        .iter()
-        .filter(|o| !new.iter().any(|n| n.minutes == o.minutes))
-        .copied()
-        .collect();
-    out.extend_from_slice(new);
-    out.sort_by_key(|w| w.minutes);
-    Some(out)
+    out.sort_by_key(|w| (w.minutes, w.overage));
+    changed.then_some(out)
+}
+
+/// Holds `usage/claude.lock` while it lives, so concurrent saves (one per
+/// Claude session) merge in turn instead of losing each other's windows.
+struct SaveLock(File);
+
+impl SaveLock {
+    /// Waits for the lock up to [`SAVE_WAIT`]; `None` when it stays taken.
+    fn take(dir: &Path) -> Option<Self> {
+        let file = File::create(dir.join("claude.lock")).ok()?;
+        let began = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < SAVE_WAIT => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Saves Claude's windows (nothing when `new` is empty), replacing the file
 /// whole so a reader never sees half of it.
-fn save_claude(path: &Path, new: &[Window], now: u64) -> Result<()> {
+fn save_claude(path: &Path, new: &[Window]) -> Result<()> {
     if new.is_empty() {
         return Ok(());
     }
-    let Some(windows) = merged(&read_claude_file(path), new, now) else {
-        return Ok(());
-    };
     let dir = path.parent().context("usage file has no folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let _lock = SaveLock::take(dir).context("another save holds the usage lock")?;
+    let Some(windows) = merged(&read_claude_file(path), new) else {
+        return Ok(());
+    };
     let tmp = dir.join(format!(".claude.json.{}.tmp", std::process::id()));
     let text = serde_json::to_string(&ClaudeFile { windows })?;
     let written = File::create(&tmp)
@@ -309,14 +377,15 @@ fn save_claude(path: &Path, new: &[Window], now: u64) -> Result<()> {
 pub fn note_claude_stream(home: &Home, line: &str) {
     let now = now_secs();
     let windows = claude_stream_windows(line, now);
-    let _ = save_claude(&claude_path(home), &windows, now);
+    let _ = save_claude(&claude_path(home), &windows);
 }
 
 // ------------------------------------------------------ the status line
 
-/// The status line the user set for Claude Code in `project` (the most
-/// local setting wins), with the folder holding Claude's own settings.
-fn user_status_command(project: Option<&Path>, claude_dir: &Path) -> Option<String> {
+/// The status line the user set in their own Claude Code settings (in
+/// `claude_dir`). A project's own status line is not run: Claude runs a
+/// project's commands only in folders the user trusted.
+fn user_status_command(claude_dir: &Path) -> Option<String> {
     #[derive(Deserialize)]
     struct Settings {
         #[serde(default, rename = "statusLine")]
@@ -327,26 +396,12 @@ fn user_status_command(project: Option<&Path>, claude_dir: &Path) -> Option<Stri
         #[serde(default)]
         command: Option<String>,
     }
-    let project_files = project
-        .into_iter()
-        .flat_map(|p| {
-            [
-                p.join(".claude/settings.local.json"),
-                p.join(".claude/settings.json"),
-            ]
-        })
-        .collect::<Vec<_>>();
-    project_files
-        .into_iter()
-        .chain(std::iter::once(claude_dir.join("settings.json")))
-        .find_map(|f| {
-            let text = fs::read_to_string(f).ok()?;
-            serde_json::from_str::<Settings>(&text)
-                .ok()?
-                .status_line?
-                .command
-                .filter(|c| !c.trim().is_empty())
-        })
+    let text = fs::read_to_string(claude_dir.join("settings.json")).ok()?;
+    serde_json::from_str::<Settings>(&text)
+        .ok()?
+        .status_line?
+        .command
+        .filter(|c| !c.trim().is_empty())
 }
 
 /// Claude Code's settings folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -362,8 +417,11 @@ fn claude_dir() -> Option<PathBuf> {
 }
 
 /// Runs the user's status-line `command` with `payload` on its input and
-/// returns what it prints; nothing when it fails or takes too long.
-fn run_user_line(command: &str, payload: &[u8]) -> Vec<u8> {
+/// returns what it prints, all within `limit`: nothing when it fails to
+/// start or is still running then. Its input and output move on their own
+/// threads, so a command that reads nothing, never ends, or leaves a child
+/// holding its output cannot hold the line past the limit.
+fn run_user_line(command: &str, payload: &[u8], limit: Duration) -> Vec<u8> {
     let Ok(mut child) = Command::new("/bin/sh")
         .args(["-c", command])
         .env(NESTED, "1")
@@ -374,56 +432,63 @@ fn run_user_line(command: &str, payload: &[u8]) -> Vec<u8> {
     else {
         return Vec::new();
     };
+    let deadline = Instant::now() + limit;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload);
+        let payload = payload.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        });
     }
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Vec::new();
-    };
-    // Read on a thread so a command that never ends cannot hold the line.
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
-    let began = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if began.elapsed() < USER_LINE_LIMIT => {
-                std::thread::sleep(Duration::from_millis(10));
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut buf) {
+                let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+                    break;
+                };
+                if tx.send(chunk.to_vec()).is_err() {
+                    break;
+                }
             }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Vec::new();
+        });
+    }
+    let mut out = Vec::new();
+    let mut ended: Option<Instant> = None;
+    loop {
+        if ended.is_none() && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            ended = Some(Instant::now());
+        }
+        let until = ended.map_or(deadline, |e| (e + USER_LINE_GRACE).min(deadline));
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(10))) {
+            Ok(chunk) => {
+                let room = USER_LINE_MAX.saturating_sub(out.len());
+                out.extend(chunk.into_iter().take(room));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // Output closed: the line is whole once the command ends too.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if ended.is_some() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(10)));
             }
         }
     }
-    reader.join().unwrap_or_default()
-}
-
-/// What `kitchn statusline` prints for `payload`: the user's own line, or
-/// nothing; and the windows it saves.
-fn status_line(payload: &[u8], claude_dir: Option<&Path>, now: u64) -> (Vec<Window>, Vec<u8>) {
-    let text = String::from_utf8_lossy(payload);
-    let windows = claude_payload_windows(&text, now);
-    let project = serde_json::from_str::<StatusPayload>(&text)
-        .ok()
-        .and_then(|p| p.workspace)
-        .and_then(|w| w.project_dir)
-        .or_else(|| std::env::current_dir().ok());
-    let out = claude_dir
-        .and_then(|d| user_status_command(project.as_deref(), d))
-        .map(|c| run_user_line(&c, payload))
-        .unwrap_or_default();
-    (windows, out)
+    if ended.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    }
+    out
 }
 
 /// `kitchn statusline`: Claude Code's status line in kitchn's sessions.
-/// Saves the payload's rate limits and prints the user's own status line.
+/// Saves the payload's rate limits, then prints the user's own status line.
 /// It never fails: a status line that errors would only blank the user's.
 pub fn run_status_line() {
     if std::env::var_os(NESTED).is_some() {
@@ -434,11 +499,14 @@ pub fn run_status_line() {
         .lock()
         .take(4 * 1024 * 1024)
         .read_to_end(&mut payload);
-    let now = now_secs();
-    let (windows, out) = status_line(&payload, claude_dir().as_deref(), now);
+    let windows = claude_payload_windows(&String::from_utf8_lossy(&payload), now_secs());
     if let Ok(home) = Home::from_env() {
-        let _ = save_claude(&claude_path(&home), &windows, now);
+        let _ = save_claude(&claude_path(&home), &windows);
     }
+    let out = claude_dir()
+        .and_then(|d| user_status_command(&d))
+        .map(|c| run_user_line(&c, &payload, USER_LINE_LIMIT))
+        .unwrap_or_default();
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out);
     let _ = stdout.flush();
@@ -518,6 +586,7 @@ fn codex_windows(log: &str, fallback_at: u64) -> Vec<Window> {
                     used_percent: w.used_percent,
                     resets_at: w.resets_at,
                     at,
+                    overage: false,
                 })
                 .collect();
             (!windows.is_empty()).then_some(windows)
@@ -554,13 +623,13 @@ fn subdirs_desc(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The newest Codex session logs under `sessions` (`YYYY/MM/DD/*.jsonl`):
-/// those of the two latest days, newest change first, with their times.
+/// those of the latest days, newest change first, with their times.
 fn newest_rollouts(sessions: &Path) -> Vec<(PathBuf, u64)> {
     let days: Vec<PathBuf> = subdirs_desc(sessions)
         .iter()
         .flat_map(|y| subdirs_desc(y))
         .flat_map(|m| subdirs_desc(&m))
-        .take(2)
+        .take(CODEX_DAYS)
         .collect();
     let mut files: Vec<(PathBuf, u64)> = days
         .iter()
@@ -583,9 +652,18 @@ fn read_codex(sessions: &Path) -> Vec<Window> {
     newest_rollouts(sessions)
         .into_iter()
         .map(|(path, at)| {
-            tail(&path, CODEX_TAIL)
-                .map(|t| codex_windows(&t, at))
-                .unwrap_or_default()
+            let len = fs::metadata(&path).map_or(0, |m| m.len());
+            // The usual end first; further back only when the file is longer.
+            let mut found = Vec::new();
+            for max in CODEX_TAILS {
+                found = tail(&path, max)
+                    .map(|t| codex_windows(&t, at))
+                    .unwrap_or_default();
+                if !found.is_empty() || max >= len {
+                    break;
+                }
+            }
+            found
         })
         .find(|w| !w.is_empty())
         .unwrap_or_default()
@@ -675,21 +753,55 @@ enum Detail {
     Bare,
 }
 
-/// The time zone offset in seconds, for showing reset times; `None` when it
-/// cannot be read (times then show in UTC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Zone(pub Option<i64>);
+/// The time zone offset in seconds at an instant, for showing reset times;
+/// `None` when it cannot be read (times then show in UTC).
+#[derive(Debug, Clone, Copy)]
+pub struct Zone(fn(u64) -> Option<i64>);
 
 impl Zone {
-    /// The machine's offset, read once (`date +%z`).
+    /// The machine's time zone.
     #[must_use]
     pub fn local() -> Self {
-        static OFFSET: OnceLock<Option<i64>> = OnceLock::new();
-        Self(*OFFSET.get_or_init(|| {
-            let out = Command::new("date").arg("+%z").output().ok()?;
-            parse_offset(String::from_utf8_lossy(&out.stdout).trim())
-        }))
+        Self(local_offset)
     }
+}
+
+/// The machine's offset at `at` (seconds since 1970), from `date`: the
+/// offset at the reset itself, so a daylight-saving change between now and
+/// then is counted. Kept per instant; resets change rarely.
+fn local_offset(at: u64) -> Option<i64> {
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Option<i64>>>> =
+        OnceLock::new();
+    let seen = SEEN.get_or_init(std::sync::Mutex::default);
+    let known = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&at)
+        .copied();
+    if let Some(offset) = known {
+        return offset;
+    }
+    // BSD date takes -r SECONDS; GNU date takes -d @SECONDS.
+    let offset = [
+        vec!["-r".to_owned(), at.to_string()],
+        vec!["-d".to_owned(), format!("@{at}")],
+    ]
+    .into_iter()
+    .find_map(|args| {
+        let out = Command::new("date").args(args).arg("+%z").output().ok()?;
+        out.status
+            .success()
+            .then(|| parse_offset(String::from_utf8_lossy(&out.stdout).trim()))
+            .flatten()
+    });
+    let mut seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.len() >= 64 {
+        seen.clear();
+    }
+    seen.insert(at, offset);
+    offset
 }
 
 /// `+0100` or `-0530` in seconds.
@@ -710,13 +822,14 @@ fn parse_offset(z: &str) -> Option<i64> {
 /// A reset time: "14:00" within a day, else "Fri 14:00".
 fn reset_time(at: u64, now: u64, zone: Zone) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let offset = (zone.0)(at);
     let local = i64::try_from(at)
         .unwrap_or(i64::MAX)
-        .saturating_add(zone.0.unwrap_or(0));
+        .saturating_add(offset.unwrap_or(0));
     let day = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     let clock = format!("{:02}:{:02}", secs / 3_600, secs % 3_600 / 60);
-    let clock = if zone.0.is_some() {
+    let clock = if offset.is_some() {
         clock
     } else {
         format!("{clock} UTC")
@@ -853,7 +966,9 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_798_000_000;
-    const UTC: Zone = Zone(Some(0));
+    const LIMIT: Duration = Duration::from_millis(500);
+
+    const UTC: Zone = Zone(|_| Some(0));
 
     fn w(minutes: u32, used: f64, resets_at: u64, at: u64) -> Window {
         Window {
@@ -861,6 +976,14 @@ mod tests {
             used_percent: used,
             resets_at: Some(resets_at),
             at,
+            overage: false,
+        }
+    }
+
+    fn overage(used: f64, resets_at: u64, at: u64) -> Window {
+        Window {
+            overage: true,
+            ..w(SEVEN_DAYS, used, resets_at, at)
         }
     }
 
@@ -894,6 +1017,27 @@ mod tests {
     }
 
     #[test]
+    fn claude_overage_week_is_its_own_limit() {
+        let only = r#"{"rate_limits":{"seven_day_overage_included":{"used_percentage":12,"resets_at":1798400000}}}"#;
+        assert_eq!(
+            claude_payload_windows(only, NOW),
+            vec![overage(12.0, 1_798_400_000, NOW)]
+        );
+        // Beside the plain week, both are kept and shown apart.
+        let both = [
+            w(SEVEN_DAYS, 34.0, NOW + 9, NOW),
+            overage(12.0, NOW + 9, NOW),
+        ];
+        let merged = merged(&both[..1], &both[1..]).unwrap_or_default();
+        assert_eq!(merged, both.to_vec());
+        let r = Reading::current(Provider::Claude, merged, NOW).map(|r| vec![r]);
+        assert_eq!(
+            plain(&fitted(&r.unwrap_or_default(), NOW, UTC, 100)),
+            "claude 34% wk · 12% wk+overage · resets 04:26"
+        );
+    }
+
+    #[test]
     fn claude_stream_reads_rate_limit_events_only() {
         let ev = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798160400,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.19,"resetsAt":1798160400,"status":"allowed"}}},"session_id":"x"}"#;
         let got = claude_stream_windows(ev, NOW);
@@ -911,77 +1055,145 @@ mod tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let path = dir.path().join("usage/claude.json");
         let first = claude_payload_windows(PAYLOAD, NOW);
-        save_claude(&path, &first, NOW).unwrap_or_else(|e| unreachable!("{e}"));
+        save_claude(&path, &first).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(read_claude_file(&path), first);
         // A later reading of the week alone keeps the five hours.
         let week = [w(SEVEN_DAYS, 40.0, 1_798_400_000, NOW + 10)];
-        save_claude(&path, &week, NOW + 10).unwrap_or_else(|e| unreachable!("{e}"));
+        save_claude(&path, &week).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             read_claude_file(&path),
             vec![w(FIVE_HOURS, 61.4, 1_798_003_600, NOW), week[0]]
         );
-        // The same figures again soon after are not written.
-        assert_eq!(merged(&read_claude_file(&path), &week, NOW + 20), None);
-        // Nor is an empty reading; nothing is left behind.
-        save_claude(&path, &[], NOW + 30).unwrap_or_else(|e| unreachable!("{e}"));
-        let names: Vec<_> = fs::read_dir(dir.path().join("usage"))
+        // The same figures again soon after are not written; a minute on,
+        // they are, to keep the reading's age true.
+        let again = [w(SEVEN_DAYS, 40.0, 1_798_400_000, NOW + 20)];
+        assert_eq!(merged(&read_claude_file(&path), &again), None);
+        let later = [w(SEVEN_DAYS, 40.0, 1_798_400_000, NOW + 10 + RESAVE_SECS)];
+        assert!(merged(&read_claude_file(&path), &later).is_some());
+        // Nor is an empty reading; only the file and its lock are left.
+        save_claude(&path, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut names: Vec<_> = fs::read_dir(dir.path().join("usage"))
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("claude.json")]);
+        names.sort();
+        assert_eq!(
+            names,
+            ["claude.json", "claude.lock"].map(std::ffi::OsString::from)
+        );
+    }
+
+    #[test]
+    fn an_older_reading_never_replaces_a_newer_one() {
+        let newer = [w(FIVE_HOURS, 70.0, NOW + 99, NOW + 5)];
+        let older = [w(FIVE_HOURS, 60.0, NOW + 99, NOW)];
+        assert_eq!(merged(&newer, &older), None);
+        assert_eq!(merged(&older, &newer), Some(newer.to_vec()));
+    }
+
+    #[test]
+    fn concurrent_saves_keep_every_window() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let path = dir.path().join("usage/claude.json");
+        // Many sessions at once, each with its own reading of one limit.
+        let writers: Vec<_> = (0..24u32)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let (used, at) = (f64::from(i), NOW + u64::from(i));
+                    let one = match i % 3 {
+                        0 => w(FIVE_HOURS, used, NOW + 99, at),
+                        1 => w(SEVEN_DAYS, used, NOW + 99, at),
+                        _ => overage(used, NOW + 99, at),
+                    };
+                    save_claude(&path, &[one])
+                })
+            })
+            .collect();
+        for t in writers {
+            assert!(matches!(t.join(), Ok(Ok(()))));
+        }
+        let kept = read_claude_file(&path);
+        let limits: Vec<_> = kept.iter().map(|w| (w.minutes, w.overage)).collect();
+        assert_eq!(
+            limits,
+            vec![(FIVE_HOURS, false), (SEVEN_DAYS, false), (SEVEN_DAYS, true)]
+        );
+        // Each limit keeps its newest reading.
+        let ats: Vec<_> = kept.iter().map(|w| w.at - NOW).collect();
+        assert_eq!(ats, vec![21, 22, 23]);
+    }
+
+    /// A Claude settings folder whose status line is `command`.
+    fn claude_with_line(dir: &Path, command: &str) -> PathBuf {
+        let claude = dir.join("claude");
+        fs::create_dir_all(&claude).unwrap_or_else(|e| unreachable!("{e}"));
+        let settings =
+            serde_json::json!({ "statusLine": { "type": "command", "command": command } });
+        fs::write(claude.join("settings.json"), settings.to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        claude
     }
 
     #[test]
     fn status_line_passes_the_users_own_line_through() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let claude = dir.path().join("claude");
-        fs::create_dir_all(&claude).unwrap_or_else(|e| unreachable!("{e}"));
         // The user's line reads the payload, as a real one does.
-        fs::write(
-            claude.join("settings.json"),
-            r#"{"statusLine":{"type":"command","command":"printf 'mine:'; head -c 13"}}"#,
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        let (windows, out) = status_line(PAYLOAD.as_bytes(), Some(&claude), NOW);
+        let claude = claude_with_line(dir.path(), "printf 'mine:'; head -c 13");
+        let cmd = user_status_command(&claude).unwrap_or_default();
+        let out = run_user_line(&cmd, PAYLOAD.as_bytes(), LIMIT);
         assert_eq!(String::from_utf8_lossy(&out), "mine:{\"session_id\"");
-        assert_eq!(windows.len(), 2);
     }
 
     #[test]
-    fn status_line_prefers_the_projects_line_and_prints_nothing_without_one() {
+    fn only_the_users_own_settings_give_the_line() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let claude = dir.path().join("claude");
-        let project = dir.path().join("p");
-        fs::create_dir_all(project.join(".claude")).unwrap_or_else(|e| unreachable!("{e}"));
         fs::create_dir_all(&claude).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(user_status_command(Some(&project), &claude), None);
+        assert_eq!(user_status_command(&claude), None);
         fs::write(
             claude.join("settings.json"),
-            r#"{"statusLine":{"command":"echo user"}}"#,
+            r#"{"statusLine":{"command":"  "}}"#,
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(
-            project.join(".claude/settings.json"),
-            r#"{"statusLine":{"command":"echo project"}}"#,
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(
-            user_status_command(Some(&project), &claude).as_deref(),
-            Some("echo project")
-        );
-        let (_, out) = status_line(b"{}", Some(&dir.path().join("none")), NOW);
-        assert!(out.is_empty());
+        assert_eq!(user_status_command(&claude), None);
+        fs::write(claude.join("settings.json"), "{broken").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(user_status_command(&claude), None);
+        let claude = claude_with_line(dir.path(), "echo user");
+        assert_eq!(user_status_command(&claude).as_deref(), Some("echo user"));
     }
 
     #[test]
-    fn a_failing_or_hanging_user_line_prints_nothing() {
-        assert!(run_user_line("exit 3", b"{}").is_empty());
-        assert_eq!(run_user_line("echo partial; exit 3", b"{}"), b"partial\n");
+    fn a_failing_or_hanging_user_line_prints_nothing_in_time() {
+        assert!(run_user_line("exit 3", b"{}", LIMIT).is_empty());
+        assert_eq!(
+            run_user_line("echo partial; exit 3", b"{}", LIMIT),
+            b"partial\n"
+        );
         let began = Instant::now();
-        assert!(run_user_line("sleep 30", b"{}").is_empty());
-        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(run_user_line("sleep 30", b"{}", LIMIT).is_empty());
+        // A command that never reads a payload larger than a pipe holds.
+        let big = vec![b'x'; 4 * 1024 * 1024];
+        assert!(run_user_line("sleep 30", &big, LIMIT).is_empty());
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_child_left_holding_the_output_does_not_hold_the_line() {
+        let began = Instant::now();
+        let out = run_user_line("(sleep 30 &); echo mine", b"{}", Duration::from_secs(5));
+        assert_eq!(out, b"mine\n");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
     }
 
     const ROLLOUT: &str = r#"{"timestamp":"2026-12-18T15:00:00.000Z","type":"session_meta","payload":{"id":"x"}}
@@ -1028,6 +1240,69 @@ mod tests {
         let got = read_codex(dir.path());
         assert_eq!(got.len(), 2);
         assert!(read_codex(&dir.path().join("missing")).is_empty());
+    }
+
+    /// Writes a session log under `sessions/<day>` changed `age` seconds ago.
+    fn rollout(sessions: &Path, day: &str, name: &str, text: &str, age: u64) {
+        let dir = sessions.join(day);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap_or_else(|e| unreachable!("{e}"));
+        let when = SystemTime::now() - Duration::from_secs(age);
+        File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(when))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    fn week_log(used: f64) -> String {
+        format!(
+            "{{\"timestamp\":\"2026-12-18T15:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":{used},\"window_minutes\":10080,\"resets_at\":1798036825}}}}}}}}\n"
+        )
+    }
+
+    #[test]
+    fn codex_reads_a_session_resumed_from_an_older_day() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        rollout(
+            dir.path(),
+            "2026/12/18",
+            "today.jsonl",
+            &week_log(20.0),
+            600,
+        );
+        rollout(
+            dir.path(),
+            "2026/12/17",
+            "yesterday.jsonl",
+            &week_log(30.0),
+            900,
+        );
+        // Begun three days back, written to a moment ago.
+        rollout(
+            dir.path(),
+            "2026/12/16",
+            "resumed.jsonl",
+            &week_log(44.0),
+            5,
+        );
+        let got = read_codex(dir.path());
+        assert_eq!(got.first().map(|w| w.used_percent), Some(44.0));
+    }
+
+    #[test]
+    fn codex_finds_limits_behind_a_long_turn() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let filler = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"text\":\""
+            .to_owned()
+            + &"x".repeat(1_000)
+            + "\"}}\n";
+        let text = week_log(51.0) + &filler.repeat(700);
+        assert!(text.len() > 600 * 1024);
+        rollout(dir.path(), "2026/12/18", "long.jsonl", &text, 1);
+        let got = read_codex(dir.path());
+        assert_eq!(got.first().map(|w| w.used_percent), Some(51.0));
     }
 
     #[test]
@@ -1140,8 +1415,26 @@ mod tests {
         assert_eq!(parse_offset("-0530"), Some(-19_800));
         assert_eq!(parse_offset("0100"), None);
         assert_eq!(parse_offset("+01"), None);
-        assert_eq!(reset_time(NOW + 3_600, NOW, Zone(Some(-18_000))), "00:26");
-        assert_eq!(reset_time(NOW + 3_600, NOW, Zone(None)), "05:26 UTC");
+        let est = Zone(|_| Some(-18_000));
+        assert_eq!(reset_time(NOW + 3_600, NOW, est), "00:26");
+        assert_eq!(reset_time(NOW + 3_600, NOW, Zone(|_| None)), "05:26 UTC");
         assert_eq!(reset_time(NOW + 2 * 86_400, NOW, UTC), "Fri 04:26");
+    }
+
+    #[test]
+    fn a_reset_past_a_clock_change_uses_the_offset_then() {
+        // Standard time now, daylight time from a day on.
+        let toronto = Zone(|at| Some(if at >= NOW + 86_400 { -14_400 } else { -18_000 }));
+        assert_eq!(reset_time(NOW + 3_600, NOW, toronto), "00:26");
+        assert_eq!(reset_time(NOW + 2 * 86_400, NOW, toronto), "Fri 00:26");
+    }
+
+    #[test]
+    fn the_local_offset_is_read_at_the_instant() {
+        // Whatever the machine's zone, the offset is a whole quarter hour
+        // within a day, and the same instant reads the same.
+        let a = local_offset(NOW);
+        assert!(a.is_some_and(|o| o % 900 == 0 && o.abs() < 86_400), "{a:?}");
+        assert_eq!(local_offset(NOW), a);
     }
 }

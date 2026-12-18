@@ -32,6 +32,10 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("inspect.md", include_str!("../templates/inspect.md")),
     ("sous.md", include_str!("../templates/sous.md")),
     ("fix.md", include_str!("../templates/fix.md")),
+    (
+        "issue-draft.md",
+        include_str!("../templates/issue-draft.md"),
+    ),
 ];
 
 /// The brief templates, parsed once.
@@ -217,6 +221,23 @@ pub struct FixBrief {
     pub threads: String,
     /// The owner's note, or empty.
     pub note: String,
+}
+
+/// What an issue-drafting tab's brief says.
+#[derive(Debug, Clone, Serialize)]
+pub struct IssueDraftBrief {
+    /// The owner's name.
+    pub owner: String,
+    /// What tasks keep as the repository (`owner/name`, `host/group/name`, …).
+    pub slug: String,
+    /// The main checkout, read only.
+    pub root: String,
+    /// The working title.
+    pub title: String,
+    /// The `kitchn` program, by absolute path.
+    pub kitchn: String,
+    /// Where the repository is hosted: github, gitlab or azure.
+    pub host: String,
 }
 
 /// A brief's headings one level down, to nest it under another heading.
@@ -501,6 +522,49 @@ mod tests {
     fn demote_headings_leaves_text_alone() {
         assert_eq!(demote_headings("# A\nb # c\n## D"), "## A\nb # c\n### D");
         assert_eq!(demote_headings(""), "");
+    }
+
+    fn draft(host: &str) -> String {
+        Briefs::new()
+            .and_then(|b| {
+                b.render(
+                    "issue-draft.md",
+                    &IssueDraftBrief {
+                        owner: "Dana".into(),
+                        slug: "acme/app".into(),
+                        root: "/r/app".into(),
+                        title: "Export {{ csv }}".into(),
+                        kitchn: "/bin/kitchn".into(),
+                        host: host.into(),
+                    },
+                )
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn issue_draft_brief_creates_and_cooks_through_kitchn() {
+        let text = draft("github");
+        for want in [
+            "# Draft an issue for acme/app",
+            "Working title: Export {{ csv }}",
+            "Hosted on GitHub",
+            "/bin/kitchn issue new -C /r/app --title \"...\" --body-file -",
+            "/bin/kitchn cook -C /r/app <number>",
+            "Silence or an\n   unclear answer is not approval.",
+            "No AI attribution",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
+    }
+
+    #[test]
+    fn issue_draft_brief_names_its_host() {
+        assert!(draft("gitlab").contains("Hosted on GitLab: the issue is created through `glab`"));
+        let azure = draft("azure");
+        assert!(azure.starts_with("# Draft a work item for acme/app"));
+        assert!(azure.contains("type Issue, or the project's default"));
+        assert!(!azure.contains("`gh`"));
     }
 
     #[test]

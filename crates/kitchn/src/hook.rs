@@ -40,6 +40,9 @@ struct HookInput {
     /// Stop: the agent already continues because a stop hook sent it back.
     #[serde(default)]
     stop_hook_active: bool,
+    /// The turn the hook runs in (Codex; Claude Code passes none).
+    #[serde(default)]
+    turn_id: Option<String>,
 }
 
 /// The end of an agent's latest turn.
@@ -50,6 +53,10 @@ pub struct Turn {
     /// Its last message, cut to 4000 characters; empty when unknown.
     #[serde(default)]
     pub message: String,
+    /// When it ended, in milliseconds since 1970; none in turns saved
+    /// before kitchn recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
 }
 
 impl Turn {
@@ -78,20 +85,22 @@ const ASKING_PHRASES: [&str; 5] = [
     "which would you",
 ];
 
-/// A message's prose lines, trimmed, without fenced code blocks, quoted
-/// lines or inline code spans; empty lines dropped.
+/// A message's prose lines, trimmed, without fenced or indented code blocks,
+/// quoted lines or inline code spans; empty lines dropped.
 fn prose_lines(message: &str) -> Vec<String> {
     let mut fenced = false;
     message
         .lines()
-        .map(str::trim)
-        .filter(|l| {
+        .filter(|raw| {
+            let l = raw.trim();
             if l.starts_with("```") || l.starts_with("~~~") {
                 fenced = !fenced;
                 return false;
             }
-            !fenced && !l.starts_with('>')
+            let indented_code = raw.starts_with("    ") || raw.starts_with('\t');
+            !fenced && !indented_code && !l.starts_with('>')
         })
+        .map(str::trim)
         .map(|l| {
             l.split('`')
                 .step_by(2)
@@ -126,8 +135,6 @@ pub enum Asker {
     SousChef,
     /// A worker kitchn tracks as a task.
     Worker(Role),
-    /// The issue-drafting tab (`kitchn issue draft`), not a tracked task.
-    IssueDrafter,
 }
 
 /// What the ask guard tells a sous-chef that asked in its terminal.
@@ -139,8 +146,7 @@ pub const WORKER_ASK_RULE: &str = "Ask the sous-chef with kitchn ask instead of 
 impl Asker {
     /// The ask guard's line for this tab; `None` when the guard does not
     /// cover it. Not covered, each for its reason:
-    /// - the gardener and the issue drafter get the owner's approval in their
-    ///   own terminal by design;
+    /// - the gardener gets the owner's approval in its own terminal by design;
     /// - the expediter, commis and inspector run one-shot (`kitchn headless`)
     ///   without kitchn's hooks, and nobody can answer them during the run:
     ///   their briefs say to put open decisions in their output instead.
@@ -149,55 +155,183 @@ impl Asker {
         match self {
             Self::SousChef => Some(SOUS_ASK_RULE),
             Self::Worker(Role::Cook) => Some(WORKER_ASK_RULE),
-            Self::Worker(Role::Gardener | Role::Expediter | Role::Commis | Role::Inspector)
-            | Self::IssueDrafter => None,
+            Self::Worker(Role::Gardener | Role::Expediter | Role::Commis | Role::Inspector) => None,
         }
     }
 
-    /// The tab running as task `task`, if kitchn knows it.
+    /// The tab running as task `task`, from its record: a worker's task
+    /// record, else a sous-chef's. A tab with neither, such as the issue
+    /// drafter (`kitchn issue draft`, which talks to the owner by design),
+    /// is not covered.
     fn of(home: &Home, task: &TaskId) -> Option<Self> {
-        if task.as_str() == crate::issue::DRAFT_TASK {
-            return Some(Self::IssueDrafter);
+        if let Ok(meta) = home.load(task) {
+            return Some(Self::Worker(meta.role));
         }
-        if crate::sous::of_task(home, task.as_str()).is_some() {
-            return Some(Self::SousChef);
-        }
-        home.load(task).ok().map(|m| Self::Worker(m.role))
+        crate::sous::of_task(home, task.as_str()).map(|_| Self::SousChef)
     }
 }
 
-/// Whether a logged command line runs `kitchn ask` (bare, by path, quoted,
-/// or inside a shell's `-c` words).
-fn runs_kitchn_ask(command: &str) -> bool {
-    let words: Vec<&str> = command
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ';' | '&' | '|')))
-        .collect();
-    words
-        .windows(2)
-        .any(|w| matches!(w, [exe, "ask"] if *exe == "kitchn" || exe.ends_with("/kitchn")))
+/// A shell command line split into simple commands, each as its argv:
+/// quotes (`'…'`, `"…"`) and backslashes are resolved, and `;`, `&`, `|`,
+/// parentheses, backticks and new lines end a command. `#` at the start of a
+/// word starts a comment. Enough of the POSIX shell to find a program and
+/// its first argument; expansions are left as written.
+fn shell_commands(line: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut argv: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                word.extend(chars.by_ref().take_while(|&q| q != '\''));
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.extend(chars.next());
+            }
+            '#' if !in_word => {
+                chars.by_ref().find(|&n| n == '\n');
+                if !argv.is_empty() {
+                    commands.push(std::mem::take(&mut argv));
+                }
+            }
+            ';' | '&' | '|' | '(' | ')' | '`' | '\n' => {
+                if in_word {
+                    argv.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+                if !argv.is_empty() {
+                    commands.push(std::mem::take(&mut argv));
+                }
+            }
+            w if w.is_whitespace() => {
+                if in_word {
+                    argv.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            other => {
+                in_word = true;
+                word.push(other);
+            }
+        }
+    }
+    if in_word {
+        argv.push(word);
+    }
+    if !argv.is_empty() {
+        commands.push(argv);
+    }
+    commands
+}
+
+/// Whether `argv` runs `kitchn ask`: its program is `kitchn` (bare or by
+/// path) and its first argument `ask`. Leading `NAME=value` assignments and
+/// the wrappers `env`, `exec`, `command` and `nohup` (with their flags) are
+/// skipped; a shell (`bash`, `sh`, `zsh`) run with `-c` is followed into its
+/// script.
+fn argv_runs_kitchn_ask(argv: &[String]) -> bool {
+    let name = |w: &str| w.rsplit('/').next().unwrap_or_default().to_owned();
+    let assignment = |w: &str| {
+        w.split_once('=').is_some_and(|(k, _)| {
+            k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let mut rest = argv;
+    loop {
+        let Some((program, program_args)) = rest.split_first() else {
+            return false;
+        };
+        let program_name = name(program);
+        match program_name.as_str() {
+            _ if assignment(program) => rest = program_args,
+            "env" | "exec" | "command" | "nohup" => {
+                let skip = program_args
+                    .iter()
+                    .take_while(|a| a.starts_with('-') || assignment(a))
+                    .count();
+                rest = program_args.get(skip..).unwrap_or_default();
+            }
+            "bash" | "sh" | "zsh" => {
+                let script = program_args
+                    .iter()
+                    .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+                    .and_then(|i| program_args.get(i + 1));
+                return script.is_some_and(|s| runs_kitchn_ask(s));
+            }
+            "kitchn" => return program_args.first().is_some_and(|a| a == "ask"),
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a logged command line runs `kitchn ask` in any of its simple
+/// commands ([`shell_commands`], [`argv_runs_kitchn_ask`]). `rg 'kitchn ask'`
+/// runs `rg`.
+fn runs_kitchn_ask(line: &str) -> bool {
+    shell_commands(line)
+        .iter()
+        .any(|argv| argv_runs_kitchn_ask(argv))
+}
+
+/// Whether a logged run ran `kitchn ask`, from its argv when the agent gave
+/// one, else from its command line.
+fn run_asks(run: &RunStart) -> bool {
+    if run.argv.is_empty() {
+        runs_kitchn_ask(&run.command)
+    } else {
+        argv_runs_kitchn_ask(&run.argv)
+    }
+}
+
+/// The commands this turn launched. With the hook's turn id (`turn_id`,
+/// Codex), the runs logged with that id. Otherwise the runs started after
+/// the previous turn ended (`previous`; none: the whole log): in
+/// milliseconds when both were recorded, else in whole seconds, always
+/// strictly after.
+fn turn_runs(log: &str, previous: Option<&Turn>, turn_id: Option<&str>) -> Vec<RunStart> {
+    run_starts(log)
+        .into_iter()
+        .filter(|r| match (turn_id, r.turn_id.as_deref()) {
+            (Some(now), Some(then)) => now == then,
+            _ => previous.is_none_or(|p| match (p.ms, r.ms) {
+                (Some(ended), Some(started)) => started > ended,
+                _ => r.at > p.at,
+            }),
+        })
+        .collect()
 }
 
 /// Why a stop is sent back, or `None` to let it stop. A turn is sent back
-/// when the guard is on and covers `asker`, the turn ends by asking, no
-/// `kitchn ask` started since the previous turn ended (`since`; none: the
-/// whole log), and the agent is not already continuing because of this hook
-/// (`continuing`), so a turn is sent back at most once.
+/// when the guard is on and covers `asker`, the turn ends by asking, none
+/// of the turn's commands (`runs`, from [`turn_runs`]) ran `kitchn ask`, and
+/// the agent is not already continuing because of this hook (`continuing`),
+/// so a turn is sent back at most once.
 fn ask_guard(
     turn: &Turn,
     continuing: bool,
-    since: Option<&str>,
-    log: &str,
+    runs: &[RunStart],
     asker: Asker,
     enabled: bool,
 ) -> Option<&'static str> {
     if !enabled || continuing || !turn.asks() {
         return None;
     }
-    let used_kitchn_ask = run_starts(log)
-        .iter()
-        .filter(|r| since.is_none_or(|s| r.at.as_str() >= s))
-        .any(|r| runs_kitchn_ask(&r.command));
+    let used_kitchn_ask = runs.iter().any(run_asks);
     if used_kitchn_ask {
         return None;
     }
@@ -234,6 +368,14 @@ fn tail_of(path: &str) -> String {
     let mut bytes = Vec::new();
     let _ = f.read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Now, in milliseconds since 1970.
+fn now_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
 /// When a task's agent last started or finished a command.
@@ -278,6 +420,16 @@ pub enum RunEvent {
         description: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         background: bool,
+        /// The program and its arguments, when the agent passed them as a
+        /// list (Codex); `command` joins them for display.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        argv: Vec<String>,
+        /// The agent's turn, when it says (Codex).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        /// When, in milliseconds since 1970.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ms: Option<u64>,
     },
     /// Claude Code got its result (for a background command: it was started).
     End { id: String, at: String },
@@ -294,6 +446,19 @@ pub struct OpenRun {
 }
 
 impl ToolInput {
+    /// The program and its arguments when they came as a list (Codex);
+    /// empty for a command line (Claude Code).
+    fn argv(&self) -> Vec<String> {
+        match &self.command {
+            serde_json::Value::Array(words) => words
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The command line, whichever form it came in.
     fn command_line(&self) -> String {
         match &self.command {
@@ -322,6 +487,9 @@ fn event(phase: &str, input: &HookInput, at: &str) -> Option<RunEvent> {
             command: command.chars().take(2000).collect(),
             description: input.tool_input.description.chars().take(200).collect(),
             background: input.tool_input.run_in_background,
+            argv: input.tool_input.argv(),
+            turn_id: input.turn_id.clone(),
+            ms: None,
         }),
         "post" => Some(RunEvent::End {
             id: input.tool_use_id.clone(),
@@ -355,6 +523,7 @@ pub fn open_runs(text: &str) -> Vec<OpenRun> {
                 command,
                 description,
                 background,
+                ..
             } if *background || !ended.contains(id.as_str()) => Some(OpenRun {
                 id: id.clone(),
                 started_at: at.clone(),
@@ -374,6 +543,12 @@ pub struct RunStart {
     pub at: String,
     pub command: String,
     pub background: bool,
+    /// The program and its arguments, when the agent passed them as a list.
+    pub argv: Vec<String>,
+    /// The agent's turn, when it says.
+    pub turn_id: Option<String>,
+    /// When, in milliseconds since 1970, when recorded.
+    pub ms: Option<u64>,
 }
 
 /// Every command the agent launched, ended or not, in the log's order.
@@ -385,11 +560,17 @@ pub fn run_starts(text: &str) -> Vec<RunStart> {
                 at,
                 command,
                 background,
+                argv,
+                turn_id,
+                ms,
                 ..
             } => Some(RunStart {
                 at,
                 command,
                 background,
+                argv,
+                turn_id,
+                ms,
             }),
             RunEvent::End { .. } => None,
         })
@@ -424,17 +605,21 @@ pub fn run_hook(phase: &str) {
             .filter(|m| !m.trim().is_empty())
             .or_else(|| last_message_in(&tail_of(input.transcript_path.as_deref()?)))
             .unwrap_or_default();
-        let turn = Turn {
+        let log = task_log(&home, &id);
+        let mut turn = Turn {
             at: now_utc(),
-            message: message.chars().take(4000).collect(),
+            message,
+            ms: now_ms(),
         };
-        let since = last_turn(&home, &id).map(|t| t.at);
         let reason = Asker::of(&home, &id).and_then(|asker| {
             ask_guard(
                 &turn,
                 input.stop_hook_active,
-                since.as_deref(),
-                &task_log(&home, &id),
+                &turn_runs(
+                    &log,
+                    last_turn(&home, &id).as_ref(),
+                    input.turn_id.as_deref(),
+                ),
                 asker,
                 kitchn_core::Config::load(&home).is_ok_and(|c| c.ask_guard),
             )
@@ -448,14 +633,19 @@ pub fn run_hook(phase: &str) {
             );
             return;
         }
+        // Read whole for the guard, saved cut.
+        turn.message = turn.message.chars().take(4000).collect();
         if let Ok(json) = serde_json::to_string(&turn) {
             let _ = fs::write(home.task_dir(&id).join("turn.json"), json);
         }
         return;
     }
-    let Some(ev) = event(phase, &input, &now_utc()) else {
+    let Some(mut ev) = event(phase, &input, &now_utc()) else {
         return;
     };
+    if let RunEvent::Start { ms, .. } = &mut ev {
+        *ms = now_ms();
+    }
     let Ok(line) = serde_json::to_string(&ev) else {
         return;
     };
@@ -493,6 +683,7 @@ mod tests {
         let turn = |m: &str| Turn {
             at: "t".into(),
             message: m.into(),
+            ms: None,
         };
         assert!(turn("Done.\nShould I push the fix?\n").asks());
         assert!(!turn("Why? Because.\nAll pushed.\nDone.\nNext.").asks());
@@ -504,6 +695,7 @@ mod tests {
         let turn = |m: &str| Turn {
             at: "t".into(),
             message: m.into(),
+            ms: None,
         };
         assert!(turn("Tests pass.\nShall I push the branch.").asks());
         assert!(turn("Done. Want me to open the PR").asks());
@@ -521,11 +713,15 @@ mod tests {
         let turn = |m: &str| Turn {
             at: "t".into(),
             message: m.into(),
+            ms: None,
         };
         assert!(!turn("Fixed the parser:\n```rust\nlet x = y?\n```").asks());
         assert!(!turn("It now returns early with `parse(s)?`").asks());
         assert!(!turn("The issue says:\n> Why does it fail?\nFixed in a1b2c3.").asks());
         assert!(!turn("> Should I push?").asks());
+        // An indented block is code.
+        assert!(!turn("It now returns early:\n\n    parse(input)?").asks());
+        assert!(!turn("Done.\n\tlet x = y?").asks());
         // An unclosed fence hides the rest.
         assert!(!turn("Done.\n```\nwhat?").asks());
         // A question after code still asks.
@@ -536,29 +732,29 @@ mod tests {
         Turn {
             at: "2026-12-18T10:05:00Z".into(),
             message: "Tests pass.\nShould I push the branch?".into(),
+            ms: None,
         }
     }
 
-    fn started(at: &str, command: &str) -> String {
-        log(&[RunEvent::Start {
-            id: format!("t-{at}"),
-            at: at.into(),
+    fn run(command: &str) -> RunStart {
+        RunStart {
+            at: "2026-12-18T10:01:00Z".into(),
             command: command.into(),
-            description: String::new(),
             background: false,
-        }])
+            argv: Vec::new(),
+            turn_id: None,
+            ms: None,
+        }
     }
 
     #[test]
     fn a_question_without_kitchn_ask_is_sent_back_with_its_roles_line() {
-        let since = Some("2026-12-18T10:00:00Z");
-        let log = started("2026-12-18T10:01:00Z", "cargo test -p kitchn");
-        let guard = |asker| ask_guard(&asking(), false, since, &log, asker, true);
+        let runs = [run("cargo test -p kitchn")];
+        let guard = |asker| ask_guard(&asking(), false, &runs, asker, true);
         assert_eq!(guard(Asker::SousChef), Some(SOUS_ASK_RULE));
         assert_eq!(guard(Asker::Worker(Role::Cook)), Some(WORKER_ASK_RULE));
-        // With no earlier turn and an empty log, the whole log is this turn.
         assert_eq!(
-            ask_guard(&asking(), false, None, "", Asker::Worker(Role::Cook), true),
+            ask_guard(&asking(), false, &[], Asker::Worker(Role::Cook), true),
             Some(WORKER_ASK_RULE)
         );
         assert!(SOUS_ASK_RULE.contains("on the board with kitchn ask"));
@@ -569,71 +765,149 @@ mod tests {
     fn tabs_the_guard_does_not_cover_are_never_sent_back() {
         for asker in [
             Asker::Worker(Role::Gardener),
-            Asker::IssueDrafter,
             Asker::Worker(Role::Expediter),
             Asker::Worker(Role::Commis),
             Asker::Worker(Role::Inspector),
         ] {
             assert_eq!(asker.ask_rule(), None);
-            assert_eq!(ask_guard(&asking(), false, None, "", asker, true), None);
+            assert_eq!(ask_guard(&asking(), false, &[], asker, true), None);
         }
     }
 
     #[test]
     fn a_turn_that_ran_kitchn_ask_is_not_sent_back() {
-        let since = Some("2026-12-18T10:00:00Z");
         let cook = Asker::Worker(Role::Cook);
         for command in [
             "kitchn ask \"Push?\" --option yes",
             "/Users/dana/.cargo/bin/kitchn ask \"Push?\"",
             "'/k it/kitchn' ask Push?",
-            "bash -lc kitchn ask Push?",
+            "cd /w && KR_TASK=acme-1 /opt/kitchn ask 'Push? (a; b)'",
+            "bash -lc 'kitchn ask \"Push?\"'",
+            "env -i HOME=/h kitchn ask x",
         ] {
-            let log = started("2026-12-18T10:02:00Z", command);
             assert_eq!(
-                ask_guard(&asking(), false, since, &log, cook, true),
+                ask_guard(&asking(), false, &[run(command)], cook, true),
                 None,
                 "{command}"
             );
         }
-        // An ask from an earlier turn does not cover this one.
-        let earlier = started("2026-12-18T09:59:59Z", "kitchn ask \"Push?\"");
+        // Codex's argv, kept as a list.
+        let mut codex = run("bash -lc kitchn ask \"Push? a b\"");
+        codex.argv = vec![
+            "bash".into(),
+            "-lc".into(),
+            "kitchn ask \"Push? a b\"".into(),
+        ];
+        assert_eq!(ask_guard(&asking(), false, &[codex], cook, true), None);
+    }
+
+    #[test]
+    fn mentioning_kitchn_ask_is_not_running_it() {
+        for command in [
+            "rg 'kitchn ask' README.md",
+            "rg kitchn ask",
+            "echo kitchn ask",
+            "kitchn ping ask later && git ask",
+            "kitchn tell acme-1 'kitchn ask is how'",
+            "bash -lc 'grep \"kitchn ask\" f'",
+            "# kitchn ask",
+        ] {
+            assert!(!runs_kitchn_ask(command), "{command}");
+        }
+        let mut codex = run("rg kitchn ask");
+        codex.argv = vec!["rg".into(), "kitchn ask".into()];
+        assert!(!run_asks(&codex));
+        assert!(!argv_runs_kitchn_ask(&[]));
+        assert!(!argv_runs_kitchn_ask(&["bash".into(), "-lc".into()]));
+    }
+
+    #[test]
+    fn a_shell_line_splits_into_argvs() {
         assert_eq!(
-            ask_guard(&asking(), false, since, &earlier, cook, true),
-            Some(WORKER_ASK_RULE)
+            shell_commands("A=1 'a b' \"c\\\"d\" e\\ f; g|h && (i) # j\nk"),
+            [
+                vec!["A=1", "a b", "c\"d", "e f"],
+                vec!["g"],
+                vec!["h"],
+                vec!["i"],
+                vec!["k"]
+            ]
         );
-        // Other kitchn commands, or the word ask elsewhere, are no ask.
-        let other = started("2026-12-18T10:02:00Z", "kitchn ping ask later && git ask");
+        assert!(shell_commands("").is_empty());
+        assert_eq!(shell_commands("'unclosed"), [vec!["unclosed"]]);
+        assert_eq!(shell_commands("''"), [vec![""]]);
+    }
+
+    #[test]
+    fn a_runs_turn_comes_from_its_id_else_its_time() {
+        let log = |runs: &[(&str, Option<u64>, Option<&str>)]| {
+            runs.iter()
+                .map(|(at, ms, turn)| {
+                    serde_json::json!({"event": "start", "id": at, "at": at, "command": "kitchn ask x", "ms": ms, "turn_id": turn}).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let ended = |ms| Turn {
+            at: "2026-12-18T10:00:00Z".into(),
+            message: String::new(),
+            ms,
+        };
+        let ats = |runs: Vec<RunStart>| runs.into_iter().map(|r| r.at).collect::<Vec<_>>();
+        // Same second as the previous turn's end: milliseconds decide, strictly after.
+        let same_second = log(&[
+            ("a", Some(1_000), None),
+            ("b", Some(1_500), None),
+            ("c", Some(1_501), None),
+        ]);
         assert_eq!(
-            ask_guard(&asking(), false, since, &other, cook, true),
-            Some(WORKER_ASK_RULE)
+            ats(turn_runs(&same_second, Some(&ended(Some(1_500))), None)),
+            ["c"]
         );
+        // Without milliseconds: whole seconds, strictly after.
+        let seconds = log(&[
+            ("2026-12-18T10:00:00Z", None, None),
+            ("2026-12-18T10:00:01Z", None, None),
+        ]);
+        assert_eq!(
+            ats(turn_runs(&seconds, Some(&ended(Some(1_500))), None)),
+            ["2026-12-18T10:00:01Z"]
+        );
+        assert_eq!(ats(turn_runs(&seconds, None, None)).len(), 2);
+        // The hook's turn id wins over time.
+        let codex = log(&[("a", Some(9_000), Some("t1")), ("b", Some(1), Some("t2"))]);
+        assert_eq!(
+            ats(turn_runs(&codex, Some(&ended(Some(5_000))), Some("t2"))),
+            ["b"]
+        );
+        assert!(turn_runs("", None, Some("t2")).is_empty());
     }
 
     #[test]
     fn a_turn_is_sent_back_at_most_once() {
         let cook = Asker::Worker(Role::Cook);
         assert_eq!(
-            ask_guard(&asking(), false, None, "", cook, true),
+            ask_guard(&asking(), false, &[], cook, true),
             Some(WORKER_ASK_RULE)
         );
         // The stop after the hook sent it back: let it stop.
-        assert_eq!(ask_guard(&asking(), true, None, "", cook, true), None);
+        assert_eq!(ask_guard(&asking(), true, &[], cook, true), None);
     }
 
     #[test]
     fn the_guard_off_or_a_statement_never_sends_back() {
         let cook = Asker::Worker(Role::Cook);
-        assert_eq!(ask_guard(&asking(), false, None, "", cook, false), None);
+        assert_eq!(ask_guard(&asking(), false, &[], cook, false), None);
         assert_eq!(
-            ask_guard(&asking(), false, None, "", Asker::SousChef, false),
+            ask_guard(&asking(), false, &[], Asker::SousChef, false),
             None
         );
         let statement = Turn {
             at: "t".into(),
             message: "Committed a1b2c3; `x?` now returns early.".into(),
+            ms: None,
         };
-        assert_eq!(ask_guard(&statement, false, None, "", cook, true), None);
+        assert_eq!(ask_guard(&statement, false, &[], cook, true), None);
     }
 
     #[test]
@@ -731,7 +1005,7 @@ mod tests {
         let parsed: HookInput = serde_json::from_str(raw).unwrap_or_default();
         let ev = event("pre", &parsed, "t");
         assert!(
-            matches!(ev, Some(RunEvent::Start { command, .. }) if command == "bash -lc cargo test")
+            matches!(ev, Some(RunEvent::Start { command, argv, .. }) if command == "bash -lc cargo test" && argv == ["bash", "-lc", "cargo test"])
         );
     }
 

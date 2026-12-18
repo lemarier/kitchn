@@ -10,8 +10,13 @@ const QUESTION: &str = "Tests pass.\nShould I push the branch?";
 
 /// A scratch home with one task of `role`, named `acme-<role>`.
 fn home_with(role: &str) -> (tempfile::TempDir, String) {
+    home_with_task(role, &format!("acme-{role}"))
+}
+
+/// A scratch home with one task of `role` named `id`.
+fn home_with_task(role: &str, id: &str) -> (tempfile::TempDir, String) {
     let home = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-    let id = format!("acme-{role}");
+    let id = id.to_owned();
     let dir = home.path().join("tasks").join(&id);
     fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
     let meta = serde_json::json!({
@@ -122,4 +127,35 @@ fn a_statement_stops() {
     let said = "Committed a1b2c3.\n```rust\nlet x = parse(s)?;\n```";
     assert_eq!(stop(home.path(), &id, &input(said, false)), "");
     assert!(turn_saved(home.path(), &id));
+}
+
+#[test]
+fn a_question_past_the_saved_length_is_still_seen() {
+    let (home, id) = home_with("cook");
+    let long = format!("{}\nShould I proceed?", "All checks pass. ".repeat(300));
+    assert!(long.chars().count() > 4000);
+    assert!(stop(home.path(), &id, &input(&long, false)).contains("\"decision\":\"block\""));
+    // Saved cut, once it ends.
+    assert_eq!(stop(home.path(), &id, &input(&long, true)), "");
+    let saved = fs::read_to_string(home.path().join("tasks").join(&id).join("turn.json"))
+        .unwrap_or_default();
+    let turn: serde_json::Value =
+        serde_json::from_str(&saved).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        turn["message"].as_str().map(|m| m.chars().count()),
+        Some(4000)
+    );
+}
+
+#[test]
+fn a_cook_is_judged_by_its_recorded_role_not_its_id() {
+    // A cook whose id is the issue drafter's is still a cook.
+    let (home, id) = home_with_task("cook", "issue-draft");
+    assert!(stop(home.path(), &id, &input(QUESTION, false)).contains("\"decision\":\"block\""));
+    // The drafter itself has no task record: not covered, never sent back.
+    let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        stop(empty.path(), "issue-draft", &input(QUESTION, false)),
+        ""
+    );
 }

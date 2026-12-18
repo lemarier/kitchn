@@ -632,9 +632,14 @@ enum ContextAction {
     /// The accepted context, and the draft as a diff against it.
     Show,
     /// Put the draft into every brief from now on.
-    Accept,
+    Accept {
+        /// The draft as `kitchn context show` names it: `<task>@<hash>`.
+        draft: String,
+    },
     /// Drop the draft; the accepted context stays.
     Reject {
+        /// The draft as `kitchn context show` names it: `<task>@<hash>`.
+        draft: String,
         /// Why, kept with the decision.
         #[arg(long)]
         why: String,
@@ -835,8 +840,8 @@ fn run_context(cmd: Command) -> Result<()> {
             anyhow::bail!("--agent and --model are for starting a draft: kitchn context")
         }
         Some(ContextAction::Show) => context::run_show(&dir),
-        Some(ContextAction::Accept) => context::run_accept(&dir),
-        Some(ContextAction::Reject { why }) => context::run_reject(&dir, &why),
+        Some(ContextAction::Accept { draft }) => context::run_accept(&dir, &draft),
+        Some(ContextAction::Reject { draft, why }) => context::run_reject(&dir, &draft, &why),
     }
 }
 

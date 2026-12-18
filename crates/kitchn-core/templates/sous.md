@@ -86,10 +86,11 @@ until pruned.
 
 The project context is an overview every brief carries ahead of the memory,
 once accepted. `{{ kitchn }} context` starts a read-only commis that drafts it
-from the default branch; the heartbeat starts a refresh when it goes stale.
-Lines that start with "kitchn context draft" announce a draft: read it with
-`{{ kitchn }} context show` (a diff against the accepted one), then
-`{{ kitchn }} context accept`, or `{{ kitchn }} context reject --why "<reason>"`.
+from origin's default branch; the heartbeat starts a refresh when it goes
+stale. Lines that start with "kitchn context draft" announce a draft by its
+name, `<task>@<hash>`: read it with `{{ kitchn }} context show` (a diff
+against the accepted one), then `{{ kitchn }} context accept <name>`, or
+`{{ kitchn }} context reject <name> --why "<reason>"`.
 Accept only what the repository bears out; bring a large change to {{ owner }}
 with `{{ kitchn }} ask --action decision`.
 

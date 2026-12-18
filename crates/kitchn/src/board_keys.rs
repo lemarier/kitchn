@@ -95,6 +95,8 @@ pub enum MemorySel {
     Proposal,
     /// The project context's draft.
     ContextDraft,
+    /// A line of the draft's diff (a stop for scrolling only).
+    Diff,
 }
 
 /// What the Memory tab asks `y` to confirm.
@@ -265,7 +267,7 @@ fn memory_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
             match selected {
                 Some(MemorySel::Entry) => Some(key("d", "delete", 0)),
                 Some(MemorySel::Proposal | MemorySel::ContextDraft) => Some(key("d", "reject", 1)),
-                Some(MemorySel::File) | None => None,
+                Some(MemorySel::File | MemorySel::Diff) | None => None,
             },
             Some(key("e", "edit file", 1)),
             only(rows > 1, key("↑↓", "select", 2)),

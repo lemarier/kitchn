@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Memory, capped, write_private};
+use super::{Memory, capped, not_a_link};
 use crate::error::{Error, Result};
 
 const ACCEPTED: &str = "context.json";
@@ -36,6 +36,60 @@ pub struct ContextDraft {
     pub task: String,
     /// When it was written (UTC).
     pub made_at: String,
+}
+
+impl ContextDraft {
+    /// Its text's content hash: 16 hex digits (64-bit FNV-1a), to name the
+    /// exact draft someone reviewed. Not a security measure.
+    #[must_use]
+    pub fn hash(&self) -> String {
+        let h = self.text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        format!("{h:016x}")
+    }
+
+    /// The name a decision gives it: `<task>@<hash>`.
+    pub fn key(&self) -> DraftKey {
+        DraftKey {
+            task: self.task.clone(),
+            hash: self.hash(),
+        }
+    }
+}
+
+/// A draft as someone reviewed it: its task and content hash. A decision
+/// naming it is refused once the pending draft is another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct DraftKey {
+    task: String,
+    hash: String,
+}
+
+impl std::str::FromStr for DraftKey {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let bad = || {
+            Error::Invalid(format!(
+                "{s:?} does not name a context draft: use the <task>@<hash> kitchn context show prints"
+            ))
+        };
+        let (task, hash) = s.split_once('@').ok_or_else(bad)?;
+        if task.is_empty() || hash.len() != 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        Ok(Self {
+            task: task.to_owned(),
+            hash: hash.to_ascii_lowercase(),
+        })
+    }
+}
+
+impl std::fmt::Display for DraftKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.task, self.hash)
+    }
 }
 
 /// The accepted overview.
@@ -117,16 +171,18 @@ impl std::fmt::Display for Busy {
             ),
             Self::Pending(task) => write!(
                 f,
-                "a context draft from {task} waits for a decision: kitchn context accept, or kitchn context reject --why \"<reason>\""
+                "a context draft from {task} waits for a decision: kitchn context show, then accept or reject it"
             ),
         }
     }
 }
 
 impl Memory {
+    /// Reads a context file; a link is refused, not followed.
     fn json<T: for<'de> Deserialize<'de>>(&self, name: &str) -> Result<Option<T>> {
         self.checked()?;
         let path = self.dir.join(name);
+        not_a_link(&path)?;
         let text = match fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -143,8 +199,12 @@ impl Memory {
             path: path.clone(),
             source,
         })?;
+        not_a_link(&path)?;
         let tmp = self.dir.join(format!("{name}.tmp"));
-        write_private(&tmp, &json)?;
+        // A leftover (or a link) is removed, never written through: the
+        // aside copy is created new, private.
+        self.remove(&format!("{name}.tmp"))?;
+        write_new_private(&tmp, &json)?;
         fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
     }
 
@@ -182,6 +242,13 @@ impl Memory {
     }
 
     /// Why no run may start now, if so: one is at work or a draft waits.
+    ///
+    /// # Errors
+    /// When the state cannot be read.
+    pub fn context_busy(&self) -> Result<Option<Busy>> {
+        self.busy(&self.context_run()?)
+    }
+
     fn busy(&self, run: &ContextRun) -> Result<Option<Busy>> {
         if let Some(task) = &run.task {
             return Ok(Some(Busy::Running(task.clone())));
@@ -189,23 +256,30 @@ impl Memory {
         Ok(self.context_draft()?.map(|d| Busy::Pending(d.task)))
     }
 
-    /// Records a run as started, unless one is at work or a draft waits
-    /// (checked and written under the folder's lock: at most one at a time).
+    /// Records a run as started, unless one is at work or a draft waits.
+    /// `save` (the task's record) runs under the same lock first: the run
+    /// is recorded only with its task saved, and at most one at a time.
     ///
     /// # Errors
-    /// [`Error::Invalid`] naming what is in the way; a write error.
-    pub fn start_context_run(&self, start: &RunStart<'_>) -> Result<()> {
+    /// [`Error::Invalid`] naming what is in the way; `save`'s error; a
+    /// write error.
+    pub fn start_context_run<E: From<Error>>(
+        &self,
+        start: &RunStart<'_>,
+        save: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         let _lock = self.lock()?;
         let mut run = self.context_run()?;
         if let Some(busy) = self.busy(&run)? {
-            return Err(Error::Invalid(busy.to_string()));
+            return Err(Error::Invalid(busy.to_string()).into());
         }
+        save()?;
         run.task = Some(start.task.to_owned());
         run.commit = Some(start.commit.to_owned());
         run.branch = Some(start.branch.to_owned());
         run.root = Some(start.root.clone());
         run.started_at = Some(start.now.to_owned());
-        self.put_json(RUN, &run)
+        Ok(self.put_json(RUN, &run)?)
     }
 
     /// Ends the run of `task` without a draft: its launch failed, or it
@@ -262,11 +336,28 @@ impl Memory {
             ));
         };
         clear_task(&mut run);
-        if text.is_empty() {
+        let size = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        let refused = if text.is_empty() {
+            Some((
+                "the commis wrote no overview".to_owned(),
+                Error::Invalid(format!("{task} wrote no overview")),
+            ))
+        } else if size > self.cap {
+            Some((
+                format!("the draft was {size} bytes, over the {}-byte cap", self.cap),
+                Error::ContextFull {
+                    size,
+                    cap: self.cap,
+                },
+            ))
+        } else {
+            None
+        };
+        if let Some((why, e)) = refused {
             run.failed_at = Some(now.to_owned());
-            run.failure = Some("the commis wrote no overview".into());
+            run.failure = Some(why);
             self.put_json(RUN, &run)?;
-            return Err(Error::Invalid(format!("{task} wrote no overview")));
+            return Err(e);
         }
         let draft = ContextDraft {
             text,
@@ -295,17 +386,31 @@ impl Memory {
         self.put_json(RUN, &run)
     }
 
-    /// Accepts the pending draft: it replaces the accepted context and goes
-    /// into the next briefs. Over the cap nothing changes.
+    /// The pending draft, if it is the one `key` names.
+    fn draft_named(&self, key: &DraftKey) -> Result<ContextDraft> {
+        match self.context_draft()? {
+            Some(d) if d.key() == *key => Ok(d),
+            Some(d) => Err(Error::Invalid(format!(
+                "the pending context draft is {}, not {key}: read it again with kitchn context show",
+                d.key()
+            ))),
+            None => Err(Error::Invalid(format!(
+                "no context draft waits (not {key})"
+            ))),
+        }
+    }
+
+    /// Accepts the pending draft `key` names: it replaces the accepted
+    /// context and goes into the next briefs. The decision is logged first;
+    /// a retry after an interruption completes the rest. Over the cap, or
+    /// when the pending draft is another, nothing changes.
     ///
     /// # Errors
-    /// [`Error::Invalid`] without a draft; [`Error::ContextFull`] over the
-    /// cap; a write error.
-    pub fn accept_context(&self, by: &str, now: &str) -> Result<AcceptedContext> {
+    /// [`Error::Invalid`] without that draft; [`Error::ContextFull`] over
+    /// the cap; a write error.
+    pub fn accept_context(&self, key: &DraftKey, by: &str, now: &str) -> Result<AcceptedContext> {
         let _lock = self.lock()?;
-        let Some(draft) = self.context_draft()? else {
-            return Err(Error::Invalid("no context draft waits".into()));
-        };
+        let draft = self.draft_named(key)?;
         let size = u64::try_from(draft.text.len()).unwrap_or(u64::MAX);
         if size > self.cap {
             return Err(Error::ContextFull {
@@ -313,6 +418,7 @@ impl Memory {
                 cap: self.cap,
             });
         }
+        self.note_in_ledger("decided.log", &[format!("context {key} accepted by {by}")])?;
         let accepted = AcceptedContext {
             draft,
             accepted_by: by.to_owned(),
@@ -323,32 +429,23 @@ impl Memory {
         let mut run = self.context_run()?;
         run.behind = Some(0);
         self.put_json(RUN, &run)?;
-        self.note_in_ledger(
-            "decided.log",
-            &[format!(
-                "context-{} accepted by {by}",
-                accepted.draft.commit
-            )],
-        )?;
         Ok(accepted)
     }
 
-    /// Rejects the pending draft: it is removed and noted with `why`; the
-    /// accepted context stays.
+    /// Rejects the pending draft `key` names, logging `why` first, then
+    /// removing it; the accepted context stays.
     ///
     /// # Errors
-    /// [`Error::Invalid`] without a draft; a write error.
-    pub fn reject_context(&self, by: &str, why: &str) -> Result<ContextDraft> {
+    /// [`Error::Invalid`] without that draft; a write error.
+    pub fn reject_context(&self, key: &DraftKey, by: &str, why: &str) -> Result<ContextDraft> {
         let _lock = self.lock()?;
-        let Some(draft) = self.context_draft()? else {
-            return Err(Error::Invalid("no context draft waits".into()));
-        };
-        self.remove(DRAFT)?;
+        let draft = self.draft_named(key)?;
         let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
         self.note_in_ledger(
             "decided.log",
-            &[format!("context-{} rejected by {by}: {why}", draft.commit)],
+            &[format!("context {key} rejected by {by}: {why}")],
         )?;
+        self.remove(DRAFT)?;
         Ok(draft)
     }
 
@@ -379,6 +476,28 @@ impl Memory {
         ))
     }
 }
+
+/// Writes `text` to a new file at `path`, readable by the owner only:
+/// refused if anything is there already (a link included).
+fn write_new_private(path: &std::path::Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let write = |source| Error::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(write)?;
+    f.write_all(text.as_bytes()).map_err(write)
+}
+
+/// The most cells [`line_diff`]'s table may take; past it, the diff is the
+/// old lines removed and the new ones added.
+const MAX_DIFF_CELLS: usize = 250_000;
 
 fn clear_task(run: &mut ContextRun) {
     run.task = None;
@@ -427,6 +546,14 @@ pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
     let olds: Vec<&str> = old.lines().collect();
     let news: Vec<&str> = new.lines().collect();
     let width = news.len().saturating_add(1);
+    if olds.len().saturating_add(1).saturating_mul(width) > MAX_DIFF_CELLS {
+        let mut out: Vec<DiffLine> = olds
+            .iter()
+            .map(|l| DiffLine::Removed((*l).to_owned()))
+            .collect();
+        out.extend(news.iter().map(|l| DiffLine::Added((*l).to_owned())));
+        return out;
+    }
     // lcs[i * width + j]: the common length of a[i..] and b[j..].
     let mut lcs = vec![0_usize; olds.len().saturating_add(1).saturating_mul(width)];
     for i in (0..olds.len()).rev() {
@@ -487,13 +614,20 @@ mod tests {
     }
 
     fn start(m: &Memory, task: &str, commit: &str) -> Result<()> {
-        m.start_context_run(&RunStart {
-            task,
-            commit,
-            branch: "main",
-            root: PathBuf::from("/src/shop"),
-            now: NOW,
-        })
+        m.start_context_run(
+            &RunStart {
+                task,
+                commit,
+                branch: "main",
+                root: PathBuf::from("/src/shop"),
+                now: NOW,
+            },
+            || Ok::<(), Error>(()),
+        )
+    }
+
+    fn key(m: &Memory) -> DraftKey {
+        ok(m.context_draft()).map_or_else(|| unreachable!("a draft"), |d| d.key())
     }
 
     fn ok<T>(r: Result<T>) -> T {
@@ -511,7 +645,7 @@ mod tests {
         assert_eq!(ok(m.context_run()).task, None);
         // Pending: not in briefs.
         assert_eq!(ok(m.context_for_brief()), "");
-        let accepted = ok(m.accept_context("owner", NOW));
+        let accepted = ok(m.accept_context(&key(&m), "owner", NOW));
         assert_eq!(accepted.accepted_by, "owner");
         assert_eq!(ok(m.context_draft()), None);
         assert_eq!(
@@ -535,12 +669,15 @@ mod tests {
             matches!(&third, Err(Error::Invalid(w)) if w.contains("waits for a decision")),
             "{third:?}"
         );
-        let rejected = ok(m.reject_context("sous-chef", "too long"));
+        let rejected = ok(m.reject_context(&key(&m), "sous-chef", "too long"));
         assert_eq!(rejected.task, "shop-context-1");
         ok(start(&m, "shop-context-3", "c2"));
         let log = fs::read_to_string(m.dir().join("decided.log")).unwrap_or_default();
         assert!(
-            log.contains("context-c1 rejected by sous-chef: too long"),
+            log.contains(&format!(
+                "context {} rejected by sous-chef: too long",
+                rejected.key()
+            )),
             "{log}"
         );
     }
@@ -567,30 +704,130 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_over_the_cap_is_not_accepted_and_the_old_context_stays() {
+    fn a_draft_over_the_cap_is_refused_at_collection_with_its_size() {
         let (_tmp, m) = mem(64);
         ok(start(&m, "shop-context-1", "c1"));
         ok(m.draft_context("shop-context-1", "short", NOW));
-        ok(m.accept_context("owner", NOW));
+        ok(m.accept_context(&key(&m), "owner", NOW));
         ok(start(&m, "shop-context-2", "c2"));
-        ok(m.draft_context("shop-context-2", &"x".repeat(65), NOW));
         assert!(matches!(
-            m.accept_context("owner", NOW),
+            m.draft_context("shop-context-2", &"x".repeat(65), NOW),
             Err(Error::ContextFull { size: 65, cap: 64 })
         ));
+        let run = ok(m.context_run());
+        assert_eq!(
+            (run.task, run.failure.as_deref()),
+            (None, Some("the draft was 65 bytes, over the 64-byte cap"))
+        );
+        assert_eq!(ok(m.context_draft()), None);
         assert_eq!(ok(m.context()).map(|c| c.draft.text), Some("short".into()));
-        assert!(ok(m.context_draft()).is_some());
+        // Exactly the cap is kept.
+        ok(start(&m, "shop-context-3", "c3"));
+        ok(m.draft_context("shop-context-3", &"y".repeat(64), NOW));
+    }
+
+    #[test]
+    fn a_decision_names_the_draft_it_saw_and_a_changed_one_is_refused() {
+        let (_tmp, m) = mem(4096);
+        ok(start(&m, "shop-context-1", "c1"));
+        ok(m.draft_context("shop-context-1", "seen", NOW));
+        let seen = key(&m);
+        // Replaced meanwhile (another decider rejected it, a new run drafted).
+        ok(m.reject_context(&seen, "owner", "redo"));
+        ok(start(&m, "shop-context-2", "c2"));
+        ok(m.draft_context("shop-context-2", "unseen", NOW));
+        for refused in [
+            m.accept_context(&seen, "sous-chef", NOW).map(drop),
+            m.reject_context(&seen, "sous-chef", "x").map(drop),
+        ] {
+            assert!(
+                matches!(&refused, Err(Error::Invalid(w)) if w.contains("not shop-context-1@")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(ok(m.context()), None);
+        // Same task, other text: another hash.
+        let tampered: DraftKey = format!("shop-context-2@{}", "0".repeat(16))
+            .parse()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(m.accept_context(&tampered, "owner", NOW).is_err());
+        ok(m.accept_context(&key(&m), "owner", NOW));
+        assert_eq!(ok(m.context()).map(|c| c.draft.text), Some("unseen".into()));
+    }
+
+    #[test]
+    fn a_draft_key_parses_only_task_at_sixteen_hex_digits() {
+        let k: DraftKey = "shop-context-1@00ff00ff00ff00FF"
+            .parse()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(k.to_string(), "shop-context-1@00ff00ff00ff00ff");
+        for bad in ["shop", "@00ff00ff00ff00ff", "t@00ff", "t@zzzzzzzzzzzzzzzz"] {
+            assert!(bad.parse::<DraftKey>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_failed_save_records_no_run() {
+        let (_tmp, m) = mem(4096);
+        let failed = m.start_context_run(
+            &RunStart {
+                task: "shop-context-1",
+                commit: "c1",
+                branch: "main",
+                root: PathBuf::from("/src/shop"),
+                now: NOW,
+            },
+            || Err(Error::Invalid("no record".into())),
+        );
+        assert!(failed.is_err());
+        assert_eq!(ok(m.context_run()).task, None);
+        ok(start(&m, "shop-context-2", "c1"));
+    }
+
+    #[test]
+    fn linked_context_files_are_refused_for_reads_and_writes() {
+        let (tmp, m) = mem(4096);
+        ok(start(&m, "shop-context-1", "c1"));
+        let elsewhere = tmp.path().join("elsewhere.json");
+        let _ = fs::write(&elsewhere, "{}");
+        // A linked draft is not read.
+        let _ = std::os::unix::fs::symlink(&elsewhere, m.dir().join(DRAFT));
+        assert!(matches!(m.context_draft(), Err(Error::Invalid(_))));
+        let _ = fs::remove_file(m.dir().join(DRAFT));
+        // A linked aside copy is replaced, never written through.
+        let _ = std::os::unix::fs::symlink(&elsewhere, m.dir().join("context-draft.json.tmp"));
+        ok(m.draft_context("shop-context-1", "kept here", NOW));
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap_or_default(), "{}");
+        // A linked accepted file is neither read nor written through.
+        let _ = std::os::unix::fs::symlink(&elsewhere, m.dir().join(ACCEPTED));
+        assert!(matches!(m.context(), Err(Error::Invalid(_))));
+        assert!(m.accept_context(&key(&m), "owner", NOW).is_err());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap_or_default(), "{}");
+        assert!(ok(m.context_draft()).is_some(), "the draft still waits");
+    }
+
+    #[test]
+    fn a_huge_diff_falls_back_to_removed_then_added() {
+        let old = "o\n".repeat(600);
+        let new = "n\n".repeat(600);
+        let d = line_diff(&old, &new);
+        assert_eq!(d.len(), 1200);
+        assert_eq!(d.first(), Some(&DiffLine::Removed("o".into())));
+        assert_eq!(d.last(), Some(&DiffLine::Added("n".into())));
     }
 
     #[test]
     fn deciding_without_a_draft_and_a_draft_from_another_task_are_refused() {
         let (_tmp, m) = mem(4096);
+        let none: DraftKey = format!("shop-context-1@{}", "0".repeat(16))
+            .parse()
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(
-            m.accept_context("owner", NOW),
+            m.accept_context(&none, "owner", NOW),
             Err(Error::Invalid(_))
         ));
         assert!(matches!(
-            m.reject_context("owner", "x"),
+            m.reject_context(&none, "owner", "x"),
             Err(Error::Invalid(_))
         ));
         ok(start(&m, "shop-context-1", "c1"));
@@ -606,7 +843,7 @@ mod tests {
         let (_tmp, m) = mem(4096);
         ok(start(&m, "shop-context-1", "c1"));
         ok(m.draft_context("shop-context-1", "x", NOW));
-        ok(m.accept_context("owner", NOW));
+        ok(m.accept_context(&key(&m), "owner", NOW));
         for name in [ACCEPTED, RUN] {
             let mode = ok(
                 fs::metadata(m.dir().join(name)).map_err(|source| Error::Read {

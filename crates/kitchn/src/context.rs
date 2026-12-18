@@ -14,9 +14,9 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use kitchn_core::{
-    AcceptedContext, Agent, Briefs, Card, Config, ContextBrief, ContextDraft, ContextRun,
-    ContextRunStart, Home, Memory, MemoryFile, Post, RexCli, TaskId, TaskState, install_standards,
-    line_diff, output_path, role_card, standards_for, state_of, unix_from_utc,
+    AcceptedContext, Agent, Briefs, Card, Config, ContextBrief, ContextDraft, ContextDraftKey,
+    ContextRun, ContextRunStart, Home, Memory, MemoryFile, Post, RexCli, TaskId, TaskState,
+    install_standards, line_diff, output_path, role_card, standards_for, state_of, unix_from_utc,
 };
 
 use crate::memory::Caller;
@@ -53,13 +53,49 @@ fn stamp(now: &str) -> String {
     }
 }
 
-/// The branch name in a ref such as `origin/main`.
-fn branch_of(base: &str) -> &str {
-    base.strip_prefix("origin/").unwrap_or(base)
+/// The branch `git ls-remote --symref origin HEAD` names as origin's
+/// default (`ref: refs/heads/main\tHEAD`).
+fn symref_branch(out: &str) -> Option<String> {
+    out.lines().find_map(|l| {
+        let (target, name) = l.strip_prefix("ref: refs/heads/")?.split_once('\t')?;
+        (name.trim() == "HEAD" && !target.is_empty()).then(|| target.to_owned())
+    })
 }
 
-/// Starts a context commis for `repo`'s default branch, recorded as the
-/// project's one run: refused while another is at work or a draft waits.
+/// Origin's default branch, asked of origin itself. Refused without an
+/// origin or an answer: never the checked-out branch or a guessed `main`.
+fn remote_default(repo: &Repo) -> Result<String> {
+    if !repo.has_origin() {
+        bail!(
+            "{} has no origin remote: kitchn context reads origin's default branch only",
+            repo.name
+        );
+    }
+    let out = repo
+        .git(&["ls-remote", "--symref", "origin", "HEAD"])
+        .context("reading origin's default branch (git ls-remote --symref origin HEAD)")?;
+    symref_branch(&out).with_context(|| {
+        format!("origin did not name its default branch (git ls-remote --symref origin HEAD said {out:?})")
+    })
+}
+
+/// Origin's default branch and its commit, fetched now.
+fn source(repo: &Repo) -> Result<(String, String)> {
+    let branch = remote_default(repo)?;
+    repo.git(&["fetch", "-q", "origin"])?;
+    let sha = repo
+        .git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/origin/{branch}^{{commit}}"),
+        ])
+        .with_context(|| format!("origin/{branch} is not a commit after a fetch"))?;
+    Ok((branch, sha.trim().to_owned()))
+}
+
+/// Starts a context commis for origin's default branch, recorded as the
+/// project's one run: refused while another is at work or a draft waits,
+/// before anything is created.
 fn start(
     home: &Home,
     repo: &Repo,
@@ -67,59 +103,66 @@ fn start(
     model: Option<String>,
 ) -> Result<(TaskId, std::path::PathBuf)> {
     let memory = crate::memory::open(home, &repo.project)?;
+    if let Some(busy) = memory.context_busy()? {
+        bail!("{busy}");
+    }
     let (station_agent, station_model) = crate::launch::station(home, &repo.root, Post::Commis)?;
     let (agent, model) = choose_worker(agent, model, (station_agent, station_model));
     crate::launch::agent_bin(agent)?;
     let now = now_utc();
-    let base = repo.default_base();
-    let branch = branch_of(&base).to_owned();
-    // The branch's commit on origin, fetched now: never the working tree or
-    // the checkout's current branch.
-    if repo.has_origin() {
-        repo.git(&["fetch", "-q", "origin"])?;
-    }
-    let probe = repo
-        .git(&["rev-parse", &format!("{base}^{{commit}}")])
-        .with_context(|| format!("{base} is not a commit"))?;
-    let commit = probe.trim();
+    let (branch, sha) = source(repo)?;
     let id = TaskId::fresh(&format!(
         "{}-context-{}-{}-{agent}",
         repo.name,
-        commit.get(..8).unwrap_or(commit),
+        sha.get(..8).unwrap_or(&sha),
         stamp(&now)
     ))?;
     let rex = RexCli::from_env();
     crate::cook::refuse_open(home, &rex, &id)?;
-    let short = commit.get(..12).unwrap_or(commit).to_owned();
+    let place = crate::launch::repo_place(&rex, &repo.project)?;
     let wt = home
         .root()
         .join("worktrees")
         .join(&repo.name)
-        .join(format!("context-{short}"));
-    let sha = detached_checkout(repo, &wt, Some(&base))?;
-    memory.start_context_run(&ContextRunStart {
-        task: id.as_str(),
-        commit: &sha,
-        branch: &branch,
-        root: repo.root.clone(),
-        now: &now,
-    })?;
-    let launched = launch(
-        home,
-        repo,
-        &rex,
-        &memory,
-        Launch {
-            id: &id,
-            wt: &wt,
-            sha: &sha,
+        .join(format!("context-{}", sha.get(..12).unwrap_or(&sha)));
+    detached_checkout(repo, &wt, Some(&sha))?;
+    let brief = brief(home, repo, &memory, &wt, &sha, &branch)?;
+    let mut extra = BTreeMap::new();
+    extra.insert("context".into(), serde_json::Value::Bool(true));
+    // The record and the run are saved in one step under the memory's
+    // lock: a collector never sees a run without its task.
+    let mut prepared = None;
+    memory.start_context_run(
+        &ContextRunStart {
+            task: id.as_str(),
+            commit: &sha,
             branch: &branch,
-            agent,
-            model,
+            root: repo.root.clone(),
+            now: &now,
         },
-    );
-    match launched {
-        Ok(out) => Ok((id, out)),
+        || -> Result<()> {
+            prepared = Some(prepare_brief(
+                home,
+                repo,
+                Start {
+                    id: &id,
+                    wt: &wt,
+                    base_sha: &sha,
+                    question: "",
+                    agent,
+                    model,
+                    title: format!("context ({agent})"),
+                },
+                brief,
+                extra,
+            )?);
+            Ok(())
+        },
+    )?;
+    let prepared = prepared.context("the context run was recorded without its task")?;
+    let out = prepared.out.clone();
+    match crate::research::open(home, &rex, prepared, place) {
+        Ok(_) => Ok((id, out)),
         Err(e) => {
             // A pane that may run keeps the run; one that never opened ends it.
             if crate::research::opened_unsaved(&e).is_none() && !crate::launch::open_unconfirmed(&e)
@@ -131,35 +174,18 @@ fn start(
     }
 }
 
-/// One context commis to launch.
-struct Launch<'a> {
-    id: &'a TaskId,
-    wt: &'a Path,
-    sha: &'a str,
-    branch: &'a str,
-    agent: Agent,
-    model: Option<String>,
-}
-
-/// Writes the brief and record and opens the commis; where its result goes.
-fn launch(
+/// The context commis's brief.
+fn brief(
     home: &Home,
     repo: &Repo,
-    rex: &RexCli,
     memory: &Memory,
-    run: Launch<'_>,
-) -> Result<std::path::PathBuf> {
-    let Launch {
-        id,
-        wt,
-        sha,
-        branch,
-        agent,
-        model,
-    } = run;
+    wt: &Path,
+    sha: &str,
+    branch: &str,
+) -> Result<String> {
     let standards_dir = install_standards(home.root())?;
     let notes = crate::memory::for_project_brief(home, &repo.project, MemoryFile::Commis);
-    let brief = Briefs::new()?.render(
+    Ok(Briefs::new()?.render(
         "context.md",
         &ContextBrief {
             slug: repo.slug.clone(),
@@ -175,28 +201,7 @@ fn launch(
                 .collect(),
         },
         &notes,
-    )?;
-    let place = crate::launch::repo_place(rex, &repo.project)?;
-    let mut extra = BTreeMap::new();
-    extra.insert("context".into(), serde_json::Value::Bool(true));
-    let prepared = prepare_brief(
-        home,
-        repo,
-        Start {
-            id,
-            wt,
-            base_sha: sha,
-            question: "",
-            agent,
-            model,
-            title: format!("context ({agent})"),
-        },
-        brief,
-        extra,
-    )?;
-    let out = prepared.out.clone();
-    crate::research::open(home, rex, prepared, place)?;
-    Ok(out)
+    )?)
 }
 
 /// What [`collect`] found.
@@ -221,10 +226,22 @@ enum Outcome {
     Failed(String),
 }
 
-/// The run's task's outcome.
-fn outcome(home: &Home, rex: &RexCli, task: &str) -> Outcome {
+/// How long a run may have no task record before it counts as failed.
+const STARTUP_SECS: u64 = 10 * 60;
+
+/// The run's task's outcome. A run with no record yet is starting until
+/// [`STARTUP_SECS`] after `started_at`; a state that cannot be read now is
+/// still running: only a confirmed end clears the run.
+fn outcome(home: &Home, rex: &RexCli, task: &str, started_at: Option<&str>, now: u64) -> Outcome {
     let Some(meta) = TaskId::new(task).ok().and_then(|id| home.load(&id).ok()) else {
-        return Outcome::Failed(format!("{task} has no record"));
+        let young = started_at
+            .and_then(unix_from_utc)
+            .is_some_and(|t| now.saturating_sub(t) < STARTUP_SECS);
+        return if young {
+            Outcome::Running
+        } else {
+            Outcome::Failed(format!("{task} has no record"))
+        };
     };
     match state_of(home, &meta, rex) {
         Ok(TaskState::Done) => match std::fs::read_to_string(output_path(home, &meta)) {
@@ -232,8 +249,9 @@ fn outcome(home: &Home, rex: &RexCli, task: &str) -> Outcome {
             Err(e) => Outcome::Failed(format!("its result could not be read: {e}")),
         },
         Ok(TaskState::Failed) => Outcome::Failed(format!("{task} ended without a result")),
-        Ok(TaskState::Working | TaskState::Starting | TaskState::Blocked(_)) => Outcome::Running,
-        Err(e) => Outcome::Failed(format!("{task}: {e}")),
+        Ok(TaskState::Working | TaskState::Starting | TaskState::Blocked(_)) | Err(_) => {
+            Outcome::Running
+        }
     }
 }
 
@@ -244,24 +262,28 @@ fn outcome(home: &Home, rex: &RexCli, task: &str) -> Outcome {
 /// When the memory cannot be read or written.
 pub fn collect(home: &Home, rex: &RexCli, project: &str) -> Result<Collected> {
     let memory = crate::memory::open(home, project)?;
-    let Some(task) = memory.context_run()?.task else {
+    let run = memory.context_run()?;
+    let Some(task) = run.task else {
         return Ok(Collected::Nothing);
     };
     let now = now_utc();
-    let line = match outcome(home, rex, &task) {
+    let line = match outcome(home, rex, &task, run.started_at.as_deref(), now_secs()) {
         Outcome::Running => return Ok(Collected::Nothing),
         Outcome::Done(text) => match memory.draft_context(&task, &text, &now) {
             Ok(draft) => {
+                let key = draft.key();
                 let line = format!(
-                    "kitchn context draft from {task} ({} at {}, {} bytes): read it with kitchn context show, then kitchn context accept, or kitchn context reject --why \"<reason>\"",
+                    "kitchn context draft {key} ({} at {}, {} bytes): read it with kitchn context show, then kitchn context accept {key}, or kitchn context reject {key} --why \"<reason>\"",
                     draft.branch,
                     draft.commit.get(..12).unwrap_or(&draft.commit),
-                    draft.text.len()
+                    draft.text.len(),
                 );
                 let _ = crate::memory::tell_if_open(home, project, &line);
                 return Ok(Collected::Drafted(draft));
             }
-            Err(kitchn_core::Error::Invalid(why)) => why,
+            Err(e @ (kitchn_core::Error::Invalid(_) | kitchn_core::Error::ContextFull { .. })) => {
+                e.to_string()
+            }
             Err(e) => return Err(e.into()),
         },
         Outcome::Failed(why) => {
@@ -301,11 +323,9 @@ pub fn stale(behind: u64, made_at: &str, now: u64, commits: u32, days: u32) -> b
         .is_some_and(|t| now.saturating_sub(t) >= u64::from(days).saturating_mul(DAY_SECS))
 }
 
-/// How many commits `origin/<branch>` is past `commit`, after a fetch.
+/// How many commits `origin/<branch>` is past `commit`, as the local
+/// remote-tracking refs know it (fetch first to know more).
 fn behind(repo: &Repo, commit: &str, branch: &str) -> Result<u64> {
-    if repo.has_origin() {
-        repo.git(&["fetch", "-q", "origin"])?;
-    }
     let count = repo.git(&["rev-list", "--count", &format!("{commit}..origin/{branch}")])?;
     count
         .trim()
@@ -349,7 +369,7 @@ fn beat(home: &Home, rex: &RexCli, cfg: &Config, project: &str, confirm: bool) -
     if has_run && confirm {
         match collect(home, rex, project)? {
             Collected::Nothing => {}
-            Collected::Drafted(d) => println!("{project}: context draft from {}", d.task),
+            Collected::Drafted(d) => println!("{project}: context draft {}", d.key()),
             Collected::Failed(why) => println!("{project}: context run failed: {why}"),
         }
     }
@@ -367,32 +387,55 @@ fn beat(home: &Home, rex: &RexCli, cfg: &Config, project: &str, confirm: bool) -
     ) {
         return Ok(());
     }
-    let repo = Repo::resolve(&accepted.draft.root)?;
-    let count = behind(&repo, &accepted.draft.commit, &accepted.draft.branch);
-    if confirm {
-        memory.note_context_check(count.as_ref().ok().copied(), &now_utc())?;
-    }
-    let count = count?;
-    if !stale(
-        count,
-        &accepted.draft.made_at,
-        now,
-        cfg.context_refresh_commits,
-        cfg.context_refresh_days,
-    ) {
+    if !confirm {
+        // A preview fetches and writes nothing: what the local refs know.
+        let repo = Repo::resolve(&accepted.draft.root)?;
+        let count = behind(&repo, &accepted.draft.commit, &accepted.draft.branch)?;
+        if stale(
+            count,
+            &accepted.draft.made_at,
+            now,
+            cfg.context_refresh_commits,
+            cfg.context_refresh_days,
+        ) {
+            println!("would refresh {project}'s context: {count} commits behind (before a fetch)");
+        }
         return Ok(());
     }
-    if !confirm {
-        println!("would refresh {project}'s context: {count} commits behind");
+    // Every failure from here holds the next try back a day.
+    let failed = |e: anyhow::Error| -> Result<()> {
+        memory.note_context_failure(&format!("{e:#}"), &now_utc())?;
+        Err(e)
+    };
+    let compared = Repo::resolve(&accepted.draft.root).and_then(|repo| {
+        let (branch, _) = source(&repo)?;
+        let count = behind(&repo, &accepted.draft.commit, &branch)?;
+        Ok((repo, branch, count))
+    });
+    let (repo, branch, count) = match compared {
+        Ok(c) => c,
+        Err(e) => return failed(e),
+    };
+    memory.note_context_check(Some(count), &now_utc())?;
+    let moved = branch != accepted.draft.branch;
+    if !moved
+        && !stale(
+            count,
+            &accepted.draft.made_at,
+            now,
+            cfg.context_refresh_commits,
+            cfg.context_refresh_days,
+        )
+    {
         return Ok(());
     }
     match start(home, &repo, None, None) {
+        Ok((id, _)) if moved => println!(
+            "{project}: origin's default branch is now {branch}, not {}: refresh {id} started",
+            accepted.draft.branch
+        ),
         Ok((id, _)) => println!("{project}: context {count} commits old: refresh {id} started"),
-        Err(e) => {
-            // No retry for a day, whatever stopped it.
-            memory.note_context_failure(&format!("{e:#}"), &now_utc())?;
-            return Err(e);
-        }
+        Err(e) => return failed(e),
     }
     Ok(())
 }
@@ -450,18 +493,18 @@ fn showing(
     if let Some(d) = draft {
         out.push(String::new());
         out.push(format!(
-            "draft from {} ({} at {}, {} bytes), against the accepted one:",
-            d.task,
+            "draft {} ({} at {}, {} bytes), against the accepted one:",
+            d.key(),
             d.branch,
             d.commit,
             d.text.len()
         ));
         let old = accepted.map(|c| c.draft.text.as_str()).unwrap_or_default();
         out.extend(line_diff(old, &d.text).iter().map(ToString::to_string));
-        out.push(
-            "accept: kitchn context accept · reject: kitchn context reject --why \"<reason>\""
-                .into(),
-        );
+        out.push(format!(
+            "accept: kitchn context accept {key} · reject: kitchn context reject {key} --why \"<reason>\"",
+            key = d.key()
+        ));
     }
     if let Some(t) = &run.task {
         out.push(String::new());
@@ -501,11 +544,12 @@ pub fn run_show(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `kitchn context accept`.
-pub fn run_accept(dir: &Path) -> Result<()> {
+/// `kitchn context accept <task>@<hash>`.
+pub fn run_accept(dir: &Path, key: &str) -> Result<()> {
+    let key: ContextDraftKey = key.parse()?;
     let (_, caller, memory, project) = open_for(dir)?;
     let by = decider(&caller)?;
-    let c = memory.accept_context(by, &now_utc())?;
+    let c = memory.accept_context(&key, by, &now_utc())?;
     println!(
         "{project}: context from {} at {} accepted; every brief carries it now",
         c.draft.branch, c.draft.commit
@@ -513,15 +557,16 @@ pub fn run_accept(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `kitchn context reject`.
-pub fn run_reject(dir: &Path, why: &str) -> Result<()> {
+/// `kitchn context reject <task>@<hash> --why`.
+pub fn run_reject(dir: &Path, key: &str, why: &str) -> Result<()> {
+    let key: ContextDraftKey = key.parse()?;
     let why = why.trim();
     if why.is_empty() {
         bail!("say why with --why: the next draft learns nothing from a bare no");
     }
     let (_, caller, memory, project) = open_for(dir)?;
     let by = decider(&caller)?;
-    let d = memory.reject_context(by, why)?;
+    let d = memory.reject_context(&key, by, why)?;
     println!(
         "{project}: context draft from {} rejected; the accepted context stays",
         d.task
@@ -578,15 +623,43 @@ mod tests {
     }
 
     #[test]
-    fn a_stamp_has_the_day_and_the_second() {
-        assert_eq!(stamp("2026-12-18T10:15:07Z"), "1218-101507");
-        assert_eq!(stamp("2026"), "2026");
+    fn origins_default_comes_from_its_symref_only() {
+        let out = "ref: refs/heads/trunk\tHEAD\n0123abcd\tHEAD\n";
+        assert_eq!(symref_branch(out).as_deref(), Some("trunk"));
+        assert_eq!(
+            symref_branch("0123abcd\tHEAD\n"),
+            None,
+            "no symref: refused"
+        );
+        assert_eq!(symref_branch(""), None);
+        assert_eq!(symref_branch("ref: refs/heads/main\trefs/heads/x\n"), None);
     }
 
     #[test]
-    fn the_default_branch_is_named_without_its_remote() {
-        assert_eq!(branch_of("origin/main"), "main");
-        assert_eq!(branch_of("trunk"), "trunk");
+    fn a_run_without_a_record_is_starting_until_the_timeout() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let rex = RexCli::from_env();
+        let started = at("2026-12-10T12:00:00Z");
+        let at_start = Some("2026-12-10T12:00:00Z");
+        assert_eq!(
+            outcome(&home, &rex, "shop-context-1", at_start, started + 60),
+            Outcome::Running
+        );
+        assert!(matches!(
+            outcome(&home, &rex, "shop-context-1", at_start, started + STARTUP_SECS),
+            Outcome::Failed(w) if w.contains("has no record")
+        ));
+        assert!(matches!(
+            outcome(&home, &rex, "shop-context-1", None, started),
+            Outcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn a_stamp_has_the_day_and_the_second() {
+        assert_eq!(stamp("2026-12-18T10:15:07Z"), "1218-101507");
+        assert_eq!(stamp("2026"), "2026");
     }
 
     #[test]

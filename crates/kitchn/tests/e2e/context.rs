@@ -33,10 +33,20 @@ fn wait_for_draft(k: &Kitchen, text: &str) -> String {
     wait_for("the context draft", || {
         let run = k.kitchn(&["context", "show"]).ok("kitchn context show");
         run.stdout
-            .contains("draft from ")
+            .contains("\ndraft ")
             .then_some(run.stdout)
             .filter(|s| s.contains(text))
     })
+}
+
+/// The pending draft's name in `kitchn context show`'s output.
+fn draft_key(shown: &str) -> String {
+    shown
+        .lines()
+        .find_map(|l| l.strip_prefix("draft "))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| unreachable!("no draft in {shown}"))
+        .to_owned()
 }
 
 /// Sets `key` in kitchn's settings.
@@ -109,7 +119,9 @@ fn a_draft_from_origin_reaches_briefs_only_once_accepted_and_refreshes_when_stal
             .unwrap_or_default()
     };
     assert!(!brief(&cook).contains("## Project context"));
-    let refused = k.kitchn_as(&cook, &["context", "accept"]);
+    let key = draft_key(&shown);
+    assert!(key.starts_with(&format!("{first_task}@")), "{key}");
+    let refused = k.kitchn_as(&cook, &["context", "accept", &key]);
     assert_eq!(
         refused.code,
         Some(2),
@@ -125,7 +137,8 @@ fn a_draft_from_origin_reaches_briefs_only_once_accepted_and_refreshes_when_stal
     );
 
     // The owner accepts: the next brief carries it ahead of the memory.
-    k.kitchn(&["context", "accept"]).ok("kitchn context accept");
+    k.kitchn(&["context", "accept", &key])
+        .ok("kitchn context accept");
     k.kitchn(&["remember", "Prices are in cents"])
         .ok("remember");
     let (second, _, _) = k.cook("Show the cart count");
@@ -158,7 +171,7 @@ fn a_draft_from_origin_reaches_briefs_only_once_accepted_and_refreshes_when_stal
     let shown = wait_for_draft(&k, "+ A store. Build with just.");
     assert!(shown.contains("- A store. Build with make."), "{shown}");
     assert!(
-        shown.contains("A store. Build with make.\n\ndraft from"),
+        shown.contains("A store. Build with make.\n\ndraft "),
         "{shown}"
     );
     // A draft waits: the next beat starts nothing.
@@ -167,9 +180,40 @@ fn a_draft_from_origin_reaches_briefs_only_once_accepted_and_refreshes_when_stal
     k.settle();
     assert_eq!(context_runs(&k).len(), 2, "one refresh at a time");
     // Rejected with a reason: the accepted context stays in briefs.
-    k.kitchn(&["context", "reject", "--why", "too vague"])
-        .ok("kitchn context reject");
+    // A wrong name decides nothing.
+    let wrong = k.kitchn(&["context", "reject", &key, "--why", "stale name"]);
+    assert_eq!(wrong.code, Some(2), "{}", wrong.stdout);
+    k.kitchn(&[
+        "context",
+        "reject",
+        &draft_key(&shown),
+        "--why",
+        "too vague",
+    ])
+    .ok("kitchn context reject");
     let (third, _, _) = k.cook("Show the cart tax");
     assert!(brief(&third).contains("A store. Build with make."));
     assert!(!brief(&third).contains("Build with just"));
+}
+
+#[test]
+fn a_checkout_without_origin_is_refused_before_anything_starts() {
+    let k = Kitchen::new();
+    k.start();
+    let repo = k.root().join("src/shop");
+    k.git(&repo, &["remote", "remove", "origin"]);
+    let run = k.kitchn(&["context"]);
+    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    assert!(
+        run.stderr
+            .contains("has no origin remote: kitchn context reads origin's default branch only"),
+        "{}",
+        run.stderr
+    );
+    assert!(context_runs(&k).is_empty());
+    let made = fs::read_dir(k.kr_home().join("worktrees/shop")).is_ok_and(|d| {
+        d.filter_map(std::result::Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("context-"))
+    });
+    assert!(!made, "no worktree for a refused start");
 }

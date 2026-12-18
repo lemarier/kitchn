@@ -319,16 +319,20 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// What `chosen` changes from `global`, as a project's overrides.
-fn overrides(global: &Config, chosen: &Config) -> ProjectConfig {
-    let mut p = ProjectConfig::default();
-    if chosen.gh_user != global.gh_user {
-        p.gh_user.clone_from(&chosen.gh_user);
-    }
-    if chosen.branch_prefix != global.branch_prefix {
-        p.branch_prefix = Some(chosen.branch_prefix.clone());
-    }
-    p.stations = chosen.stations.beyond(&global.stations);
+/// `project`'s overrides after a form chose `chosen`: its account and prefix
+/// where they differ from `global`, its stations as the form set them (else
+/// what differs from the global ones), and the rest (skills) as stored.
+fn overrides(global: &Config, project: &str, chosen: &Config) -> ProjectConfig {
+    let mut p = global.projects.get(project).cloned().unwrap_or_default();
+    p.gh_user = chosen
+        .gh_user
+        .clone()
+        .filter(|_| chosen.gh_user != global.gh_user);
+    p.branch_prefix = Some(chosen.branch_prefix.clone()).filter(|b| *b != global.branch_prefix);
+    p.stations = chosen.projects.get(project).map_or_else(
+        || chosen.stations.beyond(&global.stations),
+        |c| c.stations.clone(),
+    );
     p
 }
 
@@ -345,7 +349,7 @@ pub fn save_choice(
         *global = chosen;
         return Ok(format!("saved {}", path.display()));
     };
-    let p = overrides(global, &chosen);
+    let p = overrides(global, project, &chosen);
     if p == ProjectConfig::default() {
         global.projects.remove(project);
     } else {
@@ -459,7 +463,9 @@ pub fn run_config(edit: bool) -> Result<()> {
     if !edit {
         println!("{}", fs::read_to_string(&path)?.trim_end());
         println!("# {}", path.display());
-        let config = Config::read(&home).unwrap_or_else(|_| Config::from_git());
+        // An invalid file is shown above, then refused, as any command would.
+        let config = Config::read(&home)
+            .with_context(|| format!("{} is not valid (kitchn config edit)", path.display()))?;
         for line in stations_summary(&config) {
             println!("{line}");
         }
@@ -493,10 +499,10 @@ mod tests {
     fn overrides_keep_only_what_differs() {
         let global = Config::for_name("Dana");
         let mut chosen = global.clone();
-        assert_eq!(overrides(&global, &chosen), ProjectConfig::default());
+        assert_eq!(overrides(&global, "eu", &chosen), ProjectConfig::default());
         chosen.gh_user = Some("work".into());
         chosen.stations.cook.agent = Some(Agent::Codex);
-        let p = overrides(&global, &chosen);
+        let p = overrides(&global, "eu", &chosen);
         assert_eq!(
             (p.gh_user.as_deref(), p.branch_prefix, p.stations.cook.agent),
             (Some("work"), None, Some(Agent::Codex))

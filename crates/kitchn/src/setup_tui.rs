@@ -179,7 +179,18 @@ impl Form {
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
-            own: current.stations.clone(),
+            // A project's form sets what the project stores, even where it
+            // equals the global value; the global form, the global stations.
+            own: project.map_or_else(
+                || current.stations.clone(),
+                |p| {
+                    current
+                        .projects
+                        .get(p)
+                        .map(|c| c.stations.clone())
+                        .unwrap_or_default()
+                },
+            ),
             base: Stations::default(),
             min_free: current.min_free_gb.to_string(),
             palette: if palette_already {
@@ -207,12 +218,10 @@ impl Form {
     }
 
     /// For a project's form: `global` are the global stations, which its
-    /// unset stations fall back to; the form then sets only the project's
-    /// own (the values of `current` that differ from them).
+    /// unset stations show as their fallback.
     #[must_use]
     pub fn under(mut self, global: &Stations) -> Self {
         if self.project.is_some() {
-            self.own = self.own.beyond(global);
             self.base = global.clone();
         }
         self
@@ -296,7 +305,9 @@ impl Form {
         }
     }
 
-    /// The settings as typed, or what is wrong with them.
+    /// The settings as typed, or what is wrong with them. For a project's
+    /// form, `base` is the project's settings (`for_project`), and its
+    /// stations as set in the form are under `projects`.
     ///
     /// # Errors
     /// A message for the first invalid field.
@@ -326,6 +337,10 @@ impl Form {
         owner.clone_into(&mut c.owner);
         prefix.clone_into(&mut c.branch_prefix);
         c.stations = self.base.overridden_by(&self.own);
+        if let Some(p) = &self.project {
+            // What the project stores: saved as it is (save_choice).
+            c.projects.entry(p.clone()).or_default().stations = self.own.clone();
+        }
         c.gh_user = self
             .gh
             .checked_sub(1)
@@ -1048,6 +1063,71 @@ mod tests {
         assert_eq!(
             eu.map(|s| (s.cook.agent, s.cook.model, s.expediter.agent)),
             Some((Some(Agent::Codex), None, None))
+        );
+    }
+
+    /// Saves `form` as `kitchn setup eu` does, over `global` as it is now.
+    fn save_eu(form: &Form, global: &mut Config) {
+        let chosen = form
+            .result(&global.for_project("eu"))
+            .map_or_else(|e| unreachable!("{e}"), |(c, _)| c);
+        let home = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        crate::setup::save_choice(
+            &kitchn_core::Home::new(home.path()),
+            global,
+            Some("eu"),
+            chosen,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_project_value_equal_to_the_global_one_stays_its_own() {
+        let mut global = Config::for_name("Dana");
+        global.stations.cook.model = Some("luna".into());
+        let mut eu = kitchn_core::ProjectConfig::default();
+        eu.stations.cook.model = Some("luna".into());
+        eu.skills = Some(vec!["drafting".into()]);
+        global.projects.insert("eu".into(), eu);
+        let mut f = project_form(&global);
+        assert_eq!(f.own.cook.model.as_deref(), Some("luna"));
+        while f.field() != Field::Station(Post::Inspector) {
+            press(&mut f, KeyCode::Down);
+        }
+        typed(&mut f, "sol");
+        save_eu(&f, &mut global);
+        global.stations.cook.model = Some("other".into());
+        let eu = global.for_project("eu");
+        assert_eq!(
+            (
+                eu.station(Post::Cook).1.as_deref(),
+                eu.station(Post::Inspector).1.as_deref()
+            ),
+            (Some("luna"), Some("sol"))
+        );
+        assert_eq!(eu.skills, ["drafting"], "skills survive a station edit");
+    }
+
+    #[test]
+    fn a_stale_form_does_not_pin_an_inherited_value() {
+        let mut global = Config::for_name("Dana");
+        global.stations.cook.model = Some("luna".into());
+        let mut f = project_form(&global);
+        // Elsewhere, the global cook model changes while the form is open.
+        global.stations.cook.model = Some("sol".into());
+        while f.field() != Field::Station(Post::Inspector) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Right);
+        save_eu(&f, &mut global);
+        let eu = global.projects.get("eu").map(|p| p.stations.clone());
+        assert_eq!(
+            eu.map(|s| (s.cook.model, s.inspector.agent)),
+            Some((None, Some(Agent::Claude)))
+        );
+        assert_eq!(
+            global.for_project("eu").station(Post::Cook).1.as_deref(),
+            Some("sol")
         );
     }
 

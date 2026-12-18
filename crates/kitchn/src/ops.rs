@@ -68,13 +68,29 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
                 return Err(Exit(10).into());
             }
             Poll::Settled { failed } => {
-                status::run(false, false, true, &names)?;
+                status::run(
+                    false,
+                    false,
+                    status::List {
+                        paths: true,
+                        all: true,
+                    },
+                    &names,
+                )?;
                 return if failed { Err(Exit(11).into()) } else { Ok(()) };
             }
             Poll::Working => {}
         }
         if limit.is_some_and(|l| started.elapsed().as_secs() >= l) {
-            status::run(false, false, true, &names)?;
+            status::run(
+                false,
+                false,
+                status::List {
+                    paths: true,
+                    all: true,
+                },
+                &names,
+            )?;
             return Err(Exit(124).into());
         }
         thread::sleep(POLL);

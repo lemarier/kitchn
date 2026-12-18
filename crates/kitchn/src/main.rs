@@ -543,6 +543,10 @@ enum Command {
         /// Show each task's output path too.
         #[arg(long, conflicts_with = "json")]
         paths: bool,
+        /// Show every settled task, not only the 10 newest (--json always
+        /// has every task).
+        #[arg(long)]
+        all: bool,
         /// Only these tasks.
         ids: Vec<String>,
     },
@@ -746,12 +750,7 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Status {
-            json,
-            record,
-            paths,
-            ids,
-        } => status::run(json, record, paths, &ids),
+        cmd @ Command::Status { .. } => run_status(cmd),
         Command::Board { project } => board::run(project),
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
@@ -849,6 +848,20 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 /// `kitchn context`.
+fn run_status(cmd: Command) -> Result<()> {
+    let Command::Status {
+        json,
+        record,
+        paths,
+        all,
+        ids,
+    } = cmd
+    else {
+        anyhow::bail!("not a status command");
+    };
+    status::run(json, record, status::List { paths, all }, &ids)
+}
+
 fn run_context(cmd: Command) -> Result<()> {
     let Command::Context {
         action,

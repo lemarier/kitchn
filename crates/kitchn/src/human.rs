@@ -330,6 +330,41 @@ pub fn in_dir(dir: &Path) -> String {
     }
 }
 
+/// `text` in at most `width` terminal cells, its middle replaced by `…`
+/// when cut: `kitchen-board-r…-phase-2`.
+#[must_use]
+pub fn cut_middle(text: &str, width: usize) -> String {
+    if cells(text) <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let room = width - 1;
+    let tail_room = room / 2;
+    let head = cut_cells(text.chars(), room - tail_room);
+    let tail: String = cut_cells(text.chars().rev(), tail_room)
+        .chars()
+        .rev()
+        .collect();
+    format!("{head}…{tail}")
+}
+
+/// The first characters of `chars` that fit in `room` cells.
+fn cut_cells(chars: impl Iterator<Item = char>, room: usize) -> String {
+    let mut kept = String::new();
+    let mut used = 0;
+    for c in chars {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > room {
+            break;
+        }
+        used += w;
+        kept.push(c);
+    }
+    kept
+}
+
 /// `text` as one shell word: as it is when nothing in it needs quoting,
 /// else in single quotes.
 #[must_use]
@@ -385,6 +420,8 @@ pub struct Table {
     rows: Vec<Vec<Cell>>,
     /// The column cut to the width.
     flex: Option<usize>,
+    /// A column held to at most this many cells, cut in its middle.
+    cap: Option<(usize, usize)>,
 }
 
 impl Table {
@@ -394,7 +431,16 @@ impl Table {
         Self {
             rows: Vec::new(),
             flex: Some(flex),
+            cap: None,
         }
+    }
+
+    /// Holds `column` to at most `cells` cells, cutting longer text in its
+    /// middle so both ends stay readable.
+    #[must_use]
+    pub const fn capped(mut self, column: usize, cells: usize) -> Self {
+        self.cap = Some((column, cells));
+        self
     }
 
     /// How many rows it has.
@@ -429,6 +475,11 @@ impl Table {
                     .unwrap_or(0)
             })
             .collect();
+        if let Some((column, most)) = self.cap
+            && let Some(w) = widths.get_mut(column)
+        {
+            *w = (*w).min(most);
+        }
         if let Some(flex) = self.flex {
             let width = look.width.unwrap_or(PIPE_WIDTH);
             let shown = widths.iter().filter(|w| **w > 0).count();
@@ -459,7 +510,11 @@ impl Table {
                     }
                     first = false;
                     let cell = row.get(c).cloned().unwrap_or_default();
-                    let text = cut(&cell.text, *width);
+                    let text = if self.cap.is_some_and(|(column, _)| column == c) {
+                        cut_middle(&cell.text, *width)
+                    } else {
+                        cut(&cell.text, *width)
+                    };
                     let pad = " ".repeat(width.saturating_sub(cells(&text)));
                     let shown = cell
                         .tone
@@ -743,6 +798,38 @@ mod tests {
                 .glyph_cell(Glyph::Failed)
                 .text
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_middle_cut_keeps_both_ends() {
+        assert_eq!(
+            cut_middle("kitchen-board-redesign-phase-2", 40),
+            "kitchen-board-redesign-phase-2"
+        );
+        assert_eq!(
+            cut_middle("kitchen-board-redesign-phase-2", 16),
+            "kitchen-…phase-2"
+        );
+        assert_eq!(cells(&cut_middle("kitchen-board-redesign-phase-2", 16)), 16);
+        assert_eq!(cut_middle("abc", 0), "");
+        assert_eq!(cut_middle("abcdef", 1), "…");
+    }
+
+    #[test]
+    fn a_capped_column_gives_its_room_to_the_flexible_one() {
+        let look = Look {
+            width: Some(40),
+            ..Look::plain(NOW, "/h")
+        };
+        let mut t = Table::with_flex(1).capped(0, 12);
+        t.row(vec![
+            Cell::new("en-304-620-1-draft-answers-inspect-1"),
+            Cell::new("inspection of the draft answers to the review"),
+        ]);
+        assert_eq!(
+            t.lines(&look, 2),
+            ["  en-304…ect-1  inspection of the draft…"]
         );
     }
 

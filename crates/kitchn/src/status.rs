@@ -138,7 +138,7 @@ pub fn load_tasks(home: &Home, ids: &[String]) -> Result<Vec<TaskMeta>> {
         .collect()
 }
 
-pub fn run(json: bool, record: bool, paths: bool, ids: &[String]) -> Result<()> {
+pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let tasks = load_tasks(&home, ids)?;
@@ -199,8 +199,30 @@ pub fn run(json: bool, record: bool, paths: bool, ids: &[String]) -> Result<()> 
     } else {
         Vec::new()
     };
-    write!(out, "{}", render(&Look::stdout(), &rows, &asks, paths))?;
+    // Named tasks are all shown.
+    let list = List {
+        all: list.all || !ids.is_empty(),
+        ..list
+    };
+    write!(out, "{}", render(&Look::stdout(), &rows, &asks, list))?;
     Ok(())
+}
+
+/// How many settled tasks plain `status` shows without `--all`, newest
+/// first.
+const SETTLED_SHOWN: usize = 10;
+
+/// The widest a task id is shown, cut in its middle past it: the title
+/// gets the rest of the line.
+const ID_CELLS: usize = 32;
+
+/// What plain `status` lists beyond its default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct List {
+    /// Each task's output path.
+    pub paths: bool,
+    /// Every settled task, not only the newest [`SETTLED_SHOWN`].
+    pub all: bool,
 }
 
 /// A sous-chef's open question to the owner.
@@ -288,9 +310,46 @@ impl Group {
     }
 }
 
+/// A task's row: glyph, id, title, agent, state in its group's colour,
+/// when it was last heard from, and with `paths` its output path.
+fn task_cells(look: &Look, r: &Row, group: Group, paths: bool) -> Vec<Cell> {
+    let tone = match group {
+        Group::Stuck if r.state == TaskState::Failed => Tone::Failed,
+        Group::Stuck => Tone::Owner,
+        Group::Working => Tone::Work,
+        Group::Settled => Tone::Done,
+    };
+    let mut cells = vec![
+        look.glyph_cell(Glyph::of_state(&r.state)),
+        Cell::new(r.meta.id.as_str()),
+        Cell::new(human::named(&r.meta)),
+        Cell::new(r.meta.agent.to_string()),
+        Cell::new(r.state.to_string()).tone(tone),
+        Cell::new(r.heard.as_deref().map(|h| look.ago(h)).unwrap_or_default()).right(),
+    ];
+    if paths {
+        cells.push(Cell::new(look.path(&r.output)));
+    }
+    cells
+}
+
+/// The next step: answer the first question to the owner, else look at
+/// the first stuck task.
+fn next_step(rows: &[Row], asks: &[Asked]) -> Option<String> {
+    let stuck = rows.iter().find(|r| Group::of(&r.state) == Group::Stuck);
+    match (asks.first(), stuck) {
+        (Some(q), _) => Some(format!(
+            "kitchn board to answer Q{} ({}'s sous-chef)",
+            q.n, q.project
+        )),
+        (None, Some(r)) => Some(format!("kitchn peek {} to see why it stopped", r.meta.id)),
+        (None, None) => None,
+    }
+}
+
 /// Plain `status`: a summary, the sous-chefs' questions to the owner, the
 /// tasks grouped by what they need, and the next step.
-fn render(look: &Look, rows: &[Row], asks: &[Asked], paths: bool) -> String {
+fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
     if rows.is_empty() && asks.is_empty() {
         return format!("Nothing open.\n{}\n", look.next("kitchn cook \"<task>\""));
     }
@@ -316,7 +375,8 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], paths: bool) -> String {
             .map(|(g, n)| g.count(*n)),
     );
     let mut text = format!("{}\n\n", summary.join(" · "));
-    let mut table = Table::with_flex(2);
+    let mut table = Table::with_flex(2).capped(1, ID_CELLS);
+    let mut hidden = 0;
     let mut headings = Vec::new();
     if !asks.is_empty() {
         headings.push((0, "NEEDS YOU"));
@@ -336,25 +396,18 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], paths: bool) -> String {
             continue;
         }
         headings.push((table.len(), group.heading()));
-        for r in rows.iter().filter(|r| Group::of(&r.state) == *group) {
-            let tone = match group {
-                Group::Stuck if r.state == TaskState::Failed => Tone::Failed,
-                Group::Stuck => Tone::Owner,
-                Group::Working => Tone::Work,
-                Group::Settled => Tone::Done,
-            };
-            let mut cells = vec![
-                look.glyph_cell(Glyph::of_state(&r.state)),
-                Cell::new(r.meta.id.as_str()),
-                Cell::new(human::named(&r.meta)),
-                Cell::new(r.meta.agent.to_string()),
-                Cell::new(r.state.to_string()).tone(tone),
-                Cell::new(r.heard.as_deref().map(|h| look.ago(h)).unwrap_or_default()).right(),
-            ];
-            if paths {
-                cells.push(Cell::new(look.path(&r.output)));
-            }
-            table.row(cells);
+        let mut shown: Vec<&Row> = rows
+            .iter()
+            .filter(|r| Group::of(&r.state) == *group)
+            .collect();
+        if *group == Group::Settled && !list.all {
+            // Newest first; RFC 3339 times sort as text.
+            shown.sort_by(|a, b| b.heard.cmp(&a.heard));
+            hidden = shown.len().saturating_sub(SETTLED_SHOWN);
+            shown.truncate(SETTLED_SHOWN);
+        }
+        for r in shown {
+            table.row(task_cells(look, r, *group, list.paths));
         }
     }
     for (i, line) in table.lines(look, 2).iter().enumerate() {
@@ -365,16 +418,13 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], paths: bool) -> String {
         text.push_str(line);
         text.push('\n');
     }
-    let stuck = rows.iter().find(|r| Group::of(&r.state) == Group::Stuck);
-    let next = match (asks.first(), stuck) {
-        (Some(q), _) => Some(format!(
-            "kitchn board to answer Q{} ({}'s sous-chef)",
-            q.n, q.project
-        )),
-        (None, Some(r)) => Some(format!("kitchn peek {} to see why it stopped", r.meta.id)),
-        (None, None) => None,
-    };
-    if let Some(next) = next {
+    if hidden > 0 {
+        let more = format!("and {hidden} more: kitchn status --all");
+        text.push_str("  ");
+        text.push_str(&look.paint(Tone::Dim, &more));
+        text.push('\n');
+    }
+    if let Some(next) = next_step(rows, asks) {
         text.push('\n');
         text.push_str(&look.next(&next));
         text.push('\n');
@@ -567,7 +617,7 @@ mod tests {
         let look = Look::plain(NOW, "/Users/dana");
         let asks = [asked("shop", 3, "push #4 and open its PR?")];
         assert_eq!(
-            render(&look, &rows(), &asks, false),
+            render(&look, &rows(), &asks, List::default()),
             "1 question needs you · 1 stuck · 2 working · 1 settled\n\
              \n\
              NEEDS YOU\n\
@@ -593,12 +643,12 @@ mod tests {
             TaskState::Blocked("question".into()),
             NOW,
         )];
-        let text = render(&look, &one, &[], false);
+        let text = render(&look, &one, &[], List::default());
         assert!(text.starts_with("1 working\n\nWORKING\n"), "{text}");
         assert!(!text.contains("next:"), "{text}");
         let failed = [row("shop-i7", Some(7), TaskState::Failed, NOW)];
         assert!(
-            render(&look, &failed, &[], false)
+            render(&look, &failed, &[], List::default())
                 .ends_with("\nnext: kitchn peek shop-i7 to see why it stopped\n")
         );
     }
@@ -608,7 +658,7 @@ mod tests {
         let look = Look::plain(NOW, "/h");
         let asks = [asked("shop", 1, "start the next cook?")];
         assert_eq!(
-            render(&look, &[], &asks, false),
+            render(&look, &[], &asks, List::default()),
             "1 question needs you\n\nNEEDS YOU\n  Q1  shop's sous-chef: start the next cook?  24m\n\
              \nnext: kitchn board to answer Q1 (shop's sous-chef)\n"
         );
@@ -619,18 +669,26 @@ mod tests {
         let look = Look::plain(NOW, "/Users/dana");
         let one = [row("shop-tax", None, TaskState::Working, NOW)];
         assert_eq!(
-            render(&look, &one, &[], true),
+            render(
+                &look,
+                &one,
+                &[],
+                List {
+                    paths: true,
+                    all: false
+                }
+            ),
             "1 working\n\nWORKING\n  shop-tax  shop tax work  claude  working  now  \
              ~/.kitchn-rex/tasks/shop-tax/report.md\n"
         );
-        assert!(!render(&look, &one, &[], false).contains("report.md"));
+        assert!(!render(&look, &one, &[], List::default()).contains("report.md"));
     }
 
     #[test]
     fn nothing_open_says_what_to_do() {
         let look = Look::plain(NOW, "/h");
         assert_eq!(
-            render(&look, &[], &[], false),
+            render(&look, &[], &[], List::default()),
             "Nothing open.\nnext: kitchn cook \"<task>\"\n"
         );
     }
@@ -641,9 +699,82 @@ mod tests {
             fancy: true,
             ..Look::plain(NOW, "/h")
         };
-        let text = render(&look, &rows(), &[], false);
+        let text = render(&look, &rows(), &[], List::default());
         assert!(text.contains("\x1b[31m✗\x1b[0m"), "{text}");
         assert!(text.contains("\x1b[31mfailed\x1b[0m"), "{text}");
         assert!(text.contains("\x1b[1mSTUCK\x1b[0m"), "{text}");
+    }
+
+    /// Twelve settled plans of a big house, a minute apart, the newest
+    /// last, under ids as long as real ones get.
+    fn big_house() -> Vec<Row> {
+        (1..=12)
+            .map(|n| {
+                let id = format!("en-304-620-1-draft-answers-to-the-review-{n:02}-inspect-1");
+                let mut r = row(
+                    &id,
+                    None,
+                    TaskState::Done,
+                    &format!("2026-12-18T14:{:02}:00Z", 40 + n),
+                );
+                r.meta.role = kitchn_core::Role::Gardener;
+                r.meta.extra.insert(
+                    "goal".into(),
+                    format!("plan the answers to review round {n}").into(),
+                );
+                r
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settled_shows_the_newest_ten_and_says_how_to_see_the_rest() {
+        let look = Look {
+            width: Some(100),
+            ..Look::plain(NOW, "/h")
+        };
+        assert_eq!(
+            render(&look, &big_house(), &[], List::default()),
+            "12 settled\n\
+             \n\
+             SETTLED\n\
+             \x20 en-304-620-1-dra…ew-12-inspect-1  plan the answers to review round 12  claude  done   8m\n\
+             \x20 en-304-620-1-dra…ew-11-inspect-1  plan the answers to review round 11  claude  done   9m\n\
+             \x20 en-304-620-1-dra…ew-10-inspect-1  plan the answers to review round 10  claude  done  10m\n\
+             \x20 en-304-620-1-dra…ew-09-inspect-1  plan the answers to review round 9   claude  done  11m\n\
+             \x20 en-304-620-1-dra…ew-08-inspect-1  plan the answers to review round 8   claude  done  12m\n\
+             \x20 en-304-620-1-dra…ew-07-inspect-1  plan the answers to review round 7   claude  done  13m\n\
+             \x20 en-304-620-1-dra…ew-06-inspect-1  plan the answers to review round 6   claude  done  14m\n\
+             \x20 en-304-620-1-dra…ew-05-inspect-1  plan the answers to review round 5   claude  done  15m\n\
+             \x20 en-304-620-1-dra…ew-04-inspect-1  plan the answers to review round 4   claude  done  16m\n\
+             \x20 en-304-620-1-dra…ew-03-inspect-1  plan the answers to review round 3   claude  done  17m\n\
+             \x20 and 2 more: kitchn status --all\n"
+        );
+    }
+
+    #[test]
+    fn all_lists_every_settled_task_and_a_long_id_leaves_the_title_room() {
+        let look = Look {
+            width: Some(80),
+            ..Look::plain(NOW, "/h")
+        };
+        let text = render(
+            &look,
+            &big_house(),
+            &[],
+            List {
+                paths: false,
+                all: true,
+            },
+        );
+        assert_eq!(text.lines().filter(|l| l.contains("  done  ")).count(), 12);
+        assert!(!text.contains("more: kitchn status --all"), "{text}");
+        // In the order the records were read; the title takes what is left.
+        let first = text.lines().nth(3).unwrap_or_default();
+        assert_eq!(
+            first,
+            "  en-304-620-1-dra…ew-01-inspect-1  plan the answers to revi…  claude  done  19m"
+        );
+        assert!(crate::human::cells(first) <= 80);
     }
 }

@@ -47,4 +47,4 @@
                    │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00                                                                                         disk 182Gi free · read 0s ago
 
- n new cook   f filter   / search   1-5 sections   q quit
+ n new cook   2 issues   A all projects   1-5 sections   q quit

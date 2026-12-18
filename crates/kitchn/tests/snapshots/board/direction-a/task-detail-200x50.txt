@@ -2,7 +2,7 @@
  kitchn            │  esc back to the pass
  acme              │
                    │  ● #37  fix the flaky login redirect test                                                                                                             acme · claude · heard 2m ago
-▌ 1 Pass         3 │  ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
+▌ 1 Pass         2 │  ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
   2 Issues       3 │
   3 Questions    2 │  said      fixing finding 2: the redirect waits on the session cookie now  9m
   4 Memory    12+2 │  next      rerun the e2e suite three times

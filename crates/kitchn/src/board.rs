@@ -1399,9 +1399,13 @@ impl App {
             snap.tasks.clear();
         }
         app.take(snap);
-        app.issues.take(demo.issues.clone());
-        app.memory = demo.memory_tab();
-        app.setup = Some(demo.setup_form());
+        // As the live board: issues and memory belong to one project; the
+        // all-projects board reads neither, and its Setup is the global one.
+        if !all {
+            app.issues.take(demo.issues.clone());
+            app.memory = demo.memory_tab();
+        }
+        app.setup = Some(demo.setup_form((!all).then_some(demo::PROJECT)));
         app.view = match screen {
             Screen::Issues => View::Issues,
             Screen::Questions => View::Questions,

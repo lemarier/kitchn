@@ -1,13 +1,14 @@
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
- NEEDS YOU                                    3 │ Q3  sous-chef · acme                                    asked 24m ago
+ NEEDS YOU                                    2 │ Q3  sous-chef · acme                                    asked 24m ago
  ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
   ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
-  ↑ #35   paginate the audit log endpoint   25m │ commits) and open its pull request?
-                                                │
- SETTLED  f shows                             1 │ a yes sends
-                                                │ dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
+                                                │ commits) and open its pull request?
+ SETTLED  f shows                             1 │
+                                                │ a yes sends
+                                                │ dana/paginate-the-audit-log-endpoint
+                                                │ never pushed · 3 commits · 3 files · +246 −37
                                                 │   9c1e2a4 test(audit): cover cursor edges
                                                 │   51ab0f3 feat(audit): paginate with a cursor
                                                 │   e07d6c2 refactor(audit): split the query
@@ -31,6 +32,5 @@
                                                 │
                                                 │
                                                 │
-                                                │
 
- ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit

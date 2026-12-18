@@ -1,13 +1,12 @@
- kitchn all projects    Tasks 4  Issues 3  Questions 3  Memory 12+2  Setup     sous ●●   claude 87%  codex 96%    182Gi
+ kitchn all projects    Tasks 3  Issues   Questions 3  Memory   Setup     sous ●●   claude 87% 5h   codex 96% wk  182Gi
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
- NEEDS YOU                                    4 │ Q1  sous-chef · demo                                    asked 48m ago
+ NEEDS YOU                                    3 │ Q1  sous-chef · demo                                    asked 48m ago
  ▌? Q1  The onboarding plan has 6 issues…   48m │
   ? Q3  cook #35 is sound. Push dana/pag…   24m │ The onboarding plan has 6 issues. Start cooks on the 2 that are ready
   ✗ acme #39   dark mode for the setting…    2h │ now?
-  ↑ acme #35   paginate the audit log en…   25m │
-                                                │   1 type your own answer
- WORKING                                      7 │
+                                                │
+ WORKING                                      7 │   1 type your own answer
   ? acme #44   export invoices as csv       12m │
   ● acme rename the export settings page    38m │
   ● acme #37   fix the flaky login redir…    2m │
@@ -32,5 +31,6 @@
                                                 │
                                                 │
                                                 │
+                                                │
 
- ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit

@@ -1,18 +1,17 @@
                    │
- kitchn            │  NEEDS YOU  3
+ kitchn            │  NEEDS YOU  2
  acme              │  ▌? sous-chef · acme                  cook #35 is sound. Push dana/paginate-t…   24m   ⏎ answer
                    │   ✗ #39  dark mode for the settings…  failed: restart or close it                 2h   ⏎ open
-▌ 1 Pass         3 │   ↑ #35  paginate the audit log end…  sound: push 3 commits, open its PR         25m   p push + PR
-  2 Issues       3 │
-  3 Questions    2 │  WORKING  6
-  4 Memory    12+2 │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
-  5 Setup          │  │ #44  export invoices as csv             12m │ │ rename the export settings page         38m │
-                   │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
- sous-chef         │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
-  ● acme           │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
-                   │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
- f active          │  │ #37  fix the flaky login redirect test   2m │ │ #41  add rate limiter to the api gatew…  1m │
-                   │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │
+▌ 1 Pass         2 │
+  2 Issues       3 │  WORKING  6
+  3 Questions    2 │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+  4 Memory    12+2 │  │ #44  export invoices as csv             12m │ │ rename the export settings page         38m │
+  5 Setup          │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
+                   │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
+ sous-chef         │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+  ● acme           │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ #37  fix the flaky login redirect test   2m │ │ #41  add rate limiter to the api gatew…  1m │
+ f active          │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │
                    │  │ ↳ fixing finding 2: the redirect waits on … │ │ ↳ limiter middleware wired into the router… │
                    │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
                    │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
@@ -31,6 +30,7 @@
                    │
                    │
                    │
+                   │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
 
- ⏎ answer   n new cook   f filter   / search   1-5 sections   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit

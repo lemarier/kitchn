@@ -71,6 +71,9 @@ pub(super) struct Demo {
     pub(super) tools: Vec<crate::setup::Tool>,
     /// The GitHub accounts Setup offers.
     pub(super) accounts: Vec<crate::account::GhAccount>,
+    /// A kitchn home of the demo's own, holding the memory files today's
+    /// Memory tab reads; removed when the demo is dropped.
+    home: tempfile::TempDir,
 }
 
 /// A task row as the board's reader builds it, for `project`.
@@ -947,11 +950,14 @@ fn accounts() -> Vec<crate::account::GhAccount> {
 }
 
 impl Demo {
-    /// The demo house.
-    #[must_use]
-    pub(super) fn new() -> Self {
+    /// The demo house, its memory files written to a temporary folder it
+    /// owns.
+    ///
+    /// # Errors
+    /// When the temporary folder or the memory files cannot be written.
+    pub(super) fn new() -> anyhow::Result<Self> {
         let (memory, proposals) = memory();
-        Self {
+        let demo = Self {
             snap: snapshot(Some(PROJECT)),
             all: snapshot(None),
             extra: extras(),
@@ -961,29 +967,28 @@ impl Demo {
             config: config(),
             tools: tools(),
             accounts: accounts(),
-        }
+            home: tempfile::Builder::new().prefix("kitchn-demo-").tempdir()?,
+        };
+        demo.write_memory(&demo.opened()?)?;
+        Ok(demo)
     }
 
-    /// Today's Memory tab over the demo's facts and proposals. The tab reads
-    /// files, so they are written to a fresh folder under the system's temp
-    /// folder, read, and removed; the tab keeps what it read.
+    /// The project's memory in the demo's home.
+    fn opened(&self) -> anyhow::Result<kitchn_core::Memory> {
+        Ok(kitchn_core::Memory::new(
+            &kitchn_core::Home::new(self.home.path()),
+            PROJECT,
+            CAP,
+        )?)
+    }
+
+    /// Today's Memory tab over the demo's facts and proposals, read from
+    /// the demo's home.
     #[must_use]
     pub(super) fn memory_tab(&self) -> crate::board_memory::MemoryTab {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "kitchn-demo-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tab = kitchn_core::Memory::new(&kitchn_core::Home::new(&dir), PROJECT, CAP)
-            .ok()
-            .filter(|m| self.write_memory(m).is_ok())
+        self.opened()
             .map(crate::board_memory::MemoryTab::over)
-            .unwrap_or_default();
-        // Best effort: a leftover folder in the temp folder harms nothing.
-        let _ = std::fs::remove_dir_all(&dir);
-        tab
+            .unwrap_or_default()
     }
 
     fn write_memory(&self, m: &kitchn_core::Memory) -> anyhow::Result<()> {
@@ -1002,16 +1007,17 @@ impl Demo {
         Ok(())
     }
 
-    /// Today's Setup tab for the demo project.
+    /// Today's Setup tab for `project`, or the global settings.
     #[must_use]
-    pub(super) fn setup_form(&self) -> crate::setup_tui::Form {
+    pub(super) fn setup_form(&self, project: Option<&str>) -> crate::setup_tui::Form {
+        let shown = project.map_or_else(|| self.config.clone(), |p| self.config.for_project(p));
         crate::setup_tui::Form::new(
-            &self.config.for_project(PROJECT),
+            &shown,
             &self.tools,
             std::path::Path::new("~/.kitchn-rex"),
             true,
             &self.accounts,
-            Some(PROJECT),
+            project,
         )
         .under(&self.config.stations)
         .embedded()
@@ -1089,6 +1095,12 @@ impl Demo {
     }
 }
 
+/// The demo house, for tests.
+#[cfg(test)]
+pub(super) fn house() -> Demo {
+    Demo::new().unwrap_or_else(|e| unreachable!("{e:#}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,7 +1108,7 @@ mod tests {
 
     #[test]
     fn the_demo_covers_every_state_and_stage() {
-        let demo = Demo::new();
+        let demo = house();
         let states: Vec<&TaskState> = demo.all.tasks.iter().map(|r| &r.state).collect();
         for want in [
             TaskState::Working,
@@ -1124,7 +1136,7 @@ mod tests {
 
     #[test]
     fn the_project_board_holds_only_its_project() {
-        let demo = Demo::new();
+        let demo = house();
         assert_eq!(demo.snap.tasks.len(), 9);
         assert!(demo.snap.tasks.iter().all(|r| r.repo == PROJECT));
         assert_eq!(demo.all.tasks.len(), 11);
@@ -1134,7 +1146,7 @@ mod tests {
 
     #[test]
     fn memory_and_issues_are_filled() {
-        let demo = Demo::new();
+        let demo = house();
         assert_eq!(demo.facts(), 12);
         assert_eq!(demo.proposals.len(), 2);
         let (rows, errors) = crate::board_issues::rows(demo.issues);
@@ -1143,8 +1155,19 @@ mod tests {
     }
 
     #[test]
+    fn the_demos_home_is_its_own_and_goes_with_it() {
+        let demo = house();
+        let home = demo.home.path().to_path_buf();
+        assert!(home.join("projects").join(PROJECT).join("memory").is_dir());
+        let memory = demo.opened().unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(memory.proposals().map(|p| p.len()).ok(), Some(2));
+        drop(demo);
+        assert!(!home.exists());
+    }
+
+    #[test]
     fn an_unknown_task_has_no_detail() {
-        let demo = Demo::new();
+        let demo = house();
         assert!(demo.detail("acme-i37").is_some());
         assert!(demo.detail("nobody").is_none());
     }

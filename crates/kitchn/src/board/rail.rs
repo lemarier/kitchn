@@ -10,8 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::look::{
-    self, ACCENT, ASK, BUSY, GOOD, Key, Lane, age, cut, marker, place, quiet, reference, spread,
-    title,
+    self, ACCENT, ASK, BUSY, GOOD, Lane, age, cut, marker, place, quiet, reference, spread, title,
 };
 use super::preview::{Item, Preview, SECTIONS};
 use super::{Screen, TaskRow};
@@ -41,27 +40,20 @@ pub(super) fn draw(p: &Preview, frame: &mut Frame) {
         ..detail
     };
     let now = crate::util::now_utc();
-    let bar = match p.screen {
+    match p.screen {
         Screen::Issues => issues(p, frame, list, pane),
         Screen::Questions => questions(p, frame, list, pane, &now),
         Screen::Memory => memory(p, frame, list, pane, &now),
         Screen::Setup => {
             let room = usize::from(body.width.saturating_sub(4));
             frame.render_widget(
-                Paragraph::new(look::setup_lines(p.demo, super::demo::PROJECT, room)),
+                Paragraph::new(look::setup_lines(p.demo, p.project(), room)),
                 Rect {
                     x: body.x.saturating_add(2),
                     width: body.width.saturating_sub(4),
                     ..body
                 },
             );
-            vec![
-                Key("↑↓", "move"),
-                Key("⏎", "edit"),
-                Key("←→", "agent"),
-                Key("⌃s", "save"),
-                Key("esc", "discard"),
-            ]
         }
         Screen::Empty => {
             let ready = p.issues().0.iter().filter(|r| r.ready).count();
@@ -72,12 +64,11 @@ pub(super) fn draw(p: &Preview, frame: &mut Frame) {
                     ..body
                 },
             );
-            vec![Key("n", "new cook"), Key("2", "issues")]
         }
         Screen::Cooking | Screen::NeedsYou | Screen::All | Screen::Detail | Screen::AllProjects => {
-            tasks(p, frame, list, pane, &now)
+            tasks(p, frame, list, pane, &now);
         }
-    };
+    }
     if !matches!(p.screen, Screen::Setup | Screen::Empty) {
         frame.render_widget(
             Block::default()
@@ -93,9 +84,7 @@ pub(super) fn draw(p: &Preview, frame: &mut Frame) {
     let mut status_line = look::status_line(p.message.as_deref());
     status_line.spans.insert(0, Span::raw(" "));
     frame.render_widget(Paragraph::new(status_line), status);
-    let mut bar = bar;
-    bar.extend([Key("⇥", "views"), Key("q", "quit")]);
-    let mut line = look::key_bar(&bar, usize::from(keys.width).saturating_sub(1));
+    let mut line = look::key_bar(&p.keys(), usize::from(keys.width).saturating_sub(1));
     line.spans.insert(0, Span::raw(" "));
     frame.render_widget(Paragraph::new(line), keys);
 }
@@ -132,13 +121,13 @@ fn views(p: &Preview) -> Vec<Span<'static>> {
         }
         if i == 3 {
             // Facts kept, then proposals waiting: never only the proposals.
-            left.push(Span::styled(p.demo.facts().to_string(), quiet()));
-            if !p.demo.proposals.is_empty() {
-                left.push(
-                    Span::from(format!("+{}", p.demo.proposals.len()))
-                        .fg(ASK)
-                        .bold(),
-                );
+            // The all-projects board reads no one project's memory.
+            let (facts, pending) = p.memory_counts();
+            if !p.all_projects() {
+                left.push(Span::styled(facts.to_string(), quiet()));
+            }
+            if pending > 0 {
+                left.push(Span::from(format!("+{pending}")).fg(ASK).bold());
             }
             left.push(Span::raw(" "));
         }
@@ -217,7 +206,7 @@ fn draw_head(p: &Preview, frame: &mut Frame, area: Rect) {
 }
 
 /// The task list beside the selected task's detail.
-fn tasks(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) -> Vec<Key> {
+fn tasks(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) {
     let room = usize::from(list.width);
     let mut lines = Vec::new();
     let mut index = 0;
@@ -271,22 +260,16 @@ fn tasks(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) -> V
         },
     );
     let pane_room = usize::from(pane.width);
-    let (lines, mut keys) = match p.current() {
-        Some(Item::Task(r)) => (
-            look::detail(
-                r,
-                p.demo.extra.get(&r.id),
-                &p.questions_of(&r.id),
-                now,
-                pane_room,
-            ),
-            look::task_keys(r),
+    let lines = match p.current() {
+        Some(Item::Task(r)) => look::detail(
+            r,
+            p.demo.extra.get(&r.id),
+            &p.questions_of(&r.id),
+            now,
+            pane_room,
         ),
-        Some(Item::Question(q)) => (look::question(q, now, pane_room), vec![Key("⏎", "answer")]),
-        None => (
-            vec![Line::from(Span::styled("Nothing selected.", quiet()))],
-            Vec::new(),
-        ),
+        Some(Item::Question(q)) => look::question(q, now, pane_room),
+        None => vec![Line::from(Span::styled("Nothing selected.", quiet()))],
     };
     frame.render_widget(
         Paragraph::new(lines),
@@ -296,14 +279,6 @@ fn tasks(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) -> V
             ..pane
         },
     );
-    keys.retain(|k| k.0 != "⏎" || matches!(p.current(), Some(Item::Question(_))));
-    keys.extend([
-        Key("j/k", "move"),
-        Key("n", "new cook"),
-        Key("f", "filter"),
-        Key("/", "search"),
-    ]);
-    keys
 }
 
 /// One item of the list: glyph, reference, title, age.
@@ -351,7 +326,7 @@ fn label(r: &TaskRow, all: bool) -> String {
 }
 
 /// The issue list beside the selected issue.
-fn issues(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect) -> Vec<Key> {
+fn issues(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect) {
     let (rows, errors) = p.issues();
     let room = usize::from(list.width);
     let mut lines = vec![Line::default()];
@@ -360,7 +335,7 @@ fn issues(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect) -> Vec<Key> {
     }
     frame.render_widget(Paragraph::new(lines), list);
     let Some(r) = rows.get(p.selected) else {
-        return vec![Key("r", "refresh")];
+        return;
     };
     let pane_room = usize::from(pane.width);
     let mut detail = vec![Line::default()];
@@ -395,28 +370,26 @@ fn issues(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect) -> Vec<Key> {
         )]
     }));
     frame.render_widget(Paragraph::new(detail), pane);
-    let mut keys = if r.ready {
-        vec![Key("⏎", "cook it")]
-    } else {
-        Vec::new()
-    };
-    keys.extend([Key("j/k", "move"), Key("r", "refresh")]);
-    keys
 }
 
 /// The open questions beside the selected one in full.
-fn questions(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) -> Vec<Key> {
+fn questions(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) {
     let room = usize::from(list.width);
-    let open = &p.snap().questions;
+    let shown = p.question_list();
+    let (title, color, other, other_n) = if p.answered {
+        ("ANSWERED", GOOD, "OPEN", p.snap().questions.len())
+    } else {
+        ("WAITING", ASK, "ANSWERED", p.snap().answered.len())
+    };
     let mut lines = vec![
         Line::default(),
         spread(
-            vec![Span::from("WAITING").fg(ASK).bold()],
-            vec![Span::from(open.len().to_string()).fg(ASK)],
+            vec![Span::from(title).fg(color).bold()],
+            vec![Span::from(shown.len().to_string()).fg(color)],
             room,
         ),
     ];
-    for (i, q) in open.iter().enumerate() {
+    for (i, q) in shown.iter().enumerate() {
         let on = i == p.selected;
         let to = if q.task.ends_with("-sous") {
             "you"
@@ -444,38 +417,28 @@ fn questions(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) 
     lines.push(Line::default());
     lines.push(spread(
         vec![
-            Span::styled("ANSWERED", quiet().bold()),
+            Span::styled(other, quiet().bold()),
             Span::from("  ⌃a").fg(ACCENT),
             Span::styled(" shows", quiet()),
         ],
-        vec![Span::styled(p.snap().answered.len().to_string(), quiet())],
+        vec![Span::styled(other_n.to_string(), quiet())],
         room,
     ));
     frame.render_widget(Paragraph::new(lines), list);
-    if let Some(q) = open.get(p.selected) {
+    if let Some(q) = shown.get(p.selected) {
         let mut detail = vec![Line::default()];
         detail.extend(look::question(q, now, usize::from(pane.width)));
         frame.render_widget(Paragraph::new(detail), pane);
     }
-    vec![
-        Key("⏎", "send"),
-        Key("↑↓", "option"),
-        Key("←→", "question"),
-        Key("o", "its terminal"),
-        Key("⌃a", "answered"),
-    ]
 }
 
 /// Proposals and files beside what the selected one holds.
-fn memory(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) -> Vec<Key> {
+fn memory(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) {
     let rows = p.memory();
     let room = usize::from(list.width);
-    // The list: proposals, then files; entries show on the right.
-    let picks: Vec<&Row> = rows
-        .iter()
-        .filter(|r| matches!(r, Row::Proposal(_)))
-        .chain(rows.iter().filter(|r| matches!(r, Row::File { .. })))
-        .collect();
+    // The list: proposals, then the files with facts; facts show on the
+    // right, empty files on one line.
+    let picks = look::memory_picks(&rows);
     let entries = |file: kitchn_core::MemoryFile| -> Vec<&String> {
         rows.iter()
             .filter_map(|r| match r {
@@ -549,19 +512,32 @@ fn memory(p: &Preview, frame: &mut Frame, list: Rect, pane: Rect, now: &str) -> 
             Row::Entry { .. } | Row::Proposals(_) => {}
         }
     }
+    let empty: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::File { file, .. } if entries(*file).is_empty() => Some(file.file_name()),
+            Row::File { .. } | Row::Entry { .. } | Row::Proposals(_) | Row::Proposal(_) => None,
+        })
+        .collect();
+    if !empty.is_empty() {
+        lines.push(Line::from(Span::styled(
+            cut(&format!("  empty: {}", empty.join(" · ")), room),
+            quiet(),
+        )));
+    }
+    if rows.is_empty() && p.all_projects() {
+        lines.push(Line::from(Span::styled(
+            "  Memory belongs to one project: A goes back to acme.",
+            quiet(),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), list);
-    let (detail, keys) = memory_detail(&rows, picks.get(p.selected).copied(), now, pane);
+    let detail = memory_detail(&rows, picks.get(p.selected).copied(), now, pane);
     frame.render_widget(Paragraph::new(detail), pane);
-    keys
 }
 
-/// What the selected proposal or file holds, and the keys that act on it.
-fn memory_detail(
-    rows: &[Row],
-    pick: Option<&Row>,
-    now: &str,
-    pane: Rect,
-) -> (Vec<Line<'static>>, Vec<Key>) {
+/// What the selected proposal or file holds.
+fn memory_detail(rows: &[Row], pick: Option<&Row>, now: &str, pane: Rect) -> Vec<Line<'static>> {
     let entries = |file: kitchn_core::MemoryFile| -> Vec<&String> {
         rows.iter()
             .filter_map(|r| match r {
@@ -572,7 +548,7 @@ fn memory_detail(
     };
     let pane_room = usize::from(pane.width);
     let mut detail = vec![Line::default()];
-    let keys = match pick {
+    match pick {
         Some(Row::Proposal(pr)) => {
             detail.push(Line::from(Span::from("Proposed fact").fg(ASK).bold()));
             detail.push(Line::default());
@@ -592,11 +568,6 @@ fn memory_detail(
                     Span::from(v),
                 ]));
             }
-            vec![
-                Key("⏎", "accept"),
-                Key("d", "reject"),
-                Key("e", "edit file"),
-            ]
         }
         Some(Row::File { file, bytes, .. }) => {
             detail.push(spread(
@@ -624,11 +595,10 @@ fn memory_detail(
                     pane_room,
                 ));
             }
-            vec![Key("e", "edit file"), Key("d", "delete a fact")]
         }
-        Some(Row::Entry { .. } | Row::Proposals(_)) | None => Vec::new(),
-    };
-    (detail, keys)
+        Some(Row::Entry { .. } | Row::Proposals(_)) | None => {}
+    }
+    detail
 }
 
 /// Each agent's tightest window, its percent alone: `claude 87%  codex 96%`.

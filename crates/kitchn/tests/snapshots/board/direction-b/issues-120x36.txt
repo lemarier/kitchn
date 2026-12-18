@@ -1,4 +1,4 @@
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
  READY TO COOK  3                               │ #45  Retry failed webhook deliveries from the dashboard
@@ -33,4 +33,4 @@
                                                 │
                                                 │
 
- ⏎ cook it   j/k move   r refresh   ⇥ views   q quit
+ ⏎ cook it   ↑↓ move   r refresh   1-5 sections   q quit

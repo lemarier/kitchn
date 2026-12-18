@@ -562,24 +562,6 @@ fn history_lines(
     lines
 }
 
-/// The keys that work on a task, by where it stands.
-pub(super) fn task_keys(r: &TaskRow) -> Vec<Key> {
-    let p = place(r);
-    let mut keys = vec![Key("⏎", "open")];
-    match (p.lane, r.step) {
-        (Lane::NeedsYou, Some(Stage::Ready)) => keys.push(Key("p", "push + PR")),
-        (Lane::NeedsYou, Some(Stage::Failed)) => keys.push(Key("c", "cook again")),
-        _ => {}
-    }
-    if r.state.is_live() || matches!(r.state, kitchn_core::TaskState::Blocked(_)) {
-        keys.push(Key("o", "its terminal"));
-    }
-    if matches!(r.step, Some(Stage::InReview)) {
-        keys.push(Key("g", "refresh PR"));
-    }
-    keys
-}
-
 /// A question's text, wrapped to `room` columns.
 pub(super) fn wrapped(text: &str, room: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -615,35 +597,18 @@ pub(super) fn question(q: &QuestionRow, now: &str, room: usize) -> Vec<Line<'sta
     )];
     lines.push(Line::default());
     lines.extend(wrapped(&q.text, room).into_iter().map(Line::from));
+    if let Some(a) = &q.answer {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::from("answered ").fg(GOOD).bold(),
+            Span::from(a.text.clone()),
+            Span::styled(format!("  {} · {} ago", a.by, age(&a.at, now)), quiet()),
+        ]));
+        return lines;
+    }
     if let Some(p) = &q.push {
         lines.push(Line::default());
-        lines.push(Line::from(Span::from("a yes sends").fg(ACCENT).bold()));
-        let (add, del): (u64, u64) = p.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
-        lines.push(Line::from(vec![
-            Span::from(p.branch.clone()),
-            Span::styled(
-                format!(
-                    "  {} commit{} · {} files · +{add} −{del}",
-                    p.commits.len(),
-                    plural(p.commits.len()),
-                    p.files.len()
-                ),
-                quiet(),
-            ),
-        ]));
-        for (hash, subject) in &p.commits {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {hash} "), quiet()),
-                Span::from(cut(subject, room.saturating_sub(11))),
-            ]));
-        }
-        for (path, add, del) in &p.files {
-            lines.push(Line::from(vec![
-                Span::from(format!("  {:>5}", format!("+{add}"))).fg(GOOD),
-                Span::from(format!(" {:>4} ", format!("−{del}"))).fg(BAD),
-                Span::from(cut(path, room.saturating_sub(14))),
-            ]));
-        }
+        lines.extend(push_lines(p, room));
     }
     lines.push(Line::default());
     for (i, o) in q.options.iter().enumerate() {
@@ -665,6 +630,73 @@ pub(super) fn question(q: &QuestionRow, now: &str, room: usize) -> Vec<Line<'sta
             .bold(),
         Span::styled("type your own answer", quiet()),
     ]));
+    lines
+}
+
+/// Where a branch stands with its remote, as a push decision needs it.
+pub(super) fn upstream(p: &crate::push::PushPreview) -> String {
+    let n = p.commits.len();
+    match p.upstream {
+        crate::push::Upstream::Pushed => format!("{n} commit{} ahead of its remote", plural(n)),
+        crate::push::Upstream::NeverPushed => "never pushed".into(),
+        crate::push::Upstream::NoRemote => "no remote to push to".into(),
+    }
+}
+
+/// What a yes to a push sends: the branch and where it stands, the
+/// commits (those not in feat: / fix: form marked), the files.
+fn push_lines(p: &crate::push::PushPreview, room: usize) -> Vec<Line<'static>> {
+    let (add, del): (u64, u64) = p.files.iter().fold((0, 0), |(a, d), f| (a + f.1, d + f.2));
+    let target =
+        p.pr.map_or_else(|| p.branch.clone(), |n| format!("{} → PR #{n}", p.branch));
+    let mut lines = vec![
+        Line::from(Span::from("a yes sends").fg(ACCENT).bold()),
+        Line::from(Span::from(cut(&target, room))),
+        Line::from(vec![
+            Span::from(upstream(p)).fg(ASK),
+            Span::styled(
+                format!(
+                    " · {} commit{} · {} files · +{add} −{del}",
+                    p.commits.len(),
+                    plural(p.commits.len()),
+                    p.files.len()
+                ),
+                quiet(),
+            ),
+        ]),
+    ];
+    let bad = p
+        .commits
+        .iter()
+        .filter(|(_, subject)| !crate::push::conventional(subject))
+        .count();
+    if bad > 0 {
+        lines.push(Line::from(
+            Span::from(format!(
+                "✗ {bad} not in feat: / fix: form: have the cook reword before pushing"
+            ))
+            .fg(BAD),
+        ));
+    }
+    for (hash, subject) in &p.commits {
+        let mark = if crate::push::conventional(subject) {
+            Span::raw("  ")
+        } else {
+            Span::from("✗ ").fg(BAD)
+        };
+        lines.push(Line::from(vec![
+            mark,
+            Span::styled(format!("{hash} "), quiet()),
+            Span::from(cut(subject, room.saturating_sub(11))),
+        ]));
+    }
+    for (path, add, del) in &p.files {
+        lines.push(Line::from(vec![
+            Span::from(format!("  {:>5}", format!("+{add}"))).fg(GOOD),
+            Span::from(format!(" {:>4} ", format!("−{del}"))).fg(BAD),
+            Span::from(cut(path, room.saturating_sub(14))),
+        ]));
+    }
     lines
 }
 
@@ -735,10 +767,26 @@ pub(super) fn issue_lines(
     lines
 }
 
-/// The Memory section: proposals to decide first, then the facts by file,
-/// empty files on one line.
-/// `selected` counts rows as shown: the proposals, then each file and its
-/// facts. Returns the lines and the selected row.
+/// What the Memory section can select, in its order: the proposals, then
+/// the files that hold facts. A file's facts show under it, not apart.
+pub(super) fn memory_picks(rows: &[crate::board_memory::Row]) -> Vec<&crate::board_memory::Row> {
+    use crate::board_memory::Row;
+    let has_facts = |file: &kitchn_core::MemoryFile| {
+        rows.iter()
+            .any(|e| matches!(e, Row::Entry { file: f, .. } if f == file))
+    };
+    rows.iter()
+        .filter(|r| matches!(r, Row::Proposal(_)))
+        .chain(
+            rows.iter()
+                .filter(|r| matches!(r, Row::File { file, .. } if has_facts(file))),
+        )
+        .collect()
+}
+
+/// The Memory section: proposals to review first, then each file with its
+/// facts, the empty files on one line; the `selected` pick marked and
+/// returned.
 pub(super) fn memory_lines<'r>(
     rows: &'r [crate::board_memory::Row],
     selected: usize,
@@ -747,44 +795,16 @@ pub(super) fn memory_lines<'r>(
     room: usize,
 ) -> (Vec<Line<'static>>, Option<&'r crate::board_memory::Row>) {
     use crate::board_memory::Row;
+    let picks = memory_picks(rows);
+    let chosen = picks.get(selected).copied();
+    let on = |r: &Row| chosen.is_some_and(|c| std::ptr::eq(c, r));
     let mut proposals = Vec::new();
     let mut facts = Vec::new();
     let mut empty = Vec::new();
     let mut count = 0;
-    let mut chosen = None;
-    let first = rows
-        .iter()
-        .filter(|r| matches!(r, Row::Proposal(_)))
-        .count();
-    let mut shown = 0;
-    let mut next = |r: &'r Row, proposal: usize| {
-        let at = if let Row::Proposal(_) = r {
-            proposal
-        } else {
-            shown += 1;
-            first + shown - 1
-        };
-        let on = at == selected;
-        if on {
-            chosen = Some(r);
-        }
-        on
-    };
-    let mut proposal = 0;
     for r in rows {
-        let empty_file = matches!(r, Row::File { file, .. }
-            if !rows.iter().any(|e| matches!(e, Row::Entry { file: f, .. } if f == file)));
-        let on = match r {
-            Row::Proposals(_) => false,
-            _ if empty_file => false,
-            Row::Proposal(_) => {
-                proposal += 1;
-                next(r, proposal - 1)
-            }
-            Row::File { .. } | Row::Entry { .. } => next(r, 0),
-        };
         match r {
-            Row::Proposal(p) => proposals.push(proposal_line(p, on, now, room)),
+            Row::Proposal(p) => proposals.push(proposal_line(p, on(r), now, room)),
             Row::Proposals(_) => {}
             Row::File { file, bytes, over } => {
                 let n = rows
@@ -806,7 +826,7 @@ pub(super) fn memory_lines<'r>(
                 );
                 facts.push(spread(
                     vec![
-                        marker(on),
+                        marker(on(r)),
                         Span::from(format!("{:<12}", file.file_name())).bold(),
                         Span::styled(format!("{n} fact{}", plural(n)), quiet()),
                     ],
@@ -814,7 +834,7 @@ pub(super) fn memory_lines<'r>(
                     room,
                 ));
             }
-            Row::Entry { line, .. } => facts.push(fact_line(line, on, room)),
+            Row::Entry { line, .. } => facts.push(fact_line(line, false, room)),
         }
     }
     let mut lines = Vec::new();
@@ -866,11 +886,11 @@ pub(super) fn fact_line(line: &str, on: bool, room: usize) -> Line<'static> {
 /// value comes from, the tools and accounts.
 pub(super) fn setup_lines(
     demo: &super::demo::Demo,
-    project: &str,
+    project: Option<&str>,
     room: usize,
 ) -> Vec<Line<'static>> {
     let global = &demo.config;
-    let shown = global.for_project(project);
+    let shown = project.map_or_else(|| global.clone(), |p| global.for_project(p));
     let field = |label: &str, value: String, from: &str| {
         spread(
             vec![
@@ -943,12 +963,15 @@ pub(super) fn setup_lines(
 }
 
 /// The stations as a table: post, agent, model, and where each comes from.
-fn station_lines(global: &kitchn_core::Config, project: &str, room: usize) -> Vec<Line<'static>> {
+fn station_lines(
+    global: &kitchn_core::Config,
+    project: Option<&str>,
+    room: usize,
+) -> Vec<Line<'static>> {
     use kitchn_core::Post;
-    let shown = global.for_project(project);
-    let own = global
-        .projects
-        .get(project)
+    let shown = project.map_or_else(|| global.clone(), |p| global.for_project(p));
+    let own = project
+        .and_then(|p| global.projects.get(p))
         .map(|p| p.stations.clone())
         .unwrap_or_default();
     let mut lines = Vec::new();
@@ -960,7 +983,8 @@ fn station_lines(global: &kitchn_core::Config, project: &str, room: usize) -> Ve
         let (agent, model) = shown.station(post);
         let from = if own.get(post).agent.is_some() || own.get(post).model.is_some() {
             format!(
-                "{project} (global: {})",
+                "{} (global: {})",
+                project.unwrap_or("project"),
                 station_text(global.station(post), post)
             )
         } else if global.stations.get(post).agent.is_some()

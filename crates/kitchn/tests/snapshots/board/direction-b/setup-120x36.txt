@@ -1,4 +1,4 @@
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   YOU
     GitHub account  dana-acme                                                                                   global
@@ -33,4 +33,4 @@
 
 
 
- ↑↓ move   ⏎ edit   ←→ agent   ⌃s save   esc discard   ⇥ views   q quit
+ ⏎ edit   ←→ agent   ⌃s save   esc discard   1-5 sections   q quit

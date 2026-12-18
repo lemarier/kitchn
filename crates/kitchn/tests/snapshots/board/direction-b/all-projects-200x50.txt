@@ -1,12 +1,11 @@
- kitchn all projects    Tasks 4  Issues 3  Questions 3  Memory 12+2  Setup                              ● acme ● demo fresh   claude 87% 5h · 62% wk   codex 41% 5h · 96% wk   182Gi free · read 0s ago
+ kitchn all projects    Tasks 3  Issues   Questions 3  Memory   Setup                                   ● acme ● demo fresh   claude 87% 5h · 62% wk   codex 41% 5h · 96% wk   182Gi free · read 0s ago
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                                 │
- NEEDS YOU                                                    4 │ Q1  sous-chef · demo                                                                                                    asked 48m ago
+ NEEDS YOU                                                    3 │ Q1  sous-chef · demo                                                                                                    asked 48m ago
  ▌? Q1  The onboarding plan has 6 issues. Start cooks on…   48m │
   ? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │ The onboarding plan has 6 issues. Start cooks on the 2 that are ready now?
   ✗ acme #39   dark mode for the settings page               2h │
-  ↑ acme #35   paginate the audit log endpoint              25m │   1 type your own answer
-                                                                │
+                                                                │   1 type your own answer
  WORKING                                                      7 │
   ? acme #44   export invoices as csv                       12m │
   ● acme rename the export settings page                    38m │
@@ -46,5 +45,6 @@
                                                                 │
                                                                 │
                                                                 │
+                                                                │
 
- ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit

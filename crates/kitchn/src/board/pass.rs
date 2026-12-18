@@ -11,8 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use super::look::{
-    self, ACCENT, ASK, BUSY, GOOD, Key, Lane, Show, age, cut, heading, marker, place, quiet,
-    reference, spread, title,
+    self, ACCENT, ASK, BUSY, GOOD, Lane, Show, age, cut, heading, marker, place, quiet, reference,
+    spread, title,
 };
 use super::preview::{Item, Preview, SECTIONS};
 use super::{Screen, TaskRow};
@@ -42,56 +42,21 @@ pub(super) fn draw(p: &Preview, frame: &mut Frame) {
     };
     let room = usize::from(main.width);
     let now = crate::util::now_utc();
-    let (lines, bar): (Vec<Line>, Vec<Key>) = match p.screen {
+    let lines: Vec<Line> = match p.screen {
         Screen::Detail => detail(p, &now, room),
         Screen::Issues => {
             let (rows, errors) = p.issues();
-            let ready = rows.get(p.selected).is_some_and(|r| r.ready);
-            let mut bar = vec![];
-            if ready {
-                bar.push(Key("⏎", "cook it"));
-            } else {
-                bar.push(Key("⏎", "why it waits"));
-            }
-            bar.extend([Key("↑↓", "move"), Key("r", "refresh")]);
-            (
-                look::issue_lines(&rows, &errors, p.selected, room, true),
-                bar,
-            )
+            look::issue_lines(&rows, &errors, p.selected, room, true)
         }
         Screen::Questions => questions(p, &now, room),
         Screen::Memory => {
             let rows = p.memory();
-            let (lines, chosen) =
-                look::memory_lines(&rows, p.selected, super::demo::CAP, &now, room);
-            let bar = match chosen {
-                Some(crate::board_memory::Row::Proposal(_)) => {
-                    vec![
-                        Key("⏎", "accept"),
-                        Key("d", "reject"),
-                        Key("e", "edit file"),
-                    ]
-                }
-                Some(crate::board_memory::Row::Entry { .. }) => {
-                    vec![Key("d", "delete"), Key("e", "edit file")]
-                }
-                _ => vec![Key("e", "edit file")],
-            };
-            (lines, bar)
+            look::memory_lines(&rows, p.selected, super::demo::CAP, &now, room).0
         }
-        Screen::Setup => (
-            look::setup_lines(p.demo, super::demo::PROJECT, room),
-            vec![
-                Key("↑↓", "move"),
-                Key("⏎", "edit"),
-                Key("←→", "agent"),
-                Key("⌃s", "save"),
-                Key("esc", "discard"),
-            ],
-        ),
+        Screen::Setup => look::setup_lines(p.demo, p.project(), room),
         Screen::Cooking | Screen::NeedsYou | Screen::All | Screen::Empty | Screen::AllProjects => {
             pass(p, frame, main, &now);
-            draw_foot(p, frame, foot, status, keys, pass_keys(p));
+            draw_foot(p, frame, foot, status, keys);
             return;
         }
     };
@@ -106,7 +71,7 @@ pub(super) fn draw(p: &Preview, frame: &mut Frame) {
         Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
         main,
     );
-    draw_foot(p, frame, foot, status, keys, bar);
+    draw_foot(p, frame, foot, status, keys);
 }
 
 /// The numbered sections, the current one marked, each with the count that
@@ -121,11 +86,12 @@ fn draw_rail(p: &Preview, frame: &mut Frame, area: Rect) {
     let (issues, _) = p.issues();
     let ready = issues.iter().filter(|r| r.ready).count();
     let open_q = p.snap().questions.len();
-    let facts = p.demo.facts();
-    let pending = p.demo.proposals.len();
+    let (facts, pending) = p.memory_counts();
     for (i, (_, name)) in SECTIONS.iter().enumerate() {
         let on = p.section() == i;
         let (count, color) = match i {
+            // One project's: the all-projects board has none.
+            1 | 3 if p.all_projects() => (String::new(), ACCENT),
             0 => (p.needs_you().to_string(), ASK),
             1 => (ready.to_string(), GOOD),
             2 => (open_q.to_string(), ASK),
@@ -173,7 +139,7 @@ fn draw_rail(p: &Preview, frame: &mut Frame, area: Rect) {
 }
 
 /// The quiet footer (usage, disk, when read), the status line, the keys.
-fn draw_foot(p: &Preview, frame: &mut Frame, foot: Rect, status: Rect, keys: Rect, bar: Vec<Key>) {
+fn draw_foot(p: &Preview, frame: &mut Frame, foot: Rect, status: Rect, keys: Rect) {
     let snap = p.snap();
     let mut right = format!("disk {} free · read 0s ago", snap.free);
     if !snap.errors.is_empty() {
@@ -195,22 +161,9 @@ fn draw_foot(p: &Preview, frame: &mut Frame, foot: Rect, status: Rect, keys: Rec
     let mut status_line = look::status_line(p.message.as_deref());
     status_line.spans.insert(0, Span::raw(" "));
     frame.render_widget(Paragraph::new(status_line), status);
-    let mut bar = bar;
-    bar.extend([Key("1-5", "sections"), Key("q", "quit")]);
-    let mut line = look::key_bar(&bar, usize::from(keys.width).saturating_sub(1));
+    let mut line = look::key_bar(&p.keys(), usize::from(keys.width).saturating_sub(1));
     line.spans.insert(0, Span::raw(" "));
     frame.render_widget(Paragraph::new(line), keys);
-}
-
-/// The keys of the pass, for what is selected.
-fn pass_keys(p: &Preview) -> Vec<Key> {
-    let mut keys = match p.current() {
-        Some(Item::Task(r)) => look::task_keys(r),
-        Some(Item::Question(_)) => vec![Key("⏎", "answer")],
-        None => Vec::new(),
-    };
-    keys.extend([Key("n", "new cook"), Key("f", "filter"), Key("/", "search")]);
-    keys
 }
 
 /// A task's name: its reference and title, and its project on the
@@ -491,7 +444,7 @@ fn settled(
 }
 
 /// The selected item opened: a task's whole story, or a question in full.
-fn detail(p: &Preview, now: &str, room: usize) -> (Vec<Line<'static>>, Vec<Key>) {
+fn detail(p: &Preview, now: &str, room: usize) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(vec![
         Span::from("esc").fg(ACCENT).bold(),
         Span::styled(" back to the pass", quiet()),
@@ -501,28 +454,29 @@ fn detail(p: &Preview, now: &str, room: usize) -> (Vec<Line<'static>>, Vec<Key>)
         Some(Item::Task(r)) => {
             let extra = p.demo.extra.get(&r.id);
             lines.extend(look::detail(r, extra, &p.questions_of(&r.id), now, room));
-            let mut keys = look::task_keys(r);
-            keys.retain(|k| k.0 != "⏎");
-            keys.push(Key("esc", "back"));
-            (lines, keys)
         }
-        Some(Item::Question(q)) => {
-            lines.extend(look::question(q, now, room));
-            (
-                lines,
-                vec![Key("⏎", "send"), Key("↑↓", "option"), Key("esc", "back")],
-            )
-        }
-        None => (lines, vec![Key("esc", "back")]),
+        Some(Item::Question(q)) => lines.extend(look::question(q, now, room)),
+        None => {}
     }
+    lines
 }
 
 /// The Questions section: one line per open question, the selected one in
 /// full below.
-fn questions(p: &Preview, now: &str, room: usize) -> (Vec<Line<'static>>, Vec<Key>) {
-    let open = &p.snap().questions;
-    let mut lines = vec![heading("WAITING FOR AN ANSWER", open.len(), ASK)];
-    for (i, q) in open.iter().enumerate() {
+fn questions(p: &Preview, now: &str, room: usize) -> Vec<Line<'static>> {
+    let list = p.question_list();
+    let (title, color, other, other_n) = if p.answered {
+        ("ANSWERED", GOOD, "open", p.snap().questions.len())
+    } else {
+        (
+            "WAITING FOR AN ANSWER",
+            ASK,
+            "answered",
+            p.snap().answered.len(),
+        )
+    };
+    let mut lines = vec![heading(title, list.len(), color)];
+    for (i, q) in list.iter().enumerate() {
         let on = i == p.selected;
         let to = if q.task.ends_with("-sous") {
             "you"
@@ -544,28 +498,26 @@ fn questions(p: &Preview, now: &str, room: usize) -> (Vec<Line<'static>>, Vec<Ke
             room,
         ));
     }
-    if open.is_empty() {
-        lines.push(Line::from(Span::styled("  no open questions", quiet())));
+    if list.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("  no {} questions", other_name(p.answered)),
+            quiet(),
+        )));
     }
-    let answered = p.snap().answered.len();
     lines.push(Line::from(vec![
-        Span::styled(format!("  {answered} answered  "), quiet()),
+        Span::styled(format!("  {other_n} {other}  "), quiet()),
         Span::from("⌃a").fg(ACCENT),
         Span::styled(" shows them", quiet()),
     ]));
     lines.push(Line::default());
-    if let Some(q) = open.get(p.selected) {
+    if let Some(q) = list.get(p.selected) {
         lines.push(Line::from(Span::styled("─".repeat(room), quiet())));
         lines.extend(look::question(q, now, room));
     }
-    (
-        lines,
-        vec![
-            Key("⏎", "send"),
-            Key("↑↓", "option"),
-            Key("←→", "question"),
-            Key("o", "its terminal"),
-            Key("⌃a", "answered"),
-        ],
-    )
+    lines
+}
+
+/// What the Questions list holds, for its empty line.
+const fn other_name(answered: bool) -> &'static str {
+    if answered { "answered" } else { "open" }
 }

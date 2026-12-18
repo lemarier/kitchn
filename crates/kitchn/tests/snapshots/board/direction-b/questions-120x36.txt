@@ -1,4 +1,4 @@
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
  WAITING                                      2 │ Q3  sous-chef · acme                                    asked 24m ago
@@ -7,7 +7,8 @@
   ? Q1 cook #44                     → sous  12m │ commits) and open its pull request?
      Which format does the invoice export need… │
                                                 │ a yes sends
- ANSWERED  ⌃a shows                           2 │ dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
+ ANSWERED  ⌃a shows                           2 │ dana/paginate-the-audit-log-endpoint
+                                                │ never pushed · 3 commits · 3 files · +246 −37
                                                 │   9c1e2a4 test(audit): cover cursor edges
                                                 │   51ab0f3 feat(audit): paginate with a cursor
                                                 │   e07d6c2 refactor(audit): split the query
@@ -31,6 +32,5 @@
                                                 │
                                                 │
                                                 │
-                                                │
  ✓ answered the sous-chef
- ⏎ send   ↑↓ option   ←→ question   o its terminal   ⌃a answered   ⇥ views   q quit
+ ⏎ send   ↑↓ move   o its terminal   ⌃a answered   1-5 sections   q quit

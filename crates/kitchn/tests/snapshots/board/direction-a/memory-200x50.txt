@@ -2,7 +2,7 @@
  kitchn            │  TO REVIEW  2
  acme              │  ▌cook.md     pnpm e2e --repeat 3 catches the redirect flake before CI does.                                                                                         acme-i37  30m
                    │   all.md      The gateway's burst tests need GATEWAY_FAKE_CLOCK=1.                                                                                                   acme-i41  15m
-  1 Pass         3 │
+  1 Pass         2 │
   2 Issues       3 │  FACTS  12
   3 Questions    2 │   all.md      9 facts                                                                                                                                                 617 / 4096 B
 ▌ 4 Memory    12+2 │     Run just check before anything is pushed.                                                                                                                   2026-12-02 · owner
@@ -47,4 +47,4 @@
                    │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00                                                                                         disk 182Gi free · read 0s ago
 
- ⏎ accept   d reject   e edit file   1-5 sections   q quit
+ ⏎ accept   ↑↓ move   d reject   e edit file   1-5 sections   q quit

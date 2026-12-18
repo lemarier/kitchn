@@ -1,20 +1,20 @@
- kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+ kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                 │
- NEEDS YOU                                    3 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
+ NEEDS YOU                                    2 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
   ? Q3  cook #35 is sound. Push dana/pag…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
   ✗ #39   dark mode for the settings page    2h │
-  ↑ #35   paginate the audit log endpoint   25m │ said      fixing finding 2: the redirect waits on the session …  9m
-                                                │ next      rerun the e2e suite three times
- WORKING                                      6 │ running   Rerun the e2e suite three times  2m
-  ? #44   export invoices as csv            12m │
-  ● rename the export settings page         38m │ report    done at c0ffee12 · 41 lines
- ▌● #37   fix the flaky login redirect t…    2m │           The redirect test waited on a fixed sleep; it now waits on…
-  ● #41   add rate limiter to the api ga…    1m │ inspected revise (2)
-  ● #42   move billing webhooks onto the…    6m │ branch    dana/fix-the-flaky-login-redirect-…  +64 −41 in 4 files
-  ● PR #118 review                           3m │ commits   c0ffee1 fix(auth): wait for the session cookie
-                                                │           b4d2e91 test(auth): drop the fixed sleep
- SETTLED  f shows                             1 │ answered  Q1 Keep the old redirect helper for the ad… → no, remove it
+                                                │ said      fixing finding 2: the redirect waits on the session …  9m
+ WORKING                                      6 │ next      rerun the e2e suite three times
+  ? #44   export invoices as csv            12m │ running   Rerun the e2e suite three times  2m
+  ● rename the export settings page         38m │
+ ▌● #37   fix the flaky login redirect t…    2m │ report    done at c0ffee12 · 41 lines
+  ● #41   add rate limiter to the api ga…    1m │           The redirect test waited on a fixed sleep; it now waits on…
+  ● #42   move billing webhooks onto the…    6m │ inspected revise (2)
+  ● PR #118 review                           3m │ branch    dana/fix-the-flaky-login-redirect-…  +64 −41 in 4 files
+                                                │ commits   c0ffee1 fix(auth): wait for the session cookie
+ SETTLED  f shows                             1 │           b4d2e91 test(auth): drop the fixed sleep
+                                                │ answered  Q1 Keep the old redirect helper for the ad… → no, remove it
                                                 │
                                                 │ activity    2m › Running pnpm e2e --repeat 3
                                                 │             9m ● fixing finding 2: the redirect waits on the session…
@@ -33,4 +33,4 @@
                                                 │
                                                 │
 
- o its terminal   j/k move   n new cook   f filter   / search   ⇥ views   q quit
+ o its terminal   esc back   1-5 sections   q quit

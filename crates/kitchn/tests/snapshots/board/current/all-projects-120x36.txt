@@ -1,6 +1,6 @@
 kitchn · all projects  4 working  4 done  1 failed  1 blocked   disk 182Gi free   0s ago   sous-chef ● acme  ● demo (sta
 claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00
- Tasks (11)   Issues (3)   Questions (3)   Memory (2)   Setup
+ Tasks (11)   Issues   Questions (3)   Memory (0)   Setup
 ╭ Cooking 5 · Needs you 4 · All 11 ──────────────────────────╮╭ cook #44 ──────────────────────────────────────────────╮
 │                                                            ││                                                        │
 │ ▌ cook #44 · acme  ● question                      12m ago ││  question  → inspect → fix → ready → PR                │

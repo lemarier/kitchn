@@ -1,18 +1,17 @@
                    │
- kitchn            │  NEEDS YOU  3
+ kitchn            │  NEEDS YOU  2
  acme              │  ▌? sous-chef · acme                              cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its pull request?            24m   ⏎ answer
                    │   ✗ #39  dark mode for the settings page          failed: restart or close it                                                                                     2h   ⏎ open
-▌ 1 Pass         3 │   ↑ #35  paginate the audit log endpoint          sound: push 3 commits, open its PR                                                                             25m   p push + PR
-  2 Issues       3 │
-  3 Questions    2 │  WORKING  6
-  4 Memory    12+2 │  ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮
-  5 Setup          │  │ #44  export invoices as csv         12m │ │ rename the export settings page     38m │ │ #37  fix the flaky login redirect …  2m │ │ #41  add rate limiter to the api g…  1m │
-                   │  │ ? asked its sous-chef · claude    ●○○○○ │ │ ● done: inspection next · claude  ●●○○○ │ │ ● fixing (round 2) · claude · r…  ●●●○○ │ │ ● cooking · claude                ●○○○○ │
- sous-chef         │  │ ↳ export endpoint drafted; asked which… │ │ ↳ done: page renamed, old URL redirects │ │ ↳ fixing finding 2: the redirect waits… │ │ ↳ limiter middleware wired into the ro… │
-  ● acme           │  ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯
-                   │  ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮
- f everything      │  │ #42  move billing webhooks onto th…  6m │ │ PR #118  review                      3m │
-                   │  │ ● inspecting · codex              ●●○○○ │ │ ● working · codex                       │
+▌ 1 Pass         2 │
+  2 Issues       3 │  WORKING  6
+  3 Questions    2 │  ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮
+  4 Memory    12+2 │  │ #44  export invoices as csv         12m │ │ rename the export settings page     38m │ │ #37  fix the flaky login redirect …  2m │ │ #41  add rate limiter to the api g…  1m │
+  5 Setup          │  │ ? asked its sous-chef · claude    ●○○○○ │ │ ● done: inspection next · claude  ●●○○○ │ │ ● fixing (round 2) · claude · r…  ●●●○○ │ │ ● cooking · claude                ●○○○○ │
+                   │  │ ↳ export endpoint drafted; asked which… │ │ ↳ done: page renamed, old URL redirects │ │ ↳ fixing finding 2: the redirect waits… │ │ ↳ limiter middleware wired into the ro… │
+ sous-chef         │  ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯
+  ● acme           │  ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮
+                   │  │ #42  move billing webhooks onto th…  6m │ │ PR #118  review                      3m │
+ f everything      │  │ ● inspecting · codex              ●●○○○ │ │ ● working · codex                       │
                    │  │ ↳ done: webhooks enqueue, worker retri… │ │ ↳ reading the diff: 9 files, migration… │
                    │  ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯
                    │
@@ -45,6 +44,7 @@
                    │
                    │
                    │
+                   │
  claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00                                                                                         disk 182Gi free · read 0s ago
 
- ⏎ answer   n new cook   f filter   / search   1-5 sections   q quit
+ ⏎ answer   ↑↓ move   n new cook   f filter   A all projects   1-5 sections   q quit

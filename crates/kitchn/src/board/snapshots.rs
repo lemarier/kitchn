@@ -31,6 +31,11 @@ pub(super) fn frame_text(width: u16, height: u16, draw: impl FnOnce(&mut Frame))
     text
 }
 
+/// Whether the switch asks to rewrite the snapshots: only `1` does.
+fn updating(switch: Option<&str>) -> bool {
+    switch == Some("1")
+}
+
 fn dir(set: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/snapshots/board")
@@ -40,7 +45,7 @@ fn dir(set: &str) -> PathBuf {
 /// Checks (or, with `KITCHN_UPDATE_SNAPSHOTS=1`, writes) every screen of
 /// `set` drawn by `draw`.
 pub(super) fn check(set: &str, draw: impl Fn(Screen, &mut Frame)) {
-    let update = std::env::var_os("KITCHN_UPDATE_SNAPSHOTS").is_some();
+    let update = updating(std::env::var("KITCHN_UPDATE_SNAPSHOTS").ok().as_deref());
     let dir = dir(set);
     let mut stale = Vec::new();
     for screen in Screen::EVERY {
@@ -64,7 +69,7 @@ pub(super) fn check(set: &str, draw: impl Fn(Screen, &mut Frame)) {
 #[test]
 fn todays_board_matches_its_snapshots() {
     crate::util::freeze_clock(Some(demo::NOW_SECS));
-    let house = demo::Demo::new();
+    let house = demo::house();
     check("current", |screen, f| App::demo(&house, screen).draw(f));
     crate::util::freeze_clock(None);
 }
@@ -73,7 +78,7 @@ fn todays_board_matches_its_snapshots() {
 fn direction_a_matches_its_snapshots() {
     use super::preview::{Direction, Preview, draw};
     crate::util::freeze_clock(Some(demo::NOW_SECS));
-    let house = demo::Demo::new();
+    let house = demo::house();
     check("direction-a", |screen, f| {
         draw(Direction::A, &Preview::new(&house, screen), f);
     });
@@ -84,9 +89,18 @@ fn direction_a_matches_its_snapshots() {
 fn direction_b_matches_its_snapshots() {
     use super::preview::{Direction, Preview, draw};
     crate::util::freeze_clock(Some(demo::NOW_SECS));
-    let house = demo::Demo::new();
+    let house = demo::house();
     check("direction-b", |screen, f| {
         draw(Direction::B, &Preview::new(&house, screen), f);
     });
     crate::util::freeze_clock(None);
+}
+
+#[test]
+fn only_one_rewrites_the_snapshots() {
+    assert!(updating(Some("1")));
+    assert!(!updating(Some("0")));
+    assert!(!updating(Some("")));
+    assert!(!updating(Some("yes")));
+    assert!(!updating(None));
 }

@@ -47,4 +47,4 @@
 
 
 
- n new cook   2 issues   ⇥ views   q quit
+ n new cook   2 issues   A all projects   1-5 sections   q quit

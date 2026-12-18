@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
@@ -47,6 +48,27 @@ fn place_for(rex: &RexCli, subject: &TaskMeta) -> Result<Place> {
     repo_place(rex, &crate::workspace::project_of_root(&subject.root))
 }
 
+/// Refuses a task whose last launch failed, even with a result from an
+/// earlier run on disk, and a task with no result yet; else its result.
+fn inspectable(subject: &TaskMeta, artifact_path: &Path) -> Result<String> {
+    if subject.extra.get(crate::research::LAUNCH_FAILED) == Some(&serde_json::Value::Bool(true)) {
+        bail!(
+            "{}'s last launch failed: {} is from an earlier run; run it again first",
+            subject.id,
+            artifact_path.display()
+        );
+    }
+    let artifact = fs::read_to_string(artifact_path).unwrap_or_default();
+    if artifact.trim().is_empty() {
+        bail!(
+            "{} has no result yet ({})",
+            subject.id,
+            artifact_path.display()
+        );
+    }
+    Ok(artifact)
+}
+
 /// `kitchn inspect`.
 pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
@@ -55,13 +77,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let subject = collect(&home, &home.load(&subject_id)?)?;
     crate::account::use_root(&home, &subject.root)?;
     let artifact_path = output_path(&home, &subject);
-    let artifact = fs::read_to_string(&artifact_path).unwrap_or_default();
-    if artifact.trim().is_empty() {
-        bail!(
-            "{subject_id} has no result yet ({})",
-            artifact_path.display()
-        );
-    }
+    let artifact = inspectable(&subject, &artifact_path)?;
     let (station_agent, station_model) =
         crate::launch::station(&home, &subject.root, kitchn_core::Post::Inspector)?;
     let agent = args
@@ -151,4 +167,75 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     );
     println!("{id}\t{}\t{}", pane.block, out.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commis(home: &Home, id: &str) -> TaskMeta {
+        let meta = TaskMeta {
+            id: TaskId::new(id).unwrap_or_else(|e| unreachable!("{e}")),
+            role: Role::Commis,
+            repo: "acme/app".into(),
+            root: "/r/app".into(),
+            worktree: Some("/w/app".into()),
+            agent: Agent::Claude,
+            window: None,
+            block: None,
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: BTreeMap::new(),
+        };
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        meta
+    }
+
+    #[test]
+    fn a_saved_result_is_inspectable() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let meta = commis(&home, "app-research-a");
+        let out = output_path(&home, &meta);
+        fs::write(&out, "Findings.\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            inspectable(&meta, &out).ok().as_deref(),
+            Some("Findings.\n")
+        );
+    }
+
+    #[test]
+    fn a_missing_or_blank_result_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let meta = commis(&home, "app-research-b");
+        let out = output_path(&home, &meta);
+        assert!(inspectable(&meta, &out).is_err());
+        fs::write(&out, " \n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(inspectable(&meta, &out).is_err());
+    }
+
+    /// A rerun whose pane did not open keeps the earlier research.md on disk;
+    /// inspect must not take it for the new run's answer.
+    #[test]
+    fn a_rerun_whose_pane_failed_is_refused_despite_an_earlier_result() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut meta = commis(&home, "app-research-c");
+        let out = output_path(&home, &meta);
+        assert!(out.ends_with("research.md"), "{}", out.display());
+        fs::write(&out, "The earlier run's answer.\n").unwrap_or_else(|e| unreachable!("{e}"));
+        crate::research::release_unlaunched(&home, &mut meta);
+        let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+        let err = inspectable(&saved, &out)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("last launch failed"), "{err}");
+    }
 }

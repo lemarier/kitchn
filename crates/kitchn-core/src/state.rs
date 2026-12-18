@@ -408,14 +408,27 @@ fn stalled_screen(agent: Agent, screen: &str) -> Option<&'static str> {
                 && lines().any(|l| l.starts_with("1. trust and continue"))
             {
                 Some("trust")
-            } else if lines().any(|l| l.starts_with("agent command center") && l.contains("group:"))
-            {
+            } else if command_center(&screen) {
                 Some("stalled")
             } else {
                 None
             }
         }
     }
+}
+
+/// Whether a (lowercased) Codex screen is its agent command center: its
+/// header on the screen's first row and its key help on the last, where
+/// the command center draws them, not anywhere in a conversation.
+fn command_center(screen: &str) -> bool {
+    let rows: Vec<&str> = screen.trim_end().lines().map(str::trim).collect();
+    let header = rows
+        .first()
+        .is_some_and(|r| r.starts_with("agent command center") && r.contains("group:"));
+    let footer = rows
+        .last()
+        .is_some_and(|r| r.starts_with("? help ·") && r.contains("enter open"));
+    rows.len() > 1 && header && footer
 }
 
 #[cfg(test)]
@@ -735,6 +748,26 @@ mod tests {
             screen: CODEX_COMMAND_CENTER,
         };
         assert_eq!(state_of(&home, &m, &silent).ok(), Some(TaskState::Done));
+    }
+
+    #[test]
+    fn the_command_center_is_matched_by_header_and_footer_in_place() {
+        // The fixture's header line printed inside a working pane.
+        let quoted =
+            format!("• Here is the fixture:\n{CODEX_COMMAND_CENTER}\n• Next I run the tests.\n› ");
+        assert_eq!(stalled_screen(Agent::Codex, &quoted), None);
+        // Header on top without the footer, or the footer alone: not it.
+        let header = CODEX_COMMAND_CENTER.lines().next().unwrap_or_default();
+        assert_eq!(
+            stalled_screen(Agent::Codex, &format!("{header}\nworking…\n")),
+            None
+        );
+        let footer = CODEX_COMMAND_CENTER.lines().last().unwrap_or_default();
+        assert_eq!(
+            stalled_screen(Agent::Codex, &format!("output\n{footer}\n")),
+            None
+        );
+        assert_eq!(stalled_screen(Agent::Codex, ""), None);
     }
 
     #[test]

@@ -42,6 +42,7 @@ mod status;
 #[cfg(test)]
 mod test_rex;
 mod tidy;
+mod trust;
 mod util;
 mod verdict;
 mod watch;

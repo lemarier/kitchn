@@ -10,6 +10,22 @@ use kitchn_core::Home;
 
 use crate::code_host::{CodeHost, parse_remote};
 use crate::repo::{Repo, probe};
+use crate::trust::{TrustFiles, station_agents, untrusted_lines};
+
+/// Prints a line for each agent of `project`'s stations that does not trust
+/// the main checkout `root` yet. Reads only; unreadable settings mean
+/// kitchn's defaults.
+fn print_trust(home: &Home, project: &str, root: &Path) {
+    let Some(files) = TrustFiles::from_env() else {
+        return;
+    };
+    let config = kitchn_core::Config::load(home)
+        .unwrap_or_default()
+        .for_project(project);
+    for line in untrusted_lines(&files, &station_agents(&config), root) {
+        println!("  {line}");
+    }
+}
 
 /// What to tell the owner about a repository kitchn treats as git only.
 fn local_hint(remote: Option<&str>) -> Option<String> {
@@ -55,6 +71,9 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
     println!(
         "  cook in one of them: kitchn cook --repo <name> \"<task>\", or \"<name>: <task>\" (n on the board)"
     );
+    for m in members {
+        print_trust(home, &crate::workspace::project_of(home, m), m);
+    }
     crate::watch::ensure_running(home)?;
     crate::sous::ensure(dir, None, false)?;
     println!("sous-chef and board are open in Rex: one for the whole workspace");
@@ -83,6 +102,7 @@ pub fn run_boot(dir: &Path) -> Result<()> {
             "  first time: kitchn setup sets your name, the agents and checks the tools; defaults meanwhile"
         );
     }
+    print_trust(&home, &repo.project, &repo.root);
     crate::watch::ensure_running(&home)?;
     crate::sous::ensure(&repo.root, None, false)?;
     println!(

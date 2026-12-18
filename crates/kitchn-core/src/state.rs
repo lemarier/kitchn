@@ -141,14 +141,23 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
     observe(home, &collect(home, meta)?, rex)
 }
 
-/// `file` in the worker's worktree when it wrote it there (what [`collect`]
-/// would copy), else `collected` in its task folder.
+/// The file [`collect`] would leave in the task folder, read where it is
+/// now: a cook's report in its worktree when non-empty (collect copies only
+/// then); a planner's file in its worktree's plan folder whenever it exists
+/// there, even empty (collect copies the whole folder).
 fn in_place(meta: &TaskMeta, file: &str, collected: PathBuf) -> PathBuf {
-    meta.worktree
-        .as_ref()
-        .map(|wt| wt.join(file))
-        .filter(|p| non_empty(p))
-        .unwrap_or(collected)
+    let Some(wt) = meta.worktree.as_ref() else {
+        return collected;
+    };
+    match meta.role {
+        Role::Cook => Some(wt.join(COOK_REPORT)).filter(|p| non_empty(p)),
+        Role::Gardener => Some(wt.join(PLAN_DIR))
+            .filter(|d| d.is_dir())
+            .map(|d| d.join(file))
+            .filter(|p| p.exists()),
+        Role::Expediter | Role::Commis | Role::Inspector => None,
+    }
+    .unwrap_or(collected)
 }
 
 /// The worker's state, like [`state_of`], reading its files where they are:
@@ -161,7 +170,7 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
     let collected = output_path(home, meta);
     let out = match meta.role {
         Role::Cook => in_place(meta, COOK_REPORT, collected),
-        Role::Gardener => in_place(meta, &format!("{PLAN_DIR}/plan.md"), collected),
+        Role::Gardener => in_place(meta, "plan.md", collected),
         Role::Expediter | Role::Commis | Role::Inspector => collected,
     };
     let Some(block) = &meta.block else {
@@ -194,11 +203,7 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
     }
     // Interactive: settled when its final file exists and it stopped working.
     let final_file = if meta.role == Role::Gardener {
-        in_place(
-            meta,
-            &format!("{PLAN_DIR}/outcome.md"),
-            dir.join("plan/outcome.md"),
-        )
+        in_place(meta, "outcome.md", dir.join("plan/outcome.md"))
     } else {
         out.clone()
     };
@@ -486,5 +491,25 @@ mod tests {
             Some(TaskState::Working),
             "the worktree's newer draft wins, as collect would copy it"
         );
+    }
+
+    #[test]
+    fn observe_agrees_with_state_of_on_an_emptied_planner_outcome() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Gardener;
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        // An old collected outcome; the planner's current one is empty.
+        let dir = home.task_dir(&m.id);
+        fs::create_dir_all(dir.join("plan")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join("plan/outcome.md"), "approved\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(wt.join(PLAN_DIR)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join(PLAN_DIR).join("plan.md"), "the plan\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join(PLAN_DIR).join("outcome.md"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        let seen = observe(&home, &m, &agent("idle")).ok();
+        assert_eq!(seen, Some(TaskState::Blocked("owner".into())));
+        assert_eq!(state_of(&home, &m, &agent("idle")).ok(), seen);
     }
 }

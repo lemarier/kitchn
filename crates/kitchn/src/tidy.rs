@@ -313,6 +313,12 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         println!("{id} is still open; brought its tab to the front");
         return Ok(());
     }
+    // The house lock until the new tab is saved, so a dishwash cannot remove
+    // the worktree under the reopened agent.
+    let _lock = home.lock()?;
+    if !home.load(&meta.id)?.is_open() {
+        anyhow::bail!("{id} was released");
+    }
     let wt = meta
         .worktree
         .clone()

@@ -48,11 +48,12 @@ fn place_for(rex: &RexCli, subject: &TaskMeta) -> Result<Place> {
     repo_place(rex, &crate::workspace::project_of_root(&subject.root))
 }
 
-/// Saves the inspection's first record under the worktree's lock, which
-/// dishwash holds while it removes one: once saved, dishwash sees the
-/// inspection uses the worktree; if dishwash removed it first, this refuses.
+/// Saves the inspection's first record under the house lock, which
+/// `dishwash --confirm` holds for its whole pass: once saved, dishwash sees
+/// the inspection uses the worktree; if dishwash removed it first, this
+/// refuses.
 fn save_in_worktree(home: &Home, meta: &TaskMeta, wt: &Path, subject_id: &TaskId) -> Result<()> {
-    let _lock = home.lock_worktree(wt)?;
+    let _lock = home.lock()?;
     if !wt.is_dir() {
         bail!("its worktree is gone: {}", wt.display());
     }
@@ -158,7 +159,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     .open(&rex, &home)?;
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
-    home.save_launched(&meta)?;
+    crate::launch::save_launched_locked(&home, &meta)?;
     crate::activity::note(
         &home,
         &subject,

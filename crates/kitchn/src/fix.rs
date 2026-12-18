@@ -191,6 +191,15 @@ fn relaunch(
         crate::launch::station(home, &meta.root, kitchn_core::Post::Cook)?;
     // The station's model fits only the station's agent.
     let model = station_model.filter(|_| station_agent.is_none_or(|a| a == agent));
+    // The house lock from closing the old tab to saving the new one, so a
+    // dishwash never judges the old pane while the new agent starts.
+    let _lock = home.lock()?;
+    if !home.load(&meta.id)?.is_open() {
+        bail!("{} was released", meta.id);
+    }
+    if !wt.is_dir() {
+        bail!("its worktree is gone: {}", wt.display());
+    }
     // Retire the previous agent's tab: its turn is over and one writer is allowed.
     if let Some(b) = &meta.block {
         rex.close_block(b)?;
@@ -214,6 +223,8 @@ fn relaunch(
     meta.extra
         .insert("fix_round".into(), round.to_string().into());
     meta.extra.remove("closed_at");
+    // A new round is not done until it says so again.
+    meta.done = None;
     home.save_launched(&meta)?;
     Ok(meta)
 }

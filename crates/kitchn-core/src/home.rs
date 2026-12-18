@@ -15,10 +15,10 @@ pub struct Home {
 /// The `protected_at` field of a task record.
 const PROTECTED_AT: &str = "protected_at";
 
-/// A held worktree lock ([`Home::lock_worktree`]); dropping it releases it.
+/// The held house lock ([`Home::lock`]); dropping it releases it.
 #[derive(Debug)]
 #[must_use = "the lock is released when this is dropped"]
-pub struct WorktreeLock {
+pub struct HouseLock {
     _file: fs::File,
 }
 
@@ -67,11 +67,24 @@ impl Home {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(source) => return Err(Error::Read { path: dir, source }),
         };
-        let mut ids: Vec<TaskId> = entries
-            .filter_map(std::result::Result::ok)
-            .filter(|e| e.path().join("meta.json").is_file())
-            .filter_map(|e| e.file_name().to_str().and_then(|n| TaskId::new(n).ok()))
-            .collect();
+        // A folder whose record cannot be checked is listed: loading it then
+        // fails and reports why, instead of the task silently disappearing.
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| Error::Read {
+                path: dir.clone(),
+                source,
+            })?;
+            let has_record = entry.path().join("meta.json").try_exists().unwrap_or(true);
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| TaskId::new(n).ok())
+                .filter(|_| has_record)
+            {
+                ids.push(id);
+            }
+        }
         // The order bash `kr` listed them in: folder names with their trailing
         // slash, so `x-i1-inspect-1` comes before `x-i1`.
         ids.sort_by_cached_key(|id| format!("{id}/"));
@@ -141,25 +154,20 @@ impl Home {
         self.save(&meta)
     }
 
-    /// Takes the lock on a worktree, waiting for it: whoever starts a worker
-    /// in a worktree or removes one holds it, so neither happens under the
-    /// other. The operating system releases it when the lock is dropped or the
-    /// process ends.
+    /// Takes kitchn's house-wide lock, waiting for it. `dishwash --confirm`
+    /// holds it for its whole pass; every command that launches a worker or
+    /// changes protection holds it around its record save, so no record
+    /// changes under a dishwash. The operating system releases it when the
+    /// guard is dropped or the process ends.
     ///
     /// # Errors
     /// When the lock file cannot be created or locked.
-    pub fn lock_worktree(&self, worktree: &Path) -> Result<WorktreeLock> {
-        let dir = self.root.join("locks");
-        fs::create_dir_all(&dir).map_err(|source| Error::Write {
-            path: dir.clone(),
+    pub fn lock(&self) -> Result<HouseLock> {
+        fs::create_dir_all(&self.root).map_err(|source| Error::Write {
+            path: self.root.clone(),
             source,
         })?;
-        let name: String = worktree
-            .to_string_lossy()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let path = dir.join(format!("worktree{name}.lock"));
+        let path = self.root.join("house.lock");
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -171,7 +179,7 @@ impl Home {
             })?;
         file.lock()
             .map_err(|source| Error::Write { path, source })?;
-        Ok(WorktreeLock { _file: file })
+        Ok(HouseLock { _file: file })
     }
 
     /// Every task that has not been released. Unreadable records are skipped
@@ -325,29 +333,37 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_lock_excludes_a_second_holder_until_dropped() {
+    fn the_house_lock_excludes_a_second_holder_until_dropped() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        let wt = Path::new("/w/acme/app");
-        let held = home
-            .lock_worktree(wt)
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        let path = tmp.path().join("locks/worktree-w-acme-app.lock");
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
         let probe = fs::OpenOptions::new()
             .write(true)
-            .open(&path)
+            .open(tmp.path().join("house.lock"))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(probe.try_lock().is_err(), "held by the first lock");
+        assert!(probe.try_lock().is_err(), "held by the first guard");
         drop(held);
         assert!(probe.try_lock().is_ok());
         drop(probe);
-        // Another worktree's lock is independent.
-        let _a = home
-            .lock_worktree(wt)
+        let _again = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_task_folder_whose_record_cannot_be_read_is_reported_not_hidden() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        home.save(&meta("r-i1"))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let _b = home
-            .lock_worktree(Path::new("/w/acme/other"))
+        let dir = home.task_dir(&meta("r-i1").id);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))
             .unwrap_or_else(|e| unreachable!("{e}"));
+        let found = home.open_tasks();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let (open, bad) = found.unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(open.is_empty());
+        assert_eq!(bad.len(), 1, "the unreadable task is an error, not absent");
     }
 
     #[test]
@@ -356,9 +372,6 @@ mod tests {
         let file = tmp.path().join("not-a-dir");
         fs::write(&file, "").unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(&file);
-        assert!(matches!(
-            home.lock_worktree(Path::new("/w")),
-            Err(Error::Write { .. })
-        ));
+        assert!(matches!(home.lock(), Err(Error::Write { .. })));
     }
 }

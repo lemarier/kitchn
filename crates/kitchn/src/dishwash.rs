@@ -386,9 +386,7 @@ fn release(home: &Home, rex: &RexCli, id: &TaskId, plan: &Plan, cow: bool) -> Re
         Plan::Release { remove } => remove.as_ref(),
         Plan::ReleaseShared { .. } | Plan::Keep(_) => None,
     };
-    let _lock = removal
-        .map(|r| home.lock_worktree(&r.worktree))
-        .transpose()?;
+    let _lock = removal.map(|_| home.lock()).transpose()?;
     let fresh = home.load(id)?;
     if fresh.extra_str("protected_at").is_some() {
         return Ok(Some(Keep::Protected));
@@ -1156,10 +1154,7 @@ mod tests {
         let id = task_id("r-c1");
         let plan = removes(&k.wt);
         let rex = fake_rex(&k.dir, 0, 0);
-        let held = k
-            .home
-            .lock_worktree(&k.wt)
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let held = k.home.lock().unwrap_or_else(|e| unreachable!("{e}"));
         let insp = meta("r-c1-inspect-1", Role::Inspector, &k.root, Some(&k.wt));
         std::thread::scope(|s| {
             let worker = s.spawn(|| release(&k.home, &rex, &id, &plan, false));

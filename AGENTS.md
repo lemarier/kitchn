@@ -15,7 +15,7 @@ from the standards used to develop this repository.
 
 - `crates/kitchn-core`: task records, settings, the Rex client and brief templates.
 - `crates/kitchn`: the `kitchn` executable and its code hosts (GitHub, GitLab, Azure DevOps).
-- `skills/kitchn-rex/`: the agent skill, the bash `kr` and kitchn's Rex scripts.
+- `skills/kitchn-rex/`: the agent skill and kitchn's Rex scripts.
 - `.origin89/`: temporary engineering bootstrap and its notices.
 - `crates/*/tests/`: Rust integration tests.
 - `.origin89/tests/`: temporary upstream bootstrap regression tests.

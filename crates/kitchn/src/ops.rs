@@ -48,7 +48,7 @@ fn poll(home: &Home, rex: &impl Rex, ids: &[TaskId]) -> Result<Poll> {
     })
 }
 
-/// Waits until no listed task is working. Exit codes as `kr wait`: 10 when one
+/// Waits until no listed task is working. Exit codes: 10 when one
 /// is blocked, 11 when one failed, 124 on `--for` timeout.
 pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
     let home = Home::from_env()?;

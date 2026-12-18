@@ -121,7 +121,7 @@ fn reusable(repo: &Repo, wt: &Path, sha: &str) -> Result<()> {
 }
 
 /// `text`'s first words as a slug, else the time as `MMDD-HHMM` (from `now`,
-/// an RFC 3339 time), as kr named a plan without words.
+/// an RFC 3339 time), for a plan without words.
 #[must_use]
 pub fn slug_or_time(text: &str, max: usize, now: &str) -> String {
     let slug = slugify(text, max);

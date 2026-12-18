@@ -1,8 +1,8 @@
 //! Task records: who works on what, where, in which Rex pane.
 //!
-//! A record is `<home>/tasks/<id>/meta.json`. The format is the one the bash
-//! `kr` wrote, so both can read each other's tasks during the migration:
-//! fields kitchn does not model are kept as they are.
+//! A record is `<home>/tasks/<id>/meta.json`.
+//! Fields kitchn does not model are kept as they are, so older records keep
+//! what they hold.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -117,7 +117,7 @@ pub enum Role {
 }
 
 impl Role {
-    /// Headless roles run once in `kr-headless` and end; the others are
+    /// Headless roles run once in `kitchn headless` and end; the others are
     /// interactive agent sessions.
     #[must_use]
     pub const fn is_headless(self) -> bool {
@@ -313,7 +313,7 @@ impl TaskMeta {
     }
 }
 
-/// bash `kr` wrote some numbers as text (`set_meta` stores strings).
+/// Older records store some numbers as text.
 fn lenient_u64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]

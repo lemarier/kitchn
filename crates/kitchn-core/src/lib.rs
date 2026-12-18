@@ -2,8 +2,7 @@
 //! the state rules that say what a worker is doing, and the Rex client those
 //! rules read.
 //!
-//! The on-disk format is the one the bash `kr` wrote, so both tools can work
-//! on the same tasks while kitchn replaces it.
+//! Records written by kitchn's earlier shell version still read.
 
 mod activity;
 mod assets;

@@ -1,6 +1,6 @@
 # kitchn standards
 
-How every kitchn worker works, whatever the repository. `kr` lists the files a
+How every kitchn worker works, whatever the repository. kitchn lists the files a
 worker must read in its brief, chosen by role and by the checkout's stack.
 
 | File | Read by |

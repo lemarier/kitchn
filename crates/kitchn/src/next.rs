@@ -290,7 +290,7 @@ fn settle(
     } else if !overlaps.is_empty() {
         item.state = NextState::Overlap;
         let who: Vec<String> = overlaps.iter().map(|o| format!("#{}", o.issue)).collect();
-        // Sorted by full path, as kr did, then cut to file names.
+        // Sorted by full path, then cut to file names.
         let paths: BTreeSet<&String> = overlaps.iter().flat_map(|o| o.paths.iter()).collect();
         let files: Vec<&str> = paths
             .into_iter()

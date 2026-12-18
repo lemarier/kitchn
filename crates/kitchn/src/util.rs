@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Ends the program with this exit code; `kr wait`'s codes say why it stopped.
+/// Ends the program with this exit code; `kitchn wait`'s codes say why it stopped.
 #[derive(Debug)]
 pub struct Exit(pub u8);
 

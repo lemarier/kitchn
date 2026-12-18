@@ -120,7 +120,7 @@ just install
 
 This builds `kitchn` into `~/.cargo/bin` (make sure it's on your `PATH`).
 
-**3. Link the skill.** kitchn's agents and some of its commands use it.
+**3. Link the skill.** kitchn's agents read it; the commands need nothing from it.
 
 ```sh
 mkdir -p ~/.claude/skills
@@ -193,7 +193,7 @@ kitchn config            # show or edit your settings
 | --- | --- |
 | `crates/kitchn` | The `kitchn` executable: boot, cooks, the board, the watcher, and the GitHub, GitLab and Azure DevOps hosts. |
 | `crates/kitchn-core` | Task records, settings, the Rex client, and the brief templates. |
-| `skills/kitchn-rex/` | The agent skill, the bash `kr` it still uses, and kitchn's Rex scripts. |
+| `skills/kitchn-rex/` | The agent skill and kitchn's Rex scripts. |
 | `skills/kitchn/` | The earlier `/kitchn` skill, from before the move to Rex. |
 | `roles/` | The role cards. |
 | `templates/` | The example house template and the template guide. |

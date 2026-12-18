@@ -494,7 +494,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra: Vec<String>,
     },
-    /// Open tasks and their state (the same table and JSON as `kr status`).
+    /// Open tasks and their state, as a table or JSON.
     Status {
         /// Print JSON: each record with its state and output path.
         #[arg(long)]

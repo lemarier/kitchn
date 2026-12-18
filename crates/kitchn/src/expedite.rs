@@ -67,7 +67,7 @@ fn check_rerun(id: &TaskId, earlier: Option<&TaskState>, again: bool, out: &Path
 }
 
 /// The reviewing agent and model: the flags, else the Expediter station's,
-/// else Codex (kr's default) and the agent's own model. The station's model
+/// else Codex and the agent's own model. The station's model
 /// goes only with the station's agent: a Claude model means nothing to Codex.
 fn pick_agent(
     flag_agent: Option<Agent>,

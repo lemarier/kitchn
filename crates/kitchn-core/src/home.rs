@@ -70,7 +70,7 @@ impl Home {
         self.root.join("tasks").join(id.as_str())
     }
 
-    /// Every task with a record, in `kr`'s order. Folders whose name is not a
+    /// Every task with a record, in folder order. Folders whose name is not a
     /// valid id are skipped.
     ///
     /// # Errors
@@ -100,8 +100,7 @@ impl Home {
                 ids.push(id);
             }
         }
-        // The order bash `kr` listed them in: folder names with their trailing
-        // slash, so `x-i1-inspect-1` comes before `x-i1`.
+        // Sorted by folder name with its trailing slash, so `x-i1-inspect-1` comes before `x-i1`.
         ids.sort_by_cached_key(|id| format!("{id}/"));
         Ok(ids)
     }

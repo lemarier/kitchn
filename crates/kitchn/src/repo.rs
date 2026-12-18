@@ -209,7 +209,7 @@ pub fn slugify(text: &str, max: usize) -> String {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
     {
-        // As bash `kr` counted: the slug so far, dashes included, plus the word.
+        // The slug so far, dashes included, plus the word.
         if out.len() + word.len() > max {
             break;
         }

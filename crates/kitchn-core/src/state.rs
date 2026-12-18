@@ -340,8 +340,7 @@ fn move_into(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The worker's state, by the same rules as bash `kr status`, after
-/// collecting its files.
+/// The worker's state, after collecting its files.
 ///
 /// # Errors
 /// When its files cannot be collected or Rex answers something unexpected.
@@ -501,7 +500,7 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
         } else {
             Mark::Missing
         };
-        // Its runner (kr-headless) writes exit.code when the agent ends.
+        // Its runner (kitchn headless) writes exit.code when the agent ends.
         if let Ok(code) = fs::read_to_string(dir.join("exit.code")) {
             let code = code.trim().to_owned();
             let state = if code == "0" && result == Mark::Final {

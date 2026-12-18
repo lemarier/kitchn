@@ -106,8 +106,8 @@ fn check_labels(labels: &[String]) -> Result<()> {
 }
 
 /// The record of issues the owner already created from the palette for
-/// `task`'s plan, when there is one. kr names tasks after the checkout's
-/// folder as it is (`MyApp-plan-export`), which [`TaskId`] refuses, so any
+/// `task`'s plan, when there is one. Older plans are named after the
+/// checkout's folder as it is (`MyApp-plan-export`), which [`TaskId`] refuses, so any
 /// single plain folder name counts.
 ///
 /// # Errors

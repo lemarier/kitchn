@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use kitchn_core::{
     Home, Rex, RexCli, Role, TaskMeta, TaskState, open_questions, output_path, state_of,
 };
@@ -22,6 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, TableState, Wrap};
 
 use crate::board_questions::{Action as InboxAction, Click, Inbox, QuestionRow};
+use crate::board_status::BoardStatus;
 use ratatui::{DefaultTerminal, Frame};
 
 const REFRESH: Duration = Duration::from_secs(5);
@@ -161,6 +162,8 @@ struct Snapshot {
     /// Answered questions, newest answer first.
     answered: Vec<QuestionRow>,
     sous: Vec<SousRow>,
+    /// Open questions from a sous-chef to the owner.
+    owner_questions: usize,
     free: String,
     /// Claude's and Codex's remaining usage.
     usage: Vec<crate::usage::Reading>,
@@ -352,7 +355,9 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                     QuestionRow::new(&q, who)
                 })
                 .collect();
-            snap.questions.extend(sous_questions(home, &snap.sous));
+            let to_owner = sous_questions(home, &snap.sous);
+            snap.owner_questions = to_owner.len();
+            snap.questions.extend(to_owner);
             for q in &mut snap.questions {
                 q.push = push_preview(q, &open);
             }
@@ -424,8 +429,13 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
         }
         Err(e) => snap.errors.push(e.to_string()),
     }
-    // Needing attention first, then by repository and task.
-    snap.tasks.sort_by_key(|r| {
+    sort_tasks(&mut snap.tasks);
+    snap
+}
+
+/// Cooks first, needing attention first, then by repository and task.
+fn sort_tasks(tasks: &mut [TaskRow]) {
+    tasks.sort_by_key(|r| {
         let rank = match r.state {
             TaskState::Blocked(_) => 0,
             TaskState::Failed => 1,
@@ -434,7 +444,22 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
         };
         (!r.is_cook, rank, r.repo.clone(), r.what.clone())
     });
-    snap
+}
+
+impl Snapshot {
+    /// What the board reports to Rex for its pane's badge.
+    fn status(&self) -> BoardStatus {
+        let needs_you = self
+            .tasks
+            .iter()
+            .filter(|r| Filter::NeedsYou.keeps(r))
+            .count();
+        let working = self
+            .tasks
+            .iter()
+            .any(|r| matches!(r.state, TaskState::Working | TaskState::Starting));
+        BoardStatus::of(needs_you, self.owner_questions, working)
+    }
 }
 
 fn state_style(s: &TaskState) -> Style {
@@ -585,6 +610,8 @@ struct App {
     detail: Option<DetailPane>,
     /// Where the last frame put the tabs and the task cards, for clicks.
     hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, Hit)>>,
+    /// The status last reported to Rex.
+    reported: Option<BoardStatus>,
 }
 
 /// A clickable thing on the board (the Questions tab keeps its own).
@@ -655,6 +682,7 @@ impl App {
             setup_rx: None,
             detail: None,
             hits: std::cell::RefCell::default(),
+            reported: None,
         }
     }
 
@@ -1157,6 +1185,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             app.take(snap);
         }
         app.receive();
+        app.report_status(terminal.backend_mut())?;
         terminal.draw(|f| app.draw(f))?;
         // Poll faster while something loads, so it shows the moment it is read.
         let tick = if app.setup_rx.is_some()
@@ -1364,6 +1393,21 @@ impl App {
             let _ = tx.send(loaded.map_err(|e| format!("can't read {}: {e}", row.id)));
         });
         self.detail = Some(DetailPane::Loading { label, rx });
+    }
+
+    /// Reports the board's status to Rex, between frames, only when it changed
+    /// (nothing before the first snapshot).
+    fn report_status(&mut self, out: &mut impl std::io::Write) -> Result<()> {
+        let Some(status) = self.snap.as_ref().map(Snapshot::status) else {
+            return Ok(());
+        };
+        if self.reported != Some(status) {
+            status
+                .report(out)
+                .context("reporting the board's status to Rex")?;
+            self.reported = Some(status);
+        }
+        Ok(())
     }
 
     /// A fresh snapshot, keeping the selections in range.
@@ -1722,12 +1766,16 @@ pub fn run(project: Option<String>) -> Result<()> {
         ratatui::crossterm::event::EnableMouseCapture
     );
     let result = event_loop(&mut terminal, project);
+    // Nothing shows on a closed board: Rex's badge goes back to idle.
+    let idle = BoardStatus::Idle
+        .report(terminal.backend_mut())
+        .context("reporting the board idle to Rex");
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
         ratatui::crossterm::event::DisableMouseCapture
     );
     ratatui::restore();
-    result
+    result.and(idle)
 }
 
 /// One task as a card: who and where it stands, what it is, its latest word.
@@ -2077,6 +2125,70 @@ mod tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    fn snap_of(tasks: Vec<TaskRow>, owner_questions: usize) -> Snapshot {
+        Snapshot {
+            tasks,
+            owner_questions,
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn the_status_follows_what_needs_the_owner_then_work() {
+        let working = || row("a", TaskState::Working, true);
+        assert_eq!(snap_of(vec![], 0).status(), BoardStatus::Idle);
+        assert_eq!(
+            snap_of(vec![row("d", TaskState::Done, true)], 0).status(),
+            BoardStatus::Idle
+        );
+        assert_eq!(snap_of(vec![working()], 0).status(), BoardStatus::Working);
+        assert_eq!(
+            snap_of(vec![row("s", TaskState::Starting, true)], 0).status(),
+            BoardStatus::Working
+        );
+        // A failed cook is under Needs you.
+        assert_eq!(
+            snap_of(vec![working(), row("e", TaskState::Failed, true)], 0).status(),
+            BoardStatus::NeedsOwner
+        );
+        // An open sous-chef question, with nothing else waiting.
+        assert_eq!(
+            snap_of(vec![working()], 1).status(),
+            BoardStatus::NeedsOwner
+        );
+        assert_eq!(
+            snap_of(
+                vec![row("c", TaskState::Blocked("question".into()), true)],
+                0
+            )
+            .status(),
+            BoardStatus::NeedsOwner
+        );
+    }
+
+    #[test]
+    fn the_status_is_reported_once_per_change_and_not_before_a_snapshot() {
+        let mut app = App::blank(Some("eu"));
+        let mut out = Vec::new();
+        assert!(app.report_status(&mut out).is_ok());
+        assert!(out.is_empty(), "nothing is known before the first snapshot");
+
+        app.take(snap_of(vec![row("a", TaskState::Working, true)], 0));
+        assert!(app.report_status(&mut out).is_ok());
+        assert!(app.report_status(&mut out).is_ok());
+        assert_eq!(out, BoardStatus::Working.sequence().into_bytes());
+
+        app.take(snap_of(vec![row("a", TaskState::Working, true)], 1));
+        out.clear();
+        assert!(app.report_status(&mut out).is_ok());
+        assert_eq!(out, BoardStatus::NeedsOwner.sequence().into_bytes());
+
+        app.take(snap_of(vec![], 0));
+        out.clear();
+        assert!(app.report_status(&mut out).is_ok());
+        assert_eq!(out, BoardStatus::Idle.sequence().into_bytes());
     }
 
     fn board(project: Option<&str>) -> App {

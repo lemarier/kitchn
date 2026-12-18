@@ -10,6 +10,7 @@ mod board_issues;
 mod board_keys;
 mod board_memory;
 mod board_questions;
+mod board_status;
 mod briefs;
 mod change_head;
 mod ci;

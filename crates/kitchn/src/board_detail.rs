@@ -191,7 +191,9 @@ pub fn since(start: &str, now: &str) -> String {
             .map(str::parse)
             .collect::<Result<_, _>>()
             .ok()?;
-        let h: Vec<i64> = time
+        // A fraction of a second (a ping's milliseconds) is dropped.
+        let whole = time.split_once('.').map_or(time, |(whole, _)| whole);
+        let h: Vec<i64> = whole
             .split(':')
             .map(str::parse)
             .collect::<Result<_, _>>()
@@ -901,6 +903,11 @@ mod tests {
         );
         assert_eq!(since("2026-12-31T23:59:00Z", "2027-01-01T00:11:00Z"), "12m");
         assert_eq!(since("2026-12-17T10:00:00Z", "2026-12-17T10:00:40Z"), "40s");
+        // A ping's milliseconds.
+        assert_eq!(
+            since("2026-12-17T10:00:00.900Z", "2026-12-17T10:00:40Z"),
+            "40s"
+        );
         assert_eq!(since("garbage", "2026-12-17T10:00:00Z"), "?");
         assert_eq!(since("2026-12-17T11:00:00Z", "2026-12-17T10:00:00Z"), "?");
     }

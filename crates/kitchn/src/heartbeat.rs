@@ -257,9 +257,16 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
 const IDLE_MINUTES: i64 = 5;
 
 /// How long a worker has been idle: its last turn ended `turn_at` and it ran
-/// nothing after (`last_run_at`). None when it ran something since.
+/// nothing after (`last_run_at`). None when it ran something since,
+/// compared to the millisecond (a time in whole seconds reads as its
+/// second's start).
 fn idle_for(turn_at: &str, last_run_at: Option<&str>, now: &str) -> Option<i64> {
-    if last_run_at.is_some_and(|run| run > turn_at) {
+    let at = kitchn_core::unix_nanos_from_utc;
+    if last_run_at
+        .and_then(at)
+        .zip(at(turn_at))
+        .is_some_and(|(run, turn)| run > turn)
+    {
         return None;
     }
     crate::board_questions::minutes_between(turn_at, now)
@@ -430,6 +437,15 @@ mod tests {
             None
         );
         assert_eq!(idle_for("garbage", None, now), None);
+        // To the millisecond; an older whole-second run is its second's start.
+        let turn = "2026-12-17T12:00:00.700Z";
+        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:00Z"), now), Some(10));
+        assert_eq!(
+            idle_for(turn, Some("2026-12-17T12:00:00.600Z"), now),
+            Some(10)
+        );
+        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:00.900Z"), now), None);
+        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:01Z"), now), None);
     }
 
     #[test]

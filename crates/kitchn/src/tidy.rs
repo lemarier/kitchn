@@ -283,7 +283,8 @@ fn done_verdict(
 }
 
 /// What of the cook happened strictly after its done mark, compared to the
-/// nanosecond (whole-second records read as their second's start): its
+/// nanosecond; a record in whole seconds reads as its second's end, so one
+/// in the mark's own second counts as after (it may be). Its
 /// report, a feed entry (not the guards' nor done's own), an order or
 /// reopen, a command its pane ran, or a turn. A mark whose time cannot be
 /// read counts as everything after it.
@@ -296,7 +297,7 @@ fn after_done(
     let Some(mark) = kitchn_core::unix_nanos_from_utc(&done.at) else {
         return Some("its done mark has no readable time, so anything");
     };
-    let after = |at: &str| kitchn_core::unix_nanos_from_utc(at).is_some_and(|t| t > mark);
+    let after = |at: &str| after_mark(at, mark);
     let report = fs::metadata(report_path)
         .and_then(|m| m.modified())
         .ok()
@@ -329,6 +330,20 @@ fn after_done(
         return Some("its agent took a turn");
     }
     None
+}
+
+/// Whether `at` is after `mark` (nanoseconds): to the nanosecond when `at`
+/// has a fraction, else from its second on, the mark's own included.
+fn after_mark(at: &str, mark: u128) -> bool {
+    const SECOND: u128 = 1_000_000_000;
+    let Some(t) = kitchn_core::unix_nanos_from_utc(at) else {
+        return false;
+    };
+    if at.contains('.') {
+        t > mark
+    } else {
+        t >= mark - mark % SECOND
+    }
 }
 
 /// The finished-and-quiet rules: marked done, or a final report naming the
@@ -1287,14 +1302,61 @@ mod tests {
     }
 
     #[test]
-    fn a_ping_a_millisecond_before_the_mark_or_an_old_whole_second_one_does_not_keep() {
+    fn a_ping_a_millisecond_before_the_mark_or_a_whole_second_earlier_does_not_keep() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let now = now_secs();
         let (home, cook) = done_cook(tmp.path(), now);
         ping_at(&home, &cook, &at_millis(now, 499));
-        // An old record in whole seconds reads as its second's start.
-        ping_at(&home, &cook, &kitchn_core::utc_from_unix(now));
+        ping_at(&home, &cook, &kitchn_core::utc_from_unix(now - 1));
         assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+    }
+
+    #[test]
+    fn a_whole_second_record_in_the_marks_own_second_keeps() {
+        // It may have come after the mark: it reads as its second's end.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = now_secs();
+        let (home, cook) = done_cook(tmp.path(), now);
+        ping_at(&home, &cook, &kitchn_core::utc_from_unix(now));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "its feed has news after it was marked done");
+    }
+
+    #[test]
+    fn a_turn_is_after_the_mark_to_the_millisecond_or_from_its_whole_second() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = now_secs();
+        let (home, cook) = done_cook(tmp.path(), now);
+        let turn_at = |at: &str| {
+            let turn = serde_json::json!({"at": at, "message": "done"});
+            fs::write(home.task_dir(&cook.id).join("turn.json"), turn.to_string())
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        let took_a_turn = "its agent took a turn after it was marked done";
+        turn_at(&at_millis(now, 499));
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        turn_at(&at_millis(now, 800));
+        assert_eq!(
+            kept(cook_verdict(&home, &Gone, &cook, no_work())),
+            took_a_turn
+        );
+        turn_at(&kitchn_core::utc_from_unix(now - 1));
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+        turn_at(&kitchn_core::utc_from_unix(now));
+        assert_eq!(
+            kept(cook_verdict(&home, &Gone, &cook, no_work())),
+            took_a_turn
+        );
+    }
+
+    #[test]
+    fn after_mark_reads_a_whole_second_as_its_end_and_refuses_a_bad_time() {
+        let mark = 10_500_000_000;
+        assert!(after_mark("1970-01-01T00:00:10Z", mark));
+        assert!(after_mark("1970-01-01T00:00:10.501Z", mark));
+        assert!(!after_mark("1970-01-01T00:00:10.500Z", mark));
+        assert!(!after_mark("1970-01-01T00:00:09Z", mark));
+        assert!(!after_mark("yesterday", mark));
     }
 
     #[test]

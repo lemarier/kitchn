@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use kitchn_core::{Activity, ActivityKind, Home, TaskId, TaskMeta, record_activity};
 
 use crate::repo::probe;
-use crate::util::now_utc;
 
 /// The worktree's short commit and whether it has uncommitted changes.
 fn checkpoint(worktree: &Path) -> Option<(String, bool)> {
@@ -21,10 +20,15 @@ fn checkpoint(worktree: &Path) -> Option<(String, bool)> {
     Some((head.trim().to_owned(), dirty))
 }
 
-/// Records `text` in `meta`'s feed. Never fails the caller: a feed is a
-/// record, not a step; an error is only reported on stderr.
+/// Records `text` in `meta`'s feed, to the millisecond (tidy orders it
+/// against a done mark within its second). Never fails the caller: a feed
+/// is a record, not a step; an error is only reported on stderr.
 pub fn note(home: &Home, meta: &TaskMeta, kind: ActivityKind, text: &str) {
-    note_entry(home, meta, Activity::new(&now_utc(), kind, text));
+    note_entry(
+        home,
+        meta,
+        Activity::new(&kitchn_core::now_utc_millis(), kind, text),
+    );
 }
 
 /// Records `entry`, with the worktree's commit as its checkpoint. Never fails

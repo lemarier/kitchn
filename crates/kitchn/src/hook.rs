@@ -15,8 +15,6 @@ use std::io::{Read as _, Write as _};
 use kitchn_core::{Home, TaskId};
 use serde::{Deserialize, Serialize};
 
-use crate::util::now_utc;
-
 /// What Claude Code passes a hook (the parts kitchn reads).
 #[derive(Debug, Default, Deserialize)]
 struct HookInput {
@@ -43,6 +41,15 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// A turn ending now, to the millisecond (tidy orders it against a
+    /// done mark within its second), with `message` cut to 4000 characters.
+    fn ended(message: &str) -> Self {
+        Self {
+            at: kitchn_core::now_utc_millis(),
+            message: message.chars().take(4000).collect(),
+        }
+    }
+
     /// Whether the message ends by asking something: one of its last lines
     /// ends with `?`.
     #[must_use]
@@ -277,16 +284,14 @@ pub fn run_hook(phase: &str) {
             .filter(|m| !m.trim().is_empty())
             .or_else(|| last_message_in(&tail_of(input.transcript_path.as_deref()?)))
             .unwrap_or_default();
-        let turn = Turn {
-            at: now_utc(),
-            message: message.chars().take(4000).collect(),
-        };
+        let turn = Turn::ended(&message);
         if let Ok(json) = serde_json::to_string(&turn) {
             let _ = fs::write(home.task_dir(&id).join("turn.json"), json);
         }
         return;
     }
-    let Some(ev) = event(phase, &input, &now_utc()) else {
+    // To the millisecond: tidy orders a command against a done mark.
+    let Some(ev) = event(phase, &input, &kitchn_core::now_utc_millis()) else {
         return;
     };
     let Ok(line) = serde_json::to_string(&ev) else {
@@ -301,6 +306,20 @@ pub fn run_hook(phase: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_ends_to_the_millisecond_with_its_message_cut() {
+        let turn = Turn::ended(&"x".repeat(5000));
+        let frac = turn
+            .at
+            .strip_suffix('Z')
+            .and_then(|t| t.split_once('.'))
+            .map(|(_, f)| f.len());
+        assert_eq!(frac, Some(3), "{}", turn.at);
+        assert!(kitchn_core::unix_nanos_from_utc(&turn.at).is_some());
+        assert_eq!(turn.message.chars().count(), 4000);
+        assert_eq!(Turn::ended("").message, "");
+    }
 
     #[test]
     fn a_transcript_gives_its_last_assistant_text() {

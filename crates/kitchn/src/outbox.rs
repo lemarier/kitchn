@@ -283,8 +283,14 @@ pub fn drain_held(home: &Home, rex: &RexCli, sous: &Sous<'_>, held: &Held<'_>) -
     let block = ready(home, rex, sous)?;
     let mut sent = 0;
     for key in &keys {
-        if settled(home, sous, &dir, key, held)?.is_some() {
-            continue;
+        match settled(home, sous, &dir, key, held) {
+            Ok(Some(_)) => continue,
+            Ok(None) => {}
+            // It stays queued; the lines after it still go.
+            Err(e) => {
+                eprintln!("kitchn: {key} stays in the outbox: {e:#}");
+                continue;
+            }
         }
         let Some(block) = &block else { continue };
         if deliver(home, rex, sous, &dir, block, key, held)? == Told::Delivered {
@@ -442,6 +448,23 @@ fn deliver(
     _held: &Held<'_>,
 ) -> Result<Told> {
     let path = dir.join(OUTBOX).join(format!("{key}.json"));
+    // A CI alert is typed under the house lock, which `kitchn attach` takes
+    // too, after its pull request and head are read again under it.
+    let _house = match key {
+        Key::CiFailed { .. } => {
+            let house = house_lock(home)?;
+            if obsolete(home, sous, key)? {
+                remove_if_there(&path)?;
+                return Ok(Told::Already);
+            }
+            house
+        }
+        Key::News(_)
+        | Key::Proposal(_)
+        | Key::ContextStale(_)
+        | Key::ContextDraft(_)
+        | Key::Line(_) => None,
+    };
     let Some(line) = read_queued(&path)? else {
         // Unreadable: dropped rather than typed half-known.
         remove_if_there(&path)?;
@@ -457,6 +480,15 @@ fn deliver(
     remove_if_there(&path)?;
     record(home, sous, key)?;
     Ok(Told::Delivered)
+}
+
+/// The house lock, or `None` when this thread holds it already.
+fn house_lock(home: &Home) -> Result<Option<kitchn_core::HouseLock>> {
+    match home.lock() {
+        Ok(lock) => Ok(Some(lock)),
+        Err(kitchn_core::Error::LockHeld { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Brings the kind's own record up to date with a delivered key.
@@ -492,12 +524,15 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
         // Said once, whenever it can be.
         Key::Line(_) => Ok(false),
         // Superseded once the task names another pull request or head, or
-        // is gone.
-        Key::CiFailed { task, pr, head } => Ok(home.load(task).map_or(true, |m| {
-            !m.is_open()
+        // is gone. A record that cannot be read keeps the line queued.
+        Key::CiFailed { task, pr, head } => match home.load(task) {
+            Ok(m) => Ok(!m.is_open()
                 || m.pr != Some(*pr)
-                || m.extra_str("ci_head").as_deref() != Some(head.as_str())
-        })),
+                || m.extra_str("ci_head").as_deref() != Some(head.as_str())),
+            Err(kitchn_core::Error::NoTask(_)) => Ok(true),
+            Err(e) => Err(anyhow::Error::new(e)
+                .context(format!("reading {task} for its CI alert: it stays queued"))),
+        },
         Key::ContextDraft(name) => {
             let memory = crate::memory::open(home, sous.name())?;
             Ok(memory
@@ -627,9 +662,10 @@ mod tests {
         let shop = sous_chef(&home, "shop", Some("block:1"));
         let task: kitchn_core::TaskMeta = ok(serde_json::from_value(serde_json::json!({
             "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/r",
-            "agent": "claude", "pr": 42, "extra": {"ci_head": "aaaa"}
+            "agent": "claude", "pr": 42, "ci_head": "aaaa"
         }))
         .map_err(anyhow::Error::from));
+        assert_eq!(task.extra_str("ci_head").as_deref(), Some("aaaa"));
         ok(home.save(&task).map_err(anyhow::Error::from));
         let key = |pr, head| ok(Key::ci_failed(&task.id, pr, head));
 
@@ -670,6 +706,71 @@ mod tests {
         let sent = calls(tmp.path());
         assert!(!sent.contains("old head"), "{sent}");
         assert!(sent.contains("CI failed on PR #43"), "{sent}");
+    }
+
+    /// A cook `shop-i7` on pull request 42, its checks read at `aaaa`.
+    fn ci_cook(home: &Home) -> kitchn_core::TaskMeta {
+        let task: kitchn_core::TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "claude", "pr": 42, "ci_head": "aaaa"
+        }))
+        .map_err(anyhow::Error::from));
+        ok(home.save(&task).map_err(anyhow::Error::from));
+        task
+    }
+
+    #[test]
+    fn a_pr_attached_while_a_ci_alert_waits_for_the_house_lock_drops_it() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let task = ci_cook(&home);
+        let key = ok(Key::ci_failed(&task.id, 42, "aaaa"));
+        let held = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            // `kitchn attach` holds the house lock while it saves PR #43.
+            scope.spawn(|| {
+                let lock = ok(home.lock().map_err(anyhow::Error::from));
+                held.wait();
+                std::thread::sleep(Duration::from_millis(300));
+                ok(home
+                    .update_held(&lock, &task.id, |m| m.pr = Some(43))
+                    .map_err(anyhow::Error::from));
+            });
+            held.wait();
+            assert_eq!(
+                ok(tell_sous(&home, &rex, &shop, &key, "CI failed on PR #42")),
+                Told::Already
+            );
+        });
+        assert!(
+            !calls(tmp.path()).contains("CI failed"),
+            "{}",
+            calls(tmp.path())
+        );
+    }
+
+    #[test]
+    fn a_ci_alert_whose_task_cannot_be_read_stays_queued() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let task = ci_cook(&home);
+        let key = ok(Key::ci_failed(&task.id, 42, "aaaa"));
+        ok(queue(&home, &shop, &key, "CI failed on PR #42"));
+        ok(queue(&home, &shop, &news(), "later line"));
+        let meta = home.task_dir(&task.id).join("meta.json");
+        ok(fs::write(&meta, "{ not json").map_err(anyhow::Error::from));
+
+        // The unreadable one waits; the line after it still goes.
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(shop.dir().join(format!("outbox/{key}.json")).exists());
+        assert!(!calls(tmp.path()).contains("CI failed"));
+        assert!(calls(tmp.path()).contains("later line"));
+
+        ok(home.save(&task).map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("CI failed on PR #42"));
     }
 
     #[test]

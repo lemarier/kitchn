@@ -492,10 +492,13 @@ fn settle(
         return Ok(Settled::Superseded);
     }
     let was = now.extra_str("ci_state");
-    let v = verdict_of(c);
-    let mut told_now = false;
+    // The CI fields first: a drain reading the task meanwhile finds the
+    // head the alert names.
+    if !record_answer_held(home, &held, &meta.id, pr, c, &now_utc(), |_| ())? {
+        return Ok(Settled::Superseded);
+    }
     let mut queued = false;
-    match (&v, alert) {
+    match (&verdict_of(c), alert) {
         (Verdict::Red(_), Some(alert)) => {
             note(
                 home,
@@ -505,8 +508,10 @@ fn settle(
             );
             match sous.queue(&now, &alert.key, &alert.text) {
                 Ok(q) => {
-                    told_now = true;
                     queued = q;
+                    home.update_held(&held, &meta.id, |m| {
+                        m.extra.insert("ci_told".into(), c.head.clone().into());
+                    })?;
                 }
                 Err(e) => eprintln!(
                     "kitchn heartbeat: {}: the sous-chef did not get the CI failure: {e}",
@@ -524,17 +529,7 @@ fn settle(
         }
         (Verdict::Red(_) | Verdict::Green | Verdict::Running | Verdict::Closed, _) => {}
     }
-    // Only the CI fields, over the record as it is now.
-    let recorded = record_answer_held(home, &held, &meta.id, pr, c, &now_utc(), |m| {
-        if told_now {
-            m.extra.insert("ci_told".into(), c.head.clone().into());
-        }
-    })?;
-    Ok(if recorded {
-        Settled::Recorded { queued }
-    } else {
-        Settled::Superseded
-    })
+    Ok(Settled::Recorded { queued })
 }
 
 /// [`watch`], asking the code host through `fetch` and telling the
@@ -829,6 +824,45 @@ mod tests {
         assert_eq!(back.extra_str("ci_state").as_deref(), Some("red"));
         assert!(back.extra_str("ci_told").is_none());
         assert_eq!(refused.delivered, 0);
+    }
+
+    /// A sous-chef that reads the task as a drain would when a line is
+    /// queued: the CI head the record names then.
+    struct Drains<'a> {
+        home: &'a Home,
+        heads: Vec<Option<String>>,
+    }
+
+    impl SousLine for Drains<'_> {
+        fn queue(&mut self, meta: &TaskMeta, _: &Key, _: &str) -> anyhow::Result<bool> {
+            self.heads
+                .push(self.home.load(&meta.id)?.extra_str("ci_head"));
+            Ok(true)
+        }
+
+        fn deliver(&mut self, _: &TaskMeta) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_ci_alert_is_queued_after_its_head_is_saved() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let stale = cook(&home);
+        assert_eq!(stale.extra_str("ci_head"), None);
+        let mut drains = Drains {
+            home: &home,
+            heads: Vec::new(),
+        };
+        watch_with(
+            &home,
+            std::slice::from_ref(&stale),
+            true,
+            |_, _| Some(red()),
+            &mut drains,
+        );
+        assert_eq!(drains.heads, [Some("d4349a69aa".to_owned())]);
     }
 
     #[test]

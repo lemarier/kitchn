@@ -463,6 +463,17 @@ mod tests {
     }
 
     #[test]
+    fn again_waits_for_a_review_still_starting() {
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/r.md");
+        let refused = check_rerun(&id, Some(&TaskState::Starting), true, out)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(refused.contains("still") && refused.contains("wait for it"));
+    }
+
+    #[test]
     fn the_expediter_station_sets_the_default_agent_and_model() {
         let station = (Some(Agent::Claude), Some("opus".to_owned()));
         assert_eq!(

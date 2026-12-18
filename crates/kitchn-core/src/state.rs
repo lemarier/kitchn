@@ -50,6 +50,53 @@ impl fmt::Display for TaskState {
     }
 }
 
+/// How long a worker given new work counts as working again, whatever its
+/// pane says, unless it writes its final result after the new work came.
+pub const RESUME_GRACE_SECS: u64 = 600;
+
+/// The record's stamp for a closed worker reopened (`kitchn reopen`).
+pub const RESUMED_AT: &str = "resumed_at";
+/// The record's stamp for an order typed into a worker (`kitchn tell`).
+pub const ORDER_AT: &str = "order_at";
+
+/// When the worker last got new work, reopened or told, in seconds since
+/// 1970.
+#[must_use]
+pub fn new_work_at(meta: &TaskMeta) -> Option<u64> {
+    [RESUMED_AT, ORDER_AT]
+        .iter()
+        .filter_map(|k| meta.extra_str(k))
+        .filter_map(|at| crate::time::unix_from_utc(&at))
+        .max()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// When a file was last written, in seconds since 1970.
+#[must_use]
+pub fn modified_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Whether the worker got new work less than [`RESUME_GRACE_SECS`] before
+/// `now` and has not written `result` since: its result answers the old
+/// work, not the new.
+fn resumed(meta: &TaskMeta, result: &Path, now: u64) -> bool {
+    new_work_at(meta).is_some_and(|at| {
+        now.saturating_sub(at) < RESUME_GRACE_SECS
+            && modified_secs(result).is_none_or(|written| written < at)
+    })
+}
+
 /// The task's result file.
 #[must_use]
 pub fn output_path(home: &Home, meta: &TaskMeta) -> PathBuf {
@@ -337,8 +384,11 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
     } else {
         out.clone()
     };
-    let finished =
-        marked || (non_empty(&final_file) && !(meta.role == Role::Cook && is_draft(&final_file)));
+    // Reopened or told just now, it works on that, not on its old result.
+    let finished = marked
+        || (non_empty(&final_file)
+            && !(meta.role == Role::Cook && is_draft(&final_file))
+            && !resumed(meta, &final_file, unix_now()));
     let Some(status) = rex.program_status(block)? else {
         return Ok(if finished {
             TaskState::Done
@@ -889,5 +939,75 @@ mod tests {
         let seen = observe(&home, &m, &agent("idle")).ok();
         assert_eq!(seen, Some(TaskState::Blocked("owner".into())));
         assert_eq!(state_of(&home, &m, &agent("idle")).ok(), seen);
+    }
+
+    /// Sets a file's last write `secs_ago`.
+    fn written_ago(path: &Path, secs_ago: u64) {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(at))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    fn stamped(m: &mut TaskMeta, key: &str, secs_ago: u64) {
+        let at = crate::time::utc_from_unix(unix_now() - secs_ago);
+        m.extra.insert(key.into(), at.into());
+    }
+
+    #[test]
+    fn a_reopened_or_told_worker_is_working_until_it_reports_again() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let report = wt.join(COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        written_ago(&report, 3_600);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        for key in [RESUMED_AT, ORDER_AT] {
+            let mut told = m.clone();
+            stamped(&mut told, key, 14);
+            assert_eq!(
+                observe(&home, &told, &agent("idle")).ok(),
+                Some(TaskState::Working),
+                "{key}: the new work is not done"
+            );
+        }
+        // It reported after the order: done again.
+        stamped(&mut m, ORDER_AT, 60);
+        written_ago(&report, 5);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn new_work_counts_for_ten_minutes_and_odd_stamps_do_not_count() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let report = wt.join(COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        written_ago(&report, 7_200);
+        stamped(&mut m, RESUMED_AT, RESUME_GRACE_SECS);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done),
+            "ten minutes on, the pane's word stands again"
+        );
+        stamped(&mut m, RESUMED_AT, RESUME_GRACE_SECS - 30);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        m.extra.insert(RESUMED_AT.into(), "yesterday".into());
+        assert_eq!(new_work_at(&m), None);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
     }
 }

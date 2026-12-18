@@ -15,6 +15,7 @@ mod question;
 mod rex;
 mod state;
 mod task;
+mod time;
 
 pub use activity::{
     Activity, Kind as ActivityKind, recent as recent_activity, record as record_activity,
@@ -33,6 +34,8 @@ pub use question::{
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
 pub use state::{
-    COOK_REPORT, PLAN_DIR, Staged, TaskState, collect, observe, output_path, stage, state_of,
+    COOK_REPORT, ORDER_AT, PLAN_DIR, RESUME_GRACE_SECS, RESUMED_AT, Staged, TaskState, collect,
+    modified_secs, new_work_at, observe, output_path, stage, state_of,
 };
 pub use task::{Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, TaskId, TaskMeta};
+pub use time::{now_utc, unix_from_utc, utc_from_unix};

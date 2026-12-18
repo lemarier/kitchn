@@ -181,7 +181,13 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
         bail!("{task}'s tab is closed: kitchn reopen {task}, then tell it again");
     }
     rex.send_line(&block, &format!("Order from the sous-chef: {text}"))?;
-    let (meta, ()) = home.update_held(&lock, &meta.id, |m| m.done = None)?;
+    // Stamped, so tidy leaves the pane to the order and the state reads
+    // working while it lands.
+    let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
+        m.done = None;
+        m.extra
+            .insert(kitchn_core::ORDER_AT.into(), now_utc().into());
+    })?;
     crate::activity::note(
         home,
         &meta,

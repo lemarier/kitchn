@@ -203,6 +203,21 @@ pub fn of_task(meta: &TaskMeta) -> Result<Vec<Proc>> {
     Ok(owned(&m.procs, &m.cwds, wt))
 }
 
+/// The work `meta` has running now: what it launched but its agents and
+/// their helpers ([`work`]). An error when the processes cannot all be
+/// read: a partial read could miss the one that matters.
+pub fn work_of(meta: &TaskMeta) -> Result<Vec<Proc>> {
+    let Some(wt) = meta.worktree.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let m = read_machine()?;
+    if !m.complete {
+        bail!("lsof could not read every process");
+    }
+    let mine = owned(&m.procs, &m.cwds, wt);
+    Ok(work(&mine).into_iter().cloned().collect())
+}
+
 /// The tasks that own a worktree's processes: one per worktree, a cook ahead
 /// of the inspections that run in its worktree.
 fn owners(open: &[TaskMeta]) -> Vec<&TaskMeta> {

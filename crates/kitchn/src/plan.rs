@@ -151,17 +151,55 @@ const GO_FILE: &str = "gardener.go";
 /// How long the gardener's pane waits for [`GO_FILE`], in tenths of a second.
 const GATE_TENTHS: u32 = 1200;
 
-/// Waits for the file `$1` (at most `$2` tenths of a second), then runs the rest.
+/// How long plan waits for the gate to say it waits, in tenths of a second.
+const ACK_TENTHS: u32 = 300;
+
+/// Waits for the file `$1` (at most `$2` tenths of a second), then runs the
+/// rest. It says it waits with `$1.waiting`; plan starts it by renaming that
+/// file to `$1`. Giving up, it renames it to `$1.expired` first, so exactly
+/// one of the two renames wins: plan never starts a gate that gave up.
 const GATE: &str = r#"go=$1; limit=$2; shift 2; n=0
+: > "$go.waiting"
 while [ ! -e "$go" ]; do
   n=$((n + 1))
   if [ "$n" -gt "$limit" ]; then
-    echo "kitchn: the plan's panes did not all open; this planner did not start." >&2
-    exit 1
+    if mv "$go.waiting" "$go.expired" 2>/dev/null || [ ! -e "$go" ]; then
+      echo "kitchn: the plan's panes did not all open; this planner did not start." >&2
+      exit 1
+    fi
   fi
   sleep 0.1
 done
 exec "$@""#;
+
+/// `go` with `suffix` appended to its name.
+fn beside(go: &Path, suffix: &str) -> PathBuf {
+    let mut name = go.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Starts a gardener's gate: claims its `.waiting` file as `go`, once it
+/// exists, waiting at most `ack_tenths` tenths of a second for it. Refuses
+/// when the gate already gave up, or never said it waits.
+fn start_gate(go: &Path, ack_tenths: u32) -> Result<()> {
+    let (waiting, expired) = (beside(go, ".waiting"), beside(go, ".expired"));
+    for _ in 0..=ack_tenths {
+        match fs::rename(&waiting, go) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("starting {}", waiting.display())),
+        }
+        if expired.exists() {
+            bail!("the planner gave up waiting before the plan's panes were saved");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    bail!(
+        "the planner's pane never said it waits ({})",
+        waiting.display()
+    )
+}
 
 /// `program args…`, run only once `go` exists.
 #[must_use]
@@ -252,11 +290,18 @@ fn open_tab(
     go: &Path,
     place: Place,
 ) -> Result<Pane> {
-    // A previous launch's go file would start this gardener too early.
-    match fs::remove_file(go) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("removing {}", go.display())),
+    // A previous launch's gate files would start this gardener too early,
+    // or read as this one's.
+    for file in [
+        go.to_path_buf(),
+        beside(go, ".waiting"),
+        beside(go, ".expired"),
+    ] {
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", file.display())),
+        }
     }
     let mut research = research.into_iter();
     let first = match research.next() {
@@ -288,8 +333,7 @@ fn open_tab(
                 .map(drop)
         })
     });
-    let started = rest
-        .and_then(|()| fs::write(go, "go\n").with_context(|| format!("writing {}", go.display())));
+    let started = rest.and_then(|()| start_gate(go, ACK_TENTHS));
     if let Err(e) = started {
         ops.close(&pane.block);
         crate::research::release_unlaunched(home, meta);
@@ -708,6 +752,55 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "started --\n");
     }
 
+    #[test]
+    fn plan_starts_a_gate_that_still_waits() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let go = tmp.path().join("gardener.go");
+        let gate = {
+            let go = go.clone();
+            std::thread::spawn(move || {
+                std::process::Command::new("/bin/sh")
+                    .args(gated(&go, 50, "/bin/echo", &["started".into()]))
+                    .output()
+                    .unwrap_or_else(|e| unreachable!("{e}"))
+            })
+        };
+        start_gate(&go, 30).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = gate.join().unwrap_or_else(|_| unreachable!());
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "started\n");
+    }
+
+    #[test]
+    fn plan_never_starts_a_gate_that_gave_up() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let go = tmp.path().join("gardener.go");
+        let out = std::process::Command::new("/bin/sh")
+            .args(gated(&go, 1, "/bin/echo", &["started".into()]))
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!out.status.success());
+        assert!(beside(&go, ".expired").exists());
+        let err = start_gate(&go, 2)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("gave up"), "{err}");
+        assert!(!go.exists());
+    }
+
+    #[test]
+    fn plan_gives_up_on_a_gate_that_never_says_it_waits() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let go = tmp.path().join("gardener.go");
+        let err = start_gate(&go, 1)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("never said it waits"), "{err}");
+        assert!(!go.exists());
+    }
+
     /// Opens nothing: records what it was asked, and fails the research
     /// pane numbered `fail_at` (from 1).
     struct FakeTab<'a> {
@@ -785,6 +878,8 @@ mod tests {
                 ),
                 self.go.exists()
             ));
+            // The gate says it waits, as the real one does once its shell runs.
+            fs::write(beside(&self.go, ".waiting"), "").unwrap_or_else(|e| unreachable!("{e}"));
             Ok(pane(99))
         }
         fn close(&self, block: &BlockId) {

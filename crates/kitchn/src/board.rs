@@ -164,6 +164,8 @@ struct Snapshot {
     sous: Vec<SousRow>,
     /// Open questions from a sous-chef to the owner.
     owner_questions: usize,
+    /// Whether a task with no row of its own works: a cook's inspection.
+    folded_working: bool,
     free: String,
     /// Claude's and Codex's remaining usage.
     usage: Vec<crate::usage::Reading>,
@@ -368,11 +370,15 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                 .filter(|m| m.role == Role::Cook)
                 .map(|m| m.id.clone())
                 .collect();
-            for m in open.iter().filter(|m| {
-                // A cook's inspections show in its row.
-                !(m.role == Role::Inspector
-                    && m.subject.as_ref().is_some_and(|s| cooks.contains(s)))
-            }) {
+            let folded = |m: &TaskMeta| {
+                m.role == Role::Inspector && m.subject.as_ref().is_some_and(|s| cooks.contains(s))
+            };
+            snap.folded_working = open.iter().filter(|m| folded(m)).any(|m| {
+                let read = state_of(home, m, rex);
+                crate::status::steady_state(home, m, read).is_ok_and(|s| s.is_live())
+            });
+            // A cook's inspections show in its row.
+            for m in open.iter().filter(|m| !folded(m)) {
                 let m = m.clone();
                 let inspection = if m.role == Role::Cook {
                     plain(&inspections(home, &open, &m, rex))
@@ -454,10 +460,7 @@ impl Snapshot {
             .iter()
             .filter(|r| Filter::NeedsYou.keeps(r))
             .count();
-        let working = self
-            .tasks
-            .iter()
-            .any(|r| matches!(r.state, TaskState::Working | TaskState::Starting));
+        let working = self.folded_working || self.tasks.iter().any(|r| r.state.is_live());
         BoardStatus::of(needs_you, self.owner_questions, working)
     }
 }
@@ -2166,6 +2169,15 @@ mod tests {
             .status(),
             BoardStatus::NeedsOwner
         );
+    }
+
+    #[test]
+    fn a_working_inspection_of_a_finished_cook_is_work() {
+        let snap = Snapshot {
+            folded_working: true,
+            ..snap_of(vec![row("d", TaskState::Done, true)], 0)
+        };
+        assert_eq!(snap.status(), BoardStatus::Working);
     }
 
     #[test]

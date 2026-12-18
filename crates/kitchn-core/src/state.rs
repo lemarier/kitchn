@@ -37,6 +37,15 @@ impl TaskState {
     pub const fn is_settled(&self) -> bool {
         matches!(self, Self::Done | Self::Failed)
     }
+
+    /// At work: working, or starting.
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        match self {
+            Self::Working | Self::Starting => true,
+            Self::Done | Self::Failed | Self::Blocked(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for TaskState {
@@ -643,6 +652,18 @@ fn command_center(screen: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_and_starting_are_live_the_rest_is_not() {
+        assert!(TaskState::Working.is_live() && TaskState::Starting.is_live());
+        for s in [
+            TaskState::Done,
+            TaskState::Failed,
+            TaskState::Blocked("owner".into()),
+        ] {
+            assert!(!s.is_live(), "{s}");
+        }
+    }
 
     #[test]
     fn copy_dir_copies_files_and_folders_but_refuses_links() {

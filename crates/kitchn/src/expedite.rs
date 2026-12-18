@@ -20,6 +20,8 @@ use crate::util::{now_utc, say};
 pub struct ExpediteArgs<'a> {
     /// A folder inside the repository.
     pub dir: &'a Path,
+    /// The repository the request was picked from, when the caller knows it.
+    pub repo: Option<&'a str>,
     /// The pull or merge request.
     pub number: u64,
     /// The reviewing agent (default: the expediter station's, else Codex).
@@ -28,6 +30,17 @@ pub struct ExpediteArgs<'a> {
     pub model: Option<String>,
     /// Review again at a head already reviewed.
     pub again: bool,
+}
+
+/// Refuses a review when the request was picked from another repository
+/// than the one origin resolves to: the same number there is another change.
+fn same_repo(have: &str, picked: Option<&str>) -> Result<()> {
+    match picked {
+        Some(want) if want != have => bail!(
+            "origin resolves to {have}, not {want}: no review started; pick the request in {have}"
+        ),
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// A review's task id: `<repo>-pr<N>-<sha7>`, one per head.
@@ -371,6 +384,7 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
+    same_repo(&repo.host.repo(), args.repo)?;
     let change = repo.host.change_head(args.number)?;
     require_open(&change)?;
     let id = task_id(&repo.name, change.number, &change.head)?;
@@ -441,6 +455,20 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::code_host::CodeHost;
+
+    #[test]
+    fn a_request_picked_from_another_repository_is_refused() {
+        let err = same_repo("acme/app", Some("acme/other"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.starts_with("origin resolves to acme/app, not acme/other"),
+            "{err}"
+        );
+        assert!(same_repo("acme/app", Some("acme/app")).is_ok());
+        assert!(same_repo("acme/app", None).is_ok());
+    }
 
     fn sha() -> CommitSha {
         CommitSha::new("abcdef0123456789abcdef0123456789abcdef01")

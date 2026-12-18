@@ -174,9 +174,33 @@ local function pick_agent(first, title)
   return pick{ title = title or "Agent", items = with_back(items) }
 end
 
-local function gh_list(kind, root)
+-- The checkout's own origin as host and path (`github.com`, `acme/app`), read
+-- as kitchn reads it: gh alone would follow GH_REPO or another default.
+local function origin_repo(root)
+  local url = run({ "git", "-C", root, "remote", "get-url", "origin" })
+  if not url then return nil end
+  url = trim(url)
+  local host, path
+  local rest = url:match("^%a[%w+.-]*://(.*)$")
+  if rest then
+    rest = rest:match("^.*@(.*)$") or rest
+    host, path = rest:match("^([^/]+)/(.+)$")
+    host = host and host:match("^[^:]+")
+  else
+    rest = url:match("^.*@(.*)$") or url
+    host, path = rest:match("^([^:]+):(.+)$")
+  end
+  if not host or host == "" or not path then return nil end
+  path = (path:gsub("/+$", ""):gsub("%.git$", ""))
+  if not path:find("/") then return nil end
+  return host, path
+end
+
+-- Open issues or pull requests of `slug` (host/owner/name), never another
+-- repository's.
+local function gh_list(kind, root, slug)
   local fields = kind == "issue" and "number,title,labels" or "number,title,author,isDraft,headRefName"
-  local out, err = run({ "gh", kind, "list", "--state", "open", "--limit", "200", "--json", fields }, root)
+  local out, err = run({ "gh", kind, "list", "-R", slug, "--state", "open", "--limit", "200", "--json", fields }, root)
   if not out then notify("kitchn", err) return nil end
   return rex.json.decode(out)
 end
@@ -203,19 +227,24 @@ local function pr_items(prs)
 end
 
 -- Repository, then an issue or pull request, then the agent; "← Back" steps
--- back one list. Returns root, number, agent, or nil if cancelled.
+-- back one list. Returns root, number, agent and the repository's
+-- owner/name, or nil if cancelled.
 local function choose(ctx, kind)
   local spec = kind == "issue"
     and { title = "Cook which issue?", none = "no open issues", items = issue_items, agent = "claude" }
     or { title = "Review which pull request?", none = "no open pull requests", items = pr_items, agent = "codex" }
-  local step, root, number, listed = "repo", nil, nil, {}
+  local step, root, number, listed, path, slug = "repo", nil, nil, {}, nil, nil
   while true do
     if step == "repo" then
       root = repo_of(ctx); if not root then return nil end
+      local host
+      host, path = origin_repo(root)
+      if not host then notify("kitchn", "no origin kitchn can read in " .. root) return nil end
+      slug = host .. "/" .. path
       step = "item"
     elseif step == "item" then
       if not listed[root] then
-        local list = gh_list(kind, root); if not list then return nil end
+        local list = gh_list(kind, root, slug); if not list then return nil end
         listed[root] = spec.items(list)
       end
       if #listed[root] == 0 then notify("kitchn", spec.none) end
@@ -225,7 +254,7 @@ local function choose(ctx, kind)
     else
       local agent = pick_agent(spec.agent)
       if not agent then return nil end
-      if agent ~= BACK then return root, number, agent end
+      if agent ~= BACK then return root, number, agent, path end
       step = "item"
     end
   end
@@ -454,8 +483,8 @@ kitchn_action{
   category = "kitchn",
   keywords = "expedite pull request codex claude",
   run = function(ctx)
-    local root, pr, agent = choose(ctx, "pr"); if not root then return end
-    kitchn_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--agent", agent, pr }, root, ctx.session_id,
+    local root, pr, agent, path = choose(ctx, "pr"); if not root then return end
+    kitchn_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--repo", path, "--agent", agent, pr }, root, ctx.session_id,
       "Checking out the PR head for " .. agent .. "…")
   end,
 }

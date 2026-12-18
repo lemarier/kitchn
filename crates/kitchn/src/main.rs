@@ -178,6 +178,10 @@ enum Command {
         /// Review again at a head already reviewed.
         #[arg(long)]
         again: bool,
+        /// The repository the request was picked from (`owner/name`, as the
+        /// code host names it): refused when origin resolves to another.
+        #[arg(long)]
+        repo: Option<String>,
         /// The pull or merge request's number.
         number: u64,
     },
@@ -848,6 +852,7 @@ fn run_expedite(cmd: Command) -> Result<()> {
         agent,
         model,
         again,
+        repo,
         number,
     } = cmd
     else {
@@ -855,6 +860,7 @@ fn run_expedite(cmd: Command) -> Result<()> {
     };
     expedite::run(&expedite::ExpediteArgs {
         dir: &dir,
+        repo: repo.as_deref(),
         number,
         agent,
         model,

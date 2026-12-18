@@ -494,7 +494,7 @@ impl CodeHost {
             Self::GitLab { .. } => {
                 crate::change_head::from_gitlab(&self.gitlab(&format!("merge_requests/{number}"))?)
             }
-            Self::Azure(az) => crate::change_head::from_azure(&az.pr_json(number)?),
+            Self::Azure(az) => crate::change_head::from_azure(&az.pr_json(number)?, az),
             Self::Local { .. } => bail!("this repository has no code host, so no pull requests"),
         }
     }

@@ -79,6 +79,60 @@ fn pick_agent(
     )
 }
 
+/// The commit `origin` serves now at the change's head ref; empty when none.
+fn served_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
+    if !repo.has_origin() {
+        bail!("the checkout has no origin remote to check the head against");
+    }
+    let head_ref = repo.host.change_ref(change)?;
+    let serves = repo.git(&["ls-remote", "origin", &head_ref])?;
+    Ok(serves
+        .lines()
+        .find_map(|l| l.split_whitespace().next())
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// Refuses when `origin` does not serve the head the code host reported:
+/// the head moved, or the host's report trails a push.
+///
+/// # Errors
+/// When they differ, or `origin` cannot be asked.
+pub fn check_served(repo: &Repo, change: &ChangeHead) -> Result<()> {
+    let now = served_head(repo, change)?;
+    if now != change.head.as_str() {
+        bail!(
+            "#{} head is moving: the code host reports {}, origin serves {}; rerun",
+            change.number,
+            change.head.short(),
+            now.get(..7).filter(|s| !s.is_empty()).unwrap_or("none")
+        );
+    }
+    Ok(())
+}
+
+/// The review recorded as `id`, if any; an unreadable record is an error,
+/// not an absence.
+///
+/// # Errors
+/// When the record exists but cannot be read.
+pub fn load_review(home: &Home, id: &TaskId) -> Result<Option<TaskMeta>> {
+    match home.load(id) {
+        Ok(m) => Ok(Some(m)),
+        Err(kitchn_core::Error::NoTask(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether a record is the review of change `number` at exactly `head` (a
+/// seven-digit id can be shared by two heads).
+#[must_use]
+pub fn reviews(meta: &TaskMeta, number: u64, head: &CommitSha) -> bool {
+    meta.role == Role::Expediter
+        && meta.pr == Some(number)
+        && meta.extra_str("head").as_deref() == Some(head.as_str())
+}
+
 /// Fetches the change's head and its target branch; returns the merge base.
 /// Refuses when the head the code host gave is not the one it serves now.
 fn fetch_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
@@ -88,19 +142,7 @@ fn fetch_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
     let head_ref = repo.host.change_ref(change)?;
     repo.git(&["fetch", "-q", "origin", &head_ref])
         .with_context(|| format!("fetching {head_ref}"))?;
-    let serves = repo.git(&["ls-remote", "origin", &head_ref])?;
-    let now = serves
-        .lines()
-        .find_map(|l| l.split_whitespace().next())
-        .unwrap_or_default();
-    if now != change.head.as_str() {
-        bail!(
-            "#{} head moved while fetching ({} now, not {}); rerun",
-            change.number,
-            if now.is_empty() { "none" } else { now },
-            change.head.short()
-        );
-    }
+    check_served(repo, change)?;
     repo.git(&[
         "cat-file",
         "-e",
@@ -125,10 +167,36 @@ fn fetch_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
         .to_owned())
 }
 
-/// A detached checkout at the head, kept when it is there already.
+/// Refuses a kept checkout that is not detached, clean, at exactly the head.
+/// Changes nothing in it.
+fn check_checkout(wt: &Path, head: &CommitSha) -> Result<()> {
+    let at = |args: &[&str]| crate::repo::run("git", args, Some(wt));
+    let now = at(&["rev-parse", "HEAD"])
+        .with_context(|| format!("{} is not a git checkout", wt.display()))?;
+    if now.trim() != head.as_str() {
+        bail!(
+            "{} is at {}, not {}: move it away to review again",
+            wt.display(),
+            now.trim(),
+            head.short()
+        );
+    }
+    if at(&["symbolic-ref", "-q", "HEAD"]).is_ok() {
+        bail!("{} is on a branch, not detached at the head", wt.display());
+    }
+    if !at(&["status", "--porcelain"])?.trim().is_empty() {
+        bail!(
+            "{} has local changes: move them away to review again",
+            wt.display()
+        );
+    }
+    Ok(())
+}
+
+/// A detached checkout at the head; a kept one must still be exactly that.
 fn detached_worktree(repo: &Repo, wt: &Path, head: &CommitSha) -> Result<()> {
-    if wt.is_dir() {
-        return Ok(());
+    if wt.exists() {
+        return check_checkout(wt, head);
     }
     if let Some(parent) = wt.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -213,9 +281,14 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let change = repo.host.change_head(args.number)?;
     require_open(&change)?;
     let id = task_id(&repo.name, change.number, &change.head)?;
-    let earlier = match home.load(&id) {
-        Ok(m) => Some(state_of(&home, &m, &rex)?),
-        Err(_) => None,
+    let earlier = match load_review(&home, &id)? {
+        Some(m) if !reviews(&m, change.number, &change.head) => bail!(
+            "task {id} is not the review of #{} at {}: refusing to replace it",
+            change.number,
+            change.head
+        ),
+        Some(m) => Some(state_of(&home, &m, &rex)?),
+        None => None,
     };
     let review = home.task_dir(&id).join(Role::Expediter.output_file());
     check_rerun(&id, earlier.as_ref(), args.again, &review)?;
@@ -226,6 +299,8 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
         crate::launch::station(&home, &repo.root, kitchn_core::Post::Expediter)?,
     );
 
+    // Before anything is replaced: a missing agent must not cost the last review.
+    crate::launch::agent_bin(agent)?;
     let base = fetch_head(&repo, &change)?;
     let wt = home.root().join("worktrees").join(&repo.name).join(format!(
         "pr{}-{}",
@@ -346,6 +421,94 @@ mod tests {
             pick_agent(Some(Agent::Codex), None, station),
             (Agent::Codex, Some("opus".to_owned()))
         );
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        crate::repo::run("git", args, Some(dir)).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// A repository with one commit, and that commit.
+    fn one_commit() -> (tempfile::TempDir, CommitSha) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = tmp.path();
+        git_in(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("a.txt"), "a").unwrap_or_else(|e| unreachable!("{e}"));
+        git_in(p, &["add", "a.txt"]);
+        git_in(
+            p,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-q",
+                "-m",
+                "a",
+            ],
+        );
+        let head = CommitSha::new(&git_in(p, &["rev-parse", "HEAD"]))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        (tmp, head)
+    }
+
+    #[test]
+    fn a_kept_checkout_must_be_detached_clean_and_at_the_head() {
+        let (tmp, head) = one_commit();
+        let p = tmp.path();
+        assert!(check_checkout(p, &head).is_err(), "on a branch");
+        git_in(p, &["checkout", "-q", "--detach", head.as_str()]);
+        assert!(check_checkout(p, &head).is_ok());
+        assert!(check_checkout(p, &sha()).is_err(), "another head");
+        std::fs::write(p.join("a.txt"), "changed").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(check_checkout(p, &head).is_err(), "local changes");
+        assert_eq!(
+            std::fs::read_to_string(p.join("a.txt")).ok().as_deref(),
+            Some("changed"),
+            "the check changes nothing"
+        );
+        let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(check_checkout(empty.path(), &head).is_err());
+    }
+
+    #[test]
+    fn a_record_counts_only_for_its_change_and_full_head() {
+        let repo = Repo {
+            root: PathBuf::from("/r/app"),
+            name: "app".into(),
+            project: "app".into(),
+            slug: "acme/app".into(),
+            host: CodeHost::from_repo("acme/app", PathBuf::from("gh")),
+        };
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let m = record(
+            &id,
+            &repo,
+            &change(ChangeState::Open),
+            "f",
+            PathBuf::from("/w"),
+            Agent::Codex,
+        );
+        assert!(reviews(&m, 12, &sha()));
+        let twin = CommitSha::new("abcdef0000000000000000000000000000000000")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!reviews(&m, 12, &twin), "same seven digits, other head");
+        assert!(!reviews(&m, 13, &sha()));
+        let mut inspection = m;
+        inspection.role = Role::Inspector;
+        assert!(!reviews(&inspection, 12, &sha()));
+    }
+
+    #[test]
+    fn an_unreadable_record_is_not_an_absent_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(load_review(&home, &id), Ok(None)));
+        let dir = home.task_dir(&id);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(dir.join("meta.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(load_review(&home, &id).is_err());
     }
 
     #[test]

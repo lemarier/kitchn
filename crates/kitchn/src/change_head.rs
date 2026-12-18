@@ -174,8 +174,7 @@ struct AzureView {
     source_ref_name: String,
     target_ref_name: String,
     last_merge_source_commit: AzureCommit,
-    #[serde(default)]
-    repository: Option<AzureRepository>,
+    repository: AzureRepository,
 }
 
 #[derive(Deserialize)]
@@ -187,16 +186,41 @@ struct AzureCommit {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AzureRepository {
+    name: String,
+    project: AzureProject,
     #[serde(default)]
     web_url: Option<String>,
 }
 
-/// An `az repos pr show` answer.
+#[derive(Deserialize)]
+struct AzureProject {
+    name: String,
+}
+
+/// An `az repos pr show` answer, for a pull request into `repo` (`az` finds
+/// pull requests by id across the whole organization).
 ///
 /// # Errors
-/// When it is not that JSON, or names an unknown status or a bad commit.
-pub fn from_azure(json: &serde_json::Value) -> Result<ChangeHead> {
+/// When it is not that JSON, belongs to another repository, or names an
+/// unknown status or a bad commit.
+pub fn from_azure(json: &serde_json::Value, repo: &crate::azure::AzureRepo) -> Result<ChangeHead> {
     let v = AzureView::deserialize(json).context("reading the pull request")?;
+    if !v.repository.name.eq_ignore_ascii_case(&repo.repo)
+        || !v
+            .repository
+            .project
+            .name
+            .eq_ignore_ascii_case(&repo.project)
+    {
+        bail!(
+            "pull request {} belongs to {}/{}, not {}/{}",
+            v.pull_request_id,
+            v.repository.project.name,
+            v.repository.name,
+            repo.project,
+            repo.repo
+        );
+    }
     let state = match v.status.as_str() {
         "active" => ChangeState::Open,
         "completed" => ChangeState::Merged,
@@ -204,11 +228,14 @@ pub fn from_azure(json: &serde_json::Value) -> Result<ChangeHead> {
         other => bail!("unknown pull request status {other:?}"),
     };
     let branch = |r: &str| r.strip_prefix("refs/heads/").unwrap_or(r).to_owned();
-    let url = v
-        .repository
-        .and_then(|r| r.web_url)
-        .map(|u| format!("{u}/pullrequest/{}", v.pull_request_id))
-        .unwrap_or_default();
+    let page = v.repository.web_url.unwrap_or_else(|| {
+        format!(
+            "{}/_git/{}",
+            repo.project_url(),
+            v.repository.name.replace(' ', "%20")
+        )
+    });
+    let url = format!("{page}/pullrequest/{}", v.pull_request_id);
     Ok(ChangeHead {
         number: v.pull_request_id,
         title: v.title,
@@ -298,9 +325,10 @@ mod tests {
             "pullRequestId": 12, "title": "fix: totals", "description": "Why.", "status": "active",
             "sourceRefName": "refs/heads/ana/totals", "targetRefName": "refs/heads/main",
             "lastMergeSourceCommit": {"commitId": SHA},
-            "repository": {"webUrl": "https://dev.azure.com/acme/Shop/_git/shop-api"}
+            "repository": {"name": "shop-api", "project": {"name": "Shop"},
+                           "webUrl": "https://dev.azure.com/acme/Shop/_git/shop-api"}
         });
-        let c = from_azure(&pr).unwrap_or_else(|e| unreachable!("{e}"));
+        let c = from_azure(&pr, &shop_api()).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             (c.head_branch.as_str(), c.base_branch.as_str(), c.state),
             ("ana/totals", "main", ChangeState::Open)
@@ -311,13 +339,44 @@ mod tests {
         );
         let mut done = pr.clone();
         done["status"] = json!("abandoned");
-        done["repository"] = json!(null);
-        let c = from_azure(&done).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!((c.state, c.url.as_str()), (ChangeState::Closed, ""));
+        // The documented sample carries remoteUrl, not webUrl.
+        done["repository"] = json!({"name": "shop-api", "project": {"name": "Shop"},
+            "remoteUrl": "https://acme@dev.azure.com/acme/Shop/_git/shop-api"});
+        let c = from_azure(&done, &shop_api()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.state, c.url.as_str()),
+            (
+                ChangeState::Closed,
+                "https://dev.azure.com/acme/Shop/_git/shop-api/pullrequest/12"
+            )
+        );
         let mut no_commit = pr;
         no_commit
             .as_object_mut()
             .map(|o| o.remove("lastMergeSourceCommit"));
-        assert!(from_azure(&no_commit).is_err());
+        assert!(from_azure(&no_commit, &shop_api()).is_err());
+    }
+
+    fn shop_api() -> crate::azure::AzureRepo {
+        crate::azure::AzureRepo::from_slug("dev.azure.com/acme/Shop/shop-api")
+            .unwrap_or_else(|| unreachable!("a valid slug"))
+    }
+
+    #[test]
+    fn an_azure_pull_request_of_another_repository_is_refused() {
+        let pr = json!({
+            "pullRequestId": 12, "title": "t", "status": "active",
+            "sourceRefName": "refs/heads/x", "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": {"commitId": SHA},
+            "repository": {"name": "shop-web", "project": {"name": "Shop"}}
+        });
+        let err = from_azure(&pr, &shop_api()).map_err(|e| e.to_string());
+        assert_eq!(
+            err.err().as_deref(),
+            Some("pull request 12 belongs to Shop/shop-web, not Shop/shop-api")
+        );
+        let mut other_project = pr;
+        other_project["repository"] = json!({"name": "shop-api", "project": {"name": "Ops"}});
+        assert!(from_azure(&other_project, &shop_api()).is_err());
     }
 }

@@ -70,7 +70,8 @@ impl AzureRepo {
         format!("https://dev.azure.com/{}", self.org)
     }
 
-    fn project_url(&self) -> String {
+    /// The project's page, `https://dev.azure.com/<org>/<project>`.
+    pub(crate) fn project_url(&self) -> String {
         format!("{}/{}", self.org_url(), self.project.replace(' ', "%20"))
     }
 

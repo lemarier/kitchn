@@ -36,9 +36,17 @@ pub fn run(dir: &Path, number: u64) -> Result<()> {
     if !stale.is_empty() {
         eprintln!("stale reviews (head moved): {}", stale.join(" "));
     }
-    let review = match home.load(&id) {
-        Ok(meta) => Some((state_of(&home, &meta, &rex)?, output_path(&home, &meta))),
-        Err(_) => None,
+    // The host's head must be the one origin serves: Azure DevOps reports
+    // the head of its last merge check, which can trail a push.
+    if let Err(e) = crate::expedite::check_served(&repo, &change) {
+        eprintln!("{e:#}");
+        return Err(Exit(1).into());
+    }
+    let review = match crate::expedite::load_review(&home, &id)? {
+        Some(meta) if crate::expedite::reviews(&meta, number, &change.head) => {
+            Some((state_of(&home, &meta, &rex)?, output_path(&home, &meta)))
+        }
+        Some(_) | None => None,
     };
     match review {
         Some((TaskState::Done, out)) => {

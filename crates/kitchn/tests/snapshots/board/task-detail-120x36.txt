@@ -1,4 +1,4 @@
- kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+ kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                    2 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
   ? Q3  cook #35 is sound. Push dana/pag…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
@@ -12,7 +12,7 @@
   ● #42   move billing webhooks onto the…    6m │ inspected revise (2)
   ● PR #118 review                           3m │ branch    dana/fix-the-flaky-login-redirect-test   +64 −41 in 4 files
                                                 │ commits   c0ffee1 fix(auth): wait for the session cookie
- SETTLED  f shows                             1 │           b4d2e91 test(auth): drop the fixed sleep
+ SETTLED  f shows                             2 │           b4d2e91 test(auth): drop the fixed sleep
                                                 │ answered  Q1 Keep the old redirect helper for the a…  → no, remove it
                                                 │
                                                 │ activity    2m › Running pnpm e2e --repeat 3

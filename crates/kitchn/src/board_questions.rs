@@ -351,7 +351,7 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
         let (styled, len) =
             if let Some(code) = from.strip_prefix('`').and_then(|r| r.split_once('`')) {
                 (
-                    Span::styled(code.0.to_owned(), base.fg(Color::Blue)),
+                    Span::styled(code.0.to_owned(), base.fg(crate::palette::BUSY)),
                     code.0.len() + 2,
                 )
             } else if let Some(bold) = from.strip_prefix("**").and_then(|r| r.split_once("**")) {
@@ -368,7 +368,7 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                     .count();
                 let len = 1 + digits;
                 let style = if digits > 0 {
-                    base.fg(Color::Cyan).bold()
+                    base.fg(crate::palette::ACCENT).bold()
                 } else {
                     base
                 };
@@ -415,7 +415,7 @@ fn render(text: &str, has_picks: bool) -> Vec<Line<'static>> {
             first = false;
         }
         if let Some(item) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
-            let mut spans = vec![Span::from("  • ").fg(Color::Cyan)];
+            let mut spans = vec![Span::from("  • ").fg(crate::palette::ACCENT)];
             spans.extend(inline(item, Style::new()));
             lines.push(Line::from(spans));
             continue;
@@ -437,7 +437,7 @@ fn render(text: &str, has_picks: bool) -> Vec<Line<'static>> {
             let mut spans = vec![Span::from("· ").dim()];
             match lead {
                 Some((label, rest)) => {
-                    spans.push(Span::from(format!("{label}: ")).fg(Color::Magenta));
+                    spans.push(Span::from(format!("{label}: ")).fg(crate::palette::ASK));
                     spans.extend(inline(rest, Style::new()));
                 }
                 None => spans.extend(inline(sentence, Style::new())),
@@ -479,6 +479,12 @@ pub struct Inbox {
     /// Whether the last frame showed the confirm box's answer whole; Enter
     /// sends only then.
     fits: std::cell::Cell<bool>,
+    /// How far a question's card is scrolled, when it is too long for its
+    /// pane: the question and the rows scrolled past.
+    scrolled: Option<((String, u32), u16)>,
+    /// The last frame's card: how far it can scroll, and whether rows wait
+    /// below.
+    room: std::cell::Cell<(u16, bool)>,
 }
 
 impl Inbox {
@@ -559,6 +565,33 @@ impl Inbox {
             .map(|(_, c)| *c)
     }
 
+    /// Scrolls question `q`'s card a row down or up, when it is longer
+    /// than its pane.
+    pub fn scroll(&mut self, q: &QuestionRow, down: bool) {
+        let at = self.offset(q);
+        let (most, _) = self.room.get();
+        let to = if down {
+            at.saturating_add(1).min(most)
+        } else {
+            at.saturating_sub(1)
+        };
+        self.scrolled = Some(((q.task.clone(), q.n), to));
+    }
+
+    /// Whether the last card drawn had rows below its pane, or scrolled.
+    #[must_use]
+    pub fn scrolls(&self) -> bool {
+        self.room.get().0 > 0
+    }
+
+    /// How far question `q`'s card is scrolled.
+    fn offset(&self, q: &QuestionRow) -> u16 {
+        match &self.scrolled {
+            Some(((task, n), at)) if *task == q.task && *n == q.n => *at,
+            Some(_) | None => 0,
+        }
+    }
+
     /// Puts the picker's cursor on row `i`.
     pub const fn choose(&mut self, i: usize) {
         self.cursor = i;
@@ -623,7 +656,12 @@ impl Inbox {
         };
         let options = q.options.clone();
         let typed = options.len();
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::PageDown => self.scroll(&q, true),
+            KeyCode::PageUp => self.scroll(&q, false),
+            KeyCode::Down if shift => self.scroll(&q, true),
+            KeyCode::Up if shift => self.scroll(&q, false),
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down => self.cursor = self.cursor.saturating_add(1).min(typed),
             KeyCode::Enter => {
@@ -756,7 +794,7 @@ impl Inbox {
                     Line::from(title).bold(),
                     Line::raw(""),
                     Line::from(vec![
-                        Span::from("⌃a").fg(Color::Cyan).bold(),
+                        Span::from("⌃a").fg(crate::palette::ACCENT).bold(),
                         Span::from(look::cut(hint, usize::from(area.width).saturating_sub(4)))
                             .dim(),
                     ]),
@@ -774,9 +812,51 @@ impl Inbox {
         self.draw_card(frame, p.detail, q, now);
     }
 
+    /// The card's rows above the answers in `height` rows: all of `head`
+    /// when it fits; else a scrolled window of it, a line saying there is
+    /// more, and the branch and its counts kept in sight. `asked` is how
+    /// many of its rows are the ask.
+    fn fit_card(
+        &self,
+        head: Vec<Line<'static>>,
+        asked: usize,
+        q: &QuestionRow,
+        height: u16,
+        room: usize,
+    ) -> Vec<Line<'static>> {
+        if u16::try_from(head.len()).is_ok_and(|n| n <= height) {
+            self.room.set((0, false));
+            return head;
+        }
+        let summary: Vec<Line<'static>> = q
+            .push
+            .as_ref()
+            .map_or_else(Vec::new, |push| hang_all(push_lines(push, room, 0), room));
+        let window = usize::from(height).saturating_sub(1 + summary.len()).max(1);
+        let most = head.len().saturating_sub(window);
+        let at = usize::from(self.offset(q)).min(most);
+        self.room
+            .set((u16::try_from(most).unwrap_or(u16::MAX), at < most));
+        // The summary's rows: after the ask, a blank and the heading.
+        let first = asked + 2;
+        let summary_seen =
+            summary.is_empty() || (at <= first && at + window >= first + summary.len());
+        let hint = match (at < most, summary_seen) {
+            (true, true) => "↓ more below: ⇧↓ scrolls",
+            (true, false) => "↓ more below: ⇧↓ scrolls · what a yes sends:",
+            (false, _) => "↑ more above: ⇧↑ scrolls back",
+        };
+        let mut shown: Vec<Line<'static>> = head.into_iter().skip(at).take(window).collect();
+        shown.push(Line::from(look::cut(hint, room)).fg(crate::palette::ASK));
+        if !summary_seen {
+            shown.extend(summary);
+        }
+        shown
+    }
+
     /// The selected question filling the pane: who asks and when, what it
-    /// asks, its context and what a yes sends at the top; the answer pinned
-    /// at the bottom.
+    /// asks, its context and what a yes sends, then the answers right
+    /// after them.
     fn draw_card(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str) {
         let room = usize::from(area.width);
         let to = if q.to_owner {
@@ -786,7 +866,9 @@ impl Inbox {
         };
         let head = look::spread(
             vec![
-                Span::from(format!("Q{}  ", q.n)).fg(Color::Magenta).bold(),
+                Span::from(format!("Q{}  ", q.n))
+                    .fg(crate::palette::ASK)
+                    .bold(),
                 Span::from(q.who.clone()).bold(),
             ],
             vec![Span::from(format!("{to} · asked {}", ago_phrase(&q.asked_at, now))).dim()],
@@ -806,26 +888,31 @@ impl Inbox {
             .min(inner.height.saturating_sub(2));
         let [top, bottom] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(answer_h)]).areas(inner);
-        // The ask always shows; what a yes sends lists fewer commits and
-        // files when room is short; the context takes the rest.
+        // The ask, then what a yes sends, in full when they fit. When they
+        // do not, the card scrolls (⇧↓ ⇧↑) above a line saying so, and the
+        // branch and its counts stay in sight just before the answers.
         let mut head = hang_all(render(&q.text, q.parsed && !options.is_empty()), room);
-        let ask = u16::from(!head.is_empty());
-        let tail = q.push.as_ref().map_or_else(Vec::new, |push| {
-            [6, 3, 1, 0]
-                .into_iter()
-                .map(|most| {
-                    let mut t = vec![Line::raw(""), section("what a yes sends", Color::Magenta)];
-                    t.extend(hang_all(push_lines(push, room, most), room));
-                    t
-                })
-                .find(|t| u16::try_from(t.len()).unwrap_or(u16::MAX) + ask + 2 <= top.height)
-                .unwrap_or_default()
-        });
-        let budget = top
-            .height
-            .saturating_sub(u16::try_from(tail.len()).unwrap_or(u16::MAX));
-        cut_to(&mut head, budget, inner.width);
-        head.extend(tail);
+        let asked = head.len();
+        if let Some(push) = &q.push {
+            head.extend([
+                Line::raw(""),
+                section("what a yes sends", crate::palette::ASK),
+            ]);
+            head.extend(hang_all(push_lines(push, room, usize::MAX), room));
+        }
+        let head = self.fit_card(head, asked, q, top.height, room);
+        // The answers follow what is asked, not the foot of the pane.
+        let used = u16::try_from(head.len())
+            .unwrap_or(u16::MAX)
+            .min(top.height);
+        let top = Rect {
+            height: used,
+            ..top
+        };
+        let bottom = Rect {
+            y: top.y.saturating_add(used),
+            ..bottom
+        };
         frame.render_widget(Paragraph::new(head), top);
         // Each answer line is one row (wrapped above), so clicks and the
         // cursor map directly. Picker rows start after the blank and heading.
@@ -850,7 +937,7 @@ impl Inbox {
             // The real cursor after the typed text, so the terminal blinks it.
             let last = answer.len().saturating_sub(1);
             let col = if self.draft(q).is_empty() {
-                // Before the "Type something." hint: `❯ 4. `.
+                // Before the "type your own answer" hint: `❯ 4. `.
                 4 + options.len().saturating_add(1).to_string().len()
             } else {
                 answer.last().map_or(0, Line::width)
@@ -878,9 +965,9 @@ impl Inbox {
     ) {
         let room = usize::from(area.width);
         let (title, color, other) = if self.history {
-            ("ANSWERED", Color::Green, "OPEN")
+            ("ANSWERED", crate::palette::GOOD, "OPEN")
         } else {
-            ("WAITING", Color::Magenta, "ANSWERED")
+            ("WAITING", crate::palette::ASK, "ANSWERED")
         };
         let mut lines = vec![look::spread(
             vec![Span::from(title).fg(color).bold()],
@@ -904,9 +991,9 @@ impl Inbox {
             let h = u16::try_from(each).unwrap_or(1).min(area.bottom() - y);
             hits.push((Rect::new(area.x, y, area.width, h), Click::Question(i)));
             let glyph = if q.answer.is_some() {
-                Span::from("✓ ").fg(Color::Green).bold()
+                Span::from("✓ ").fg(crate::palette::GOOD).bold()
             } else {
-                Span::from("? ").fg(Color::Magenta).bold()
+                Span::from("? ").fg(crate::palette::ASK).bold()
             };
             let who = Span::from(format!("Q{} {}", q.n, q.who));
             let drafted = if self.draft(q).is_empty() { "" } else { "✎ " };
@@ -922,7 +1009,9 @@ impl Inbox {
                         glyph,
                         Span::from(format!("Q{} ", q.n)).bold(),
                         if on {
-                            Span::from(first_line(&q.text)).fg(Color::Cyan).bold()
+                            Span::from(first_line(&q.text))
+                                .fg(crate::palette::ACCENT)
+                                .bold()
                         } else {
                             Span::from(first_line(&q.text))
                         },
@@ -936,7 +1025,11 @@ impl Inbox {
                 vec![
                     look::marker(on),
                     glyph,
-                    if on { who.fg(Color::Cyan).bold() } else { who },
+                    if on {
+                        who.fg(crate::palette::ACCENT).bold()
+                    } else {
+                        who
+                    },
                 ],
                 vec![Span::from(to).dim()],
                 room,
@@ -951,7 +1044,7 @@ impl Inbox {
         lines.push(look::spread(
             vec![
                 Span::from(other).dim().bold(),
-                Span::from("  ⌃a").fg(Color::Cyan).bold(),
+                Span::from("  ⌃a").fg(crate::palette::ACCENT).bold(),
                 Span::from(" shows").dim(),
             ],
             vec![Span::from(others.to_string()).dim()],
@@ -970,11 +1063,11 @@ impl Inbox {
             };
             answer.push(section(
                 &format!("✓ answered by {by} · {}", ago_phrase(&given.at, now)),
-                Color::Green,
+                crate::palette::GOOD,
             ));
             answer.extend(render(&given.text, false));
         } else {
-            answer.push(section("your answer", Color::Cyan));
+            answer.push(section("your answer", crate::palette::ACCENT));
             answer.extend(self.picker_lines(q, options));
         }
         answer
@@ -988,17 +1081,19 @@ impl Inbox {
             let on = i == self.cursor.min(typed);
             let mut spans = vec![
                 if on {
-                    Span::from("❯ ").fg(Color::Cyan).bold()
+                    Span::from("❯ ").fg(crate::palette::ACCENT).bold()
                 } else {
                     Span::from("  ")
                 },
                 Span::from(format!("{}. ", i + 1)).dim(),
             ];
-            spans.extend(
-                label
-                    .into_iter()
-                    .map(|s| if on { s.fg(Color::Cyan).bold() } else { s }),
-            );
+            spans.extend(label.into_iter().map(|s| {
+                if on {
+                    s.fg(crate::palette::ACCENT).bold()
+                } else {
+                    s
+                }
+            }));
             Line::from(spans)
         };
         let mut lines: Vec<Line<'static>> = options
@@ -1009,7 +1104,7 @@ impl Inbox {
                     i,
                     vec![
                         Span::from(rec.to_owned()),
-                        Span::from(" (recommended)").dim(),
+                        Span::from("  recommended").dim(),
                     ],
                 ),
                 None => row(i, vec![Span::from(o.clone())]),
@@ -1018,9 +1113,9 @@ impl Inbox {
         let draft = self.draft(q);
         lines.push(if draft.is_empty() {
             let hint = if options.is_empty() {
-                "Type your answer."
+                "type your answer"
             } else {
-                "Type something."
+                "type your own answer"
             };
             row(typed, vec![Span::from(hint).dim()])
         } else {
@@ -1046,12 +1141,13 @@ fn first_line(text: &str) -> String {
 /// `text` wrapped at words to `width` characters, a word longer than a row
 /// cut by character, so all of it shows.
 fn wrap_chars(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let width = width.max(1);
     let mut rows: Vec<String> = Vec::new();
     let mut row = String::new();
     for word in text.split_whitespace() {
-        let w = word.chars().count();
-        let used = row.chars().count();
+        let w = word.width();
+        let used = row.width();
         if used > 0 && used + 1 + w <= width {
             row.push(' ');
             row.push_str(word);
@@ -1060,11 +1156,15 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
         if used > 0 {
             rows.push(std::mem::take(&mut row));
         }
-        let chars: Vec<char> = word.chars().collect();
-        let mut pieces = chars.chunks(width).map(|c| c.iter().collect::<String>());
-        let last = pieces.next_back();
-        rows.extend(pieces);
-        row = last.unwrap_or_default();
+        // A word wider than a row is broken by terminal cells: a wide
+        // character takes two, and never straddles the edge.
+        for ch in word.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if !row.is_empty() && row.width() + cw > width {
+                rows.push(std::mem::take(&mut row));
+            }
+            row.push(ch);
+        }
     }
     if !row.is_empty() || rows.is_empty() {
         rows.push(row);
@@ -1097,9 +1197,7 @@ fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) -> bool {
         if ask.len() > budget {
             ask.truncate(budget);
             if let Some(last) = ask.last_mut() {
-                let mut cut: String = last.chars().take(room.saturating_sub(1)).collect();
-                cut.push('…');
-                *last = cut;
+                *last = look::cut(&format!("{last}…"), room);
             }
         }
         let mut lines: Vec<Line<'static>> = ask.into_iter().map(|l| Line::from(l).dim()).collect();
@@ -1113,10 +1211,12 @@ fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) -> bool {
                 let (head, rest) = row.split_at(at);
                 Line::from(vec![
                     Span::from(head.to_owned()).bold(),
-                    Span::from(rest.to_owned()).fg(Color::Cyan).bold(),
+                    Span::from(rest.to_owned())
+                        .fg(crate::palette::ACCENT)
+                        .bold(),
                 ])
             } else {
-                Line::from(row).fg(Color::Cyan).bold()
+                Line::from(row).fg(crate::palette::ACCENT).bold()
             });
         }
         lines.push(Line::raw(""));
@@ -1130,7 +1230,7 @@ fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) -> bool {
         .into_iter()
         .map(Line::from)
         .collect();
-        lines.insert(0, Line::from("Too small").bold().fg(Color::Yellow));
+        lines.insert(0, Line::from("Too small").bold().fg(crate::palette::WARN));
         lines
     };
     let rows = u16::try_from(lines.len())
@@ -1154,40 +1254,13 @@ fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) -> bool {
         Paragraph::new(lines).block(
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(Color::Cyan))
+                .border_style(Style::new().fg(crate::palette::ACCENT))
                 .padding(ratatui::widgets::Padding::horizontal(1))
                 .title(Line::from(format!(" Answer Q{}? ", p.n)).bold()),
         ),
         at,
     );
     fits
-}
-
-/// Rows `lines` take wrapped at `width`.
-fn rows_of(lines: &[Line<'_>], width: u16) -> u16 {
-    lines
-        .iter()
-        .map(|l| crate::board_detail::line_rows(l, width))
-        .fold(0, u16::saturating_add)
-}
-
-/// Cuts a question's context to `budget` rows, keeping its first line (the
-/// ask) and saying there is more.
-fn cut_to(lines: &mut Vec<Line<'static>>, budget: u16, width: u16) {
-    if rows_of(lines, width) <= budget {
-        return;
-    }
-    let mut used = 1u16;
-    let keep = lines
-        .iter()
-        .take_while(|l| {
-            used = used.saturating_add(crate::board_detail::line_rows(l, width));
-            used <= budget
-        })
-        .count()
-        .max(1);
-    lines.truncate(keep);
-    lines.push(Line::from("… more in its tab: ⌃o").dim());
 }
 
 /// The option number a picker row starts with (`❯ 2. …` → 1), if it starts one.
@@ -1310,9 +1383,9 @@ fn push_lines(p: &crate::push::PushPreview, width: usize, most: usize) -> Vec<Li
         ))
         .dim(),
         Span::from(format!("  ·  {} files ", p.files.len())).dim(),
-        Span::from(format!("+{add}")).fg(Color::Green),
+        Span::from(format!("+{add}")).fg(crate::palette::GOOD),
         Span::from(" "),
-        Span::from(format!("−{del}")).fg(Color::Red),
+        Span::from(format!("−{del}")).fg(crate::palette::BAD),
     ]));
     let bad = p
         .commits
@@ -1324,14 +1397,14 @@ fn push_lines(p: &crate::push::PushPreview, width: usize, most: usize) -> Vec<Li
             Line::from(format!(
                 "✗ {bad} not in feat: / fix: form: have the cook reword before pushing"
             ))
-            .fg(Color::Red),
+            .fg(crate::palette::BAD),
         );
     }
     for (hash, subject) in p.commits.iter().take(most) {
         let mark = if crate::push::conventional(subject) {
             Span::from("  ")
         } else {
-            Span::from("✗ ").fg(Color::Red)
+            Span::from("✗ ").fg(crate::palette::BAD)
         };
         lines.push(Line::from(vec![
             mark,
@@ -1342,11 +1415,22 @@ fn push_lines(p: &crate::push::PushPreview, width: usize, most: usize) -> Vec<Li
     if p.commits.len() > most && most > 0 {
         lines.push(Line::from(format!("… {} more", p.commits.len() - most)).dim());
     }
-    for (path, a, d) in p.files.iter().take(most) {
-        let stat = format!("+{a} −{d}");
+    // Counts right-aligned in their own columns, as `git diff --stat` does.
+    let shown: Vec<&(String, u64, u64)> = p.files.iter().take(most).collect();
+    let column = |n: fn(&(String, u64, u64)) -> u64| {
+        shown
+            .iter()
+            .map(|f| n(f).to_string().len() + 1)
+            .max()
+            .unwrap_or(0)
+    };
+    let (aw, dw) = (column(|f| f.1), column(|f| f.2));
+    for (path, a, d) in shown {
+        let lead = 4 + aw + 2 + dw + 1;
         lines.push(Line::from(vec![
-            Span::from(format!("  {stat:>9}  ")).dim(),
-            Span::from(clip(path, width.saturating_sub(13))).dim(),
+            Span::from(format!("    {:>aw$}", format!("+{a}"))).fg(crate::palette::GOOD),
+            Span::from(format!("  {:>dw$} ", format!("−{d}"))).fg(crate::palette::BAD),
+            Span::from(clip(path, width.saturating_sub(lead))).dim(),
         ]));
     }
     if p.files.len() > most && most > 0 {
@@ -1550,6 +1634,31 @@ mod tests {
         let mut back = vec![q(34, "Other? (yes / no)")];
         inbox.hide_sent(&mut back);
         assert_eq!(back.len(), 1);
+    }
+
+    #[test]
+    fn a_wide_answer_is_measured_in_cells_and_shown_whole_or_refused() {
+        let wide = "界".repeat(60);
+        let mut row = q33();
+        row.options = vec![wide.clone(), "no".into()];
+        let qs = [row];
+        let mut inbox = Inbox::default();
+        press(&mut inbox, &qs, KeyCode::Enter);
+        // Wide enough: every character shows, and Enter sends exactly it.
+        let text = box_text(&drawn(&inbox, &qs, 90, 30)).replace(' ', "");
+        assert_eq!(text.matches('界').count(), 60, "{text}");
+        assert!(matches!(
+            press(&mut inbox, &qs, KeyCode::Enter),
+            Action::Send { text, .. } if text == wide
+        ));
+        // Too short to show it whole: the box says so and Enter sends nothing.
+        let mut inbox = Inbox::default();
+        press(&mut inbox, &qs, KeyCode::Enter);
+        let rows = drawn(&inbox, &qs, 90, 5).join("\n");
+        assert!(rows.contains("Too small"), "{rows}");
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        assert!(wrap_chars(&wide, 9).iter().all(|r| look::width(r) <= 9));
+        assert_eq!(wrap_chars("界界界", 3), ["界", "界", "界"]);
     }
 
     #[test]
@@ -1795,24 +1904,6 @@ mod tests {
         assert_eq!(picker_row(&Line::from("❯ 2. push")), Some(1));
         assert_eq!(picker_row(&Line::from("  10. other")), Some(9));
         assert_eq!(picker_row(&Line::from("     and wait")), None);
-    }
-
-    #[test]
-    fn a_long_context_is_cut_but_keeps_the_ask() {
-        let mut lines: Vec<Line<'static>> =
-            ["Go?", "", "one", "two", "three"].map(Line::from).to_vec();
-        cut_to(&mut lines, 3, 40);
-        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
-        assert_eq!(text, ["Go?", "", "… more in its tab: ⌃o"]);
-        let mut short: Vec<Line<'static>> = vec![Line::from("Go?")];
-        cut_to(&mut short, 3, 40);
-        assert_eq!(short.len(), 1);
-        let mut none: Vec<Line<'static>> = ["Go?", "why"].map(Line::from).to_vec();
-        cut_to(&mut none, 0, 40);
-        assert_eq!(
-            none.first().map(ToString::to_string).as_deref(),
-            Some("Go?")
-        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
- kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
+ kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
 ──────────────────────────────────────────────────────────────────────────────────────────
  WAITING                                                                                2
  ▌? Q3 sous-chef · acme                                                         → you 24m
@@ -17,14 +17,14 @@
  ── what a yes sends
  cook #35 · dana/paginate-the-audit-log-endpoint
  3 commits on a branch never pushed  ·  3 files +246 −37
-
-
-
-
+   9c1e2a4 test(audit): cover cursor edges
+ ↓ more below: ⇧↓ scrolls
 
  ── your answer
- ❯ 1. push and open the PR (recommended)
+ ❯ 1. push and open the PR  recommended
    2. not yet
-   3. Type something.
+   3. type your own answer
 
- ⏎ answer   ↑↓ choose   type your own   ←→ question   ⌃a answered   ⇥ views   ⌃c quit
+
+
+ ⏎ answer   ↑↓ choose   ⇧↓↑ scroll   type your own   ←→ question   ⌃a answered   ⇥ views

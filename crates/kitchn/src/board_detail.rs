@@ -8,7 +8,6 @@ use kitchn_core::{
     Activity, Home, Rex, RexCli, Role, TaskMeta, TaskState, output_path, recent_activity,
 };
 use ratatui::style::Color;
-use ratatui::text::Line;
 
 /// Where a cook is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +55,11 @@ impl Stage {
     pub const fn color(self) -> Color {
         match self {
             Self::Cooking | Self::Fixing | Self::Inspecting | Self::ToInspect | Self::Revise => {
-                Color::Blue
+                crate::palette::BUSY
             }
-            Self::Question => Color::Magenta,
-            Self::Ready | Self::InReview => Color::Green,
-            Self::Failed => Color::Red,
+            Self::Question => crate::palette::ASK,
+            Self::Ready | Self::InReview => crate::palette::GOOD,
+            Self::Failed => crate::palette::BAD,
         }
     }
 }
@@ -149,28 +148,6 @@ pub fn stage(state: &TaskState, inspection: &str, fix_round: u32, pr: Option<u64
     }
 }
 
-/// Rows one line takes when wrapped at word boundaries, as `Wrap` does.
-pub fn line_rows(line: &Line<'_>, width: u16) -> u16 {
-    let width = usize::from(width.max(1));
-    let text = line.to_string();
-    let (mut rows, mut used) = (1usize, 0usize);
-    for word in text.split(' ') {
-        let w = word.chars().count();
-        let need = if used == 0 { w } else { used + 1 + w };
-        if need <= width {
-            used = need;
-        } else if w > width {
-            // A word longer than the line is cut across rows.
-            rows += usize::from(used > 0) + (w - 1) / width;
-            used = (w - 1) % width + 1;
-        } else {
-            rows += 1;
-            used = w;
-        }
-    }
-    u16::try_from(rows).unwrap_or(u16::MAX)
-}
-
 /// A report's gist: what the board shows instead of the whole file.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReportSummary {
@@ -218,10 +195,10 @@ impl ReportSummary {
             .as_deref()
             .map(|o| o.split_whitespace().next().unwrap_or_default())
         {
-            Some("done" | "ready") => Color::Green,
-            Some("blocked" | "partial") => Color::Magenta,
-            Some("failed") => Color::Red,
-            _ => Color::Gray,
+            Some("done" | "ready") => crate::palette::GOOD,
+            Some("blocked" | "partial") => crate::palette::ASK,
+            Some("failed") => crate::palette::BAD,
+            _ => crate::palette::TEXT,
         }
     }
 }
@@ -304,14 +281,6 @@ mod tests {
         );
         assert_eq!(plain_command("cd /w"), "cd /w");
         assert_eq!(plain_command(""), "");
-    }
-
-    #[test]
-    fn lines_wrap_at_words() {
-        assert_eq!(line_rows(&Line::from("aaa bbb ccc"), 7), 2);
-        assert_eq!(line_rows(&Line::from(""), 7), 1);
-        assert_eq!(line_rows(&Line::from("abcdefghij"), 4), 3);
-        assert_eq!(line_rows(&Line::from("aaa bbb"), 0), 6);
     }
 
     #[test]

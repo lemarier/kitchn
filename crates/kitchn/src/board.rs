@@ -11,7 +11,7 @@
 //! too, so the screen never waits on Rex or git.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -176,9 +176,6 @@ struct Snapshot {
     /// Answered questions, newest answer first.
     answered: Vec<QuestionRow>,
     sous: Vec<SousRow>,
-    /// Tasks the owner decided about here, by questions answered from this
-    /// board and not yet read back answered.
-    decided: Vec<String>,
     /// Whether a task with no row of its own works: a cook's inspection.
     folded_working: bool,
     free: String,
@@ -306,8 +303,24 @@ fn push_preview(q: &QuestionRow, open: &[TaskMeta]) -> Option<crate::push::PushP
     if !pushes {
         return None;
     }
-    let cook = crate::push::subject(&q.task, q.about.as_deref(), &q.text, open)?;
+    let mine = asked_in(q, open);
+    let cook = crate::push::subject(&q.task, q.about.as_deref(), &mine)?;
     crate::push::preview(cook, what(cook))
+}
+
+/// The tasks of the project whose sous-chef or cook asked `q`: a question
+/// names only its own project's tasks.
+fn asked_in(q: &QuestionRow, open: &[TaskMeta]) -> Vec<TaskMeta> {
+    let asker = open
+        .iter()
+        .find(|m| m.id.as_str() == q.task)
+        .map(project_of);
+    let mine = |m: &TaskMeta| match &asker {
+        Some(p) => project_of(m) == *p,
+        // A sous-chef: its id comes from its project's name.
+        None => crate::sous::task_id(&project_of(m)).is_ok_and(|id| id.as_str() == q.task),
+    };
+    open.iter().filter(|m| mine(m)).cloned().collect()
 }
 
 /// The answered questions of the tasks on the board and of the sous-chefs,
@@ -387,12 +400,6 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
             snap.questions.extend(sous_questions(home, &snap.sous));
             for q in &mut snap.questions {
                 q.push = push_preview(q, &open);
-                // A sous-chef's question about a cook stands for it: the
-                // owner decides once.
-                if q.to_owner && q.about.is_none() && q.push.is_some() {
-                    q.about = crate::push::subject(&q.task, None, &q.text, &open)
-                        .map(|m| m.id.to_string());
-                }
             }
             snap.answered = answered_questions(home, &open, &snap.sous);
             snap.questions.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
@@ -436,7 +443,7 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                 } else {
                     (
                         state.to_string(),
-                        state_style(&state).fg.unwrap_or(Color::Gray),
+                        state_style(&state).fg.unwrap_or(crate::palette::TEXT),
                     )
                 };
                 let (ping, heard) = heard_from(home, &m.id);
@@ -535,39 +542,40 @@ impl Snapshot {
         self.questions.iter().filter(|q| q.to_owner)
     }
 
-    /// Whether a question to the owner is about task `r`, open or answered:
-    /// the question stands for the task, so the owner decides once.
-    fn asked_about(&self, r: &TaskRow) -> bool {
-        let about = |q: &QuestionRow| q.about.as_deref() == Some(r.id.as_str());
-        self.owner_questions().any(about)
-            || self.answered.iter().any(about)
-            || self.decided.contains(&r.id)
+    /// The lane task `r` goes in: its own state decides. The one exception
+    /// is a sound cook waiting on a push or a pull request that an open
+    /// question to the owner asks about: the question is that decision, in
+    /// Needs you, so the cook waits with the settled work. A failed or
+    /// blocked cook, or an answered question, never moves a task.
+    fn lane_of(&self, r: &TaskRow) -> Lane {
+        let lane = look::place(r).lane;
+        let awaits_yes = lane == Lane::NeedsYou
+            && r.waiting.is_some()
+            && !matches!(r.state, TaskState::Failed | TaskState::Blocked(_));
+        let asked = self
+            .owner_questions()
+            .any(|q| q.about.as_deref() == Some(r.id.as_str()));
+        if awaits_yes && asked {
+            Lane::Settled
+        } else {
+            lane
+        }
     }
 
-    /// Takes the questions `inbox` answered off the open ones, keeping
-    /// what they were about as decided.
+    /// Takes the questions `inbox` answered off the open ones.
     fn hide_sent(&mut self, inbox: &Inbox) {
-        let open = self.questions.clone();
         inbox.hide_sent(&mut self.questions);
-        let gone = open.into_iter().filter(|q| {
-            !self
-                .questions
-                .iter()
-                .any(|k| k.task == q.task && k.n == q.n)
-        });
-        self.decided.extend(gone.filter_map(|q| q.about));
     }
 
-    /// The tasks in `lane`, less those a question to the owner stands for.
+    /// The tasks in `lane`.
     fn in_lane(&self, lane: Lane) -> impl Iterator<Item = &TaskRow> {
-        self.tasks
-            .iter()
-            .filter(move |r| look::place(r).lane == lane && !self.asked_about(r))
+        self.tasks.iter().filter(move |r| self.lane_of(r) == lane)
     }
 
     /// How many decisions wait on the owner, whatever the list shows: each
     /// question to the owner, and each task needing the owner that no
     /// question stands for.
+    #[cfg(test)]
     fn needs_you(&self) -> usize {
         self.owner_questions().count() + self.in_lane(Lane::NeedsYou).count()
     }
@@ -984,6 +992,7 @@ impl App {
                     }),
                     Some(Item::Question(q)) => Some(Focus::Question {
                         send: self.inbox.can_send(q),
+                        scrolls: self.inbox.scrolls(),
                         options: q.options.len(),
                         terminal: self.block_of(&q.task).is_some(),
                     }),
@@ -1007,12 +1016,21 @@ impl App {
                     send: q.is_some_and(|q| self.inbox.can_send(q)),
                     options: q.is_some_and(|q| !q.options.is_empty()),
                     terminal: q.is_some_and(|q| self.block_of(&q.task).is_some()),
+                    scrolls: q.is_some() && self.inbox.scrolls(),
                 }
             }
             View::Memory => self.memory.mode(),
-            View::Setup => Mode::Setup {
-                ready: self.setup.is_some(),
-            },
+            View::Setup => {
+                let (text, choose) = self
+                    .setup
+                    .as_ref()
+                    .map_or((false, false), crate::setup_tui::Form::takes);
+                Mode::Setup {
+                    ready: self.setup.is_some(),
+                    text,
+                    choose,
+                }
+            }
         }
     }
 
@@ -1108,6 +1126,16 @@ impl App {
                 self.select(0);
             }
             KeyCode::Char('q') | KeyCode::Esc => return Step::Quit,
+            // A focused question's card scrolls when it is longer than its
+            // pane; ↑↓ keep moving the list.
+            KeyCode::PageDown | KeyCode::PageUp | KeyCode::Down | KeyCode::Up
+                if self.card_scrolls(key) =>
+            {
+                if let Some(q) = self.current_question().cloned() {
+                    let down = matches!(key.code, KeyCode::PageDown | KeyCode::Down);
+                    self.inbox.scroll(&q, down);
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected.saturating_add(1)),
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1)),
             KeyCode::Char('f') => {
@@ -1134,6 +1162,13 @@ impl App {
             _ => {}
         }
         Step::Continue
+    }
+
+    /// Whether `key` scrolls the focused question's card: PgDn/PgUp, or
+    /// ⇧↓/⇧↑.
+    fn card_scrolls(&self, key: KeyEvent) -> bool {
+        let paged = matches!(key.code, KeyCode::PageDown | KeyCode::PageUp);
+        self.current_question().is_some() && (paged || key.modifiers.contains(KeyModifiers::SHIFT))
     }
 
     /// A digit on a focused question: picks that option, or, one past
@@ -1384,7 +1419,7 @@ impl App {
 
     /// This board's project's checkout (a workspace's folder), from its
     /// sous-chef's record.
-    fn project_root(&self) -> Option<std::path::PathBuf> {
+    fn project_root(&self) -> Option<PathBuf> {
         let p = self.project.as_deref()?;
         let home = Home::from_env().ok()?;
         crate::sous::Sous::new(&home, p).meta().map(|m| m.root)
@@ -1399,7 +1434,15 @@ impl App {
             self.issues.take(demo.issues.clone());
             return;
         }
-        match self.project_root() {
+        let root = self.project_root();
+        self.read_issues(root);
+    }
+
+    /// Starts reading the issues of the checkout at `root`, once, in the
+    /// background: the header counts what is ready before the owner opens
+    /// Issues.
+    fn read_issues(&mut self, root: Option<PathBuf>) {
+        match root {
             Some(root) => self.issues.load(root, self.workspace),
             None => {
                 self.message = "this project's checkout is unknown: run kitchn new in it".into();
@@ -1525,21 +1568,22 @@ impl App {
     }
 
     /// A mouse event: the wheel moves like ↑↓, a right click goes back, a
-    /// click only selects what it lands on (a view, an item, a question);
-    /// a click on an answer opens its confirm box, where only Enter sends.
-    /// Returns the key it stands for, if any.
+    /// click only selects what it lands on (a view, an item, a question, an
+    /// answer). No click ever sends or confirms: Enter does. While the
+    /// confirm box is open nothing is clicked; while a line is being typed
+    /// (a new cook, a search) only an answer can be, which closes the line
+    /// first. Returns the key it stands for, if any.
     fn mouse(&mut self, m: event::MouseEvent) -> Option<KeyEvent> {
         use event::{MouseButton, MouseEventKind};
         let key = |code| Some(KeyEvent::new(code, KeyModifiers::NONE));
-        // The confirm box answers keys only: no click, wheel or view click
-        // does anything while it is open.
         if self.inbox.confirming().is_some() {
             return None;
         }
+        let typing = self.new_cook.is_some() || self.searching;
         match m.kind {
-            MouseEventKind::ScrollDown => key(KeyCode::Down),
-            MouseEventKind::ScrollUp => key(KeyCode::Up),
-            MouseEventKind::Down(MouseButton::Right) => key(KeyCode::Esc),
+            MouseEventKind::ScrollDown if !typing => key(KeyCode::Down),
+            MouseEventKind::ScrollUp if !typing => key(KeyCode::Up),
+            MouseEventKind::Down(MouseButton::Right) if !typing => key(KeyCode::Esc),
             MouseEventKind::Down(MouseButton::Left) => {
                 let hit = self
                     .hits
@@ -1548,28 +1592,24 @@ impl App {
                     .find(|(r, _)| r.contains(ratatui::layout::Position::new(m.column, m.row)))
                     .map(|(_, h)| *h);
                 match hit {
-                    Some(Hit::View(v)) => {
-                        self.switch(v);
-                        None
-                    }
-                    Some(Hit::Item(i)) => {
-                        self.select(i);
-                        None
-                    }
+                    Some(_) if typing => {}
+                    Some(Hit::View(v)) => self.switch(v),
+                    Some(Hit::Item(i)) => self.select(i),
                     None => self.answer_click(m.column, m.row),
                 }
+                None
             }
             _ => None,
         }
     }
 
-    /// A click on a question's list or answer picker: the list selects;
-    /// an answer opens its confirm box, through the Enter it returns.
-    fn answer_click(&mut self, column: u16, row: u16) -> Option<KeyEvent> {
+    /// A click on a question's list or answer picker: the list selects a
+    /// question; an answer is chosen, and only Enter takes it further.
+    fn answer_click(&mut self, column: u16, row: u16) {
         let answering = self.view == View::Questions
             || (self.view == View::Tasks && self.current_question().is_some());
         if !answering {
-            return None;
+            return;
         }
         match self.inbox.hit(column, row) {
             Some(Click::Question(i)) if self.view == View::Questions => {
@@ -1579,13 +1619,14 @@ impl App {
                     .map(|s| self.inbox.shown(&s.questions, &s.answered).to_vec())
                     .unwrap_or_default();
                 self.inbox.select(i, &questions);
-                None
             }
             Some(Click::Pick(i)) => {
+                // The line being typed belongs to the list: it closes.
+                self.new_cook = None;
+                self.searching = false;
                 self.inbox.choose(i);
-                Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             }
-            Some(Click::Question(_)) | None => None,
+            Some(Click::Question(_)) | None => {}
         }
     }
 
@@ -1650,6 +1691,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
     let (refresh_tx, refresh_rx) = mpsc::channel();
     if app.demo.is_none() {
         spawn_reader(refresh_rx, tx, app.project.clone())?;
+        app.load_issues();
     }
     loop {
         while let Ok(snap) = rx.try_recv() {
@@ -1661,11 +1703,8 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
         }
         terminal.draw(|f| rail::draw(&app, f))?;
         // Poll faster while something loads, so it shows the moment it is read.
-        let tick = if app.setup_rx.is_some() || app.issues.loading() || app.panel.busy() {
-            50
-        } else {
-            250
-        };
+        let waited = app.setup_rx.is_some() || (app.view == View::Issues && app.issues.loading());
+        let tick = if waited || app.panel.busy() { 50 } else { 250 };
         if !event::poll(Duration::from_millis(tick))? {
             continue;
         }
@@ -1889,6 +1928,7 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     )
     .hosted_on(project.and_then(|p| not_github(&home, p)))
     .under(&global.stations)
+    .against(&global)
     .embedded()
 }
 
@@ -2213,40 +2253,51 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_answered_here_is_not_asked_again_through_its_task() {
+    fn a_task_keeps_its_own_lane_unless_an_open_question_is_its_decision() {
         let mut waiting = row("eu-i5", TaskState::Done, true);
         waiting.waiting = Some(Waiting::Push(2));
         waiting.step = Some(crate::board_detail::Stage::Ready);
-        let snap = Snapshot {
-            tasks: vec![waiting],
+        let asked = Snapshot {
+            tasks: vec![waiting.clone()],
             questions: vec![to_owner(4, Some("eu-i5"))],
             ..Snapshot::default()
         };
-        assert_eq!(snap.needs_you(), 1);
-        // Answered on the (demo) board: Enter opens the box, Enter sends.
-        let (_house, mut app) = demo_board(false);
-        app.take(snap.clone());
-        press(&mut app, KeyCode::Enter);
-        screen(&app, 120, 36);
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(app.message, "demo: would answer Q4 with: yes");
-        let answered_here = app.snap.as_ref().unwrap_or_else(|| unreachable!());
-        assert!(answered_here.questions.is_empty());
-        assert_eq!(answered_here.needs_you(), 0, "the push was decided with Q4");
-        // A read from before the answer lists Q4 again: still hidden.
-        app.take(snap.clone());
-        assert_eq!(app.snap.as_ref().map(Snapshot::needs_you), Some(0));
-        crate::util::freeze_clock(None);
-        // Read back answered, it still stands for the task.
+        // The open question is the push decision: one item, not two.
+        assert_eq!(asked.needs_you(), 1);
+        assert_eq!(ids(&asked.items(Show::NeedsYou, "")), ["Q4"]);
+        // The cook still shows, with the settled work.
+        assert_eq!(ids(&asked.items(Show::Everything, "")), ["Q4", "eu-i5"]);
+        // A failure shows under Needs you whatever was asked about it.
+        let mut failed = waiting.clone();
+        failed.state = TaskState::Failed;
+        failed.step = Some(crate::board_detail::Stage::Failed);
+        let snap = Snapshot {
+            tasks: vec![failed],
+            ..asked.clone()
+        };
+        assert_eq!(ids(&snap.items(Show::NeedsYou, "")), ["Q4", "eu-i5"]);
+        assert_eq!(snap.status(), BoardStatus::NeedsOwner);
+        // An answered question never hides its task.
         let mut answered = to_owner(4, Some("eu-i5"));
         answered.to_owner = false;
         let read = Snapshot {
             answered: vec![answered],
-            ..snap_of(snap.tasks.clone(), 0)
+            ..snap_of(vec![waiting], 0)
         };
-        assert_eq!(read.needs_you(), 0);
-        // Without any question about it, the task itself needs the owner.
-        assert_eq!(snap_of(snap.tasks, 0).needs_you(), 1);
+        assert_eq!(ids(&read.items(Show::NeedsYou, "")), ["eu-i5"]);
+        // Answered on the (demo) board: the cook is back under Needs you
+        // until its sous-chef acts on the answer.
+        let (_house, mut app) = demo_board(false);
+        app.take(asked.clone());
+        press(&mut app, KeyCode::Enter);
+        screen(&app, 120, 36);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message, "demo: would answer Q4 with: yes");
+        assert_eq!(ids(&app.items()), ["eu-i5"]);
+        // A read from before the answer lists Q4 again: it stays answered.
+        app.take(asked);
+        assert_eq!(ids(&app.items()), ["eu-i5"]);
+        crate::util::freeze_clock(None);
     }
 
     #[test]
@@ -2468,9 +2519,9 @@ mod tests {
         assert!(app.inbox.confirming().is_some());
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.message, "demo: would answer Q3 with: not yet");
-        // Off the list, and its task is not asked about again.
+        // Off the list; its cook waits under Needs you for the sous-chef.
         let snap = app.snap.as_ref().unwrap_or_else(|| unreachable!());
-        assert_eq!(snap.needs_you(), 1);
+        assert_eq!(snap.needs_you(), 2);
         assert_eq!(
             ids(&app.items()).first().map(String::as_str),
             Some("acme-i39")
@@ -2504,6 +2555,68 @@ mod tests {
     }
 
     #[test]
+    fn the_header_counts_every_task_and_the_answers_follow_the_question() {
+        let (_house, app) = demo_board(false);
+        let lines = screen(&app, 120, 36);
+        assert!(lines[0].contains(" Tasks 9 "), "{}", lines[0]);
+        let at = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| unreachable!("{needle} not in {lines:#?}"))
+        };
+        // Right after what a yes sends: a blank, then the answers.
+        assert_eq!(at("── your answer"), at("tests/audit_pages.rs") + 2);
+        assert!(lines[at("1. push and open the PR")].ends_with("recommended"));
+        assert!(lines[at("3. type your own answer")].contains('3'));
+        // The counts stand in their own right-aligned columns.
+        let (a, b) = (
+            &lines[at("src/audit/query.rs")],
+            &lines[at("tests/audit_pages.rs")],
+        );
+        assert_eq!(a.find("−31"), b.find("  −0").map(|i| i + 1), "{a}\n{b}");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_narrow_question_keeps_its_push_counts_and_scrolls_to_the_rest() {
+        let (_house, mut app) = demo_board(false);
+        let lines = screen(&app, 90, 30);
+        let text = lines.join("\n");
+        let answers = lines
+            .iter()
+            .position(|l| l.contains("── your answer"))
+            .unwrap_or_else(|| unreachable!("{text}"));
+        let counts = lines
+            .iter()
+            .position(|l| l.contains("3 commits on a branch never pushed"))
+            .unwrap_or_else(|| unreachable!("{text}"));
+        assert!(counts < answers, "{text}");
+        assert!(text.contains("more below: ⇧↓ scrolls"), "{text}");
+        assert!(!text.contains("e07d6c2"), "{text}");
+        assert!(text.contains("⇧↓↑ scroll"), "{text}");
+        // ⇧↓ scrolls the card; the list keeps its focus.
+        let shift_down = KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT);
+        let (refresh, _) = mpsc::channel();
+        for _ in 0..12 {
+            app.key(shift_down, &refresh);
+            screen(&app, 90, 30);
+        }
+        let text = screen(&app, 90, 30).join("\n");
+        assert_eq!(app.selected, 0);
+        assert!(text.contains("tests/audit_pages.rs"), "{text}");
+        assert!(text.contains("more above: ⇧↑ scrolls back"), "{text}");
+        assert!(
+            text.contains("3 commits on a branch never pushed"),
+            "{text}"
+        );
+        // A plain ↓ still moves the list.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, 1);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
     fn a_digit_past_the_options_types_an_answer_on_the_questions_view() {
         let (_house, mut app) = demo_board(false);
         press(&mut app, KeyCode::Char('3'));
@@ -2533,7 +2646,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_only_selects_and_an_answer_click_only_opens_the_box() {
+    fn a_click_only_selects_and_an_answer_click_only_chooses() {
         let (_house, mut app) = demo_board(false);
         screen(&app, 120, 36);
         // The row of acme-i37 on the list: a click focuses it, nothing more.
@@ -2551,16 +2664,13 @@ mod tests {
         assert_eq!(app.mouse(click(rect.x + 4, rect.y)), None);
         assert_eq!(app.current_task().map(|r| r.id.as_str()), Some("acme-i37"));
         assert!(!app.opened);
-        // Back on Q3: a click on an option opens the box, never sends.
+        // Back on Q3: a click on an option chooses it; only Enter goes on.
         app.select(0);
         screen(&app, 120, 36);
         let (x, y) = option_at(&app, 1).unwrap_or_else(|| unreachable!("option 2 drawn"));
-        let key = app
-            .mouse(click(x, y))
-            .unwrap_or_else(|| unreachable!("a click"));
-        assert_eq!(key.code, KeyCode::Enter);
-        let (refresh, _) = mpsc::channel();
-        assert_eq!(app.key(key, &refresh), Step::Continue);
+        assert_eq!(app.mouse(click(x, y)), None);
+        assert!(app.inbox.confirming().is_none());
+        press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.inbox.confirming().map(|p| p.text.as_str()),
             Some("not yet")
@@ -2587,6 +2697,80 @@ mod tests {
         }
         assert_eq!(app.view, View::Tasks);
         assert!(app.inbox.confirming().is_some());
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_click_while_typing_never_starts_a_cook_or_reaches_the_list() {
+        let (_house, mut app) = demo_board(false);
+        screen(&app, 120, 36);
+        let (x, y) = option_at(&app, 1).unwrap_or_else(|| unreachable!("option 2 drawn"));
+        let row = app
+            .hits
+            .borrow()
+            .iter()
+            .find(|(_, h)| *h == Hit::Item(3))
+            .map_or_else(|| unreachable!("a row"), |(r, _)| *r);
+        press(&mut app, KeyCode::Char('n'));
+        for c in "fix the footer".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        // The list, the wheel and a right click do nothing while typing.
+        let wheel = event::MouseEvent {
+            kind: event::MouseEventKind::ScrollDown,
+            ..click(x, y)
+        };
+        let right = event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Right),
+            ..click(x, y)
+        };
+        for m in [click(row.x + 4, row.y), wheel, right] {
+            assert_eq!(app.mouse(m), None, "{m:?}");
+        }
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.new_cook.as_deref(), Some("fix the footer"));
+        // An answer click closes the line, chooses, and sends nothing.
+        assert_eq!(app.mouse(click(x, y)), None);
+        assert!(app.new_cook.is_none());
+        assert!(app.cook_rx.is_none());
+        assert!(app.message.is_empty(), "{}", app.message);
+        assert!(app.inbox.confirming().is_none());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.inbox.confirming().map(|p| p.text.as_str()),
+            Some("not yet")
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn the_live_board_reads_its_issues_from_the_start() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut app = App::new(Some("acme".into()));
+        assert!(!app.issues.started());
+        // Opening reads them in the background; the header says unread.
+        app.read_issues(Some(dir.path().to_path_buf()));
+        assert!(app.issues.loading());
+        assert_eq!(app.view, View::Tasks);
+        let head = screen(&app, 120, 36).swap_remove(0);
+        assert!(head.contains("Issues … "), "{head}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.issues.loading() && std::time::Instant::now() < deadline {
+            app.receive();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Read (here: not a repository), it is never asked again by a visit.
+        assert!(!app.issues.loading());
+        app.switch(View::Issues);
+        assert!(!app.issues.loading());
+        // A board with no checkout says so rather than showing nothing.
+        let mut lost = App::new(Some("acme".into()));
+        lost.read_issues(None);
+        assert!(
+            lost.message.contains("checkout is unknown"),
+            "{}",
+            lost.message
+        );
         crate::util::freeze_clock(None);
     }
 

@@ -12,7 +12,6 @@ use kitchn_core::{
     Activity, ActivityKind, Agent, AskAction, Fact, MemoryFile, MemoryFileState, Proposal,
     ProposalId, Question, Role, TaskId, TaskMeta, TaskState,
 };
-use ratatui::style::Color;
 
 use super::{Snapshot, SousRow, TaskRow, Waiting, state_style};
 use crate::board_detail::ReportSummary;
@@ -131,7 +130,7 @@ impl Spec {
             Some(st) => (st.label(self.fix_round, self.pr), st.color()),
             None => (
                 self.state.to_string(),
-                state_style(&self.state).fg.unwrap_or(Color::Gray),
+                state_style(&self.state).fg.unwrap_or(crate::palette::TEXT),
             ),
         };
         let detail = match (self.branch, self.detail.is_empty()) {
@@ -509,7 +508,6 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         questions,
         answered,
         sous,
-        decided: Vec::new(),
         folded_working: false,
         free: "182Gi".into(),
         usage: usage(),
@@ -1028,6 +1026,7 @@ impl Demo {
             project,
         )
         .under(&self.config.stations)
+        .against(&self.config)
         .embedded()
     }
 

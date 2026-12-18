@@ -98,26 +98,15 @@ pub fn conventional(subject: &str) -> bool {
             .is_some_and(|c| !c.is_uppercase() && !c.is_whitespace())
 }
 
-/// The cook a question is about: its own (a cook asked), the one named with
-/// `--about`, else the first `#N` in the text that is a cook's issue or pull
-/// request.
+/// The cook a question is about: its own (a cook asked), else the one its
+/// asker named with `--about`. Never guessed from a number in the text: two
+/// projects can each have a #35. `open` holds the asker's project's tasks.
 #[must_use]
-pub fn subject<'a>(
-    asker: &str,
-    about: Option<&str>,
-    text: &str,
-    open: &'a [TaskMeta],
-) -> Option<&'a TaskMeta> {
-    let cooks = || open.iter().filter(|m| m.role == Role::Cook);
-    if let Some(m) = cooks().find(|m| m.id.as_str() == asker) {
-        return Some(m);
-    }
-    if let Some(about) = about {
-        return cooks().find(|m| m.id.as_str() == about);
-    }
-    text.split(|c: char| !(c == '#' || c.is_ascii_digit()))
-        .filter_map(|w| w.strip_prefix('#')?.parse::<u64>().ok())
-        .find_map(|n| cooks().find(|m| m.issue == Some(n) || m.pr == Some(n)))
+pub fn subject<'a>(asker: &str, about: Option<&str>, open: &'a [TaskMeta]) -> Option<&'a TaskMeta> {
+    let named = about.unwrap_or(asker);
+    open.iter()
+        .filter(|m| m.role == Role::Cook)
+        .find(|m| m.id.as_str() == asker || m.id.as_str() == named)
 }
 
 /// What pushing `cook`'s branch would send now: the commits on the branch
@@ -485,27 +474,20 @@ mod tests {
     }
 
     #[test]
-    fn a_question_finds_its_cook() {
+    fn a_question_finds_its_cook_only_by_name() {
         let open = [cook("eu-i100", 100, Some(115)), cook("eu-i102", 102, None)];
         let id = |m: Option<&TaskMeta>| m.map(|m| m.id.to_string());
         assert_eq!(
-            id(subject("eu-i102", None, "Push it?", &open)).as_deref(),
+            id(subject("eu-i102", None, &open)).as_deref(),
             Some("eu-i102")
         );
         assert_eq!(
-            id(subject("eu-sous", Some("eu-i100"), "Push it?", &open)).as_deref(),
+            id(subject("eu-sous", Some("eu-i100"), &open)).as_deref(),
             Some("eu-i100")
         );
-        assert_eq!(
-            id(subject(
-                "eu-sous",
-                None,
-                "Push the fix for PR #115 (#100)?",
-                &open
-            ))
-            .as_deref(),
-            Some("eu-i100")
-        );
-        assert_eq!(id(subject("eu-sous", None, "Restart #75?", &open)), None);
+        // A number in the text names nothing: it could be another project's.
+        assert_eq!(id(subject("eu-sous", None, &open)), None);
+        assert_eq!(id(subject("eu-sous", Some("eu-i75"), &open)), None);
+        assert_eq!(id(subject("eu-sous", Some("eu-i100"), &[])), None);
     }
 }

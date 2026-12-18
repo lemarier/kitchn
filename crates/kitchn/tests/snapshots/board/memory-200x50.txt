@@ -1,4 +1,4 @@
- kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup                                  ● acme   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free
+ kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup                                  ● acme   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  PROJECT MEMORY  notes from earlier work, put into every brief
 

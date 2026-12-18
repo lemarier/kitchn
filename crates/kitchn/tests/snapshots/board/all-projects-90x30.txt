@@ -1,4 +1,4 @@
- kitchn all projects    Tasks 3  Issues  Questions 3  Memory  Setup     sous ●●     182Gi
+ kitchn all projects    Tasks 11  Issues  Questions 3  Memory  Setup    sous ●●     182Gi
 ──────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                                                              3
  ▌? demo Q1  The onboarding plan has 6 issues. Start cooks on the 2 that are ready…   48m
@@ -18,13 +18,13 @@
 
  The onboarding plan has 6 issues. Start cooks on the 2 that are ready now?
 
-
-
-
-
-
-
  ── your answer
- ❯ 1. Type your answer.
+ ❯ 1. type your answer
+
+
+
+
+
+
 
  1 choose   / search   f filter   ↑↓ move   ⇥ views   r refresh   q quit

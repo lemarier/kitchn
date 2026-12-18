@@ -3,7 +3,7 @@
 //! keys first. This is the one table of keys: the board's key handler acts
 //! on the same states, and a test presses every key listed here.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 /// A key and what it does, with how much it matters: 0 stays longest.
@@ -77,6 +77,8 @@ pub enum Mode {
         options: bool,
         /// Its asker has a terminal to open.
         terminal: bool,
+        /// Its card is longer than its pane and scrolls.
+        scrolls: bool,
     },
     /// The Memory tab.
     Memory {
@@ -93,6 +95,10 @@ pub enum Mode {
     Setup {
         /// The form is read and takes keys.
         ready: bool,
+        /// The focused field takes typing.
+        text: bool,
+        /// The focused field takes ←/→ to choose.
+        choose: bool,
     },
 }
 
@@ -108,6 +114,8 @@ pub enum Focus {
         options: usize,
         /// Its asker has a terminal to open.
         terminal: bool,
+        /// Its card is longer than its pane and scrolls.
+        scrolls: bool,
     },
     /// A task.
     Task {
@@ -205,15 +213,19 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         ],
         Mode::Questions { .. } => question_keys(mode, views),
         Mode::Memory { .. } => memory_keys(mode, views),
-        Mode::Setup { ready: true } => vec![
+        Mode::Setup {
+            ready: true,
+            text,
+            choose,
+        } => vec![
             Some(key("↑↓", "move", 1)),
-            Some(key("type", "to edit", 2)),
-            Some(key("←→", "choose", 2)),
+            only(text, key("type", "to edit", 2)),
+            only(choose, key("←→", "choose", 2)),
             Some(key("⌃s", "save", 0)),
             Some(key("esc", "discard", 1)),
             Some(views),
         ],
-        Mode::Setup { ready: false } => vec![Some(views)],
+        Mode::Setup { ready: false, .. } => vec![Some(views)],
     };
     list.into_iter().flatten().collect()
 }
@@ -230,9 +242,11 @@ fn focus_keys(focus: Option<Focus>) -> Vec<Option<Key>> {
             send,
             options,
             terminal,
+            scrolls,
         }) => vec![
             only(send, key("⏎", "answer", 0)),
             PICKS.get(options).map(|digits| key(digits, "choose", 1)),
+            only(scrolls, key("⇧↓↑", "scroll", 1)),
             only(terminal, key("o", "its terminal", 3)),
         ],
         Some(Focus::Task { terminal, pr }) => vec![
@@ -274,9 +288,11 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
             send,
             options,
             terminal,
+            scrolls,
         } => vec![
             only(send, key("⏎", "answer", 0)),
             only(options, key("↑↓", "choose", 1)),
+            only(scrolls, key("⇧↓↑", "scroll", 1)),
             Some(key("type", "your own", 2)),
             only(shown > 1, key("←→", "question", 1)),
             Some(key("⌃a", "answered", 3)),
@@ -356,7 +372,9 @@ pub fn bar(keys: &[Key], width: usize) -> String {
 /// it does quiet.
 #[must_use]
 pub fn styled(keys: &[Key], width: usize) -> Line<'static> {
-    let accent = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let accent = Style::new()
+        .fg(crate::palette::ACCENT)
+        .add_modifier(Modifier::BOLD);
     let quiet = Style::new().add_modifier(Modifier::DIM);
     let Some(kept) = kept(keys, width) else {
         return keys
@@ -441,6 +459,7 @@ mod tests {
             send,
             options,
             terminal: true,
+            scrolls: false,
         }
     }
 
@@ -480,7 +499,7 @@ mod tests {
 
     #[test]
     fn a_focused_question_answers_in_place() {
-        let q = |send, options| Mode::Tasks {
+        let scrolling = |send, options, scrolls| Mode::Tasks {
             project: true,
             rows: 3,
             query: false,
@@ -488,9 +507,16 @@ mod tests {
                 send,
                 options,
                 terminal: true,
+                scrolls,
             }),
         };
+        let q = |send, options| scrolling(send, options, false);
         assert!(line(q(true, 2)).starts_with("⏎ answer   1-3 choose   o its terminal   "));
+        // A card longer than its pane scrolls, and says how.
+        assert!(
+            line(scrolling(true, 2, true))
+                .starts_with("⏎ answer   1-3 choose   ⇧↓↑ scroll   o its terminal   ")
+        );
         // A free-text question: only its own answer, typed on Questions.
         assert!(line(q(false, 0)).starts_with("1 choose   o its terminal   "));
         // More options than digits: no digit list.
@@ -669,12 +695,26 @@ mod tests {
     }
 
     #[test]
-    fn setup_shows_its_keys_once_read() {
+    fn setup_shows_only_the_keys_its_focused_field_takes() {
+        let setup = |ready, text, choose| Mode::Setup {
+            ready,
+            text,
+            choose,
+        };
+        // A station: an agent to choose, a model to type.
         assert_eq!(
-            line(Mode::Setup { ready: true }),
+            line(setup(true, true, true)),
             "↑↓ move   type to edit   ←→ choose   ⌃s save   esc discard   ⇥ views"
         );
-        assert_eq!(line(Mode::Setup { ready: false }), "⇥ views");
+        assert_eq!(
+            line(setup(true, true, false)),
+            "↑↓ move   type to edit   ⌃s save   esc discard   ⇥ views"
+        );
+        assert_eq!(
+            line(setup(true, false, true)),
+            "↑↓ move   ←→ choose   ⌃s save   esc discard   ⇥ views"
+        );
+        assert_eq!(line(setup(false, true, true)), "⇥ views");
     }
 
     #[test]
@@ -702,7 +742,11 @@ mod tests {
             Mode::ConfirmAnswer,
             memory(Some(MemorySel::Proposal), None),
             memory(Some(MemorySel::Entry), Some(Confirming::Delete)),
-            Mode::Setup { ready: true },
+            Mode::Setup {
+                ready: true,
+                text: true,
+                choose: true,
+            },
         ];
         for mode in all {
             for width in 0..=120 {

@@ -13,10 +13,10 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::account::GhAccount;
+use crate::board::look;
 use crate::setup::Tool;
 
-const ACCENT: Color = Color::Rgb(255, 176, 102);
-const DIM: Color = Color::Rgb(120, 120, 135);
+use crate::palette::ACCENT;
 
 /// A field of the form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,13 +83,9 @@ impl Field {
         match self {
             Self::Owner => "How briefs and the sous-chef address you: \"ask Dana\".",
             Self::Prefix => "New branches start with this, e.g. dana/fix-login.",
-            Self::GhUser => {
-                "The gh login kitchn and its agents use (gh auth login adds one). ←/→ to pick."
-            }
+            Self::GhUser => "The gh login kitchn and its agents use (gh auth login adds one).",
             Self::MinFree => "Below this, kitchn warns you and cleans idle worktrees.",
-            Self::Palette => {
-                "Adds a marked block to ~/.config/rex/init.lua (backed up). Space to toggle."
-            }
+            Self::Palette => "Adds a marked block to ~/.config/rex/init.lua (backed up).",
             Self::Station(p) => p.what(),
         }
     }
@@ -176,6 +172,16 @@ pub struct Form {
     host_note: Option<String>,
     /// Inside the board: no palette field, Esc discards.
     embedded: bool,
+    /// For a project's form, which of its settings it sets itself rather
+    /// than takes from the global ones.
+    sets: ProjectSets,
+}
+
+/// Which of a project's account and branch prefix the project sets itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct ProjectSets {
+    gh: bool,
+    prefix: bool,
 }
 
 impl Form {
@@ -224,6 +230,7 @@ impl Form {
             project: project.map(str::to_owned),
             host_note: None,
             embedded: false,
+            sets: ProjectSets::default(),
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
@@ -260,6 +267,19 @@ impl Form {
     pub fn under(mut self, global: &Stations) -> Self {
         if self.project.is_some() {
             self.base = global.clone();
+        }
+        self
+    }
+
+    /// For a project's form: which of its settings `global` holds for it,
+    /// so each row says where its value comes from.
+    #[must_use]
+    pub fn against(mut self, global: &Config) -> Self {
+        if let Some(p) = self.project.as_ref().and_then(|p| global.projects.get(p)) {
+            self.sets = ProjectSets {
+                gh: p.gh_user.is_some(),
+                prefix: p.branch_prefix.is_some(),
+            };
         }
         self
     }
@@ -448,24 +468,21 @@ impl Form {
     fn value(&self, f: Field) -> Line<'_> {
         let chip = |on: bool, text: &str| {
             if on {
-                Span::styled(
-                    format!(" {text} "),
-                    Style::new().fg(Color::Black).bg(ACCENT).bold(),
-                )
+                Span::styled(format!(" {text} "), crate::palette::chosen())
             } else {
-                Span::styled(format!(" {text} "), Style::new().fg(DIM))
+                Span::styled(format!(" {text} "), crate::palette::quiet())
             }
         };
         match f {
             Field::Owner => Line::from(self.owner.as_str()),
             Field::Prefix => Line::from(vec![
                 Span::raw(self.prefix.as_str()),
-                Span::styled("fix-login", Style::new().fg(DIM)),
+                Span::styled("fix-login", crate::palette::quiet()),
             ]),
             Field::MinFree => Line::from(self.min_free.as_str()),
             Field::GhUser if self.accounts.is_empty() => Line::from(Span::styled(
                 "gh is not logged in: gh auth login",
-                Style::new().fg(Color::Red),
+                Style::new().fg(crate::palette::BAD),
             )),
             Field::GhUser => {
                 // One chip with arrows; the full list is in the right panel.
@@ -482,15 +499,15 @@ impl Form {
                     }
                 };
                 Line::from(vec![
-                    Span::styled("‹", Style::new().fg(DIM)),
+                    Span::styled("‹", crate::palette::quiet()),
                     chip(true, &label),
-                    Span::styled("›", Style::new().fg(DIM)),
+                    Span::styled("›", crate::palette::quiet()),
                 ])
             }
             Field::Station(p) => self.station_value(p),
             Field::Palette if self.palette == Palette::Loaded => Line::from(Span::styled(
                 "✓ already loaded",
-                Style::new().fg(Color::Green),
+                Style::new().fg(crate::palette::GOOD),
             )),
             Field::Palette => Line::from(vec![
                 chip(self.palette == Palette::Load, "load it"),
@@ -504,12 +521,9 @@ impl Form {
     fn station_value(&self, post: Post) -> Line<'_> {
         let own = self.own.get(post);
         let base = self.base.get(post);
-        let dim = Style::new().fg(DIM);
+        let dim = crate::palette::quiet();
         let agent = match own.agent {
-            Some(a) => Span::styled(
-                format!(" {a} "),
-                Style::new().fg(Color::Black).bg(ACCENT).bold(),
-            ),
+            Some(a) => Span::styled(format!(" {a} "), crate::palette::chosen()),
             None => Span::styled(
                 format!(
                     " {} ",
@@ -536,18 +550,51 @@ impl Form {
         Line::from(spans)
     }
 
-    /// The help line for the focused field.
+    /// The help line for the focused field, with its keys: `kitchn setup`
+    /// has no key bar of its own.
     fn help(&self) -> String {
         let f = self.field();
-        let Field::Station(p) = f else {
-            return f.help().to_owned();
-        };
-        let unset = match (&self.project, p == Post::Inspector) {
+        match f {
+            Field::GhUser => format!("{} ←/→ to pick.", f.help()),
+            Field::Palette => format!("{} Space to toggle.", f.help()),
+            Field::Station(_) => format!(
+                "{} ←/→ agent, type a model (--model). {}",
+                f.help(),
+                self.unset()
+            ),
+            Field::Owner | Field::Prefix | Field::MinFree => f.help().to_owned(),
+        }
+    }
+
+    /// What a station left unset takes.
+    fn unset(&self) -> &'static str {
+        match (
+            &self.project,
+            self.field() == Field::Station(Post::Inspector),
+        ) {
             (Some(_), _) => "Dim: the global setting.",
             (None, true) => "Unset: the agent that did not write it.",
             (None, false) => "Dim: kitchn's default.",
-        };
-        format!("{} ←/→ agent, type a model (--model). {unset}", f.help())
+        }
+    }
+
+    /// What the focused field means, without its keys: the board's key bar
+    /// lists those.
+    fn meaning(&self) -> String {
+        let f = self.field();
+        match f {
+            Field::Station(_) => format!("{} {}", f.help(), self.unset()),
+            Field::Owner | Field::Prefix | Field::MinFree | Field::GhUser | Field::Palette => {
+                f.help().to_owned()
+            }
+        }
+    }
+
+    /// What the focused field takes: typing, and ←/→ to choose.
+    #[must_use]
+    pub fn takes(&self) -> (bool, bool) {
+        let f = self.field();
+        (f.is_text() || matches!(f, Field::Station(_)), !f.is_text())
     }
 
     /// The form as a whole screen.
@@ -592,7 +639,7 @@ impl Form {
                         ),
                         None => format!("settings live in {}/config.json", self.home),
                     },
-                    Style::new().fg(DIM),
+                    crate::palette::quiet(),
                 )),
             ]),
             head.inner(ratatui::layout::Margin::new(2, 0)),
@@ -608,8 +655,13 @@ impl Form {
             "↑↓ move · type to edit · ←→/space choose · ⏎ next · ctrl-s save · esc cancel"
         };
         let line = self.error.as_ref().map_or_else(
-            || Line::from(Span::styled(keys, Style::new().fg(DIM))),
-            |e| Line::from(Span::styled(e.as_str(), Style::new().fg(Color::Red).bold())),
+            || Line::from(Span::styled(keys, crate::palette::quiet())),
+            |e| {
+                Line::from(Span::styled(
+                    e.as_str(),
+                    Style::new().fg(crate::palette::BAD).bold(),
+                ))
+            },
         );
         frame.render_widget(
             Paragraph::new(line),
@@ -621,7 +673,7 @@ impl Form {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(" You ")
-            .border_style(Style::new().fg(DIM));
+            .border_style(crate::palette::quiet());
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let mut lines = Vec::with_capacity(self.fields.len() * 2 + 1);
@@ -662,8 +714,8 @@ impl Form {
                     .is_none_or(|g| !matches!(g, Field::Station(_)))
             {
                 lines.push(Line::from(vec![
-                    Span::styled("  Stations", Style::new().fg(DIM).bold()),
-                    Span::styled("  agent · model", Style::new().fg(DIM)),
+                    Span::styled("  Stations", crate::palette::quiet().bold()),
+                    Span::styled("  agent · model", crate::palette::quiet()),
                 ]));
             }
             if on {
@@ -690,11 +742,305 @@ impl Form {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 self.help(),
-                Style::new().fg(DIM).italic(),
+                crate::palette::quiet().italic(),
             )))
             .wrap(ratatui::widgets::Wrap { trim: true }),
             help,
         );
+    }
+
+    /// Where the value of `f` comes from, for the right edge of its row.
+    fn origin(&self, f: Field) -> String {
+        let scope = self.project.clone().unwrap_or_else(|| "global".into());
+        match f {
+            Field::GhUser if self.project.is_some() && !self.sets.gh => "global".into(),
+            Field::Prefix if self.project.is_some() && !self.sets.prefix => "global".into(),
+            Field::Owner | Field::MinFree | Field::Palette => "global".into(),
+            Field::GhUser | Field::Prefix => scope,
+            Field::Station(p) => {
+                let (own, base) = (self.own.get(p), self.base.get(p));
+                let based = base.agent.is_some() || base.model.is_some();
+                if own.agent.is_some() || own.model.is_some() {
+                    if self.project.is_some() && based {
+                        let global = [base.agent.map(|a| a.to_string()), base.model.clone()]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("{scope} (global: {global})")
+                    } else {
+                        scope
+                    }
+                } else if based {
+                    "global".into()
+                } else {
+                    "kitchn default".into()
+                }
+            }
+        }
+    }
+
+    /// The value of a field of the You section as the board shows it.
+    fn plain_value(&self, f: Field, on: bool) -> Vec<Span<'static>> {
+        let text = |t: &str| Span::raw(t.to_owned());
+        let caret = || Span::styled("▏", Style::new().fg(look::ACCENT));
+        match f {
+            Field::Owner | Field::Prefix | Field::MinFree => {
+                let v = match f {
+                    Field::Owner => &self.owner,
+                    Field::Prefix => &self.prefix,
+                    Field::GhUser | Field::MinFree | Field::Palette | Field::Station(_) => {
+                        &self.min_free
+                    }
+                };
+                let mut spans = vec![text(v)];
+                if on {
+                    spans.push(caret());
+                }
+                spans
+            }
+            Field::GhUser if self.accounts.is_empty() => vec![Span::styled(
+                "gh is not logged in: gh auth login",
+                Style::new().fg(look::BAD),
+            )],
+            Field::GhUser => {
+                let label = match self.gh.checked_sub(1).and_then(|i| self.accounts.get(i)) {
+                    Some(a) if a.ok() => a.login.clone(),
+                    Some(a) => format!("{} ✗", a.login),
+                    None => {
+                        let active = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.active)
+                            .map_or("?", |a| a.login.as_str());
+                        format!("gh's active ({active})")
+                    }
+                };
+                if on {
+                    vec![
+                        Span::styled("‹ ", look::quiet()),
+                        Span::styled(label, Style::new().fg(look::ACCENT).bold()),
+                        Span::styled(" ›", look::quiet()),
+                    ]
+                } else {
+                    vec![Span::raw(label)]
+                }
+            }
+            Field::Palette => vec![text(match self.palette {
+                Palette::Load => "load it",
+                Palette::Skip => "skip",
+                Palette::Loaded => "already loaded",
+            })],
+            Field::Station(p) => {
+                let (own, base) = (self.own.get(p), self.base.get(p));
+                let agent = own
+                    .agent
+                    .or(base.agent)
+                    .or(p.default_agent())
+                    .map_or("other", Agent::as_str);
+                let agent = format!("{agent:<10}");
+                let model = own
+                    .model
+                    .clone()
+                    .or_else(|| base.model.clone())
+                    .unwrap_or_else(|| "—".into());
+                let mut spans = vec![
+                    if on {
+                        Span::styled(agent, Style::new().fg(look::ACCENT).bold())
+                    } else {
+                        Span::raw(agent)
+                    },
+                    if own.model.is_some() {
+                        Span::raw(model)
+                    } else {
+                        Span::styled(model, look::quiet())
+                    },
+                ];
+                if on {
+                    spans.push(caret());
+                }
+                spans
+            }
+        }
+    }
+
+    /// The form as the board's Setup view: You and Stations as aligned
+    /// rows with where each value comes from, the tools on one line, then
+    /// gh's accounts (or the project's code host), the focused field's help
+    /// and any error at the foot.
+    pub fn draw_board(&self, frame: &mut Frame, area: Rect) {
+        let room = usize::from(area.width.saturating_sub(2));
+        let heading = |t: &str, tail: Vec<Span<'static>>| {
+            let mut spans = vec![Span::styled(format!("  {t}"), Style::new().bold())];
+            spans.extend(tail);
+            Line::from(spans)
+        };
+        let width = self
+            .fields
+            .iter()
+            .filter(|f| !matches!(f, Field::Station(_)))
+            .map(|f| look::width(f.label()))
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let mut lines = vec![heading("YOU", Vec::new())];
+        let mut focus_line = 0;
+        let mut stations = false;
+        for (i, f) in self.fields.iter().copied().enumerate() {
+            let on = i == self.focus;
+            let station = matches!(f, Field::Station(_));
+            if station && !stations {
+                stations = true;
+                lines.push(Line::default());
+                lines.push(heading(
+                    "STATIONS",
+                    vec![Span::styled(
+                        format!("{:>12}{:<10}model", "", "agent"),
+                        look::quiet(),
+                    )],
+                ));
+            }
+            if on {
+                focus_line = lines.len();
+            }
+            let label = if station {
+                format!("{:<18}", f.label())
+            } else {
+                format!("{:<width$}", f.label())
+            };
+            let mut left = vec![
+                Span::raw("  "),
+                look::marker(on),
+                Span::raw(" "),
+                if on {
+                    Span::styled(label, Style::new().fg(look::ACCENT).bold())
+                } else {
+                    Span::raw(label)
+                },
+            ];
+            left.extend(self.plain_value(f, on));
+            let origin = Span::styled(self.origin(f), look::quiet());
+            lines.push(look::spread(left, vec![origin], room));
+        }
+        if self.fields.iter().any(|f| matches!(f, Field::Station(_))) {
+            lines.push(Line::from(Span::styled(
+                look::cut(
+                    "    — the agent's own default model; the inspector takes the agent that did not write it",
+                    room,
+                ),
+                look::quiet(),
+            )));
+        }
+        self.tool_lines(&mut lines, room);
+        let [body, foot] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(area);
+        // Too short for every row: scroll so the focused one shows.
+        let skip = focus_line.saturating_sub(usize::from(body.height).saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
+            body,
+        );
+        let foot_line = self.error.as_ref().map_or_else(
+            || {
+                Line::from(Span::styled(
+                    look::cut(&self.meaning(), room),
+                    look::quiet(),
+                ))
+            },
+            |e| {
+                Line::from(Span::styled(
+                    look::cut(e, room),
+                    Style::new().fg(look::BAD).bold(),
+                ))
+            },
+        );
+        frame.render_widget(
+            Paragraph::new(foot_line),
+            foot.inner(ratatui::layout::Margin::new(2, 0)),
+        );
+    }
+
+    /// The board's Setup rows under the fields: the tools kitchn found, and
+    /// the code host's accounts.
+    fn tool_lines(&self, lines: &mut Vec<Line<'static>>, room: usize) {
+        let heading = |t: &str, tail: Vec<Span<'static>>| {
+            let mut spans = vec![Span::styled(format!("  {t}"), Style::new().bold())];
+            spans.extend(tail);
+            Line::from(spans)
+        };
+        lines.push(Line::default());
+        let missing: Vec<&str> = self
+            .tools
+            .iter()
+            .filter(|t| !t.found && t.needed)
+            .map(|t| t.name)
+            .collect();
+        lines.push(heading(
+            "TOOLS",
+            vec![if missing.is_empty() {
+                Span::styled("  all found", look::quiet())
+            } else {
+                Span::styled(
+                    format!("  missing: {}", missing.join(", ")),
+                    Style::new().fg(look::BAD).bold(),
+                )
+            }],
+        ));
+        let mut tools = vec![Span::raw("    ")];
+        for (i, t) in self.tools.iter().enumerate() {
+            if i > 0 {
+                tools.push(Span::raw("  "));
+            }
+            let color = match (t.found, t.needed) {
+                (true, _) => look::GOOD,
+                (false, true) => look::BAD,
+                (false, false) => Color::Reset,
+            };
+            tools.push(Span::styled(
+                format!("{} ", t.mark()),
+                Style::new().fg(color),
+            ));
+            tools.push(Span::raw(t.name));
+        }
+        lines.push(Line::from(tools));
+        lines.push(Line::default());
+        if let (Some(_), Some(note)) = (&self.project, &self.host_note) {
+            lines.push(heading("CODE HOST", Vec::new()));
+            lines.push(Line::from(format!("    {}", look::cut(note, room))));
+        } else {
+            {
+                lines.push(heading(
+                    "GITHUB ACCOUNTS",
+                    vec![Span::styled(
+                        format!("  {}", self.accounts.len()),
+                        look::quiet(),
+                    )],
+                ));
+                if self.accounts.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "    none: gh auth login",
+                        Style::new().fg(look::BAD),
+                    )));
+                }
+                for (i, a) in self.accounts.iter().enumerate() {
+                    let chosen = self.gh == i + 1 || (self.gh == 0 && a.active);
+                    let mut row = vec![
+                        Span::styled(
+                            if chosen { "    ● " } else { "    ○ " },
+                            Style::new().fg(if a.ok() { look::GOOD } else { look::BAD }),
+                        ),
+                        Span::raw(a.login.clone()),
+                    ];
+                    if a.active {
+                        row.push(Span::styled("  gh's active account", look::quiet()));
+                    }
+                    if !a.ok() {
+                        row.push(Span::styled("  login broken", Style::new().fg(look::BAD)));
+                    }
+                    lines.push(Line::from(row));
+                }
+            }
+        }
     }
 
     /// The logged-in accounts, the chosen one marked.
@@ -702,7 +1048,7 @@ impl Form {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(" GitHub accounts (gh) ")
-            .border_style(Style::new().fg(DIM));
+            .border_style(crate::palette::quiet());
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let mut lines: Vec<Line> = self
@@ -712,9 +1058,9 @@ impl Form {
             .map(|(i, a)| {
                 let chosen = self.gh == i + 1 || (self.gh == 0 && a.active);
                 let (mark, color) = if a.ok() {
-                    ("✓", Color::Green)
+                    ("✓", crate::palette::GOOD)
                 } else {
-                    ("✗", Color::Red)
+                    ("✗", crate::palette::BAD)
                 };
                 Line::from(vec![
                     Span::styled(if chosen { "▸ " } else { "  " }, Style::new().fg(ACCENT)),
@@ -727,20 +1073,23 @@ impl Form {
                             Style::new()
                         },
                     ),
-                    Span::styled(if a.active { "  active" } else { "" }, Style::new().fg(DIM)),
+                    Span::styled(
+                        if a.active { "  active" } else { "" },
+                        crate::palette::quiet(),
+                    ),
                 ])
             })
             .collect();
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
                 "none: gh auth login",
-                Style::new().fg(Color::Red),
+                Style::new().fg(crate::palette::BAD),
             )));
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
             "add one: gh auth login",
-            Style::new().fg(DIM),
+            crate::palette::quiet(),
         )));
         frame.render_widget(
             Paragraph::new(lines),
@@ -753,7 +1102,7 @@ impl Form {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(" Code host ")
-            .border_style(Style::new().fg(DIM));
+            .border_style(crate::palette::quiet());
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let lines = vec![
@@ -761,7 +1110,7 @@ impl Form {
             Line::raw(""),
             Line::from(Span::styled(
                 "found from the checkout's origin; no GitHub account is used",
-                Style::new().fg(DIM),
+                crate::palette::quiet(),
             )),
         ];
         frame.render_widget(
@@ -788,7 +1137,11 @@ impl Form {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(title)
-            .border_style(Style::new().fg(if ok { DIM } else { Color::Red }));
+            .border_style(if ok {
+                crate::palette::quiet()
+            } else {
+                Style::new().fg(crate::palette::BAD)
+            });
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let lines: Vec<Line> = self
@@ -796,9 +1149,9 @@ impl Form {
             .iter()
             .flat_map(|t| {
                 let color = match (t.found, t.needed) {
-                    (true, _) => Color::Green,
-                    (false, true) => Color::Red,
-                    (false, false) => DIM,
+                    (true, _) => crate::palette::GOOD,
+                    (false, true) => crate::palette::BAD,
+                    (false, false) => crate::palette::TEXT,
                 };
                 let optional = if t.needed { "" } else { " · optional" };
                 [
@@ -808,7 +1161,7 @@ impl Form {
                     ]),
                     Line::from(Span::styled(
                         format!("  {}{optional}", t.what),
-                        Style::new().fg(DIM),
+                        crate::palette::quiet(),
                     )),
                 ]
             })
@@ -1272,6 +1625,70 @@ mod tests {
                 .lines()
                 .any(|l| l.contains("Inspector") && l.contains("other")),
             "{global_form}"
+        );
+    }
+
+    /// The form as the board's Setup view, `w` x `h`, as text.
+    fn board_screen(f: &Form, w: u16, h: u16) -> Vec<String> {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        t.draw(|frame| f.draw_board(frame, frame.area()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = t.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn the_board_view_says_where_each_value_comes_from() {
+        let mut global = global_with_eu();
+        if let Some(eu) = global.projects.get_mut("eu") {
+            eu.branch_prefix = Some("eu/".into());
+        }
+        let form = project_form(&global).against(&global).embedded();
+        let lines = board_screen(&form, 100, 30);
+        let row = |name: &str| {
+            lines.iter().find(|l| l.contains(name)).map_or_else(
+                || unreachable!("{name} not in {lines:#?}"),
+                |l| l.trim_end().to_owned(),
+            )
+        };
+        assert!(row("GitHub account").ends_with("global"), "{lines:#?}");
+        assert!(row("Branch prefix").contains("eu/"), "{lines:#?}");
+        assert!(row("Branch prefix").ends_with(" eu"), "{lines:#?}");
+        let cook = row("Cook ");
+        assert!(cook.contains("codex") && cook.contains("luna"), "{cook}");
+        assert!(cook.ends_with("eu (global: claude-opus-5-5)"), "{cook}");
+        assert!(row("Expediter").ends_with("global"), "{lines:#?}");
+        assert!(row("Gardener").ends_with("kitchn default"), "{lines:#?}");
+        assert!(row("TOOLS").contains("all found"), "{lines:#?}");
+        assert!(row("GITHUB ACCOUNTS").contains('2'), "{lines:#?}");
+        // A project not on GitHub names its host instead of gh's accounts.
+        let hosted = project_form(&global)
+            .hosted_on(Some("gitlab.com/o/eu".into()))
+            .embedded();
+        let lines = board_screen(&hosted, 100, 30);
+        assert!(lines.iter().any(|l| l.contains("CODE HOST")), "{lines:#?}");
+        assert!(!lines.iter().any(|l| l.contains("GITHUB ACCOUNTS")));
+    }
+
+    #[test]
+    fn the_board_view_marks_and_edits_the_focused_field() {
+        let mut f = at_station(Post::Gardener);
+        typed(&mut f, "zz-model");
+        let lines = board_screen(&f, 100, 12);
+        let gardener = lines
+            .iter()
+            .find(|l| l.contains("Gardener"))
+            .unwrap_or_else(|| unreachable!("scrolled to the focus: {lines:#?}"));
+        assert!(gardener.contains("▌ Gardener"), "{gardener}");
+        assert!(gardener.contains("zz-model▏"), "{gardener}");
+        f.set_error("The branch prefix can't hold spaces.".into());
+        let lines = board_screen(&f, 100, 12);
+        assert!(
+            lines.iter().any(|l| l.contains("can't hold spaces")),
+            "{lines:#?}"
         );
     }
 

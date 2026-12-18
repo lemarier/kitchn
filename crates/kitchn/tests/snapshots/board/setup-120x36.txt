@@ -1,36 +1,36 @@
- kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+ kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  YOU
+  ▌ GitHub account  ‹ dana-acme ›                                                                               global
+    Branch prefix   dana/                                                                                       global
 
-          kitchn setup · acme
-          overrides for acme in ~/.kitchn-rex/config.json; the rest stays global
+  STATIONS            agent     model
+    Sous-chef         claude    —                                                                       kitchn default
+    Cook              codex     gpt-6-sol                                                 acme (global: claude sonnet)
+    Inspector         codex     —                                                                               global
+    Expediter         codex     —                                                                       kitchn default
+    Commis            claude    —                                                                       kitchn default
+    Gardener          claude    —                                                                       kitchn default
+    — the agent's own default model; the inspector takes the agent that did not write it
 
-        ╭ You ─────────────────────────────────────────────────────────╮╭ GitHub accounts (gh) ────────────────╮
-        │                                                              ││                                      │
-        │ ▌ GitHub account        ‹ dana-acme ›                        ││ ▸ ✓ dana-acme  active                │
-        │                                                              ││   ✓ dana-personal                    │
-        │   Branch prefix         dana/fix-login                       ││                                      │
-        │                                                              ││ add one: gh auth login               │
-        │   Stations  agent · model                                    ││                                      │
-        │   Sous-chef   ‹ claude › default model                       ││                                      │
-        │   Cook        ‹ codex › gpt-6-sol  overrides global          ││                                      │
-        │   Inspector   ‹ codex › default model                        ││                                      │
-        │   Expediter   ‹ codex › default model                        ││                                      │
-        │   Commis      ‹ claude › default model                       ││                                      │
-        │   Gardener    ‹ claude › default model                       ││                                      │
-        │                                                              ││                                      │
-        │                                                              ││                                      │
-        │                                                              ││                                      │
-        │                                                              ││                                      │
-        │                                                              ││                                      │
-        │                                                              ││                                      │
-        │                                                              ││                                      │
-        │ The gh login kitchn and its agents use (gh auth login adds   ││                                      │
-        │ one). ←/→ to pick.                                           ││                                      │
-        │                                                              ││                                      │
-        ╰──────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
-          ↑↓ move · type to edit · ←→/space choose · ctrl-s save · esc discard · ⇥ other tabs
+  TOOLS  all found
+    ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
+
+  GITHUB ACCOUNTS  2
+    ● dana-acme  gh's active account
+    ○ dana-personal
 
 
 
 
- ↑↓ move   type to edit   ←→ choose   ⌃s save   esc discard   ⇥ views
+
+
+
+
+
+
+
+  The gh login kitchn and its agents use (gh auth login adds one).
+
+
+ ↑↓ move   ←→ choose   ⌃s save   esc discard   ⇥ views

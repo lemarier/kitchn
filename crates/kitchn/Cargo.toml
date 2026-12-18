@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 toml = "1.2.3"
+unicode-width.workspace = true
 uuid.workspace = true
 
 [lints]

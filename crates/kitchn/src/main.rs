@@ -35,6 +35,7 @@ mod new;
 mod next;
 mod ops;
 mod outbox;
+mod palette;
 mod peek;
 mod pipe;
 mod plan;

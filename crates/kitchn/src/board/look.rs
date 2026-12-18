@@ -9,31 +9,19 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders};
 
 use super::{TaskRow, Waiting};
 use crate::board_detail::Stage;
 
-/// The one accent: selection, the current view, keys.
-pub(crate) const ACCENT: Color = Color::Cyan;
-/// Waiting on the owner.
-pub(crate) const ASK: Color = Color::Magenta;
-/// Broke.
-pub(crate) const BAD: Color = Color::Red;
-/// At work.
-pub(crate) const BUSY: Color = Color::Blue;
-/// Finished well.
-pub(crate) const GOOD: Color = Color::Green;
+pub(crate) use crate::palette::{ACCENT, ASK, BAD, BUSY, GOOD};
 
 /// Below this many columns the detail goes under the list.
 pub(crate) const NARROW: u16 = 100;
 
-/// Quiet text: dimmed in whatever colour the terminal uses for text.
-pub(crate) fn quiet() -> Style {
-    Style::new().add_modifier(Modifier::DIM)
-}
+pub(crate) use crate::palette::quiet;
 
 /// Where a task stands for the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,7 +137,16 @@ pub(crate) fn place(r: &TaskRow) -> Place {
             Some(Waiting::Pr) => it(Lane::NeedsYou, "↑", GOOD, "sound: open its PR".into()),
             None => it(Lane::Settled, "✓", GOOD, "sound".into()),
         },
-        (_, Some(Stage::InReview)) => it(Lane::Settled, "◎", GOOD, r.stage.clone()),
+        // Commits made after its pull request opened wait on a push.
+        (_, Some(Stage::InReview)) => match r.waiting {
+            Some(Waiting::Push(n)) => it(
+                Lane::NeedsYou,
+                "↑",
+                GOOD,
+                format!("push {n} new commit{} to its PR", plural(n)),
+            ),
+            Some(Waiting::Pr) | None => it(Lane::Settled, "◎", GOOD, r.stage.clone()),
+        },
         (kitchn_core::TaskState::Starting, _) => it(Lane::Working, "◌", BUSY, "starting".into()),
         (kitchn_core::TaskState::Done, Some(Stage::ToInspect)) => {
             it(Lane::Working, "●", BUSY, "done: inspection next".into())
@@ -468,6 +465,14 @@ mod tests {
             lane(TaskState::Done, Some(Stage::InReview), None),
             Lane::Settled
         );
+        // A commit made after its pull request opened waits on a push.
+        let pushed_later = place(&row(
+            TaskState::Done,
+            Some(Stage::InReview),
+            Some(Waiting::Push(1)),
+        ));
+        assert_eq!(pushed_later.lane, Lane::NeedsYou);
+        assert_eq!(pushed_later.why, "push 1 new commit to its PR");
     }
 
     #[test]

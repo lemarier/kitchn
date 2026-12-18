@@ -1,4 +1,4 @@
- kitchn acme    Tasks 2  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
+ kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
 ──────────────────────────────────────────────────────────────────────────────────────────
  READY TO COOK                                                                          3
  ▌#45    Retry failed webhook deliveries from the dashboard

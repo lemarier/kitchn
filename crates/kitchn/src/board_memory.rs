@@ -739,8 +739,8 @@ fn row_line(row: &Row, cap: u64, width: usize) -> Line<'static> {
         ]),
         Row::Diff { line, text } => match line {
             DiffLine::Same(_) => Line::from(text.clone()).dim(),
-            DiffLine::Removed(_) => Line::from(text.clone()).red(),
-            DiffLine::Added(_) => Line::from(text.clone()).green(),
+            DiffLine::Removed(_) => Line::from(text.clone()).fg(crate::palette::BAD),
+            DiffLine::Added(_) => Line::from(text.clone()).fg(crate::palette::GOOD),
         },
         Row::Proposal(p) => {
             let id = format!("  {} ", p.id);

@@ -12,8 +12,9 @@ of the tab it takes (80% by default).
 one, by its checkout's folder name, such as `acme-web`. Quitting the board
 leaves the agents running.
 
-The top line names the project, the views with what waits in each, the
-sous-chefs, usage and free disk. Below it the view; then a status line with
+The top line names the project, the views with their counts (every task,
+ready issues, open questions, pending memory), the sous-chefs, usage and
+free disk. Below it the view; then a status line with
 the last action's outcome; then the key bar, which lists the keys that work
 on what is focused, and only those.
 
@@ -50,7 +51,10 @@ what shows: needs you and working, needs you only, or everything.
 Beside the list is the focused item; below it when the pane is narrower than
 100 columns. A question shows its text, what a yes would push, and its
 numbered answers: a digit picks one (the digit after them types your own on
-the Questions view) and Enter opens the [confirm box](#the-confirm-box). A
+the Questions view) and Enter opens the [confirm box](#the-confirm-box). When
+the pane is too short for all it would push, the branch and its counts stay
+above the answers and Shift-↓ / Shift-↑ (or PgDn / PgUp) scroll the rest. A
+click on an answer only chooses it; Enter goes on. A
 task shows its pipeline, what it said last and does next, what it runs, its
 report, inspection, pull request, branch and commits, and its activity.
 
@@ -124,8 +128,11 @@ workers proposed.
 
 ## Setup
 
-The Setup view is the same form as `kitchn setup`: ↑ ↓ move between fields,
-type to edit, ← → choose, Ctrl-S saves and Esc discards.
+The Setup view shows your settings and each station's agent and model, each
+with where its value comes from (global, the project, or kitchn's default),
+then the tools kitchn found and the code host's accounts. ↑ ↓ move between
+fields, type to edit, ← → choose, Ctrl-S saves and Esc discards; the key bar
+lists only what the focused field takes.
 
 ## The status badge
 

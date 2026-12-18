@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use kitchn_core::Home;
-use ratatui::style::{Color, Stylize as _};
+use ratatui::style::Stylize as _;
 use ratatui::text::{Line, Span};
 use serde::{Deserialize, Serialize};
 
@@ -955,11 +955,10 @@ pub fn line(readings: &[Reading], width: u16, zone: Zone) -> Line<'static> {
         fitted(readings, now, zone, usize::from(width))
             .into_iter()
             .map(|p| match p {
-                Piece::Text(t) => Span::from(t).dim(),
-                Piece::Quiet(t) => Span::from(t).dark_gray(),
+                Piece::Text(t) | Piece::Quiet(t) => Span::from(t).dim(),
                 Piece::Used(t, Level::Fine) => Span::from(t),
-                Piece::Used(t, Level::Amber) => Span::from(t).fg(Color::Yellow).bold(),
-                Piece::Used(t, Level::Red) => Span::from(t).red().bold(),
+                Piece::Used(t, Level::Amber) => Span::from(t).fg(crate::palette::WARN).bold(),
+                Piece::Used(t, Level::Red) => Span::from(t).fg(crate::palette::BAD).bold(),
             })
             .collect::<Vec<_>>(),
     )
@@ -1465,7 +1464,10 @@ mod tests {
         assert_eq!(level(95.0), Some(Level::Red));
         let spans = line(&readings(96.0, NOW), 100, UTC).spans;
         let red = spans.iter().find(|s| s.content == "96%");
-        assert_eq!(red.and_then(|s| s.style.fg), Some(Color::Red));
+        assert_eq!(
+            red.and_then(|s| s.style.fg),
+            Some(ratatui::style::Color::Red)
+        );
     }
 
     #[test]

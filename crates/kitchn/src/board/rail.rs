@@ -49,7 +49,7 @@ pub(super) fn draw(app: &App, frame: &mut Frame) {
         },
         View::Memory => app.memory.draw(frame, look::inset(body, 1)),
         View::Setup => match &app.setup {
-            Some(form) => form.draw_in(frame, body),
+            Some(form) => form.draw_board(frame, body),
             None => quiet_text(frame, body, "reading settings and GitHub accounts…"),
         },
     }
@@ -71,8 +71,9 @@ fn quiet_text(frame: &mut Frame, area: Rect, text: &str) {
     );
 }
 
-/// The views with the count that matters in each; the shown one in the
-/// accent. Each view's place is kept for clicks.
+/// The views with a count each (Tasks: every task; Issues: ready ones;
+/// Questions: open ones; Memory: proposals and drafts); the shown one in
+/// the accent. Each view's place is kept for clicks.
 fn views(app: &App, y: u16, x: u16) -> Vec<Span<'static>> {
     let snap = app.snap.as_ref();
     let mut spans = Vec::new();
@@ -87,7 +88,13 @@ fn views(app: &App, y: u16, x: u16) -> Vec<Span<'static>> {
         }];
         let count = |n: usize, color| (n > 0).then(|| Span::from(format!("{n} ")).fg(color).bold());
         match view {
-            View::Tasks => label.extend(count(snap.map_or(0, Snapshot::needs_you), ASK)),
+            // Every task; the needs-you group counts what waits on the owner.
+            View::Tasks => label.extend(count(
+                snap.map_or(0, |s| s.tasks.len()),
+                ratatui::style::Color::Reset,
+            )),
+            // Not read yet is not zero.
+            View::Issues if app.issues.loading() => label.push(Span::from("… ").dim()),
             View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
             View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
             View::Memory if app.memory.over_cap() => {

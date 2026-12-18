@@ -10,11 +10,12 @@ use kitchn_core::Home;
 
 use crate::code_host::{CodeHost, parse_remote};
 use crate::repo::{Repo, probe};
-use crate::trust::{TrustFiles, station_agents, untrusted_lines};
+use crate::trust::{TrustFiles, main_checkout, station_agents, untrusted_lines};
 
 /// Prints a line for each agent of `project`'s stations that does not trust
-/// the main checkout `root` yet. Reads only; unreadable settings mean
-/// kitchn's defaults.
+/// the main checkout of the repository at `root` yet (`root` may be a
+/// linked worktree). Reads only; unreadable settings mean kitchn's
+/// defaults.
 fn print_trust(home: &Home, project: &str, root: &Path) {
     let Some(files) = TrustFiles::from_env() else {
         return;
@@ -22,7 +23,10 @@ fn print_trust(home: &Home, project: &str, root: &Path) {
     let config = kitchn_core::Config::load(home)
         .unwrap_or_default()
         .for_project(project);
-    for line in untrusted_lines(&files, &station_agents(&config), root) {
+    let main = probe("git", &["worktree", "list", "--porcelain"], Some(root))
+        .and_then(|list| main_checkout(&list))
+        .unwrap_or_else(|| root.to_path_buf());
+    for line in untrusted_lines(&files, &station_agents(&config), &main) {
         println!("  {line}");
     }
 }
@@ -71,8 +75,10 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
     println!(
         "  cook in one of them: kitchn cook --repo <name> \"<task>\", or \"<name>: <task>\" (n on the board)"
     );
+    // The workspace's own settings: its sous-chef, which makes members
+    // known as its own, may not be saved yet.
     for m in members {
-        print_trust(home, &crate::workspace::project_of(home, m), m);
+        print_trust(home, name, m);
     }
     crate::watch::ensure_running(home)?;
     crate::sous::ensure(dir, None, false)?;

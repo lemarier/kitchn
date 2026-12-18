@@ -1,6 +1,7 @@
 //! A cook's question reaches the sous-chef, shows on the status, and the
 //! answer is typed into the cook's pane and recorded; the keeps-closing
-//! notice is the owner's alone to answer.
+//! notice is the owner's alone to answer; an answer is delivered once, to
+//! the question it names, and one with nothing open is refused.
 
 use serde_json::json;
 
@@ -116,4 +117,73 @@ fn only_the_owner_answers_the_keeps_closing_notice() {
             .iter()
             .any(|q| q["n"] == notice["n"] && q["answered_at"].is_string())
     );
+}
+
+#[test]
+fn an_answer_is_delivered_once_and_only_to_the_question_it_names() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": "List the shop's opening hours", "do": [
+        {"kitchn": ["ask", "Weekdays only?"]},
+        {"kitchn": ["ask", "Show holidays?"]},
+        {"status": "idle"}
+    ]}]));
+    let (id, block, _) = k.cook("List the shop's opening hours on the page");
+    let asked = wait_for("both questions", || {
+        let qs = k.questions(&id);
+        (qs.len() == 2).then_some(qs)
+    });
+    let second = asked[1]["n"].to_string();
+    let cook = k
+        .pane(&block)
+        .unwrap_or_else(|| unreachable!("no cook pane"));
+
+    // A numbered answer answers that question alone.
+    k.kitchn_as("shop-sous", &["answer", "--q", &second, &id, "no holidays"])
+        .ok("the numbered answer");
+    let after = k.questions(&id);
+    assert!(after[0]["answered_at"].is_null(), "{after:?}");
+    assert_eq!(after[1]["answer"], "no holidays");
+    let typed = format!("(Q{second}): no holidays\n");
+    assert_eq!(
+        cook.input().matches(&typed).count(),
+        1,
+        "{:?}",
+        cook.input()
+    );
+
+    // Answering it again is refused with its answer, and nothing is typed.
+    let again = k.kitchn_as(
+        "shop-sous",
+        &["answer", "--q", &second, &id, "holidays too"],
+    );
+    assert_eq!(again.code, Some(2), "answered twice: {}", again.stdout);
+    assert!(
+        again
+            .stderr
+            .contains(&format!("Q{second} is already answered: no holidays")),
+        "{}",
+        again.stderr
+    );
+    assert_eq!(
+        cook.input().matches(&typed).count(),
+        1,
+        "{:?}",
+        cook.input()
+    );
+    assert!(!cook.input().contains("holidays too"), "{:?}", cook.input());
+    assert_eq!(k.questions(&id)[1]["answer"], "no holidays");
+
+    // An unnumbered answer takes the one still open; then none is left.
+    k.kitchn_as("shop-sous", &["answer", &id, "weekdays only"])
+        .ok("the open question's answer");
+    assert_eq!(k.questions(&id)[0]["answer"], "weekdays only");
+    let none = k.kitchn_as("shop-sous", &["answer", &id, "and Sundays"]);
+    assert_eq!(none.code, Some(2), "answered nothing: {}", none.stdout);
+    assert!(
+        none.stderr.contains(&format!("{id} has no open question")),
+        "{}",
+        none.stderr
+    );
+    assert!(!cook.input().contains("and Sundays"), "{:?}", cook.input());
 }

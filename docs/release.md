@@ -22,21 +22,29 @@ Examples use `0.3.0`; replace it with the version you are releasing.
    `cargo check --workspace` to update `Cargo.lock`, and merge that change
    into `main` through a pull request with `just check` passing.
 
-2. **Dry run.** Run the workflow by hand on `main`:
+2. **Dry run.** Run the workflow by hand on `main`, wait for it, and record
+   the commit it built:
 
    ```sh
    gh workflow run release.yml --repo lemarier/kitchn --ref main
-   gh run watch --repo lemarier/kitchn
+   sleep 10   # let the run register
+   run=$(gh run list --repo lemarier/kitchn --workflow release.yml \
+     --event workflow_dispatch --branch main --limit 1 --json databaseId --jq '.[0].databaseId')
+   gh run watch "$run" --repo lemarier/kitchn --exit-status
+   sha=$(gh run view "$run" --repo lemarier/kitchn --json headSha --jq .headSha)
+   echo "$sha"
    ```
 
-   It builds, packages and checksums both archives and keeps them as workflow
-   artifacts for three days. It creates no release and no tag.
+   Check that `$sha` is the version bump you merged. The run builds,
+   packages and checksums both archives inside the job and uploads nothing:
+   no artifacts, no release, no tag.
 
-3. **Tag the merged commit** and push only that tag:
+3. **Tag the commit the dry run built**, not whatever `main` is now, and push
+   only that tag:
 
    ```sh
    git fetch origin
-   git tag -a v0.3.0 -m "kitchn 0.3.0" origin/main
+   git tag -a v0.3.0 -m "kitchn 0.3.0" "$sha"
    git push origin v0.3.0
    ```
 
@@ -66,10 +74,11 @@ Examples use `0.3.0`; replace it with the version you are releasing.
 
 - **The tag does not match the crate version.** The build fails before
   compiling. Delete the tag (`git push origin :refs/tags/v0.3.0` and
-  `git tag -d v0.3.0`), fix the version on `main`, and tag again.
+  `git tag -d v0.3.0`), fix the version on `main`, and start again from the
+  dry run (step 2).
 - **A build fails after tagging.** No release is created. Fix the cause on
-  `main`, move the tag to the fixed commit (delete it as above, then tag
-  again), and push it.
+  `main`, delete the tag as above, and start again from the dry run (step 2)
+  so the new tag names a commit that passed it.
 - **The draft is wrong.** Delete the draft
   (`gh release delete v0.3.0 --repo lemarier/kitchn`), delete the tag, and
   start again from step 3. Never replace assets of a published release;

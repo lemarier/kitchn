@@ -64,6 +64,17 @@ pub enum Mode {
         /// Its asker has a terminal to open.
         terminal: bool,
     },
+    /// The Memory tab.
+    Memory {
+        /// The board shows one project (memory belongs to one).
+        project: bool,
+        /// How many rows can be selected.
+        rows: usize,
+        /// What the selected row is.
+        selected: Option<MemorySel>,
+        /// A delete or reject waiting for `y`.
+        confirming: Option<Confirming>,
+    },
     /// The Setup tab.
     Setup {
         /// The form is read and takes keys.
@@ -71,11 +82,30 @@ pub enum Mode {
     },
 }
 
+/// What the selected row of the Memory tab is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemorySel {
+    /// A memory file's heading.
+    File,
+    /// One of its entries.
+    Entry,
+    /// A proposed fact.
+    Proposal,
+}
+
+/// What the Memory tab asks `y` to confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirming {
+    /// Deleting an entry.
+    Delete,
+    /// Rejecting a proposal.
+    Reject,
+}
+
 /// The keys that work in `mode`, in the order they show.
 #[must_use]
 pub fn keys(mode: Mode) -> Vec<Key> {
     let views = key("⇥", "views", 1);
-    let only = |on: bool, k: Key| on.then_some(k);
     let list: Vec<Option<Key>> = match mode {
         Mode::NewCook => vec![Some(key("⏎", "start", 0)), Some(key("esc", "cancel", 0))],
         Mode::Search => vec![Some(key("⏎", "done", 0)), Some(key("esc", "clear", 0))],
@@ -161,6 +191,7 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(views),
             Some(key("⌃c", "quit", 4)),
         ],
+        Mode::Memory { .. } => memory_keys(mode, views),
         Mode::Setup { ready: true } => vec![
             Some(key("↑↓", "move", 1)),
             Some(key("type", "to edit", 2)),
@@ -172,6 +203,47 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         Mode::Setup { ready: false } => vec![Some(views)],
     };
     list.into_iter().flatten().collect()
+}
+
+/// `k` when `on`.
+fn only(on: bool, k: Key) -> Option<Key> {
+    on.then_some(k)
+}
+
+/// The Memory tab's keys.
+fn memory_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
+    let Mode::Memory {
+        project,
+        rows,
+        selected,
+        confirming,
+    } = mode
+    else {
+        return Vec::new();
+    };
+    match (project, confirming) {
+        (_, Some(c)) => vec![
+            Some(match c {
+                Confirming::Delete => key("y", "delete", 0),
+                Confirming::Reject => key("y", "reject", 0),
+            }),
+            Some(key("any key", "keep", 0)),
+        ],
+        (false, None) => vec![Some(views), Some(key("q", "quit", 3))],
+        (true, None) => vec![
+            only(selected == Some(MemorySel::Proposal), key("⏎", "accept", 0)),
+            match selected {
+                Some(MemorySel::Entry) => Some(key("d", "delete", 0)),
+                Some(MemorySel::Proposal) => Some(key("d", "reject", 1)),
+                Some(MemorySel::File) | None => None,
+            },
+            Some(key("e", "edit file", 1)),
+            only(rows > 1, key("↑↓", "select", 2)),
+            Some(key("r", "refresh", 4)),
+            Some(views),
+            Some(key("q", "quit", 3)),
+        ],
+    }
 }
 
 /// `keys` as one line at most `width` columns wide: the least important
@@ -376,6 +448,57 @@ mod tests {
         );
     }
 
+    fn memory(selected: Option<MemorySel>, confirming: Option<Confirming>) -> Mode {
+        Mode::Memory {
+            project: true,
+            rows: 9,
+            selected,
+            confirming,
+        }
+    }
+
+    #[test]
+    fn memory_keys_follow_the_selected_row() {
+        assert_eq!(
+            line(memory(Some(MemorySel::Proposal), None)),
+            "⏎ accept · d reject · e edit file · ↑↓ select · r refresh · ⇥ views · q quit"
+        );
+        assert_eq!(
+            line(memory(Some(MemorySel::Entry), None)),
+            "d delete · e edit file · ↑↓ select · r refresh · ⇥ views · q quit"
+        );
+        assert_eq!(
+            line(memory(Some(MemorySel::File), None)),
+            "e edit file · ↑↓ select · r refresh · ⇥ views · q quit"
+        );
+        let one = Mode::Memory {
+            project: true,
+            rows: 1,
+            selected: Some(MemorySel::File),
+            confirming: None,
+        };
+        assert!(!line(one).contains("select"));
+    }
+
+    #[test]
+    fn memory_asks_before_deleting_and_needs_a_project() {
+        assert_eq!(
+            line(memory(Some(MemorySel::Entry), Some(Confirming::Delete))),
+            "y delete · any key keep"
+        );
+        assert_eq!(
+            line(memory(Some(MemorySel::Proposal), Some(Confirming::Reject))),
+            "y reject · any key keep"
+        );
+        let none = Mode::Memory {
+            project: false,
+            rows: 0,
+            selected: None,
+            confirming: None,
+        };
+        assert_eq!(line(none), "⇥ views · q quit");
+    }
+
     #[test]
     fn setup_shows_its_keys_once_read() {
         assert_eq!(
@@ -404,6 +527,8 @@ mod tests {
             Mode::Detail { terminal: true },
             issues(4, Some(true), false),
             questions(false, 3, true, true),
+            memory(Some(MemorySel::Proposal), None),
+            memory(Some(MemorySel::Entry), Some(Confirming::Delete)),
             Mode::Setup { ready: true },
         ];
         for mode in all {

@@ -1,0 +1,580 @@
+//! The board's Memory tab: one project's memory files with their entries,
+//! and the facts workers proposed. Enter accepts a proposal, `d` deletes an
+//! entry or rejects a proposal (after a `y`), `e` opens the file in `$EDITOR`.
+//!
+//! The files are small and local, so they are read on the UI thread.
+
+use std::path::PathBuf;
+
+use kitchn_core::{Home, Memory, MemoryFile, MemoryFileState, Proposal};
+use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
+use ratatui::style::Stylize;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+
+use crate::board_keys::{Confirming, MemorySel};
+
+/// One line of the tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    /// A memory file: its size, and whether it is over the cap.
+    File {
+        file: MemoryFile,
+        bytes: u64,
+        over: bool,
+    },
+    /// One bullet of a file.
+    Entry { file: MemoryFile, line: String },
+    /// The proposals' heading, with how many there are.
+    Proposals(usize),
+    /// A proposed fact.
+    Proposal(Box<Proposal>),
+}
+
+impl Row {
+    /// What the selection on this row is, if it can be selected.
+    const fn sel(&self) -> Option<MemorySel> {
+        match self {
+            Self::File { .. } => Some(MemorySel::File),
+            Self::Entry { .. } => Some(MemorySel::Entry),
+            Self::Proposal(_) => Some(MemorySel::Proposal),
+            Self::Proposals(_) => None,
+        }
+    }
+
+    /// The file this row belongs to (a proposal's target).
+    fn file(&self) -> Option<MemoryFile> {
+        match self {
+            Self::File { file, .. } | Self::Entry { file, .. } => Some(*file),
+            Self::Proposal(p) => Some(p.role),
+            Self::Proposals(_) => None,
+        }
+    }
+}
+
+/// The tab's rows: each file then its entries, then the proposals.
+#[must_use]
+pub fn rows(files: &[MemoryFileState], proposals: &[Proposal], cap: u64) -> Vec<Row> {
+    let mut out = Vec::new();
+    for f in files {
+        out.push(Row::File {
+            file: f.file,
+            bytes: f.bytes,
+            over: f.bytes > cap,
+        });
+        out.extend(f.entries.iter().map(|line| Row::Entry {
+            file: f.file,
+            line: line.clone(),
+        }));
+    }
+    out.push(Row::Proposals(proposals.len()));
+    out.extend(
+        proposals
+            .iter()
+            .cloned()
+            .map(|p| Row::Proposal(Box::new(p))),
+    );
+    out
+}
+
+/// What a key on the tab asks of the board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Nothing more.
+    None,
+    /// Leave the board.
+    Quit,
+    /// Open this file in `$EDITOR`, then come back.
+    Edit(PathBuf),
+    /// Say this in the foot.
+    Say(String),
+}
+
+/// The Memory tab of one project's board.
+#[derive(Debug, Default)]
+pub struct MemoryTab {
+    memory: Option<Memory>,
+    rows: Vec<Row>,
+    /// The selected row's index in `rows`.
+    selected: usize,
+    /// A delete or reject waiting for `y`.
+    confirm: Option<Confirming>,
+    /// Why the memory could not be read.
+    error: Option<String>,
+}
+
+impl MemoryTab {
+    /// The tab for `project` (none on the all-projects board).
+    #[must_use]
+    pub fn new(project: Option<&str>) -> Self {
+        let mut tab = Self::default();
+        let opened = project.map(|p| {
+            Home::from_env()
+                .map_err(anyhow::Error::from)
+                .and_then(|home| crate::memory::open(&home, p))
+        });
+        match opened {
+            Some(Ok(m)) => tab.memory = Some(m),
+            Some(Err(e)) => tab.error = Some(format!("{e:#}")),
+            None => {}
+        }
+        tab.reload();
+        tab
+    }
+
+    /// A tab over `memory`, read now.
+    #[cfg(test)]
+    pub fn over(memory: Memory) -> Self {
+        let mut tab = Self {
+            memory: Some(memory),
+            ..Self::default()
+        };
+        tab.reload();
+        tab
+    }
+
+    /// Reads the files and proposals again, keeping the selection in range.
+    pub fn reload(&mut self) {
+        let Some(m) = &self.memory else { return };
+        match m.files().and_then(|f| Ok((f, m.proposals()?))) {
+            Ok((files, proposals)) => {
+                self.rows = rows(&files, &proposals, m.cap());
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        self.clamp();
+    }
+
+    fn clamp(&mut self) {
+        let last = self.rows.len().saturating_sub(1);
+        self.selected = self.selected.min(last);
+        if self.current().is_none() {
+            self.step(false);
+        }
+    }
+
+    /// Pending proposals, for the tab's label.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| matches!(r, Row::Proposal(_)))
+            .count()
+    }
+
+    /// Whether a file is over its cap, for the tab's label.
+    #[must_use]
+    pub fn over_cap(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|r| matches!(r, Row::File { over: true, .. }))
+    }
+
+    fn current(&self) -> Option<&Row> {
+        self.rows.get(self.selected).filter(|r| r.sel().is_some())
+    }
+
+    /// Moves to the next (or previous) selectable row, if there is one.
+    fn step(&mut self, up: bool) {
+        let found = if up {
+            (0..self.selected)
+                .rev()
+                .find(|i| self.rows.get(*i).is_some_and(|r| r.sel().is_some()))
+        } else {
+            (self.selected.saturating_add(1)..self.rows.len())
+                .find(|i| self.rows.get(*i).is_some_and(|r| r.sel().is_some()))
+        };
+        if let Some(i) = found {
+            self.selected = i;
+        }
+    }
+
+    /// Where the owner is, for the key bar.
+    #[must_use]
+    pub fn mode(&self) -> crate::board_keys::Mode {
+        crate::board_keys::Mode::Memory {
+            project: self.memory.is_some(),
+            rows: self.rows.iter().filter(|r| r.sel().is_some()).count(),
+            selected: self.current().and_then(Row::sel),
+            confirming: self.confirm,
+        }
+    }
+
+    /// A key on the tab.
+    pub fn key(&mut self, code: KeyCode) -> Action {
+        if let Some(confirm) = self.confirm.take() {
+            return match code {
+                KeyCode::Char('y') => self.confirmed(confirm),
+                _ => Action::Say("kept".into()),
+            };
+        }
+        let Some(memory) = self.memory.clone() else {
+            return match code {
+                KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
+                _ => Action::Say(
+                    "open a project's board for its memory: kitchn board <project>".into(),
+                ),
+            };
+        };
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.step(false);
+                Action::None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.step(true);
+                Action::None
+            }
+            KeyCode::Char('r') => {
+                self.reload();
+                Action::None
+            }
+            KeyCode::Enter => match self.current() {
+                Some(Row::Proposal(p)) => {
+                    let said = match memory.accept(&p.id, None, "owner", &crate::util::now_utc()) {
+                        Ok(_) => format!("kept in {}: {}", p.role.file_name(), p.text.as_str()),
+                        Err(e) => format!("not kept: {e}"),
+                    };
+                    self.reload();
+                    Action::Say(said)
+                }
+                Some(Row::File { .. } | Row::Entry { .. } | Row::Proposals(_)) | None => {
+                    Action::None
+                }
+            },
+            KeyCode::Char('d') => match self.current() {
+                Some(Row::Entry { .. }) => {
+                    self.confirm = Some(Confirming::Delete);
+                    Action::Say("delete this entry? y deletes, any other key keeps it".into())
+                }
+                Some(Row::Proposal(_)) => {
+                    self.confirm = Some(Confirming::Reject);
+                    Action::Say("reject this proposal? y rejects, any other key keeps it".into())
+                }
+                Some(Row::File { .. } | Row::Proposals(_)) | None => Action::None,
+            },
+            KeyCode::Char('e') => {
+                let file = self
+                    .current()
+                    .and_then(Row::file)
+                    .unwrap_or(MemoryFile::All);
+                Action::Edit(memory.path(file))
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Does the delete or reject `confirm` was waiting for.
+    fn confirmed(&mut self, confirm: Confirming) -> Action {
+        let (Some(memory), Some(row)) = (self.memory.clone(), self.current().cloned()) else {
+            return Action::None;
+        };
+        let said = match (confirm, row) {
+            (Confirming::Delete, Row::Entry { file, line }) => match memory.delete(file, &line) {
+                Ok(()) => format!("deleted from {}", file.file_name()),
+                Err(e) => format!("not deleted: {e}"),
+            },
+            (Confirming::Reject, Row::Proposal(p)) => match memory.reject(&p.id) {
+                Ok(_) => format!("rejected {}", p.id),
+                Err(e) => format!("not rejected: {e}"),
+            },
+            (Confirming::Delete | Confirming::Reject, _) => {
+                "the selection changed: nothing done".into()
+            }
+        };
+        self.reload();
+        Action::Say(said)
+    }
+
+    /// Draws the tab in `area`.
+    pub fn draw(&self, frame: &mut Frame, area: Rect) {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" Project memory · notes from earlier work, put into every brief ");
+        let Some(memory) = &self.memory else {
+            let text = self.error.clone().unwrap_or_else(|| {
+                "Memory belongs to a project: open its board (kitchn board <project>).".into()
+            });
+            frame.render_widget(
+                Paragraph::new(text)
+                    .dim()
+                    .wrap(Wrap { trim: true })
+                    .block(block),
+                area,
+            );
+            return;
+        };
+        let mut lines: Vec<Line> = Vec::with_capacity(self.rows.len() + 2);
+        if let Some(e) = &self.error {
+            lines.push(Line::from(e.clone()).red());
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            let on = i == self.selected;
+            let mut line = match row {
+                Row::File { file, bytes, over } => {
+                    let mut spans = vec![
+                        Span::from(file.file_name()).bold(),
+                        Span::from(format!("  {bytes} / {} bytes", memory.cap())).dim(),
+                    ];
+                    if *over {
+                        spans.push(Span::from("  over the cap: prune it").red().bold());
+                    }
+                    Line::from(spans)
+                }
+                Row::Entry { line, .. } => Line::from(format!("  {line}")),
+                Row::Proposals(n) => Line::from(format!("Proposals ({n})")).bold().magenta(),
+                Row::Proposal(p) => Line::from(vec![
+                    Span::from(format!("  {} ", p.id)).dim(),
+                    Span::from(format!("{} → {}: ", p.task, p.role.file_name())),
+                    Span::from(p.text.as_str().to_owned()),
+                ]),
+            };
+            if on && row.sel().is_some() {
+                line = line.reversed();
+            }
+            lines.push(line);
+        }
+        // Keep the selection on screen.
+        let room = usize::from(area.height.saturating_sub(2));
+        let skip = self.selected.saturating_add(1).saturating_sub(room);
+        frame.render_widget(
+            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()).block(block),
+            area,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board_keys::Mode;
+
+    const NOW: &str = "2026-12-18T10:15:00Z";
+
+    fn tab(cap: u64) -> (tempfile::TempDir, MemoryTab) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let m = Memory::new(&Home::new(tmp.path()), "kitchen", cap)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        m.append(MemoryFile::All, "- 2026-12-18 (owner): run just check")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        m.propose(
+            "kitchen-i7",
+            "cook",
+            MemoryFile::Cook,
+            kitchn_core::Fact::new("tests need KR_HOME").unwrap_or_else(|e| unreachable!("{e}")),
+            NOW,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        (tmp, MemoryTab::over(m))
+    }
+
+    fn select(t: &mut MemoryTab, sel: MemorySel) {
+        t.selected = 0;
+        while t.current().and_then(Row::sel) != Some(sel) {
+            let before = t.selected;
+            t.step(false);
+            assert_ne!(before, t.selected, "no {sel:?} row");
+        }
+    }
+
+    fn mem(t: &MemoryTab) -> Memory {
+        t.memory.clone().unwrap_or_else(|| unreachable!("open"))
+    }
+
+    #[test]
+    fn rows_list_every_file_its_entries_then_the_proposals() {
+        let (_tmp, t) = tab(4096);
+        let kinds: Vec<String> = t
+            .rows
+            .iter()
+            .map(|r| match r {
+                Row::File { file, over, .. } => format!("{file}{}", if *over { "!" } else { "" }),
+                Row::Entry { line, .. } => line.clone(),
+                Row::Proposals(n) => format!("proposals {n}"),
+                Row::Proposal(p) => p.text.as_str().to_owned(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "all",
+                "- 2026-12-18 (owner): run just check",
+                "cook",
+                "inspector",
+                "expediter",
+                "commis",
+                "gardener",
+                "sous",
+                "proposals 1",
+                "tests need KR_HOME"
+            ]
+        );
+        assert_eq!((t.pending(), t.over_cap()), (1, false));
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_flagged() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        let small = Memory::new(&Home::new(m.dir().join("../../..")), "kitchen", 10)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let t = MemoryTab::over(small);
+        assert!(t.over_cap());
+        assert!(t.rows.contains(&Row::File {
+            file: MemoryFile::All,
+            bytes: 37,
+            over: true
+        }));
+    }
+
+    #[test]
+    fn enter_accepts_the_selected_proposal() {
+        let (_tmp, mut t) = tab(4096);
+        select(&mut t, MemorySel::Proposal);
+        assert!(matches!(
+            t.mode(),
+            Mode::Memory {
+                selected: Some(MemorySel::Proposal),
+                confirming: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            t.key(KeyCode::Enter),
+            Action::Say("kept in cook.md: tests need KR_HOME".into())
+        );
+        assert_eq!(t.pending(), 0);
+        assert!(
+            mem(&t)
+                .read(MemoryFile::Cook)
+                .unwrap_or_default()
+                .contains("(kitchen-i7; accepted by owner): tests need KR_HOME")
+        );
+    }
+
+    #[test]
+    fn enter_on_an_entry_does_nothing() {
+        let (_tmp, mut t) = tab(4096);
+        select(&mut t, MemorySel::Entry);
+        assert_eq!(t.key(KeyCode::Enter), Action::None);
+        assert_eq!(t.pending(), 1);
+    }
+
+    #[test]
+    fn accepting_into_a_full_file_says_why_and_keeps_the_proposal() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        let small = Memory::new(&Home::new(m.dir().join("../../..")), "kitchen", 40)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut t = MemoryTab::over(small);
+        select(&mut t, MemorySel::Proposal);
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says why")
+        };
+        assert!(said.starts_with("not kept: cook.md would be"), "{said}");
+        assert_eq!(t.pending(), 1);
+    }
+
+    #[test]
+    fn d_deletes_an_entry_only_after_y() {
+        let (_tmp, mut t) = tab(4096);
+        select(&mut t, MemorySel::Entry);
+        assert!(matches!(t.key(KeyCode::Char('d')), Action::Say(_)));
+        assert!(matches!(
+            t.mode(),
+            Mode::Memory {
+                confirming: Some(Confirming::Delete),
+                ..
+            }
+        ));
+        // Any other key keeps it.
+        assert_eq!(t.key(KeyCode::Char('n')), Action::Say("kept".into()));
+        assert!(!mem(&t).read(MemoryFile::All).unwrap_or_default().is_empty());
+        t.key(KeyCode::Char('d'));
+        assert_eq!(
+            t.key(KeyCode::Char('y')),
+            Action::Say("deleted from all.md".into())
+        );
+        assert_eq!(mem(&t).read(MemoryFile::All).unwrap_or_default(), "");
+    }
+
+    #[test]
+    fn d_on_a_proposal_rejects_it_after_y() {
+        let (_tmp, mut t) = tab(4096);
+        select(&mut t, MemorySel::Proposal);
+        t.key(KeyCode::Char('d'));
+        assert_eq!(
+            t.key(KeyCode::Char('y')),
+            Action::Say("rejected 20261218-101500".into())
+        );
+        assert_eq!(t.pending(), 0);
+        assert_eq!(mem(&t).read(MemoryFile::Cook).unwrap_or_default(), "");
+    }
+
+    #[test]
+    fn d_on_a_file_heading_asks_nothing() {
+        let (_tmp, mut t) = tab(4096);
+        select(&mut t, MemorySel::File);
+        assert_eq!(t.key(KeyCode::Char('d')), Action::None);
+        assert!(matches!(
+            t.mode(),
+            Mode::Memory {
+                confirming: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn e_opens_the_selected_rows_file() {
+        let (_tmp, mut t) = tab(4096);
+        select(&mut t, MemorySel::Proposal);
+        assert_eq!(
+            t.key(KeyCode::Char('e')),
+            Action::Edit(mem(&t).path(MemoryFile::Cook))
+        );
+        select(&mut t, MemorySel::Entry);
+        assert_eq!(
+            t.key(KeyCode::Char('e')),
+            Action::Edit(mem(&t).path(MemoryFile::All))
+        );
+    }
+
+    #[test]
+    fn selection_skips_the_proposals_heading() {
+        let (_tmp, mut t) = tab(4096);
+        select(&mut t, MemorySel::Proposal);
+        let at = t.selected;
+        t.key(KeyCode::Up);
+        assert!(matches!(
+            t.current(),
+            Some(Row::File {
+                file: MemoryFile::Sous,
+                ..
+            })
+        ));
+        t.key(KeyCode::Down);
+        assert_eq!(t.selected, at);
+        t.key(KeyCode::Down);
+        assert_eq!(t.selected, at, "stays on the last row");
+    }
+
+    #[test]
+    fn without_a_project_the_tab_explains_and_quits() {
+        let mut t = MemoryTab::new(None);
+        assert!(matches!(
+            t.mode(),
+            Mode::Memory {
+                project: false,
+                rows: 0,
+                ..
+            }
+        ));
+        assert!(matches!(t.key(KeyCode::Enter), Action::Say(_)));
+        assert_eq!(t.key(KeyCode::Char('q')), Action::Quit);
+    }
+}

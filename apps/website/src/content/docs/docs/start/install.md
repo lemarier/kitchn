@@ -1,45 +1,47 @@
 ---
 title: Install
-description: Install the kitchn CLI.
+description: What kitchn needs, and how to build and install it.
 ---
 
-## Install script (macOS and Linux)
+kitchn runs on macOS with the Rex terminal app today. There is no prebuilt
+binary or crates.io release yet: build it from source.
 
-Available with the first release ([#18](https://github.com/lemarier/kitchn/issues/18)).
+## What you need
 
-```sh
-curl -fsSL https://getkitchn.com/install.sh | sh
-```
+- macOS with the Rex terminal app installed.
+- [Claude Code](https://claude.com/claude-code) (`claude`), logged in.
+  [Codex](https://github.com/openai/codex) is optional, for inspections.
+- git, rustup and [just](https://just.systems).
+- The CLI for where your code lives, logged in:
 
-The script downloads the prebuilt binary for your platform from the latest
-GitHub release and verifies its SHA-256 checksum before installing it.
+  | Code host | CLI |
+  | --- | --- |
+  | GitHub | `gh` |
+  | GitLab (gitlab.com or self-hosted) | `glab` |
+  | Azure DevOps | `az` with the `azure-devops` extension |
 
-## Cargo
+  A repository without a remote works too, with written tasks only.
 
-Available once the `kitchn` crate is published with the first release.
-
-```sh
-cargo install kitchn --locked
-```
-
-## From source
-
-This works today. kitchn needs the Rust toolchain pinned in the repository's
-`rust-toolchain.toml`; rustup installs it automatically. The install step also needs [just](https://just.systems).
+## Build from source
 
 ```sh
-git clone https://github.com/lemarier/kitchn
-cd kitchn
+git clone https://github.com/lemarier/kitchn && cd kitchn
 just install
 ```
 
-`just install` runs `cargo install` and records the commit you built, which guided `house init` needs to pin its built-in guidance. It records it only from a clean checkout whose commit is on a remote branch; otherwise it prints why and installs without it. That binary still works, but `house init` then needs `--bundle <path>`.
+This builds `kitchn` into `~/.cargo/bin`. Make sure that directory is on your
+`PATH`. rustup installs the toolchain pinned in the repository's
+`rust-toolchain.toml`.
 
-:::note
-The install script and the `kitchn` crate are not published yet
-([#18](https://github.com/lemarier/kitchn/issues/18)). A source build
-installs the `kitchn` binary today.
-:::
+## Link the skill
+
+kitchn's agents and some of its commands use the `kitchn-rex` skill. From the
+kitchn checkout:
+
+```sh
+mkdir -p ~/.claude/skills
+ln -s "$PWD/skills/kitchn-rex" ~/.claude/skills/kitchn-rex
+```
 
 ## Check the install
 
@@ -48,5 +50,5 @@ kitchn --version
 kitchn --help
 ```
 
-Next: [set up your first house](/docs/start/quickstart/). It takes about two
-minutes.
+Next: [the two-minute setup](/docs/start/quickstart/) runs `kitchn setup` and
+boots your first repository.

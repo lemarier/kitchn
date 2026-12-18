@@ -1,41 +1,43 @@
 ---
 title: Project status
-description: What kitchn does today and what is being built.
+description: What kitchn does today and what is being ported.
 ---
 
-kitchn is early. The full automation release is tracked in
-[issue #1](https://github.com/lemarier/kitchn/issues/1).
+kitchn is early and changes quickly. It was rebuilt to run on Rex: the agents
+work in Rex terminal tabs beside you instead of on a separate orchestrator.
+It runs on macOS with Rex today, and you build it from source; there is no
+crates.io release yet.
 
 ## Working today
 
-From the CLI:
+- `kitchn setup` and `kitchn config`: settings in `~/.kitchn-rex/config.json`,
+  a check of the tools, and the Rex palette after you agree.
+- `kitchn boot`: a sous-chef and live board per repository, or one for a
+  folder of repositories run as a workspace.
+- Code hosts: GitHub (`gh`), GitLab (`glab`, gitlab.com or self-hosted), Azure
+  DevOps (`az`), or none, with written tasks only.
+- Cooks: a worktree, branch, brief and tab per task, from an issue or your
+  words.
+- Inspections by the other agent, read only, and fix rounds from inspections,
+  reviews, pull request threads or your note.
+- Questions from cooks to the sous-chef to you, answered on the board or in
+  the sous-chef's tab.
+- The watcher, heartbeat and watchdog: events delivered to the sous-chef,
+  quiet cooks asked for a status, long-running processes reported.
+- Disk upkeep: free space, build output per cook, and cleaning `target/` from
+  idle worktrees.
 
-- House registration, guided or from a reviewed policy ([#98](https://github.com/lemarier/kitchn/issues/98))
-- Verified guidance import and revision pins, with recovery from interrupted updates
-- Repository adoption, with bindings kept in the registry instead of the repository ([#93](https://github.com/lemarier/kitchn/issues/93))
-- `doctor` reports for pins, access, labels, backend capabilities and merge readiness
-- Repository templates with previews, provenance and conflict detection
-- Forge binding: the GitHub account a house writes as, with the token kept in a file you place
-- Interactive sessions through the [`/kitchn` skill](/docs/guides/sessions/): `work`, `pr`, `issue new`, `issue refine` and `hand-back`, sharing durable claims with scheduled runs ([#17](https://github.com/lemarier/kitchn/issues/17)), kept in the house state store `house init` creates ([#173](https://github.com/lemarier/kitchn/issues/173))
-- Dishwasher cleanup previews and digest-bound approvals, including a disk-space trigger
-- Project decomposition previews with dependency and ownership checks
-- The gardener's scheduled precheck
-- Schedule usage budgets: a tick that pauses exhausted schedules and reports them
+[The CLI reference](/docs/reference/cli/) lists every command.
 
-In the library, with tests, but not yet run unattended:
+## Being ported
 
-- Issue pickup, supervised coordination, PR repair and stack pushes
-- The pass: an exact-head review and merge gate
-- Triage and gardener issue hygiene
-- The trust ledger, scoped autonomy grants and the inspector
-- The Orca adapter, forge-event intake and agent selection by role and work type
+Six commands from the earlier version are being ported to Rex now:
 
-## Being built
-
-- Validating the full automation and dogfooding kitchn on its own repositories ([#13](https://github.com/lemarier/kitchn/issues/13))
-- Graduating workflows from supervised to unattended runs on evidence ([#44](https://github.com/lemarier/kitchn/issues/44))
-- Merge trains for ready pull requests ([#107](https://github.com/lemarier/kitchn/issues/107))
-- Posting approved drafts and decompositions from the CLI ([#140](https://github.com/lemarier/kitchn/issues/140))
-- The rename to `kitchn` and the install script ([#18](https://github.com/lemarier/kitchn/issues/18))
+- `expedite`: an independent review of a pull request at its exact head.
+- `verdict`: the review at a pull request's live head.
+- `research`: read-only research on a question.
+- `plan`: a plan turned into issues, after your approval.
+- `issue`: create or draft an issue, after your approval.
+- `dishwash`: release finished tasks' worktrees, only with proof.
 
 [Open issues](https://github.com/lemarier/kitchn/issues) list the rest.

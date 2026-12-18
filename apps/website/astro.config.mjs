@@ -9,7 +9,7 @@ export default defineConfig({
     starlight({
       title: "kitchn",
       description:
-        "Portable agent workflows: named roles, narrow authority, independent review, and evidence you can check.",
+        "Run your coding agents as a brigade in Rex: one cook per task, an independent inspection, and your yes before anything leaves your machine.",
       favicon: "/favicon.svg",
       logo: { src: "./src/assets/mark.svg", alt: "" },
       social: [{ icon: "github", label: "GitHub", href: repository }],
@@ -40,15 +40,15 @@ export default defineConfig({
         },
         {
           label: "Concepts",
-          items: ["docs/concepts/houses", "docs/concepts/roles", "docs/concepts/authority"],
+          items: ["docs/concepts/roles", "docs/concepts/authority"],
         },
         {
           label: "Guides",
-          items: ["docs/guides/sessions", "docs/guides/templates", "docs/guides/pins-and-recovery"],
+          items: ["docs/guides/sous-chef", "docs/guides/board", "docs/guides/code-hosts"],
         },
         {
           label: "Reference",
-          items: ["docs/reference/cli", "docs/reference/http-backend"],
+          items: ["docs/reference/cli", "docs/reference/settings"],
         },
         { label: "Project", items: ["docs/project/status"] },
       ],

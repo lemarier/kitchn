@@ -1,0 +1,126 @@
+---
+title: Working with the sous-chef
+description: Start cooks, follow them, get inspections and fixes, and send finished work out.
+---
+
+`kitchn boot` opens the project's sous-chef: a Claude Code session in its own
+Rex tab, with the board above it. You talk to it in plain words; it runs
+`kitchn` for you and asks before it starts anything or sends anything out.
+
+## Talk to it
+
+Type in its tab: "cook #42", "fix the flaky login test", "what should we do
+next?". On a GitHub repository it can rank open issues with `kitchn next`:
+ready ones first, then those that can stack on an unmerged branch, and why
+the rest wait.
+
+From a shell, `kitchn souschef tell 'text'` types a line into it, and reopens
+it first if it was closed. `kitchn souschef off` closes it and keeps it
+closed; `on` turns it back on; `list` shows every project's sous-chef.
+
+The sous-chef keeps a journal of your decisions, open questions and what
+each worker waits on, so it remembers after a restart.
+
+## Start a cook
+
+A cook is one agent on one task. `kitchn cook` (the sous-chef runs it once you
+say yes) makes:
+
+- a new worktree on a new branch, named with your branch prefix,
+- a brief: the station's role card, kitchn's standards, its authority, and
+  the issue or your written task,
+- an agent in a new Rex tab, started with that brief.
+
+The agent is the cook station's from your [settings](/docs/reference/settings/)
+(Claude Code unless you set Codex); `--agent` and `--model` override it for one
+cook. `--base` starts the branch from somewhere other than the default branch.
+
+The cook edits and commits only in its own worktree. It never pushes, opens
+pull requests, changes issues or merges. At each milestone it runs
+`kitchn ping`, which you and the sous-chef read in its activity feed instead of
+its terminal.
+
+## Follow it
+
+- The board lists each task and its stage. Enter opens its details; `o` jumps
+  to its tab. See [The board](/docs/guides/board/).
+- `kitchn peek <task>` shows a task's latest activity and screen without
+  opening its tab.
+- `kitchn status` lists open tasks; `kitchn wait` waits until they stop
+  working.
+- `kitchn procs` shows what each task launched, with run time, CPU and memory.
+  A process past `processAlertMinutes` is reported to the sous-chef once;
+  nothing is stopped automatically. `kitchn stop <task> <pid>` stops one.
+
+The heartbeat asks a quiet cook for a status, and tells the sous-chef when it
+stays quiet.
+
+## Questions
+
+A cook never asks in its own terminal, because nobody watches it. It runs
+`kitchn ask` with the question and short options, then stops. The question goes
+to the sous-chef. If the sous-chef's authority and journal cover it, it answers
+with `kitchn answer`. Otherwise the question lands on the board's Questions tab
+for you, and your answer is typed into the cook's tab.
+
+Orders go the other way with `kitchn tell <task> 'text'`: typed into the
+worker's tab, signed, and recorded in its feed.
+
+## Inspection
+
+When a cook believes it is done, it writes a draft report and runs
+`kitchn inspect` on itself. The other agent (Codex for a Claude cook, Claude for
+a Codex cook) reviews its commits read only, in a pane under the cook's tab,
+and tries to break the work. Its verdict is `sound`, `revise` or `blocked`, with
+findings it can show.
+
+The cook checks each finding against the code, fixes the real ones and
+declines the others with a reason. It inspects at most twice, then writes its
+final report:
+
+```text
+Outcome: draft | done | partial | blocked
+Head: <the commit after its last change>
+Acceptance: <each criterion: met / not met, with evidence>
+Checks: <commands run and their results>
+Inspection: <per round: the verdict, then each finding fixed or declined>
+Limitations: <what is unverified or left out>
+```
+
+The sous-chef reads that report and the diff, and starts an inspection itself
+if the cook skipped one.
+
+## Fix rounds
+
+`kitchn fix <task>` starts a fresh agent on the cook's branch with the original
+brief, the previous report and the findings: the latest inspection by
+default, plus pull request review threads with `--pr-threads`, or your words
+with `--note`. The old tab closes. It is refused while the cook is still
+working, and after two rounds unless you pass `--again`.
+
+`kitchn reopen <task>` brings a closed cook's conversation back in a new tab
+instead.
+
+## Send it out
+
+When the work is ready, the sous-chef asks you on the board, one action per
+question: push the branch, then open the pull request. For a push or a pull
+request, the board shows the commits and files that would go out. A yes covers
+that action only.
+
+Before asking to push, the sous-chef checks that the commits are Conventional
+Commits and has the cook reword unpushed ones that are not. If you open a pull
+request by hand, `kitchn attach <task> <pr>` ties it to the cook so the
+heartbeat follows it.
+
+## Finish and tidy up
+
+`kitchn done <task> 'why'` marks a cook finished by hand when its work is
+settled but it sits idle. `kitchn tidy` closes finished panes: inspections with
+a saved result, and cooks that finished, went quiet and asked nothing. The
+watcher runs it for you; by hand it previews unless you pass `--confirm`.
+
+Worktrees stay until you decide. New cooks start protected
+(`kitchn protect`), and `kitchn clean` only removes build output from
+worktrees whose worker is not running. `kitchn disk` shows free space and each
+open cook's build output.

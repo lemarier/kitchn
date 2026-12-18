@@ -1,8 +1,6 @@
 ---
 import { type Block, steps } from "../data/quickstart";
 
-const repository = "https://github.com/lemarier/kitchn";
-
 /** Splits `code` spans out of a sentence so they render as <code>. */
 const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 === 1, part }));
 
@@ -62,22 +60,6 @@ const commandsOf = (block: Block) =>
               </div>
             )}
             {b.kind === "file" && <pre>{b.body}</pre>}
-            {b.kind === "form" && (
-              <>
-                {"src" in b.screenshot ? (
-                  <img src={b.screenshot.src} alt={b.screenshot.alt} loading="lazy" />
-                ) : (
-                  <dl>
-                    {b.fields.map((f) => (
-                      <div>
-                        <dt>{f.name}</dt>
-                        <dd>{f.value}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                )}
-              </>
-            )}
           </figure>
         ))}
 
@@ -89,19 +71,6 @@ const commandsOf = (block: Block) =>
             ))}
           </ul>
         </div>
-
-        {s.tracking && (
-          <p class="qs-track">
-            Not released yet:{" "}
-            {s.tracking.map((t, j) => (
-              <>
-                {j > 0 && ", "}
-                <a href={`${repository}/issues/${t.issue}`}>#{t.issue}</a>: {spans(t.what).map((p) => (p.code ? <code>{p.part}</code> : p.part))}
-              </>
-            ))}
-            .
-          </p>
-        )}
       </section>
     ))
   }
@@ -304,35 +273,6 @@ const commandsOf = (block: Block) =>
     color: #fff;
   }
 
-  /* Orca dialog fields, as text rather than an imitation of its UI. */
-  .qs-form dl {
-    margin: 0;
-    padding: 0.4rem 1rem 0.8rem;
-    font: 400 0.875rem/1.4 var(--mono);
-  }
-  .qs-form dl div {
-    display: flex;
-    gap: 1rem;
-    padding: 0.45rem 0;
-    border-bottom: 1px dashed #2a343a;
-  }
-  .qs-form dl div:last-child {
-    border-bottom: 0;
-  }
-  .qs-form dt {
-    min-width: 7rem;
-    color: #9eabb3;
-  }
-  .qs-form dd {
-    margin: 0;
-    color: #fff;
-  }
-  .qs-form img {
-    display: block;
-    width: 100%;
-    height: auto;
-  }
-
   /* "It worked when": a printed ticket with a torn bottom edge. */
   .qs-ticket {
     margin-top: 1.5rem;
@@ -376,18 +316,6 @@ const commandsOf = (block: Block) =>
     overflow-wrap: anywhere;
   }
 
-  .qs-track {
-    margin: 1rem 0 0;
-    font-size: 0.875rem;
-    color: var(--sl-color-gray-3);
-  }
-  .qs-track code {
-    font: 400 0.9em var(--mono);
-  }
-  .qs-track a {
-    color: var(--sl-color-accent);
-  }
-
   @media (max-width: 50rem) {
     .qs-rail {
       grid-template-columns: 1fr;
@@ -405,9 +333,6 @@ const commandsOf = (block: Block) =>
     }
     .qs-rail-n {
       font-size: 1.3rem;
-    }
-    .qs-form dt {
-      min-width: 6rem;
     }
   }
 </style>

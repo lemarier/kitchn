@@ -10,12 +10,42 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Home, RexCli, Role, TaskId, TaskState, output_path, state_of};
+use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskState, output_path, state_of};
 
 use crate::status;
 use crate::util::{Exit, human_kb, now_utc, say};
 
 const POLL: Duration = Duration::from_secs(5);
+
+/// What one look at the waited-on tasks found.
+#[derive(Debug, PartialEq, Eq)]
+enum Poll {
+    /// A task waits on someone (its id and what for).
+    Blocked(TaskId, String),
+    /// A task is still starting or working.
+    Working,
+    /// None works; `failed` when one failed.
+    Settled { failed: bool },
+}
+
+/// Reads each task's state from its record as saved now: a launcher may have
+/// saved its pane, or marked its launch failed, since the wait began.
+fn poll(home: &Home, rex: &impl Rex, ids: &[TaskId]) -> Result<Poll> {
+    let (mut working, mut failed) = (false, false);
+    for id in ids {
+        match state_of(home, &home.load(id)?, rex)? {
+            TaskState::Blocked(kind) => return Ok(Poll::Blocked(id.clone(), kind)),
+            TaskState::Failed => failed = true,
+            TaskState::Working | TaskState::Starting => working = true,
+            TaskState::Done => {}
+        }
+    }
+    Ok(if working {
+        Poll::Working
+    } else {
+        Poll::Settled { failed }
+    })
+}
 
 /// Waits until no listed task is working. Exit codes as `kr wait`: 10 when one
 /// is blocked, 11 when one failed, 124 on `--for` timeout.
@@ -28,23 +58,19 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
         return Ok(());
     }
     let names: Vec<String> = tasks.iter().map(|m| m.id.to_string()).collect();
+    let ids: Vec<TaskId> = tasks.into_iter().map(|m| m.id).collect();
     let started = Instant::now();
     loop {
-        let (mut working, mut failed) = (false, false);
-        for m in &tasks {
-            match state_of(&home, m, &rex)? {
-                TaskState::Blocked(kind) => {
-                    eprintln!("{} is blocked:{kind}", m.id);
-                    return Err(Exit(10).into());
-                }
-                TaskState::Failed => failed = true,
-                TaskState::Working | TaskState::Starting => working = true,
-                TaskState::Done => {}
+        match poll(&home, &rex, &ids)? {
+            Poll::Blocked(id, kind) => {
+                eprintln!("{id} is blocked:{kind}");
+                return Err(Exit(10).into());
             }
-        }
-        if !working {
-            status::run(false, &names)?;
-            return if failed { Err(Exit(11).into()) } else { Ok(()) };
+            Poll::Settled { failed } => {
+                status::run(false, &names)?;
+                return if failed { Err(Exit(11).into()) } else { Ok(()) };
+            }
+            Poll::Working => {}
         }
         if limit.is_some_and(|l| started.elapsed().as_secs() >= l) {
             status::run(false, &names)?;
@@ -329,6 +355,56 @@ fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_rereads_a_record_the_launcher_saves_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        // A Rex that knows no pane: a saved block reads as gone.
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let id = TaskId::new("app-research-x").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut m = kitchn_core::TaskMeta {
+            id: id.clone(),
+            role: Role::Commis,
+            repo: "o/app".into(),
+            root: "/r".into(),
+            worktree: None,
+            agent: kitchn_core::Agent::Claude,
+            window: None,
+            block: None,
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: BTreeMap::new(),
+        };
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        let ids = [id];
+        // Saved before its pane opens: still starting.
+        assert_eq!(poll(&home, &rex, &ids).ok(), Some(Poll::Working));
+        // Its launch gives up: the next poll sees it, without a new wait.
+        m.extra.insert(
+            kitchn_core::LAUNCH_FAILED.into(),
+            serde_json::Value::Bool(true),
+        );
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            poll(&home, &rex, &ids).ok(),
+            Some(Poll::Settled { failed: true })
+        );
+    }
+
+    #[test]
+    fn wait_refuses_a_record_that_is_gone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let ids = [TaskId::new("app-gone").unwrap_or_else(|e| unreachable!("{e}"))];
+        assert!(poll(&home, &rex, &ids).is_err());
+    }
 
     #[test]
     fn verdict_reads_the_first_word() {

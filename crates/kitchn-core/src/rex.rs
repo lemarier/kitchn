@@ -420,6 +420,24 @@ impl RexCli {
         before: &BTreeSet<String>,
         title: &str,
     ) -> Result<Option<Pane>> {
+        let Some(titled) = self.titled_panes(session, title)? else {
+            return Ok(None);
+        };
+        let mut new = titled
+            .into_iter()
+            .filter(|p| !before.contains(p.block.as_str()));
+        let (Some(only), None) = (new.next(), new.next()) else {
+            return Ok(None);
+        };
+        Ok(Some(only))
+    }
+
+    /// The panes in `session` that carry `title`, as their own label (a
+    /// split) or their tab's (a tab); `None` when Rex cannot list them.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run.
+    pub fn titled_panes(&self, session: &str, title: &str) -> Result<Option<Vec<Pane>>> {
         let blocks = self.run(&["block", "ls", "-s", session, "--json", "--short=false"])?;
         let windows = self.run(&["window", "ls", "-s", session, "--json", "--short=false"])?;
         let (Some(blocks), Some(windows)) = (blocks, windows) else {
@@ -437,17 +455,19 @@ impl RexCli {
             .filter(|w| w.label == title)
             .map(|w| w.window_id.as_str())
             .collect();
-        let mut new = blocks.blocks.into_iter().filter(|b| {
-            !before.contains(&b.block_id)
-                && (b.label == title || titled.contains(b.window_id.as_str()))
-        });
-        let (Some(only), None) = (new.next(), new.next()) else {
-            return Ok(None);
-        };
-        Ok(BlockId::new(&only.block_id).ok().map(|block| Pane {
-            window: only.window_id,
-            block,
-        }))
+        Ok(Some(
+            blocks
+                .blocks
+                .into_iter()
+                .filter(|b| b.label == title || titled.contains(b.window_id.as_str()))
+                .filter_map(|b| {
+                    BlockId::new(&b.block_id).ok().map(|block| Pane {
+                        window: b.window_id,
+                        block,
+                    })
+                })
+                .collect(),
+        ))
     }
 }
 

@@ -17,8 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, BlockId, Briefs, Card, Home, Launch, Place, Reader, RexCli, SousBrief, SplitDirection,
-    TaskId, install_standards, role_card, standards_for,
+    Agent, BlockId, Briefs, Card, Home, Launch, Pane, Place, Reader, RexCli, SousBrief,
+    SplitDirection, TaskId, install_standards, role_card, standards_for,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,9 @@ pub enum Ensured {
     BoardAdded,
     /// Another kitchn holds it; keep-alive left it to that one.
     Busy,
+    /// A start that did not finish left no pane yet: keep-alive waits for
+    /// it ([`START_GRACE_SECS`]) rather than open a second one.
+    Waiting,
     /// It started too often: not reopened, the owner was asked.
     Capped,
     /// Reopened on its own session.
@@ -558,6 +561,18 @@ pub fn ensure_by(
         return Ok(ensured);
     }
     let now = unix_now();
+    match pending_start(&rex, &meta, trigger, now)? {
+        Pending::None => {}
+        Pending::Wait => return Ok(Ensured::Waiting),
+        Pending::Adopt(pane) => {
+            meta.window = Some(pane.window);
+            meta.block = Some(pane.block);
+            sous.save(&meta)?;
+            let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
+            crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
+            return Ok(ensured);
+        }
+    }
     if !admit(&home, &sous, now, force, trigger)? {
         return Ok(Ensured::Capped);
     }
@@ -574,6 +589,63 @@ pub fn ensure_by(
     .run(meta, first.as_deref(), now)?;
     crate::memory::mark_told(&home, &name, &untold)?;
     Ok(ensured)
+}
+
+/// How long keep-alive leaves a start that recorded no pane to finish:
+/// Rex may still be opening it.
+pub const START_GRACE_SECS: u64 = 120;
+
+/// The label of a sous-chef's tab.
+fn tab_label(name: &str) -> String {
+    format!("sous-chef · {name}")
+}
+
+/// What to do about a start that did not finish (`starting` set, no pane
+/// recorded): its pane may be open all the same.
+#[derive(Debug, PartialEq, Eq)]
+enum Pending {
+    /// No such start: open one.
+    None,
+    /// Younger than [`START_GRACE_SECS`], on keep-alive's own initiative:
+    /// leave it to finish.
+    Wait,
+    /// The one pane labelled as this sous-chef in its session: adopt it.
+    Adopt(Pane),
+}
+
+/// Reads a start that did not finish before opening another: on keep-alive
+/// it waits [`START_GRACE_SECS`], then (or at once for the owner) adopts the
+/// one pane labelled as this sous-chef in the project's session. Several
+/// such panes, or a session Rex cannot list, are an error rather than a
+/// second sous-chef.
+fn pending_start(rex: &RexCli, meta: &SousMeta, trigger: Trigger, now: u64) -> Result<Pending> {
+    let Some(since) = meta.starting.as_deref().filter(|_| meta.block.is_none()) else {
+        return Ok(Pending::None);
+    };
+    // An unreadable time counts as old: it is no reason to wait forever.
+    let young = kitchn_core::unix_from_utc(since)
+        .is_some_and(|at| now.saturating_sub(at) < START_GRACE_SECS);
+    let auto = matches!(trigger, Trigger::Auto(_));
+    if young && auto {
+        return Ok(Pending::Wait);
+    }
+    let session = match repo_place(rex, &meta.name)? {
+        Place::Tab { session } => session,
+        // No session for the project: no pane of it can be open.
+        Place::NewSession { .. } | Place::Split { .. } => return Ok(Pending::None),
+    };
+    let label = tab_label(&meta.name);
+    let panes = rex
+        .titled_panes(&session, &label)?
+        .with_context(|| format!("rex could not list the panes of session {session}"))?;
+    match <[Pane; 1]>::try_from(panes) {
+        Ok([pane]) => Ok(Pending::Adopt(pane)),
+        Err(panes) if panes.is_empty() => Ok(Pending::None),
+        Err(panes) => bail!(
+            "{} panes are labelled \"{label}\": close the extra ones, then kitchn souschef",
+            panes.len()
+        ),
+    }
 }
 
 /// One start of a sous-chef whose pane is gone, under its lock.
@@ -607,7 +679,7 @@ impl Start<'_> {
             )
             .context("starting the journal")?;
         }
-        let label = format!("sous-chef · {name}");
+        let label = tab_label(&name);
         let (agent, model) = kitchn_core::Config::load(home)?
             .for_project(&name)
             .station(kitchn_core::Post::SousChef);
@@ -848,7 +920,9 @@ pub fn tell(dir: &Path, text: &str) -> Result<()> {
         Ensured::Capped => {
             bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
         }
-        Ensured::Busy => bail!("another kitchn is starting the {name} sous-chef"),
+        Ensured::Busy | Ensured::Waiting => {
+            bail!("another kitchn is starting the {name} sous-chef")
+        }
     }
 }
 
@@ -1366,6 +1440,144 @@ mod tests {
         fs::create_dir_all(dir.join("u2.jsonl")).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(!session_in(tmp.path(), "u2"), "not a file");
         assert!(!session_in(&tmp.path().join("missing"), "u1"));
+    }
+
+    /// A record of a start that wrote no pane, `age` seconds before `NOW`.
+    fn unfinished(age: u64) -> SousMeta {
+        SousMeta {
+            name: "eu".into(),
+            starting: Some(kitchn_core::utc_from_unix(NOW - age)),
+            ..SousMeta::default()
+        }
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// A Rex whose session `eu` holds panes in tabs labelled `labels`.
+    fn session_with(dir: &Path, labels: &[&str]) -> RexCli {
+        let blocks: Vec<String> = (0..labels.len())
+            .map(|n| format!(r#"{{"block_id":"block:{n}","label":"","window_id":"window:{n}"}}"#))
+            .collect();
+        let windows: Vec<String> = labels
+            .iter()
+            .enumerate()
+            .map(|(n, l)| format!(r#"{{"window_id":"window:{n}","label":"{l}"}}"#))
+            .collect();
+        crate::test_rex::script(
+            dir,
+            &format!(
+                "  'session ls'*) echo '{{\"sessions\":[{{\"label\":\"eu\",\"session_id\":\"s1\"}}]}}'; exit 0 ;;\n  'block ls'*) echo '{{\"blocks\":[{}]}}'; exit 0 ;;\n  'window ls'*) echo '{{\"windows\":[{}]}}'; exit 0 ;;",
+                blocks.join(","),
+                windows.join(",")
+            ),
+        )
+    }
+
+    fn pending(rex: &RexCli, meta: &SousMeta, trigger: Trigger) -> Result<Pending> {
+        pending_start(rex, meta, trigger, NOW)
+    }
+
+    #[test]
+    fn keep_alive_waits_for_a_young_start_without_a_pane() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = session_with(tmp.path(), &["sous-chef · eu"]);
+        let sweep = Trigger::Auto(Cause::Sweep);
+        assert_eq!(
+            pending(&rex, &unfinished(30), sweep).ok(),
+            Some(Pending::Wait)
+        );
+        assert_eq!(
+            pending(
+                &rex,
+                &unfinished(START_GRACE_SECS - 1),
+                Trigger::Auto(Cause::RexEvent)
+            )
+            .ok(),
+            Some(Pending::Wait)
+        );
+        assert_eq!(
+            crate::test_rex::calls(tmp.path()),
+            "",
+            "no rex call while it waits"
+        );
+        // The owner does not wait: the pane is looked for at once.
+        let adopted = pending(&rex, &unfinished(30), Trigger::Owner).ok();
+        assert!(matches!(adopted, Some(Pending::Adopt(p)) if p.block.as_str() == "block:0"));
+    }
+
+    #[test]
+    fn past_the_grace_the_labelled_pane_is_adopted_before_opening_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = session_with(tmp.path(), &["cook: x", "sous-chef · eu"]);
+        let found = pending(
+            &rex,
+            &unfinished(START_GRACE_SECS),
+            Trigger::Auto(Cause::Sweep),
+        );
+        assert!(
+            matches!(&found, Ok(Pending::Adopt(p)) if p.block.as_str() == "block:1" && p.window == "window:1"),
+            "{found:?}"
+        );
+        // An unreadable start time counts as old.
+        let odd = SousMeta {
+            starting: Some("t".into()),
+            ..unfinished(0)
+        };
+        assert!(matches!(
+            pending(&rex, &odd, Trigger::Auto(Cause::Sweep)),
+            Ok(Pending::Adopt(_))
+        ));
+    }
+
+    #[test]
+    fn with_no_labelled_pane_or_no_unfinished_start_one_opens() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = session_with(tmp.path(), &["cook: x", "sous-chef · other"]);
+        let sweep = Trigger::Auto(Cause::Sweep);
+        assert_eq!(
+            pending(&rex, &unfinished(600), sweep).ok(),
+            Some(Pending::None)
+        );
+        // A recorded pane that is gone, or no start under way: no search.
+        let gone = SousMeta {
+            block: BlockId::new("block:9").ok(),
+            ..unfinished(600)
+        };
+        let calls = crate::test_rex::calls(tmp.path()).lines().count();
+        assert_eq!(pending(&rex, &gone, sweep).ok(), Some(Pending::None));
+        let settled = SousMeta {
+            starting: None,
+            ..unfinished(600)
+        };
+        assert_eq!(pending(&rex, &settled, sweep).ok(), Some(Pending::None));
+        assert_eq!(crate::test_rex::calls(tmp.path()).lines().count(), calls);
+        // No session for the project: nothing of it can be open.
+        let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let none = crate::test_rex::script(
+            empty.path(),
+            "  'session ls'*) echo '{\"sessions\":[]}'; exit 0 ;;",
+        );
+        assert_eq!(
+            pending(&none, &unfinished(600), sweep).ok(),
+            Some(Pending::None)
+        );
+    }
+
+    #[test]
+    fn several_labelled_panes_or_an_unlistable_session_open_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = session_with(tmp.path(), &["sous-chef · eu", "sous-chef · eu"]);
+        let sweep = Trigger::Auto(Cause::Sweep);
+        let two = pending(&rex, &unfinished(600), sweep)
+            .err()
+            .map(|e| e.to_string());
+        assert!(two.is_some_and(|e| e.starts_with("2 panes are labelled")));
+        let down = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let unlisted = crate::test_rex::script(
+            down.path(),
+            "  'session ls'*) echo '{\"sessions\":[{\"label\":\"eu\",\"session_id\":\"s1\"}]}'; exit 0 ;;",
+        );
+        assert!(pending(&unlisted, &unfinished(600), sweep).is_err());
     }
 
     #[test]

@@ -507,7 +507,9 @@ pub fn started_note(trigger: Trigger, ensured: Ensured) -> Option<String> {
         Ensured::Fresh => "started fresh with its brief",
         Ensured::FreshNoSession => "started fresh with its brief: its session could not be resumed",
         Ensured::BoardAdded => "its board was re-added",
-        Ensured::Off | Ensured::Open | Ensured::Busy | Ensured::Capped => return None,
+        Ensured::Off | Ensured::Open | Ensured::Busy | Ensured::Waiting | Ensured::Capped => {
+            return None;
+        }
     };
     Some(format!("{how} (by {trigger})"))
 }

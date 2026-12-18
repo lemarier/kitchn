@@ -287,8 +287,9 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
             let about = only.map_or_else(String::new, |n| format!(" (Q{n})"));
             rex.send_line(&block, &format!("Answer from {who}{about}: {text}"))?;
         }
-        let answered = kitchn_core::answer_open_questions(
+        let answered = crate::keepalive::answer_others(
             &home,
+            &sous.name,
             &TaskId::new(id)?,
             only,
             &text,

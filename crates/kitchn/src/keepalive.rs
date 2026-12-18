@@ -385,6 +385,42 @@ pub fn notice_answered(home: &Home, name: &str, only: Option<u32>) -> Option<u32
     (open == 1).then_some(n)
 }
 
+/// Answers the sous-chef `name`'s questions under `id` with an answer that
+/// is not the keeps-closing notice's: question `only`, or with no number
+/// every open one but the notice, which stays open for its own numbered
+/// answer (answering it here would apply no decision). `None` when
+/// nothing matching was open.
+///
+/// # Errors
+/// When the questions cannot be written.
+pub fn answer_others(
+    home: &Home,
+    name: &str,
+    id: &TaskId,
+    only: Option<u32>,
+    text: &str,
+    by: &str,
+    now: &str,
+) -> Result<Option<Vec<u32>>> {
+    let Some(notice) = open_notice(home, name).filter(|_| only.is_none()) else {
+        return Ok(kitchn_core::answer_open_questions(
+            home, id, only, text, by, now,
+        )?);
+    };
+    let others: Vec<u32> = kitchn_core::questions(home, id)
+        .iter()
+        .filter(|q| q.is_open() && q.n != notice)
+        .map(|q| q.n)
+        .collect();
+    let mut answered = Vec::with_capacity(others.len());
+    for n in others {
+        if let Some(done) = kitchn_core::answer_open_questions(home, id, Some(n), text, by, now)? {
+            answered.extend(done);
+        }
+    }
+    Ok((!answered.is_empty()).then_some(answered))
+}
+
 /// Asks the owner, once while it stays open, what to do with a sous-chef
 /// that keeps closing. `None` when one is already open.
 pub fn raise_notice(home: &Home, name: &str) -> Result<Option<u32>> {
@@ -691,6 +727,33 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(notice_answered(&home, "eu", None), None, "ambiguous");
         assert_eq!(notice_answered(&home, "eu", Some(n)), Some(n));
+    }
+
+    #[test]
+    fn an_unnumbered_answer_with_others_open_leaves_the_notice_open() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let id = task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
+        let n = raise_notice(&home, "eu")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!("raised"));
+        let other = kitchn_core::record_question(&home, &id, Asking::text("which issue?"), "t")
+            .map_or_else(|e| unreachable!("{e}"), |q| q.n);
+        let answered = answer_others(&home, "eu", &id, None, "i12", "owner", "t2")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(answered, Some(vec![other]));
+        assert_eq!(open_notice(&home, "eu"), Some(n), "the notice still waits");
+        // Nothing else open: an unnumbered answer answers nothing here.
+        let again = answer_others(&home, "eu", &id, None, "x", "owner", "t3")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(again, None);
+        assert_eq!(open_notice(&home, "eu"), Some(n));
+        // A numbered answer to another question still answers it.
+        let third = kitchn_core::record_question(&home, &id, Asking::text("merge?"), "t")
+            .map_or_else(|e| unreachable!("{e}"), |q| q.n);
+        let numbered = answer_others(&home, "eu", &id, Some(third), "yes", "owner", "t4")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(numbered, Some(vec![third]));
     }
 
     #[test]

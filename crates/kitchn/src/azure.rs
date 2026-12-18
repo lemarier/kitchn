@@ -364,6 +364,7 @@ fn created(v: &serde_json::Value, project_url: &str) -> Result<(u64, String)> {
     let id = v
         .get("id")
         .and_then(serde_json::Value::as_u64)
+        .filter(|id| *id > 0)
         .context("az's answer names no work item")?;
     Ok((id, format!("{project_url}/_workitems/edit/{id}")))
 }
@@ -848,6 +849,20 @@ mod tests {
             ))
         );
         assert!(created(&json!({"message": "denied"}), "u").is_err());
+    }
+
+    #[test]
+    fn a_work_item_id_of_zero_is_not_a_created_item() {
+        assert!(created(&json!({"id": 0}), "u").is_err());
+        let err = create_outcome(Ok(json!({"id": 0})), "u")
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(err.contains("check Azure DevOps before retrying"), "{err}");
+        assert_eq!(
+            create_outcome(Ok(json!({"id": 3})), "u").ok(),
+            Some((3, "u/_workitems/edit/3".to_owned()))
+        );
     }
 
     #[test]

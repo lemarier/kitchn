@@ -587,25 +587,29 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         base,
         stack,
     };
-    let mut meta = reserve(&home, &rex, &plan)?;
-    let pane = match start(&home, &rex, &plan, &meta, &issue, model.as_deref()) {
+    let reserved = reserve(&home, &rex, &plan)?;
+    // The reserved record may have changed meanwhile (a release, a
+    // protection): only the launch's own fields are written.
+    let pane = match start(&home, &rex, &plan, &reserved, &issue, model.as_deref()) {
         Ok(pane) => pane,
         // Its pane may run: the record stays starting.
         Err(e) if crate::launch::open_unconfirmed(&e) => {
-            return Err(crate::launch::left_starting(&e, &meta.id));
+            return Err(crate::launch::left_starting(&e, &reserved.id));
         }
         Err(e) => {
-            meta.extra.insert(
-                kitchn_core::LAUNCH_FAILED.into(),
-                serde_json::Value::Bool(true),
-            );
-            crate::launch::save_launched_locked(&home, &meta)?;
+            home.update(&reserved.id, |m| {
+                m.extra.insert(
+                    kitchn_core::LAUNCH_FAILED.into(),
+                    serde_json::Value::Bool(true),
+                );
+            })?;
             return Err(e);
         }
     };
-    meta.window = Some(pane.window);
-    meta.block = Some(pane.block.clone());
-    crate::launch::save_launched_locked(&home, &meta)?;
+    let (meta, ()) = home.update(&reserved.id, |m| {
+        m.window = Some(pane.window);
+        m.block = Some(pane.block.clone());
+    })?;
     crate::activity::note(
         &home,
         &meta,

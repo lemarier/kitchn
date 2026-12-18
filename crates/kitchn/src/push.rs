@@ -283,6 +283,10 @@ mod tests {
                 "user.email=t@t",
                 "-c",
                 "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
             ])
             .args(args)
             .output()

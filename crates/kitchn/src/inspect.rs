@@ -376,7 +376,20 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) -> String {
         crate::repo::run(
             "git",
-            &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat(),
+            &[
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ],
+                args,
+            ]
+            .concat(),
             Some(dir),
         )
         .unwrap_or_else(|e| unreachable!("{e}"))

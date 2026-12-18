@@ -166,6 +166,8 @@ mod tests {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
+                "tag.gpgsign=false",
+                "-c",
                 "protocol.file.allow=always",
             ])
             .args(args)

@@ -190,6 +190,15 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Hold a cook's finished inspections for the sous-chef instead of
+    /// typing them into its tab; --off delivers the ones waiting.
+    Hold {
+        /// Lift the hold and deliver what waits.
+        #[arg(long)]
+        off: bool,
+        /// The cook.
+        task: String,
+    },
     /// Keep tasks' worktrees from dishwash and clean until you decide on them
     /// (new cooks start protected).
     Protect {
@@ -633,6 +642,7 @@ fn run(cli: Cli) -> Result<()> {
             text,
         } => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(&by, relayed)?),
         Command::Protect { off, ids } => ops::protect(off, &ids),
+        Command::Hold { off, task } => ops::hold(off, &task),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
         Command::Inspect {

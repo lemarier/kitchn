@@ -102,7 +102,7 @@ pub fn asks_question(tail: &str) -> bool {
 pub type WorkProbe<'a> = &'a dyn Fn(&TaskMeta) -> Result<Vec<crate::procs::Proc>>;
 
 /// The cook's inspections, in order, as recorded now.
-fn inspections_of(home: &Home, id: &kitchn_core::TaskId) -> Vec<TaskMeta> {
+pub(crate) fn inspections_of(home: &Home, id: &kitchn_core::TaskId) -> Vec<TaskMeta> {
     (1..=999)
         .map_while(|n| {
             let t = kitchn_core::TaskId::new(&format!("{id}-inspect-{n}")).ok()?;

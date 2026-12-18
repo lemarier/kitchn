@@ -22,6 +22,44 @@ pub struct InspectArgs<'a> {
     pub model: Option<String>,
 }
 
+/// Inspections a cook may start itself in one round: its brief allows two.
+const SELF_INSPECTIONS: usize = 2;
+
+/// Why a cook may not inspect itself now, if it may not: after
+/// `kitchn fix --again`, or once it started [`SELF_INSPECTIONS`] this round.
+/// The sous-chef starts the next one; anyone but the cook is never refused.
+fn self_inspection_refused(home: &Home, subject: &TaskMeta, requester: &str) -> Option<String> {
+    if subject.role != Role::Cook || requester != subject.id.as_str() {
+        return None;
+    }
+    let id = &subject.id;
+    if crate::fix::inspects_by_hand(subject) {
+        return Some(format!(
+            "{id} is past its round limit (kitchn fix --again): the sous-chef starts its inspections. Write your report and stop."
+        ));
+    }
+    let since = subject
+        .extra_str(crate::fix::ROUND_STARTED_AT)
+        .or_else(|| subject.created_at.clone())
+        .and_then(|at| crate::util::unix_from_utc(&at));
+    let this_round = crate::tidy::inspections_of(home, id)
+        .iter()
+        .filter(|i| i.extra_str("requested_by").as_deref() == Some(id.as_str()))
+        .filter(|i| {
+            let at = i.created_at.as_deref().and_then(crate::util::unix_from_utc);
+            match (since, at) {
+                (Some(since), Some(at)) => at >= since,
+                _ => true,
+            }
+        })
+        .count();
+    (this_round >= SELF_INSPECTIONS).then(|| {
+        format!(
+            "{id} already ran {this_round} inspections this round: the sous-chef starts the next one. List what is still open in your report and stop."
+        )
+    })
+}
+
 /// The first free `<subject>-inspect-<n>` (at most 999 inspections).
 fn next_id(home: &Home, subject: &TaskId) -> Result<TaskId> {
     for n in 1..=999 {
@@ -170,6 +208,10 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     crate::account::use_root(&home, &subject.root)?;
     let artifact_path = output_path(&home, &subject);
     let artifact = inspectable(&subject, &artifact_path)?;
+    let requester = std::env::var("KR_TASK").unwrap_or_default();
+    if let Some(why) = self_inspection_refused(&home, &subject, &requester) {
+        bail!(why);
+    }
     let (station_agent, station_model) =
         crate::launch::station(&home, &subject.root, kitchn_core::Post::Inspector)?;
     let agent = args
@@ -193,10 +235,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     let mut extra = BTreeMap::new();
-    extra.insert(
-        "requested_by".into(),
-        std::env::var("KR_TASK").unwrap_or_default().into(),
-    );
+    extra.insert("requested_by".into(), requester.into());
     let mut meta = TaskMeta {
         id: id.clone(),
         role: Role::Inspector,
@@ -345,6 +384,66 @@ mod tests {
         assert_eq!((h.as_str(), named.as_str()), (head.as_str(), ""));
         // A branch that is not there is refused, not inspected at HEAD.
         assert!(cook_heads(wt, Some("gone"), &report).is_err());
+    }
+
+    /// A cook `r-c1`, and `n` inspections it started itself at `at`.
+    fn cook_with_inspections(home: &Home, n: usize, at: &str) -> TaskMeta {
+        let mut cook = commis(home, "r-c1");
+        cook.role = Role::Cook;
+        cook.created_at = Some("2026-12-18T00:00:00Z".into());
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        for k in 1..=n {
+            let mut insp = commis(home, &format!("r-c1-inspect-{k}"));
+            insp.role = Role::Inspector;
+            insp.created_at = Some(at.into());
+            insp.extra.insert("requested_by".into(), "r-c1".into());
+            home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        cook
+    }
+
+    #[test]
+    fn a_cook_inspects_itself_twice_a_round_then_the_sous_chef_does() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cook = cook_with_inspections(&home, 1, "2026-12-18T01:00:00Z");
+        assert_eq!(self_inspection_refused(&home, &cook, "r-c1"), None);
+        let cook = cook_with_inspections(&home, 2, "2026-12-18T01:00:00Z");
+        let why = self_inspection_refused(&home, &cook, "r-c1").unwrap_or_default();
+        assert!(
+            why.contains("already ran 2 inspections this round"),
+            "{why}"
+        );
+        // The sous-chef (or the owner) is never refused.
+        assert_eq!(self_inspection_refused(&home, &cook, "r-sous"), None);
+        assert_eq!(self_inspection_refused(&home, &cook, ""), None);
+        // A new fix round starts the count again.
+        let mut next = cook;
+        next.extra.insert(
+            crate::fix::ROUND_STARTED_AT.into(),
+            "2026-12-18T02:00:00Z".into(),
+        );
+        assert_eq!(self_inspection_refused(&home, &next, "r-c1"), None);
+    }
+
+    #[test]
+    fn after_fix_again_no_inspection_starts_by_itself() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut cook = cook_with_inspections(&home, 0, "2026-12-18T01:00:00Z");
+        cook.extra.insert(
+            crate::fix::INSPECT_BY_HAND.into(),
+            serde_json::Value::Bool(true),
+        );
+        let why = self_inspection_refused(&home, &cook, "r-c1").unwrap_or_default();
+        assert!(why.contains("past its round limit"), "{why}");
+        assert_eq!(self_inspection_refused(&home, &cook, "r-sous"), None);
+        // Not a cook: its own inspections are never limited.
+        let commis = commis(&home, "app-research-z");
+        assert_eq!(
+            self_inspection_refused(&home, &commis, "app-research-z"),
+            None
+        );
     }
 
     #[test]

@@ -257,6 +257,9 @@ pub struct FixBrief {
     pub threads: String,
     /// The owner's note, or empty.
     pub note: String,
+    /// Past the round limit (`kitchn fix --again`): the sous-chef starts
+    /// the inspection, not the fixing agent.
+    pub inspect_by_hand: bool,
 }
 
 /// What an issue-drafting tab's brief says.
@@ -669,6 +672,7 @@ mod tests {
             pr: None,
             threads: String::new(),
             note: note.into(),
+            inspect_by_hand: false,
         }
     }
 
@@ -694,6 +698,20 @@ mod tests {
             assert!(text.contains(want), "missing {want:?}");
         }
         assert!(!text.contains("From the owner") && !text.contains("previous report"));
+        assert!(!text.contains("Do not start an inspection"));
+    }
+
+    #[test]
+    fn a_fix_round_past_the_limit_leaves_the_inspection_to_the_sous_chef() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut brief = fix(vec![], "Try again");
+        brief.inspect_by_hand = true;
+        let text = b
+            .render("fix.md", &brief)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("Do not start an inspection"), "{text}");
+        assert!(!text.contains("/bin/kitchn inspect r-i7"));
+        assert!(text.contains("Head: <40-hex sha of your last commit>"));
     }
 
     #[test]

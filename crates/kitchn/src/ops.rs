@@ -91,12 +91,55 @@ pub fn verdict(path: &Path) -> Option<String> {
     })
 }
 
+/// The cook's mark (`kitchn hold`): finished inspections wait for the
+/// sous-chef instead of going into its tab.
+pub const HELD_AT: &str = "held_at";
+
+/// What one delivery did.
+#[derive(Debug)]
+enum Delivery {
+    /// Typed into the cook's tab, with this verdict.
+    Sent(String),
+    /// Its cook is held: it waits.
+    Held(Box<kitchn_core::TaskMeta>),
+    /// Not for delivery, and why.
+    Skipped(String),
+}
+
 /// Types a finished inspection into its cook's tab, once, unless the cook asked
-/// for it itself (it waits for those).
+/// for it itself (it waits for those) or is held (`kitchn hold`): the
+/// sous-chef is told it waits.
 pub fn deliver(id: &str) -> Result<()> {
     let home = Home::from_env()?;
-    let rex = RexCli::from_env();
-    let mut insp = home.load(&TaskId::new(id)?)?;
+    match deliver_in(&home, &RexCli::from_env(), &TaskId::new(id)?)? {
+        Delivery::Sent(v) => say(&format!("Sent the {v} inspection {id}")),
+        Delivery::Held(cook) => tell_held(&cook, id),
+        Delivery::Skipped(why) => eprintln!("{why}"),
+    }
+    Ok(())
+}
+
+/// Tells a held cook's sous-chef that an inspection waits for it.
+fn tell_held(cook: &kitchn_core::TaskMeta, insp: &str) {
+    let text = format!(
+        "kitchn: inspection {insp} of {} finished and waits: the cook is held. kitchn hold --off {} delivers it.",
+        cook.id, cook.id
+    );
+    if let Err(e) = crate::sous::tell(&cook.root, &text) {
+        eprintln!(
+            "kitchn: {insp} waits for held {}; the sous-chef was not told: {e:#}",
+            cook.id
+        );
+    }
+    println!("{insp} waits: {} is held", cook.id);
+}
+
+/// [`deliver`] in `home`, under the house lock from the first look to the
+/// saved `delivered_at`: a hold either came before it and stops it, or comes
+/// after it was delivered.
+fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
+    let lock = home.lock()?;
+    let insp = home.load(id)?;
     if insp.role != Role::Inspector {
         bail!("{id} is not an inspection");
     }
@@ -106,30 +149,34 @@ pub fn deliver(id: &str) -> Result<()> {
         .with_context(|| format!("{id} names no subject"))?;
     let subject = home.load(&subject_id)?;
     if subject.role != Role::Cook {
-        eprintln!("{id} inspects a {}, not a cook", subject.role);
-        return Ok(());
+        return Ok(Delivery::Skipped(format!(
+            "{id} inspects a {}, not a cook",
+            subject.role
+        )));
     }
     if insp.extra_str("requested_by").as_deref() == Some(subject_id.as_str()) {
-        eprintln!("{subject_id} asked for {id} itself and waits for it");
-        return Ok(());
+        return Ok(Delivery::Skipped(format!(
+            "{subject_id} asked for {id} itself and waits for it"
+        )));
     }
     if let Some(at) = insp.extra_str("delivered_at") {
-        eprintln!("{id} was delivered at {at}");
-        return Ok(());
+        return Ok(Delivery::Skipped(format!("{id} was delivered at {at}")));
     }
     if !subject.is_open() {
-        eprintln!("{subject_id} was released");
-        return Ok(());
+        return Ok(Delivery::Skipped(format!("{subject_id} was released")));
     }
-    let state = state_of(&home, &insp, &rex)?;
+    let state = state_of(home, &insp, rex)?;
     if state != TaskState::Done {
         bail!("{id} is {state}, not done");
+    }
+    if subject.extra_str(HELD_AT).is_some() {
+        return Ok(Delivery::Held(Box::new(subject)));
     }
     let block = subject
         .block
         .clone()
         .with_context(|| format!("{subject_id} has no pane"))?;
-    let out = output_path(&home, &insp);
+    let out = output_path(home, &insp);
     let v = verdict(&out).unwrap_or_else(|| "?".into());
     let report = subject
         .worktree
@@ -149,10 +196,74 @@ pub fn deliver(id: &str) -> Result<()> {
     rex.send_line(&block, &msg).with_context(|| {
         format!("{subject_id}'s tab is gone; run kitchn fix {subject_id} instead")
     })?;
-    insp.extra.insert("delivered_at".into(), now_utc().into());
-    home.save(&insp)?;
-    say(&format!("Sent the {v} inspection to {subject_id}"));
+    home.update_held(&lock, id, |m| {
+        m.extra.insert("delivered_at".into(), now_utc().into());
+    })?;
+    Ok(Delivery::Sent(v))
+}
+
+/// `kitchn hold <task>`: finished inspections of the cook wait instead of
+/// going into its tab; `--off` lifts that and delivers the ones waiting.
+pub fn hold(off: bool, task: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    for (insp, done) in hold_in(&home, &rex, off, &TaskId::new(task)?)? {
+        match done {
+            Ok(Delivery::Sent(v)) => println!("delivered {insp} ({v})"),
+            Ok(Delivery::Held(_)) => println!("{insp} waits: {task} is held again"),
+            Ok(Delivery::Skipped(why)) => println!("{why}"),
+            Err(e) => eprintln!("kitchn: {insp} not delivered: {e:#}"),
+        }
+    }
     Ok(())
+}
+
+/// [`hold`] in `home`; with `off`, each waiting inspection and what its
+/// delivery did.
+fn hold_in(
+    home: &Home,
+    rex: &RexCli,
+    off: bool,
+    task: &TaskId,
+) -> Result<Vec<(TaskId, Result<Delivery>)>> {
+    let cook = home.load(task)?;
+    if cook.role != Role::Cook {
+        bail!(
+            "{task} is a {}; only a cook's inspections are held",
+            cook.role
+        );
+    }
+    let (cook, ()) = home.update(task, |m| {
+        if off {
+            m.extra.remove(HELD_AT);
+        } else if m.extra_str(HELD_AT).is_none() {
+            m.extra.insert(HELD_AT.into(), now_utc().into());
+        }
+    })?;
+    let word = if off {
+        "hold lifted"
+    } else {
+        "held: inspections wait for the sous-chef"
+    };
+    crate::activity::note(home, &cook, kitchn_core::ActivityKind::Event, word);
+    if !off {
+        println!("held {task}: finished inspections wait; kitchn hold --off {task} delivers them");
+        return Ok(Vec::new());
+    }
+    println!("released the hold on {task}");
+    Ok(crate::tidy::inspections_of(home, task)
+        .into_iter()
+        .filter(|i| {
+            i.is_open()
+                && i.extra_str("delivered_at").is_none()
+                && i.extra_str("requested_by").as_deref() != Some(task.as_str())
+                && fs::read_to_string(output_path(home, i)).is_ok_and(|t| !t.trim().is_empty())
+        })
+        .map(|i| {
+            let done = deliver_in(home, rex, &i.id);
+            (i.id, done)
+        })
+        .collect())
 }
 
 fn free_kb(dir: &Path) -> Result<u64> {
@@ -353,6 +464,104 @@ fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cook in `block:1` and a finished inspection of it the sous-chef
+    /// started.
+    fn cook_and_inspection(home: &Home) -> (TaskId, TaskId) {
+        let task = |v: serde_json::Value| -> kitchn_core::TaskMeta {
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let cook = task(serde_json::json!({
+            "id": "r-c1", "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude",
+            "block": "block:1",
+        }));
+        let insp = task(serde_json::json!({
+            "id": "r-c1-inspect-1", "role": "inspector", "repo": "o/r", "root": "/r",
+            "agent": "codex", "block": "block:2", "subject": "r-c1", "requested_by": "",
+        }));
+        for m in [&cook, &insp] {
+            home.save(m).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let dir = home.task_dir(&insp.id);
+        fs::write(dir.join("exit.code"), "0").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(output_path(home, &insp), "Verdict: revise\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        (cook.id, insp.id)
+    }
+
+    fn delivered(home: &Home, id: &TaskId) -> bool {
+        home.load(id)
+            .is_ok_and(|m| m.extra_str("delivered_at").is_some())
+    }
+
+    #[test]
+    fn a_held_cook_gets_no_delivery_and_lifting_the_hold_delivers() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let (cook, insp) = cook_and_inspection(&home);
+        assert!(hold_in(&home, &rex, false, &cook).is_ok_and(|waiting| waiting.is_empty()));
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Held(c)) if c.id == cook
+        ));
+        assert!(!delivered(&home, &insp));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+        let lifted = hold_in(&home, &rex, true, &cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            lifted.as_slice(),
+            [(id, Ok(Delivery::Sent(v)))] if *id == insp && v == "revise"
+        ));
+        assert!(delivered(&home, &insp));
+        assert!(crate::test_rex::calls(tmp.path())
+            .contains("send -s block:1 -b block:1 Message from kitchn: codex inspected your work, verdict revise."));
+        assert!(
+            home.load(&cook)
+                .is_ok_and(|m| m.extra_str(HELD_AT).is_none())
+        );
+        // Delivered once: lifting again sends nothing more.
+        assert!(hold_in(&home, &rex, true, &cook).is_ok_and(|w| w.is_empty()));
+    }
+
+    #[test]
+    fn a_hold_made_while_a_delivery_waits_for_the_lock_stops_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let (cook, insp) = cook_and_inspection(&home);
+        let lock = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let (h, r, i) = (home.clone(), rex.clone(), insp.clone());
+        let delivery =
+            std::thread::spawn(move || matches!(deliver_in(&h, &r, &i), Ok(Delivery::Held(_))));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        home.update_held(&lock, &cook, |m| {
+            m.extra.insert(HELD_AT.into(), now_utc().into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        drop(lock);
+        assert!(delivery.join().unwrap_or(false), "it found the hold");
+        assert!(!delivered(&home, &insp));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+    }
+
+    #[test]
+    fn only_a_cook_is_held_and_a_self_requested_inspection_is_not_delivered() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let (cook, insp) = cook_and_inspection(&home);
+        assert!(hold_in(&home, &rex, false, &insp).is_err());
+        home.update(&insp, |m| {
+            m.extra.insert("requested_by".into(), cook.as_str().into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Skipped(_))
+        ));
+        assert!(hold_in(&home, &rex, true, &cook).is_ok_and(|w| w.is_empty()));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+    }
 
     #[test]
     fn wait_rereads_a_record_the_launcher_saves_meanwhile() {

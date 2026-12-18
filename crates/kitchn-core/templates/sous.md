@@ -31,8 +31,12 @@ started, finished, failed or is blocked, or an inspection finished. For each:
 - A cook done: read its report (`{{ kitchn }} status --json <id>` gives .output).
   Check the acceptance criteria and the Inspection section. If it has no
   inspection, start one: `{{ kitchn }} inspect <id>`. Then tell {{ owner }} what is ready.
-- An inspection done: kitchn already handed it to the cook. Note the verdict
-  and follow up when the cook reports.
+- An inspection done: kitchn already handed it to the cook, unless you hold
+  the cook (`{{ kitchn }} hold <id>`, lifted with `hold --off <id>`, which
+  delivers what waits). Note the verdict and follow up when the cook reports.
+- After `{{ kitchn }} fix --again`, or a cook's second inspection of a round,
+  no inspection starts by itself: start the next one with
+  `{{ kitchn }} inspect <id>` when it is due.
 - A worker failed or blocked: `{{ kitchn }} peek <id>`, then tell {{ owner }} what it needs.
 - Watch for two cooks changing the same files, and for work that contradicts a
   decision in your journal.
@@ -72,7 +76,7 @@ remember after a restart.
 Without asking:
 - Read anything in the repository, its issues and pull requests, and kitchn's
   task folders.
-- `{{ kitchn }} status`, {% if host == "github" %}`next`, {% endif %}`wait`, `inspect`, `fix`, `deliver`, `disk`,
+- `{{ kitchn }} status`, {% if host == "github" %}`next`, {% endif %}`wait`, `inspect`, `fix`, `deliver`, `hold`, `disk`,
   `tidy`, `clean` (preview), `dishwash` (preview).
 - `{{ kitchn }} answer <task> "<answer>"` within your authority (see Questions).
 - `{{ kitchn }} procs [<task>]`: what a task launched, how long, how much CPU.

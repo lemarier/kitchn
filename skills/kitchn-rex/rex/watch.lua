@@ -118,7 +118,8 @@ local function check(tasks, quiet)
       queue(t.root, what(t) .. " " .. (before and (before .. " → ") or "started, ") .. t.state .. " (" .. t.id .. ")")
     end
     -- An inspection someone else started goes back to its cook (kr deliver
-    -- skips the ones the cook asked for itself, and ones already delivered).
+    -- skips the ones the cook asked for itself, and ones already delivered;
+    -- for a held cook, kitchn hold, it tells the sous-chef the result waits).
     if t.role == "inspector" and t.state == "done" and before ~= "done" then
       kitchn_detached({ "deliver", t.id }, true)
     end

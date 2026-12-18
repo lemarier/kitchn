@@ -13,11 +13,17 @@ use kitchn_core::{
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
 
-use crate::util::say;
+use crate::util::{now_utc, say};
 use serde::Deserialize;
 
 /// Rounds allowed before the owner must question the premise (`--again`).
 const MAX_ROUNDS: u32 = 2;
+
+/// The cook's mark after `kitchn fix --again`: it no longer starts its own
+/// inspections; the sous-chef does.
+pub const INSPECT_BY_HAND: &str = "inspect_by_hand";
+/// When the cook's current fix round started.
+pub const ROUND_STARTED_AT: &str = "round_started_at";
 
 /// The options of `kitchn fix`.
 pub struct FixArgs {
@@ -34,6 +40,12 @@ pub struct FixArgs {
     pub note: Option<String>,
     /// Allow a round past [`MAX_ROUNDS`].
     pub again: bool,
+}
+
+/// Whether the cook's inspections are the sous-chef's to start: it had a
+/// round past the limit (`kitchn fix --again`).
+pub fn inspects_by_hand(cook: &TaskMeta) -> bool {
+    cook.extra.get(INSPECT_BY_HAND) == Some(&serde_json::Value::Bool(true))
 }
 
 /// The open pull or merge request whose source is `branch`.
@@ -177,6 +189,13 @@ fn gather(
     Ok((sources, threads, note))
 }
 
+/// A fix round: its number, and whether it is past the limit (`--again`).
+#[derive(Debug, Clone, Copy)]
+struct Round {
+    n: u32,
+    again: bool,
+}
+
 /// Closes the cook's last pane and opens the fixing agent in a new tab.
 fn relaunch(
     home: &Home,
@@ -184,7 +203,7 @@ fn relaunch(
     meta: &TaskMeta,
     wt: &Path,
     agent: Agent,
-    round: u32,
+    Round { n: round, again }: Round,
     brief: String,
 ) -> Result<TaskMeta> {
     let (station_agent, station_model) =
@@ -224,10 +243,40 @@ fn relaunch(
         meta.extra
             .insert("fix_round".into(), round.to_string().into());
         meta.extra.remove("closed_at");
+        meta.extra.insert(ROUND_STARTED_AT.into(), now_utc().into());
+        if again {
+            meta.extra
+                .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
+        }
         // A new round is not done until it says so again.
         meta.done = None;
     })?;
     Ok(meta)
+}
+
+/// The findings each source task saved.
+fn findings_of(home: &Home, sources: &[TaskMeta]) -> Vec<Finding> {
+    sources
+        .iter()
+        .map(|m| Finding {
+            id: m.id.to_string(),
+            role: m.role.to_string(),
+            agent: m.agent.to_string(),
+            text: fs::read_to_string(output_path(home, m)).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// What a round works from: "2 review(s), PR threads, your note".
+fn sources_said(reviews: usize, threads: &str, note: &str) -> String {
+    let mut what = format!("{reviews} review(s)");
+    if !threads.trim().is_empty() {
+        what.push_str(", PR threads");
+    }
+    if !note.trim().is_empty() {
+        what.push_str(", your note");
+    }
+    what
 }
 
 /// `kitchn fix`.
@@ -278,15 +327,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
     }
     let _ = fs::remove_file(wt.join(COOK_REPORT));
 
-    let findings = sources
-        .iter()
-        .map(|m| Finding {
-            id: m.id.to_string(),
-            role: m.role.to_string(),
-            agent: m.agent.to_string(),
-            text: fs::read_to_string(output_path(&home, m)).unwrap_or_default(),
-        })
-        .collect::<Vec<_>>();
+    let findings = findings_of(&home, &sources);
     let brief = Briefs::new()?.render(
         "fix.md",
         &FixBrief {
@@ -306,24 +347,30 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             pr,
             threads: threads.trim().to_owned(),
             note: note.trim().to_owned(),
+            inspect_by_hand: args.again || inspects_by_hand(&meta),
         },
     )?;
     let brief_path = tdir.join(format!("fix-round{round}.md"));
     fs::write(&brief_path, &brief).context("writing the fix brief")?;
 
-    let meta = relaunch(&home, &rex, &meta, &wt, agent, round, brief)?;
+    let meta = relaunch(
+        &home,
+        &rex,
+        &meta,
+        &wt,
+        agent,
+        Round {
+            n: round,
+            again: args.again,
+        },
+        brief,
+    )?;
     let issue = meta.issue.unwrap_or_default();
     spawn_detached(
         Path::new(&kitchn_exe()),
         &["next", "-C", &meta.root.display().to_string(), "--json"],
     );
-    let mut what = format!("{} review(s)", findings.len());
-    if !threads.trim().is_empty() {
-        what.push_str(", PR threads");
-    }
-    if !note.trim().is_empty() {
-        what.push_str(", your note");
-    }
+    let what = sources_said(findings.len(), &threads, &note);
     crate::activity::note(
         &home,
         &meta,

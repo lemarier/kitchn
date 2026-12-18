@@ -803,6 +803,41 @@ mod tests {
     }
 
     #[test]
+    fn a_created_github_issue_is_read_from_its_page() {
+        let out = "Creating issue in acme/app\n\nhttps://github.com/acme/app/issues/42\n";
+        let (n, url) = github_created(out).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (n, url.as_str()),
+            (42, "https://github.com/acme/app/issues/42")
+        );
+        assert!(github_created("").is_err());
+        assert!(github_created("https://github.com/acme/app/pull/3").is_err());
+    }
+
+    #[test]
+    fn a_created_gitlab_issue_is_read_from_its_json() {
+        let v =
+            json!({"id": 9001, "iid": 7, "web_url": "https://git.example.org/team/app/-/issues/7"});
+        let (n, url) = gitlab_created(&v).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (n, url.as_str()),
+            (7, "https://git.example.org/team/app/-/issues/7")
+        );
+        assert!(gitlab_created(&json!({"message": "403 Forbidden"})).is_err());
+    }
+
+    #[test]
+    fn a_local_repository_refuses_to_create_issues() {
+        let local = CodeHost::from_repo("local/notes", PathBuf::from("gh"));
+        let err = local
+            .create_issue("t", "b", &[])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("no code host"), "{err}");
+    }
+
+    #[test]
     fn a_gitlab_merge_request_reads_as_a_change() {
         let mr = json!({
             "iid": 12, "title": "fix: export page", "web_url": "u", "state": "opened", "draft": false,

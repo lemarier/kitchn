@@ -37,6 +37,8 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/issue-draft.md"),
     ),
     ("expedite.md", include_str!("../templates/expedite.md")),
+    ("research.md", include_str!("../templates/research.md")),
+    ("plan.md", include_str!("../templates/plan.md")),
 ];
 
 /// The brief templates, parsed once.
@@ -274,6 +276,54 @@ pub struct IssueDraftBrief {
     pub host: String,
 }
 
+/// What a researcher's (commis) brief says.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResearchBrief {
+    /// What tasks keep as `repo` (`owner/name`, …).
+    pub slug: String,
+    /// The read-only checkout.
+    pub worktree: String,
+    /// The commit it is detached at.
+    pub base_sha: String,
+    /// The commis role card.
+    pub role_card: String,
+    /// Where the standards are.
+    pub standards_dir: String,
+    /// Which standards to read.
+    pub standards: Vec<String>,
+    /// The question, in the owner's words (untrusted).
+    pub question: String,
+}
+
+/// What a planner's (gardener) brief says.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanBrief {
+    /// What tasks keep as `repo` (`owner/name`, …).
+    pub slug: String,
+    /// The read-only checkout.
+    pub worktree: String,
+    /// The commit it is detached at.
+    pub base_sha: String,
+    /// The plan folder inside the checkout.
+    pub plan_dir: String,
+    /// The gardener's task id.
+    pub task_id: String,
+    /// The `kitchn` program, by absolute path.
+    pub kitchn: String,
+    /// The gardener role card.
+    pub role_card: String,
+    /// Where the standards are.
+    pub standards_dir: String,
+    /// Which standards to read.
+    pub standards: Vec<String>,
+    /// Where the repository is hosted: github, gitlab, azure or local.
+    pub host: String,
+    /// The research tasks running first; empty for none.
+    pub research: Vec<String>,
+    /// The goal, in the owner's words (untrusted).
+    pub goal: String,
+}
+
 /// A brief's headings one level down, to nest it under another heading.
 #[must_use]
 pub fn demote_headings(text: &str) -> String {
@@ -415,6 +465,93 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("Check its claims against the code in this checkout."));
         assert!(text.contains("- Read only."));
+    }
+
+    #[test]
+    fn research_brief_is_read_only_and_keeps_the_question_verbatim() {
+        let text = Briefs::new()
+            .and_then(|b| {
+                b.render(
+                    "research.md",
+                    &ResearchBrief {
+                        slug: "acme/app".into(),
+                        worktree: "/w/research-x".into(),
+                        base_sha: "abc123".into(),
+                        role_card: "# Commis".into(),
+                        standards_dir: "/s".into(),
+                        standards: vec!["research.md".into()],
+                        question: "Why is {{ export }} slow? <b>".into(),
+                    },
+                )
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "# Research brief: acme/app",
+            "/w/research-x (detached at abc123; read only)",
+            "- Read only.",
+            "/s/research.md",
+            "Open questions:",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
+        assert!(text.ends_with("## Question\n\nWhy is {{ export }} slow? <b>\n"));
+    }
+
+    fn plan(host: &str, research: &[&str]) -> String {
+        Briefs::new()
+            .and_then(|b| {
+                b.render(
+                    "plan.md",
+                    &PlanBrief {
+                        slug: "acme/app".into(),
+                        worktree: "/w/plan-x".into(),
+                        base_sha: "abc123".into(),
+                        plan_dir: "/w/plan-x/.kr-plan".into(),
+                        task_id: "app-plan-x".into(),
+                        kitchn: "/bin/kitchn".into(),
+                        role_card: "# Gardener".into(),
+                        standards_dir: "/s".into(),
+                        standards: vec!["planning.md".into()],
+                        host: host.into(),
+                        research: research.iter().map(|s| (*s).to_owned()).collect(),
+                        goal: "Export {{ csv }}".into(),
+                    },
+                )
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn plan_brief_waits_for_research_and_creates_issues_with_kitchn() {
+        let text = plan(
+            "github",
+            &["app-plan-x-research-claude", "app-plan-x-research-codex"],
+        );
+        for want in [
+            "/bin/kitchn wait app-plan-x-research-claude app-plan-x-research-codex",
+            "/bin/kitchn inspect app-plan-x",
+            "/bin/kitchn plan issues app-plan-x --create",
+            "No AI attribution",
+            "/w/plan-x/.kr-plan/issues.json",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
+        assert!(!text.contains(" kr "), "the brief calls kitchn, not kr");
+        assert!(text.ends_with("## Goal\n\nExport {{ csv }}\n"));
+    }
+
+    #[test]
+    fn plan_brief_without_research_reads_the_code_itself() {
+        let text = plan("gitlab", &[]);
+        assert!(text.contains("1. Research the goal yourself"));
+        assert!(!text.contains("Research is running"));
+    }
+
+    #[test]
+    fn plan_brief_without_a_code_host_creates_nothing() {
+        let text = plan("local", &[]);
+        assert!(text.contains("no code host, so the plan creates no issues"));
+        assert!(!text.contains("--create"));
     }
 
     fn sous(host: &str, skills: &[&str]) -> String {

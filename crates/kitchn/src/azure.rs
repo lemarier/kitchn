@@ -683,6 +683,30 @@ mod tests {
     }
 
     #[test]
+    fn issue_text_becomes_escaped_work_item_html() {
+        assert_eq!(
+            description_html("Scope:\n- a <b> & c\n"),
+            "Scope:<br>\n- a &lt;b&gt; &amp; c<br>\n"
+        );
+        // What a cook reads back still names the dependency.
+        let stored = description_html("Scope: page.\n\nDepends on: #41, #40\n");
+        assert_eq!(crate::repo::deps_in_body(&stored), [41, 40]);
+        assert_eq!(description_html(""), "");
+    }
+
+    #[test]
+    fn a_created_work_item_reads_its_id_and_page() {
+        let created =
+            json!({"id": 314, "fields": {"System.Title": "Export page", "System.State": "New"}});
+        let i = work_item(&created, "https://dev.azure.com/acme/Shop");
+        assert_eq!(
+            (i.number, i.url.as_str()),
+            (314, "https://dev.azure.com/acme/Shop/_workitems/edit/314")
+        );
+        assert_eq!(work_item(&json!({"message": "denied"}), "u").number, 0);
+    }
+
+    #[test]
     fn the_slug_round_trips() {
         assert_eq!(sx().slug(), "dev.azure.com/acme/Shop/shop-api");
         assert_eq!(AzureRepo::from_slug(&sx().slug()), Some(sx()));

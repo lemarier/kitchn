@@ -26,9 +26,12 @@ mod launch;
 mod next;
 mod ops;
 mod peek;
+mod plan;
+mod plan_issues;
 mod procs;
 mod push;
 mod repo;
+mod research;
 mod setup;
 mod setup_tui;
 mod sous;
@@ -85,6 +88,50 @@ enum Command {
         /// An issue number, or the task in words: "rename the export settings page".
         #[arg(required_unless_present = "from")]
         what: Option<String>,
+    },
+    /// A read-only commis answers a question about the repository in a
+    /// detached worktree and writes research.md.
+    Research {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// claude or codex (default: the commis station in kitchn's settings).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the commis station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Read this commit instead of the default branch.
+        #[arg(long)]
+        base: Option<String>,
+        /// The question.
+        #[arg(required = true)]
+        question: Vec<String>,
+    },
+    /// Plan a goal: Claude and Codex research it, then a gardener writes the
+    /// plan, has it inspected and creates issues only after you approve.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Plan {
+        #[command(subcommand)]
+        action: Option<PlanAction>,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The gardener's agent: claude or codex (default: the gardener station's).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The gardener's model (default: the gardener station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Who researches first: claude,codex, one of them, or none.
+        #[arg(long, default_value = "claude,codex")]
+        research: plan::ResearchSet,
+        /// Read this commit instead of the default branch.
+        #[arg(long)]
+        base: Option<String>,
+        /// The goal, with its context.
+        #[arg(required = true)]
+        goal: Vec<String>,
     },
     /// Have the other agent check a finished result, read only, in a pane
     /// under the subject's tab.
@@ -452,6 +499,32 @@ enum IssueAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum PlanAction {
+    /// A plan's issues: list them (default), extract them from plan.md, or
+    /// create them with a tracking issue.
+    Issues {
+        /// The plan's task id.
+        id: String,
+        /// Print each issue's key and title.
+        #[arg(long, group = "mode")]
+        list: bool,
+        /// Write issues.json from plan.md with a read-only Claude run, in a
+        /// pane of the plan's tab.
+        #[arg(long, group = "mode")]
+        extract: bool,
+        /// Create the issues in dependency order, then a tracking issue.
+        #[arg(long, group = "mode")]
+        create: bool,
+        /// With --create: only these keys, comma separated.
+        #[arg(long, requires = "create")]
+        only: Option<String>,
+        /// With --extract: run in this terminal (the pane runs this).
+        #[arg(long, requires = "extract", hide = true)]
+        here: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SousAction {
     /// Start or reopen it, with its board.
     Ensure,
@@ -555,6 +628,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Issue { action } => run_issue(action),
         cmd @ Command::Expedite { .. } => run_expedite(cmd),
         Command::Verdict { dir, number } => verdict::run(&dir, number),
+        cmd @ Command::Research { .. } => run_research(cmd),
+        cmd @ Command::Plan { .. } => run_plan(cmd),
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
@@ -628,6 +703,67 @@ fn run_expedite(cmd: Command) -> Result<()> {
         agent,
         model,
         again,
+    })
+}
+
+/// `kitchn research`.
+fn run_research(cmd: Command) -> Result<()> {
+    let Command::Research {
+        dir,
+        agent,
+        model,
+        base,
+        question,
+    } = cmd
+    else {
+        anyhow::bail!("not a research command");
+    };
+    research::run(research::ResearchArgs {
+        dir: &dir,
+        agent,
+        model,
+        base,
+        question: question.join(" "),
+    })
+}
+
+/// `kitchn plan` and `kitchn plan issues`.
+fn run_plan(cmd: Command) -> Result<()> {
+    let Command::Plan {
+        action,
+        dir,
+        agent,
+        model,
+        research,
+        base,
+        goal,
+    } = cmd
+    else {
+        anyhow::bail!("not a plan command");
+    };
+    if let Some(PlanAction::Issues {
+        id,
+        list: _,
+        extract,
+        create,
+        only,
+        here,
+    }) = action
+    {
+        let mode = match (extract, create) {
+            (true, _) => plan_issues::Mode::Extract { here },
+            (false, true) => plan_issues::Mode::Create,
+            (false, false) => plan_issues::Mode::List,
+        };
+        return plan_issues::run(&id, mode, only.as_deref());
+    }
+    plan::run(plan::PlanArgs {
+        dir: &dir,
+        agent,
+        model,
+        research,
+        base,
+        goal: goal.join(" "),
     })
 }
 

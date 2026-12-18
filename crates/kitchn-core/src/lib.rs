@@ -21,8 +21,8 @@ pub use activity::{
 };
 pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{
-    Briefs, CookBrief, ExpediteBrief, Finding, FixBrief, InspectBrief, IssueDraftBrief, SousBrief,
-    StackInfo, demote_headings,
+    Briefs, CookBrief, ExpediteBrief, Finding, FixBrief, InspectBrief, IssueDraftBrief, PlanBrief,
+    ResearchBrief, SousBrief, StackInfo, demote_headings,
 };
 pub use config::{Config, Post, ProjectConfig, Station, Stations, valid_login};
 pub use error::{Error, Result};

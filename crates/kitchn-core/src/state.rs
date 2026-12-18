@@ -69,7 +69,22 @@ fn is_draft(path: &Path) -> bool {
     })
 }
 
+/// A link in a worker's folder: refused, so collecting never copies files
+/// from outside it.
+fn link_refused(path: &Path) -> Error {
+    Error::Read {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "is a link; a worker's files are never collected through links",
+        ),
+    }
+}
+
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    if fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(link_refused(from));
+    }
     fs::create_dir_all(to).map_err(|source| Error::Write {
         path: to.to_path_buf(),
         source,
@@ -80,7 +95,14 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     })?;
     for entry in entries.filter_map(std::result::Result::ok) {
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
-        if src.is_dir() {
+        let kind = entry.file_type().map_err(|source| Error::Read {
+            path: src.clone(),
+            source,
+        })?;
+        if kind.is_symlink() {
+            return Err(link_refused(&src));
+        }
+        if kind.is_dir() {
             copy_dir(&src, &dst)?;
         } else {
             fs::copy(&src, &dst).map_err(|source| Error::Write { path: dst, source })?;
@@ -206,6 +228,33 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_dir_copies_files_and_folders_but_refuses_links() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (from, to) = (tmp.path().join("plan"), tmp.path().join("copy"));
+        fs::create_dir_all(from.join("notes")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(from.join("plan.md"), "p").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(from.join("notes/a.md"), "a").unwrap_or_else(|e| unreachable!("{e}"));
+        copy_dir(&from, &to).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            fs::read_to_string(to.join("notes/a.md")).ok().as_deref(),
+            Some("a")
+        );
+
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, "s").unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&secret, from.join("issues.json"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let to2 = tmp.path().join("copy2");
+        assert!(copy_dir(&from, &to2).is_err());
+        assert!(!to2.join("issues.json").exists());
+
+        let linked_dir = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&from, &linked_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(copy_dir(&linked_dir, &tmp.path().join("copy3")).is_err());
+        assert!(copy_dir(&tmp.path().join("missing"), &tmp.path().join("copy4")).is_err());
+    }
     use crate::rex::{ProgramStatus, StatusRecord};
     use crate::task::{BlockId, TaskId};
     use std::collections::BTreeMap;

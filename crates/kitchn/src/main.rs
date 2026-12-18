@@ -12,6 +12,7 @@ mod briefs;
 mod ci;
 mod code_host;
 mod cook;
+mod dishwash;
 mod done;
 mod fix;
 mod headless;
@@ -108,6 +109,16 @@ enum Command {
         off: bool,
         /// The tasks.
         #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Release finished tasks and remove their worktrees, only with proof
+    /// nothing in them would be lost (the work is pushed, or on another branch
+    /// without origin).
+    Dishwash {
+        /// Do it; without this, only show what would be kept or released.
+        #[arg(long)]
+        confirm: bool,
+        /// The tasks (default: every open one).
         ids: Vec<String>,
     },
     /// Bring a closed cook's conversation back in a new tab.
@@ -483,6 +494,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
+        Command::Dishwash { confirm, ids } => dishwash::run(confirm, &ids),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }
 }

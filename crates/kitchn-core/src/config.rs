@@ -43,6 +43,10 @@ pub struct Config {
     /// is asked for a status; still quiet after as long again, its sous-chef
     /// is told. 0: never.
     pub quiet_minutes: u32,
+    /// When an agent kitchn launched ends a turn by asking something in its
+    /// terminal without `kitchn ask`, its stop hook sends it back once to
+    /// ask through kitchn. Off: never sent back.
+    pub ask_guard: bool,
     /// Each project memory file's size cap, in bytes: over it, accepting an
     /// entry is refused and briefs include only this much.
     pub memory_max_bytes: u64,
@@ -298,6 +302,7 @@ impl Default for Config {
             test_threads: 0,
             process_alert_minutes: 30,
             quiet_minutes: 30,
+            ask_guard: true,
             memory_max_bytes: 4096,
             gh_user: None,
             skills: Vec::new(),
@@ -526,6 +531,17 @@ mod tests {
         assert_eq!(c.for_project("specs").skills, ["drafting"]);
         assert_eq!(c.for_project("eu").skills, ["writing"]);
         assert!(Config::default().for_project("x").skills.is_empty());
+    }
+
+    #[test]
+    fn the_ask_guard_is_on_unless_turned_off() {
+        let parse = |v: serde_json::Value| {
+            serde_json::from_value::<Config>(v).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        assert!(Config::default().ask_guard);
+        assert!(parse(serde_json::json!({ "owner": "Dana" })).ask_guard);
+        assert!(!parse(serde_json::json!({ "askGuard": false })).ask_guard);
+        assert!(serde_json::from_value::<Config>(serde_json::json!({ "askGuard": "no" })).is_err());
     }
 
     #[test]

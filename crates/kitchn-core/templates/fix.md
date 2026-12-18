@@ -9,6 +9,8 @@ You are a fresh agent taking over an existing branch for one fix round. Read
 `git log` and the diff against the base to learn what was done. Your scope is
 the findings below: verify each against the code, fix the real ones, and
 decline the others with a reason. Do not redo or widen the original work.
+Ask the sous-chef with `{{ kitchn }} ask`, never in this terminal: a turn that
+ends by asking here is sent back once, then carry on or wait for the answer.
 {% include "parts/memory.md" %}
 ## The original brief
 

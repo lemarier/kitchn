@@ -1,0 +1,161 @@
+//! `kitchn hook stop` as an agent runs it: a turn that asks in the terminal
+//! without `kitchn ask` is sent back once, through the hook's JSON answer.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const QUESTION: &str = "Tests pass.\nShould I push the branch?";
+
+/// A scratch home with one task of `role`, named `acme-<role>`.
+fn home_with(role: &str) -> (tempfile::TempDir, String) {
+    home_with_task(role, &format!("acme-{role}"))
+}
+
+/// A scratch home with one task of `role` named `id`.
+fn home_with_task(role: &str, id: &str) -> (tempfile::TempDir, String) {
+    let home = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let id = id.to_owned();
+    let dir = home.path().join("tasks").join(&id);
+    fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+    let meta = serde_json::json!({
+        "id": id,
+        "role": role,
+        "repo": "acme/widgets",
+        "root": "/nowhere/widgets",
+        "agent": "claude",
+        "created_at": "2026-12-18T10:00:00Z"
+    });
+    fs::write(dir.join("meta.json"), meta.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+    (home, id)
+}
+
+/// Runs the stop hook for `task` in `home` with `input` on stdin; its stdout.
+fn stop(home: &Path, task: &str, input: &serde_json::Value) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kitchn"))
+        .args(["hook", "stop"])
+        .env("KR_HOME", home)
+        .env("KR_TASK", task)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.to_string().as_bytes())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    let out = child
+        .wait_with_output()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(out.status.code(), Some(0));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn input(message: &str, continuing: bool) -> serde_json::Value {
+    serde_json::json!({
+        "hook_event_name": "Stop",
+        "stop_hook_active": continuing,
+        "last_assistant_message": message
+    })
+}
+
+fn turn_saved(home: &Path, task: &str) -> bool {
+    home.join("tasks").join(task).join("turn.json").exists()
+}
+
+#[test]
+fn a_cooks_question_is_sent_back_once_then_let_through() {
+    let (home, id) = home_with("cook");
+    let out = stop(home.path(), &id, &input(QUESTION, false));
+    let answer: serde_json::Value =
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| unreachable!("{e}: {out}"));
+    assert_eq!(
+        answer,
+        serde_json::json!({
+            "decision": "block",
+            "reason": "Ask the sous-chef with kitchn ask instead of asking here, then carry on or wait for the answer."
+        })
+    );
+    // The turn goes on, so it is not saved as ended.
+    assert!(!turn_saved(home.path(), &id));
+    // The stop that follows the send-back ends the turn.
+    assert_eq!(stop(home.path(), &id, &input(QUESTION, true)), "");
+    assert!(turn_saved(home.path(), &id));
+}
+
+#[test]
+fn a_turn_that_ran_kitchn_ask_stops() {
+    let (home, id) = home_with("cook");
+    let run = serde_json::json!({
+        "event": "start",
+        "id": "t1",
+        "at": "2026-12-18T10:01:00Z",
+        "command": "/opt/bin/kitchn ask \"Push?\" --option yes"
+    });
+    fs::write(
+        home.path().join("tasks").join(&id).join("runs.jsonl"),
+        format!("{run}\n"),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(stop(home.path(), &id, &input(QUESTION, false)), "");
+    assert!(turn_saved(home.path(), &id));
+}
+
+#[test]
+fn the_guard_off_a_gardener_or_an_unknown_task_never_sends_back() {
+    let (home, id) = home_with("cook");
+    fs::write(home.path().join("config.json"), r#"{"askGuard":false}"#)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(stop(home.path(), &id, &input(QUESTION, false)), "");
+
+    let (home, id) = home_with("gardener");
+    assert_eq!(stop(home.path(), &id, &input(QUESTION, false)), "");
+    assert!(turn_saved(home.path(), &id));
+
+    let (home, _) = home_with("cook");
+    assert_eq!(
+        stop(home.path(), "acme-unknown", &input(QUESTION, false)),
+        ""
+    );
+}
+
+#[test]
+fn a_statement_stops() {
+    let (home, id) = home_with("cook");
+    let said = "Committed a1b2c3.\n```rust\nlet x = parse(s)?;\n```";
+    assert_eq!(stop(home.path(), &id, &input(said, false)), "");
+    assert!(turn_saved(home.path(), &id));
+}
+
+#[test]
+fn a_question_past_the_saved_length_is_still_seen() {
+    let (home, id) = home_with("cook");
+    let long = format!("{}\nShould I proceed?", "All checks pass. ".repeat(300));
+    assert!(long.chars().count() > 4000);
+    assert!(stop(home.path(), &id, &input(&long, false)).contains("\"decision\":\"block\""));
+    // Saved cut, once it ends.
+    assert_eq!(stop(home.path(), &id, &input(&long, true)), "");
+    let saved = fs::read_to_string(home.path().join("tasks").join(&id).join("turn.json"))
+        .unwrap_or_default();
+    let turn: serde_json::Value =
+        serde_json::from_str(&saved).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        turn["message"].as_str().map(|m| m.chars().count()),
+        Some(4000)
+    );
+}
+
+#[test]
+fn a_cook_is_judged_by_its_recorded_role_not_its_id() {
+    // A cook whose id is the issue drafter's is still a cook.
+    let (home, id) = home_with_task("cook", "issue-draft");
+    assert!(stop(home.path(), &id, &input(QUESTION, false)).contains("\"decision\":\"block\""));
+    // The drafter itself has no task record: not covered, never sent back.
+    let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        stop(empty.path(), "issue-draft", &input(QUESTION, false)),
+        ""
+    );
+}

@@ -35,6 +35,8 @@ Nobody watches this terminal, so never ask here and never guess. Run
 then stop until the answer arrives. Options are short lines (the board offers
 them as one-key answers); the reasoning goes in the question. Leave out
 `--option` only when no fixed choice fits.
+If a turn ends by asking here anyway, kitchn sends you back once: ask the
+sous-chef with `{{ kitchn }} ask` instead, then carry on or wait for the answer.
 
 ## Tests
 

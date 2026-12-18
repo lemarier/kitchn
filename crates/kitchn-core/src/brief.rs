@@ -977,6 +977,32 @@ mod tests {
     }
 
     #[test]
+    fn every_brief_says_where_questions_go() {
+        for (name, text) in every_brief("") {
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = match name {
+                "cook.md" => {
+                    "If a turn ends by asking here anyway, kitchn sends you back once: ask the sous-chef with `/bin/kitchn ask` instead"
+                }
+                "fix.md" => "a turn that ends by asking here is sent back once",
+                "sous.md" => {
+                    "If a turn ends by asking in this tab anyway, kitchn sends you back once: put the question on the board with `/bin/kitchn ask`"
+                }
+                "inspect.md" | "expedite.md" | "research.md" => {
+                    "Nobody can answer you during this run: do not end by asking."
+                }
+                // They get the owner's approval in their own terminal.
+                "plan.md" | "issue-draft.md" => {
+                    assert!(!flat.contains("sends you back once"), "{name}");
+                    continue;
+                }
+                other => unreachable!("a brief with no expected line: {other}"),
+            };
+            assert!(flat.contains(line), "{name}");
+        }
+    }
+
+    #[test]
     fn a_brief_without_memory_has_no_section() {
         for (name, text) in every_brief("") {
             assert!(!text.contains("Project memory"), "{name}");

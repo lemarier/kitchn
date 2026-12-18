@@ -66,6 +66,9 @@ Options are short lines ("push and open the PR", "not yet"); the reasoning
 goes in the question. `--action` says what a yes does and `--about` names the
 worker: for push and pr the board shows the commits and files that would go
 out. Then stop: the answer arrives as "Answer from {{ owner }} (Qn): …".
+If a turn ends by asking in this tab anyway, kitchn sends you back once: put
+the question on the board with `{{ kitchn }} ask`, then end with what is on
+the board.
 
 ## Memory
 

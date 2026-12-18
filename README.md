@@ -143,6 +143,29 @@ global ones field by field; `kitchn config` lists who works each post. A Codex
 sous-chef reopens its Codex session (`codex resume`) once kitchn has found it
 in `~/.codex/sessions`; otherwise it starts again from its brief and journal.
 
+### Settings
+
+`~/.kitchn-rex/config.json` (`kitchn config edit`). A missing key keeps its
+default.
+
+| Key | Default | Does |
+| --- | --- | --- |
+| `owner` | from git | The owner's name, as briefs and messages use it. |
+| `branchPrefix` | `<name>/` | New branches start with it. `KR_BRANCH_PREFIX` overrides. |
+| `stations` | kitchn's | Which agent and model work each post (see above). |
+| `minFreeGb` | `30` | Warn and clean below this many GB free. `KR_MIN_FREE_GB` overrides. |
+| `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. `KR_LEAN_DEBUG` overrides. |
+| `boardShare` | `80` | The board's share of a sous-chef tab, in percent. |
+| `buildJobs` | `0` | Parallel compile jobs per agent tab; 0: half the cores. |
+| `testThreads` | `0` | Parallel tests per test binary; 0: a quarter of the cores. |
+| `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef once; 0: never. |
+| `quietMinutes` | `30` | A quiet cook is asked for a status after this long, its sous-chef told after as long again; 0: never. |
+| `askGuard` | `true` | When a sous-chef or cook ends a turn by asking in its terminal without `kitchn ask`, its stop hook sends it back once to ask through kitchn. `false` turns it off. The gardener and the issue drafter, which talk to you in their tabs, and the one-shot expediter, commis and inspector are never sent back. |
+| `memoryMaxBytes` | `4096` | Each project memory file's size cap. |
+| `ghUser` | none | The GitHub account kitchn and its agents use; none: gh's active account. |
+| `skills` | none | Skills the briefs tell agents to use. |
+| `projects` | none | Per-project overrides (stations, skills), by the checkout's folder name. |
+
 **5. Start a repository.**
 
 ```sh

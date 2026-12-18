@@ -14,6 +14,10 @@ them.
   durable facts from its journal and handoff with `kitchn remember`.
 - Project memory: workers propose facts with `kitchn remember`, the sous-chef
   accepts or rejects them, and every brief carries the accepted ones.
+- Project context: `kitchn context` has a read-only commis draft an overview
+  of the project from origin's default branch; once the sous-chef accepts it
+  with `kitchn context accept`, every brief carries it ahead of the memory.
+  The heartbeat tells the sous-chef once when it goes stale.
 - `kitchn hold <task>` keeps an inspection's hand-back from a cook until
   `kitchn hold --off <task>`.
 - The board confirms an answer in a box before sending it.

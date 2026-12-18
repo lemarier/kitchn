@@ -1,6 +1,6 @@
 //! Starting agents in Rex tabs and panes.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
@@ -30,16 +30,6 @@ pub fn agent_bin(agent: Agent) -> Result<String> {
 /// This program, by absolute path, for briefs and background calls.
 pub fn kitchn_exe() -> String {
     std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string())
-}
-
-/// The bash `kr`, for commands not ported yet: `KR_BIN`, else the installed skill's.
-pub fn legacy_kr() -> PathBuf {
-    if let Some(bin) = std::env::var_os("KR_BIN").filter(|v| !v.is_empty()) {
-        return PathBuf::from(bin);
-    }
-    std::env::var_os("HOME")
-        .map_or_else(PathBuf::new, PathBuf::from)
-        .join(".claude/skills/kitchn-rex/bin/kr")
 }
 
 /// Environment every worker tab gets.
@@ -248,12 +238,6 @@ impl Interactive<'_> {
     }
 }
 
-/// The bash runner for read-only, non-interactive workers: it reports the
-/// worker's state to Rex and writes its final message to the output file.
-pub fn headless_runner() -> PathBuf {
-    legacy_kr().with_file_name("kr-headless")
-}
-
 /// Opens a read-only worker that runs to completion and writes `out`.
 pub struct Headless<'a> {
     /// Tab or pane label.
@@ -283,19 +267,19 @@ impl Headless<'_> {
         // A previous run's files would read as this run's result.
         let _ = std::fs::remove_file(&exit_file);
         let _ = std::fs::remove_file(self.out);
-        let mut args = vec![
-            self.agent.to_string(),
-            self.cwd.display().to_string(),
-            self.out.display().to_string(),
-            self.prompt,
-            exit_file.display().to_string(),
-            agent_bin(self.agent)?,
-            self.title.clone(),
-        ];
-        args.extend(self.args);
+        let run = crate::headless::Run {
+            agent: self.agent,
+            worktree: self.cwd.to_path_buf(),
+            out: self.out.to_path_buf(),
+            prompt: self.prompt,
+            exit_file,
+            bin: agent_bin(self.agent)?,
+            label: self.title.clone(),
+            extra: self.args,
+        };
         let spec = Launch {
             env: tab_env(home, self.task_id, self.cwd),
-            command: tab_command(&headless_runner().display().to_string(), &args),
+            command: tab_command(&kitchn_exe(), &run.to_args()),
             title: self.title,
             cwd: self.cwd.to_path_buf(),
             place: self.place,

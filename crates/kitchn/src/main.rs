@@ -14,6 +14,7 @@ mod code_host;
 mod cook;
 mod done;
 mod fix;
+mod headless;
 mod heartbeat;
 mod hook;
 mod inspect;
@@ -312,6 +313,27 @@ enum Command {
         #[arg(value_parser = ["pre", "post", "stop"])]
         phase: String,
     },
+    /// Runs one read-only worker in its pane (kitchn starts it; not by hand).
+    #[command(hide = true)]
+    Headless {
+        /// claude or codex.
+        agent: kitchn_core::Agent,
+        /// The checkout it reads.
+        worktree: std::path::PathBuf,
+        /// Where its final message goes.
+        out: std::path::PathBuf,
+        /// The brief.
+        prompt: String,
+        /// Where the exit code goes.
+        exit_file: std::path::PathBuf,
+        /// The agent's program.
+        bin: String,
+        /// The pane's label.
+        label: String,
+        /// Extra agent arguments, such as `--model x`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
+    },
     /// Open tasks and their state (the same table and JSON as `kr status`).
     Status {
         /// Print JSON: each record with its state and output path.
@@ -461,7 +483,35 @@ fn run(cli: Cli) -> Result<()> {
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
+        cmd @ Command::Headless { .. } => run_headless(cmd),
     }
+}
+
+/// `kitchn headless`.
+fn run_headless(cmd: Command) -> Result<()> {
+    let Command::Headless {
+        agent,
+        worktree,
+        out,
+        prompt,
+        exit_file,
+        bin,
+        label,
+        extra,
+    } = cmd
+    else {
+        anyhow::bail!("not a headless command");
+    };
+    headless::main(&headless::Run {
+        agent,
+        worktree,
+        out,
+        prompt,
+        exit_file,
+        bin,
+        label,
+        extra,
+    })
 }
 
 /// `kitchn cook`, in a repository or a workspace.

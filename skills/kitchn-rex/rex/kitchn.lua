@@ -1,5 +1,5 @@
--- kitchn-rex palette actions. Load from ~/.config/rex/init.lua with:
---   dofile(os.getenv("HOME") .. "/.claude/skills/kitchn-rex/rex/kitchn.lua")
+-- kitchn-rex palette actions. kitchn setup writes this file to its home's
+-- rex/kitchn.lua and loads it from ~/.config/rex/init.lua.
 -- Each action works on the repository of the focused pane and calls kitchn.
 -- Picking an item is the owner's go-ahead for that one launch or release;
 -- nothing here pushes, posts or merges.
@@ -7,7 +7,10 @@
 local HOME = os.getenv("HOME")
 -- The kitchn binary: KITCHN_BIN, else where cargo install puts it.
 local KITCHN = os.getenv("KITCHN_BIN") or (HOME .. "/.cargo/bin/kitchn")
-local LOG = HOME .. "/.kitchn-rex/palette.log"
+-- kitchn's home: KR_HOME, else ~/.kitchn-rex, as the kitchn binary reads it.
+-- Every file here and every kitchn call use this one.
+local KR_HOME = os.getenv("KR_HOME") or (HOME .. "/.kitchn-rex")
+local LOG = KR_HOME .. "/palette.log"
 -- The server's PATH can find an older codex first (Volta); put the user's tools
 -- in front and keep the rest, which includes rex itself.
 -- The server's own PATH has no rex; the app keeps it under Versions/Current.
@@ -15,7 +18,7 @@ local REX_DIR = HOME .. "/Library/Application Support/com.superlogical.rex/RexSe
 local PATH = HOME .. "/.local/bin:/opt/homebrew/bin:" .. REX_DIR .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin")
 
 local function env(extra)
-  local e = { PATH = PATH, REX_BLOCK = false }
+  local e = { PATH = PATH, REX_BLOCK = false, KR_HOME = KR_HOME }
   for k, v in pairs(extra or {}) do e[k] = v end
   return e
 end
@@ -36,7 +39,7 @@ end
 -- The watcher (rex/watch.lua) notifies the owner and runs kitchn's timers. Any
 -- palette action starts it, in its own tab, when it is not running.
 local function ensure_watch(ctx)
-  local f = io.open(HOME .. "/.kitchn-rex/watch.pid", "r")
+  local f = io.open(KR_HOME .. "/watch.pid", "r")
   local pid = f and f:read("*l"); if f then f:close() end
   if pid and pid ~= "" then
     local r = rex.exec({ "kill", "-0", pid }, { timeout = 2 })
@@ -272,7 +275,7 @@ local NEXT_WORD = { ready = "", stack = "stacks", overlap = "shared", blocked = 
 -- refreshing it in the background. kitchn cook checks again before it starts
 -- anything.
 local function next_cache(root)
-  return HOME .. "/.kitchn-rex/next/" .. root:gsub("/", "_") .. ".json"
+  return KR_HOME .. "/next/" .. root:gsub("/", "_") .. ".json"
 end
 
 local refreshing = {}
@@ -311,11 +314,11 @@ local function next_mark(root, number, state, why)
 end
 
 local function remember_root(root)
-  local f = io.open(HOME .. "/.kitchn-rex/last-root", "w"); if f then f:write(root) f:close() end
+  local f = io.open(KR_HOME .. "/last-root", "w"); if f then f:write(root) f:close() end
 end
 
 local function last_root()
-  local f = io.open(HOME .. "/.kitchn-rex/last-root", "r"); if not f then return nil end
+  local f = io.open(KR_HOME .. "/last-root", "r"); if not f then return nil end
   local r = f:read("*l"); f:close(); return r
 end
 
@@ -330,7 +333,7 @@ local function focus_task(id)
   for _, t in ipairs(out and rex.json.decode(out) or {}) do
     if t.id == id and t.block then
       local _, ferr = run({ "rex", "focus", "-s", t.block, t.block })
-      if ferr then notify("kitchn", "its tab is gone; results are in ~/.kitchn-rex/tasks/" .. id) end
+      if ferr then notify("kitchn", "its tab is gone; results are in " .. KR_HOME .. "/tasks/" .. id) end
       return
     end
   end
@@ -674,7 +677,7 @@ kitchn_action{
       local act = pick{ title = t.id, items = with_back(acts) }; if not act then return end
       if act == "focus" then
         local _, ferr = run({ "rex", "focus", "-s", t.block, t.block })
-        if ferr then notify("kitchn", "its tab is gone; " .. file .. " is in ~/.kitchn-rex/tasks/" .. t.id) end
+        if ferr then notify("kitchn", "its tab is gone; " .. file .. " is in " .. KR_HOME .. "/tasks/" .. t.id) end
         return
       elseif act == "read" then
         run({ "rex", "window", "new", t.id, "-s", t.block, "--",

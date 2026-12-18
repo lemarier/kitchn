@@ -5,17 +5,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, Briefs, Card, Home, PLAN_DIR, Pane, Place, PlanBrief, Post, Reader, RexCli, Role,
-    SplitDirection, TaskId, TaskMeta, install_standards, role_card, standards_for,
+    Agent, BlockId, Briefs, Card, Home, Launch, PLAN_DIR, Pane, Place, PlanBrief, Post, Reader,
+    RexCli, Role, SplitDirection, TaskId, TaskMeta, install_standards, role_card, standards_for,
 };
 
 use crate::cook::refuse_open;
-use crate::launch::{Interactive, kitchn_exe, model_args, repo_place};
+use crate::launch::{
+    agent_args, agent_bin, kitchn_exe, model_args, repo_place, tab_command, tab_env,
+};
 use crate::repo::{Repo, exclude_add};
 use crate::research::{Prepared, Start, choose_worker, detached_checkout, slug_or_time};
 use crate::util::{now_utc, say};
@@ -81,7 +83,7 @@ pub fn plan_slug(goal: &str, now: &str) -> String {
 
 /// A real folder at `path`, made if missing: never a link that could send
 /// the plan's files out of the checkout.
-fn own_dir(path: &Path) -> Result<()> {
+pub fn own_dir(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
             bail!(
@@ -95,7 +97,7 @@ fn own_dir(path: &Path) -> Result<()> {
 }
 
 /// Writes `text` to `path`, refusing a link there.
-fn write_own(path: &Path, text: &str) -> Result<()> {
+pub fn write_own(path: &Path, text: &str) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("{} is a link; refusing to write through it", path.display());
     }
@@ -145,6 +147,55 @@ fn prepare_research(
         .collect()
 }
 
+/// The file whose appearance starts the gardener's agent: written only once
+/// every pane of the plan is saved, so its first turn (`kitchn wait` on the
+/// research) never reads a record without its pane.
+const GO_FILE: &str = "gardener.go";
+
+/// How long the gardener's pane waits for [`GO_FILE`], in tenths of a second.
+const GATE_TENTHS: u32 = 1200;
+
+/// Waits for the file `$1` (at most `$2` tenths of a second), then runs the rest.
+const GATE: &str = r#"go=$1; limit=$2; shift 2; n=0
+while [ ! -e "$go" ]; do
+  n=$((n + 1))
+  if [ "$n" -gt "$limit" ]; then
+    echo "kitchn: the plan's panes did not all open; this planner did not start." >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+exec "$@""#;
+
+/// `program args…`, run only once `go` exists.
+#[must_use]
+pub fn gated(go: &Path, limit_tenths: u32, program: &str, args: &[String]) -> Vec<String> {
+    let mut all = vec![
+        "-c".to_owned(),
+        GATE.to_owned(),
+        "kitchn-gate".to_owned(),
+        go.display().to_string(),
+        limit_tenths.to_string(),
+        program.to_owned(),
+    ];
+    all.extend(args.iter().cloned());
+    all
+}
+
+/// What opening a plan's tab needs from Rex (a fake in tests).
+trait TabOps {
+    /// Where the tab's first pane opens.
+    fn first_place(&self) -> Result<Place>;
+    /// Opens a research pane (its record saved with its pane).
+    fn open_research(&self, p: Prepared, place: Place) -> Result<Pane>;
+    /// Opens the gardener's pane, its agent waiting for the go file.
+    fn open_gardener(&self, place: Place) -> Result<Pane>;
+    /// Closes a pane kitchn opened (best effort).
+    fn close(&self, block: &BlockId);
+    /// Gives a pane the keys (best effort).
+    fn focus(&self, block: &BlockId);
+}
+
 /// The gardener, ready to open.
 struct Gardener<'a> {
     id: &'a TaskId,
@@ -153,26 +204,73 @@ struct Gardener<'a> {
     agent: Agent,
     model: Option<String>,
     brief: String,
+    go: PathBuf,
+}
+
+/// [`TabOps`] in Rex.
+struct RexTab<'a> {
+    home: &'a Home,
+    rex: &'a RexCli,
+    repo: &'a Repo,
+    gardener: Gardener<'a>,
+}
+
+impl TabOps for RexTab<'_> {
+    fn first_place(&self) -> Result<Place> {
+        repo_place(self.rex, &self.repo.project)
+    }
+
+    fn open_research(&self, p: Prepared, place: Place) -> Result<Pane> {
+        crate::research::open(self.home, self.rex, p, place)
+    }
+
+    fn open_gardener(&self, place: Place) -> Result<Pane> {
+        let g = &self.gardener;
+        let mut args = agent_args(g.agent, model_args(g.model.clone()));
+        args.push("--".into());
+        args.push(g.brief.clone());
+        let program = agent_bin(g.agent)?;
+        Ok(self.rex.open(&Launch {
+            title: format!("plan: {}", g.slug),
+            cwd: g.wt.to_path_buf(),
+            env: tab_env(self.home, g.id.as_str(), g.wt),
+            command: tab_command("/bin/sh", &gated(&g.go, GATE_TENTHS, &program, &args)),
+            place,
+        })?)
+    }
+
+    fn close(&self, block: &BlockId) {
+        // Best effort: the gardener's agent never started in it.
+        let _ = self.rex.close_block(block);
+    }
+
+    fn focus(&self, block: &BlockId) {
+        // Best effort: the gardener's pane takes the keys; the plan runs either way.
+        let _ = self.rex.focus(block);
+    }
 }
 
 /// Opens one tab: the first researcher, the gardener on its left (60%),
 /// then the other researchers under the first, so research fills the right
-/// column. Returns the gardener's pane.
+/// column. Each pane is saved as soon as it opens; the gardener's agent
+/// starts (`go`) only after all of them are. If a later pane fails, the
+/// gardener's unstarted pane is closed and its record released.
 fn open_tab(
     home: &Home,
-    rex: &RexCli,
-    repo: &Repo,
+    ops: &impl TabOps,
     research: Vec<Prepared>,
-    g: Gardener<'_>,
+    meta: &mut TaskMeta,
+    go: &Path,
 ) -> Result<Pane> {
+    // A previous launch's go file would start this gardener too early.
+    match fs::remove_file(go) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("removing {}", go.display())),
+    }
     let mut research = research.into_iter();
     let first = match research.next() {
-        Some(p) => Some(crate::research::open(
-            home,
-            rex,
-            p,
-            repo_place(rex, &repo.project)?,
-        )?),
+        Some(p) => Some(ops.open_research(p, ops.first_place()?)?),
         None => None,
     };
     let split = |a: &Pane, direction, ratio| Place::Split {
@@ -183,26 +281,86 @@ fn open_tab(
     };
     let place = match &first {
         Some(a) => split(a, SplitDirection::Left, 60),
-        None => repo_place(rex, &repo.project)?,
+        None => ops.first_place()?,
     };
-    let pane = Interactive {
-        title: format!("plan: {}", g.slug),
-        cwd: g.wt,
-        task_id: g.id.as_str(),
-        agent: g.agent,
-        args: model_args(g.model),
-        prompt: g.brief,
-        place,
+    let pane = ops.open_gardener(place)?;
+    meta.window = Some(pane.window.clone());
+    meta.block = Some(pane.block.clone());
+    home.save(meta)?;
+    let rest = first.as_ref().map_or(Ok(()), |a| {
+        research.try_for_each(|p| {
+            ops.open_research(p, split(a, SplitDirection::Below, 50))
+                .map(drop)
+        })
+    });
+    let started = rest
+        .and_then(|()| fs::write(go, "go\n").with_context(|| format!("writing {}", go.display())));
+    if let Err(e) = started {
+        ops.close(&pane.block);
+        crate::research::release_unlaunched(home, meta);
+        return Err(e);
     }
-    .open(rex, home)?;
-    if let Some(a) = &first {
-        for p in research {
-            crate::research::open(home, rex, p, split(a, SplitDirection::Below, 50))?;
-        }
-        // Best effort: the gardener's pane takes the keys; the plan runs either way.
-        let _ = rex.focus(&pane.block);
+    if first.is_some() {
+        ops.focus(&pane.block);
     }
     Ok(pane)
+}
+
+/// What a previous plan under the same id left: its collected plan and
+/// creation record in the task folder, and its plan folder in the worktree.
+const PREVIOUS: [(&str, Previous); 3] = [
+    ("plan", Previous::Task),
+    ("issues-created.json", Previous::Task),
+    ("", Previous::PlanDir),
+];
+
+/// Where a previous plan's file lives.
+#[derive(Debug, Clone, Copy)]
+enum Previous {
+    /// In the task folder.
+    Task,
+    /// The worktree's plan folder's contents.
+    PlanDir,
+}
+
+/// Moves what a previous plan under this id left into
+/// `<task>/archive/<time>/`, so a fresh plan starts with no issue list or
+/// outcome of the old one. Returns the archive, if anything was moved.
+///
+/// # Errors
+/// When a file cannot be moved.
+pub fn archive_previous(tdir: &Path, pdir: &Path, now: &str) -> Result<Option<PathBuf>> {
+    let stamp: String = now.chars().filter(char::is_ascii_alphanumeric).collect();
+    let to = tdir.join("archive").join(stamp);
+    let mut moved = false;
+    for (name, place) in PREVIOUS {
+        let entries: Vec<(PathBuf, PathBuf)> = match place {
+            Previous::Task => {
+                let from = tdir.join(name);
+                if fs::symlink_metadata(&from).is_err() {
+                    continue;
+                }
+                vec![(from, to.join(name))]
+            }
+            Previous::PlanDir => fs::read_dir(pdir)
+                .map(|rd| {
+                    rd.filter_map(std::result::Result::ok)
+                        .map(|e| (e.path(), to.join("worktree-plan").join(e.file_name())))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        for (from, dest) in entries {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            fs::rename(&from, &dest)
+                .with_context(|| format!("archiving {} to {}", from.display(), dest.display()))?;
+            moved = true;
+        }
+    }
+    Ok(moved.then_some(to))
 }
 
 /// After a failed launch: releases the records whose pane never opened, so
@@ -326,8 +484,11 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     exclude_add(&wt, &format!("/{PLAN_DIR}/"))?;
     let pdir = wt.join(PLAN_DIR);
     own_dir(&pdir)?;
-    write_own(&pdir.join("goal.md"), &format!("{goal}\n"))?;
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    if let Some(to) = archive_previous(&tdir, &pdir, &now_utc())? {
+        eprintln!("kitchn: the previous plan's files are in {}", to.display());
+    }
+    write_own(&pdir.join("goal.md"), &format!("{goal}\n"))?;
 
     let prepared = prepare_research(
         &home,
@@ -344,24 +505,28 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
 
     let mut all: Vec<TaskId> = prepared.iter().map(|p| p.id().clone()).collect();
     all.push(id.clone());
-    let gardener = Gardener {
-        id: &id,
-        slug: &slug,
-        wt: &wt,
-        agent,
-        model,
-        brief,
+    let go = tdir.join(GO_FILE);
+    let ops = RexTab {
+        home: &home,
+        rex: &rex,
+        repo: &repo,
+        gardener: Gardener {
+            id: &id,
+            slug: &slug,
+            wt: &wt,
+            agent,
+            model,
+            brief,
+            go: go.clone(),
+        },
     };
-    let pane = match open_tab(&home, &rex, &repo, prepared, gardener) {
+    let pane = match open_tab(&home, &ops, prepared, &mut meta, &go) {
         Ok(pane) => pane,
         Err(e) => {
             release_unopened(&home, all);
             return Err(e);
         }
     };
-    meta.window = Some(pane.window);
-    meta.block = Some(pane.block.clone());
-    home.save(&meta)?;
 
     println!("{id}\t{}\t{}", pane.block, pdir.display());
     print_research(&home, &research)?;
@@ -474,6 +639,251 @@ mod tests {
             Some(&serde_json::Value::Bool(true))
         );
         assert!(load("app-plan-y").is_open());
+    }
+
+    #[test]
+    fn the_gate_runs_the_program_only_once_the_go_file_exists() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let go = tmp.path().join("gardener.go");
+        let run = |limit: u32| {
+            std::process::Command::new("/bin/sh")
+                .args(gated(
+                    &go,
+                    limit,
+                    "/bin/echo",
+                    &["started".into(), "--".into()],
+                ))
+                .output()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        // No go file: it gives up after the limit and never runs the program.
+        let out = run(2);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("did not start"));
+        // The go file appears while it waits: the program runs with its arguments.
+        let late = go.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            fs::write(&late, "go").unwrap_or_else(|e| unreachable!("{e}"));
+        });
+        let out = run(50);
+        writer.join().unwrap_or_else(|_| unreachable!());
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "started --\n");
+    }
+
+    /// Opens nothing: records what it was asked, and fails the research
+    /// pane numbered `fail_at` (from 1).
+    struct FakeTab<'a> {
+        home: &'a Home,
+        gardener: TaskId,
+        go: PathBuf,
+        fail_at: usize,
+        log: std::cell::RefCell<Vec<String>>,
+        research_opened: std::cell::Cell<usize>,
+    }
+
+    fn pane(n: u8) -> Pane {
+        Pane {
+            window: "window:01a2894e-22c1-7163-ba6c-6a0c44f06eb8".into(),
+            block: BlockId::new(&format!("block:01a2894e-22e7-78d1-beec-6a7dce65db{n:02}"))
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        }
+    }
+
+    impl TabOps for FakeTab<'_> {
+        fn first_place(&self) -> Result<Place> {
+            Ok(Place::NewSession { name: "app".into() })
+        }
+        fn open_research(&self, p: Prepared, place: Place) -> Result<Pane> {
+            let n = self.research_opened.get() + 1;
+            self.research_opened.set(n);
+            // When a later research pane opens, the gardener's pane is saved
+            // and its agent has not started.
+            let saved = self
+                .home
+                .load(&self.gardener)
+                .ok()
+                .and_then(|m| m.block)
+                .is_some();
+            self.log.borrow_mut().push(format!(
+                "research {} {:?} gardener-saved={saved} go={}",
+                p.id(),
+                matches!(
+                    place,
+                    Place::Split {
+                        direction: SplitDirection::Below,
+                        ..
+                    }
+                ),
+                self.go.exists()
+            ));
+            if n == self.fail_at {
+                bail!("rex refused the split");
+            }
+            Ok(pane(n.try_into().unwrap_or(0)))
+        }
+        fn open_gardener(&self, place: Place) -> Result<Pane> {
+            self.log.borrow_mut().push(format!(
+                "gardener left={} go={}",
+                matches!(
+                    place,
+                    Place::Split {
+                        direction: SplitDirection::Left,
+                        ratio: 60,
+                        ..
+                    }
+                ),
+                self.go.exists()
+            ));
+            Ok(pane(99))
+        }
+        fn close(&self, block: &BlockId) {
+            self.log.borrow_mut().push(format!("close {block}"));
+        }
+        fn focus(&self, block: &BlockId) {
+            self.log.borrow_mut().push(format!("focus {block}"));
+        }
+    }
+
+    fn tab_fixture(tmp: &Path) -> (Home, Repo, TaskMeta, Vec<Prepared>) {
+        let home = Home::new(tmp.join("home"));
+        let repo = Repo {
+            root: tmp.join("app"),
+            name: "app".into(),
+            project: "app".into(),
+            slug: "local/app".into(),
+            host: crate::code_host::CodeHost::Local { name: "app".into() },
+        };
+        let id = TaskId::new("app-plan-x").unwrap_or_else(|e| unreachable!("{e}"));
+        let meta = gardener_meta(&repo, &id, tmp, Agent::Claude, ("g", "abc", &[]));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let research = [Agent::Claude, Agent::Codex]
+            .iter()
+            .map(|a| {
+                let rid = TaskId::new(&format!("app-plan-x-research-{a}"))
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+                crate::research::prepare(
+                    &home,
+                    &repo,
+                    Start {
+                        id: &rid,
+                        wt: tmp,
+                        base_sha: "abc",
+                        question: "g",
+                        agent: *a,
+                        model: None,
+                        title: "t".into(),
+                    },
+                )
+                .unwrap_or_else(|e| unreachable!("{e}"))
+            })
+            .collect();
+        (home, repo, meta, research)
+    }
+
+    #[test]
+    fn the_gardener_starts_only_after_every_pane_is_saved() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _repo, mut meta, research) = tab_fixture(tmp.path());
+        let go = home.task_dir(&meta.id).join(GO_FILE);
+        fs::create_dir_all(home.task_dir(&meta.id)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(&go, "stale").unwrap_or_else(|e| unreachable!("{e}"));
+        let ops = FakeTab {
+            home: &home,
+            gardener: meta.id.clone(),
+            go: go.clone(),
+            fail_at: 0,
+            log: std::cell::RefCell::default(),
+            research_opened: std::cell::Cell::new(0),
+        };
+        let pane =
+            open_tab(&home, &ops, research, &mut meta, &go).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            ops.log.borrow().clone(),
+            [
+                "research app-plan-x-research-claude false gardener-saved=false go=false"
+                    .to_owned(),
+                "gardener left=true go=false".to_owned(),
+                "research app-plan-x-research-codex true gardener-saved=true go=false".to_owned(),
+                format!("focus {}", pane.block),
+            ]
+        );
+        assert!(go.exists());
+        assert!(
+            home.load(&meta.id)
+                .is_ok_and(|m| m.is_open() && m.block.is_some())
+        );
+    }
+
+    #[test]
+    fn a_failed_last_split_closes_the_unstarted_gardener_and_releases_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _repo, mut meta, research) = tab_fixture(tmp.path());
+        let go = home.task_dir(&meta.id).join(GO_FILE);
+        let ops = FakeTab {
+            home: &home,
+            gardener: meta.id.clone(),
+            go: go.clone(),
+            fail_at: 2,
+            log: std::cell::RefCell::default(),
+            research_opened: std::cell::Cell::new(0),
+        };
+        let err = open_tab(&home, &ops, research, &mut meta, &go)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert_eq!(err, "rex refused the split");
+        assert_eq!(
+            ops.log.borrow().last().cloned(),
+            Some(format!("close {}", pane(99).block))
+        );
+        assert!(!go.exists(), "the gardener's agent must never start");
+        let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!saved.is_open());
+        assert_eq!(
+            saved.extra.get("launch_failed"),
+            Some(&serde_json::Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn a_fresh_plan_archives_what_the_previous_one_left() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (tdir, pdir) = (tmp.path().join("task"), tmp.path().join("wt/.kr-plan"));
+        fs::create_dir_all(&tdir).unwrap_or_else(|e| unreachable!("{e}"));
+        // Nothing left: nothing moved.
+        assert_eq!(
+            archive_previous(&tdir, &pdir, "2026-12-18T09:41:00Z").ok(),
+            Some(None)
+        );
+        fs::create_dir_all(tdir.join("plan")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(&pdir).unwrap_or_else(|e| unreachable!("{e}"));
+        for (path, text) in [
+            (tdir.join("plan/outcome.md"), "Outcome: approved"),
+            (tdir.join("issues-created.json"), "{}"),
+            (tdir.join("meta.json"), "{}"),
+            (pdir.join("issues.json"), "[]"),
+            (pdir.join("outcome.md"), "Outcome: approved"),
+        ] {
+            fs::write(path, text).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let to = archive_previous(&tdir, &pdir, "2026-12-18T09:41:00Z")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(to, tdir.join("archive/20261218T094100Z"));
+        for kept in [
+            "plan/outcome.md",
+            "issues-created.json",
+            "worktree-plan/issues.json",
+            "worktree-plan/outcome.md",
+        ] {
+            assert!(to.join(kept).is_file(), "{kept}");
+        }
+        assert!(!tdir.join("plan").exists() && !tdir.join("issues-created.json").exists());
+        assert!(pdir.is_dir() && fs::read_dir(&pdir).map_or(9, Iterator::count) == 0);
+        assert!(tdir.join("meta.json").is_file(), "the record stays");
     }
 
     #[test]

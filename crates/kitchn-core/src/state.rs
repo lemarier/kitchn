@@ -350,11 +350,13 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
         .agent_record()
         .map_or(("none", None), |r| (r.state.as_str(), r.kind.clone()));
     // A folder-trust dialog reports no status, and Codex keeps its last
-    // status on its command center: read the screen for them.
-    let codex_unsettled =
-        meta.agent == Agent::Codex && !finished && !matches!(state, "blocked" | "error");
-    if status.records.is_empty() || codex_unsettled {
-        let screen = rex.screen_tail(block, 15)?.unwrap_or_default();
+    // status on its command center: read the screen for them, unless the
+    // task is finished (its result stands, whatever the pane shows).
+    let codex_unsettled = meta.agent == Agent::Codex && !matches!(state, "blocked" | "error");
+    if !finished && (status.records.is_empty() || codex_unsettled) {
+        let screen = rex
+            .screen_tail(block, screen_lines(meta.agent))?
+            .unwrap_or_default();
         if let Some(kind) = stalled_screen(meta.agent, &screen) {
             return Ok(TaskState::Blocked(kind.into()));
         }
@@ -373,6 +375,16 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
         }
         _ => TaskState::Working,
     })
+}
+
+/// How much of an agent's screen [`stalled_screen`] reads: Claude's trust
+/// dialog sits at the bottom; Codex's command center names itself on its
+/// first row, above a list that may be empty, so its whole screen.
+const fn screen_lines(agent: Agent) -> usize {
+    match agent {
+        Agent::Claude => 15,
+        Agent::Codex => 200,
+    }
 }
 
 /// The block an agent's screen shows that no status reports: `trust` for
@@ -459,8 +471,11 @@ mod tests {
         fn program_status(&self, _: &BlockId) -> Result<Option<ProgramStatus>> {
             Ok(self.status.clone())
         }
-        fn screen_tail(&self, _: &BlockId, _: usize) -> Result<Option<String>> {
-            Ok(Some(self.screen.into()))
+        /// As Rex's: trailing blank lines trimmed, then the last `lines`.
+        fn screen_tail(&self, _: &BlockId, lines: usize) -> Result<Option<String>> {
+            let all: Vec<&str> = self.screen.trim_end().lines().collect();
+            let skip = all.len().saturating_sub(lines);
+            Ok(Some(all.get(skip..).unwrap_or_default().join("\n")))
         }
     }
 
@@ -714,6 +729,26 @@ mod tests {
         let mut idle = agent("idle");
         idle.screen = CODEX_COMMAND_CENTER;
         assert_eq!(state_of(&home, &m, &idle).ok(), Some(TaskState::Done));
+        // Nor does a pane that reports no status turn it back to blocked.
+        let silent = FakeRex {
+            status: Some(ProgramStatus::default()),
+            screen: CODEX_COMMAND_CENTER,
+        };
+        assert_eq!(state_of(&home, &m, &silent).ok(), Some(TaskState::Done));
+    }
+
+    #[test]
+    fn the_command_center_header_is_found_above_an_empty_list() {
+        // The fixture keeps the pane's 24 rows: its header is on row 1, far
+        // above the bottom 15 a trust dialog needs.
+        assert_eq!(CODEX_COMMAND_CENTER.lines().count(), 24);
+        assert!(screen_lines(Agent::Codex) >= 24);
+        assert_eq!(
+            stalled_screen(Agent::Codex, CODEX_COMMAND_CENTER),
+            Some("stalled")
+        );
+        let bottom: Vec<&str> = CODEX_COMMAND_CENTER.lines().skip(9).collect();
+        assert_eq!(stalled_screen(Agent::Codex, &bottom.join("\n")), None);
     }
 
     #[test]

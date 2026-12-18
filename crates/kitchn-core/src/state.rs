@@ -1379,7 +1379,9 @@ mod tests {
             Some(TaskState::Done),
             "ten minutes on, the pane's word stands again"
         );
-        stamped(&mut m, RESUMED_AT, RESUME_GRACE_SECS - 30);
+        // Halfway through: far from the edge whenever observe reads the
+        // clock; the edge itself is pinned in the test below.
+        stamped(&mut m, RESUMED_AT, RESUME_GRACE_SECS / 2);
         assert_eq!(
             observe(&home, &m, &agent("idle")).ok(),
             Some(TaskState::Working)
@@ -1390,6 +1392,33 @@ mod tests {
             observe(&home, &m, &agent("idle")).ok(),
             Some(TaskState::Done)
         );
+    }
+
+    #[test]
+    fn new_work_counts_until_the_grace_ends_to_the_second() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let report = wt.join(COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let order = 1_790_000_000;
+        // Written an hour before the order: it answers the old work.
+        fs::File::options()
+            .write(true)
+            .open(&report)
+            .and_then(|f| {
+                f.set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(order - 3_600),
+                )
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        m.extra
+            .insert(ORDER_AT.into(), crate::time::utc_from_unix(order).into());
+        assert!(resumed(&m, &report, order));
+        assert!(resumed(&m, &report, order + RESUME_GRACE_SECS - 1));
+        assert!(!resumed(&m, &report, order + RESUME_GRACE_SECS));
+        // Written after the order: the new work is answered.
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!resumed(&m, &report, order));
     }
 
     #[test]

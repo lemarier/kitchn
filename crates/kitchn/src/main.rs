@@ -367,6 +367,7 @@ enum Command {
         confirm: bool,
     },
     /// Mark a cook finished by hand: it counts as done and tidy closes its tab.
+    #[command(override_usage = "kitchn done <TASK> <WHY>...")]
     Done {
         /// The task id.
         task: String,
@@ -867,6 +868,15 @@ mod tests {
         assert_eq!(
             done(&["shop-i3", "merged,", "checks", "green"]).as_deref(),
             Ok("shop-i3: merged, checks green")
+        );
+        // The usage says the reason is required, as kitchn enforces.
+        let usage = Cli::try_parse_from(["kitchn", "done", "--help"])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            usage.contains("Usage: kitchn done <TASK> <WHY>..."),
+            "{usage}"
         );
         // The task itself is still required by clap.
         assert!(done(&[]).is_err_and(|e| e.contains("<TASK>")));

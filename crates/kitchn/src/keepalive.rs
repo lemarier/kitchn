@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use kitchn_core::{
-    Activity, ActivityKind, AskAction, Asking, BlockId, Home, RexCli, TaskId, record_activity,
+    Activity, ActivityKind, AskAction, Asking, BlockId, Home, Pick, RexCli, TaskId, record_activity,
 };
 
 use crate::sous::{Ensured, Sous, SousMeta};
@@ -413,14 +413,16 @@ pub fn notice_answered(home: &Home, name: &str, only: Option<u32>) -> Option<u32
     (open == 1).then_some(n)
 }
 
-/// Answers the sous-chef `name`'s questions under `id` with an answer that
-/// is not the keeps-closing notice's: question `only`, or with no number
-/// every open one but the notice, which stays open for its own numbered
-/// answer (answering it here would apply no decision). `None` when
-/// nothing matching was open.
+/// Records an answer to the sous-chef `name`'s questions under `id` that is
+/// not the keeps-closing notice's: question `only`, or with no number every
+/// open one but the notice, which stays open for its own numbered answer
+/// (answering it here would apply no decision). One locked step, so of two
+/// answers to one question exactly one is recorded. Returns the numbers
+/// answered.
 ///
 /// # Errors
-/// When the questions cannot be written.
+/// As [`kitchn_core::answer_open_questions`]: a question answered already,
+/// a number never asked, nothing open.
 pub fn answer_others(
     home: &Home,
     name: &str,
@@ -429,24 +431,14 @@ pub fn answer_others(
     text: &str,
     by: &str,
     now: &str,
-) -> Result<Option<Vec<u32>>> {
-    let Some(notice) = open_notice(home, name).filter(|_| only.is_none()) else {
-        return Ok(kitchn_core::answer_open_questions(
-            home, id, only, text, by, now,
-        )?);
+) -> kitchn_core::Result<Vec<u32>> {
+    let pick = match only {
+        Some(n) => Pick::One(n),
+        None => Pick::Open {
+            except: open_notice(home, name),
+        },
     };
-    let others: Vec<u32> = kitchn_core::questions(home, id)
-        .iter()
-        .filter(|q| q.is_open() && q.n != notice)
-        .map(|q| q.n)
-        .collect();
-    let mut answered = Vec::with_capacity(others.len());
-    for n in others {
-        if let Some(done) = kitchn_core::answer_open_questions(home, id, Some(n), text, by, now)? {
-            answered.extend(done);
-        }
-    }
-    Ok((!answered.is_empty()).then_some(answered))
+    kitchn_core::answer_open_questions(home, id, pick, text, by, now)
 }
 
 /// Asks the owner, once while it stays open, what to do with a sous-chef
@@ -517,13 +509,19 @@ pub fn answer_notice(
     text: &str,
     by: &str,
 ) -> Result<()> {
-    match text.parse::<Choice>()? {
-        Choice::Reopen => {
-            crate::sous::ensure_by(root, None, true, Trigger::Answer)?;
-        }
-        Choice::Leave => crate::sous::switch(root, false)?,
+    let choice = text.parse::<Choice>()?;
+    let id = task_id(name)?;
+    let at = now_utc();
+    // Recorded first, so a second answer to the notice acts on nothing.
+    kitchn_core::answer_open_questions(home, &id, Pick::One(n), text, by, &at)?;
+    let acted = match choice {
+        Choice::Reopen => crate::sous::ensure_by(root, None, true, Trigger::Answer).map(|_| ()),
+        Choice::Leave => crate::sous::switch(root, false),
+    };
+    if let Err(e) = acted {
+        kitchn_core::withdraw_answer(home, &id, &[n], text, by, &at)?;
+        return Err(e.context(format!("Q{n} is open again")));
     }
-    kitchn_core::answer_open_questions(home, &task_id(name)?, Some(n), text, by, &now_utc())?;
     println!("answered the sous-chef Q{n}");
     Ok(())
 }
@@ -792,7 +790,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"))
             .unwrap_or_else(|| unreachable!("raised"));
         let id = task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
-        kitchn_core::answer_open_questions(&home, &id, Some(n), LEAVE, "owner", "t")
+        kitchn_core::answer_open_questions(&home, &id, Pick::One(n), LEAVE, "owner", "t")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(open_notice(&home, "eu"), None);
         let again = raise_notice(&home, "eu").unwrap_or_else(|e| unreachable!("{e}"));
@@ -829,19 +827,23 @@ mod tests {
             .map_or_else(|e| unreachable!("{e}"), |q| q.n);
         let answered = answer_others(&home, "eu", &id, None, "i12", "owner", "t2")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(answered, Some(vec![other]));
+        assert_eq!(answered, vec![other]);
         assert_eq!(open_notice(&home, "eu"), Some(n), "the notice still waits");
         // Nothing else open: an unnumbered answer answers nothing here.
-        let again = answer_others(&home, "eu", &id, None, "x", "owner", "t3")
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(again, None);
+        let again = answer_others(&home, "eu", &id, None, "x", "owner", "t3");
+        assert!(matches!(again, Err(kitchn_core::Error::NothingOpen { .. })));
         assert_eq!(open_notice(&home, "eu"), Some(n));
         // A numbered answer to another question still answers it.
         let third = kitchn_core::record_question(&home, &id, Asking::text("merge?"), "t")
             .map_or_else(|e| unreachable!("{e}"), |q| q.n);
         let numbered = answer_others(&home, "eu", &id, Some(third), "yes", "owner", "t4")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(numbered, Some(vec![third]));
+        assert_eq!(numbered, vec![third]);
+        let twice = answer_others(&home, "eu", &id, Some(third), "yes", "owner", "t5");
+        assert!(matches!(
+            twice,
+            Err(kitchn_core::Error::AlreadyAnswered { n, .. }) if n == third
+        ));
     }
 
     #[test]

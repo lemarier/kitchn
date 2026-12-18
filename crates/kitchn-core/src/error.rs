@@ -107,6 +107,28 @@ pub enum Error {
         /// The lock file.
         path: PathBuf,
     },
+    /// The question has its answer already: it is never answered twice.
+    #[error("Q{n} is already answered: {answer}")]
+    AlreadyAnswered {
+        /// The question's number.
+        n: u32,
+        /// The answer it has.
+        answer: String,
+    },
+    /// No question with this number.
+    #[error("{task} has no Q{n}")]
+    NoQuestion {
+        /// Who would have asked it.
+        task: String,
+        /// The number asked for.
+        n: u32,
+    },
+    /// An answer without a number, with no question open to take it.
+    #[error("{task} has no open question")]
+    NothingOpen {
+        /// Who would have asked one.
+        task: String,
+    },
     /// A `rex` command failed or answered something unexpected.
     #[error("rex {command}: {message}")]
     Rex {

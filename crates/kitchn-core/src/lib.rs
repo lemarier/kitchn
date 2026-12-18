@@ -33,8 +33,8 @@ pub use memory::{
     entry_line,
 };
 pub use question::{
-    AskAction, Asking, Question, answer, answer_open as answer_open_questions, ask, open_questions,
-    questions, record as record_question,
+    AskAction, Asking, Pick, Question, answer, answer_open as answer_open_questions, ask,
+    open_questions, questions, record as record_question, withdraw as withdraw_answer,
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
 pub use state::{

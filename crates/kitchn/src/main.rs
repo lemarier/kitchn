@@ -298,7 +298,8 @@ enum Command {
         /// The pull request number.
         pr: u64,
     },
-    /// Answer a worker's open question: typed into its tab and recorded.
+    /// Answer a worker's open question: recorded, then typed into its tab.
+    /// A question is answered once: an answered one is refused, nothing typed.
     Answer {
         /// Who answers: sous-chef or owner (owner also tells the sous-chef).
         #[arg(long, default_value = "sous-chef", value_parser = ["sous-chef", "owner"])]

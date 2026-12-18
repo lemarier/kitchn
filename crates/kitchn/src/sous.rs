@@ -1396,8 +1396,15 @@ mod tests {
             "the answer forces one start"
         );
         let qs = || kitchn_core::questions(&home, &id);
-        kitchn_core::answer_open_questions(&home, &id, Some(1), "reopen it", "owner", "t")
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::answer_open_questions(
+            &home,
+            &id,
+            kitchn_core::Pick::One(1),
+            "reopen it",
+            "owner",
+            "t",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             !admit(&home, &sous, 1_340, false, sweep).unwrap_or(true),
             "the next close inside the window is not reopened"

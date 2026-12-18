@@ -215,7 +215,7 @@ pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
         done: None,
         extra,
     };
-    crate::launch::save_locked(home, &meta)?;
+    crate::launch::save_new_in_worktree(home, &meta)?;
     let out = output_path(home, &meta);
     Ok(Prepared {
         meta,
@@ -266,7 +266,7 @@ pub fn open(home: &Home, rex: &RexCli, mut p: Prepared, place: Place) -> Result<
     };
     p.meta.window = Some(pane.window.clone());
     p.meta.block = Some(pane.block.clone());
-    if let Err(e) = crate::launch::save_locked(home, &p.meta) {
+    if let Err(e) = crate::launch::save_launched_locked(home, &p.meta) {
         // The researcher runs: its record must never be released as unopened.
         return Err(anyhow::Error::new(OpenedUnsaved {
             id: p.meta.id.clone(),

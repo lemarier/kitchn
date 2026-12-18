@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli, TaskMeta};
 
 /// The agent's program: `KR_CLAUDE_BIN` / `KR_CODEX_BIN`, else the first on
@@ -344,6 +344,19 @@ pub fn save_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
     Ok(home.save(meta)?)
 }
 
+/// Saves a launcher's first record of a task in a checkout under the house
+/// lock, refusing when the checkout is gone: a dishwash may have moved it
+/// between the launcher's checks and this save.
+pub fn save_new_in_worktree(home: &Home, meta: &TaskMeta) -> Result<()> {
+    let _lock = home.lock()?;
+    if let Some(wt) = meta.worktree.as_deref()
+        && !wt.is_dir()
+    {
+        bail!("its worktree is gone: {}", wt.display());
+    }
+    Ok(home.save(meta)?)
+}
+
 /// [`Home::save_launched`] under the house lock.
 pub fn save_launched_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
     let _lock = home.lock()?;
@@ -363,6 +376,51 @@ pub fn spawn_detached(program: &Path, args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(wt: Option<PathBuf>) -> TaskMeta {
+        TaskMeta {
+            id: kitchn_core::TaskId::new("app-research-x").unwrap_or_else(|e| unreachable!("{e}")),
+            role: kitchn_core::Role::Commis,
+            repo: "o/app".into(),
+            root: "/r".into(),
+            worktree: wt,
+            agent: Agent::Claude,
+            window: None,
+            block: None,
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_first_record_is_saved_while_its_checkout_exists() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let m = record(Some(tmp.path().to_path_buf()));
+        assert!(save_new_in_worktree(&home, &m).is_ok());
+        assert!(home.load(&m.id).is_ok());
+        // A record with no checkout has nothing to check.
+        assert!(save_new_in_worktree(&home, &record(None)).is_ok());
+    }
+
+    #[test]
+    fn a_first_record_whose_checkout_was_moved_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let m = record(Some(tmp.path().join("moved")));
+        let err = save_new_in_worktree(&home, &m)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("worktree is gone"));
+        assert!(home.load(&m.id).is_err());
+    }
 
     #[test]
     fn a_run_that_does_not_start_keeps_the_last_result() {

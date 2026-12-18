@@ -282,7 +282,7 @@ fn open_tab(
     let pane = ops.open_gardener(place)?;
     meta.window = Some(pane.window.clone());
     meta.block = Some(pane.block.clone());
-    if let Err(e) = crate::launch::save_locked(home, meta) {
+    if let Err(e) = crate::launch::save_launched_locked(home, meta) {
         // Its agent has not started (no go file): close it rather than leave
         // a pane no record names.
         ops.close(&pane.block);
@@ -540,7 +540,7 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
         let brief = render_brief(&home, &repo, (&id, &wt, &pdir, &base_sha), &research, goal)?;
         fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
         let mut meta = gardener_meta(&repo, &id, &wt, agent, (goal, &base_sha, &research));
-        crate::launch::save_locked(&home, &meta)?;
+        crate::launch::save_new_in_worktree(&home, &meta)?;
         let go = tdir.join(GO_FILE);
         let ops = RexTab {
             home: &home,
@@ -720,6 +720,8 @@ mod tests {
         fail_at: usize,
         /// Makes the gardener's record unwritable once its pane opens.
         lock_gardener: bool,
+        /// Protects the gardener's task once its pane opens, as `kitchn protect` may.
+        protect_gardener: bool,
         log: std::cell::RefCell<Vec<String>>,
         research_opened: std::cell::Cell<usize>,
     }
@@ -767,6 +769,15 @@ mod tests {
         fn open_gardener(&self, place: Place) -> Result<Pane> {
             if self.lock_gardener {
                 set_mode(&self.home.task_dir(&self.gardener), 0o500);
+            }
+            if self.protect_gardener {
+                let mut m = self
+                    .home
+                    .load(&self.gardener)
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+                m.extra
+                    .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+                self.home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
             }
             self.log.borrow_mut().push(format!(
                 "gardener left={} go={}",
@@ -839,6 +850,7 @@ mod tests {
             go: go.clone(),
             fail_at: 0,
             lock_gardener: false,
+            protect_gardener: false,
             log: std::cell::RefCell::default(),
             research_opened: std::cell::Cell::new(0),
         };
@@ -861,6 +873,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_protection_made_while_the_gardener_opens_is_kept() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _repo, mut meta, research) = tab_fixture(tmp.path());
+        let go = home.task_dir(&meta.id).join(GO_FILE);
+        let ops = FakeTab {
+            home: &home,
+            gardener: meta.id.clone(),
+            go: go.clone(),
+            fail_at: 0,
+            lock_gardener: false,
+            protect_gardener: true,
+            log: std::cell::RefCell::default(),
+            research_opened: std::cell::Cell::new(0),
+        };
+        open_tab(&home, &ops, research, &mut meta, &go).unwrap_or_else(|e| unreachable!("{e}"));
+        let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(saved.block.is_some());
+        assert!(saved.extra_str("protected_at").is_some());
+    }
+
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
@@ -878,6 +911,7 @@ mod tests {
             go: go.clone(),
             fail_at: 0,
             lock_gardener: true,
+            protect_gardener: false,
             log: std::cell::RefCell::default(),
             research_opened: std::cell::Cell::new(0),
         };
@@ -976,6 +1010,7 @@ mod tests {
             go: go.clone(),
             fail_at: 2,
             lock_gardener: false,
+            protect_gardener: false,
             log: std::cell::RefCell::default(),
             research_opened: std::cell::Cell::new(0),
         };

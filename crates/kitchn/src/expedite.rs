@@ -367,7 +367,7 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     let mut meta = record(&id, &repo, &change, &base, wt.clone(), agent);
-    crate::launch::save_locked(&home, &meta)?;
+    crate::launch::save_new_in_worktree(&home, &meta)?;
     let out = output_path(&home, &meta);
     let opened = Headless {
         title: format!("expedite #{}", change.number),
@@ -393,7 +393,7 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     };
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
-    crate::launch::save_locked(&home, &meta)?;
+    crate::launch::save_launched_locked(&home, &meta)?;
     println!("{id}\t{}\t{}", pane.block, out.display());
     say(&format!(
         "Review of #{} started with {agent} in {}",

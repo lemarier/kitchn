@@ -30,6 +30,7 @@ mod human;
 mod inspect;
 mod issue;
 mod keepalive;
+mod lane;
 mod launch;
 mod memory;
 mod new;

@@ -23,20 +23,10 @@ pub(crate) const NARROW: u16 = 100;
 
 pub(crate) use crate::palette::quiet;
 
-/// Where a task stands for the owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Lane {
-    /// Nothing moves until the owner acts.
-    NeedsYou,
-    /// An agent or kitchn's loop has it.
-    Working,
-    /// Ended, or with people outside kitchn (a pull request in review).
-    Settled,
-}
+pub(crate) use crate::lane::Lane;
 
+// How the board draws a lane.
 impl Lane {
-    pub(crate) const ALL: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Settled];
-
     pub(crate) const fn title(self) -> &'static str {
         match self {
             Self::NeedsYou => "NEEDS YOU",
@@ -99,66 +89,60 @@ pub(crate) struct Place {
     pub(crate) why: String,
 }
 
-/// Where `r` stands. Needs you counts only what the owner must act on: a
-/// failed task, one blocked on a permission or trust prompt, a sound cook
-/// whose push or pull request waits on a yes. A cook's question goes to its
-/// sous-chef first, and a finished cook not yet inspected is kitchn's to
-/// move on: both stay in Working.
+/// Where `r` stands: its lane from [`crate::lane::lane`], the one rule
+/// `status` groups by too, then its glyph and what it waits on.
 pub(crate) fn place(r: &TaskRow) -> Place {
-    let it = |lane, glyph, color, why: String| Place {
+    use kitchn_core::TaskState;
+    let lane = crate::lane::lane(&r.state, r.settled, r.step, r.waiting);
+    let it = |glyph, color, why: String| Place {
         lane,
         glyph,
         color,
         why,
     };
-    match (&r.state, r.step) {
-        (kitchn_core::TaskState::Failed, _) => it(
-            Lane::NeedsYou,
+    match (&r.state, r.step, r.waiting) {
+        (TaskState::Failed, _, _) => it(
             "✗",
             BAD,
             "failed: look at its terminal, then cook it again or close it".into(),
         ),
-        (kitchn_core::TaskState::Blocked(k), _) if k != "question" => it(
-            Lane::NeedsYou,
-            "!",
-            ASK,
-            format!("blocked on {k}: answer in its terminal"),
+        (TaskState::Blocked(k), _, _) if k != "question" => {
+            it("!", ASK, format!("blocked on {k}: answer in its terminal"))
+        }
+        (TaskState::Blocked(_), _, _) => it("?", ASK, "asked its sous-chef".into()),
+        (TaskState::Starting, _, _) => it("◌", BUSY, "starting".into()),
+        (TaskState::Working, _, _) => it("●", BUSY, r.stage.clone()),
+        (TaskState::Done, _, _) if r.settled => it("✓", GOOD, "done".into()),
+        (TaskState::Done, Some(Stage::Ready), Some(Waiting::Push(n))) => it(
+            "↑",
+            GOOD,
+            format!("sound: push {n} commit{} and open its PR", plural(n)),
         ),
-        (kitchn_core::TaskState::Blocked(_), _) => {
-            it(Lane::Working, "?", ASK, "asked its sous-chef".into())
+        (TaskState::Done, Some(Stage::Ready), Some(Waiting::Pr)) => {
+            it("↑", GOOD, "sound: open its PR".into())
         }
-        (_, Some(Stage::Ready)) => match r.waiting {
-            Some(Waiting::Push(n)) => it(
-                Lane::NeedsYou,
-                "↑",
-                GOOD,
-                format!("sound: push {n} commit{} and open its PR", plural(n)),
-            ),
-            Some(Waiting::Pr) => it(Lane::NeedsYou, "↑", GOOD, "sound: open its PR".into()),
-            None => it(Lane::Settled, "✓", GOOD, "sound".into()),
-        },
+        (TaskState::Done, Some(Stage::Ready), None) => it("✓", GOOD, "sound".into()),
         // Commits made after its pull request opened wait on a push.
-        (_, Some(Stage::InReview)) => match r.waiting {
-            Some(Waiting::Push(n)) => it(
-                Lane::NeedsYou,
-                "↑",
-                GOOD,
-                format!("push {n} new commit{} to its PR", plural(n)),
-            ),
-            Some(Waiting::Pr) | None => it(Lane::Settled, "◎", GOOD, r.stage.clone()),
-        },
-        (kitchn_core::TaskState::Starting, _) => it(Lane::Working, "◌", BUSY, "starting".into()),
-        (kitchn_core::TaskState::Done, Some(Stage::ToInspect)) => {
-            it(Lane::Working, "●", BUSY, "done: inspection next".into())
+        (TaskState::Done, Some(Stage::InReview), Some(Waiting::Push(n))) => it(
+            "↑",
+            GOOD,
+            format!("push {n} new commit{} to its PR", plural(n)),
+        ),
+        (TaskState::Done, Some(Stage::InReview), Some(Waiting::Pr) | None) => {
+            it("◎", GOOD, r.stage.clone())
         }
-        (kitchn_core::TaskState::Done, Some(Stage::Inspecting)) => {
-            it(Lane::Working, "●", BUSY, "done: being inspected".into())
+        (TaskState::Done, Some(Stage::ToInspect), _) => {
+            it("●", BUSY, "done: inspection next".into())
         }
-        (kitchn_core::TaskState::Done, Some(Stage::Revise)) => {
-            it(Lane::Working, "●", BUSY, "revise: fix round next".into())
+        (TaskState::Done, Some(Stage::Inspecting), _) => {
+            it("●", BUSY, "done: being inspected".into())
         }
-        (kitchn_core::TaskState::Done, _) => it(Lane::Settled, "✓", GOOD, "done".into()),
-        (kitchn_core::TaskState::Working, _) => it(Lane::Working, "●", BUSY, r.stage.clone()),
+        (TaskState::Done, Some(Stage::Revise), _) => it("●", BUSY, "revise: fix round next".into()),
+        (
+            TaskState::Done,
+            Some(Stage::Cooking | Stage::Fixing | Stage::Question | Stage::Failed) | None,
+            _,
+        ) => it("✓", GOOD, "done".into()),
     }
 }
 
@@ -426,7 +410,22 @@ mod tests {
             branch: None,
             pr: None,
             waiting,
+            settled: false,
         }
+    }
+
+    #[test]
+    fn a_settled_record_shows_done_whatever_its_last_verdict() {
+        let mut merged = row(TaskState::Done, Some(Stage::Revise), None);
+        merged.settled = true;
+        let at = place(&merged);
+        assert_eq!(
+            (at.lane, at.glyph, at.why.as_str()),
+            (Lane::Settled, "✓", "done")
+        );
+        // Not settled, the same cook waits on its fix round.
+        merged.settled = false;
+        assert_eq!(place(&merged).lane, Lane::Working);
     }
 
     #[test]

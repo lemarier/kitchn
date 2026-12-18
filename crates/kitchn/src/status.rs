@@ -7,6 +7,7 @@ use std::fs;
 use anyhow::{Context, Result};
 
 use crate::human::{self, Cell, Glyph, Look, Table, Tone};
+use crate::lane::Lane;
 use kitchn_core::{
     Home, Observation, RexCli, TaskId, TaskMeta, TaskState, output_path, state_of, state_why,
 };
@@ -177,23 +178,13 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
         writeln!(out)?;
         return Ok(());
     }
-    let rows = tasks
-        .into_iter()
-        .map(|meta| {
-            let state = steady_state(&home, &meta, state_of(&home, &meta, &rex))?;
-            let heard = kitchn_core::recent_activity(&home, &meta.id, 1)
-                .pop()
-                .map(|a| a.at)
-                .or_else(|| meta.created_at.clone());
-            let output = output_path(&home, &meta);
-            Ok(Row {
-                meta,
-                state,
-                heard,
-                output,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // A cook's lane may rest on its inspections, which are open tasks
+    // even when only the cook is named.
+    let rows = if ids.is_empty() {
+        read_rows(&home, &rex, &tasks, &tasks)?
+    } else {
+        read_rows(&home, &rex, &tasks, &home.open_tasks()?.0)?
+    };
     let asks = if ids.is_empty() {
         owner_questions(&home)
     } else {
@@ -206,6 +197,39 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
     };
     write!(out, "{}", render(&Look::stdout(), &rows, &asks, list))?;
     Ok(())
+}
+
+/// The rows of `tasks`, each in its lane; `open` holds the inspections a
+/// cook's lane may rest on.
+fn read_rows(home: &Home, rex: &RexCli, tasks: &[TaskMeta], open: &[TaskMeta]) -> Result<Vec<Row>> {
+    tasks
+        .iter()
+        .map(|meta| {
+            let state = steady_state(home, meta, state_of(home, meta, rex))?;
+            let lane = crate::lane::of_task(home, rex, open, meta, &state);
+            let heard = kitchn_core::recent_activity(home, &meta.id, 1)
+                .pop()
+                .map(|a| a.at)
+                .or_else(|| meta.created_at.clone());
+            Ok(Row {
+                output: output_path(home, meta),
+                meta: meta.clone(),
+                state,
+                heard,
+                lane,
+            })
+        })
+        .collect()
+}
+
+/// Each open task's id and lane, as plain `status` groups them.
+#[cfg(test)]
+pub(crate) fn lanes(home: &Home, rex: &RexCli) -> Result<Vec<(String, Lane)>> {
+    let open = home.open_tasks()?.0;
+    Ok(read_rows(home, rex, &open, &open)?
+        .into_iter()
+        .map(|r| (r.meta.id.to_string(), r.lane))
+        .collect())
 }
 
 /// How many settled tasks plain `status` shows without `--all`, newest
@@ -268,56 +292,38 @@ struct Row {
     /// When it was last heard from (its latest activity, else its start).
     heard: Option<String>,
     output: std::path::PathBuf,
+    /// Its lane, by [`crate::lane::of_task`].
+    lane: Lane,
 }
 
-/// Where a task is grouped. What needs the owner are the sous-chefs'
-/// questions, not tasks: a cook's question goes to its sous-chef.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Group {
-    /// Failed, or held by a prompt in its tab.
-    Stuck,
-    /// At work, or waiting on its sous-chef's answer.
-    Working,
-    Settled,
+/// A group's heading and count in plain `status`. The group is the task's
+/// [`Lane`], the board's rule; what needs the owner among tasks is stuck
+/// (failed, held by a prompt, or sound work waiting on a push), apart
+/// from the sous-chefs' questions.
+const fn heading(lane: Lane) -> &'static str {
+    match lane {
+        Lane::NeedsYou => "STUCK",
+        Lane::Working => "WORKING",
+        Lane::Settled => "SETTLED",
+    }
 }
 
-impl Group {
-    const ALL: [Self; 3] = [Self::Stuck, Self::Working, Self::Settled];
-
-    fn of(state: &TaskState) -> Self {
-        match state {
-            TaskState::Blocked(kind) if kind == "question" => Self::Working,
-            TaskState::Blocked(_) | TaskState::Failed => Self::Stuck,
-            TaskState::Working | TaskState::Starting => Self::Working,
-            TaskState::Done => Self::Settled,
-        }
-    }
-
-    const fn heading(self) -> &'static str {
-        match self {
-            Self::Stuck => "STUCK",
-            Self::Working => "WORKING",
-            Self::Settled => "SETTLED",
-        }
-    }
-
-    fn count(self, n: usize) -> String {
-        match self {
-            Self::Stuck => format!("{n} stuck"),
-            Self::Working => format!("{n} working"),
-            Self::Settled => format!("{n} settled"),
-        }
+fn count(lane: Lane, n: usize) -> String {
+    match lane {
+        Lane::NeedsYou => format!("{n} stuck"),
+        Lane::Working => format!("{n} working"),
+        Lane::Settled => format!("{n} settled"),
     }
 }
 
 /// A task's row: glyph, id, title, agent, state in its group's colour,
 /// when it was last heard from, and with `paths` its output path.
-fn task_cells(look: &Look, r: &Row, group: Group, paths: bool) -> Vec<Cell> {
-    let tone = match group {
-        Group::Stuck if r.state == TaskState::Failed => Tone::Failed,
-        Group::Stuck => Tone::Owner,
-        Group::Working => Tone::Work,
-        Group::Settled => Tone::Done,
+fn task_cells(look: &Look, r: &Row, paths: bool) -> Vec<Cell> {
+    let tone = match r.lane {
+        Lane::NeedsYou if r.state == TaskState::Failed => Tone::Failed,
+        Lane::NeedsYou => Tone::Owner,
+        Lane::Working => Tone::Work,
+        Lane::Settled => Tone::Done,
     };
     let mut cells = vec![
         look.glyph_cell(Glyph::of_state(&r.state)),
@@ -334,9 +340,11 @@ fn task_cells(look: &Look, r: &Row, group: Group, paths: bool) -> Vec<Cell> {
 }
 
 /// The next step: answer the first question to the owner, else look at
-/// the first stuck task.
+/// the first task that stopped.
 fn next_step(rows: &[Row], asks: &[Asked]) -> Option<String> {
-    let stuck = rows.iter().find(|r| Group::of(&r.state) == Group::Stuck);
+    let stuck = rows
+        .iter()
+        .find(|r| r.lane == Lane::NeedsYou && r.state != TaskState::Done);
     match (asks.first(), stuck) {
         (Some(q), _) => Some(format!(
             "kitchn board to answer Q{} ({}'s sous-chef)",
@@ -353,14 +361,9 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
     if rows.is_empty() && asks.is_empty() {
         return format!("Nothing open.\n{}\n", look.next("kitchn cook \"<task>\""));
     }
-    let counts: Vec<(Group, usize)> = Group::ALL
+    let counts: Vec<(Lane, usize)> = Lane::ALL
         .iter()
-        .map(|g| {
-            (
-                *g,
-                rows.iter().filter(|r| Group::of(&r.state) == *g).count(),
-            )
-        })
+        .map(|g| (*g, rows.iter().filter(|r| r.lane == *g).count()))
         .collect();
     let mut summary: Vec<String> = Vec::new();
     match asks.len() {
@@ -372,7 +375,7 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
         counts
             .iter()
             .filter(|(_, n)| *n > 0)
-            .map(|(g, n)| g.count(*n)),
+            .map(|(g, n)| count(*g, *n)),
     );
     let mut text = format!("{}\n\n", summary.join(" · "));
     let mut table = Table::with_flex(2).capped(1, ID_CELLS);
@@ -395,19 +398,16 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
         if *n == 0 {
             continue;
         }
-        headings.push((table.len(), group.heading()));
-        let mut shown: Vec<&Row> = rows
-            .iter()
-            .filter(|r| Group::of(&r.state) == *group)
-            .collect();
-        if *group == Group::Settled && !list.all {
+        headings.push((table.len(), heading(*group)));
+        let mut shown: Vec<&Row> = rows.iter().filter(|r| r.lane == *group).collect();
+        if *group == Lane::Settled && !list.all {
             // Newest first; RFC 3339 times sort as text.
             shown.sort_by(|a, b| b.heard.cmp(&a.heard));
             hidden = shown.len().saturating_sub(SETTLED_SHOWN);
             shown.truncate(SETTLED_SHOWN);
         }
         for r in shown {
-            table.row(task_cells(look, r, *group, list.paths));
+            table.row(task_cells(look, r, list.paths));
         }
     }
     for (i, line) in table.lines(look, 2).iter().enumerate() {
@@ -577,6 +577,7 @@ mod tests {
         Row {
             output: format!("/Users/dana/.kitchn-rex/tasks/{id}/report.md").into(),
             meta,
+            lane: crate::lane::lane(&state, false, None, None),
             state,
             heard: Some(heard.into()),
         }

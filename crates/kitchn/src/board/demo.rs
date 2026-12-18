@@ -92,6 +92,8 @@ struct Spec {
     heard: Option<u64>,
     outcome: Option<&'static str>,
     waiting: Option<Waiting>,
+    /// Why the sous-chef marked it done (`kitchn done`), if it did.
+    marked: Option<&'static str>,
     detail: &'static str,
 }
 
@@ -115,7 +117,11 @@ impl Spec {
             subject: None,
             created_at: Some(ago(180)),
             released_at: None,
-            done: None,
+            done: self.marked.map(|why| kitchn_core::MarkedDone {
+                // Marked ten minutes after it was last heard from.
+                at: ago(self.heard.unwrap_or(0).saturating_sub(10)),
+                why: why.to_owned(),
+            }),
             extra: BTreeMap::new(),
         })
     }
@@ -163,6 +169,7 @@ impl Spec {
             branch: self.branch.map(str::to_owned),
             pr: m.pr,
             waiting: self.waiting,
+            settled: crate::lane::record_settles(&m),
         })
     }
 }
@@ -184,6 +191,7 @@ fn cook(id: &'static str, project: &'static str, n: u64, agent: Agent, state: Ta
         heard: None,
         outcome: None,
         waiting: None,
+        marked: None,
         detail: "",
     }
 }
@@ -296,6 +304,18 @@ fn settled() -> Vec<Spec> {
             outcome: Some("done"),
             detail: "done",
             ..cook("acme-i33", "acme", 33, Agent::Codex, TaskState::Done)
+        },
+        // Merged by hand after an inspection asked for changes: the mark
+        // settles it, whatever the old verdict says.
+        Spec {
+            branch: Some("dana/retry-failed-webhook-deliveries"),
+            inspection: "revise (2)",
+            ping: Some((330, "done: retries with backoff, 6 new tests", None)),
+            heard: Some(320),
+            outcome: Some("done"),
+            marked: Some("Reviewed; merged by merge 3"),
+            detail: "done",
+            ..cook("acme-i31", "acme", 31, Agent::Claude, TaskState::Done)
         },
         // A written task: no issue number, its title from its branch.
         Spec {
@@ -1113,9 +1133,9 @@ mod tests {
     #[test]
     fn the_project_board_holds_only_its_project() {
         let demo = house();
-        assert_eq!(demo.snap.tasks.len(), 9);
+        assert_eq!(demo.snap.tasks.len(), 10);
         assert!(demo.snap.tasks.iter().all(|r| r.repo == PROJECT));
-        assert_eq!(demo.all.tasks.len(), 11);
+        assert_eq!(demo.all.tasks.len(), 12);
         assert_eq!(demo.snap.questions.len(), 2);
         assert_eq!(demo.all.questions.len(), 3);
     }

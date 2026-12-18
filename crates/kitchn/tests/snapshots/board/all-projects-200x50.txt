@@ -1,4 +1,4 @@
- kitchn all projects    Tasks 11  Issues  Questions 3  Memory  Setup                ● acme ● demo fresh   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free
+ kitchn all projects    Tasks 9  Issues  Questions 3  Memory  Setup                 ● acme ● demo fresh   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                                    4 │ Q1  sous-chef · demo                                                                                           to you · asked 48m ago
  ▌? demo Q1  The onboarding plan has 6 issues. Start coo…   48m │
@@ -15,7 +15,7 @@
   ◌ demo #7    onboarding checklist copy                        │
   ● acme PR #118 review                                      3m │
                                                                 │
- SETTLED  f shows                                             2 │
+ SETTLED  f shows                                             3 │
                                                                 │
                                                                 │
                                                                 │

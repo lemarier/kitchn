@@ -1,4 +1,4 @@
- kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
 ──────────────────────────────────────────────────────────────────────────────────────────
  PROJECT MEMORY  notes from earlier work, put into every brief
 

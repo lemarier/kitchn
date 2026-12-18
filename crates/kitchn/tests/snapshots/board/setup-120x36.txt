@@ -1,4 +1,4 @@
- kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   YOU
   ▌ GitHub account  ‹ dana-acme ›                                                                               global

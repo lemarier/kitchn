@@ -71,7 +71,7 @@ fn quiet_text(frame: &mut Frame, area: Rect, text: &str) {
     );
 }
 
-/// The views with a count each (Tasks: every task; Issues: ready ones;
+/// The views with a count each (Tasks: the open ones, settled aside; Issues: ready ones;
 /// Questions: open ones; Memory: proposals and drafts); the shown one in
 /// the accent. Each view's place is kept for clicks.
 fn views(app: &App, y: u16, x: u16) -> Vec<Span<'static>> {
@@ -88,9 +88,9 @@ fn views(app: &App, y: u16, x: u16) -> Vec<Span<'static>> {
         }];
         let count = |n: usize, color| (n > 0).then(|| Span::from(format!("{n} ")).fg(color).bold());
         match view {
-            // Every task; the needs-you group counts what waits on the owner.
+            // The open tasks: settled ones wait behind `f`.
             View::Tasks => label.extend(count(
-                snap.map_or(0, |s| s.tasks.len()),
+                snap.map_or(0, Snapshot::open_count),
                 ratatui::style::Color::Reset,
             )),
             // Not read yet is not zero.

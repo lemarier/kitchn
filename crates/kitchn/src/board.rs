@@ -110,28 +110,11 @@ pub(crate) struct TaskRow {
     /// A finished cook's work left for the owner: commits GitHub does not
     /// have (count), or no pull request yet. None when nothing waits.
     waiting: Option<Waiting>,
+    /// Its record settles it: marked done, its pane closed, or released.
+    settled: bool,
 }
 
-/// What a finished cook's work waits on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Waiting {
-    /// Commits GitHub does not have.
-    Push(usize),
-    /// Pushed or never pushed, with no pull request.
-    Pr,
-}
-
-/// What waits on a finished, not hand-closed cook: read from git locally.
-fn waiting_of(m: &TaskMeta, state: &TaskState) -> Option<Waiting> {
-    if m.role != Role::Cook || *state != TaskState::Done || m.done.is_some() {
-        return None;
-    }
-    match crate::push::preview(m, String::new()).map(|p| p.commits.len()) {
-        Some(n) if n > 0 => Some(Waiting::Push(n)),
-        _ if m.pr.is_none() => Some(Waiting::Pr),
-        _ => None,
-    }
-}
+pub(crate) use crate::lane::Waiting;
 
 /// A task's latest ping (when, what, next) and when it was last heard from.
 type Ping = (String, String, Option<String>);
@@ -143,11 +126,6 @@ fn heard_from(home: &Home, id: &kitchn_core::TaskId) -> (Option<Ping>, Option<St
         .find(|a| a.kind == kitchn_core::ActivityKind::Ping)
         .map(|a| (a.at.clone(), a.text.clone(), a.next.clone()));
     (ping, recent.last().map(|a| a.at.clone()))
-}
-
-/// An inspection verdict as plain text: no markdown marks.
-fn plain(text: &str) -> String {
-    text.replace(['*', '`'], "")
 }
 
 /// A branch read as words: `david/coordinator-board-a-proposal` → `coordinator board a proposal`.
@@ -185,7 +163,7 @@ struct Snapshot {
 }
 
 /// The first line of `path` that starts with `key` (case ignored), without it.
-fn field(path: &Path, key: &str) -> Option<String> {
+pub(crate) fn field(path: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     text.lines().find_map(|l| {
         let head = l.get(..key.len())?;
@@ -353,29 +331,6 @@ fn answered_questions(home: &Home, open: &[TaskMeta], sous: &[SousRow]) -> Vec<Q
     answered
 }
 
-/// A cook's inspections, folded into its row: the latest verdict and how many.
-fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &RexCli) -> String {
-    let mine: Vec<&TaskMeta> = open
-        .iter()
-        .filter(|m| m.role == Role::Inspector && m.subject.as_ref() == Some(&cook.id))
-        .collect();
-    let Some(last) = mine.last() else {
-        return String::new();
-    };
-    let verdict = match state_of(home, last, rex) {
-        Ok(TaskState::Done) => {
-            field(&output_path(home, last), "Verdict:").unwrap_or_else(|| "?".into())
-        }
-        Ok(s) => s.to_string(),
-        Err(_) => "?".into(),
-    };
-    if mine.len() > 1 {
-        format!("{verdict} ({})", mine.len())
-    } else {
-        verdict
-    }
-}
-
 fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
     let mut snap = Snapshot {
         free: free_disk(home),
@@ -418,11 +373,6 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
             // A cook's inspections show in its row.
             for m in open.iter().filter(|m| !folded(m)) {
                 let m = m.clone();
-                let inspection = if m.role == Role::Cook {
-                    plain(&inspections(home, &open, &m, rex))
-                } else {
-                    String::new()
-                };
                 let read = state_of(home, &m, rex);
                 if let Err(e) = &read {
                     snap.errors.push(format!("{}: {e}", m.id));
@@ -431,24 +381,28 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                 // one the watcher settled, failed when it settled none.
                 let state =
                     crate::status::steady_state(home, &m, read).unwrap_or(TaskState::Failed);
-                let mut step = None;
-                let (stage_label, stage_color) = if m.role == Role::Cook {
-                    let round = m
-                        .extra_str("fix_round")
-                        .and_then(|r| r.parse().ok())
-                        .unwrap_or(0);
-                    let st = crate::board_detail::stage(&state, &inspection, round, m.pr);
-                    step = Some(st);
-                    (st.label(round, m.pr), st.color())
-                } else {
-                    (
+                let facts = (m.role == Role::Cook)
+                    .then(|| crate::lane::cook_facts(home, rex, &open, &m, &state));
+                let (stage_label, stage_color) = match &facts {
+                    Some(f) => {
+                        let round = m
+                            .extra_str("fix_round")
+                            .and_then(|r| r.parse().ok())
+                            .unwrap_or(0);
+                        (f.step.label(round, m.pr), f.step.color())
+                    }
+                    None => (
                         state.to_string(),
                         state_style(&state).fg.unwrap_or(crate::palette::TEXT),
-                    )
+                    ),
                 };
                 let (ping, heard) = heard_from(home, &m.id);
+                let (inspection, step, waiting) = facts.map_or((String::new(), None, None), |f| {
+                    (f.inspection, Some(f.step), f.waiting)
+                });
                 snap.tasks.push(TaskRow {
-                    waiting: waiting_of(&m, &state),
+                    waiting,
+                    settled: crate::lane::record_settles(&m),
                     branch: m.branch.clone(),
                     pr: m.pr,
                     step,
@@ -476,6 +430,19 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
     }
     sort_tasks(&mut snap.tasks);
     snap
+}
+
+/// The board of every project read from `home`: each listed task's id and
+/// lane, and the Tasks view's count.
+#[cfg(test)]
+pub(crate) fn lanes(home: &Home, rex: &RexCli) -> (Vec<(String, Lane)>, usize) {
+    let snap = snapshot(home, rex, None);
+    let lanes = snap
+        .tasks
+        .iter()
+        .map(|r| (r.id.clone(), look::place(r).lane))
+        .collect();
+    (lanes, snap.open_count())
 }
 
 /// Cooks first, needing attention first, then by repository and task.
@@ -553,6 +520,13 @@ impl Snapshot {
         self.tasks
             .iter()
             .filter(move |r| look::place(r).lane == lane)
+    }
+
+    /// How many tasks are open: every task but the settled ones.
+    fn open_count(&self) -> usize {
+        self.tasks
+            .len()
+            .saturating_sub(self.in_lane(Lane::Settled).count())
     }
 
     /// How many items wait on the owner, whatever the list shows: each
@@ -2057,6 +2031,7 @@ mod tests {
             branch: None,
             pr: None,
             waiting: None,
+            settled: false,
         }
     }
 
@@ -2319,7 +2294,6 @@ mod tests {
         assert_eq!(View::Setup.previous(), View::Memory);
         assert_eq!(View::Memory.previous(), View::Questions);
         assert_eq!(View::Questions.previous(), View::Issues);
-        assert_eq!(plain("**revise** (`4`)"), "revise (4)");
     }
 
     #[test]
@@ -2542,10 +2516,11 @@ mod tests {
     }
 
     #[test]
-    fn the_header_counts_every_task_and_the_answers_follow_the_question() {
+    fn the_header_counts_open_tasks_and_the_answers_follow_the_question() {
         let (_house, app) = demo_board(false);
         let lines = screen(&app, 120, 36);
-        assert!(lines[0].contains(" Tasks 9 "), "{}", lines[0]);
+        // Ten tasks, two of them settled (#33 in review, #31 merged).
+        assert!(lines[0].contains(" Tasks 8 "), "{}", lines[0]);
         let at = |needle: &str| {
             lines
                 .iter()

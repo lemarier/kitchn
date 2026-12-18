@@ -1,4 +1,4 @@
- kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  WAITING                                      2 │ Q3  sous-chef · acme                           to you · asked 24m ago
  ▌? Q3 sous-chef · acme               → you 24m │

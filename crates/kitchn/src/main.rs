@@ -113,13 +113,24 @@ enum Command {
         #[arg(required = true)]
         ids: Vec<String>,
     },
-    /// Release finished tasks and remove their worktrees, only with proof
-    /// nothing in them would be lost (the work is pushed, or on another branch
-    /// without origin).
+    /// Release finished tasks and move their worktrees to the trash, only
+    /// with proof nothing in them would be lost (the work is pushed, or on
+    /// another branch without origin). HEAD is pinned at
+    /// refs/kitchn/kept/<task> first. To restore a worktree:
+    /// `git -C <repo> worktree move <trash_path> <worktree>` (both in the
+    /// task's record).
     Dishwash {
         /// Do it; without this, only show what would be kept or released.
         #[arg(long)]
         confirm: bool,
+        /// Delete trashed worktrees instead (`git worktree remove`); a pin
+        /// goes only when its commit is on origin or another branch.
+        #[arg(long, conflicts_with = "ids")]
+        empty_trash: bool,
+        /// With --empty-trash: only worktrees trashed more than this many
+        /// days ago.
+        #[arg(long, requires = "empty_trash", value_name = "DAYS")]
+        older_than: Option<u64>,
         /// The tasks (default: every open one).
         ids: Vec<String>,
     },
@@ -496,7 +507,13 @@ fn run(cli: Cli) -> Result<()> {
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
-        Command::Dishwash { confirm, ids } => dishwash::run(confirm, &ids),
+        Command::Dishwash {
+            confirm,
+            empty_trash: true,
+            older_than,
+            ..
+        } => dishwash::empty_trash(confirm, older_than.unwrap_or(dishwash::TRASH_DAYS)),
+        Command::Dishwash { confirm, ids, .. } => dishwash::run(confirm, &ids),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }
 }

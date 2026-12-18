@@ -85,6 +85,23 @@ fn save_in_worktree(home: &Home, meta: &TaskMeta, wt: &Path, subject_id: &TaskId
     Ok(())
 }
 
+/// The error for an inspection whose pane did not open. When Rex did not
+/// confirm it, the pane may run and the record stays starting; else the
+/// record is marked launch failed, so it reads failed and is not waited on.
+fn not_opened(home: &Home, meta: &mut TaskMeta, e: anyhow::Error) -> anyhow::Error {
+    if crate::launch::open_unconfirmed(&e) {
+        return crate::launch::left_starting(&e, &meta.id);
+    }
+    meta.extra.insert(
+        kitchn_core::LAUNCH_FAILED.into(),
+        serde_json::Value::Bool(true),
+    );
+    match crate::launch::save_launched_locked(home, meta) {
+        Ok(()) => e,
+        Err(save) => e.context(format!("and marking {} failed: {save:#}", meta.id)),
+    }
+}
+
 /// `kitchn inspect`.
 pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
@@ -156,11 +173,14 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         done: None,
         extra,
     };
+    // Placed, and its agent found, before the record is saved, so a refusal
+    // here leaves none.
+    let place = place_for(&rex, &subject)?;
+    crate::launch::agent_bin(agent)?;
     save_in_worktree(&home, &meta, &wt, &subject_id)?;
 
-    let place = place_for(&rex, &subject)?;
     let out = output_path(&home, &meta);
-    let pane = Headless {
+    let opened = Headless {
         title: format!("inspect ({agent})"),
         cwd: &wt,
         task_id: id.as_str(),
@@ -171,7 +191,11 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         out: &out,
         place,
     }
-    .open(&rex, &home)?;
+    .open(&rex, &home);
+    let pane = match opened {
+        Ok(pane) => pane,
+        Err(e) => return Err(not_opened(&home, &mut meta, e)),
+    };
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
     crate::launch::save_launched_locked(&home, &meta)?;
@@ -210,6 +234,34 @@ mod tests {
         };
         home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
         meta
+    }
+
+    #[test]
+    fn an_inspection_rex_refused_is_marked_failed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut meta = commis(&home, "app-research-a-inspect-1");
+        let e = not_opened(&home, &mut meta, anyhow::anyhow!("rex split: failed"));
+        assert_eq!(e.to_string(), "rex split: failed");
+        let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(saved.launch_failed());
+    }
+
+    #[test]
+    fn an_inspection_rex_did_not_confirm_stays_starting() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut meta = commis(&home, "app-research-a-inspect-1");
+        let unconfirmed = anyhow::Error::from(kitchn_core::Error::RexUnconfirmed {
+            command: "split".into(),
+            message: "no pane in {}".into(),
+            session: "app".into(),
+        });
+        let e = not_opened(&home, &mut meta, unconfirmed);
+        assert!(format!("{e:#}").contains("kitchn done app-research-a-inspect-1"));
+        assert!(format!("{e:#}").contains("check session app"));
+        let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!saved.launch_failed() && saved.is_open());
     }
 
     #[test]

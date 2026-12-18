@@ -259,6 +259,10 @@ pub fn open(home: &Home, rex: &RexCli, mut p: Prepared, place: Place) -> Result<
     .open(rex, home);
     let pane = match opened {
         Ok(pane) => pane,
+        // Its pane may run: the record stays starting.
+        Err(e) if crate::launch::open_unconfirmed(&e) => {
+            return Err(crate::launch::left_starting(&e, &p.meta.id));
+        }
         Err(e) => {
             release_unlaunched(home, &mut p.meta);
             return Err(e);
@@ -327,6 +331,8 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
         .join(&repo.name)
         .join(format!("research-{slug}"));
     let base_sha = detached_checkout(&repo, &wt, args.base.as_deref())?;
+    // Placed before the record is saved, so a refusal here leaves none.
+    let place = repo_place(&rex, &repo.project)?;
     let prepared = prepare(
         &home,
         &repo,
@@ -341,14 +347,7 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
         },
     )?;
     let out = prepared.out.clone();
-    let pane = match repo_place(&rex, &repo.project) {
-        Ok(place) => open(&home, &rex, prepared, place)?,
-        Err(e) => {
-            let mut meta = prepared.meta;
-            release_unlaunched(&home, &mut meta);
-            return Err(e);
-        }
-    };
+    let pane = open(&home, &rex, prepared, place)?;
     println!("{id}\t{}\t{}", pane.block, out.display());
     say(&format!(
         "Research started with {agent}: tab \"research ({agent})\" in {}",

@@ -180,8 +180,6 @@ pub fn gated(go: &Path, limit_tenths: u32, program: &str, args: &[String]) -> Ve
 
 /// What opening a plan's tab needs from Rex (a fake in tests).
 trait TabOps {
-    /// Where the tab's first pane opens.
-    fn first_place(&self) -> Result<Place>;
     /// Opens a research pane (its record saved with its pane).
     fn open_research(&self, p: Prepared, place: Place) -> Result<Pane>;
     /// Opens the gardener's pane, its agent waiting for the go file.
@@ -207,15 +205,10 @@ struct Gardener<'a> {
 struct RexTab<'a> {
     home: &'a Home,
     rex: &'a RexCli,
-    repo: &'a Repo,
     gardener: Gardener<'a>,
 }
 
 impl TabOps for RexTab<'_> {
-    fn first_place(&self) -> Result<Place> {
-        repo_place(self.rex, &self.repo.project)
-    }
-
     fn open_research(&self, p: Prepared, place: Place) -> Result<Pane> {
         crate::research::open(self.home, self.rex, p, place)
     }
@@ -257,6 +250,7 @@ fn open_tab(
     research: Vec<Prepared>,
     meta: &mut TaskMeta,
     go: &Path,
+    place: Place,
 ) -> Result<Pane> {
     // A previous launch's go file would start this gardener too early.
     match fs::remove_file(go) {
@@ -266,7 +260,7 @@ fn open_tab(
     }
     let mut research = research.into_iter();
     let first = match research.next() {
-        Some(p) => Some(ops.open_research(p, ops.first_place()?)?),
+        Some(p) => Some(ops.open_research(p, place.clone())?),
         None => None,
     };
     let split = |a: &Pane, direction, ratio| Place::Split {
@@ -277,7 +271,7 @@ fn open_tab(
     };
     let place = match &first {
         Some(a) => split(a, SplitDirection::Left, 60),
-        None => ops.first_place()?,
+        None => place,
     };
     let pane = ops.open_gardener(place)?;
     meta.window = Some(pane.window.clone());
@@ -369,9 +363,11 @@ pub fn archive_previous(tdir: &Path, pdir: &Path, now: &str) -> Result<Option<Pa
 /// released, including one whose record could not be saved.
 fn release_after_failure(home: &Home, ids: Vec<TaskId>, e: &anyhow::Error) {
     let running = crate::research::opened_unsaved(e).map(|o| o.id.clone());
+    let maybe = crate::launch::may_be_running(e).map(|m| m.id.clone());
     release_unopened(
         home,
-        ids.into_iter().filter(|id| Some(id) != running.as_ref()),
+        ids.into_iter()
+            .filter(|id| Some(id) != running.as_ref() && Some(id) != maybe.as_ref()),
     );
 }
 
@@ -528,6 +524,8 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     let research: Vec<String> = research_ids.iter().map(ToString::to_string).collect();
     let mut all = research_ids;
     all.push(id.clone());
+    // Placed before any record is saved, so a refusal here leaves none.
+    let first = repo_place(&rex, &repo.project)?;
     // From the first record saved on, any failure releases what this launch
     // saved and never opened.
     let launched = (|| -> Result<Pane> {
@@ -545,7 +543,6 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
         let ops = RexTab {
             home: &home,
             rex: &rex,
-            repo: &repo,
             gardener: Gardener {
                 id: &id,
                 slug: &slug,
@@ -556,7 +553,7 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
                 go: go.clone(),
             },
         };
-        open_tab(&home, &ops, prepared, &mut meta, &go)
+        open_tab(&home, &ops, prepared, &mut meta, &go, first)
     })();
     let pane = match launched {
         Ok(pane) => pane,
@@ -735,9 +732,6 @@ mod tests {
     }
 
     impl TabOps for FakeTab<'_> {
-        fn first_place(&self) -> Result<Place> {
-            Ok(Place::NewSession { name: "app".into() })
-        }
         fn open_research(&self, p: Prepared, place: Place) -> Result<Pane> {
             let n = self.research_opened.get() + 1;
             self.research_opened.set(n);
@@ -801,6 +795,10 @@ mod tests {
         }
     }
 
+    fn tab_place() -> Place {
+        Place::NewSession { name: "app".into() }
+    }
+
     fn tab_fixture(tmp: &Path) -> (Home, Repo, TaskMeta, Vec<Prepared>) {
         let home = Home::new(tmp.join("home"));
         let repo = Repo {
@@ -854,8 +852,8 @@ mod tests {
             log: std::cell::RefCell::default(),
             research_opened: std::cell::Cell::new(0),
         };
-        let pane =
-            open_tab(&home, &ops, research, &mut meta, &go).unwrap_or_else(|e| unreachable!("{e}"));
+        let pane = open_tab(&home, &ops, research, &mut meta, &go, tab_place())
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             ops.log.borrow().clone(),
             [
@@ -888,7 +886,8 @@ mod tests {
             log: std::cell::RefCell::default(),
             research_opened: std::cell::Cell::new(0),
         };
-        open_tab(&home, &ops, research, &mut meta, &go).unwrap_or_else(|e| unreachable!("{e}"));
+        open_tab(&home, &ops, research, &mut meta, &go, tab_place())
+            .unwrap_or_else(|e| unreachable!("{e}"));
         let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(saved.block.is_some());
         assert!(saved.extra_str("protected_at").is_some());
@@ -915,7 +914,7 @@ mod tests {
             log: std::cell::RefCell::default(),
             research_opened: std::cell::Cell::new(0),
         };
-        let result = open_tab(&home, &ops, research, &mut meta, &go);
+        let result = open_tab(&home, &ops, research, &mut meta, &go, tab_place());
         set_mode(&home.task_dir(&meta.id), 0o755);
         assert!(result.is_err());
         let log = ops.log.borrow().clone();
@@ -947,6 +946,30 @@ mod tests {
         let open = |id: &TaskId| home.load(id).is_ok_and(|m| m.is_open());
         assert!(!open(&claude) && !open(&meta.id));
         assert!(open(&codex));
+    }
+
+    #[test]
+    fn cleanup_leaves_a_research_pane_rex_did_not_confirm_starting() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _repo, meta, research) = tab_fixture(tmp.path());
+        let ids: Vec<TaskId> = research.iter().map(|p| p.id().clone()).collect();
+        let (claude, codex) = (ids[0].clone(), ids[1].clone());
+        let unconfirmed = anyhow::Error::from(kitchn_core::Error::RexUnconfirmed {
+            command: "split".into(),
+            message: "no pane in {}".into(),
+            session: "app".into(),
+        });
+        let e = crate::launch::left_starting(&unconfirmed, &codex);
+        release_after_failure(
+            &home,
+            vec![claude.clone(), codex.clone(), meta.id.clone()],
+            &e,
+        );
+        let open = |id: &TaskId| home.load(id).is_ok_and(|m| m.is_open());
+        assert!(!open(&claude) && !open(&meta.id));
+        assert!(open(&codex));
+        let saved = home.load(&codex).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!saved.launch_failed());
     }
 
     #[test]
@@ -1014,7 +1037,7 @@ mod tests {
             log: std::cell::RefCell::default(),
             research_opened: std::cell::Cell::new(0),
         };
-        let err = open_tab(&home, &ops, research, &mut meta, &go)
+        let err = open_tab(&home, &ops, research, &mut meta, &go, tab_place())
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();

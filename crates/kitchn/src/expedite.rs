@@ -401,6 +401,10 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     .open(&rex, &home);
     let pane = match opened {
         Ok(pane) => pane,
+        // Its pane may run: the new record stays starting.
+        Err(e) if crate::launch::open_unconfirmed(&e) => {
+            return Err(crate::launch::left_starting(&e, &id));
+        }
         Err(e) => {
             unopened(&home, earlier.as_ref().map(|(m, _)| m), &mut meta)?;
             return Err(e);

@@ -329,11 +329,62 @@ impl Headless<'_> {
                 Ok(pane)
             }
             Err(e) => {
-                previous.restore();
-                Err(e.into())
+                let e = anyhow::Error::from(e);
+                // A pane that may be running writes its own result.
+                if open_unconfirmed(&e) {
+                    previous.discard();
+                } else {
+                    previous.restore();
+                }
+                Err(e)
             }
         }
     }
+}
+
+/// Whether an open failed without Rex saying whether the pane opened: it ran
+/// the open, but named no pane and none was found. Such a pane may be running.
+#[must_use]
+pub fn open_unconfirmed(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<kitchn_core::Error>(),
+            Some(kitchn_core::Error::RexUnconfirmed { .. })
+        )
+    })
+}
+
+/// A task whose open Rex did not confirm: its pane may be running, so its
+/// record stays starting and cleanup must leave it open.
+#[derive(Debug)]
+pub struct MayBeRunning {
+    /// The task.
+    pub id: kitchn_core::TaskId,
+}
+
+impl std::fmt::Display for MayBeRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{id} stays starting: if no pane opened for it, settle it with `kitchn done {id}`",
+            id = self.id
+        )
+    }
+}
+
+impl std::error::Error for MayBeRunning {}
+
+/// The error for a task whose pane may be running though its open failed
+/// (see [`open_unconfirmed`]): Rex's answer, then what to check.
+#[must_use]
+pub fn left_starting(e: &anyhow::Error, id: &kitchn_core::TaskId) -> anyhow::Error {
+    anyhow::Error::new(MayBeRunning { id: id.clone() }).context(format!("{e:#}"))
+}
+
+/// The task a failure left starting with a pane that may run, if any.
+#[must_use]
+pub fn may_be_running(e: &anyhow::Error) -> Option<&MayBeRunning> {
+    e.chain().find_map(|c| c.downcast_ref::<MayBeRunning>())
 }
 
 /// Starts a program in the background and forgets it (refreshes, follow-ups).
@@ -396,6 +447,31 @@ mod tests {
             done: None,
             extra: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn only_an_open_rex_did_not_confirm_may_be_running() {
+        let id = kitchn_core::TaskId::new("app-research-x").unwrap_or_else(|e| unreachable!("{e}"));
+        let unconfirmed = anyhow::Error::from(kitchn_core::Error::RexUnconfirmed {
+            command: "window new".into(),
+            message: "no pane in {}".into(),
+            session: "app".into(),
+        })
+        .context("opening research");
+        assert!(open_unconfirmed(&unconfirmed));
+        let refused = anyhow::Error::from(kitchn_core::Error::Rex {
+            command: "window new".into(),
+            message: "failed".into(),
+        });
+        assert!(!open_unconfirmed(&refused));
+        assert!(!open_unconfirmed(&anyhow::anyhow!(
+            "claude not found on PATH"
+        )));
+
+        let left = left_starting(&unconfirmed, &id);
+        assert_eq!(may_be_running(&left).map(|m| &m.id), Some(&id));
+        assert!(may_be_running(&refused).is_none());
+        assert!(format!("{left:#}").contains("kitchn done app-research-x"));
     }
 
     #[test]

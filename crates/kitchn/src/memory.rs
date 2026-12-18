@@ -238,24 +238,20 @@ fn deliver(home: &Home, project: &str, memory: &Memory, p: &Proposal) -> Result<
     Ok(true)
 }
 
-/// Types `line` into `project`'s sous-chef if its pane is open; false when
-/// it is off, never started, or closed. Never opens a tab.
+/// Types `line` into `project`'s sous-chef through the same guard as the
+/// update notes ([`crate::changes::ready_pane`]); false when it is off,
+/// never started, closed, held by another kitchn, or its opening message
+/// is not yet seen received. Never opens a tab.
 ///
 /// # Errors
-/// When Rex cannot be asked or refuses the line.
+/// When the lock or Rex fails, or Rex refuses the line.
 pub fn tell_if_open(home: &Home, project: &str, line: &str) -> Result<bool> {
     let sous = crate::sous::Sous::new(home, project);
-    if sous.is_off() {
-        return Ok(false);
-    }
-    let Some(block) = sous.meta().and_then(|m| m.block) else {
+    let rex = kitchn_core::RexCli::from_env();
+    let Some(pane) = crate::changes::ready_pane(home, &rex, &sous)? else {
         return Ok(false);
     };
-    let rex = kitchn_core::RexCli::from_env();
-    if !rex.pane_exists(&block)? {
-        return Ok(false);
-    }
-    rex.send_line(&block, line)?;
+    rex.send_line(&pane.block, line)?;
     Ok(true)
 }
 

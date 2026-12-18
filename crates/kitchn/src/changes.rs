@@ -562,6 +562,41 @@ pub fn announce(
     (told, failed)
 }
 
+/// A running sous-chef's pane, ready to be told a line: held under its
+/// lock until dropped, so no start or other kitchn types into it meanwhile.
+#[must_use = "the pane is only safe to type into while this is held"]
+pub struct ReadyPane {
+    _lock: SousLock,
+    /// The sous-chef's agent pane.
+    pub block: BlockId,
+}
+
+/// The sous-chef's pane when it is on, open, not held by another kitchn,
+/// and its opening message's notes are seen received (nothing is typed
+/// over them); `None` otherwise, to be told later. Every line kitchn
+/// types into a running sous-chef goes through here.
+///
+/// # Errors
+/// When the lock, Rex or a notes record fails.
+pub fn ready_pane(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<ReadyPane>> {
+    let Some(lock) = SousLock::take(&sous.dir(), LOCK_PATIENCE)? else {
+        return Ok(None);
+    };
+    if sous.is_off() {
+        return Ok(None);
+    }
+    let Some(block) = sous.meta().and_then(|m| m.block) else {
+        return Ok(None);
+    };
+    if !present(rex, Some(&block))? {
+        return Ok(None);
+    }
+    match settle_given(home, rex, sous, Some(&block))? {
+        Receipt::Clear => Ok(Some(ReadyPane { _lock: lock, block })),
+        Receipt::Unconfirmed => Ok(None),
+    }
+}
+
 /// Tells one sous-chef, when it is on, open and not held by another kitchn.
 fn announce_to(
     home: &Home,
@@ -570,25 +605,11 @@ fn announce_to(
     changes: &Changes,
     current: Version,
 ) -> Result<bool> {
-    let Some(_lock) = SousLock::take(&sous.dir(), LOCK_PATIENCE)? else {
+    let Some(pane) = ready_pane(home, rex, sous)? else {
         return Ok(false);
     };
-    if sous.is_off() {
-        return Ok(false);
-    }
-    let Some(block) = sous.meta().and_then(|m| m.block) else {
-        return Ok(false);
-    };
-    if !present(rex, Some(&block))? {
-        return Ok(false);
-    }
-    // Its opening message's notes still unconfirmed: not typed over them.
-    match settle_given(home, rex, sous, Some(&block))? {
-        Receipt::Clear => {}
-        Receipt::Unconfirmed => return Ok(false),
-    }
     let notes = Notes::gather(home, sous, Moment::Open, changes, current);
-    notes.send(rex, sous, &block)?;
+    notes.send(rex, sous, &pane.block)?;
     Ok(notes.news.is_some())
 }
 
@@ -1133,6 +1154,34 @@ mod tests {
             announce(&home, &rex, &changes(THREE), v("0.4.0"), false),
             (1, Vec::new())
         );
+    }
+
+    #[test]
+    fn other_lines_wait_until_the_opening_message_is_received() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(tmp.path());
+        let ready = |sous: &Sous<'_>| {
+            ready_pane(&home, &rex, sous)
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .map(|p| p.block.as_str().to_owned())
+        };
+        assert_eq!(ready(&sous_chef(&home, "idle", None)), None, "no pane");
+
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        assert_eq!(ready(&shop).as_deref(), Some("block:1"));
+        write_version(&shop.dir().join(ANNOUNCED), v("0.3.0"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        Notes::gather(&home, &shop, Moment::Start, &changes(THREE), v("0.4.0"))
+            .record_given(&shop)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // A context notice or memory proposal is not typed over the
+        // opening message before its agent ran.
+        assert_eq!(ready(&shop), None, "opening message unconfirmed");
+
+        turn_ends(&home, &shop);
+        assert_eq!(ready(&shop).as_deref(), Some("block:1"));
+        fs::write(shop.dir().join("off"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(ready(&shop), None, "turned off");
     }
 
     #[test]

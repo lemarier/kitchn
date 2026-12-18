@@ -185,8 +185,10 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
     // working while it lands.
     let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
         m.done = None;
-        m.extra
-            .insert(kitchn_core::ORDER_AT.into(), now_utc().into());
+        m.extra.insert(
+            kitchn_core::ORDER_AT.into(),
+            kitchn_core::now_utc_precise().into(),
+        );
     })?;
     crate::activity::note(
         home,

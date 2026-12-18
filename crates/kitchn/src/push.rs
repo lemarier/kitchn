@@ -157,12 +157,14 @@ pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
         let remote = format!("origin/{branch}");
         (has_origin && resolves(&format!("refs/remotes/{remote}"))).then_some(remote)
     });
-    // The task's base; an older record without one counts from the
-    // remote's default branch.
-    let base = cook
-        .extra_str("base")
-        .filter(|b| resolves(b))
-        .or_else(|| (has_origin && resolves("origin/HEAD")).then(|| "origin/HEAD".to_owned()));
+    // The task's base; only an older record without one counts from the
+    // remote's default branch. A recorded base that no longer resolves is
+    // unreadable, not a reason to count against another.
+    let base = match cook.extra_str("base") {
+        Some(b) if resolves(&b) => Some(b),
+        Some(_) => return None,
+        None => (has_origin && resolves("origin/HEAD")).then(|| "origin/HEAD".to_owned()),
+    };
     let upstream = match (&pushed, has_origin) {
         (Some(_), _) => Upstream::Pushed,
         (None, true) => Upstream::NeverPushed,
@@ -194,14 +196,25 @@ pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
     })
 }
 
-/// Whether `cook`'s worktree is a readable repository with no remote at
-/// all: then it has nothing to push to, whether or not its commits count.
+/// Whether [`preview`] counted nothing only because there is nothing to
+/// count against: `cook`'s branch reads, its repository has no remote at
+/// all, and its record names no base.
 #[must_use]
 pub fn remote_absent(cook: &TaskMeta) -> bool {
-    let Some(worktree) = cook.worktree.as_deref() else {
+    let (Some(worktree), Some(branch)) = (cook.worktree.as_deref(), cook.branch.as_deref()) else {
         return false;
     };
-    git(worktree, &["rev-parse", "--git-dir"]).is_some()
+    cook.extra_str("base").is_none()
+        && git(
+            worktree,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_some()
         && git(worktree, &["remote"]).is_some_and(|r| r.trim().is_empty())
 }
 
@@ -323,7 +336,13 @@ mod tests {
         sh(tmp.path(), &["switch", "-q", "-c", "feat"]);
         commit(tmp.path(), 2);
         assert_eq!(counted(&m), Some((2, Upstream::NoRemote)));
-        assert!(remote_absent(&m));
+        // With a base, a count is there: absent says nothing more.
+        assert!(!remote_absent(&m));
+        // A recorded base that no longer resolves is unreadable.
+        let mut lost = m.clone();
+        lost.extra.insert("base".into(), "gone".into());
+        assert_eq!(counted(&lost), None);
+        assert!(!remote_absent(&lost));
         // No remote and no base: nothing to count against, but readable.
         let mut bare = m.clone();
         bare.extra.remove("base");
@@ -335,6 +354,8 @@ mod tests {
         let mut other = m.clone();
         other.branch = Some("no-such-branch".into());
         assert_eq!(counted(&other), None);
+        other.extra.remove("base");
+        assert!(!remote_absent(&other), "a missing branch is not no remote");
         let mut gone = m;
         gone.worktree = Some(tmp.path().join("missing"));
         assert_eq!(counted(&gone), None);

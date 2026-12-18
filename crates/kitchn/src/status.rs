@@ -11,7 +11,7 @@ use kitchn_core::{
 use serde::{Deserialize, Serialize};
 
 /// The last state `status --record` recorded for a task, in its folder.
-const OBSERVED: &str = "observed.json";
+pub const OBSERVED: &str = "observed.json";
 
 /// A recorded state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

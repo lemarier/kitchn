@@ -341,7 +341,19 @@ fn earlier_review(
 /// retry it.
 fn unopened(home: &Home, earlier: Option<&TaskMeta>, meta: &mut TaskMeta) -> Result<()> {
     if let Some(prev) = earlier {
-        crate::launch::save_launched_locked(home, prev)
+        // The earlier record again, with a release or protection made
+        // meanwhile; a release it had stays (the rerun's record had none).
+        home.update(&prev.id, |now| {
+            let released = now.released_at.take().or_else(|| prev.released_at.clone());
+            let protected = now.extra.get("protected_at").cloned();
+            *now = prev.clone();
+            now.released_at = released;
+            match protected {
+                Some(at) => now.extra.insert("protected_at".into(), at),
+                None => now.extra.remove("protected_at"),
+            };
+        })?;
+        Ok(())
     } else {
         meta.extra.insert(
             kitchn_core::LAUNCH_FAILED.into(),
@@ -569,6 +581,29 @@ mod tests {
             Some("2026-12-18T00:00:00Z"),
             "the rerun and its rollback keep a protection made meanwhile"
         );
+    }
+
+    #[test]
+    fn a_failed_rerun_of_a_released_review_leaves_it_released() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut earlier: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "app-pr12-abcdef0", "role": "expediter", "repo": "o/app", "root": "/r",
+            "agent": "codex", "pr": 12, "released_at": "2026-12-17T00:00:00Z",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        earlier.extra.insert("head".into(), "abcdef0".into());
+        home.save(&earlier).unwrap_or_else(|e| unreachable!("{e}"));
+        // The rerun's record is open.
+        let mut fresh = earlier.clone();
+        fresh.released_at = None;
+        crate::launch::save_new_in_worktree(&home, &fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        unopened(&home, Some(&earlier), &mut fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home
+            .load(&earlier.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.released_at.as_deref(), Some("2026-12-17T00:00:00Z"));
+        assert!(!back.is_open());
     }
 
     #[test]

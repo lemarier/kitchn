@@ -277,7 +277,15 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let mut meta = reserve(&home, &wt, &subject_id, &requester, make)?;
     let id = meta.id.clone();
     let tdir = home.task_dir(&id);
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+    // Reserved but not started: a brief that cannot be written marks it
+    // failed, so it never reads starting.
+    if let Err(e) = fs::write(tdir.join("brief.md"), &brief) {
+        return Err(not_opened(
+            &home,
+            &mut meta,
+            anyhow::Error::from(e).context("writing the brief"),
+        ));
+    }
 
     let out = output_path(&home, &meta);
     let opened = Headless {

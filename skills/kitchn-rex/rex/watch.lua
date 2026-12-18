@@ -112,7 +112,7 @@ local function flush()
 end
 
 local function check(tasks, quiet)
-  for _, t in ipairs(tasks) do
+  for _, t in ipairs(tasks) do if t.block then -- no pane yet: nothing to watch
     blocks[t.block] = t.id
     local before = known[t.id]
     known[t.id] = t.state
@@ -127,14 +127,14 @@ local function check(tasks, quiet)
     if t.role == "inspector" and t.state == "done" and before ~= "done" then
       kitchn_detached({ "deliver", t.id }, true)
     end
-  end
+  end end
 end
 
 -- Repositories with open work, for the Cook picker's saved list.
 local function roots(tasks)
   local seen, out = {}, {}
   for _, t in ipairs(tasks) do
-    if t.root and t.root ~= "" and not seen[t.root] then seen[t.root] = true; out[#out + 1] = t.root end
+    if t.block and t.root and t.root ~= "" and not seen[t.root] then seen[t.root] = true; out[#out + 1] = t.root end
   end
   return out
 end

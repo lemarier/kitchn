@@ -298,14 +298,16 @@ impl SetAside {
 }
 
 impl Headless<'_> {
-    /// Starts it. A previous run's result, exit code and `agent.used` would
-    /// read as this run's, so they go; but only once the pane has opened, so a
-    /// run that does not start keeps the last result.
+    /// Starts it. A previous run's result, exit code, `agent.used` and the
+    /// watcher's settled state would read as this run's, so they go; but only
+    /// once the pane has opened, so a run that does not start keeps the last
+    /// result.
     pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
         let exit_file = self.task_dir.join("exit.code");
         let bin = agent_bin(self.agent)?;
         let used = self.task_dir.join("agent.used");
-        let previous = SetAside::new(&[&exit_file, self.out, &used])?;
+        let observed = self.task_dir.join(crate::status::OBSERVED);
+        let previous = SetAside::new(&[&exit_file, self.out, &used, &observed])?;
         let run = crate::headless::Run {
             agent: self.agent,
             worktree: self.cwd.to_path_buf(),

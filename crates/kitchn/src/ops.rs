@@ -114,25 +114,34 @@ pub fn deliver(id: &str) -> Result<()> {
     let home = Home::from_env()?;
     match deliver_in(&home, &RexCli::from_env(), &TaskId::new(id)?)? {
         Delivery::Sent(v) => say(&format!("Sent the {v} inspection {id}")),
-        Delivery::Held(cook) => tell_held(&cook, id),
+        Delivery::Held(cook) => tell_held(&home, &cook, id)?,
         Delivery::Skipped(why) => eprintln!("{why}"),
     }
     Ok(())
 }
 
-/// Tells a held cook's sous-chef that an inspection waits for it.
-fn tell_held(cook: &kitchn_core::TaskMeta, insp: &str) {
+/// Tells a held cook's sous-chef that an inspection waits for it. When the
+/// sous-chef cannot be told, the cook's feed says so (the board shows it)
+/// and this fails.
+fn tell_held(home: &Home, cook: &kitchn_core::TaskMeta, insp: &str) -> Result<()> {
     let text = format!(
         "kitchn: inspection {insp} of {} finished and waits: the cook is held. kitchn hold --off {} delivers it.",
         cook.id, cook.id
     );
     if let Err(e) = crate::sous::tell(&cook.root, &text) {
-        eprintln!(
-            "kitchn: {insp} waits for held {}; the sous-chef was not told: {e:#}",
+        crate::activity::note(
+            home,
+            cook,
+            kitchn_core::ActivityKind::Guard,
+            &format!("inspection {insp} waits (held); the sous-chef was not told"),
+        );
+        bail!(
+            "{insp} waits for held {}; the sous-chef was not told: {e:#}",
             cook.id
         );
     }
     println!("{insp} waits: {} is held", cook.id);
+    Ok(())
 }
 
 /// [`deliver`] in `home`, under the house lock from the first look to the
@@ -197,8 +206,18 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
     rex.send_line(&block, &msg).with_context(|| {
         format!("{subject_id}'s tab is gone; run kitchn fix {subject_id} instead")
     })?;
+    let at = now_utc();
     home.update_held(&lock, id, |m| {
-        m.extra.insert("delivered_at".into(), now_utc().into());
+        m.extra.insert("delivered_at".into(), at.clone().into());
+    })?;
+    // New work for the cook, as `kitchn tell` gives it: tidy keeps its tab
+    // and it reads working until it reports again.
+    home.update_held(&lock, &subject_id, |m| {
+        m.done = None;
+        m.extra.insert(
+            kitchn_core::ORDER_AT.into(),
+            kitchn_core::now_utc_precise().into(),
+        );
     })?;
     Ok(Delivery::Sent(v))
 }
@@ -269,11 +288,18 @@ fn hold_in(
             i.is_open()
                 && i.extra_str("delivered_at").is_none()
                 && i.extra_str("requested_by").as_deref() != Some(task.as_str())
-                && fs::read_to_string(output_path(home, i)).is_ok_and(|t| !t.trim().is_empty())
         })
-        .map(|i| {
-            let done = deliver_in(home, rex, &i.id);
-            (i.id, done)
+        .filter_map(|i| {
+            // No result yet: the watcher delivers it when it finishes. A
+            // result that cannot be read is a failure, not nothing waiting.
+            let done = match fs::read_to_string(output_path(home, &i)) {
+                Ok(t) if t.trim().is_empty() => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Ok(_) => deliver_in(home, rex, &i.id),
+                Err(e) => Err(anyhow::Error::from(e)
+                    .context(format!("reading {}", output_path(home, &i).display()))),
+            };
+            Some((i.id, done))
         })
         .collect())
 }
@@ -525,6 +551,11 @@ mod tests {
             [(id, Ok(Delivery::Sent(v)))] if *id == insp && v == "revise"
         ));
         assert!(delivered(&home, &insp));
+        // The delivery is new work for the cook: tidy keeps its tab.
+        assert!(
+            home.load(&cook)
+                .is_ok_and(|m| m.done.is_none() && m.extra_str(kitchn_core::ORDER_AT).is_some())
+        );
         assert!(crate::test_rex::calls(tmp.path())
             .contains("send -s block:1 -b block:1 Message from kitchn: codex inspected your work, verdict revise."));
         assert!(
@@ -533,6 +564,24 @@ mod tests {
         );
         // Delivered once: lifting again sends nothing more.
         assert!(hold_in(&home, &rex, true, &cook).is_ok_and(|w| w.is_empty()));
+    }
+
+    #[test]
+    fn lifting_a_hold_reports_a_result_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let (cook, insp) = cook_and_inspection(&home);
+        let meta = home.load(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = output_path(&home, &meta);
+        fs::remove_file(&out).unwrap_or_else(|e| unreachable!("{e}"));
+        // Not finished yet: nothing waits.
+        assert!(hold_in(&home, &rex, true, &cook).is_ok_and(|w| w.is_empty()));
+        // A result that is not a file cannot be read: reported by its id.
+        fs::create_dir_all(&out).unwrap_or_else(|e| unreachable!("{e}"));
+        let lifted = hold_in(&home, &rex, true, &cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(lifted.as_slice(), [(id, Err(_))] if *id == insp));
+        assert!(!delivered(&home, &insp));
     }
 
     #[test]

@@ -367,27 +367,49 @@ fn is_harness_git(p: &Proc) -> bool {
         && words().any(|w| w.starts_with(HARNESS_GIT_REFS))
 }
 
-/// Whether a word of a command names a tool server (MCP): its program, a
-/// path or package with an `mcp` part (`/opt/mcp/server.js`,
-/// `github-mcp-server`, `@modelcontextprotocol/…`). A bare argument such as
-/// `--dataset mcp` names nothing.
-fn names_mcp(word: &str) -> bool {
-    let word = word.to_ascii_lowercase();
-    word.contains("modelcontextprotocol")
-        || (word.contains('/') || word.contains('-') || word.contains('_'))
-            && word
-                .split(['/', '-', '_', '.', '@'])
-                .any(|part| part == "mcp")
+/// Runtimes and launchers whose program is the script or package they run
+/// (`node …/mcp-server.js`, `npx @modelcontextprotocol/server-git`).
+const RUNNERS: &[&str] = &[
+    "node", "npx", "npm", "pnpm", "yarn", "bun", "bunx", "deno", "python", "python3", "uv", "uvx",
+    "pipx",
+];
+
+/// The program a process runs, by name: its executable's, or for a runtime
+/// the script or package it runs (its first word that is not a flag or a
+/// launcher's `exec`/`dlx`/`run`/`x`). Never any other word of its arguments.
+fn program_names(p: &Proc) -> Vec<&str> {
+    let mut words = p.command.split_whitespace();
+    let exe = words.next().unwrap_or_default();
+    let exe = exe.rsplit('/').next().unwrap_or(exe);
+    let mut names = vec![exe];
+    if RUNNERS.contains(&exe)
+        && let Some(script) =
+            words.find(|w| !w.starts_with('-') && !matches!(*w, "exec" | "dlx" | "run" | "x"))
+    {
+        names.push(script.rsplit('/').next().unwrap_or(script));
+        // A scoped package names its scope before the slash.
+        if let Some(scope) = script.strip_prefix('@') {
+            names.push(scope.split('/').next().unwrap_or(scope));
+        }
+    }
+    names
 }
 
-/// One of an agent's own helpers, by identity: a tool server (MCP), one of
-/// its tools, or the harness's git watcher. Only the agent's own children
-/// are read this way ([`kind_of`]), except the git watcher.
+/// Whether a program's name is a tool server's (MCP), such as
+/// `github-mcp-server`, `mcp-proxy` or `@modelcontextprotocol/…`.
+fn names_mcp(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "modelcontextprotocol" || name.split(['-', '_', '.']).any(|part| part == "mcp")
+}
+
+/// One of an agent's own helpers, decided by the program itself (its name,
+/// or the harness git watcher's settings), never by words in its
+/// arguments: `python train.py /data/mcp` is work. Only the agent's own
+/// children are read this way ([`kind_of`]), except the git watcher.
 fn is_agent_helper(p: &Proc) -> bool {
     AGENT_TOOLS.contains(&p.program())
         || is_harness_git(p)
-        || names_mcp(p.program())
-        || p.command.split_whitespace().take(3).any(names_mcp)
+        || program_names(p).into_iter().any(names_mcp)
 }
 
 /// What one of a task's processes is. `kitchn procs`, the watchdog and
@@ -872,7 +894,7 @@ mod tests {
         let mut procs = vec![
             proc(100, 1, 7_200, "-zsh"),
             proc(200, 100, 7_100, "claude --resume"),
-            proc(250, 200, 7_100, "node /opt/mcp/server.js"),
+            proc(250, 200, 7_100, "node /opt/tools/mcp-server.js"),
         ];
         procs.extend_from_slice(more);
         Machine {
@@ -1195,18 +1217,20 @@ mod tests {
     #[test]
     fn a_command_that_only_mentions_mcp_is_work() {
         let m = machine(&[
-            proc(300, 200, 9_000, "python train.py --dataset mcp"),
+            proc(300, 200, 9_000, "python train.py /data/mcp"),
             proc(301, 200, 9_000, "/w/t1/post.py --to mcp"),
             // A tool server left without its agent is not the agent's.
-            proc(302, 1, 9_000, "node /opt/mcp/server.js"),
+            proc(302, 1, 9_000, "node /opt/tools/mcp-server.js"),
+            // Its own: by the package the launcher runs.
+            proc(303, 200, 9_000, "npx -y @modelcontextprotocol/server-git"),
         ]);
         let mut cwds = m.cwds.clone();
         cwds.insert(302, PathBuf::from(WT));
         let mine = owned(&m.procs, &cwds, Path::new(WT));
         let pids: Vec<u32> = work(&mine).iter().map(|p| p.pid).collect();
         assert_eq!(pids, [300, 301, 302]);
-        assert!(names_mcp("github-mcp-server") && names_mcp("/opt/mcp/server.js"));
-        assert!(!names_mcp("mcp") && !names_mcp("--dataset=mcpx"));
+        assert!(names_mcp("github-mcp-server") && names_mcp("mcp"));
+        assert!(!names_mcp("train.py") && !names_mcp("mcpx"));
     }
 
     #[test]

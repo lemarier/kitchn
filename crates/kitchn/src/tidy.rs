@@ -489,8 +489,10 @@ fn reopened(meta: &mut TaskMeta, window: String, block: kitchn_core::BlockId) {
     // A release-only proof: an open task's checkout moves on.
     meta.extra.remove(crate::dishwash::CHECKOUT);
     meta.done = None;
-    meta.extra
-        .insert(kitchn_core::RESUMED_AT.into(), now_utc().into());
+    meta.extra.insert(
+        kitchn_core::RESUMED_AT.into(),
+        kitchn_core::now_utc_precise().into(),
+    );
 }
 
 /// What reopening starts from, read under the house lock.

@@ -456,8 +456,8 @@ enum Command {
         json: bool,
         /// Keep each state and what decided it, and note its changes in the
         /// task's feed; a done task reads failed only on a second look (the
-        /// watcher's mode).
-        #[arg(long)]
+        /// watcher's mode). Only with --json.
+        #[arg(long, requires = "json")]
         record: bool,
         /// Only these tasks.
         ids: Vec<String>,
@@ -842,5 +842,17 @@ fn main() -> ExitCode {
             eprintln!("kitchn: {e:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_records_only_with_json() {
+        assert!(Cli::try_parse_from(["kitchn", "status", "--record"]).is_err());
+        assert!(Cli::try_parse_from(["kitchn", "status", "--json", "--record"]).is_ok());
+        assert!(Cli::try_parse_from(["kitchn", "status"]).is_ok());
     }
 }

@@ -1,5 +1,6 @@
 //! Times as kitchn records them: RFC 3339 UTC to the second,
-//! `2026-12-17T14:05:09Z`.
+//! `2026-12-17T14:05:09Z`, or to the nanosecond where order matters within
+//! a second, `2026-12-17T14:05:09.123456789Z`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +11,36 @@ pub fn now_utc() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     utc_from_unix(secs)
+}
+
+/// Now, in UTC to the nanosecond, as `2026-12-17T14:05:09.123456789Z`.
+#[must_use]
+pub fn now_utc_precise() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = utc_from_unix(now.as_secs());
+    let whole = secs.strip_suffix('Z').unwrap_or(&secs);
+    format!("{whole}.{:09}Z", now.subsec_nanos())
+}
+
+/// A time as [`utc_from_unix`] or [`now_utc_precise`] writes it, in
+/// nanoseconds since 1970; `None` for any other form.
+#[must_use]
+pub fn unix_nanos_from_utc(at: &str) -> Option<u128> {
+    let body = at.strip_suffix('Z')?;
+    let (whole, nanos) = match body.split_once('.') {
+        Some((whole, frac)) => {
+            if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let scaled = format!("{frac:0<9}").parse::<u128>().ok()?;
+            (whole, scaled)
+        }
+        None => (body, 0),
+    };
+    let secs = unix_from_utc(&format!("{whole}Z"))?;
+    Some(u128::from(secs) * 1_000_000_000 + nanos)
 }
 
 /// Seconds since 1970 as an RFC 3339 UTC time (civil-from-days, H. Hinnant).
@@ -35,10 +66,21 @@ pub fn utc_from_unix(secs: u64) -> String {
 }
 
 /// `2026-12-17T14:05:09Z`, as [`utc_from_unix`] writes it, in seconds since
-/// 1970; `None` for any other form or a time before 1970.
+/// 1970, its fraction of a second dropped (as [`now_utc_precise`] writes
+/// it); `None` for any other form or a time before 1970.
 #[must_use]
 pub fn unix_from_utc(at: &str) -> Option<u64> {
-    let (date, time) = at.strip_suffix('Z')?.split_once('T')?;
+    let body = at.strip_suffix('Z')?;
+    let body = match body.split_once('.') {
+        Some((whole, frac))
+            if !frac.is_empty() && frac.len() <= 9 && frac.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            whole
+        }
+        Some(_) => return None,
+        None => body,
+    };
+    let (date, time) = body.split_once('T')?;
     let num = |s: &str, len: usize| -> Option<i64> {
         (s.len() == len && s.bytes().all(|b| b.is_ascii_digit()))
             .then(|| s.parse().ok())
@@ -110,5 +152,30 @@ mod tests {
     #[test]
     fn leap_day() {
         assert_eq!(utc_from_unix(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn precise_times_keep_their_order_within_a_second_and_read_as_seconds() {
+        let at = now_utc_precise();
+        let secs = unix_from_utc(&at).unwrap_or_default();
+        assert!(secs > 0, "{at}");
+        let nanos = unix_nanos_from_utc(&at).unwrap_or_default();
+        assert_eq!(nanos / 1_000_000_000, u128::from(secs));
+        assert!(
+            unix_nanos_from_utc("2026-12-18T03:00:00.5Z")
+                < unix_nanos_from_utc("2026-12-18T03:00:00.500000001Z")
+        );
+        assert_eq!(
+            unix_nanos_from_utc("2026-12-18T03:00:00Z"),
+            unix_from_utc("2026-12-18T03:00:00Z").map(|s| u128::from(s) * 1_000_000_000)
+        );
+        for bad in [
+            "2026-12-18T03:00:00.Z",
+            "2026-12-18T03:00:00.1234567890Z",
+            "2026-12-18T03:00:00.x1Z",
+        ] {
+            assert_eq!(unix_nanos_from_utc(bad), None, "{bad}");
+            assert_eq!(unix_from_utc(bad), None, "{bad}");
+        }
     }
 }

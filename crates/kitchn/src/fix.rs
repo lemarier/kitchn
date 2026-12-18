@@ -235,6 +235,8 @@ fn relaunch(
         place: repo_place(rex, &name)?,
     }
     .open(rex, home)?;
+    // The watcher's settled state was the last round's.
+    let _ = fs::remove_file(home.task_dir(&meta.id).join(crate::status::OBSERVED));
     // Only the round's fields, over the record as it is now.
     let (meta, ()) = home.update_held(&lock, &meta.id, |meta| {
         meta.window = Some(pane.window);

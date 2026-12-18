@@ -77,6 +77,25 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// When the worker last got new work, in nanoseconds since 1970.
+fn new_work_at_nanos(meta: &TaskMeta) -> Option<u128> {
+    [RESUMED_AT, ORDER_AT]
+        .iter()
+        .filter_map(|k| meta.extra_str(k))
+        .filter_map(|at| crate::time::unix_nanos_from_utc(&at))
+        .max()
+}
+
+/// When a file was last written, in nanoseconds since 1970.
+fn modified_nanos(path: &Path) -> Option<u128> {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
 /// When a file was last written, in seconds since 1970.
 #[must_use]
 pub fn modified_secs(path: &Path) -> Option<u64> {
@@ -92,10 +111,11 @@ pub fn modified_secs(path: &Path) -> Option<u64> {
 /// `now` and has not written `result` since: its result answers the old
 /// work, not the new.
 fn resumed(meta: &TaskMeta, result: &Path, now: u64) -> bool {
-    new_work_at(meta).is_some_and(|at| {
-        now.saturating_sub(at) < RESUME_GRACE_SECS
-            && modified_secs(result).is_none_or(|written| written < at)
-    })
+    // To the nanosecond: a report written in the second an order landed,
+    // before it, answers the old work.
+    new_work_at(meta).is_some_and(|at| now.saturating_sub(at) < RESUME_GRACE_SECS)
+        && new_work_at_nanos(meta)
+            .is_some_and(|at| modified_nanos(result).is_none_or(|written| written < at))
 }
 
 /// The task's result file.
@@ -241,15 +261,25 @@ impl Staged {
             && let Ok(agent) = used.parse::<Agent>()
             && agent != meta.agent
         {
-            // Only the agent fields, over the record as it is now.
-            let (saved, ()) = home.update(&meta.id, |m| {
+            let fallback = |m: &mut TaskMeta| {
                 if m.agent != agent {
                     m.extra
                         .insert("fallback_from".into(), m.agent.as_str().into());
                     m.agent = agent;
                 }
-            })?;
-            return Ok(saved);
+            };
+            // Only the agent fields, over the record as it is now. A step
+            // that holds the house lock (dishwash, tidy's close) gets them
+            // unsaved; the next collect outside it saves them.
+            return match home.update(&meta.id, fallback) {
+                Ok((saved, ())) => Ok(saved),
+                Err(Error::LockHeld { .. }) => {
+                    let mut seen = meta.clone();
+                    fallback(&mut seen);
+                    Ok(seen)
+                }
+                Err(e) => Err(e),
+            };
         }
         Ok(meta.clone())
     }
@@ -1105,6 +1135,29 @@ mod tests {
         // It reported after the order: done again.
         stamped(&mut m, ORDER_AT, 60);
         written_ago(&report, 5);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn an_order_in_the_same_second_as_the_report_still_counts() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let report = wt.join(COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        // The report, then the order, within one second.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        m.extra
+            .insert(ORDER_AT.into(), crate::time::now_utc_precise().into());
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        // Rewritten after it: done.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             observe(&home, &m, &agent("idle")).ok(),
             Some(TaskState::Done)

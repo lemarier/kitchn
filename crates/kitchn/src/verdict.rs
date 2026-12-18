@@ -32,18 +32,29 @@ pub fn run(dir: &Path, number: u64) -> Result<()> {
     let repo = Repo::resolve(dir)?;
     let change = repo.host.change_head(number)?;
     let id = crate::expedite::task_id(&repo.name, number, &change.head)?;
-    let stale = stale_heads(&home.task_ids()?, &repo.name, number, change.head.short());
+    let stale: Vec<String> =
+        stale_heads(&home.task_ids()?, &repo.name, number, change.head.short())
+            .into_iter()
+            .filter(|short| {
+                TaskId::new(&format!("{}-pr{number}-{short}", repo.name))
+                    .ok()
+                    .and_then(|id| home.load(&id).ok())
+                    .is_some_and(|m| crate::expedite::reviews_change(&m, &repo.slug, number))
+            })
+            .collect();
     if !stale.is_empty() {
         eprintln!("stale reviews (head moved): {}", stale.join(" "));
     }
     // The host's head must be the one origin serves: Azure DevOps reports
     // the head of its last merge check, which can trail a push.
-    if let Err(e) = crate::expedite::check_served(&repo, &change) {
-        eprintln!("{e:#}");
+    // Failing to ask origin is an error (exit 2), not a missing review.
+    let served = crate::expedite::served_head(&repo, &change)?;
+    if let Some(why) = crate::expedite::moved(&change, &served) {
+        eprintln!("{why}");
         return Err(Exit(1).into());
     }
     let review = match crate::expedite::load_review(&home, &id)? {
-        Some(meta) if crate::expedite::reviews(&meta, number, &change.head) => {
+        Some(meta) if crate::expedite::reviews(&meta, &repo.slug, number, &change.head) => {
             Some((state_of(&home, &meta, &rex)?, output_path(&home, &meta)))
         }
         Some(_) | None => None,

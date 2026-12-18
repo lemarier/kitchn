@@ -175,6 +175,8 @@ struct AzureView {
     target_ref_name: String,
     last_merge_source_commit: AzureCommit,
     repository: AzureRepository,
+    #[serde(default)]
+    fork_source: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -219,6 +221,14 @@ pub fn from_azure(json: &serde_json::Value, repo: &crate::azure::AzureRepo) -> R
             v.repository.name,
             repo.project,
             repo.repo
+        );
+    }
+    // Its head lives in the fork, which origin's branch of the same name does
+    // not prove: refuse rather than review a commit nobody can verify.
+    if v.fork_source.as_ref().is_some_and(|f| !f.is_null()) {
+        bail!(
+            "pull request {} comes from a fork; kitchn reviews only pull requests from this repository's own branches",
+            v.pull_request_id
         );
     }
     let state = match v.status.as_str() {
@@ -360,6 +370,21 @@ mod tests {
     fn shop_api() -> crate::azure::AzureRepo {
         crate::azure::AzureRepo::from_slug("dev.azure.com/acme/Shop/shop-api")
             .unwrap_or_else(|| unreachable!("a valid slug"))
+    }
+
+    #[test]
+    fn an_azure_pull_request_from_a_fork_is_refused() {
+        let mut pr = json!({
+            "pullRequestId": 12, "title": "t", "status": "active",
+            "sourceRefName": "refs/heads/main", "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": {"commitId": SHA},
+            "repository": {"name": "shop-api", "project": {"name": "Shop"}},
+            "forkSource": {"name": "refs/heads/main", "repository": {"name": "shop-api-fork"}}
+        });
+        let err = from_azure(&pr, &shop_api()).map_err(|e| e.to_string());
+        assert!(err.is_err_and(|e| e.contains("comes from a fork")));
+        pr["forkSource"] = json!(null);
+        assert!(from_azure(&pr, &shop_api()).is_ok());
     }
 
     #[test]

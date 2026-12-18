@@ -80,7 +80,10 @@ fn pick_agent(
 }
 
 /// The commit `origin` serves now at the change's head ref; empty when none.
-fn served_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
+///
+/// # Errors
+/// When there is no `origin` or it cannot be asked.
+pub fn served_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
     if !repo.has_origin() {
         bail!("the checkout has no origin remote to check the head against");
     }
@@ -93,22 +96,18 @@ fn served_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
         .to_owned())
 }
 
-/// Refuses when `origin` does not serve the head the code host reported:
-/// the head moved, or the host's report trails a push.
-///
-/// # Errors
-/// When they differ, or `origin` cannot be asked.
-pub fn check_served(repo: &Repo, change: &ChangeHead) -> Result<()> {
-    let now = served_head(repo, change)?;
-    if now != change.head.as_str() {
-        bail!(
+/// Why `served` (what `origin` serves) is not the head the code host
+/// reported, if it is not: the head moved, or the host's report trails a push.
+#[must_use]
+pub fn moved(change: &ChangeHead, served: &str) -> Option<String> {
+    (served != change.head.as_str()).then(|| {
+        format!(
             "#{} head is moving: the code host reports {}, origin serves {}; rerun",
             change.number,
             change.head.short(),
-            now.get(..7).filter(|s| !s.is_empty()).unwrap_or("none")
-        );
-    }
-    Ok(())
+            served.get(..7).filter(|s| !s.is_empty()).unwrap_or("none")
+        )
+    })
 }
 
 /// The review recorded as `id`, if any; an unreadable record is an error,
@@ -124,13 +123,49 @@ pub fn load_review(home: &Home, id: &TaskId) -> Result<Option<TaskMeta>> {
     }
 }
 
-/// Whether a record is the review of change `number` at exactly `head` (a
-/// seven-digit id can be shared by two heads).
+/// Whether a record is a review of `repo`'s change `number` (two checkouts
+/// can share a folder name).
 #[must_use]
-pub fn reviews(meta: &TaskMeta, number: u64, head: &CommitSha) -> bool {
-    meta.role == Role::Expediter
-        && meta.pr == Some(number)
-        && meta.extra_str("head").as_deref() == Some(head.as_str())
+pub fn reviews_change(meta: &TaskMeta, repo: &str, number: u64) -> bool {
+    meta.role == Role::Expediter && meta.repo == repo && meta.pr == Some(number)
+}
+
+/// Whether a record is the review of `repo`'s change `number` at exactly
+/// `head` (a seven-digit id can be shared by two heads).
+#[must_use]
+pub fn reviews(meta: &TaskMeta, repo: &str, number: u64, head: &CommitSha) -> bool {
+    reviews_change(meta, repo, number) && meta.extra_str("head").as_deref() == Some(head.as_str())
+}
+
+/// A claim on starting one review, so two `kitchn expedite` calls never
+/// start two writers: a file made only if absent, removed when dropped.
+#[derive(Debug)]
+struct Claim(PathBuf);
+
+impl Claim {
+    fn take(tdir: &Path) -> Result<Self> {
+        fs::create_dir_all(tdir).with_context(|| format!("creating {}", tdir.display()))?;
+        let path = tdir.join("starting.lock");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(Self(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
+                "another kitchn expedite is starting this review; if none is, remove {}",
+                path.display()
+            ),
+            Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // Best effort: a leftover claim names itself in the next refusal.
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Fetches the change's head and its target branch; returns the merge base.
@@ -142,7 +177,9 @@ fn fetch_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
     let head_ref = repo.host.change_ref(change)?;
     repo.git(&["fetch", "-q", "origin", &head_ref])
         .with_context(|| format!("fetching {head_ref}"))?;
-    check_served(repo, change)?;
+    if let Some(why) = moved(change, &served_head(repo, change)?) {
+        bail!(why);
+    }
     repo.git(&[
         "cat-file",
         "-e",
@@ -273,6 +310,29 @@ fn record(
     }
 }
 
+/// The record under `id`, refused unless it is this review; with its state.
+fn earlier_review(
+    home: &Home,
+    rex: &RexCli,
+    id: &TaskId,
+    repo: &Repo,
+    change: &ChangeHead,
+) -> Result<Option<(TaskMeta, TaskState)>> {
+    match load_review(home, id)? {
+        Some(m) if !reviews(&m, &repo.slug, change.number, &change.head) => bail!(
+            "task {id} is not the review of {} #{} at {}: refusing to replace it",
+            repo.slug,
+            change.number,
+            change.head
+        ),
+        Some(m) => {
+            let state = state_of(home, &m, rex)?;
+            Ok(Some((m, state)))
+        }
+        None => Ok(None),
+    }
+}
+
 /// `kitchn expedite`.
 pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
@@ -281,24 +341,18 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let change = repo.host.change_head(args.number)?;
     require_open(&change)?;
     let id = task_id(&repo.name, change.number, &change.head)?;
-    let earlier = match load_review(&home, &id)? {
-        Some(m) if !reviews(&m, change.number, &change.head) => bail!(
-            "task {id} is not the review of #{} at {}: refusing to replace it",
-            change.number,
-            change.head
-        ),
-        Some(m) => Some(state_of(&home, &m, &rex)?),
-        None => None,
-    };
-    let review = home.task_dir(&id).join(Role::Expediter.output_file());
-    check_rerun(&id, earlier.as_ref(), args.again, &review)?;
+    let tdir = home.task_dir(&id);
+    // Held until the pane and its record are saved.
+    let _claim = Claim::take(&tdir)?;
+    let earlier = earlier_review(&home, &rex, &id, &repo, &change)?;
+    let review = tdir.join(Role::Expediter.output_file());
+    check_rerun(&id, earlier.as_ref().map(|(_, s)| s), args.again, &review)?;
 
     let (agent, model) = pick_agent(
         args.agent,
         args.model.clone(),
         crate::launch::station(&home, &repo.root, kitchn_core::Post::Expediter)?,
     );
-
     // Before anything is replaced: a missing agent must not cost the last review.
     crate::launch::agent_bin(agent)?;
     let base = fetch_head(&repo, &change)?;
@@ -308,16 +362,13 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
         change.head.short()
     ));
     detached_worktree(&repo, &wt, &change.head)?;
-
-    let tdir = home.task_dir(&id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
     let brief = render_brief(&home, &repo, &change, &base, &wt)?;
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     let mut meta = record(&id, &repo, &change, &base, wt.clone(), agent);
     home.save(&meta)?;
     let out = output_path(&home, &meta);
-    let pane = Headless {
+    let opened = Headless {
         title: format!("expedite #{}", change.number),
         cwd: &wt,
         task_id: id.as_str(),
@@ -328,7 +379,17 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
         out: &out,
         place: repo_place(&rex, &repo.project)?,
     }
-    .open(&rex, &home)?;
+    .open(&rex, &home);
+    let pane = match opened {
+        Ok(pane) => pane,
+        Err(e) => {
+            // Headless kept the last result; keep the record that goes with it.
+            if let Some((prev, _)) = &earlier {
+                home.save(prev)?;
+            }
+            return Err(e);
+        }
+    };
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
     home.save(&meta)?;
@@ -489,14 +550,50 @@ mod tests {
             PathBuf::from("/w"),
             Agent::Codex,
         );
-        assert!(reviews(&m, 12, &sha()));
+        assert!(reviews(&m, "acme/app", 12, &sha()));
+        assert!(
+            !reviews(&m, "other/app", 12, &sha()),
+            "another repository checked out as app"
+        );
         let twin = CommitSha::new("abcdef0000000000000000000000000000000000")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(!reviews(&m, 12, &twin), "same seven digits, other head");
-        assert!(!reviews(&m, 13, &sha()));
+        assert!(
+            !reviews(&m, "acme/app", 12, &twin),
+            "same seven digits, other head"
+        );
+        assert!(!reviews(&m, "acme/app", 13, &sha()));
         let mut inspection = m;
         inspection.role = Role::Inspector;
-        assert!(!reviews(&inspection, 12, &sha()));
+        assert!(!reviews(&inspection, "acme/app", 12, &sha()));
+    }
+
+    #[test]
+    fn one_start_at_a_time_per_review() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let tdir = tmp.path().join("app-pr12-abcdef0");
+        let first = Claim::take(&tdir).unwrap_or_else(|e| unreachable!("{e}"));
+        let second = Claim::take(&tdir).map_err(|e| e.to_string());
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|e| e.contains("another kitchn expedite")),
+            "{second:?}"
+        );
+        drop(first);
+        assert!(!tdir.join("starting.lock").exists());
+        assert!(Claim::take(&tdir).is_ok());
+    }
+
+    #[test]
+    fn a_head_origin_does_not_serve_has_moved() {
+        let c = change(ChangeState::Open);
+        assert_eq!(moved(&c, sha().as_str()), None);
+        let why = moved(&c, "1234567890123456789012345678901234567890").unwrap_or_default();
+        assert!(
+            why.contains("reports abcdef0, origin serves 1234567"),
+            "{why}"
+        );
+        assert!(moved(&c, "").is_some_and(|w| w.contains("serves none")));
     }
 
     #[test]

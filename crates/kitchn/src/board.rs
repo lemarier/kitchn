@@ -437,6 +437,7 @@ fn state_style(s: &TaskState) -> Style {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Tasks,
+    Issues,
     Questions,
     Setup,
 }
@@ -444,7 +445,8 @@ enum View {
 impl View {
     const fn next(self) -> Self {
         match self {
-            Self::Tasks => Self::Questions,
+            Self::Tasks => Self::Issues,
+            Self::Issues => Self::Questions,
             Self::Questions => Self::Setup,
             Self::Setup => Self::Tasks,
         }
@@ -453,11 +455,24 @@ impl View {
     const fn previous(self) -> Self {
         match self {
             Self::Tasks => Self::Setup,
-            Self::Questions => Self::Tasks,
+            Self::Issues => Self::Tasks,
+            Self::Questions => Self::Issues,
             Self::Setup => Self::Questions,
         }
     }
 }
+
+/// What an empty Tasks tab says: how to start a cook on this board.
+const fn no_tasks(project: bool) -> &'static str {
+    if project {
+        "No tasks yet. Press n to cook an issue or a task."
+    } else {
+        "No tasks yet. To start a cook, open a project's board: kitchn board <project>"
+    }
+}
+
+/// What `n` says on the all-projects board.
+const NEEDS_PROJECT: &str = "open a project's board to start a cook: kitchn board <project>";
 
 /// Which tasks the Tasks tab lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,6 +553,8 @@ struct App {
     new_cook: Option<String>,
     /// A cook being started: its outcome, when it comes.
     cook_rx: Option<mpsc::Receiver<String>>,
+    /// The Issues tab: `kitchn next`'s list for this project.
+    issues: crate::board_issues::Issues,
 
     /// The Setup tab's form, and the one being made (it asks gh for the
     /// accounts, which takes a moment, so it is made off the UI thread).
@@ -578,6 +595,23 @@ fn load_setup(project: Option<String>) -> mpsc::Receiver<crate::setup_tui::Form>
 
 impl App {
     fn new(project: Option<String>) -> Self {
+        let workspace = project.as_deref().is_some_and(|p| {
+            Home::from_env()
+                .ok()
+                .and_then(|h| crate::sous::Sous::new(&h, p).meta())
+                .is_some_and(|m| m.repo.starts_with(crate::workspace::PREFIX))
+        });
+        let blank = Self::blank(project.as_deref());
+        Self {
+            workspace,
+            // Ready before the Setup tab is first shown.
+            setup_rx: Some(load_setup(project)),
+            ..blank
+        }
+    }
+
+    /// A board for `project` that has read nothing and started nothing.
+    fn blank(project: Option<&str>) -> Self {
         Self {
             snap: None,
             at: None,
@@ -585,22 +619,17 @@ impl App {
             inbox: Inbox::default(),
             view: View::Tasks,
             message: String::new(),
-            title: project.clone().unwrap_or_else(|| ALL_PROJECTS.into()),
-            project: project.clone(),
+            title: project.unwrap_or(ALL_PROJECTS).to_owned(),
+            project: project.map(str::to_owned),
             filter: Filter::Cooking,
             query: String::new(),
             searching: false,
-            workspace: project.as_deref().is_some_and(|p| {
-                Home::from_env()
-                    .ok()
-                    .and_then(|h| crate::sous::Sous::new(&h, p).meta())
-                    .is_some_and(|m| m.repo.starts_with(crate::workspace::PREFIX))
-            }),
+            workspace: false,
             new_cook: None,
             cook_rx: None,
+            issues: crate::board_issues::Issues::default(),
             setup: None,
-            // Ready before the Setup tab is first shown.
-            setup_rx: Some(load_setup(project)),
+            setup_rx: None,
             detail: None,
             hits: std::cell::RefCell::default(),
         }
@@ -616,6 +645,7 @@ impl App {
         .areas(frame.area());
         let Some(snap) = &self.snap else {
             frame.render_widget(Paragraph::new("reading tasks…").dim(), body);
+            self.draw_foot(frame, foot);
             return;
         };
         self.draw_head(frame, head, snap);
@@ -632,6 +662,7 @@ impl App {
                 None => {}
             },
             View::Tasks => self.draw_tasks(frame, body),
+            View::Issues => self.issues.draw(frame, body, self.project.is_some()),
             View::Questions => {
                 if let Some(snap) = &self.snap {
                     self.inbox.draw(
@@ -651,7 +682,6 @@ impl App {
                         body,
                     );
                 }
-                return;
             }
         }
         self.draw_foot(frame, foot);
@@ -704,11 +734,18 @@ impl App {
             Span::from(" Setup ").dim()
         };
         let tasks_tab = tab("Tasks", snap.tasks.len(), self.view == View::Tasks);
+        // Ready issues, once read.
+        let issues_tab = match self.issues.ready() {
+            Some(n) => tab("Issues", n, self.view == View::Issues),
+            None if self.view == View::Issues => Span::from(" Issues ").reversed().bold(),
+            None => Span::from(" Issues ").dim(),
+        };
         // Where each tab sits, for clicks.
         let row = head.y.saturating_add(2);
         let mut x = head.x;
         for (span, view) in [
             (&tasks_tab, View::Tasks),
+            (&issues_tab, View::Issues),
             (&q_tab, View::Questions),
             (&setup_tab, View::Setup),
         ] {
@@ -720,6 +757,8 @@ impl App {
         }
         let tabs = Line::from(vec![
             tasks_tab,
+            Span::from(" "),
+            issues_tab,
             Span::from(" "),
             q_tab,
             Span::from(" "),
@@ -735,25 +774,34 @@ impl App {
         );
     }
 
-    /// The bottom line: the search or answer being typed, a message, or keys.
+    /// The bottom line: the new cook or search being typed with that
+    /// mode's keys, a message, or the keys that work here.
     fn draw_foot(&self, frame: &mut Frame, foot: ratatui::layout::Rect) {
-        if let Some(draft) = &self.new_cook {
-            let mut spans = vec![Span::from("new cook › ").bold().fg(Color::Cyan)];
-            if draft.is_empty() {
-                spans.push(
-                    Span::from(if self.workspace {
-                        "<repo>: an issue number, or what to do in words"
-                    } else {
-                        "an issue number, or what to do in words"
-                    })
-                    .dim(),
-                );
-            } else {
-                spans.push(Span::from(draft.clone()));
+        use crate::board_keys::{Mode, bar, fitted, keys};
+        let width = usize::from(foot.width);
+        // What is typed comes first; the keys show where they fit whole.
+        let typing = |frame: &mut Frame, mut spans: Vec<Span<'static>>, mode: Mode| {
+            let used: usize = spans.iter().map(Span::width).sum();
+            if let Some(k) = fitted(&keys(mode), width.saturating_sub(used + 3)) {
+                spans.push(Span::from(format!("   {k}")).dim());
             }
-            spans.push(Span::from("   ⏎ start · esc cancel").dim());
             frame.render_widget(Paragraph::new(Line::from(spans)), foot);
-            let col = u16::try_from(11 + draft.chars().count()).unwrap_or(u16::MAX);
+        };
+        if let Some(draft) = &self.new_cook {
+            let prompt = Span::from("cook: ").bold().fg(Color::Cyan);
+            let at = prompt.width() + draft.chars().count();
+            let typed = if draft.is_empty() {
+                Span::from(if self.workspace {
+                    "<repo>: #issue or a short task"
+                } else {
+                    "#issue or a short task"
+                })
+                .dim()
+            } else {
+                Span::from(draft.clone())
+            };
+            typing(frame, vec![prompt, typed], Mode::NewCook);
+            let col = u16::try_from(at).unwrap_or(u16::MAX);
             frame.set_cursor_position((
                 foot.x
                     .saturating_add(col)
@@ -763,67 +811,55 @@ impl App {
             return;
         }
         if self.searching {
-            let line = Line::from(vec![
+            let spans = vec![
                 Span::from("search › ").bold(),
                 Span::from(self.query.clone()),
                 Span::from("▏").dim(),
-            ]);
-            frame.render_widget(Paragraph::new(line), foot);
+            ];
+            typing(frame, spans, Mode::Search);
             return;
         }
-
-        let help = if !self.message.is_empty() {
-            self.message.clone()
-        } else if self.view == View::Tasks && self.detail.is_some() {
-            "o open its terminal · g refresh its PR from GitHub · r refresh · esc back to the list"
-                .to_owned()
-        } else if self.view == View::Questions {
-            crate::board_questions::help(self.inbox.history).to_owned()
+        let help = if self.message.is_empty() {
+            bar(&keys(self.mode()), width)
         } else {
-            "⏎ details · o its terminal · n new cook · f cooking/needs you/all · / search · ⇥ questions · q quit"
-                .to_owned()
+            self.message.clone()
         };
         frame.render_widget(Paragraph::new(help).dim(), foot);
+    }
+
+    /// Where the owner is, for the key bar (not typing).
+    fn mode(&self) -> crate::board_keys::Mode {
+        use crate::board_keys::Mode;
+        match self.view {
+            View::Tasks if self.detail.is_some() => Mode::Detail,
+            View::Tasks => Mode::Tasks {
+                project: self.project.is_some(),
+                rows: self
+                    .snap
+                    .as_ref()
+                    .is_some_and(|s| !visible(&s.tasks, self.filter, &self.query).is_empty()),
+                query: !self.query.is_empty(),
+            },
+            View::Issues => Mode::Issues {
+                project: self.project.is_some(),
+                selected: self.issues.selected_ready(),
+                loading: self.issues.loading(),
+            },
+            View::Questions => Mode::Questions {
+                history: self.inbox.history,
+                any: self.selected_question().is_some(),
+            },
+            View::Setup => Mode::Setup {
+                ready: self.setup.is_some(),
+            },
+        }
     }
 
     fn draw_tasks(&mut self, frame: &mut Frame, body: ratatui::layout::Rect) {
         let Some(snap) = &self.snap else { return };
         let shown = visible(&snap.tasks, self.filter, &self.query);
         if shown.is_empty() {
-            let others: Vec<String> = Filter::ALL
-                .iter()
-                .filter(|f| **f != self.filter)
-                .map(|f| {
-                    format!(
-                        "{} {}",
-                        f.label(),
-                        visible(&snap.tasks, *f, &self.query).len()
-                    )
-                })
-                .collect();
-            let what = if self.query.is_empty() {
-                format!("nothing in {}", self.filter.label())
-            } else {
-                format!(
-                    "nothing matches \"{}\" in {}",
-                    self.query,
-                    self.filter.label()
-                )
-            };
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::raw(""),
-                    Line::from(what).bold(),
-                    Line::from(format!("f to switch: {}", others.join(" · "))).dim(),
-                ])
-                .centered()
-                .block(
-                    Block::bordered()
-                        .border_type(BorderType::Rounded)
-                        .title(self.filter_title(&snap.tasks)),
-                ),
-                body,
-            );
+            self.draw_no_tasks(frame, body, &snap.tasks);
             return;
         }
         let selected = self.table.selected().unwrap_or(0).min(shown.len() - 1);
@@ -888,6 +924,48 @@ impl App {
         }
     }
 
+    /// The Tasks tab with nothing to show: how to start a cook when there are
+    /// no tasks, else what the other filters hold.
+    fn draw_no_tasks(&self, frame: &mut Frame, body: ratatui::layout::Rect, tasks: &[TaskRow]) {
+        let lines = if tasks.is_empty() {
+            vec![
+                Line::raw(""),
+                Line::from(no_tasks(self.project.is_some())).bold(),
+            ]
+        } else {
+            let others: Vec<String> = Filter::ALL
+                .iter()
+                .filter(|f| **f != self.filter)
+                .map(|f| format!("{} {}", f.label(), visible(tasks, *f, &self.query).len()))
+                .collect();
+            let what = if self.query.is_empty() {
+                format!("nothing in {}", self.filter.label())
+            } else {
+                format!(
+                    "nothing matches \"{}\" in {}",
+                    self.query,
+                    self.filter.label()
+                )
+            };
+            vec![
+                Line::raw(""),
+                Line::from(what).bold(),
+                Line::from(format!("f to switch: {}", others.join(" · "))).dim(),
+            ]
+        };
+        frame.render_widget(
+            Paragraph::new(lines)
+                .centered()
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .title(self.filter_title(tasks)),
+                ),
+            body,
+        );
+    }
+
     /// " Cooking 5 · Needs you 4 · All 13 ", the current one highlighted.
     fn filter_title(&self, tasks: &[TaskRow]) -> Line<'static> {
         let mut spans = vec![Span::from(" ")];
@@ -922,7 +1000,7 @@ impl App {
                 .get(self.table.selected()?)?
                 .block
                 .clone(),
-            View::Setup => None,
+            View::Issues | View::Setup => None,
             View::Questions => {
                 let task = &self.selected_question()?.task;
                 snap.tasks.iter().find(|r| r.id == *task)?.block.clone()
@@ -1017,12 +1095,14 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
         app.receive();
         terminal.draw(|f| app.draw(f))?;
         // Poll faster while something loads, so it shows the moment it is read.
-        let tick =
-            if app.setup_rx.is_some() || matches!(app.detail, Some(DetailPane::Loading { .. })) {
-                50
-            } else {
-                250
-            };
+        let tick = if app.setup_rx.is_some()
+            || app.issues.loading()
+            || matches!(app.detail, Some(DetailPane::Loading { .. }))
+        {
+            50
+        } else {
+            250
+        };
         if !event::poll(Duration::from_millis(tick))? {
             continue;
         }
@@ -1046,6 +1126,12 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
         }
         if app.view == View::Setup {
             app.setup_key(key);
+            continue;
+        }
+        if app.view == View::Issues {
+            if app.issues_key(key.code) {
+                return Ok(());
+            }
             continue;
         }
         if app.view == View::Questions {
@@ -1083,9 +1169,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
                 if app.project.is_some() {
                     app.new_cook = Some(String::new());
                 } else {
-                    app.message =
-                        "open a project's board to start a cook there: kitchn board <project>"
-                            .into();
+                    app.message = NEEDS_PROJECT.into();
                 }
             }
             KeyCode::Char('r') => {
@@ -1160,6 +1244,7 @@ impl App {
 
     /// Takes what finished loading.
     fn receive(&mut self) {
+        self.issues.receive();
         if let Some(outcome) = self.cook_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.message = outcome;
             self.cook_rx = None;
@@ -1251,11 +1336,7 @@ impl App {
 
     /// Starts `kitchn cook` for this board's project off the UI thread.
     fn start_cook(&mut self, what: String) {
-        let root = self.project.as_deref().and_then(|p| {
-            let home = Home::from_env().ok()?;
-            crate::sous::Sous::new(&home, p).meta().map(|m| m.root)
-        });
-        let Some(root) = root else {
+        let Some(root) = self.project_root() else {
             self.message = "this project's checkout is unknown: run kitchn boot in it".into();
             return;
         };
@@ -1281,6 +1362,47 @@ impl App {
             };
             let _ = tx.send(text);
         });
+    }
+
+    /// This board's project's checkout (a workspace's folder), from its
+    /// sous-chef's record.
+    fn project_root(&self) -> Option<std::path::PathBuf> {
+        let p = self.project.as_deref()?;
+        let home = Home::from_env().ok()?;
+        crate::sous::Sous::new(&home, p).meta().map(|m| m.root)
+    }
+
+    /// Starts reading the Issues tab's list, unless it is being read.
+    fn load_issues(&mut self) {
+        if self.issues.loading() || self.project.is_none() {
+            return;
+        }
+        match self.project_root() {
+            Some(root) => self.issues.load(root, self.workspace),
+            None => {
+                self.message = "this project's checkout is unknown: run kitchn boot in it".into();
+            }
+        }
+    }
+
+    /// A key on the Issues tab; true to quit the board.
+    fn issues_key(&mut self, code: KeyCode) -> bool {
+        use crate::board_issues::Enter;
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Down | KeyCode::Char('j') => self.issues.down(),
+            KeyCode::Up | KeyCode::Char('k') => self.issues.up(),
+            KeyCode::Char('r') => self.load_issues(),
+            KeyCode::Enter if self.project.is_none() => self.message = NEEDS_PROJECT.into(),
+            KeyCode::Enter if self.issues.loading() => {}
+            KeyCode::Enter => match self.issues.enter() {
+                Some(Enter::Cook(what)) => self.start_cook(what),
+                Some(Enter::Waits(why)) => self.message = why,
+                None => {}
+            },
+            _ => {}
+        }
+        false
     }
 
     /// A key while the search line is open.
@@ -1343,6 +1465,9 @@ impl App {
         self.view = view;
         if view == View::Setup && self.setup.is_none() && self.setup_rx.is_none() {
             self.setup_rx = Some(load_setup(self.project.clone()));
+        }
+        if view == View::Issues && !self.issues.started() {
+            self.load_issues();
         }
     }
 
@@ -1803,9 +1928,152 @@ mod tests {
 
     #[test]
     fn tabs_cycle_both_ways() {
-        assert_eq!(View::Tasks.next().next().next(), View::Tasks);
+        assert_eq!(View::Tasks.next(), View::Issues);
+        assert_eq!(View::Issues.next(), View::Questions);
+        assert_eq!(View::Tasks.next().next().next().next(), View::Tasks);
         assert_eq!(View::Tasks.previous(), View::Setup);
+        assert_eq!(View::Questions.previous(), View::Issues);
         assert_eq!(Filter::All.next(), Filter::Cooking);
+    }
+
+    /// The board drawn at `width` x 20, as text, one line per row.
+    fn screen(app: &mut App, width: u16) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        term.draw(|f| app.draw(f))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn board(project: Option<&str>) -> App {
+        let mut app = App::blank(project);
+        app.take(Snapshot::default());
+        app
+    }
+
+    #[test]
+    fn an_empty_board_says_how_to_start_a_cook() {
+        let text = screen(&mut board(Some("eu")), 100).join("\n");
+        assert!(
+            text.contains("No tasks yet. Press n to cook an issue or a task."),
+            "{text}"
+        );
+        assert_eq!(
+            screen(&mut board(Some("eu")), 100)
+                .last()
+                .map(String::as_str),
+            Some("n new cook · / search · f filter · ⇥ views · r refresh · q quit")
+        );
+    }
+
+    #[test]
+    fn the_all_projects_board_says_n_needs_a_project() {
+        let mut app = board(None);
+        let text = screen(&mut app, 100).join("\n");
+        assert!(!text.contains("Press n"), "{text}");
+        assert!(text.contains("kitchn board <project>"), "{text}");
+        assert!(
+            screen(&mut app, 100)
+                .last()
+                .is_some_and(|l| l.starts_with("n needs a project · ")),
+            "{text}"
+        );
+        assert_eq!(
+            NEEDS_PROJECT,
+            "open a project's board to start a cook: kitchn board <project>"
+        );
+    }
+
+    #[test]
+    fn tasks_hide_the_empty_state() {
+        let mut app = board(Some("eu"));
+        app.take(Snapshot {
+            tasks: vec![row("a", TaskState::Done, true)],
+            ..Snapshot::default()
+        });
+        let text = screen(&mut app, 100).join("\n");
+        assert!(!text.contains("No tasks yet"), "{text}");
+        assert!(text.contains("nothing in Cooking"), "{text}");
+    }
+
+    #[test]
+    fn the_new_cook_line_names_what_to_type() {
+        let mut app = board(Some("eu"));
+        app.new_cook = Some(String::new());
+        assert_eq!(
+            screen(&mut app, 100).last().map(String::as_str),
+            Some("cook: #issue or a short task   ⏎ start · esc cancel")
+        );
+        app.new_cook = Some("#12".into());
+        assert_eq!(
+            screen(&mut app, 100).last().map(String::as_str),
+            Some("cook: #12   ⏎ start · esc cancel")
+        );
+        app.workspace = true;
+        app.new_cook = Some(String::new());
+        // Narrow: the keys give way to the prompt, which never wraps.
+        assert_eq!(
+            screen(&mut app, 40).last().map(String::as_str),
+            Some("cook: <repo>: #issue or a short task")
+        );
+    }
+
+    #[test]
+    fn the_issues_tab_lists_ready_issues_first() {
+        let mut app = board(Some("eu"));
+        app.issues
+            .take(vec![(None, Ok(crate::board_issues::tests::fixture()))]);
+        app.switch(View::Issues);
+        let lines = screen(&mut app, 100);
+        let at = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| unreachable!("{needle} not in {lines:#?}"))
+        };
+        assert!(at("ready to cook") < at("#3") && at("#3") < at("#5"));
+        assert!(at("#5") < at("waiting") && at("waiting") < at("#4"));
+        assert!(lines[at("#4")].contains("blocked by #9"));
+        assert!(lines[2].contains(" Issues (2) "), "{lines:#?}");
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("⏎ cook · r refresh · ⇥ views · q quit")
+        );
+    }
+
+    #[test]
+    fn enter_on_a_waiting_issue_starts_nothing() {
+        let mut app = board(Some("eu"));
+        app.issues
+            .take(vec![(None, Ok(crate::board_issues::tests::fixture()))]);
+        app.view = View::Issues;
+        app.issues_key(KeyCode::Down);
+        app.issues_key(KeyCode::Down);
+        assert!(!app.issues_key(KeyCode::Enter));
+        assert!(app.cook_rx.is_none());
+        assert_eq!(app.message, "#4 waits: blocked by #9");
+    }
+
+    #[test]
+    fn enter_on_the_all_projects_issues_tab_explains() {
+        let mut app = board(None);
+        app.view = View::Issues;
+        assert!(!app.issues_key(KeyCode::Enter));
+        assert!(app.cook_rx.is_none());
+        assert_eq!(app.message, NEEDS_PROJECT);
+        // Loading is refused too: there is no project to read.
+        app.issues_key(KeyCode::Char('r'));
+        assert!(!app.issues.loading());
+        assert!(app.issues_key(KeyCode::Char('q')));
     }
 
     #[test]

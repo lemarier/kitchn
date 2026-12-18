@@ -15,7 +15,8 @@ pub const COOK_REPORT: &str = ".kr-report.md";
 pub const PLAN_DIR: &str = ".kr-plan";
 
 /// A worker's state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskState {
     /// Still running, or idle without a final result.
     Working,
@@ -333,12 +334,111 @@ fn in_place(meta: &TaskMeta, file: &str, collected: PathBuf) -> PathBuf {
     .unwrap_or(collected)
 }
 
+/// What a state was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// No pane yet: its launch is under way or gave up, or it was marked.
+    NoPane,
+    /// The headless runner's exit code.
+    ExitCode(String),
+    /// The headless runner has not exited; `open` when its pane is there.
+    Runner {
+        /// Its pane answers.
+        open: bool,
+    },
+    /// Rex says the pane is gone.
+    PaneGone,
+    /// A folder-trust dialog on its screen.
+    TrustDialog,
+    /// The agent's Rex status (`none` when it reports none).
+    RexStatus(String),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPane => f.write_str("no pane"),
+            Self::ExitCode(code) => write!(f, "exit code {code}"),
+            Self::Runner { open: true } => f.write_str("runner still running"),
+            Self::Runner { open: false } => f.write_str("runner gone without an exit code"),
+            Self::PaneGone => f.write_str("pane gone"),
+            Self::TrustDialog => f.write_str("folder-trust dialog"),
+            Self::RexStatus(state) => write!(f, "rex status {state}"),
+        }
+    }
+}
+
+/// The worker's result, as the state rules read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// No result yet.
+    Missing,
+    /// A cook's draft report.
+    Draft,
+    /// A final result.
+    Final,
+    /// Marked done by hand (`kitchn done`).
+    MarkedDone,
+    /// A final result from before the work it was given since.
+    BeforeNewWork,
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "no result",
+            Self::Draft => "draft report",
+            Self::Final => "final result",
+            Self::MarkedDone => "marked done",
+            Self::BeforeNewWork => "result older than its new work",
+        })
+    }
+}
+
+/// A state and what it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    /// The state.
+    pub state: TaskState,
+    /// What decided it.
+    pub cause: Cause,
+    /// The result the rules found.
+    pub result: Mark,
+}
+
+impl fmt::Display for Observation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}, {}", self.cause, self.result)
+    }
+}
+
 /// The worker's state, like [`state_of`], reading its files where they are:
 /// it writes nothing.
 ///
 /// # Errors
 /// When Rex refuses or answers something unexpected.
 pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
+    observe_why(home, meta, rex).map(|o| o.state)
+}
+
+/// [`state_of`] with what decided the state.
+///
+/// # Errors
+/// As [`state_of`].
+pub fn state_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observation> {
+    observe_why(home, &collect(home, meta)?, rex)
+}
+
+/// [`observe`] with what decided the state.
+///
+/// # Errors
+/// When Rex refuses or answers something unexpected.
+pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observation> {
+    let seen = |state, cause, result| Observation {
+        state,
+        cause,
+        result,
+    };
     let dir = home.task_dir(&meta.id);
     let collected = output_path(home, meta);
     let out = match meta.role {
@@ -350,34 +450,42 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
     // the launch gave up (marked, or the record released).
     let Some(block) = &meta.block else {
         return Ok(if meta.done.is_some() {
-            TaskState::Done
+            seen(TaskState::Done, Cause::NoPane, Mark::MarkedDone)
         } else if !meta.is_open() || meta.launch_failed() {
-            TaskState::Failed
+            seen(TaskState::Failed, Cause::NoPane, Mark::Missing)
         } else {
-            TaskState::Starting
+            seen(TaskState::Starting, Cause::NoPane, Mark::Missing)
         });
     };
 
     if meta.role.is_headless() {
+        let result = if non_empty(&out) {
+            Mark::Final
+        } else {
+            Mark::Missing
+        };
         // Its runner (kr-headless) writes exit.code when the agent ends.
         if let Ok(code) = fs::read_to_string(dir.join("exit.code")) {
-            return Ok(if code.trim() == "0" && non_empty(&out) {
+            let code = code.trim().to_owned();
+            let state = if code == "0" && result == Mark::Final {
                 TaskState::Done
             } else {
                 TaskState::Failed
-            });
+            };
+            return Ok(seen(state, Cause::ExitCode(code), result));
         }
-        return Ok(if rex.program_status(block)?.is_some() {
+        let open = rex.program_status(block)?.is_some();
+        let state = if open {
             TaskState::Working
         } else {
             TaskState::Failed
-        });
+        };
+        return Ok(seen(state, Cause::Runner { open }, result));
     }
 
     // Marked done by hand (`kitchn done`): the sous-chef judged it finished,
     // but only while its pane is idle or gone: a worker told something new
     // is working again.
-    let marked = meta.done.is_some();
     // Interactive: settled when its final file exists and it stopped working.
     let final_file = if meta.role == Role::Gardener {
         in_place(meta, "outcome.md", dir.join("plan/outcome.md"))
@@ -385,16 +493,25 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
         out.clone()
     };
     // Reopened or told just now, it works on that, not on its old result.
-    let finished = marked
-        || (non_empty(&final_file)
-            && !(meta.role == Role::Cook && is_draft(&final_file))
-            && !resumed(meta, &final_file, unix_now()));
+    let result = if meta.done.is_some() {
+        Mark::MarkedDone
+    } else if !non_empty(&final_file) {
+        Mark::Missing
+    } else if meta.role == Role::Cook && is_draft(&final_file) {
+        Mark::Draft
+    } else if resumed(meta, &final_file, unix_now()) {
+        Mark::BeforeNewWork
+    } else {
+        Mark::Final
+    };
+    let finished = matches!(result, Mark::MarkedDone | Mark::Final);
     let Some(status) = rex.program_status(block)? else {
-        return Ok(if finished {
+        let state = if finished {
             TaskState::Done
         } else {
             TaskState::Failed
-        });
+        };
+        return Ok(seen(state, Cause::PaneGone, result));
     };
     // A folder-trust dialog reports no status: read the screen for it.
     if status.records.is_empty() {
@@ -403,13 +520,17 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
             .unwrap_or_default()
             .to_ascii_lowercase();
         if screen.contains("do you trust") || screen.contains("one you trust") {
-            return Ok(TaskState::Blocked("trust".into()));
+            return Ok(seen(
+                TaskState::Blocked("trust".into()),
+                Cause::TrustDialog,
+                result,
+            ));
         }
     }
     let (state, kind) = status
         .agent_record()
         .map_or(("none", None), |r| (r.state.as_str(), r.kind.clone()));
-    Ok(match state {
+    let decided = match state {
         "blocked" => TaskState::Blocked(kind.unwrap_or_else(|| "unknown".into())),
         "error" => TaskState::Failed,
         "idle" | "done" | "none" if finished => TaskState::Done,
@@ -422,7 +543,8 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
             TaskState::Blocked("question".into())
         }
         _ => TaskState::Working,
-    })
+    };
+    Ok(seen(decided, Cause::RexStatus(state.to_owned()), result))
 }
 
 #[cfg(test)]

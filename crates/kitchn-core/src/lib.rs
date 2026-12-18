@@ -34,8 +34,9 @@ pub use question::{
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
 pub use state::{
-    COOK_REPORT, ORDER_AT, PLAN_DIR, RESUME_GRACE_SECS, RESUMED_AT, Staged, TaskState, collect,
-    modified_secs, new_work_at, observe, output_path, stage, state_of,
+    COOK_REPORT, Cause, Mark, ORDER_AT, Observation, PLAN_DIR, RESUME_GRACE_SECS, RESUMED_AT,
+    Staged, TaskState, collect, modified_secs, new_work_at, observe, observe_why, output_path,
+    stage, state_of, state_why,
 };
 pub use task::{Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, TaskId, TaskMeta};
 pub use time::{now_utc, unix_from_utc, utc_from_unix};

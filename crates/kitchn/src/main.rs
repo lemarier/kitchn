@@ -454,6 +454,11 @@ enum Command {
         /// Print JSON: each record with its state and output path.
         #[arg(long)]
         json: bool,
+        /// Keep each state and what decided it, and note its changes in the
+        /// task's feed; a done task reads failed only on a second look (the
+        /// watcher's mode).
+        #[arg(long)]
+        record: bool,
         /// Only these tasks.
         ids: Vec<String>,
     },
@@ -573,7 +578,7 @@ enum SousAction {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Status { json, ids } => status::run(json, &ids),
+        Command::Status { json, record, ids } => status::run(json, record, &ids),
         Command::Board { project } => board::run(project),
         Command::Hook { phase } => {
             hook::run_hook(&phase);

@@ -238,9 +238,14 @@ fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started
             std::thread::spawn(move || {
                 let mut raw = File::create(&raw_path).ok();
                 let mut steps = OpenOptions::new().append(true).open(&steps_path).ok();
+                // `claude -p` draws no status line: its rate limits come in the stream.
+                let home = kitchn_core::Home::from_env().ok();
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     if let Some(f) = raw.as_mut() {
                         let _ = writeln!(f, "{line}");
+                    }
+                    if let Some(home) = &home {
+                        crate::usage::note_claude_stream(home, &line);
                     }
                     for step in step_line(&line) {
                         if let Some(f) = steps.as_mut() {

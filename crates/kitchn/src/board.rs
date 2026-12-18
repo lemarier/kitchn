@@ -39,7 +39,8 @@ fn on_board(project: Option<&str>, m: &TaskMeta) -> bool {
     project.is_none_or(|p| project_of(m) == p)
 }
 
-/// The projects kitchn knows: open tasks' checkouts and sous-chefs.
+/// The projects kitchn knows: open tasks' checkouts, sous-chefs, and
+/// projects that so far have only memory.
 fn known_projects(home: &Home) -> Vec<String> {
     let mut names: Vec<String> = home
         .open_tasks()
@@ -48,6 +49,13 @@ fn known_projects(home: &Home) -> Vec<String> {
     if let Ok(dirs) = fs::read_dir(home.root().join("sous")) {
         names.extend(
             dirs.filter_map(std::result::Result::ok)
+                .filter_map(|d| d.file_name().to_str().map(str::to_owned)),
+        );
+    }
+    if let Ok(dirs) = fs::read_dir(home.root().join("projects")) {
+        names.extend(
+            dirs.filter_map(std::result::Result::ok)
+                .filter(|d| d.path().join("memory").is_dir())
                 .filter_map(|d| d.file_name().to_str().map(str::to_owned)),
         );
     }
@@ -2100,7 +2108,8 @@ mod tests {
             "all.md  31 / 4096 bytes",
             "  - 2026-12-18 (owner): use just",
             "Proposals (1)",
-            "20261218-100000 eu-i3 → cook.md: ci is slow",
+            "eu-i3 → cook.md: ci is slow",
+            "  20261218-100000-",
         ] {
             assert!(all.contains(want), "missing {want:?}:\n{all}");
         }
@@ -2363,5 +2372,12 @@ mod tests {
         assert!(known_projects(&home).is_empty());
         fs::create_dir_all(tmp.path().join("sous/eu-fstp")).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(known_projects(&home), ["eu-fstp"]);
+        // A project the owner only remembered facts for so far.
+        fs::create_dir_all(tmp.path().join("projects/kitchen/memory"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // A project folder without memory is not one.
+        fs::create_dir_all(tmp.path().join("projects/stray"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(known_projects(&home), ["eu-fstp", "kitchen"]);
     }
 }

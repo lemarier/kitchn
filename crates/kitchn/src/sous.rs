@@ -294,6 +294,8 @@ fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
             .with_context(|| format!("not a git checkout or a folder of them: {}", dir.display()))?
             .trim(),
     );
+    // A linked worktree (a cook's) is its main checkout's project.
+    let root = crate::workspace::main_checkout(&root);
     if let Some(ws) = crate::workspace::holding(home, &root)
         && let Some(parent) = root.parent()
     {
@@ -445,12 +447,17 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
         );
         return Ok(false);
     }
+    // Memory proposals made while it was down, never told.
+    let untold = crate::memory::untold_events(&home, &name);
     let mut meta = sous.meta().unwrap_or_default();
     if alive(&rex, meta.block.as_ref()) {
         record_codex_session(&sous, &mut meta)?;
         ensure_board(&rex, &home, &sous, &mut meta)?;
+        crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
         return Ok(true);
     }
+    let first = crate::memory::first_with(first, &untold);
+    let first = first.as_deref();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -528,6 +535,7 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
     if let Some(b) = &meta.block {
         crate::watch::start_tab(&home, b.as_str())?;
     }
+    crate::memory::mark_told(&home, &name, &untold)?;
     say(&format!("Started the {name} sous-chef"));
     Ok(true)
 }

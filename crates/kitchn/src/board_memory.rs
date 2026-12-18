@@ -103,28 +103,53 @@ pub struct MemoryTab {
     confirm: Option<(Confirming, Row)>,
     /// Why the memory could not be read.
     error: Option<String>,
-    /// Why this board may only look: it runs in a worker's tab, or its
-    /// caller is unknown. Deciding is the sous-chef's or the owner's.
+    /// Why this board may only look: it runs in a worker's tab, another
+    /// project's sous-chef's, or its caller is unknown.
     read_only: Option<String>,
+    /// Who its decisions are recorded as: `owner` or `sous-chef`.
+    approver: &'static str,
+    /// The project, to reread its settings (the cap) on refresh.
+    project: Option<String>,
+}
+
+/// Who may decide on `project`'s board for `caller`, and as whom: the owner
+/// anywhere; a sous-chef only for its own project; nobody else.
+fn authority(
+    caller: anyhow::Result<crate::memory::Caller>,
+    project: Option<&str>,
+) -> Result<&'static str, String> {
+    use crate::memory::Caller;
+    match caller {
+        Ok(Caller::Owner) => Ok("owner"),
+        Ok(Caller::SousChef { project: own }) if Some(own.as_str()) == project => Ok("sous-chef"),
+        Ok(Caller::SousChef { project: own }) => Err(format!(
+            "read only: the {own} sous-chef decides only for {own}"
+        )),
+        Ok(Caller::Worker(m)) => Err(format!(
+            "read only: {} is a worker; the sous-chef or the owner decides",
+            m.id
+        )),
+        Err(e) => Err(format!("read only: {e:#}")),
+    }
 }
 
 impl MemoryTab {
     /// The tab for `project` (none on the all-projects board).
     #[must_use]
     pub fn new(project: Option<&str>) -> Self {
-        let mut tab = Self::default();
-        let home = Home::from_env();
-        tab.read_only = match &home {
-            Ok(h) => match crate::memory::Caller::of(h, std::env::var("KR_TASK").ok().as_deref()) {
-                Ok(crate::memory::Caller::Owner | crate::memory::Caller::SousChef { .. }) => None,
-                Ok(crate::memory::Caller::Worker(m)) => Some(format!(
-                    "read only: {} is a worker; the sous-chef or the owner decides",
-                    m.id
-                )),
-                Err(e) => Some(format!("read only: {e:#}")),
-            },
-            Err(e) => Some(format!("read only: {e}")),
+        let mut tab = Self {
+            project: project.map(str::to_owned),
+            ..Self::default()
         };
+        let home = Home::from_env();
+        let caller = match &home {
+            Ok(h) => crate::memory::Caller::of(h, std::env::var("KR_TASK").ok().as_deref()),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        match authority(caller, project) {
+            Ok(who) => tab.approver = who,
+            Err(why) => tab.read_only = Some(why),
+        }
         let opened = project.map(|p| {
             home.map_err(anyhow::Error::from)
                 .and_then(|home| crate::memory::open(&home, p))
@@ -143,14 +168,25 @@ impl MemoryTab {
     pub fn over(memory: Memory) -> Self {
         let mut tab = Self {
             memory: Some(memory),
+            approver: "owner",
             ..Self::default()
         };
         tab.reload();
         tab
     }
 
-    /// Reads the files and proposals again, keeping the selection in range.
+    /// Reads the settings (the cap may have changed), the files and the
+    /// proposals again, keeping the selection in range.
     pub fn reload(&mut self) {
+        if let Some(p) = &self.project {
+            match Home::from_env()
+                .map_err(anyhow::Error::from)
+                .and_then(|h| crate::memory::open(&h, p))
+            {
+                Ok(m) => self.memory = Some(m),
+                Err(e) => self.error = Some(format!("{e:#}")),
+            }
+        }
         let Some(m) = &self.memory else { return };
         match m.files().and_then(|f| Ok((f, m.proposals()?))) {
             Ok((files, proposals)) => {
@@ -252,10 +288,11 @@ impl MemoryTab {
             }
             KeyCode::Enter => match self.current() {
                 Some(Row::Proposal(p)) => {
-                    let said = match memory.accept(&p.id, None, "owner", &crate::util::now_utc()) {
-                        Ok(_) => format!("kept in {}: {}", p.role.file_name(), p.text.as_str()),
-                        Err(e) => format!("not kept: {e}"),
-                    };
+                    let said =
+                        match memory.accept(&p.id, None, self.approver, &crate::util::now_utc()) {
+                            Ok(_) => format!("kept in {}: {}", p.role.file_name(), p.text.as_str()),
+                            Err(e) => format!("not kept: {e}"),
+                        };
                     self.reload();
                     Action::Say(said)
                 }
@@ -380,6 +417,39 @@ impl MemoryTab {
     }
 }
 
+/// A fresh copy of `file` holding `text`, for one edit: created exclusively
+/// (`.edit-<n>-all.md`), private, so no other edit, board or retry ever
+/// writes over a copy kept after a conflict.
+fn recovery_copy(
+    memory: &Memory,
+    file: MemoryFile,
+    text: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    // The folder exists and is private once read through a lock.
+    memory.prepare().map_err(std::io::Error::other)?;
+    for n in 1..=999_u32 {
+        let path = memory.dir().join(format!(".edit-{n}-{}", file.file_name()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "999 kept edit copies: clear some from the memory folder",
+    ))
+}
+
 /// [`MemoryTab::edit`]'s work.
 fn edit_copy(
     memory: &Memory,
@@ -390,12 +460,10 @@ fn edit_copy(
         Ok(t) => t,
         Err(e) => return format!("not opened: {e}"),
     };
-    let copy = memory.dir().join(format!(".edit-{}", file.file_name()));
-    if let Err(e) =
-        std::fs::create_dir_all(memory.dir()).and_then(|()| std::fs::write(&copy, &original))
-    {
-        return format!("not opened: {e}");
-    }
+    let copy = match recovery_copy(memory, file, &original) {
+        Ok(c) => c,
+        Err(e) => return format!("not opened: {e}"),
+    };
     if let Err(e) = run(&copy) {
         return format!("{e}; your copy is at {}", copy.display());
     }
@@ -417,7 +485,11 @@ fn edit_copy(
         }
         Ok(Some(true)) => {
             let _ = std::fs::remove_file(&copy);
-            format!("saved {}", file.file_name())
+            format!(
+                "saved {} (edited through {})",
+                file.file_name(),
+                copy.display()
+            )
         }
         Ok(Some(false)) => format!(
             "{} changed while you edited; nothing replaced. Your version is at {}",
@@ -586,10 +658,18 @@ mod tests {
     fn d_on_a_proposal_rejects_it_after_y() {
         let (_tmp, mut t) = tab(4096);
         select(&mut t, MemorySel::Proposal);
+        let id = mem(&t)
+            .proposals()
+            .unwrap_or_default()
+            .first()
+            .map(|p| p.id.clone());
         t.key(KeyCode::Char('d'));
         assert_eq!(
             t.key(KeyCode::Char('y')),
-            Action::Say("rejected 20261218-101500".into())
+            Action::Say(format!(
+                "rejected {}",
+                id.map(|i| i.to_string()).unwrap_or_default()
+            ))
         );
         assert_eq!(t.pending(), 0);
         assert_eq!(mem(&t).read(MemoryFile::Cook).unwrap_or_default(), "");
@@ -612,8 +692,11 @@ mod tests {
         t.key(KeyCode::Char('d'));
         // The sous-chef accepts that first proposal meanwhile; a refresh
         // moves the second one under the cursor.
-        let first =
-            kitchn_core::ProposalId::new("20261218-101500").unwrap_or_else(|e| unreachable!("{e}"));
+        let first = m
+            .proposals()
+            .unwrap_or_default()
+            .first()
+            .map_or_else(|| unreachable!("pending"), |p| p.id.clone());
         m.accept(&first, None, "sous-chef", NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
         t.reload();
@@ -631,9 +714,13 @@ mod tests {
         let said = t.edit(MemoryFile::All, |copy| {
             std::fs::write(copy, "- mine\n").map_err(|e| e.to_string())
         });
-        assert_eq!(said, "saved all.md");
+        let copy1 = m.dir().join(".edit-1-all.md");
+        assert_eq!(
+            said,
+            format!("saved all.md (edited through {})", copy1.display())
+        );
         assert_eq!(m.read(MemoryFile::All).unwrap_or_default(), "- mine\n");
-        assert!(!m.dir().join(".edit-all.md").exists());
+        assert!(!copy1.exists());
         // The sous-chef writes while the editor is open.
         let said = t.edit(MemoryFile::All, |copy| {
             m.append(MemoryFile::All, "- accepted meanwhile")
@@ -648,8 +735,22 @@ mod tests {
             m.read(MemoryFile::All).unwrap_or_default(),
             "- mine\n- accepted meanwhile\n"
         );
+        assert!(
+            said.ends_with(&format!("Your version is at {}", copy1.display())),
+            "{said}"
+        );
         assert_eq!(
-            std::fs::read_to_string(m.dir().join(".edit-all.md")).unwrap_or_default(),
+            std::fs::read_to_string(&copy1).unwrap_or_default(),
+            "- older buffer\n"
+        );
+        // The next edit gets its own copy; the kept one is untouched.
+        let said = t.edit(MemoryFile::All, |copy| {
+            assert_eq!(copy, m.dir().join(".edit-2-all.md"));
+            Ok(())
+        });
+        assert_eq!(said, "all.md unchanged");
+        assert_eq!(
+            std::fs::read_to_string(&copy1).unwrap_or_default(),
             "- older buffer\n"
         );
         let said = t.edit(MemoryFile::Cook, |_| {
@@ -660,6 +761,34 @@ mod tests {
             "{said}"
         );
         assert_eq!(m.read(MemoryFile::Cook).unwrap_or_default(), "");
+    }
+
+    #[test]
+    fn a_sous_chef_decides_only_for_its_own_project_and_as_itself() {
+        use crate::memory::Caller;
+        let sous = |p: &str| Ok(Caller::SousChef { project: p.into() });
+        assert_eq!(authority(sous("eu"), Some("eu")), Ok("sous-chef"));
+        let other = authority(sous("eu"), Some("kitchen"));
+        assert_eq!(
+            other,
+            Err("read only: the eu sous-chef decides only for eu".into())
+        );
+        assert_eq!(authority(Ok(Caller::Owner), Some("kitchen")), Ok("owner"));
+        assert!(authority(Err(anyhow::anyhow!("no such task")), Some("eu")).is_err());
+    }
+
+    #[test]
+    fn a_sous_chef_board_records_its_acceptance_as_the_sous_chef() {
+        let (_tmp, mut t) = tab(4096);
+        t.approver = "sous-chef";
+        select(&mut t, MemorySel::Proposal);
+        t.key(KeyCode::Enter);
+        assert!(
+            mem(&t)
+                .read(MemoryFile::Cook)
+                .unwrap_or_default()
+                .contains("(kitchen-i7; accepted by sous-chef)")
+        );
     }
 
     #[test]

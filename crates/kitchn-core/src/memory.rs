@@ -188,20 +188,26 @@ pub struct Proposal {
     pub at: String,
 }
 
-/// A proposal's id: `20261218-101500`, with `-2`, `-3`… when taken.
+/// A proposal's id: its time and a random suffix, `20261218-101500-3fa2c1`.
+/// Never reused: a decided id stays in the folder's ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 #[must_use]
 pub struct ProposalId(String);
 
 impl ProposalId {
-    /// Checks an id typed on the command line: digits and dashes only, so it
-    /// is a safe file name.
+    /// Checks an id typed on the command line: digits, `a`–`f` and dashes
+    /// only, so it is a safe file name.
     ///
     /// # Errors
     /// [`Error::Invalid`] for anything else.
     pub fn new(s: &str) -> Result<Self> {
-        if s.is_empty() || s.len() > 40 || !s.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        if s.is_empty()
+            || s.len() > 40
+            || !s
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f' | '-'))
+        {
             return Err(Error::Invalid(format!("{s:?} is not a proposal id")));
         }
         Ok(Self(s.to_owned()))
@@ -251,6 +257,75 @@ pub struct Memory {
     cap: u64,
 }
 
+/// An accept in progress: the line it writes, kept so a retry after an
+/// interruption writes exactly this and nothing else.
+#[derive(Debug, Serialize, Deserialize)]
+struct Accepting {
+    role: MemoryFile,
+    line: String,
+}
+
+/// Creates `dir` (and missing parents) private to the owner, whatever the
+/// umask, and refuses a link: memory stays inside the house.
+fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let write = |source| Error::Write {
+        path: dir.to_path_buf(),
+        source,
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(write)?;
+    not_a_link(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(write)
+}
+
+/// Refuses `path` when it is a symbolic link.
+fn not_a_link(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(Error::Invalid(format!(
+            "{} is a link: project memory must stay in kitchn's home",
+            path.display()
+        ))),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// Writes `text` to `path` readable by the owner only.
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let write = |source| Error::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(write)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(write)?;
+    f.write_all(text.as_bytes()).map_err(write)
+}
+
+/// Six random hex digits for a proposal id.
+fn random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    format!("{:06x}", h.finish() & 0x00ff_ffff)
+}
+
 /// Whether `name` can be a project's folder name under `projects/`.
 fn valid_project(name: &str) -> bool {
     !name.is_empty()
@@ -294,11 +369,46 @@ impl Memory {
         self.dir.join(file.file_name())
     }
 
+    /// The project's folder and `projects/` above it.
+    fn parents(&self) -> impl Iterator<Item = &Path> {
+        self.dir.ancestors().skip(1).take(2)
+    }
+
+    /// Refuses a memory folder reached through a link.
+    fn checked(&self) -> Result<()> {
+        for d in self.parents() {
+            not_a_link(d)?;
+        }
+        not_a_link(&self.dir)?;
+        not_a_link(&self.proposals_dir())
+    }
+
+    /// Creates the folders, each private to the owner.
+    fn ensure_dirs(&self) -> Result<()> {
+        let mut dirs: Vec<&Path> = self.parents().collect();
+        dirs.reverse();
+        let proposals = self.proposals_dir();
+        dirs.push(&self.dir);
+        dirs.push(&proposals);
+        dirs.into_iter().try_for_each(private_dir)
+    }
+
+    /// Creates the memory folders (private, not through a link) without
+    /// changing any file: before something else writes beside them.
+    ///
+    /// # Errors
+    /// When a folder cannot be made private or is a link.
+    pub fn prepare(&self) -> Result<()> {
+        self.lock().map(drop)
+    }
+
     /// A file's text; empty when it does not exist.
     ///
     /// # Errors
-    /// [`Error::Read`] when it exists but cannot be read.
+    /// [`Error::Read`] when it exists but cannot be read; [`Error::Invalid`]
+    /// when the folder is a link.
     pub fn read(&self, file: MemoryFile) -> Result<String> {
+        self.checked()?;
         let path = self.path(file);
         match fs::read_to_string(&path) {
             Ok(t) => Ok(t),
@@ -332,15 +442,14 @@ impl Memory {
     /// Holds the folder's lock until dropped, so two writers never lose
     /// each other's change.
     fn lock(&self) -> Result<fs::File> {
-        fs::create_dir_all(&self.dir).map_err(|source| Error::Write {
-            path: self.dir.clone(),
-            source,
-        })?;
+        use std::os::unix::fs::OpenOptionsExt;
+        self.ensure_dirs()?;
         let path = self.dir.join(".lock");
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
             .open(&path)
             .map_err(|source| Error::Write {
                 path: path.clone(),
@@ -419,17 +528,74 @@ impl Memory {
     }
 
     fn write(&self, file: MemoryFile, text: &str) -> Result<()> {
-        fs::create_dir_all(&self.dir).map_err(|source| Error::Write {
-            path: self.dir.clone(),
-            source,
-        })?;
+        self.ensure_dirs()?;
         let path = self.path(file);
         let tmp = self.dir.join(format!("{}.tmp", file.file_name()));
-        fs::write(&tmp, text).map_err(|source| Error::Write {
-            path: tmp.clone(),
-            source,
-        })?;
+        write_private(&tmp, text)?;
         fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
+    }
+
+    /// Ids listed in one of the folder's ledgers (`decided.log`, `told.log`).
+    fn ledger(&self, name: &str) -> Result<Vec<String>> {
+        self.checked()?;
+        let path = self.dir.join(name);
+        match fs::read_to_string(&path) {
+            Ok(t) => Ok(t
+                .lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .map(str::to_owned)
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(source) => Err(Error::Read { path, source }),
+        }
+    }
+
+    /// Adds lines to a ledger (under the lock).
+    fn note_in_ledger(&self, name: &str, lines: &[String]) -> Result<()> {
+        let path = self.dir.join(name);
+        let mut text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(source) => return Err(Error::Read { path, source }),
+        };
+        for l in lines {
+            text.push_str(l);
+            text.push('\n');
+        }
+        let tmp = self.dir.join(format!("{name}.tmp"));
+        write_private(&tmp, &text)?;
+        fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
+    }
+
+    /// Whether `id` was accepted or rejected already.
+    fn decided(&self, id: &ProposalId) -> Result<bool> {
+        Ok(self.ledger("decided.log")?.iter().any(|d| d == id.as_str()))
+    }
+
+    /// Pending proposals the sous-chef was not told about yet.
+    ///
+    /// # Errors
+    /// When the folder or its ledger cannot be read.
+    pub fn untold(&self) -> Result<Vec<Proposal>> {
+        let told = self.ledger("told.log")?;
+        Ok(self
+            .proposals()?
+            .into_iter()
+            .filter(|p| !told.iter().any(|t| t == p.id.as_str()))
+            .collect())
+    }
+
+    /// Records that the sous-chef was told about `ids`.
+    ///
+    /// # Errors
+    /// When the ledger cannot be written.
+    pub fn mark_told(&self, ids: &[ProposalId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let lines: Vec<String> = ids.iter().map(|i| i.as_str().to_owned()).collect();
+        self.note_in_ledger("told.log", &lines)
     }
 
     /// The brief's memory: `all.md`, then `file`'s (unless it is `all`),
@@ -482,11 +648,9 @@ impl Memory {
         text: &Fact,
         now: &str,
     ) -> Result<Proposal> {
+        let _lock = self.lock()?;
         let dir = self.proposals_dir();
-        fs::create_dir_all(&dir).map_err(|source| Error::Write {
-            path: dir.clone(),
-            source,
-        })?;
+        let decided = self.ledger("decided.log")?;
         let stamp: String = now
             .chars()
             .filter(char::is_ascii_digit)
@@ -494,12 +658,11 @@ impl Memory {
             .enumerate()
             .flat_map(|(i, c)| (i == 8).then_some('-').into_iter().chain([c]))
             .collect();
-        for n in 1..=1000_u32 {
-            let raw = if n == 1 {
-                stamp.clone()
-            } else {
-                format!("{stamp}-{n}")
-            };
+        for _ in 0..100 {
+            let raw = format!("{stamp}-{}", random_suffix());
+            if decided.contains(&raw) {
+                continue;
+            }
             let path = dir.join(format!("{raw}.json"));
             let p = Proposal {
                 id: ProposalId::new(&raw)?,
@@ -516,10 +679,7 @@ impl Memory {
             // Written whole aside, then linked into place: a reader never
             // sees half a proposal, and a taken id is never overwritten.
             let tmp = dir.join(format!(".{raw}.{}.tmp", std::process::id()));
-            fs::write(&tmp, json).map_err(|source| Error::Write {
-                path: tmp.clone(),
-                source,
-            })?;
+            write_private(&tmp, &json)?;
             let linked = fs::hard_link(&tmp, &path);
             let _ = fs::remove_file(&tmp);
             match linked {
@@ -538,6 +698,7 @@ impl Memory {
     /// # Errors
     /// [`Error::Read`] when the folder exists but cannot be listed.
     pub fn proposals(&self) -> Result<Vec<Proposal>> {
+        self.checked()?;
         let dir = self.proposals_dir();
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
@@ -559,6 +720,9 @@ impl Memory {
     /// hide.
     #[must_use]
     pub fn damaged_proposals(&self) -> Vec<PathBuf> {
+        if self.checked().is_err() {
+            return Vec::new();
+        }
         let Ok(entries) = fs::read_dir(self.proposals_dir()) else {
             return Vec::new();
         };
@@ -583,6 +747,7 @@ impl Memory {
     /// [`Error::Invalid`] when there is none with this id; [`Error::Read`] or
     /// [`Error::Record`] when it cannot be read.
     pub fn proposal(&self, id: &ProposalId) -> Result<Proposal> {
+        self.checked()?;
         let path = self.proposals_dir().join(format!("{id}.json"));
         let text = match fs::read_to_string(&path) {
             Ok(t) => t,
@@ -595,11 +760,14 @@ impl Memory {
     }
 
     /// Accepts a proposal: its fact (or `edit` in its place) goes into its
-    /// file as `- <date> (<task>; accepted by <by>): …`, and the proposal
-    /// is removed. Over the cap nothing changes.
+    /// file as `- <date> (<task>; accepted by <by>): …`, the proposal is
+    /// removed and its id is marked decided. The line is recorded first: a
+    /// retry after an interruption writes that line, whatever `edit` says
+    /// then, and never a second copy. Over the cap nothing changes.
     ///
     /// # Errors
-    /// When there is no such proposal, the file is full, or a write fails.
+    /// When the id is unknown or already decided, the file is full, or a
+    /// write fails.
     pub fn accept(
         &self,
         id: &ProposalId,
@@ -608,36 +776,77 @@ impl Memory {
         now: &str,
     ) -> Result<String> {
         let _lock = self.lock()?;
-        let p = self.proposal(id)?;
-        let fact = edit.unwrap_or(p.text);
-        let line = entry_line(&fact, &format!("{}; accepted by {by}", p.task), now);
-        // An accept that stopped after its append left the entry: finish it
-        // without a second copy.
-        let marker = format!("({}; accepted by ", p.task);
-        let suffix = format!("): {}", fact.as_str());
-        let done = self
-            .read(p.role)?
-            .lines()
-            .find(|l| l.starts_with("- ") && l.contains(&marker) && l.ends_with(&suffix))
-            .map(str::to_owned);
-        if let Some(existing) = done {
-            self.remove_proposal(id)?;
-            return Ok(existing);
+        if self.decided(id)? {
+            return Err(Error::Invalid(format!("proposal {id} was already decided")));
         }
-        self.append_locked(p.role, &line)?;
-        self.remove_proposal(id)?;
-        Ok(line)
+        let record = self.proposals_dir().join(format!("{id}.accepting"));
+        let started: Option<Accepting> = match fs::read_to_string(&record) {
+            Ok(t) => Some(serde_json::from_str(&t).map_err(|source| Error::Record {
+                path: record.clone(),
+                source,
+            })?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(Error::Read {
+                    path: record,
+                    source,
+                });
+            }
+        };
+        let fresh = started.is_none();
+        let acc = if let Some(a) = started {
+            a
+        } else {
+            {
+                let p = self.proposal(id)?;
+                let fact = edit.unwrap_or(p.text);
+                let a = Accepting {
+                    role: p.role,
+                    line: entry_line(&fact, &format!("{}; accepted by {by}", p.task), now),
+                };
+                let json = serde_json::to_string(&a).map_err(|source| Error::Record {
+                    path: record.clone(),
+                    source,
+                })?;
+                write_private(&record, &json)?;
+                a
+            }
+        };
+        let present = self.read(acc.role)?.lines().any(|l| l == acc.line);
+        if let (false, Err(e)) = (present, self.append_locked(acc.role, &acc.line)) {
+            if fresh {
+                // Nothing was written: the proposal stays as it was.
+                let _ = fs::remove_file(&record);
+            }
+            return Err(e);
+        }
+        self.finish(id, "accepted")?;
+        let _ = fs::remove_file(&record);
+        Ok(acc.line)
     }
 
-    /// Rejects a proposal: it is removed and returned.
+    /// Rejects a proposal: it is removed, marked decided and returned.
     ///
     /// # Errors
-    /// When there is no such proposal or it cannot be removed.
+    /// When the id is unknown or already decided, or it cannot be removed.
     pub fn reject(&self, id: &ProposalId) -> Result<Proposal> {
         let _lock = self.lock()?;
+        if self.decided(id)? {
+            return Err(Error::Invalid(format!("proposal {id} was already decided")));
+        }
         let p = self.proposal(id)?;
-        self.remove_proposal(id)?;
+        self.finish(id, "rejected")?;
         Ok(p)
+    }
+
+    /// Removes a decided proposal and records its id for good.
+    fn finish(&self, id: &ProposalId, how: &str) -> Result<()> {
+        match self.remove_proposal(id) {
+            Ok(()) => {}
+            Err(Error::Write { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.note_in_ledger("decided.log", &[format!("{id} {how}")])
     }
 
     fn remove_proposal(&self, id: &ProposalId) -> Result<()> {
@@ -835,11 +1044,18 @@ mod tests {
                 NOW,
             )
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(p.id.as_str(), "20261218-101500");
+        assert!(p.id.as_str().starts_with("20261218-101500-"), "{}", p.id);
+        assert_eq!(p.id.as_str().len(), "20261218-101500-".len() + 6);
         let second = m
-            .propose("kitchen-i8", "inspector", MemoryFile::All, &fact("x"), NOW)
+            .propose(
+                "kitchen-i8",
+                "inspector",
+                MemoryFile::All,
+                &fact("x"),
+                "2026-12-18T10:15:01Z",
+            )
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(second.id.as_str(), "20261218-101500-2");
+        assert_ne!(second.id, p.id);
         assert_eq!(
             m.proposals()
                 .unwrap_or_default()
@@ -931,24 +1147,174 @@ mod tests {
         );
     }
 
+    /// The record an accept writes before its append, as if it stopped there.
+    fn interrupted_accept(m: &Memory, id: &ProposalId, line: &str, appended: bool) {
+        let rec = format!(r#"{{"role":"all","line":"{line}"}}"#);
+        fs::write(m.dir().join(format!("proposals/{id}.accepting")), rec)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        if appended {
+            m.append(MemoryFile::All, line)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+    }
+
     #[test]
-    fn an_accept_that_stopped_after_its_append_finishes_without_a_copy() {
+    fn a_retry_after_an_interrupted_accept_writes_the_recorded_text_once() {
+        for appended in [true, false] {
+            let (_tmp, m) = mem(4096);
+            let p = m
+                .propose("t", "cook", MemoryFile::All, &fact("original"), NOW)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            let edited = "- 2026-12-18 (t; accepted by owner): edited wording";
+            interrupted_accept(&m, &p.id, edited, appended);
+            // Retried without --edit, by someone else, another day.
+            let line = m
+                .accept(&p.id, None, "sous-chef", "2026-12-19T00:00:00Z")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(line, edited, "appended={appended}");
+            assert_eq!(
+                m.read(MemoryFile::All).unwrap_or_default(),
+                format!("{edited}\n"),
+                "appended={appended}: once, never the original"
+            );
+            assert!(m.proposals().unwrap_or_default().is_empty());
+            assert!(
+                !m.dir()
+                    .join(format!("proposals/{}.accepting", p.id))
+                    .exists()
+            );
+        }
+    }
+
+    #[test]
+    fn a_decided_id_is_refused_and_never_reused() {
         let (_tmp, m) = mem(4096);
-        let p = m
-            .propose("t", "cook", MemoryFile::All, &fact("once"), NOW)
+        let a = m
+            .propose("t", "cook", MemoryFile::All, &fact("a"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        // The append landed; removing the proposal did not.
-        m.append(MemoryFile::All, "- 2026-12-18 (t; accepted by owner): once")
+        m.accept(&a.id, None, "owner", NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let line = m
-            .accept(&p.id, None, "sous-chef", "2026-12-19T00:00:00Z")
+        let b = m
+            .propose("t", "cook", MemoryFile::All, &fact("b"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(line, "- 2026-12-18 (t; accepted by owner): once");
+        m.reject(&b.id).unwrap_or_else(|e| unreachable!("{e}"));
+        // A stale decision for either: refused, whatever is pending now.
+        let c = m
+            .propose("t", "cook", MemoryFile::All, &fact("c"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(c.id != a.id && c.id != b.id);
+        for id in [&a.id, &b.id] {
+            let err = m.reject(id).err().map(|e| e.to_string());
+            assert!(
+                err.as_deref()
+                    .is_some_and(|e| e.contains("already decided")),
+                "{err:?}"
+            );
+            assert!(m.accept(id, None, "owner", NOW).is_err());
+        }
+        // A decided id stays out even if its file came back.
+        fs::write(
+            m.dir().join(format!("proposals/{}.json", b.id)),
+            serde_json::to_string(&b).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(m.accept(&b.id, None, "owner", NOW).is_err());
+        let unknown =
+            ProposalId::new("20261218-101500-abcdef").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(m.reject(&unknown).is_err());
         assert_eq!(
             m.read(MemoryFile::All).unwrap_or_default(),
-            "- 2026-12-18 (t; accepted by owner): once\n"
+            "- 2026-12-18 (t; accepted by owner): a\n"
         );
-        assert!(m.proposals().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn memory_is_private_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, m) = mem(4096);
+        // A loose folder made before kitchn knew about memory.
+        fs::create_dir_all(tmp.path().join("projects")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(
+            tmp.path().join("projects"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        m.append(MemoryFile::All, "- a")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        m.propose("t", "cook", MemoryFile::All, &fact("x"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mode = |p: &Path| {
+            fs::metadata(p)
+                .map(|md| md.permissions().mode() & 0o777)
+                .unwrap_or_default()
+        };
+        for d in [
+            tmp.path().join("projects"),
+            tmp.path().join("projects/kitchen"),
+            m.dir().to_path_buf(),
+            m.dir().join("proposals"),
+        ] {
+            assert_eq!(mode(&d), 0o700, "{}", d.display());
+        }
+        let files: Vec<PathBuf> = fs::read_dir(m.dir().join("proposals"))
+            .map(|d| {
+                d.filter_map(std::result::Result::ok)
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for f in files
+            .iter()
+            .chain([&m.path(MemoryFile::All), &m.dir().join(".lock")])
+        {
+            assert_eq!(mode(f), 0o600, "{}", f.display());
+        }
+    }
+
+    #[test]
+    fn a_linked_memory_folder_is_refused() {
+        let (tmp, m) = mem(4096);
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(tmp.path().join("projects/kitchen"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&elsewhere, m.dir()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            m.append(MemoryFile::All, "- a"),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(m.read(MemoryFile::All), Err(Error::Invalid(_))));
+        assert!(
+            m.propose("t", "cook", MemoryFile::All, &fact("x"), NOW)
+                .is_err()
+        );
+        assert!(
+            fs::read_dir(&elsewhere).map_or(1, Iterator::count) == 0,
+            "nothing written through the link"
+        );
+    }
+
+    #[test]
+    fn untold_proposals_are_those_not_marked() {
+        let (_tmp, m) = mem(4096);
+        let a = m
+            .propose("t", "cook", MemoryFile::All, &fact("a"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let b = m
+            .propose("t", "cook", MemoryFile::All, &fact("b"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(m.untold().unwrap_or_default().len(), 2);
+        m.mark_told(std::slice::from_ref(&a.id))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            m.untold()
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>(),
+            vec![b.id]
+        );
+        m.mark_told(&[]).unwrap_or_else(|e| unreachable!("{e}"));
     }
 
     #[test]
@@ -985,7 +1351,13 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
-        assert_eq!(names, ["20261218-101500.json"], "no temporary file left");
+        assert_eq!(names.len(), 1, "no temporary file left: {names:?}");
+        assert!(names.iter().all(|n| {
+            n.starts_with("20261218-101500-")
+                && std::path::Path::new(n)
+                    .extension()
+                    .is_some_and(|x| x == "json")
+        }));
         assert!(m.damaged_proposals().is_empty());
         let bad = m.dir().join("proposals/20261218-000000.json");
         fs::write(&bad, "{half").unwrap_or_else(|e| unreachable!("{e}"));

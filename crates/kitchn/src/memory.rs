@@ -108,18 +108,7 @@ fn project_of_dir(home: &Home, dir: &Path) -> Result<String> {
     }
     let root = crate::repo::run("git", &["rev-parse", "--show-toplevel"], Some(&dir))
         .with_context(|| format!("not a git checkout or a workspace: {}", dir.display()))?;
-    // A linked worktree (a cook's) belongs to the checkout that owns it.
-    let common = crate::repo::run(
-        "git",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        Some(&dir),
-    )?;
-    let common = Path::new(common.trim());
-    let root = match common.parent() {
-        Some(main) if common.file_name().is_some_and(|n| n == ".git") => main.to_path_buf(),
-        Some(_) | None => std::path::PathBuf::from(root.trim()),
-    };
-    Ok(crate::workspace::project_of(home, &root))
+    Ok(crate::workspace::project_of(home, Path::new(root.trim())))
 }
 
 /// The project a caller works on: the sous-chef's or worker's own, else the
@@ -203,7 +192,7 @@ pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
                     &format!("proposed memory {}: {}", p.id, p.text.as_str()),
                 );
             }
-            if deliver(&home, &project, &proposal_event(&p))? {
+            if deliver(&home, &project, &memory, &p)? {
                 println!(
                     "proposed to the sous-chef as {} (for {}); carry on, it decides.",
                     p.id,
@@ -225,7 +214,7 @@ pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
 /// a live pane for it; false (the proposal stays pending) when it is off,
 /// never started, or closed. Never opens a tab: a proposal is no reason to
 /// start a sous-chef, and the pane comes from this house's own record.
-fn deliver(home: &Home, project: &str, line: &str) -> Result<bool> {
+fn deliver(home: &Home, project: &str, memory: &Memory, p: &Proposal) -> Result<bool> {
     let sous = crate::sous::Sous::new(home, project);
     if sous.is_off() {
         return Ok(false);
@@ -237,8 +226,69 @@ fn deliver(home: &Home, project: &str, line: &str) -> Result<bool> {
     if !rex.pane_exists(&block)? {
         return Ok(false);
     }
-    rex.send_line(&block, line)?;
+    rex.send_line(&block, &proposal_event(p))?;
+    memory.mark_told(std::slice::from_ref(&p.id))?;
     Ok(true)
+}
+
+/// The event lines of `project`'s pending proposals its sous-chef was not
+/// told about, for its start or reopening. A memory that cannot be read
+/// is said, not fatal: the proposals still wait on the board.
+#[must_use]
+pub fn untold_events(home: &Home, project: &str) -> Vec<(ProposalId, String)> {
+    match open(home, project).and_then(|m| Ok(m.untold()?)) {
+        Ok(pending) => pending
+            .iter()
+            .map(|p| (p.id.clone(), proposal_event(p)))
+            .collect(),
+        Err(e) => {
+            crate::util::say(&format!(
+                "kitchn: {project}'s memory proposals could not be read: {e:#}"
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// Records that `project`'s sous-chef was told about `untold`.
+///
+/// # Errors
+/// When the ledger cannot be written.
+pub fn mark_told(home: &Home, project: &str, untold: &[(ProposalId, String)]) -> Result<()> {
+    let ids: Vec<ProposalId> = untold.iter().map(|(id, _)| id.clone()).collect();
+    Ok(open(home, project)?.mark_told(&ids)?)
+}
+
+/// A starting sous-chef's first message: `first`, then the untold
+/// proposals' lines.
+#[must_use]
+pub fn first_with(first: Option<&str>, untold: &[(ProposalId, String)]) -> Option<String> {
+    let lines: Vec<&str> = first
+        .into_iter()
+        .chain(untold.iter().map(|(_, l)| l.as_str()))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Types the untold proposals into a running sous-chef's pane, then marks
+/// them told.
+///
+/// # Errors
+/// When Rex refuses a line or the ledger cannot be written.
+pub fn send_untold(
+    home: &Home,
+    project: &str,
+    rex: &kitchn_core::RexCli,
+    block: Option<&kitchn_core::BlockId>,
+    untold: &[(ProposalId, String)],
+) -> Result<()> {
+    let Some(block) = block.filter(|_| !untold.is_empty()) else {
+        return Ok(());
+    };
+    for (_, line) in untold {
+        rex.send_line(block, line)?;
+    }
+    mark_told(home, project, untold)
 }
 
 /// Who may accept or reject: the sous-chef or the owner.
@@ -446,14 +496,35 @@ mod tests {
 
     #[test]
     fn a_sous_chef_that_is_off_or_never_started_gets_nothing_typed() {
-        let (_tmp, home, _) = setup();
-        assert!(matches!(deliver(&home, "kitchen", "x"), Ok(false)));
+        let (_tmp, home, memory) = setup();
+        let cook = Caller::Worker(Box::new(task(&home, "kitchen-i7", Role::Cook)));
+        let Ok(Remembered::Proposed(p)) = remember_in(&memory, &cook, "x", MemoryFile::All, NOW)
+        else {
+            unreachable!("a proposal")
+        };
+        assert!(matches!(deliver(&home, "kitchen", &memory, &p), Ok(false)));
         sous(&home, "kitchen");
         // A record without a pane.
-        assert!(matches!(deliver(&home, "kitchen", "x"), Ok(false)));
+        assert!(matches!(deliver(&home, "kitchen", &memory, &p), Ok(false)));
         std::fs::write(home.root().join("sous/kitchen/off"), "")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(matches!(deliver(&home, "kitchen", "x"), Ok(false)));
+        assert!(matches!(deliver(&home, "kitchen", &memory, &p), Ok(false)));
+        // Undelivered, so the next start replays it.
+        assert_eq!(
+            untold_events(&home, "kitchen")
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![p.id.clone()]
+        );
+        let untold = untold_events(&home, "kitchen");
+        assert_eq!(
+            first_with(Some("events"), &untold),
+            Some(format!("events\n{}", proposal_event(&p)))
+        );
+        assert_eq!(first_with(None, &[]), None);
+        mark_told(&home, "kitchen", &untold).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(untold_events(&home, "kitchen").is_empty());
     }
 
     #[test]
@@ -496,6 +567,13 @@ mod tests {
             Some("kitchen")
         );
         assert_eq!(project_of_dir(&home, &wt).ok().as_deref(), Some("kitchen"));
+        // Briefs and the board resolve it the same way.
+        assert_eq!(crate::workspace::project_of(&home, &wt), "kitchen");
+        assert_eq!(
+            crate::workspace::main_checkout(&wt),
+            main.canonicalize().unwrap_or_default()
+        );
+        assert_eq!(crate::workspace::main_checkout(&main), main);
         assert!(project_of_dir(&home, &tmp.path().join("nowhere")).is_err());
     }
 
@@ -595,7 +673,10 @@ mod tests {
         assert_eq!(memory.read(MemoryFile::Cook).unwrap_or_default(), "");
         assert_eq!(
             proposal_event(&p),
-            "kitchn memory proposal 20261218-101500 from kitchen-i7: tests need KR_HOME | for cook.md; keep it with: kitchn memory accept 20261218-101500 (--edit \"<wording>\"), else: kitchn memory reject 20261218-101500 --why \"<reason>\""
+            format!(
+                "kitchn memory proposal {id} from kitchen-i7: tests need KR_HOME | for cook.md; keep it with: kitchn memory accept {id} (--edit \"<wording>\"), else: kitchn memory reject {id} --why \"<reason>\"",
+                id = p.id
+            )
         );
     }
 
@@ -646,8 +727,17 @@ mod tests {
             all.starts_with("all.md (4 of 4096 bytes)\n  - a\ncook.md (0 of 4096 bytes)\n"),
             "{all}"
         );
+        let id = memory
+            .proposals()
+            .unwrap_or_default()
+            .first()
+            .map(|p| p.id.to_string())
+            .unwrap_or_default();
         assert!(
-            all.ends_with("proposals (1)\n  20261218-101500 from kitchen-i7 (cook) for cook.md: b")
+            all.ends_with(&format!(
+                "proposals (1)\n  {id} from kitchen-i7 (cook) for cook.md: b"
+            )),
+            "{all}"
         );
         assert_eq!(
             listing(&memory, Some(MemoryFile::Inspector), false).unwrap_or_default(),

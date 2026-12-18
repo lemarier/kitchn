@@ -51,17 +51,39 @@ pub fn holding(home: &Home, root: &Path) -> Option<String> {
     (meta.repo.starts_with(PREFIX) && meta.root == parent).then(|| name.to_owned())
 }
 
+/// The main checkout of a linked worktree (its `.git` is a file naming a
+/// gitdir under the main checkout's common git dir); `root` itself
+/// otherwise. Read from the files, so it costs no git process.
+#[must_use]
+pub fn main_checkout(root: &Path) -> PathBuf {
+    let linked = || -> Option<PathBuf> {
+        let text = fs::read_to_string(root.join(".git")).ok()?;
+        let gitdir = root.join(text.strip_prefix("gitdir:")?.trim());
+        let common = match fs::read_to_string(gitdir.join("commondir")) {
+            Ok(c) => gitdir.join(c.trim()),
+            Err(_) => gitdir.parent()?.parent()?.to_path_buf(),
+        };
+        let common = fs::canonicalize(common).ok()?;
+        (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+    };
+    linked().unwrap_or_else(|| root.to_path_buf())
+}
+
 /// The project a checkout belongs to: its workspace's name, else its own
-/// folder's.
+/// folder's; a linked worktree (a cook's) counts as its main checkout.
 #[must_use]
 pub fn project_of(home: &Home, root: &Path) -> String {
-    holding(home, root).unwrap_or_else(|| folder(root).to_owned())
+    let root = main_checkout(root);
+    holding(home, &root).unwrap_or_else(|| folder(&root).to_owned())
 }
 
 /// [`project_of`] with kitchn's home from the environment.
 #[must_use]
 pub fn project_of_root(root: &Path) -> String {
-    Home::from_env().map_or_else(|_| folder(root).to_owned(), |h| project_of(&h, root))
+    Home::from_env().map_or_else(
+        |_| folder(&main_checkout(root)).to_owned(),
+        |h| project_of(&h, root),
+    )
 }
 
 /// Which repository of a workspace a task is for: `--repo`, else a

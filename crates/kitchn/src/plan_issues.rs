@@ -395,9 +395,8 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
             return Err(e.context("the extraction did not return a valid issue list"));
         }
     };
-    fs::create_dir_all(&plan.pdir).with_context(|| format!("creating {}", plan.pdir.display()))?;
     let json = serde_json::to_string_pretty(&items)?;
-    fs::write(plan.pdir.join("issues.json"), format!("{json}\n")).context("writing issues.json")?;
+    write_plan_file(&plan.pdir, "issues.json", &format!("{json}\n"))?;
     collect(home, &plan.meta)?;
     let n = items.len();
     crate::headless::status("done", &format!("issues from plan: {n} ready"));
@@ -412,6 +411,12 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
         "Run kitchn: Plan → issues to create them",
     );
     Ok(())
+}
+
+/// Writes `name` in the plan folder, never through a link.
+fn write_plan_file(pdir: &Path, name: &str, text: &str) -> Result<()> {
+    crate::plan::own_dir(pdir)?;
+    crate::plan::write_own(&pdir.join(name), text)
 }
 
 /// A macOS notification; best effort (the pane says the same).
@@ -546,6 +551,12 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
     if let CodeHost::GitHub { slug, .. } = &host {
         record.unlinked = link_github(&host, slug, tracking, &record.issues);
         save_record(&record_path, &record)?;
+    }
+    write_plan_file(&plan.pdir, "outcome.md", &outcome(&record))?;
+    collect(home, &plan.meta)?;
+    // The work queue reads the links: it refreshes only once they all exist.
+    links_complete(&record, tracking)?;
+    if let CodeHost::GitHub { .. } = host {
         crate::launch::spawn_detached(
             Path::new(&kitchn_exe()),
             &[
@@ -556,14 +567,34 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
             ],
         );
     }
-    fs::create_dir_all(&plan.pdir).with_context(|| format!("creating {}", plan.pdir.display()))?;
-    fs::write(&outcome_path, outcome(&record)).context("writing outcome.md")?;
-    collect(home, &plan.meta)?;
     say(&format!(
         "Created {} issues and tracking issue #{tracking}",
         record.issues.len()
     ));
     Ok(())
+}
+
+/// Fails, naming what exists, when the code host refused some links: the
+/// issues are created, but the queue would read them without their blockers.
+///
+/// # Errors
+/// When any link was refused.
+pub fn links_complete(record: &Record, tracking: u64) -> Result<()> {
+    if record.unlinked.is_empty() {
+        return Ok(());
+    }
+    let created: Vec<String> = record
+        .issues
+        .iter()
+        .map(|c| format!("#{}", c.number))
+        .collect();
+    bail!(
+        "partly done: created {} and tracking issue #{tracking}, but {} link(s) were refused: {}. \
+         Add them by hand on the code host; kitchn next was not refreshed",
+        created.join(" "),
+        record.unlinked.len(),
+        record.unlinked.join("; ")
+    )
 }
 
 /// GitHub's REST id of an issue, which the link APIs take.
@@ -803,6 +834,45 @@ mod tests {
             .unwrap_or_default();
         assert!(err.contains("(#41)"), "{err}");
         assert!(reserve(&tmp.path().join("no/such/dir/x.json"), &id).is_err());
+    }
+
+    #[test]
+    fn plan_files_are_written_in_the_plan_folder_but_never_through_links() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let pdir = tmp.path().join(".kr-plan");
+        write_plan_file(&pdir, "issues.json", "[]\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            fs::read_to_string(pdir.join("issues.json")).ok().as_deref(),
+            Some("[]\n")
+        );
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, "keep").unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&victim, pdir.join("outcome.md"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(write_plan_file(&pdir, "outcome.md", "x").is_err());
+        assert_eq!(fs::read_to_string(&victim).ok().as_deref(), Some("keep"));
+        let linked = tmp.path().join("linked-plan");
+        std::os::unix::fs::symlink(tmp.path(), &linked).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(write_plan_file(&linked, "issues.json", "[]").is_err());
+    }
+
+    #[test]
+    fn refused_links_fail_the_run_and_name_what_exists() {
+        let mut record = Record {
+            issues: vec![made("1", 41, &[]), made("2", 42, &["1"])],
+            tracking: Some("https://github.com/acme/app/issues/43".into()),
+            unlinked: Vec::new(),
+        };
+        assert!(links_complete(&record, 43).is_ok());
+        record.unlinked = vec!["#42 blocked by #41".into()];
+        let err = links_complete(&record, 43)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.starts_with("partly done: created #41 #42 and tracking issue #43, but 1 link(s) were refused: #42 blocked by #41"),
+            "{err}"
+        );
     }
 
     #[test]

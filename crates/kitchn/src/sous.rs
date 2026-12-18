@@ -364,7 +364,7 @@ fn alive(rex: &RexCli, block: Option<&BlockId>) -> bool {
 /// The project behind a folder: its checkout, name, and GitHub name (from the
 /// sous-chef's record when there is one, to spare a `gh` call).
 fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
-    // A workspace folder, or a checkout inside a booted one: the workspace.
+    // A workspace folder, or a checkout inside one kitchn new ran on: the workspace.
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if !crate::workspace::members(&dir).is_empty() {
         let name = dir

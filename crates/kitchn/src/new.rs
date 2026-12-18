@@ -1,4 +1,4 @@
-//! `kitchn boot`: start kitchn on the repository you are in, or on a folder
+//! `kitchn new`: start kitchn on the repository you are in, or on a folder
 //! of repositories (a workspace, see [`crate::workspace`]). It says where
 //! each is hosted, makes sure the watcher runs, and opens the project's
 //! sous-chef with its board in Rex. Running it again reopens them.
@@ -33,7 +33,7 @@ fn print_trust(home: &Home, project: &str, root: &Path) {
 fn local_hint(remote: Option<&str>) -> Option<String> {
     let (host, _) = parse_remote(remote?)?;
     Some(format!(
-        "if {host} is a GitLab, log glab in to it (glab auth login --hostname {host}) and run kitchn boot again: issues, merge requests and CI then show"
+        "if {host} is a GitLab, log glab in to it (glab auth login --hostname {host}) and run kitchn new again: issues, merge requests and CI then show"
     ))
 }
 
@@ -58,7 +58,7 @@ fn host_counts(hosts: &[CodeHost]) -> Vec<String> {
         .collect()
 }
 
-/// `kitchn boot` on a workspace folder.
+/// `kitchn new` on a workspace folder.
 fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Result<()> {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let hosts: Vec<CodeHost> = members
@@ -84,8 +84,8 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
     Ok(())
 }
 
-/// `kitchn boot`.
-pub fn run_boot(dir: &Path) -> Result<()> {
+/// `kitchn new`.
+pub fn run_new(dir: &Path) -> Result<()> {
     let home = Home::from_env()?;
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let members = crate::workspace::members(&dir);

@@ -36,7 +36,7 @@ pub enum Cause {
 /// Who asked for a start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// The owner, or a kitchn command run for them (`souschef`, `boot`, `on`).
+    /// The owner, or a kitchn command run for them (`souschef`, `new`, `on`).
     Owner,
     /// Keep-alive, for this cause: past the cap it raises the notice instead
     /// of failing.

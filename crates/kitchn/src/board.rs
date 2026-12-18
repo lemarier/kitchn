@@ -1412,7 +1412,7 @@ impl App {
             return false;
         }
         let Some(root) = self.project_root() else {
-            self.message = "this project's checkout is unknown: run kitchn boot in it".into();
+            self.message = "this project's checkout is unknown: run kitchn new in it".into();
             return false;
         };
         let (tx, rx) = mpsc::channel();
@@ -1459,7 +1459,7 @@ impl App {
         match self.project_root() {
             Some(root) => self.issues.load(root, self.workspace),
             None => {
-                self.message = "this project's checkout is unknown: run kitchn boot in it".into();
+                self.message = "this project's checkout is unknown: run kitchn new in it".into();
             }
         }
     }

@@ -68,7 +68,7 @@ can't cross.
 
 ## How it works
 
-Each repository you boot gets a **sous-chef**: a Claude Code session in its
+Each repository you start with `kitchn new` gets a **sous-chef**: a Claude Code session in its
 own Rex tab, with a live **board** beside it. You tell the sous-chef what you
 want, or press `n` on the board. It starts a **cook** per task: a fresh
 worktree on a new branch and an agent in its own tab, briefed with the issue
@@ -80,14 +80,14 @@ inspected by the other agent, read only, before anything is pushed. The
 watcher keeps the board current, delivers inspections, and closes tabs that
 are done.
 
-A folder of several checkouts (a client with many repositories, say) boots as
+A folder of several checkouts (a client with many repositories, say) starts as
 one **workspace**: one sous-chef and board, cooks in whichever repository a
 task names.
 
 ## What stays true
 
 - **Nothing happens because you installed it.** Installing kitchn starts no
-  agent. `kitchn boot` starts the sous-chef, and it asks before every launch.
+  agent. `kitchn new` starts the sous-chef, and it asks before every launch.
 - **Every outward action needs your yes.** Push, PR, comment, label, merge or
   cleanup: the sous-chef names the exact action and asks. A yes covers that
   one action, never the next.
@@ -143,11 +143,11 @@ global ones field by field; `kitchn config` lists who works each post. A Codex
 sous-chef reopens its Codex session (`codex resume`) once kitchn has found it
 in `~/.codex/sessions`; otherwise it starts again from its brief and journal.
 
-**5. Boot a repository.**
+**5. Start a repository.**
 
 ```sh
 cd /path/to/your/repository
-kitchn boot
+kitchn new
 ```
 
 kitchn says where the repository is hosted, starts its watcher, and opens the
@@ -191,7 +191,7 @@ kitchn config            # show or edit your settings
 
 | Path | Contents |
 | --- | --- |
-| `crates/kitchn` | The `kitchn` executable: boot, cooks, the board, the watcher, and the GitHub, GitLab and Azure DevOps hosts. |
+| `crates/kitchn` | The `kitchn` executable: new, cooks, the board, the watcher, and the GitHub, GitLab and Azure DevOps hosts. |
 | `crates/kitchn-core` | Task records, settings, the Rex client, and the brief templates. |
 | `skills/kitchn-rex/` | The agent skill and kitchn's Rex scripts. |
 | `skills/kitchn/` | The earlier `/kitchn` skill, from before the move to Rex. |

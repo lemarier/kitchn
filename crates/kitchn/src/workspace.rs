@@ -1,7 +1,7 @@
 //! Workspaces: a folder holding several repositories (`~/dev/acme/` with
 //! `acme-api/`, `acme-web/`, …) run as one project, with one sous-chef and
 //! one board. Each task still works in one repository; the project it
-//! belongs to is the workspace once the folder has been booted.
+//! belongs to is the workspace once kitchn new has run on the folder.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ fn folder(path: &Path) -> &str {
         .unwrap_or_default()
 }
 
-/// The booted workspace holding the checkout at `root`, by name.
+/// The workspace (one kitchn new ran on) holding the checkout at `root`, by name.
 #[must_use]
 pub fn holding(home: &Home, root: &Path) -> Option<String> {
     let parent = root.parent()?;

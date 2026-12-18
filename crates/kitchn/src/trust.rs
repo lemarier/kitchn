@@ -1,5 +1,5 @@
 //! Whether each agent trusts a repository's main checkout, read from the
-//! agents' own settings: `kitchn boot` says which do not yet. Trusting the
+//! agents' own settings: `kitchn new` says which do not yet. Trusting the
 //! main checkout covers its linked worktrees, where cooks work. Reading
 //! only: a missing or unreadable file means not trusted, never an error.
 

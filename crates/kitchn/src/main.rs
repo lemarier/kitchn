@@ -10,7 +10,6 @@ mod board_issues;
 mod board_keys;
 mod board_memory;
 mod board_questions;
-mod boot;
 mod briefs;
 mod change_head;
 mod ci;
@@ -29,6 +28,7 @@ mod issue;
 mod keepalive;
 mod launch;
 mod memory;
+mod new;
 mod next;
 mod ops;
 mod peek;
@@ -70,7 +70,7 @@ struct Cli {
 enum Command {
     /// Start kitchn on this repository: where it is hosted, the watcher, and
     /// its sous-chef with the board in Rex (again: reopens them).
-    Boot {
+    New {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
         dir: std::path::PathBuf,
@@ -760,7 +760,7 @@ fn run(cli: Cli) -> Result<()> {
             agent,
             model,
         }),
-        Command::Boot { dir } => boot::run_boot(&dir),
+        Command::New { dir } => new::run_new(&dir),
         cmd @ Command::Cook { .. } => run_cook(cmd),
         Command::Issue { action } => run_issue(action),
         cmd @ Command::Expedite { .. } => run_expedite(cmd),

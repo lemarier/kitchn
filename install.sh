@@ -44,14 +44,18 @@ fi
 
 # Required tools: stop before downloading anything if one is missing.
 missing=0
+# kitchn uses REX_BIN whenever it is set, so a bad one is an error even
+# when rex is on PATH.
 rex_found() {
-    if [ -n "${REX_BIN:-}" ] && [ -f "$REX_BIN" ]; then
-        return 0
-    fi
     command -v rex >/dev/null 2>&1 && return 0
     [ -f "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" ]
 }
-if ! rex_found; then
+if [ -n "${REX_BIN:-}" ]; then
+    if [ ! -f "$REX_BIN" ] || [ ! -x "$REX_BIN" ]; then
+        say "✗ REX_BIN=$REX_BIN is not an executable file. Point it at Rex's rex program, or unset it." >&2
+        missing=1
+    fi
+elif ! rex_found; then
     say "✗ Rex not found. kitchn runs its agents in Rex tabs: install the Rex terminal app, open it once, then run this again." >&2
     missing=1
 fi
@@ -63,6 +67,13 @@ if [ -z "$git_path" ] || { [ "$git_path" = /usr/bin/git ] && ! xcode-select -p >
 fi
 if [ "$missing" -ne 0 ]; then
     fail "install the missing tools above, then run this script again"
+fi
+
+install_dir=${KITCHN_INSTALL_DIR:-$HOME/.local/bin}
+# -d follows symlinks, so this also refuses a link to a directory, which a
+# rename would otherwise move kitchn into.
+if [ -d "$install_dir/kitchn" ]; then
+    fail "$install_dir/kitchn is a directory (or a link to one); move it away or set KITCHN_INSTALL_DIR"
 fi
 
 for tool in curl shasum tar; do
@@ -82,8 +93,9 @@ else
     base_url="$repo_url/releases/latest/download"
 fi
 
+staged=
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kitchn-install.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -128,13 +140,24 @@ tar -xzf "$tmp/$asset" -C "$tmp/unpack"
 binary="$tmp/unpack/kitchn-$version-$target/kitchn"
 [ -f "$binary" ] || fail "$asset does not contain kitchn-$version-$target/kitchn"
 
-install_dir=${KITCHN_INSTALL_DIR:-$HOME/.local/bin}
 mkdir -p "$install_dir"
-# Copy next to the destination, then rename, so a running kitchn is never
-# left half-written.
-cp "$binary" "$install_dir/.kitchn.tmp.$$"
-chmod 755 "$install_dir/.kitchn.tmp.$$"
-mv -f "$install_dir/.kitchn.tmp.$$" "$install_dir/kitchn"
+# Copy next to the destination, check that it runs as this version, then
+# rename, so kitchn is never left half-written or replaced by a bad copy.
+staged=$(mktemp "$install_dir/.kitchn.XXXXXX")
+cp "$binary" "$staged"
+chmod 755 "$staged"
+check_version() {
+    out=$("$1" --version 2>/dev/null) || out=
+    [ "$out" = "kitchn $version" ] ||
+        fail "$2 (kitchn --version said: ${out:-nothing})"
+}
+check_version "$staged" "the downloaded kitchn does not run as kitchn $version; nothing was installed"
+mv -f "$staged" "$install_dir/kitchn"
+staged=
+if [ ! -f "$install_dir/kitchn" ] || [ ! -x "$install_dir/kitchn" ]; then
+    fail "$install_dir/kitchn is not an executable file after installing"
+fi
+check_version "$install_dir/kitchn" "$install_dir/kitchn does not run as kitchn $version after installing"
 say "✓ Installed kitchn $version to $install_dir/kitchn"
 
 case ":$PATH:" in

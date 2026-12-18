@@ -31,7 +31,10 @@ mkdir -p "$release"
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
     dir="$work/build/kitchn-$version-$target"
     mkdir -p "$dir"
-    printf '#!/bin/sh\necho %s\n' "$target" > "$dir/kitchn"
+    cat > "$dir/kitchn" <<EOF
+#!/bin/sh
+if [ "\$1" = --version ]; then echo "kitchn $version"; else echo $target; fi
+EOF
     chmod 755 "$dir/kitchn"
     printf 'license\n' > "$dir/LICENSE-MIT"
     tar -C "$work/build" -czf "$release/kitchn-$version-$target.tar.gz" "kitchn-$version-$target"
@@ -44,6 +47,15 @@ mkdir -p "$bad"
 cp "$release"/*.tar.gz "$bad/"
 awk '$2 ~ /aarch64/ { $1 = "0000000000000000000000000000000000000000000000000000000000000000" } { print $1 "  " $2 }' \
     "$release/SHA256SUMS" > "$bad/SHA256SUMS"
+
+# The same release with an Apple Silicon archive whose kitchn does not run
+# as the release's version; its checksum is right.
+broken="$work/broken-release"
+mkdir -p "$broken" "$work/broken/kitchn-$version-aarch64-apple-darwin"
+printf '#!/bin/sh\necho kitchn 0.0.1\n' > "$work/broken/kitchn-$version-aarch64-apple-darwin/kitchn"
+chmod 755 "$work/broken/kitchn-$version-aarch64-apple-darwin/kitchn"
+tar -C "$work/broken" -czf "$broken/kitchn-$version-aarch64-apple-darwin.tar.gz" "kitchn-$version-aarch64-apple-darwin"
+(cd "$broken" && shasum -a 256 kitchn-*.tar.gz > SHA256SUMS)
 
 # The machine's tools that install.sh uses, and nothing else of its PATH.
 real_bin="$work/real-bin"
@@ -82,6 +94,10 @@ mkdir -p "$claude_bin"
 for tool in uname sysctl rex git; do ln -s "$fake_bin/$tool" "$claude_bin/$tool"; done
 printf '#!/bin/sh\nexit 0\n' > "$claude_bin/claude"
 chmod 755 "$claude_bin/claude"
+
+# Without rex on PATH, for the REX_BIN cases.
+not_executable="$work/not-executable"
+printf 'not a program\n' > "$not_executable"
 
 # A bin directory with only some of the fakes, for the missing-tool cases.
 no_rex_bin="$work/no-rex-bin"
@@ -220,6 +236,73 @@ if [ "$status" -eq 0 ] && installed aarch64-apple-darwin && ! contains "Neither 
     pass "no agent warning when claude is found"
 else
     fail "no agent warning when claude is found (status $status)"
+    show
+fi
+
+run "$no_rex_bin" REX_BIN="$fake_bin/rex"
+if [ "$status" -eq 0 ] && installed aarch64-apple-darwin; then
+    pass "an executable REX_BIN counts as Rex"
+else
+    fail "an executable REX_BIN counts as Rex (status $status)"
+    show
+fi
+
+run "$fake_bin" REX_BIN="$not_executable"
+if [ "$status" -ne 0 ] && [ ! -e "$dest" ] && contains "REX_BIN=$not_executable is not an executable file"; then
+    pass "a REX_BIN that is not executable stops, even with rex on PATH"
+else
+    fail "a REX_BIN that is not executable stops, even with rex on PATH (status $status)"
+    show
+fi
+
+run "$fake_bin" REX_BIN="$work/no-such-rex"
+if [ "$status" -ne 0 ] && [ ! -e "$dest" ] && contains "REX_BIN=$work/no-such-rex is not an executable file"; then
+    pass "a REX_BIN that does not exist stops, naming it"
+else
+    fail "a REX_BIN that does not exist stops, naming it (status $status)"
+    show
+fi
+
+next_dest="$work/dest-$((case_no + 1))"
+mkdir -p "$next_dest/kitchn"
+run "$fake_bin"
+if [ "$status" -ne 0 ] && [ -d "$dest/kitchn" ] && [ -z "$(ls -A "$dest/kitchn")" ] &&
+    [ "$(ls -A "$dest")" = kitchn ] && contains "is a directory"; then
+    pass "a directory at the install path is refused and left alone"
+else
+    fail "a directory at the install path is refused and left alone (status $status)"
+    show
+fi
+
+next_dest="$work/dest-$((case_no + 1))"
+mkdir -p "$next_dest" "$work/elsewhere"
+ln -s "$work/elsewhere" "$next_dest/kitchn"
+run "$fake_bin"
+if [ "$status" -ne 0 ] && [ -z "$(ls -A "$work/elsewhere")" ] && contains "is a directory"; then
+    pass "a link to a directory at the install path is refused"
+else
+    fail "a link to a directory at the install path is refused (status $status)"
+    show
+fi
+
+run "$fake_bin" KITCHN_RELEASE_URL="file://$broken"
+if [ "$status" -ne 0 ] && [ -z "$(ls -A "$dest" 2>/dev/null)" ] && temp_cleaned &&
+    contains "does not run as kitchn $version; nothing was installed"; then
+    pass "a binary that does not report the release's version is not installed"
+else
+    fail "a binary that does not report the release's version is not installed (status $status)"
+    show
+fi
+
+next_dest="$work/dest-$((case_no + 1))"
+mkdir -p "$next_dest"
+printf '#!/bin/sh\necho old\n' > "$next_dest/kitchn"
+chmod 755 "$next_dest/kitchn"
+run "$fake_bin"
+if [ "$status" -eq 0 ] && installed aarch64-apple-darwin && [ "$(ls -A "$dest")" = kitchn ]; then
+    pass "an existing kitchn is replaced, with no staging file left"
+else
+    fail "an existing kitchn is replaced, with no staging file left (status $status)"
     show
 fi
 

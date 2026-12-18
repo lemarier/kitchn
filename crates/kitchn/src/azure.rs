@@ -2,9 +2,9 @@
 //! items stand for issues, pull requests for change requests, and a pull
 //! request's build policies for its checks.
 
-use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::code_host::{Change, Issue};
 
@@ -74,7 +74,9 @@ impl AzureRepo {
         format!("{}/{}", self.org_url(), self.project.replace(' ', "%20"))
     }
 
-    /// Runs `az <args>` against this organization and reads its JSON.
+    /// Runs `az <args>` against this organization and reads its JSON. Its
+    /// errors name the operation and project, never the arguments: they can
+    /// hold an issue's title and body.
     fn az(&self, args: &[&str]) -> Result<serde_json::Value> {
         let org = self.org_url();
         let mut all: Vec<&str> = args.to_vec();
@@ -87,8 +89,19 @@ impl AzureRepo {
             "json",
             "--only-show-errors",
         ]);
-        let out = crate::code_host::output(Path::new("az"), &all, None)?;
-        serde_json::from_str(&out).with_context(|| format!("reading az {}", args.join(" ")))
+        let op = operation(args);
+        let out = Command::new("az")
+            .args(&all)
+            .output()
+            .with_context(|| format!("running az {op}"))?;
+        if !out.status.success() {
+            bail!(
+                "az {op} failed in project {}: {}",
+                self.project,
+                redact(String::from_utf8_lossy(&out.stderr).trim(), args)
+            );
+        }
+        answer(&String::from_utf8_lossy(&out.stdout), &op, &self.project)
     }
 
     /// A work item, as an issue.
@@ -214,6 +227,196 @@ impl AzureRepo {
         ])?;
         Ok(azure_threads(&v))
     }
+}
+
+impl AzureRepo {
+    /// Creates a work item of type Issue, or of the project's default
+    /// requirement type when its process has no Issue (Scrum), and returns its
+    /// number and page. Labels become tags.
+    ///
+    /// # Errors
+    /// When `az` fails or its answer names no work item.
+    pub fn create_issue(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<(u64, String)> {
+        let kind = self.issue_type()?;
+        let project = format!("--project={}", self.project);
+        let mut args = vec![
+            "boards".to_owned(),
+            "work-item".to_owned(),
+            "create".to_owned(),
+            project,
+            format!("--type={kind}"),
+            format!("--title={title}"),
+            format!("--description={}", description_html(body)),
+        ];
+        if !labels.is_empty() {
+            args.push("--fields".to_owned());
+            args.push(format!("System.Tags={}", labels.join("; ")));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        create_outcome(self.az(&args), &self.project_url())
+    }
+
+    /// The work item type an issue is created as: Issue when the project has
+    /// it, else its default requirement type.
+    fn issue_type(&self) -> Result<String> {
+        let project = format!("project={}", self.project);
+        let types = self.az(&[
+            "devops",
+            "invoke",
+            "--area",
+            "wit",
+            "--resource",
+            "workitemtypes",
+            "--route-parameters",
+            &project,
+            "--api-version",
+            "7.1",
+        ])?;
+        let usable = |name: &str| {
+            has_type(&types, name).with_context(|| {
+                format!(
+                    "{}'s work item types could not be read: nothing created",
+                    self.project
+                )
+            })
+        };
+        if usable(ISSUE_TYPE)? {
+            return Ok(ISSUE_TYPE.to_owned());
+        }
+        let category = self.az(&[
+            "devops",
+            "invoke",
+            "--area",
+            "wit",
+            "--resource",
+            "workitemtypecategories",
+            "--route-parameters",
+            &project,
+            "category=Microsoft.RequirementCategory",
+            "--api-version",
+            "7.1",
+        ])?;
+        let fallback = default_type(&category).with_context(|| {
+            format!(
+                "{} has no Issue work item type and no default requirement type",
+                self.project
+            )
+        })?;
+        if !usable(&fallback)? {
+            bail!(
+                "{} has no usable Issue work item type, and its default {fallback} is disabled",
+                self.project
+            );
+        }
+        Ok(fallback)
+    }
+}
+
+/// The work item type kitchn creates issues as, when the process has it.
+const ISSUE_TYPE: &str = "Issue";
+
+/// Whether a `workitemtypes` answer lists `name` as an enabled type. None
+/// when the answer is inconclusive (no list, an empty one, an entry without
+/// a name, or a disabled flag that is not a boolean), so a malformed answer
+/// never leads to the fallback type.
+fn has_type(types: &serde_json::Value, name: &str) -> Option<bool> {
+    let all = types.get("value")?.as_array()?;
+    if all.is_empty() {
+        return None;
+    }
+    let mut found = false;
+    for t in all {
+        let entry = t.get("name")?.as_str().filter(|n| !n.is_empty())?;
+        let disabled = match t.get("isDisabled") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(flag) => flag.as_bool()?,
+        };
+        found |= entry == name && !disabled;
+    }
+    Some(found)
+}
+
+/// A work item type category's default type.
+fn default_type(category: &serde_json::Value) -> Option<String> {
+    category
+        .pointer("/defaultWorkItemType/name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+}
+
+/// The number and page of the work item `az boards work-item create` made.
+fn created(v: &serde_json::Value, project_url: &str) -> Result<(u64, String)> {
+    let id = v
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .context("az's answer names no work item")?;
+    Ok((id, format!("{project_url}/_workitems/edit/{id}")))
+}
+
+/// What a work item create's answer means. Any failure may come after Azure
+/// made the work item, so it says to check before retrying.
+fn create_outcome(answer: Result<serde_json::Value>, project_url: &str) -> Result<(u64, String)> {
+    answer.and_then(|v| created(&v, project_url)).context(
+        "creating the work item: it may exist already, so check Azure DevOps before retrying",
+    )
+}
+
+/// The operation `args` run: their leading words (`boards work-item create`).
+fn operation(args: &[&str]) -> String {
+    args.iter()
+        .take_while(|a| !a.starts_with('-'))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` with every argument longer than 3 characters, and the value of
+/// each `--flag=value`, replaced: `az` echoes arguments it refuses.
+fn redact(text: &str, args: &[&str]) -> String {
+    let mut out = text.to_owned();
+    let mut secrets: Vec<&str> = args
+        .iter()
+        .flat_map(|a| [Some(*a), a.split_once('=').map(|(_, v)| v)])
+        .flatten()
+        .filter(|a| a.chars().count() > 3)
+        .collect();
+    // Longest first, so a value inside a longer argument goes with it.
+    secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for secret in secrets {
+        out = out.replace(secret, "<argument>");
+    }
+    out
+}
+
+/// `az`'s standard output as JSON.
+fn answer(text: &str, op: &str, project: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(text)
+        .with_context(|| format!("reading the answer of az {op} in project {project}"))
+}
+
+/// Markdown as a work item description, which Azure DevOps reads as HTML:
+/// the text escaped, its line breaks kept (as `<br>` for the page, and as
+/// line breaks for readers of the raw text, such as "Depends on" lines).
+fn description_html(body: &str) -> String {
+    let mut html = String::with_capacity(body.len());
+    for c in body.chars() {
+        match c {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '"' => html.push_str("&quot;"),
+            '\n' => html.push_str("<br>\n"),
+            '\r' => {}
+            other => html.push(other),
+        }
+    }
+    html
 }
 
 fn text(v: &serde_json::Value, key: &str) -> String {
@@ -476,6 +679,153 @@ mod tests {
         assert_eq!(AzureRepo::from_slug(&sx().slug()), Some(sx()));
         assert_eq!(AzureRepo::from_slug("dev.azure.com/acme/Shop"), None);
         assert_eq!(AzureRepo::from_slug("gitlab.com/a/b/c"), None);
+    }
+
+    #[test]
+    fn issue_type_is_issue_when_the_process_has_it() {
+        let agile = json!({"count": 3, "value": [{"name": "Bug"}, {"name": "Issue"}, {"name": "User Story"}]});
+        assert_eq!(has_type(&agile, ISSUE_TYPE), Some(true));
+        let scrum =
+            json!({"count": 2, "value": [{"name": "Bug"}, {"name": "Product Backlog Item"}]});
+        assert_eq!(has_type(&scrum, ISSUE_TYPE), Some(false));
+    }
+
+    #[test]
+    fn a_malformed_type_list_gives_no_answer() {
+        assert_eq!(has_type(&json!({}), ISSUE_TYPE), None);
+        assert_eq!(has_type(&json!({"value": []}), ISSUE_TYPE), None);
+        assert_eq!(has_type(&json!({"value": "Issue"}), ISSUE_TYPE), None);
+        assert_eq!(has_type(&json!({"value": [{}]}), ISSUE_TYPE), None);
+        assert_eq!(
+            has_type(
+                &json!({"value": [{"name": "Issue"}, {"name": ""}]}),
+                ISSUE_TYPE
+            ),
+            None
+        );
+        assert_eq!(
+            has_type(
+                &json!({"value": [{"name": "Issue", "isDisabled": "no"}]}),
+                ISSUE_TYPE
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_disabled_type_is_not_usable() {
+        let types = json!({"value": [
+            {"name": "Issue", "isDisabled": true},
+            {"name": "Product Backlog Item", "isDisabled": false},
+            {"name": "Bug", "isDisabled": null}
+        ]});
+        assert_eq!(has_type(&types, ISSUE_TYPE), Some(false));
+        assert_eq!(has_type(&types, "Product Backlog Item"), Some(true));
+        assert_eq!(has_type(&types, "Bug"), Some(true));
+    }
+
+    #[test]
+    fn az_errors_name_the_operation_and_never_the_body() {
+        let args = [
+            "boards",
+            "work-item",
+            "create",
+            "--project=Shop",
+            "--title=Export the private ledger",
+            "--description=Customer list: ana, bo",
+        ];
+        assert_eq!(operation(&args), "boards work-item create");
+        assert_eq!(operation(&[]), "");
+        let stderr = redact(
+            "unrecognized arguments: --description=Customer list: ana, bo (title Export the private ledger)",
+            &args,
+        );
+        assert!(
+            !stderr.contains("Customer list") && !stderr.contains("private ledger"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.starts_with("unrecognized arguments: <argument>"),
+            "{stderr}"
+        );
+        let err = answer("<html>gateway</html>", &operation(&args), "Shop")
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(
+            err.contains("az boards work-item create in project Shop"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("Customer list") && !err.contains("private ledger"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_failed_create_says_to_check_azure_before_retrying() {
+        let failed = create_outcome(
+            Err(anyhow::anyhow!("az boards work-item create failed")),
+            "u",
+        )
+        .err()
+        .map(|e| format!("{e:#}"))
+        .unwrap_or_default();
+        assert!(
+            failed.contains("check Azure DevOps before retrying"),
+            "{failed}"
+        );
+        let unnamed = create_outcome(Ok(json!({"message": "x"})), "u")
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(unnamed.contains("it may exist already"), "{unnamed}");
+        assert_eq!(
+            create_outcome(Ok(json!({"id": 3})), "https://dev.azure.com/acme/Shop").ok(),
+            Some((
+                3,
+                "https://dev.azure.com/acme/Shop/_workitems/edit/3".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_default_requirement_type_is_the_fallback() {
+        let category = json!({"name": "Requirement Category", "referenceName": "Microsoft.RequirementCategory",
+            "defaultWorkItemType": {"name": "Product Backlog Item", "url": "u"}});
+        assert_eq!(
+            default_type(&category).as_deref(),
+            Some("Product Backlog Item")
+        );
+        assert_eq!(
+            default_type(&json!({"defaultWorkItemType": {"name": ""}})),
+            None
+        );
+        assert_eq!(default_type(&json!({})), None);
+    }
+
+    #[test]
+    fn a_created_work_item_gives_its_page() {
+        let v = json!({"id": 2071, "rev": 1, "url": "https://dev.azure.com/acme/_apis/wit/workItems/2071"});
+        assert_eq!(
+            created(&v, "https://dev.azure.com/acme/My%20Shop").ok(),
+            Some((
+                2071,
+                "https://dev.azure.com/acme/My%20Shop/_workitems/edit/2071".to_owned()
+            ))
+        );
+        assert!(created(&json!({"message": "denied"}), "u").is_err());
+    }
+
+    #[test]
+    fn a_description_is_escaped_with_its_line_breaks() {
+        assert_eq!(
+            description_html("Fix <b> & \"x\"\r\n- one\n"),
+            "Fix &lt;b&gt; &amp; &quot;x&quot;<br>\n- one<br>\n"
+        );
+        assert_eq!(description_html(""), "");
+        let body = description_html("Implement export\nDepends on: #42");
+        assert_eq!(crate::repo::deps_in_body(&body), [42]);
     }
 
     #[test]

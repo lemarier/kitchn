@@ -564,7 +564,10 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
     let title = tracking_title(&goal);
     let (tracking, tracking_url) = host
         .create_issue(&title, &tracking_body(&goal, &record.issues), &[])
-        .context("the issues were created, the tracking issue was not")?;
+        .context(
+            "the issues were created; the tracking issue could not be confirmed and may \
+             exist already, so check the code host before retrying",
+        )?;
     println!("{tracking}\t{tracking_url}\t{title}");
     record.tracking = Some(tracking_url);
     save_record(&record_path, &record)?;
@@ -618,10 +621,16 @@ pub fn links_complete(record: &Record, tracking: u64) -> Result<()> {
     )
 }
 
+/// Where the issues were created: `CodeHost::create_issue` names
+/// github.com, so the links go there too, whatever `GH_HOST` says.
+const GITHUB_HOST: &str = "github.com";
+
 /// GitHub's REST id of an issue, which the link APIs take.
 fn github_id(host: &CodeHost, slug: &str, number: u64) -> Option<String> {
     host.gh_run(&[
         "api",
+        "--hostname",
+        GITHUB_HOST,
         &format!("repos/{slug}/issues/{number}"),
         "--jq",
         ".id",
@@ -645,6 +654,8 @@ fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) ->
         if host
             .gh_run(&[
                 "api",
+                "--hostname",
+                GITHUB_HOST,
                 "-X",
                 "POST",
                 &format!("repos/{slug}/issues/{parent}/sub_issues"),
@@ -662,6 +673,8 @@ fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) ->
             let linked = github_id(host, slug, dep.number).is_some_and(|dep_id| {
                 host.gh_run(&[
                     "api",
+                    "--hostname",
+                    GITHUB_HOST,
                     "-X",
                     "POST",
                     &format!("repos/{slug}/issues/{}/dependencies/blocked_by", c.number),
@@ -875,6 +888,44 @@ mod tests {
         let linked = tmp.path().join("linked-plan");
         std::os::unix::fs::symlink(tmp.path(), &linked).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(write_plan_file(&linked, "issues.json", "[]").is_err());
+    }
+
+    /// Links go to github.com, where `create_issue` made the issues, even
+    /// when `GH_HOST` names another host.
+    #[cfg(unix)]
+    #[test]
+    fn links_name_the_host_the_issues_were_created_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let log = tmp.path().join("gh.log");
+        let gh = tmp.path().join("gh");
+        fs::write(
+            &gh,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\necho 77\n", log.display()),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let host = CodeHost::GitHub {
+            slug: "acme/app".into(),
+            gh,
+        };
+        let failed = link_github(
+            &host,
+            "acme/app",
+            9,
+            &[made("1", 1, &[]), made("2", 2, &["1"])],
+        );
+        assert!(failed.is_empty(), "{failed:?}");
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        // Per issue: its id and its sub-issue link; then the dependency's id
+        // and the blocked-by link.
+        assert_eq!(calls.lines().count(), 6, "{calls}");
+        for call in calls.lines() {
+            assert!(call.starts_with("api --hostname github.com "), "{call}");
+        }
+        assert!(calls.contains("repos/acme/app/issues/9/sub_issues"));
+        assert!(calls.contains("repos/acme/app/issues/2/dependencies/blocked_by"));
     }
 
     #[test]

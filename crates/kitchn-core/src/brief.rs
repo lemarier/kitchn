@@ -495,7 +495,7 @@ mod tests {
         let mut stale = inspect("cook");
         stale.report_head = "0ld".into();
         let stale = b
-            .render("inspect.md", &stale)
+            .render("inspect.md", &stale, "")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             stale.contains("The report names 0ld, not the branch's head: inspect abc"),
@@ -741,7 +741,7 @@ mod tests {
         let mut brief = fix(vec![], "Try again");
         brief.inspect_by_hand = true;
         let text = b
-            .render("fix.md", &brief)
+            .render("fix.md", &brief, "")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("Do not start an inspection"), "{text}");
         assert!(!text.contains("/bin/kitchn inspect r-i7"));

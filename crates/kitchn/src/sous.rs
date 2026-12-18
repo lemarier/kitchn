@@ -960,7 +960,10 @@ fn record_codex_session(sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
     sous.save(meta)
 }
 
-/// Types a line into the sous-chef; a closed one is reopened with the line.
+/// Tells the sous-chef a line through its outbox ([`crate::outbox`]); a
+/// closed one is reopened with the line in its opening message. A line it
+/// cannot take now (busy, opening message not yet received) waits there
+/// for the next drain.
 pub fn tell(dir: &Path, text: &str) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
@@ -969,27 +972,37 @@ pub fn tell(dir: &Path, text: &str) -> Result<()> {
     if sous.is_off() {
         return Ok(());
     }
-    let open_block = || {
-        sous.meta()
-            .and_then(|m| m.block)
-            .filter(|b| rex.pane_exists(b).unwrap_or(false))
+    let key = crate::outbox::Key::line();
+    let open = || -> Result<bool> {
+        match sous.meta().and_then(|m| m.block) {
+            Some(b) => Ok(present(&rex, Some(&b))?),
+            None => Ok(false),
+        }
     };
-    if let Some(block) = open_block() {
-        return Ok(rex.send_line(&block, text)?);
+    if open()? {
+        return crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(|t| told(&name, t));
     }
     match ensure_by(dir, Some(text), false, Trigger::Auto(Cause::PaneGone))? {
         Ensured::Off | Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(()),
         // Another kitchn opened it meanwhile: the line was not in its start.
-        Ensured::Open | Ensured::BoardAdded => match open_block() {
-            Some(block) => Ok(rex.send_line(&block, text)?),
-            None => bail!("the {name} sous-chef's tab closed again"),
-        },
+        Ensured::Open | Ensured::BoardAdded => {
+            crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(|t| told(&name, t))
+        }
         Ensured::Capped => {
             bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
         }
         Ensured::Busy | Ensured::Waiting => {
             bail!("another kitchn is starting the {name} sous-chef")
         }
+    }
+}
+
+/// Says when a line waits in the outbox rather than being typed now.
+fn told(name: &str, told: crate::outbox::Told) {
+    if !told.reached() {
+        crate::util::say(&format!(
+            "kitchn: the {name} sous-chef cannot take it now; it is typed once it can"
+        ));
     }
 }
 

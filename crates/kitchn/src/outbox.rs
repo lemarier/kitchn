@@ -54,6 +54,9 @@ pub enum Key {
     ContextStale(String),
     /// A context draft (`<task>@<hash>`) waits for a decision.
     ContextDraft(String),
+    /// A one-off line (`kitchn souschef tell` and kitchn's own notices),
+    /// unique to its call.
+    Line(String),
 }
 
 impl Key {
@@ -63,6 +66,18 @@ impl Key {
     /// When the commit is not a safe file name.
     pub fn context_stale(commit: &str) -> Result<Self> {
         Ok(Self::ContextStale(checked(commit)?))
+    }
+
+    /// A key unique to this call: the time, the process id and a count
+    /// within the process (the clock may repeat between two calls).
+    #[must_use]
+    pub fn line() -> Self {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::Line(format!("{nanos}-{}-{n}", std::process::id()))
     }
 
     /// A draft-ready key for a draft's `<task>@<hash>`.
@@ -95,6 +110,7 @@ impl fmt::Display for Key {
             Self::Proposal(id) => write!(f, "proposal.{}", id.as_str()),
             Self::ContextStale(c) => write!(f, "context-stale.{c}"),
             Self::ContextDraft(d) => write!(f, "context-draft.{d}"),
+            Self::Line(id) => write!(f, "line.{id}"),
         }
     }
 }
@@ -110,6 +126,7 @@ impl FromStr for Key {
             "proposal" => Ok(Self::Proposal(ProposalId::new(value)?)),
             "context-stale" => Ok(Self::ContextStale(checked(value)?)),
             "context-draft" => Ok(Self::ContextDraft(checked(value)?)),
+            "line" => Ok(Self::Line(checked(value)?)),
             _ => bail!("{s:?} is not a sous-chef message key"),
         }
     }
@@ -414,7 +431,7 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
             crate::memory::mark_told_ids(home, sous.name(), std::slice::from_ref(id))
         }
         // The heartbeat records these when it finds the key delivered.
-        Key::ContextStale(_) | Key::ContextDraft(_) => Ok(()),
+        Key::ContextStale(_) | Key::ContextDraft(_) | Key::Line(_) => Ok(()),
     }
 }
 
@@ -436,6 +453,8 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
                 || memory.context_draft()?.is_some()
                 || run.told_stale.as_deref() == Some(commit))
         }
+        // Said once, whenever it can be.
+        Key::Line(_) => Ok(false),
         Key::ContextDraft(name) => {
             let memory = crate::memory::open(home, sous.name())?;
             Ok(memory
@@ -530,6 +549,7 @@ mod tests {
             Key::Proposal(ok(ProposalId::new("0a-1f").map_err(anyhow::Error::from))),
             ok(Key::context_stale("abc123")),
             ok(Key::context_draft(&"shop-context-1@0123456789abcdef")),
+            Key::line(),
         ] {
             assert_eq!(ok(key.to_string().parse::<Key>()), key);
         }
@@ -545,6 +565,7 @@ mod tests {
         }
         assert!(Key::context_stale("../up").is_err());
         assert!(Key::context_draft(&"").is_err());
+        assert_ne!(Key::line(), Key::line(), "unique per call");
     }
 
     #[test]

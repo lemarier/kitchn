@@ -505,25 +505,95 @@ fn alerts(
         .collect()
 }
 
+/// A sweep lock older than this, in seconds, was left by a sweep that died.
+const LOCK_STALE_SECS: u64 = 10 * 60;
+
+/// Whether a running process has `pid`. When `ps` cannot answer, it counts
+/// as running: the lock's age still frees it.
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .output()
+        .map_or(true, |o| o.status.success())
+}
+
+/// Whether a lock reading `content` (`<pid> <start>`, the start in seconds
+/// since 1970), last written `age` seconds ago, was left by a sweep that is
+/// gone: older than [`LOCK_STALE_SECS`], or its pid no longer runs. A lock
+/// that cannot be read is judged by `age` alone.
+fn lock_is_stale(content: &str, age: Option<u64>, now: u64, alive: impl Fn(u32) -> bool) -> bool {
+    let mut w = content.split_whitespace();
+    let held = (|| {
+        Some((
+            w.next()?.parse::<u32>().ok()?,
+            w.next()?.parse::<u64>().ok()?,
+        ))
+    })();
+    match held {
+        Some((pid, start)) => now.saturating_sub(start) > LOCK_STALE_SECS || !alive(pid),
+        None => age.is_none_or(|a| a > LOCK_STALE_SECS),
+    }
+}
+
 /// A confirmed sweep's hold on the house (`watchdog.lock`), so two sweeps
-/// never send the same alert. Removed on drop.
+/// never send the same alert. It holds the sweep's pid and start; removed
+/// on drop.
 struct SweepLock(PathBuf);
 
 impl SweepLock {
-    /// `None` when another sweep holds it.
+    /// Takes the lock for this process, now.
     fn take(home: &Home) -> Result<Option<Self>> {
+        Self::take_as(home, std::process::id(), unix_now(), pid_alive)
+    }
+
+    /// Takes the lock for `pid` at `now`, replacing one left by a sweep
+    /// that is gone. `None` when a live sweep holds it.
+    fn take_as(
+        home: &Home,
+        pid: u32,
+        now: u64,
+        alive: impl Fn(u32) -> bool,
+    ) -> Result<Option<Self>> {
         let path = home.root().join("watchdog.lock");
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => Ok(Some(Self(path))),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(anyhow!("taking {}: {e}", path.display())),
+        let create = || -> Result<Option<Self>> {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let lock = Self(path.clone());
+                    writeln!(f, "{pid} {now}")
+                        .map_err(|e| anyhow!("writing {}: {e}", path.display()))?;
+                    Ok(Some(lock))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                Err(e) => Err(anyhow!("taking {}: {e}", path.display())),
+            }
+        };
+        if let Some(lock) = create()? {
+            return Ok(Some(lock));
         }
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs());
+        if !lock_is_stale(&content, age, now, alive) {
+            return Ok(None);
+        }
+        eprintln!(
+            "kitchn watchdog: replacing {} left by a sweep that is gone ({})",
+            path.display(),
+            content.trim()
+        );
+        // Gone already is fine: another sweep replaced it first, and the
+        // create below then finds its lock.
+        let _ = std::fs::remove_file(&path);
+        create()
     }
 }
 
 impl Drop for SweepLock {
     fn drop(&mut self) {
-        // Best effort: a lock left behind is reported by the next sweep.
+        // Best effort: a lock left behind is replaced once stale.
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -1056,10 +1126,66 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_left_by_a_dead_or_old_sweep_is_replaced() {
+        let (_t, home, _) = setup(&[]);
+        let path = home.root().join("watchdog.lock");
+        let held = |pid: u32, start: u64| {
+            std::fs::write(&path, format!("{pid} {start}\n"))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        let alive = |pid: u32| pid == 4_242;
+
+        // A live sweep that started a minute ago keeps it.
+        held(4_242, NOW - 60);
+        assert!(
+            SweepLock::take_as(&home, 7, NOW, alive)
+                .ok()
+                .flatten()
+                .is_none()
+        );
+
+        // Its pid is gone: replaced, now written with the new holder.
+        held(4_243, NOW - 60);
+        let lock = SweepLock::take_as(&home, 7, NOW, alive).ok().flatten();
+        assert!(lock.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).ok().as_deref(),
+            Some(&*format!("7 {NOW}\n"))
+        );
+        drop(lock);
+        assert!(!path.exists());
+
+        // Older than ten minutes, though its pid runs: replaced.
+        held(4_242, NOW - LOCK_STALE_SECS - 1);
+        assert!(
+            SweepLock::take_as(&home, 7, NOW, alive)
+                .ok()
+                .flatten()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_unreadable_lock_is_judged_by_its_age() {
+        assert!(!lock_is_stale("", Some(5), NOW, |_| true));
+        assert!(lock_is_stale("", Some(LOCK_STALE_SECS + 1), NOW, |_| true));
+        assert!(lock_is_stale("garbage", None, NOW, |_| true));
+        assert!(!lock_is_stale(&format!("1 {NOW}"), None, NOW, |_| true));
+        assert!(!lock_is_stale(
+            &format!("1 {}", NOW - LOCK_STALE_SECS),
+            None,
+            NOW,
+            |_| true
+        ));
+    }
+
+    #[test]
     fn a_held_lock_skips_the_confirmed_sweep() {
         let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
         let lock = home.root().join("watchdog.lock");
-        std::fs::write(&lock, "").unwrap_or_else(|e| unreachable!("{e}"));
+        // Held by this (live) process, just now.
+        std::fs::write(&lock, format!("{} {}\n", std::process::id(), unix_now()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(sweep_once(&home, "t1", &machine(&hung_test()), true).is_empty());
         std::fs::remove_file(&lock).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(

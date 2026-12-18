@@ -2016,22 +2016,32 @@ mod tests {
     fn a_helper_holding_the_output_open_is_killed_with_its_group() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let pid_file = tmp.path().join("helper.pid");
-        // The helper records itself before the direct child prints and exits.
-        let script = format!(
-            "sh -c 'echo $$ > {p}; exec sleep 30' & \
-             while [ ! -s {p} ]; do sleep 0.01; done; echo hi",
-            p = pid_file.display()
-        );
+        let exited = tmp.path().join("exited");
+        // The helper records itself; the direct child waits for that, prints,
+        // marks that it reached its end and exits, leaving the helper
+        // holding stdout. Paths go in as quoted arguments.
+        let script = r#"sh -c 'echo $$ > "$1"; exec sleep 30' helper "$1" &
+            while [ ! -s "$1" ]; do sleep 0.01; done
+            echo hi
+            : > "$2""#;
         let started = Instant::now();
         let r = run_bounded(
-            Command::new("sh").args(["-c", &script]),
+            Command::new("sh")
+                .args(["-c", script, "child"])
+                .arg(&pid_file)
+                .arg(&exited),
             "",
-            Duration::from_millis(300),
+            // Seconds for the child's own work on a loaded machine; the
+            // helper's 30 s is what the bound below rules out.
+            Duration::from_secs(5),
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(r, None, "the direct child exited, its helper kept stdout");
-        // Not held until the helper's 30 s end, with room for a loaded machine.
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(r, None, "the helper kept stdout past the limit");
+        assert!(
+            exited.exists(),
+            "the direct child exited: the helper, not the child, held the run"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
         let pid = fs::read_to_string(&pid_file).unwrap_or_default();
         let pid = pid.trim();
         assert!(!pid.is_empty());

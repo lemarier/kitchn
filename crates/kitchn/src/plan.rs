@@ -749,13 +749,19 @@ mod tests {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("did not start"));
-        // The go file appears while it waits: the program runs with its arguments.
-        let late = go.clone();
+        // The go file appears while it waits: the program runs with its
+        // arguments. Written once the gate says it waits, with 30 s for
+        // that on a loaded machine.
+        let (late, waiting) = (go.clone(), beside(&go, ".waiting"));
         let writer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            let began = std::time::Instant::now();
+            while !waiting.exists() && began.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(waiting.exists(), "the gate never said it waits");
             fs::write(&late, "go").unwrap_or_else(|e| unreachable!("{e}"));
         });
-        let out = run(50);
+        let out = run(300);
         writer.join().unwrap_or_else(|_| unreachable!());
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), "started --\n");
@@ -769,12 +775,13 @@ mod tests {
             let go = go.clone();
             std::thread::spawn(move || {
                 std::process::Command::new("/bin/sh")
-                    .args(gated(&go, 50, "/bin/echo", &["started".into()]))
+                    .args(gated(&go, 300, "/bin/echo", &["started".into()]))
                     .output()
                     .unwrap_or_else(|e| unreachable!("{e}"))
             })
         };
-        start_gate(&go, 30).unwrap_or_else(|e| unreachable!("{e}"));
+        // 30 s each way: neither side's deadline is met by luck.
+        start_gate(&go, 300).unwrap_or_else(|e| unreachable!("{e}"));
         let out = gate.join().unwrap_or_else(|_| unreachable!());
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), "started\n");

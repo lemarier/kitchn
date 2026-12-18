@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, RexCli, now_utc};
 
-use crate::launch::kitchn_exe;
+use crate::launch::{kitchn_exe, with_kitchn_self};
 
 /// The watcher script, built into the binary.
 const WATCH_LUA: &str = include_str!("../../../skills/kitchn-rex/rex/watch.lua");
@@ -89,12 +89,13 @@ pub fn watcher_pid(home: &Home) -> Option<String> {
 }
 
 /// Writes the script where `rex do` can read it, and returns its path.
-fn install_script(home: &Home) -> Result<PathBuf> {
+fn install_script(home: &Home, exe: &str) -> Result<PathBuf> {
     let dir = home.root().join("rex");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("watch.lua");
-    if fs::read_to_string(&path).ok().as_deref() != Some(WATCH_LUA) {
-        fs::write(&path, WATCH_LUA).with_context(|| format!("writing {}", path.display()))?;
+    let script = with_kitchn_self(WATCH_LUA, exe);
+    if fs::read_to_string(&path).ok().as_deref() != Some(script.as_str()) {
+        fs::write(&path, script).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(path)
 }
@@ -149,7 +150,7 @@ pub fn run(tab: bool) -> Result<()> {
     if tab {
         return ensure_running(&home);
     }
-    let script = install_script(&home)?;
+    let script = install_script(&home, &kitchn_exe())?;
     if !claim(&home, std::process::id())? {
         eprintln!("kitchn: another watcher started first");
         return Ok(());
@@ -181,9 +182,24 @@ mod tests {
     fn script_is_written_once() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        let path = install_script(&home).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(fs::read_to_string(&path).ok().as_deref(), Some(WATCH_LUA));
-        assert!(install_script(&home).is_ok());
+        let exe = tmp.path().join(".local/bin/kitchn").display().to_string();
+        let path = install_script(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
+        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(written, with_kitchn_self(WATCH_LUA, &exe));
+        assert!(written.starts_with(&format!("local KITCHN_SELF = \"{exe}\"\n")));
+        assert!(!written.contains(".cargo/bin"));
+        assert!(install_script(&home, &exe).is_ok());
+    }
+
+    #[test]
+    fn script_follows_a_moved_binary() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let path = install_script(&home, "/old/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+        install_script(&home, "/h/.local/bin/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(written.starts_with("local KITCHN_SELF = \"/h/.local/bin/kitchn\"\n"));
+        assert!(!written.contains("/old/kitchn"));
     }
 
     /// A home whose watch.pid names a dead process, and a fake `rex` that

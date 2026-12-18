@@ -13,12 +13,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Memory, capped, not_a_link};
+use super::{Memory, capped, not_a_link, replace_private};
 use crate::error::{Error, Result};
 
 const ACCEPTED: &str = "context.json";
 const DRAFT: &str = "context-draft.json";
 const RUN: &str = "context-run.json";
+
+/// The shortest draft kept, in bytes: the brief asks for 2 to 3 KB.
+pub const MIN_DRAFT_BYTES: u64 = 1024;
 
 /// An overview and where it was made from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,18 +127,20 @@ pub struct ContextRun {
     /// When it started (UTC).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    /// When a run last ended without a draft: no refresh for a day after.
+    /// When a run last ended without a draft.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_at: Option<String>,
     /// Why it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
-    /// When the heartbeat last compared the context with its branch.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checked_at: Option<String>,
-    /// How many commits the accepted context was behind then.
+    /// How many commits the accepted context was behind its branch when
+    /// the heartbeat last compared them (local refs only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub behind: Option<u64>,
+    /// The accepted commit the sous-chef was last told is stale: told once
+    /// per staleness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub told_stale: Option<String>,
 }
 
 /// A run to record as started.
@@ -199,13 +204,7 @@ impl Memory {
             path: path.clone(),
             source,
         })?;
-        not_a_link(&path)?;
-        let tmp = self.dir.join(format!("{name}.tmp"));
-        // A leftover (or a link) is removed, never written through: the
-        // aside copy is created new, private.
-        self.remove(&format!("{name}.tmp"))?;
-        write_new_private(&tmp, &json)?;
-        fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
+        replace_private(&path, &json)
     }
 
     fn remove(&self, name: &str) -> Result<()> {
@@ -282,8 +281,7 @@ impl Memory {
         Ok(self.put_json(RUN, &run)?)
     }
 
-    /// Ends the run of `task` without a draft: its launch failed, or it
-    /// ended with nothing. The failure holds back refreshes for a day.
+    /// Ends the run of `task` without a draft: it ended with nothing.
     ///
     /// # Errors
     /// When the state cannot be written.
@@ -296,21 +294,6 @@ impl Memory {
         clear_task(&mut run);
         run.failed_at = Some(now.to_owned());
         run.failure = Some(why.to_owned());
-        self.put_json(RUN, &run)
-    }
-
-    /// Records a refresh that could not start (no run was recorded): it
-    /// holds back refreshes for a day, as a failed run does.
-    ///
-    /// # Errors
-    /// When the state cannot be written.
-    pub fn note_context_failure(&self, why: &str, now: &str) -> Result<()> {
-        let _lock = self.lock()?;
-        let mut run = self.context_run()?;
-        if run.task.is_none() {
-            run.failed_at = Some(now.to_owned());
-            run.failure = Some(why.to_owned());
-        }
         self.put_json(RUN, &run)
     }
 
@@ -337,10 +320,12 @@ impl Memory {
         };
         clear_task(&mut run);
         let size = u64::try_from(text.len()).unwrap_or(u64::MAX);
-        let refused = if text.is_empty() {
+        let refused = if size < MIN_DRAFT_BYTES {
             Some((
-                "the commis wrote no overview".to_owned(),
-                Error::Invalid(format!("{task} wrote no overview")),
+                format!("the draft was {size} bytes: too short, under {MIN_DRAFT_BYTES}"),
+                Error::Invalid(format!(
+                    "{task}'s draft is {size} bytes: too short, under {MIN_DRAFT_BYTES}"
+                )),
             ))
         } else if size > self.cap {
             Some((
@@ -374,15 +359,18 @@ impl Memory {
         Ok(draft)
     }
 
-    /// Records what the heartbeat found: `behind` commits at `now`.
+    /// Records how many commits the accepted context is behind, and
+    /// whether the sous-chef was told about its commit being stale.
     ///
     /// # Errors
     /// When the state cannot be written.
-    pub fn note_context_check(&self, behind: Option<u64>, now: &str) -> Result<()> {
+    pub fn note_context_staleness(&self, behind: u64, told: Option<&str>) -> Result<()> {
         let _lock = self.lock()?;
         let mut run = self.context_run()?;
-        run.checked_at = Some(now.to_owned());
-        run.behind = behind;
+        run.behind = Some(behind);
+        if let Some(commit) = told {
+            run.told_stale = Some(commit.to_owned());
+        }
         self.put_json(RUN, &run)
     }
 
@@ -401,9 +389,10 @@ impl Memory {
     }
 
     /// Accepts the pending draft `key` names: it replaces the accepted
-    /// context and goes into the next briefs. The decision is logged first;
-    /// a retry after an interruption completes the rest. Over the cap, or
-    /// when the pending draft is another, nothing changes.
+    /// context and goes into the next briefs; then the decision is logged
+    /// and the draft removed. A retry after an interruption completes the
+    /// rest. Over the cap, or when the pending draft is another, nothing
+    /// changes.
     ///
     /// # Errors
     /// [`Error::Invalid`] without that draft; [`Error::ContextFull`] over
@@ -418,13 +407,15 @@ impl Memory {
                 cap: self.cap,
             });
         }
-        self.note_in_ledger("decided.log", &[format!("context {key} accepted by {by}")])?;
         let accepted = AcceptedContext {
             draft,
             accepted_by: by.to_owned(),
             accepted_at: now.to_owned(),
         };
+        // Installed first: a failed install records nothing. A retry after a
+        // later failure finds the draft still pending and finishes.
         self.put_json(ACCEPTED, &accepted)?;
+        self.note_in_ledger("decided.log", &[format!("context {key} accepted by {by}")])?;
         self.remove(DRAFT)?;
         let mut run = self.context_run()?;
         run.behind = Some(0);
@@ -440,6 +431,11 @@ impl Memory {
     pub fn reject_context(&self, key: &DraftKey, by: &str, why: &str) -> Result<ContextDraft> {
         let _lock = self.lock()?;
         let draft = self.draft_named(key)?;
+        if self.context()?.is_some_and(|c| c.draft == draft) {
+            return Err(Error::Invalid(format!(
+                "{key} is installed already: an accept was interrupted; finish it with kitchn context accept {key}"
+            )));
+        }
         let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
         self.note_in_ledger(
             "decided.log",
@@ -475,24 +471,6 @@ impl Memory {
             c.draft.branch
         ))
     }
-}
-
-/// Writes `text` to a new file at `path`, readable by the owner only:
-/// refused if anything is there already (a link included).
-fn write_new_private(path: &std::path::Path, text: &str) -> Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
-    let write = |source| Error::Write {
-        path: path.to_path_buf(),
-        source,
-    };
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(write)?;
-    f.write_all(text.as_bytes()).map_err(write)
 }
 
 /// The most cells [`line_diff`]'s table may take; past it, the diff is the
@@ -630,6 +608,11 @@ mod tests {
         ok(m.context_draft()).map_or_else(|| unreachable!("a draft"), |d| d.key())
     }
 
+    /// A draft long enough to keep: `tag`, then filler.
+    fn long(tag: &str) -> String {
+        format!("{tag}\n{}", "x".repeat(1100))
+    }
+
     fn ok<T>(r: Result<T>) -> T {
         r.unwrap_or_else(|e| unreachable!("{e}"))
     }
@@ -638,8 +621,9 @@ mod tests {
     fn a_finished_run_becomes_a_draft_that_reaches_briefs_only_once_accepted() {
         let (_tmp, m) = mem(4096);
         ok(start(&m, "shop-context-1", "abc123def4567890"));
-        let draft = ok(m.draft_context("shop-context-1", "\n# Shop\n\nA store.\n", NOW));
-        assert_eq!(draft.text, "# Shop\n\nA store.");
+        let body = long("# Shop\n\nA store.");
+        let draft = ok(m.draft_context("shop-context-1", &format!("\n{body}\n"), NOW));
+        assert_eq!(draft.text, body);
         assert_eq!(draft.commit, "abc123def4567890");
         assert_eq!(draft.branch, "main");
         assert_eq!(ok(m.context_run()).task, None);
@@ -650,7 +634,7 @@ mod tests {
         assert_eq!(ok(m.context_draft()), None);
         assert_eq!(
             ok(m.context_for_brief()),
-            "Made from main at abc123def456 on 2026-12-18.\n\n# Shop\n\nA store."
+            format!("Made from main at abc123def456 on 2026-12-18.\n\n{body}")
         );
     }
 
@@ -663,7 +647,7 @@ mod tests {
             matches!(&second, Err(Error::Invalid(w)) if w.contains("already at work (shop-context-1)")),
             "{second:?}"
         );
-        ok(m.draft_context("shop-context-1", "overview", NOW));
+        ok(m.draft_context("shop-context-1", &long("overview"), NOW));
         let third = start(&m, "shop-context-3", "c2");
         assert!(
             matches!(&third, Err(Error::Invalid(w)) if w.contains("waits for a decision")),
@@ -683,10 +667,20 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_result_or_a_failure_ends_the_run_and_is_dated() {
+    fn a_short_result_or_a_failure_ends_the_run_and_is_dated() {
         let (_tmp, m) = mem(4096);
         ok(start(&m, "shop-context-1", "c1"));
-        assert!(m.draft_context("shop-context-1", "  \n", NOW).is_err());
+        let short = m.draft_context("shop-context-1", &"y".repeat(1023), NOW);
+        assert!(
+            matches!(&short, Err(Error::Invalid(w)) if w.contains("is 1023 bytes: too short, under 1024")),
+            "{short:?}"
+        );
+        assert_eq!(
+            ok(m.context_run()).failure.as_deref(),
+            Some("the draft was 1023 bytes: too short, under 1024")
+        );
+        ok(start(&m, "shop-context-0", "c1"));
+        assert!(m.draft_context("shop-context-0", "  \n", NOW).is_err());
         let run = ok(m.context_run());
         assert_eq!((run.task, run.failed_at.as_deref()), (None, Some(NOW)));
         assert_eq!(ok(m.context_draft()), None);
@@ -694,9 +688,6 @@ mod tests {
         // Another task's failure changes nothing.
         ok(m.fail_context_run("shop-context-9", "gone", "2026-12-19T00:00:00Z"));
         assert_eq!(ok(m.context_run()).task.as_deref(), Some("shop-context-2"));
-        // A refresh that could not start does not touch a run at work.
-        ok(m.note_context_failure("no checkout", "2026-12-19T00:00:00Z"));
-        assert_eq!(ok(m.context_run()).failed_at.as_deref(), Some(NOW));
         ok(m.fail_context_run("shop-context-2", "pane gone", "2026-12-19T00:00:00Z"));
         let run = ok(m.context_run());
         assert_eq!(run.failure.as_deref(), Some("pane gone"));
@@ -705,37 +696,43 @@ mod tests {
 
     #[test]
     fn a_draft_over_the_cap_is_refused_at_collection_with_its_size() {
-        let (_tmp, m) = mem(64);
+        let (_tmp, m) = mem(2048);
         ok(start(&m, "shop-context-1", "c1"));
-        ok(m.draft_context("shop-context-1", "short", NOW));
+        ok(m.draft_context("shop-context-1", &long("short"), NOW));
         ok(m.accept_context(&key(&m), "owner", NOW));
         ok(start(&m, "shop-context-2", "c2"));
         assert!(matches!(
-            m.draft_context("shop-context-2", &"x".repeat(65), NOW),
-            Err(Error::ContextFull { size: 65, cap: 64 })
+            m.draft_context("shop-context-2", &"x".repeat(2049), NOW),
+            Err(Error::ContextFull {
+                size: 2049,
+                cap: 2048
+            })
         ));
         let run = ok(m.context_run());
         assert_eq!(
             (run.task, run.failure.as_deref()),
-            (None, Some("the draft was 65 bytes, over the 64-byte cap"))
+            (
+                None,
+                Some("the draft was 2049 bytes, over the 2048-byte cap")
+            )
         );
         assert_eq!(ok(m.context_draft()), None);
-        assert_eq!(ok(m.context()).map(|c| c.draft.text), Some("short".into()));
+        assert_eq!(ok(m.context()).map(|c| c.draft.text), Some(long("short")));
         // Exactly the cap is kept.
         ok(start(&m, "shop-context-3", "c3"));
-        ok(m.draft_context("shop-context-3", &"y".repeat(64), NOW));
+        ok(m.draft_context("shop-context-3", &"y".repeat(2048), NOW));
     }
 
     #[test]
     fn a_decision_names_the_draft_it_saw_and_a_changed_one_is_refused() {
         let (_tmp, m) = mem(4096);
         ok(start(&m, "shop-context-1", "c1"));
-        ok(m.draft_context("shop-context-1", "seen", NOW));
+        ok(m.draft_context("shop-context-1", &long("seen"), NOW));
         let seen = key(&m);
         // Replaced meanwhile (another decider rejected it, a new run drafted).
         ok(m.reject_context(&seen, "owner", "redo"));
         ok(start(&m, "shop-context-2", "c2"));
-        ok(m.draft_context("shop-context-2", "unseen", NOW));
+        ok(m.draft_context("shop-context-2", &long("unseen"), NOW));
         for refused in [
             m.accept_context(&seen, "sous-chef", NOW).map(drop),
             m.reject_context(&seen, "sous-chef", "x").map(drop),
@@ -752,7 +749,41 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(m.accept_context(&tampered, "owner", NOW).is_err());
         ok(m.accept_context(&key(&m), "owner", NOW));
-        assert_eq!(ok(m.context()).map(|c| c.draft.text), Some("unseen".into()));
+        assert_eq!(ok(m.context()).map(|c| c.draft.text), Some(long("unseen")));
+    }
+
+    #[test]
+    fn a_failed_install_records_nothing_and_an_interrupted_accept_finishes() {
+        let (tmp, m) = mem(4096);
+        ok(start(&m, "shop-context-1", "c1"));
+        ok(m.draft_context("shop-context-1", &long("one"), NOW));
+        let k = key(&m);
+        // The install fails (a link where context.json goes): nothing logged.
+        let outside = tmp.path().join("outside");
+        let _ = fs::write(&outside, "{}");
+        let _ = std::os::unix::fs::symlink(&outside, m.dir().join(ACCEPTED));
+        assert!(m.accept_context(&k, "owner", NOW).is_err());
+        let log = || fs::read_to_string(m.dir().join("decided.log")).unwrap_or_default();
+        assert_eq!(log(), "");
+        let _ = fs::remove_file(m.dir().join(ACCEPTED));
+        // Installed, then interrupted before the log: a reject is refused,
+        // and accepting again finishes with one decision.
+        ok(m.put_json(
+            ACCEPTED,
+            &AcceptedContext {
+                draft: ok(m.context_draft()).unwrap_or_else(|| unreachable!("a draft")),
+                accepted_by: "owner".into(),
+                accepted_at: NOW.into(),
+            },
+        ));
+        let refused = m.reject_context(&k, "sous-chef", "no");
+        assert!(
+            matches!(&refused, Err(Error::Invalid(w)) if w.contains("installed already")),
+            "{refused:?}"
+        );
+        ok(m.accept_context(&k, "owner", NOW));
+        assert_eq!(log(), format!("context {k} accepted by owner\n"));
+        assert_eq!(ok(m.context_draft()), None);
     }
 
     #[test]
@@ -796,7 +827,7 @@ mod tests {
         let _ = fs::remove_file(m.dir().join(DRAFT));
         // A linked aside copy is replaced, never written through.
         let _ = std::os::unix::fs::symlink(&elsewhere, m.dir().join("context-draft.json.tmp"));
-        ok(m.draft_context("shop-context-1", "kept here", NOW));
+        ok(m.draft_context("shop-context-1", &long("kept here"), NOW));
         assert_eq!(fs::read_to_string(&elsewhere).unwrap_or_default(), "{}");
         // A linked accepted file is neither read nor written through.
         let _ = std::os::unix::fs::symlink(&elsewhere, m.dir().join(ACCEPTED));
@@ -842,7 +873,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, m) = mem(4096);
         ok(start(&m, "shop-context-1", "c1"));
-        ok(m.draft_context("shop-context-1", "x", NOW));
+        ok(m.draft_context("shop-context-1", &long("x"), NOW));
         ok(m.accept_context(&key(&m), "owner", NOW));
         for name in [ACCEPTED, RUN] {
             let mode = ok(

@@ -1605,6 +1605,7 @@ impl App {
         self.searching = false;
         self.new_cook = None;
         self.inbox.cancel();
+        self.memory.cancel();
         self.view = view;
         if view == View::Setup && self.setup.is_none() && self.setup_rx.is_none() {
             self.setup_rx = Some(load_setup(self.project.clone()));

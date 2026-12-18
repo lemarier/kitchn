@@ -1,13 +1,13 @@
 //! `kitchn context`: an overview of the project that every brief carries
 //! once the owner or the sous-chef accepted it.
 //!
-//! A read-only commis writes it from the default branch (`origin/<default>`,
-//! never a cook's or a pull request's branch) in a detached checkout. Its
-//! final message becomes a draft beside the project memory; only an accepted
-//! draft reaches briefs. The heartbeat starts a refresh when the accepted
-//! context is stale, at most one per project at a time, never while a draft
-//! waits and not within a day of a failed run; a refresh is a new draft,
-//! never a change by itself.
+//! A read-only commis writes it from origin's default branch, at the commit
+//! origin names, in a detached checkout of the main checkout; never a cook's
+//! or a pull request's branch. Its final message becomes a draft beside the
+//! project memory; only an accepted draft reaches briefs. The heartbeat
+//! fetches and launches nothing: it compares the accepted commit with the
+//! local `origin/<branch>` and, once it is stale, tells the sous-chef once,
+//! which runs `kitchn context` from the project with its own account.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,11 +24,8 @@ use crate::repo::Repo;
 use crate::research::{Start, choose_worker, detached_checkout, prepare_brief};
 use crate::util::{now_utc, say};
 
-/// Seconds in a day: the backoff after a failed run.
+/// Seconds in a day.
 const DAY_SECS: u64 = 24 * 60 * 60;
-
-/// How often the heartbeat compares a context with its branch (it fetches).
-const CHECK_SECS: u64 = 60 * 60;
 
 /// Who may start, accept or reject a context: the owner or the project's
 /// sous-chef, recorded as such. A worker may not.
@@ -53,18 +50,25 @@ fn stamp(now: &str) -> String {
     }
 }
 
-/// The branch `git ls-remote --symref origin HEAD` names as origin's
-/// default (`ref: refs/heads/main\tHEAD`).
-fn symref_branch(out: &str) -> Option<String> {
-    out.lines().find_map(|l| {
+/// Origin's default branch and its commit, from `git ls-remote --symref
+/// origin HEAD`: `ref: refs/heads/main\tHEAD`, then `<sha>\tHEAD`.
+fn symref(out: &str) -> Option<(String, String)> {
+    let branch = out.lines().find_map(|l| {
         let (target, name) = l.strip_prefix("ref: refs/heads/")?.split_once('\t')?;
         (name.trim() == "HEAD" && !target.is_empty()).then(|| target.to_owned())
-    })
+    })?;
+    let sha = out.lines().find_map(|l| {
+        let (sha, name) = l.split_once('\t')?;
+        (name.trim() == "HEAD" && sha.len() >= 40 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| sha.to_owned())
+    })?;
+    Some((branch, sha))
 }
 
-/// Origin's default branch, asked of origin itself. Refused without an
-/// origin or an answer: never the checked-out branch or a guessed `main`.
-fn remote_default(repo: &Repo) -> Result<String> {
+/// Origin's default branch and the commit origin names for it, fetched by
+/// that commit. Refused without an origin or an answer: never the
+/// checked-out branch, a guessed `main` or a stale tracking ref.
+fn source(repo: &Repo) -> Result<(String, String)> {
     if !repo.has_origin() {
         bail!(
             "{} has no origin remote: kitchn context reads origin's default branch only",
@@ -74,28 +78,20 @@ fn remote_default(repo: &Repo) -> Result<String> {
     let out = repo
         .git(&["ls-remote", "--symref", "origin", "HEAD"])
         .context("reading origin's default branch (git ls-remote --symref origin HEAD)")?;
-    symref_branch(&out).with_context(|| {
-        format!("origin did not name its default branch (git ls-remote --symref origin HEAD said {out:?})")
-    })
+    let (branch, sha) = symref(&out).with_context(|| {
+        format!("origin did not name its default branch and commit (git ls-remote --symref origin HEAD said {out:?})")
+    })?;
+    repo.git(&["fetch", "-q", "origin", &sha])
+        .with_context(|| format!("fetching origin's {branch} at {sha}"))?;
+    repo.git(&["rev-parse", "--verify", "-q", &format!("{sha}^{{commit}}")])
+        .with_context(|| format!("{sha} is not a commit after fetching it"))?;
+    Ok((branch, sha))
 }
 
-/// Origin's default branch and its commit, fetched now.
-fn source(repo: &Repo) -> Result<(String, String)> {
-    let branch = remote_default(repo)?;
-    repo.git(&["fetch", "-q", "origin"])?;
-    let sha = repo
-        .git(&[
-            "rev-parse",
-            "--verify",
-            &format!("refs/remotes/origin/{branch}^{{commit}}"),
-        ])
-        .with_context(|| format!("origin/{branch} is not a commit after a fetch"))?;
-    Ok((branch, sha.trim().to_owned()))
-}
-
-/// Starts a context commis for origin's default branch, recorded as the
-/// project's one run: refused while another is at work or a draft waits,
-/// before anything is created.
+/// Starts a context commis for origin's default branch. Refused while
+/// another is at work or a draft waits, before anything is created; the
+/// run, its task record and its launch are one step under the memory's
+/// lock, so a collector never sees a run without its task.
 fn start(
     home: &Home,
     repo: &Repo,
@@ -129,9 +125,9 @@ fn start(
     let brief = brief(home, repo, &memory, &wt, &sha, &branch)?;
     let mut extra = BTreeMap::new();
     extra.insert("context".into(), serde_json::Value::Bool(true));
-    // The record and the run are saved in one step under the memory's
-    // lock: a collector never sees a run without its task.
-    let mut prepared = None;
+    let mut out = None;
+    // A pane that may be running keeps its run; the error is said after.
+    let mut opened_with = None;
     memory.start_context_run(
         &ContextRunStart {
             task: id.as_str(),
@@ -141,7 +137,7 @@ fn start(
             now: &now,
         },
         || -> Result<()> {
-            prepared = Some(prepare_brief(
+            let prepared = prepare_brief(
                 home,
                 repo,
                 Start {
@@ -155,23 +151,29 @@ fn start(
                 },
                 brief,
                 extra,
-            )?);
-            Ok(())
+            )?;
+            out = Some(prepared.out.clone());
+            match crate::research::open(home, &rex, prepared, place) {
+                Ok(_) => Ok(()),
+                Err(e)
+                    if crate::research::opened_unsaved(&e).is_some()
+                        || crate::launch::open_unconfirmed(&e) =>
+                {
+                    opened_with = Some(e);
+                    Ok(())
+                }
+                // Not opened: research::open released its task; no run.
+                Err(e) => Err(e),
+            }
         },
     )?;
-    let prepared = prepared.context("the context run was recorded without its task")?;
-    let out = prepared.out.clone();
-    match crate::research::open(home, &rex, prepared, place) {
-        Ok(_) => Ok((id, out)),
-        Err(e) => {
-            // A pane that may run keeps the run; one that never opened ends it.
-            if crate::research::opened_unsaved(&e).is_none() && !crate::launch::open_unconfirmed(&e)
-            {
-                let _ = memory.fail_context_run(id.as_str(), &format!("{e:#}"), &now_utc());
-            }
-            Err(e)
-        }
+    if let Some(e) = opened_with {
+        return Err(e.context(format!(
+            "{id} is recorded as the context run; check it with kitchn context show"
+        )));
     }
+    let out = out.context("the context run was recorded without its task")?;
+    Ok((id, out))
 }
 
 /// The context commis's brief.
@@ -213,6 +215,9 @@ pub enum Collected {
     Drafted(ContextDraft),
     /// The run ended without one.
     Failed(String),
+    /// Its task cannot be read, or has no pane: the run is kept, and this
+    /// says why, until someone looks.
+    Unknown(String),
 }
 
 /// What became of a run's task, read from its state.
@@ -222,53 +227,51 @@ enum Outcome {
     Running,
     /// Finished: its final message.
     Done(String),
-    /// Ended without a result, or its record is gone.
+    /// Ended without a result.
     Failed(String),
+    /// Its record cannot be read or names no pane, or its state cannot be
+    /// read: nothing is concluded.
+    Unknown(String),
 }
 
-/// How long a run may have no task record before it counts as failed.
-const STARTUP_SECS: u64 = 10 * 60;
-
-/// The run's task's outcome. A run with no record yet is starting until
-/// [`STARTUP_SECS`] after `started_at`; a state that cannot be read now is
-/// still running: only a confirmed end clears the run.
-fn outcome(home: &Home, rex: &RexCli, task: &str, started_at: Option<&str>, now: u64) -> Outcome {
-    let Some(meta) = TaskId::new(task).ok().and_then(|id| home.load(&id).ok()) else {
-        let young = started_at
-            .and_then(unix_from_utc)
-            .is_some_and(|t| now.saturating_sub(t) < STARTUP_SECS);
-        return if young {
-            Outcome::Running
-        } else {
-            Outcome::Failed(format!("{task} has no record"))
-        };
+/// The run's task's outcome. Only a confirmed end (a result, or a failed
+/// state of a task with a pane) ends the run.
+fn outcome(home: &Home, rex: &RexCli, task: &str) -> Outcome {
+    let meta = match TaskId::new(task).map(|id| home.load(&id)) {
+        Ok(Ok(meta)) => meta,
+        Ok(Err(e)) => return Outcome::Unknown(format!("{task}'s record cannot be read: {e}")),
+        Err(e) => return Outcome::Unknown(format!("{task}: {e}")),
     };
+    if meta.block.is_none() {
+        return Outcome::Unknown(format!(
+            "{task} has no pane recorded: look with kitchn peek {task}"
+        ));
+    }
     match state_of(home, &meta, rex) {
         Ok(TaskState::Done) => match std::fs::read_to_string(output_path(home, &meta)) {
             Ok(text) => Outcome::Done(text),
-            Err(e) => Outcome::Failed(format!("its result could not be read: {e}")),
+            Err(e) => Outcome::Unknown(format!("{task}'s result cannot be read: {e}")),
         },
         Ok(TaskState::Failed) => Outcome::Failed(format!("{task} ended without a result")),
-        Ok(TaskState::Working | TaskState::Starting | TaskState::Blocked(_)) | Err(_) => {
-            Outcome::Running
-        }
+        Ok(TaskState::Working | TaskState::Starting | TaskState::Blocked(_)) => Outcome::Running,
+        Err(e) => Outcome::Unknown(format!("{task}'s state cannot be read: {e}")),
     }
 }
 
 /// Turns a finished run of `project` into its draft (or a failure), and
-/// tells its sous-chef if its pane is open.
+/// tells its sous-chef if its pane is open. An unknown state keeps the run.
 ///
 /// # Errors
 /// When the memory cannot be read or written.
 pub fn collect(home: &Home, rex: &RexCli, project: &str) -> Result<Collected> {
     let memory = crate::memory::open(home, project)?;
-    let run = memory.context_run()?;
-    let Some(task) = run.task else {
+    let Some(task) = memory.context_run()?.task else {
         return Ok(Collected::Nothing);
     };
     let now = now_utc();
-    let line = match outcome(home, rex, &task, run.started_at.as_deref(), now_secs()) {
+    let line = match outcome(home, rex, &task) {
         Outcome::Running => return Ok(Collected::Nothing),
+        Outcome::Unknown(why) => return Ok(Collected::Unknown(why)),
         Outcome::Done(text) => match memory.draft_context(&task, &text, &now) {
             Ok(draft) => {
                 let key = draft.key();
@@ -294,20 +297,6 @@ pub fn collect(home: &Home, rex: &RexCli, project: &str) -> Result<Collected> {
     Ok(Collected::Failed(line))
 }
 
-/// Whether the heartbeat may look at `project`'s context now: no run at
-/// work, no draft waiting, no failure in the last day, not checked in the
-/// last hour. Times are RFC 3339; `now` in seconds.
-fn may_check(run: &ContextRun, draft_pending: bool, now: u64) -> bool {
-    let within = |at: Option<&str>, secs: u64| {
-        at.and_then(unix_from_utc)
-            .is_some_and(|t| now.saturating_sub(t) < secs)
-    };
-    run.task.is_none()
-        && !draft_pending
-        && !within(run.failed_at.as_deref(), DAY_SECS)
-        && !within(run.checked_at.as_deref(), CHECK_SECS)
-}
-
 /// Whether an accepted context made at `made_at`, `behind` commits behind
 /// its branch, is stale: `commits` or more behind, or `days` old with any
 /// new commit.
@@ -323,10 +312,21 @@ pub fn stale(behind: u64, made_at: &str, now: u64, commits: u32, days: u32) -> b
         .is_some_and(|t| now.saturating_sub(t) >= u64::from(days).saturating_mul(DAY_SECS))
 }
 
-/// How many commits `origin/<branch>` is past `commit`, as the local
-/// remote-tracking refs know it (fetch first to know more).
-fn behind(repo: &Repo, commit: &str, branch: &str) -> Result<u64> {
-    let count = repo.git(&["rev-list", "--count", &format!("{commit}..origin/{branch}")])?;
+/// How many commits the local `origin/<branch>` of the checkout at `root`
+/// is past `commit`. Reads local refs only: no fetch, no write.
+fn behind(root: &Path, commit: &str, branch: &str) -> Result<u64> {
+    let root = root.display().to_string();
+    let count = crate::repo::run(
+        "git",
+        &[
+            "-C",
+            &root,
+            "rev-list",
+            "--count",
+            &format!("{commit}..refs/remotes/origin/{branch}"),
+        ],
+        None,
+    )?;
     count
         .trim()
         .parse()
@@ -337,9 +337,21 @@ fn now_secs() -> u64 {
     unix_from_utc(&now_utc()).unwrap_or(0)
 }
 
-/// The heartbeat's part: collect finished runs of every project, then start
-/// one refresh for each stale accepted context (when `contextRefresh`).
-/// Without `confirm` it only says what it would do.
+/// What the sous-chef is told about a stale context.
+fn stale_message(project: &str, behind: u64) -> String {
+    format!("kitchn heartbeat: {project}'s context is {behind} commits old: run kitchn context")
+}
+
+/// Whether to tell the sous-chef now: stale, not told for this accepted
+/// commit, and nothing already on its way (a run at work, a draft waiting).
+fn should_tell(stale: bool, run: &ContextRun, draft_pending: bool, commit: &str) -> bool {
+    stale && run.task.is_none() && !draft_pending && run.told_stale.as_deref() != Some(commit)
+}
+
+/// The heartbeat's part, for every project: collect a finished run into its
+/// draft, then compare the accepted context with the local refs and tell
+/// the sous-chef once when it is stale (with `contextRefresh`). It fetches
+/// and launches nothing. Without `confirm` it only says what it would do.
 pub fn heartbeat(home: &Home, rex: &RexCli, confirm: bool) {
     let cfg = match Config::load(home) {
         Ok(c) => c,
@@ -365,12 +377,12 @@ pub fn heartbeat(home: &Home, rex: &RexCli, confirm: bool) {
 
 fn beat(home: &Home, rex: &RexCli, cfg: &Config, project: &str, confirm: bool) -> Result<()> {
     let memory = crate::memory::open(home, project)?;
-    let has_run = memory.context_run()?.task.is_some();
-    if has_run && confirm {
+    if confirm && memory.context_run()?.task.is_some() {
         match collect(home, rex, project)? {
             Collected::Nothing => {}
             Collected::Drafted(d) => println!("{project}: context draft {}", d.key()),
             Collected::Failed(why) => println!("{project}: context run failed: {why}"),
+            Collected::Unknown(why) => println!("{project}: context run unknown: {why}"),
         }
     }
     if !cfg.context_refresh {
@@ -379,63 +391,37 @@ fn beat(home: &Home, rex: &RexCli, cfg: &Config, project: &str, confirm: bool) -
     let Some(accepted) = memory.context()? else {
         return Ok(());
     };
-    let now = now_secs();
-    if !may_check(
-        &memory.context_run()?,
+    let count = behind(
+        &accepted.draft.root,
+        &accepted.draft.commit,
+        &accepted.draft.branch,
+    )?;
+    let run = memory.context_run()?;
+    let is_stale = stale(
+        count,
+        &accepted.draft.made_at,
+        now_secs(),
+        cfg.context_refresh_commits,
+        cfg.context_refresh_days,
+    );
+    let tell = should_tell(
+        is_stale,
+        &run,
         memory.context_draft()?.is_some(),
-        now,
-    ) {
-        return Ok(());
-    }
+        &accepted.draft.commit,
+    );
     if !confirm {
-        // A preview fetches and writes nothing: what the local refs know.
-        let repo = Repo::resolve(&accepted.draft.root)?;
-        let count = behind(&repo, &accepted.draft.commit, &accepted.draft.branch)?;
-        if stale(
-            count,
-            &accepted.draft.made_at,
-            now,
-            cfg.context_refresh_commits,
-            cfg.context_refresh_days,
-        ) {
-            println!("would refresh {project}'s context: {count} commits behind (before a fetch)");
+        if tell {
+            println!(
+                "would tell the sous-chef: {}",
+                stale_message(project, count)
+            );
         }
         return Ok(());
     }
-    // Every failure from here holds the next try back a day.
-    let failed = |e: anyhow::Error| -> Result<()> {
-        memory.note_context_failure(&format!("{e:#}"), &now_utc())?;
-        Err(e)
-    };
-    let compared = Repo::resolve(&accepted.draft.root).and_then(|repo| {
-        let (branch, _) = source(&repo)?;
-        let count = behind(&repo, &accepted.draft.commit, &branch)?;
-        Ok((repo, branch, count))
-    });
-    let (repo, branch, count) = match compared {
-        Ok(c) => c,
-        Err(e) => return failed(e),
-    };
-    memory.note_context_check(Some(count), &now_utc())?;
-    let moved = branch != accepted.draft.branch;
-    if !moved
-        && !stale(
-            count,
-            &accepted.draft.made_at,
-            now,
-            cfg.context_refresh_commits,
-            cfg.context_refresh_days,
-        )
-    {
-        return Ok(());
-    }
-    match start(home, &repo, None, None) {
-        Ok((id, _)) if moved => println!(
-            "{project}: origin's default branch is now {branch}, not {}: refresh {id} started",
-            accepted.draft.branch
-        ),
-        Ok((id, _)) => println!("{project}: context {count} commits old: refresh {id} started"),
-        Err(e) => return failed(e),
+    let told = tell && crate::memory::tell_if_open(home, project, &stale_message(project, count))?;
+    if run.behind != Some(count) || told {
+        memory.note_context_staleness(count, told.then_some(accepted.draft.commit.as_str()))?;
     }
     Ok(())
 }
@@ -445,7 +431,14 @@ pub fn run_start(dir: &Path, agent: Option<Agent>, model: Option<String>) -> Res
     let home = Home::from_env()?;
     let caller = Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
     decider(&caller)?;
-    let repo = Repo::resolve(dir)?;
+    // Always the main checkout: a linked worktree may be removed later.
+    let found = Repo::resolve(dir)?;
+    let main = crate::workspace::main_checkout(&found.root);
+    let repo = if main == found.root {
+        found
+    } else {
+        Repo::resolve(&main)?
+    };
     if let Caller::SousChef { project } = &caller
         && *project != repo.project
     {
@@ -523,8 +516,11 @@ fn open_for(dir: &Path) -> Result<(Home, Caller, Memory, String)> {
     let caller = Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
     let project = crate::memory::project(&home, &caller, dir)?;
     let memory = crate::memory::open(&home, &project)?;
-    if memory.context_run()?.task.is_some() {
-        collect(&home, &RexCli::from_env(), &project)?;
+    if memory.context_run()?.task.is_some()
+        && let Collected::Unknown(why) = collect(&home, &RexCli::from_env(), &project)?
+    {
+        // Kept, never cleared: said each time until someone looks.
+        say(&format!("the context run's state is unknown: {why}"));
     }
     Ok((home, caller, memory, project))
 }
@@ -598,62 +594,88 @@ mod tests {
     }
 
     #[test]
-    fn checks_wait_for_a_run_a_draft_a_failed_day_and_the_hour() {
-        let now = at("2026-12-10T12:00:00Z");
+    fn the_sous_chef_is_told_once_per_stale_commit_and_not_while_one_is_coming() {
         let free = ContextRun::default();
-        assert!(may_check(&free, false, now));
-        assert!(!may_check(&free, true, now), "a draft waits");
+        assert!(should_tell(true, &free, false, "c1"));
+        assert!(!should_tell(false, &free, false, "c1"), "not stale");
+        assert!(!should_tell(true, &free, true, "c1"), "a draft waits");
         let running = ContextRun {
             task: Some("shop-context-1".into()),
             ..ContextRun::default()
         };
-        assert!(!may_check(&running, false, now), "one at a time");
-        let failed = |at: &str| ContextRun {
-            failed_at: Some(at.into()),
-            ..ContextRun::default()
-        };
-        assert!(!may_check(&failed("2026-12-09T12:00:01Z"), false, now));
-        assert!(may_check(&failed("2026-12-09T12:00:00Z"), false, now));
-        let checked = |at: &str| ContextRun {
-            checked_at: Some(at.into()),
-            ..ContextRun::default()
-        };
-        assert!(!may_check(&checked("2026-12-10T11:30:00Z"), false, now));
-        assert!(may_check(&checked("2026-12-10T11:00:00Z"), false, now));
-    }
-
-    #[test]
-    fn origins_default_comes_from_its_symref_only() {
-        let out = "ref: refs/heads/trunk\tHEAD\n0123abcd\tHEAD\n";
-        assert_eq!(symref_branch(out).as_deref(), Some("trunk"));
-        assert_eq!(
-            symref_branch("0123abcd\tHEAD\n"),
-            None,
-            "no symref: refused"
+        assert!(
+            !should_tell(true, &running, false, "c1"),
+            "a run is at work"
         );
-        assert_eq!(symref_branch(""), None);
-        assert_eq!(symref_branch("ref: refs/heads/main\trefs/heads/x\n"), None);
+        let told = ContextRun {
+            told_stale: Some("c1".into()),
+            ..ContextRun::default()
+        };
+        assert!(!should_tell(true, &told, false, "c1"), "told already");
+        assert!(
+            should_tell(true, &told, false, "c2"),
+            "a newer context, stale again"
+        );
+        assert_eq!(
+            stale_message("shop", 50),
+            "kitchn heartbeat: shop's context is 50 commits old: run kitchn context"
+        );
     }
 
     #[test]
-    fn a_run_without_a_record_is_starting_until_the_timeout() {
+    fn origins_default_and_its_commit_come_from_its_symref_only() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+        let out = format!("ref: refs/heads/trunk\tHEAD\n{SHA}\tHEAD\n");
+        assert_eq!(symref(&out), Some(("trunk".to_owned(), SHA.to_owned())));
+        assert_eq!(symref(&format!("{SHA}\tHEAD\n")), None, "no symref");
+        assert_eq!(symref("ref: refs/heads/main\tHEAD\n"), None, "no commit");
+        assert_eq!(symref("ref: refs/heads/main\tHEAD\nabc\tHEAD\n"), None);
+        assert_eq!(symref(""), None);
+    }
+
+    #[test]
+    fn a_task_without_a_record_or_a_pane_is_unknown_not_failed() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let rex = RexCli::from_env();
-        let started = at("2026-12-10T12:00:00Z");
-        let at_start = Some("2026-12-10T12:00:00Z");
-        assert_eq!(
-            outcome(&home, &rex, "shop-context-1", at_start, started + 60),
-            Outcome::Running
+        assert!(matches!(
+            outcome(&home, &rex, "shop-context-1"),
+            Outcome::Unknown(w) if w.contains("record cannot be read")
+        ));
+        let meta: kitchn_core::TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "shop-context-1", "role": "commis", "repo": "o/shop", "root": "/r",
+            "agent": "claude",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            outcome(&home, &rex, "shop-context-1"),
+            Outcome::Unknown(w) if w.contains("no pane recorded")
+        ));
+        // Collection keeps the run and says why.
+        let memory =
+            kitchn_core::Memory::new(&home, "shop", 4096).unwrap_or_else(|e| unreachable!("{e}"));
+        memory
+            .start_context_run(
+                &ContextRunStart {
+                    task: "shop-context-1",
+                    commit: "c1",
+                    branch: "main",
+                    root: "/r".into(),
+                    now: T0,
+                },
+                || Ok::<(), kitchn_core::Error>(()),
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let got = collect(&home, &rex, "shop");
+        assert!(
+            matches!(&got, Ok(Collected::Unknown(w)) if w.contains("no pane")),
+            "{got:?}"
         );
-        assert!(matches!(
-            outcome(&home, &rex, "shop-context-1", at_start, started + STARTUP_SECS),
-            Outcome::Failed(w) if w.contains("has no record")
-        ));
-        assert!(matches!(
-            outcome(&home, &rex, "shop-context-1", None, started),
-            Outcome::Failed(_)
-        ));
+        assert_eq!(
+            memory.context_run().ok().and_then(|r| r.task).as_deref(),
+            Some("shop-context-1")
+        );
     }
 
     #[test]

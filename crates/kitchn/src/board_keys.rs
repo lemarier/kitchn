@@ -106,6 +106,8 @@ pub enum Confirming {
     Delete,
     /// Rejecting a proposal.
     Reject,
+    /// Typing the reason to reject the context draft.
+    Reason,
 }
 
 /// The keys that work in `mode`, in the order they show.
@@ -252,8 +254,12 @@ fn memory_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
             Some(match c {
                 Confirming::Delete => key("y", "delete", 0),
                 Confirming::Reject => key("y", "reject", 0),
+                Confirming::Reason => key("⏎", "reject with this reason", 0),
             }),
-            Some(key("any key", "keep", 0)),
+            Some(match c {
+                Confirming::Reason => key("esc", "keep", 0),
+                Confirming::Delete | Confirming::Reject => key("any key", "keep", 0),
+            }),
         ],
         (false, None) => vec![Some(views), Some(key("q", "quit", 3))],
         (true, None) => vec![
@@ -528,6 +534,13 @@ mod tests {
         assert_eq!(
             line(memory(Some(MemorySel::Proposal), Some(Confirming::Reject))),
             "y reject · any key keep"
+        );
+        assert_eq!(
+            line(memory(
+                Some(MemorySel::ContextDraft),
+                Some(Confirming::Reason)
+            )),
+            "⏎ reject with this reason · esc keep"
         );
         let none = Mode::Memory {
             project: false,

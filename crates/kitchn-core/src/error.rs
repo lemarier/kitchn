@@ -88,6 +88,13 @@ pub enum Error {
         /// The session it opened in.
         session: String,
     },
+    /// This thread holds the house lock already: a step under it must use
+    /// the held guard, not take the lock again.
+    #[error("the house lock at {path} is held by this step already")]
+    LockHeld {
+        /// The lock file.
+        path: PathBuf,
+    },
     /// A `rex` command failed or answered something unexpected.
     #[error("rex {command}: {message}")]
     Rex {

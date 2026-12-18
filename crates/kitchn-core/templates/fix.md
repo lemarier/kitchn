@@ -34,4 +34,23 @@ replaced by the ones at the end of this brief.
 ### From the owner
 
 {{ note }}
-{% endif %}{% include "parts/cook-finish.md" %}
+{% endif %}{% if inspect_by_hand %}
+## Finish: report, then stop
+
+This round is past the round limit. Do not start an inspection: when you have
+checked your work, the sous-chef starts one with `kitchn inspect` if it is due.
+
+The report lives at {{ worktree }}/{{ report_name }} (Git ignores it; never commit it). Its shape:
+
+```
+Outcome: done | partial | blocked
+Head: <40-hex sha of your last commit>
+Acceptance: <each criterion: met / not met, with evidence>
+Checks: <commands run and their results>
+Inspection: <none this round: the sous-chef starts it>
+Limitations: <what is unverified or left out>
+```
+
+When the work is committed, write the report with the head after your last
+commit. Then stop.
+{% else %}{% include "parts/cook-finish.md" %}{% endif %}

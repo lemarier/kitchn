@@ -15,7 +15,8 @@ pub const COOK_REPORT: &str = ".kr-report.md";
 pub const PLAN_DIR: &str = ".kr-plan";
 
 /// A worker's state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskState {
     /// Still running, or idle without a final result.
     Working,
@@ -48,6 +49,73 @@ impl fmt::Display for TaskState {
             Self::Starting => f.pad("starting"),
         }
     }
+}
+
+/// How long a worker given new work counts as working again, whatever its
+/// pane says, unless it writes its final result after the new work came.
+pub const RESUME_GRACE_SECS: u64 = 600;
+
+/// The record's stamp for a closed worker reopened (`kitchn reopen`).
+pub const RESUMED_AT: &str = "resumed_at";
+/// The record's stamp for an order typed into a worker (`kitchn tell`).
+pub const ORDER_AT: &str = "order_at";
+
+/// When the worker last got new work, reopened or told, in seconds since
+/// 1970.
+#[must_use]
+pub fn new_work_at(meta: &TaskMeta) -> Option<u64> {
+    [RESUMED_AT, ORDER_AT]
+        .iter()
+        .filter_map(|k| meta.extra_str(k))
+        .filter_map(|at| crate::time::unix_from_utc(&at))
+        .max()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// When the worker last got new work, in nanoseconds since 1970.
+fn new_work_at_nanos(meta: &TaskMeta) -> Option<u128> {
+    [RESUMED_AT, ORDER_AT]
+        .iter()
+        .filter_map(|k| meta.extra_str(k))
+        .filter_map(|at| crate::time::unix_nanos_from_utc(&at))
+        .max()
+}
+
+/// When a file was last written, in nanoseconds since 1970.
+fn modified_nanos(path: &Path) -> Option<u128> {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+/// When a file was last written, in seconds since 1970.
+#[must_use]
+pub fn modified_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Whether the worker got new work less than [`RESUME_GRACE_SECS`] before
+/// `now` and has not written `result` since: its result answers the old
+/// work, not the new.
+fn resumed(meta: &TaskMeta, result: &Path, now: u64) -> bool {
+    // To the nanosecond: a report written in the second an order landed,
+    // before it, answers the old work.
+    new_work_at(meta).is_some_and(|at| now.saturating_sub(at) < RESUME_GRACE_SECS)
+        && new_work_at_nanos(meta)
+            .is_some_and(|at| modified_nanos(result).is_none_or(|written| written < at))
 }
 
 /// The task's result file.
@@ -189,17 +257,31 @@ impl Staged {
     pub fn install(self, home: &Home, meta: &TaskMeta) -> Result<TaskMeta> {
         let dir = home.task_dir(&meta.id);
         move_into(&self.dir, &dir)?;
-        let mut meta = meta.clone();
         if let Ok(used) = fs::read_to_string(dir.join("agent.used"))
             && let Ok(agent) = used.parse::<Agent>()
             && agent != meta.agent
         {
-            meta.extra
-                .insert("fallback_from".into(), meta.agent.as_str().into());
-            meta.agent = agent;
-            home.save(&meta)?;
+            let fallback = |m: &mut TaskMeta| {
+                if m.agent != agent {
+                    m.extra
+                        .insert("fallback_from".into(), m.agent.as_str().into());
+                    m.agent = agent;
+                }
+            };
+            // Only the agent fields, over the record as it is now. A step
+            // that holds the house lock (dishwash, tidy's close) gets them
+            // unsaved; the next collect outside it saves them.
+            return match home.update(&meta.id, fallback) {
+                Ok((saved, ())) => Ok(saved),
+                Err(Error::LockHeld { .. }) => {
+                    let mut seen = meta.clone();
+                    fallback(&mut seen);
+                    Ok(seen)
+                }
+                Err(e) => Err(e),
+            };
         }
-        Ok(meta)
+        Ok(meta.clone())
     }
 }
 
@@ -286,12 +368,111 @@ fn in_place(meta: &TaskMeta, file: &str, collected: PathBuf) -> PathBuf {
     .unwrap_or(collected)
 }
 
+/// What a state was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cause {
+    /// No pane yet: its launch is under way or gave up, or it was marked.
+    NoPane,
+    /// The headless runner's exit code.
+    ExitCode(String),
+    /// The headless runner has not exited; `open` when its pane is there.
+    Runner {
+        /// Its pane answers.
+        open: bool,
+    },
+    /// Rex says the pane is gone.
+    PaneGone,
+    /// A folder-trust dialog on its screen.
+    TrustDialog,
+    /// The agent's Rex status (`none` when it reports none).
+    RexStatus(String),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPane => f.write_str("no pane"),
+            Self::ExitCode(code) => write!(f, "exit code {code}"),
+            Self::Runner { open: true } => f.write_str("runner still running"),
+            Self::Runner { open: false } => f.write_str("runner gone without an exit code"),
+            Self::PaneGone => f.write_str("pane gone"),
+            Self::TrustDialog => f.write_str("folder-trust dialog"),
+            Self::RexStatus(state) => write!(f, "rex status {state}"),
+        }
+    }
+}
+
+/// The worker's result, as the state rules read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// No result yet.
+    Missing,
+    /// A cook's draft report.
+    Draft,
+    /// A final result.
+    Final,
+    /// Marked done by hand (`kitchn done`).
+    MarkedDone,
+    /// A final result from before the work it was given since.
+    BeforeNewWork,
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "no result",
+            Self::Draft => "draft report",
+            Self::Final => "final result",
+            Self::MarkedDone => "marked done",
+            Self::BeforeNewWork => "result older than its new work",
+        })
+    }
+}
+
+/// A state and what it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    /// The state.
+    pub state: TaskState,
+    /// What decided it.
+    pub cause: Cause,
+    /// The result the rules found.
+    pub result: Mark,
+}
+
+impl fmt::Display for Observation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}, {}", self.cause, self.result)
+    }
+}
+
 /// The worker's state, like [`state_of`], reading its files where they are:
 /// it writes nothing.
 ///
 /// # Errors
 /// When Rex refuses or answers something unexpected.
 pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
+    observe_why(home, meta, rex).map(|o| o.state)
+}
+
+/// [`state_of`] with what decided the state.
+///
+/// # Errors
+/// As [`state_of`].
+pub fn state_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observation> {
+    observe_why(home, &collect(home, meta)?, rex)
+}
+
+/// [`observe`] with what decided the state.
+///
+/// # Errors
+/// When Rex refuses or answers something unexpected.
+pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observation> {
+    let seen = |state, cause, result| Observation {
+        state,
+        cause,
+        result,
+    };
     let dir = home.task_dir(&meta.id);
     let collected = output_path(home, meta);
     let out = match meta.role {
@@ -303,48 +484,68 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
     // the launch gave up (marked, or the record released).
     let Some(block) = &meta.block else {
         return Ok(if meta.done.is_some() {
-            TaskState::Done
+            seen(TaskState::Done, Cause::NoPane, Mark::MarkedDone)
         } else if !meta.is_open() || meta.launch_failed() {
-            TaskState::Failed
+            seen(TaskState::Failed, Cause::NoPane, Mark::Missing)
         } else {
-            TaskState::Starting
+            seen(TaskState::Starting, Cause::NoPane, Mark::Missing)
         });
     };
 
     if meta.role.is_headless() {
+        let result = if non_empty(&out) {
+            Mark::Final
+        } else {
+            Mark::Missing
+        };
         // Its runner (kr-headless) writes exit.code when the agent ends.
         if let Ok(code) = fs::read_to_string(dir.join("exit.code")) {
-            return Ok(if code.trim() == "0" && non_empty(&out) {
+            let code = code.trim().to_owned();
+            let state = if code == "0" && result == Mark::Final {
                 TaskState::Done
             } else {
                 TaskState::Failed
-            });
+            };
+            return Ok(seen(state, Cause::ExitCode(code), result));
         }
-        return Ok(if rex.program_status(block)?.is_some() {
+        let open = rex.program_status(block)?.is_some();
+        let state = if open {
             TaskState::Working
         } else {
             TaskState::Failed
-        });
+        };
+        return Ok(seen(state, Cause::Runner { open }, result));
     }
 
     // Marked done by hand (`kitchn done`): the sous-chef judged it finished,
     // but only while its pane is idle or gone: a worker told something new
     // is working again.
-    let marked = meta.done.is_some();
     // Interactive: settled when its final file exists and it stopped working.
     let final_file = if meta.role == Role::Gardener {
         in_place(meta, "outcome.md", dir.join("plan/outcome.md"))
     } else {
         out.clone()
     };
-    let finished =
-        marked || (non_empty(&final_file) && !(meta.role == Role::Cook && is_draft(&final_file)));
+    // Reopened or told just now, it works on that, not on its old result.
+    let result = if meta.done.is_some() {
+        Mark::MarkedDone
+    } else if !non_empty(&final_file) {
+        Mark::Missing
+    } else if meta.role == Role::Cook && is_draft(&final_file) {
+        Mark::Draft
+    } else if resumed(meta, &final_file, unix_now()) {
+        Mark::BeforeNewWork
+    } else {
+        Mark::Final
+    };
+    let finished = matches!(result, Mark::MarkedDone | Mark::Final);
     let Some(status) = rex.program_status(block)? else {
-        return Ok(if finished {
+        let state = if finished {
             TaskState::Done
         } else {
             TaskState::Failed
-        });
+        };
+        return Ok(seen(state, Cause::PaneGone, result));
     };
     // A folder-trust dialog reports no status: read the screen for it.
     if status.records.is_empty() {
@@ -353,13 +554,17 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
             .unwrap_or_default()
             .to_ascii_lowercase();
         if screen.contains("do you trust") || screen.contains("one you trust") {
-            return Ok(TaskState::Blocked("trust".into()));
+            return Ok(seen(
+                TaskState::Blocked("trust".into()),
+                Cause::TrustDialog,
+                result,
+            ));
         }
     }
     let (state, kind) = status
         .agent_record()
         .map_or(("none", None), |r| (r.state.as_str(), r.kind.clone()));
-    Ok(match state {
+    let decided = match state {
         "blocked" => TaskState::Blocked(kind.unwrap_or_else(|| "unknown".into())),
         "error" => TaskState::Failed,
         "idle" | "done" | "none" if finished => TaskState::Done,
@@ -372,7 +577,8 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
             TaskState::Blocked("question".into())
         }
         _ => TaskState::Working,
-    })
+    };
+    Ok(seen(decided, Cause::RexStatus(state.to_owned()), result))
 }
 
 #[cfg(test)]
@@ -889,5 +1095,118 @@ mod tests {
         let seen = observe(&home, &m, &agent("idle")).ok();
         assert_eq!(seen, Some(TaskState::Blocked("owner".into())));
         assert_eq!(state_of(&home, &m, &agent("idle")).ok(), seen);
+    }
+
+    /// Sets a file's last write `secs_ago`.
+    fn written_ago(path: &Path, secs_ago: u64) {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(at))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    fn stamped(m: &mut TaskMeta, key: &str, secs_ago: u64) {
+        let at = crate::time::utc_from_unix(unix_now() - secs_ago);
+        m.extra.insert(key.into(), at.into());
+    }
+
+    #[test]
+    fn a_reopened_or_told_worker_is_working_until_it_reports_again() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let report = wt.join(COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        written_ago(&report, 3_600);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        for key in [RESUMED_AT, ORDER_AT] {
+            let mut told = m.clone();
+            stamped(&mut told, key, 14);
+            assert_eq!(
+                observe(&home, &told, &agent("idle")).ok(),
+                Some(TaskState::Working),
+                "{key}: the new work is not done"
+            );
+        }
+        // It reported after the order: done again.
+        stamped(&mut m, ORDER_AT, 60);
+        written_ago(&report, 5);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn an_order_in_the_same_second_as_the_report_still_counts() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let report = wt.join(COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        // The report, then the order, within one second.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        m.extra
+            .insert(ORDER_AT.into(), crate::time::now_utc_precise().into());
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        // Rewritten after it: done.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn new_work_counts_for_ten_minutes_and_odd_stamps_do_not_count() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let report = wt.join(COOK_REPORT);
+        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        written_ago(&report, 7_200);
+        stamped(&mut m, RESUMED_AT, RESUME_GRACE_SECS);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done),
+            "ten minutes on, the pane's word stands again"
+        );
+        stamped(&mut m, RESUMED_AT, RESUME_GRACE_SECS - 30);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        m.extra.insert(RESUMED_AT.into(), "yesterday".into());
+        assert_eq!(new_work_at(&m), None);
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn a_fallback_agent_is_recorded_without_undoing_a_protection_made_meanwhile() {
+        let (_t, home, wt) = setup();
+        let stale = cook(&home, &wt);
+        home.update(&stale.id, |m| {
+            m.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(home.task_dir(&stale.id).join("agent.used"), "codex")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let seen = collect(&home, &stale).unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+        for m in [&seen, &back] {
+            assert_eq!(m.agent, Agent::Codex);
+            assert_eq!(m.extra_str("fallback_from").as_deref(), Some("claude"));
+            assert!(m.extra_str("protected_at").is_some());
+        }
     }
 }

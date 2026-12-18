@@ -263,15 +263,36 @@ pub fn worth_asking(
     }
 }
 
-/// Asks the code host about the task's change request and saves the answer
-/// for the board.
+/// Asks the code host about the task's change request.
 fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> Option<PrInfo> {
-    let c = host_for(home, meta).change(pr, &now_utc()).ok()?;
-    if let Ok(json) = serde_json::to_string(&c) {
-        let _ = std::fs::write(saved_path(home, &meta.id), json);
-        let _ = std::fs::remove_file(legacy_path(home, &meta.id));
-    }
-    Some(c)
+    host_for(home, meta).change(pr, &now_utc()).ok()
+}
+
+/// Records the code host's answer about pull request `pr` on the task, its
+/// CI fields and the board's copy, under the house lock, and `also` with
+/// them; only while the task still names `pr`: one attached meanwhile does
+/// not take another's checks. Whether it was recorded.
+fn record_answer(
+    home: &Home,
+    id: &kitchn_core::TaskId,
+    pr: u64,
+    c: &PrInfo,
+    at: &str,
+    also: impl FnOnce(&mut TaskMeta),
+) -> kitchn_core::Result<bool> {
+    let (_, recorded) = home.update(id, |m| {
+        if m.pr != Some(pr) {
+            return false;
+        }
+        record_ci(m, &verdict_of(c), &c.head, at);
+        also(m);
+        if let Ok(json) = serde_json::to_string(c) {
+            let _ = std::fs::write(saved_path(home, id), json);
+            let _ = std::fs::remove_file(legacy_path(home, id));
+        }
+        true
+    })?;
+    Ok(recorded)
 }
 
 /// Fetches the task's pull request now (the board's `g`), records its checks'
@@ -280,18 +301,25 @@ fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> Option<PrInfo> {
 /// # Errors
 /// When the task has no pull request or GitHub does not answer.
 pub fn refresh(home: &Home, id: &kitchn_core::TaskId) -> anyhow::Result<PrInfo> {
-    let mut meta = home.load(id)?;
+    refresh_with(home, id, |meta, pr| fetch(home, meta, pr))
+}
+
+/// [`refresh`], asking the code host through `fetch`.
+fn refresh_with(
+    home: &Home,
+    id: &kitchn_core::TaskId,
+    fetch: impl FnOnce(&TaskMeta, u64) -> Option<PrInfo>,
+) -> anyhow::Result<PrInfo> {
+    let meta = home.load(id)?;
     let pr = meta
         .pr
         .ok_or_else(|| anyhow::anyhow!("{id} has no pull request"))?;
-    let c = fetch(home, &meta, pr)
+    let c = fetch(&meta, pr)
         .ok_or_else(|| anyhow::anyhow!("the code host did not answer for #{pr}"))?;
-    meta.extra
-        .insert("ci_state".into(), verdict_of(&c).word().into());
-    meta.extra.insert("ci_head".into(), c.head.clone().into());
-    meta.extra
-        .insert("ci_checked_at".into(), c.checked_at.clone().into());
-    home.save(&meta)?;
+    // The fetch is slow: only the CI fields go over the record as it is now.
+    if !record_answer(home, id, pr, &c, &c.checked_at, |_| ())? {
+        anyhow::bail!("{id} names another pull request than #{pr} now: refresh again");
+    }
     Ok(c)
 }
 
@@ -302,12 +330,12 @@ pub fn refresh(home: &Home, id: &kitchn_core::TaskId) -> anyhow::Result<PrInfo> 
 /// When the task cannot be read or written.
 pub fn attach(id: &str, pr: u64) -> anyhow::Result<()> {
     let home = Home::from_env()?;
-    let mut meta = home.load(&id.parse()?)?;
-    meta.pr = Some(pr);
-    for key in ["ci_state", "ci_head", "ci_told", "ci_checked_at"] {
-        meta.extra.remove(key);
-    }
-    home.save(&meta)?;
+    let (meta, ()) = home.update(&id.parse()?, |meta| {
+        meta.pr = Some(pr);
+        for key in ["ci_state", "ci_head", "ci_told", "ci_checked_at"] {
+            meta.extra.remove(key);
+        }
+    })?;
     let _ = std::fs::remove_file(saved_path(&home, &meta.id));
     let _ = std::fs::remove_file(legacy_path(&home, &meta.id));
     note(
@@ -383,6 +411,24 @@ pub fn host_for(home: &Home, meta: &TaskMeta) -> crate::code_host::CodeHost {
 
 /// One heartbeat's look at every cook's pull request.
 pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
+    watch_with(
+        home,
+        open,
+        confirm,
+        |meta, pr| fetch(home, meta, pr),
+        |meta, text| crate::sous::tell(&meta.root, text),
+    );
+}
+
+/// [`watch`], asking the code host through `fetch` and telling the
+/// sous-chef through `tell`.
+fn watch_with(
+    home: &Home,
+    open: &[TaskMeta],
+    confirm: bool,
+    mut fetch: impl FnMut(&TaskMeta, u64) -> Option<PrInfo>,
+    mut tell: impl FnMut(&TaskMeta, &str) -> anyhow::Result<()>,
+) {
     for meta in open.iter().filter(|m| m.role == Role::Cook) {
         let Some(pr) = meta.pr else { continue };
         let local = meta.worktree.as_deref().and_then(local_head);
@@ -397,7 +443,7 @@ pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
         ) {
             continue;
         }
-        let Some(c) = fetch(home, meta, pr) else {
+        let Some(c) = fetch(meta, pr) else {
             continue;
         };
         let (head, v) = (c.head.clone(), verdict_of(&c));
@@ -418,13 +464,7 @@ pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
             }
             continue;
         }
-        // Reread: the heartbeat may have saved the task since `open` was read.
-        let Ok(mut fresh) = home.load(&meta.id) else {
-            continue;
-        };
-        fresh.extra.insert("ci_state".into(), v.word().into());
-        fresh.extra.insert("ci_head".into(), head.clone().into());
-        fresh.extra.insert("ci_checked_at".into(), now_utc().into());
+        let mut told_now = false;
         match &v {
             Verdict::Red(failed) if !told => {
                 let names: Vec<&str> = failed.iter().map(|(n, _)| n.as_str()).collect();
@@ -434,10 +474,8 @@ pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
                     ActivityKind::Guard,
                     &format!("CI failed on PR #{pr}: {}", names.join(", ")),
                 );
-                match crate::sous::tell(&meta.root, &failure_message(meta, pr, &head, failed)) {
-                    Ok(()) => {
-                        fresh.extra.insert("ci_told".into(), head.clone().into());
-                    }
+                match tell(meta, &failure_message(meta, pr, &head, failed)) {
+                    Ok(()) => told_now = true,
                     Err(e) => eprintln!(
                         "kitchn heartbeat: {}: the sous-chef did not get the CI failure: {e}",
                         meta.id
@@ -454,10 +492,29 @@ pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
             }
             _ => {}
         }
-        if let Err(e) = home.save(&fresh) {
-            eprintln!("kitchn heartbeat: {}: {e}", meta.id);
+        // Only the CI fields, over the record as it is now.
+        let saved = record_answer(home, &meta.id, pr, &c, &now_utc(), |m| {
+            if told_now {
+                m.extra.insert("ci_told".into(), head.clone().into());
+            }
+        });
+        match saved {
+            Ok(true) => {}
+            Ok(false) => eprintln!(
+                "kitchn heartbeat: {}: another pull request was attached while #{pr} was read",
+                meta.id
+            ),
+            Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
         }
     }
+}
+
+/// Records a pull request's checks on a task: what they say, at which head,
+/// and when they were read.
+fn record_ci(meta: &mut TaskMeta, verdict: &Verdict, head: &str, at: &str) {
+    meta.extra.insert("ci_state".into(), verdict.word().into());
+    meta.extra.insert("ci_head".into(), head.into());
+    meta.extra.insert("ci_checked_at".into(), at.into());
 }
 
 #[cfg(test)]
@@ -477,6 +534,151 @@ mod tests {
 
     fn of(json: &str) -> Verdict {
         verdict(json).unwrap_or_else(|e| unreachable!("{e}")).1
+    }
+
+    fn cook(home: &Home) -> TaskMeta {
+        let m: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "r-i1", "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude",
+            "issue": 1, "pr": 5, "block": "block:1",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        m
+    }
+
+    fn green() -> PrInfo {
+        from_github(&pr("OPEN", PASS), "2026-12-18T00:00:00Z")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// Refreshes `r-i1` while `meanwhile` changes its record during the fetch.
+    fn refresh_during(home: &Home, meanwhile: impl FnOnce(&mut TaskMeta)) -> TaskMeta {
+        let id = kitchn_core::TaskId::new("r-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        refresh_with(home, &id, |_, _| {
+            home.update(&id, meanwhile)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            Some(green())
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.load(&id).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn a_pr_attached_during_a_refresh_does_not_take_the_old_ones_checks() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cook(&home);
+        let id = kitchn_core::TaskId::new("r-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        let closed = from_github(&pr("CLOSED", PASS), "2026-12-18T00:00:00Z")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let refused = refresh_with(&home, &id, |_, _| {
+            home.update(&id, |m| m.pr = Some(99))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            Some(closed)
+        });
+        assert!(refused.is_err());
+        let back = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.pr, Some(99));
+        assert_eq!(back.extra_str("ci_state"), None);
+        assert!(!saved_path(&home, &id).exists());
+    }
+
+    #[test]
+    fn a_protection_made_during_a_ci_refresh_survives_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cook(&home);
+        let back = refresh_during(&home, |m| {
+            m.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:01Z".into());
+        });
+        assert_eq!(back.extra_str("ci_state").as_deref(), Some("green"));
+        assert_eq!(back.extra_str("ci_head").as_deref(), Some("d4349a69aa"));
+        assert_eq!(
+            back.extra_str("protected_at").as_deref(),
+            Some("2026-12-18T00:00:01Z")
+        );
+    }
+
+    #[test]
+    fn a_release_or_relaunch_during_a_ci_refresh_survives_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cook(&home);
+        let back = refresh_during(&home, |m| {
+            m.released_at = Some("2026-12-18T00:00:02Z".into());
+        });
+        assert_eq!(back.released_at.as_deref(), Some("2026-12-18T00:00:02Z"));
+        // A fix round's relaunch saved a new pane meanwhile.
+        let back = refresh_during(&home, |m| {
+            m.block =
+                Some(kitchn_core::BlockId::new("block:2").unwrap_or_else(|e| unreachable!("{e}")));
+        });
+        assert_eq!(
+            back.block.as_ref().map(kitchn_core::BlockId::as_str),
+            Some("block:2")
+        );
+        assert_eq!(back.extra_str("ci_state").as_deref(), Some("green"));
+    }
+
+    #[test]
+    fn the_heartbeats_ci_save_keeps_a_protection_and_records_a_told_failure() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let stale = cook(&home);
+        let red = from_github(&pr("OPEN", FAIL), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut told = Vec::new();
+        watch_with(
+            &home,
+            std::slice::from_ref(&stale),
+            true,
+            |m, _| {
+                home.update(&m.id, |m| {
+                    m.extra
+                        .insert("protected_at".into(), "2026-12-18T00:00:01Z".into());
+                })
+                .unwrap_or_else(|e| unreachable!("{e}"));
+                Some(red.clone())
+            },
+            |_, text| {
+                told.push(text.to_owned());
+                Ok(())
+            },
+        );
+        let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(told.len(), 1);
+        assert_eq!(back.extra_str("ci_state").as_deref(), Some("red"));
+        assert_eq!(back.extra_str("ci_told").as_deref(), Some("d4349a69aa"));
+        assert!(back.extra_str("protected_at").is_some());
+        // A failure the sous-chef did not get stays untold.
+        home.update(&stale.id, |m| {
+            m.extra.remove("ci_told");
+            m.extra.remove("ci_state");
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        watch_with(
+            &home,
+            std::slice::from_ref(&stale),
+            true,
+            |_, _| Some(red.clone()),
+            |_, _| Err(anyhow::anyhow!("no sous-chef")),
+        );
+        let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.extra_str("ci_state").as_deref(), Some("red"));
+        assert!(back.extra_str("ci_told").is_none());
+    }
+
+    #[test]
+    fn a_refresh_without_a_pr_or_an_answer_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let m = cook(&home);
+        assert!(refresh_with(&home, &m.id, |_, _| None).is_err());
+        let back = home.load(&m.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(back.extra_str("ci_state").is_none());
+        home.update(&m.id, |m| m.pr = None)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(refresh_with(&home, &m.id, |_, _| Some(green())).is_err());
     }
 
     #[test]

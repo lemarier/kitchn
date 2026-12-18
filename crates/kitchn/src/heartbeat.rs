@@ -15,6 +15,7 @@ use kitchn_core::{
 };
 
 use crate::activity::note;
+use crate::push::Upstream;
 use crate::tidy::last_message;
 use crate::util::{now_utc, utc_from_unix};
 
@@ -105,7 +106,6 @@ fn beat(
     let label = meta
         .issue
         .map_or_else(|| meta.id.to_string(), |i| format!("cook #{i}"));
-    let mut fresh = meta.clone();
     match decide(
         &heard,
         extra(meta, "status_requested_at"),
@@ -130,10 +130,10 @@ fn beat(
                 ActivityKind::Guard,
                 &format!("quiet {quiet} min: asked for a status"),
             );
-            fresh
-                .extra
-                .insert("status_requested_at".into(), now_utc().into());
-            home.save(&fresh)?;
+            home.update(&meta.id, |m| {
+                m.extra
+                    .insert("status_requested_at".into(), now_utc().into());
+            })?;
         }
         Step::Escalate => {
             let id = &meta.id;
@@ -147,10 +147,10 @@ fn beat(
                 "still quiet after a status request: sous-chef told",
             );
             let _ = crate::sous::tell(&meta.root, &text);
-            fresh
-                .extra
-                .insert("quiet_escalated_at".into(), now_utc().into());
-            home.save(&fresh)?;
+            home.update(&meta.id, |m| {
+                m.extra
+                    .insert("quiet_escalated_at".into(), now_utc().into());
+            })?;
         }
     }
     Ok(())
@@ -223,22 +223,23 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
             }
             continue;
         }
-        // Reread: something may have saved the task since `open` was read.
-        let Ok(mut fresh) = home.load(&meta.id) else {
-            continue;
-        };
-        fresh
-            .extra
-            .insert("pr_looked_head".into(), pushed.unwrap_or_default().into());
-        fresh
-            .extra
-            .insert("pr_looked_at".into(), now.clone().into());
-        if let Some(n) = found {
-            fresh.pr = Some(n);
-        }
-        match home.save(&fresh) {
-            Ok(()) => {
-                if let Some(n) = found {
+        // Only these fields, over the record as it is now.
+        let saved = home.update(&meta.id, |m| {
+            m.extra
+                .insert("pr_looked_head".into(), pushed.unwrap_or_default().into());
+            m.extra.insert("pr_looked_at".into(), now.clone().into());
+            // Not over one attached by hand during the lookup.
+            match found {
+                Some(n) if m.pr.is_none() => {
+                    m.pr = Some(n);
+                    Some(n)
+                }
+                _ => None,
+            }
+        });
+        match saved {
+            Ok((_, attached)) => {
+                if let Some(n) = attached {
                     note(
                         home,
                         meta,
@@ -265,16 +266,34 @@ fn idle_for(turn_at: &str, last_run_at: Option<&str>, now: &str) -> Option<i64> 
 }
 
 /// What the sous-chef is told about an idle cook.
-fn idle_message(meta: &TaskMeta, minutes: i64, said: &str, unpushed: Option<usize>) -> String {
+fn idle_message(
+    meta: &TaskMeta,
+    minutes: i64,
+    said: &str,
+    unpushed: Option<(usize, Upstream)>,
+    no_remote: bool,
+) -> String {
     let label = crate::ask::label(meta);
     let id = &meta.id;
     let said =
         crate::board_detail::clip(&said.split_whitespace().collect::<Vec<_>>().join(" "), 400);
     let work = match (unpushed, meta.pr) {
-        (Some(0), Some(pr)) => format!("Everything is pushed to PR #{pr}."),
-        (Some(0), None) => "Nothing to push, and no pull request.".to_owned(),
-        (Some(n), Some(pr)) => format!("{n} commits not on PR #{pr} yet."),
-        (Some(n), None) => format!("{n} commits not pushed, no pull request."),
+        (Some((n, Upstream::NoRemote)), _) => {
+            format!("No remote: {n} commits of its own on its branch.")
+        }
+        (Some((0, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => {
+            format!("Everything is pushed to PR #{pr}.")
+        }
+        (Some((0, Upstream::Pushed | Upstream::NeverPushed)), None) => {
+            "Nothing to push, and no pull request.".to_owned()
+        }
+        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => {
+            format!("{n} commits not on PR #{pr} yet.")
+        }
+        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), None) => {
+            format!("{n} commits not pushed, no pull request.")
+        }
+        (None, _) if no_remote => "No remote, and no base to count its commits against.".to_owned(),
         (None, _) => "Its branch could not be read.".to_owned(),
     };
     format!(
@@ -308,18 +327,19 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
         else {
             continue;
         };
-        let unpushed = crate::push::preview(meta, String::new()).map(|p| p.commits.len());
-        let text = idle_message(meta, minutes, &turn.message, unpushed);
+        let unpushed =
+            crate::push::preview(meta, String::new()).map(|p| (p.commits.len(), p.upstream));
+        let no_remote = unpushed.is_none() && crate::push::remote_absent(meta);
+        let text = idle_message(meta, minutes, &turn.message, unpushed, no_remote);
         if !confirm {
             println!("would tell the sous-chef: {text}");
             continue;
         }
         if crate::sous::tell(&meta.root, &text).is_ok() {
-            if let Ok(mut fresh) = home.load(&meta.id) {
-                fresh
-                    .extra
-                    .insert("idle_told".into(), turn.at.clone().into());
-                let _ = home.save(&fresh);
+            if let Err(e) = home.update(&meta.id, |m| {
+                m.extra.insert("idle_told".into(), turn.at.clone().into());
+            }) {
+                eprintln!("kitchn heartbeat: {}: {e}", meta.id);
             }
             crate::activity::note(
                 home,
@@ -420,15 +440,29 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         m.issue = Some(105);
         m.pr = Some(113);
-        let text = idle_message(&m, 7, "Should I push\n the fix?", Some(0));
+        let text = idle_message(
+            &m,
+            7,
+            "Should I push\n the fix?",
+            Some((0, Upstream::Pushed)),
+            false,
+        );
         assert!(
             text.contains("cook #105 (eu-i105) has been idle 7 min"),
             "{text}"
         );
         assert!(text.contains("\"Should I push the fix?\""));
         assert!(text.contains("Everything is pushed to PR #113."));
-        assert!(idle_message(&m, 7, "", Some(2)).contains("2 commits not on PR #113 yet."));
-        assert!(idle_message(&m, 7, "", None).contains("could not be read"));
+        assert!(
+            idle_message(&m, 7, "", Some((2, Upstream::Pushed)), false)
+                .contains("2 commits not on PR #113 yet.")
+        );
+        let none = idle_message(&m, 7, "", Some((3, Upstream::NoRemote)), false);
+        assert!(none.contains("No remote: 3 commits of its own"), "{none}");
+        assert!(!none.contains("could not be read"));
+        assert!(idle_message(&m, 7, "", None, false).contains("could not be read"));
+        let bare = idle_message(&m, 7, "", None, true);
+        assert!(bare.contains("No remote, and no base"), "{bare}");
     }
 
     #[test]

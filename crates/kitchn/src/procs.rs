@@ -203,6 +203,21 @@ pub fn of_task(meta: &TaskMeta) -> Result<Vec<Proc>> {
     Ok(owned(&m.procs, &m.cwds, wt))
 }
 
+/// The work `meta` has running now: what it launched but its agents and
+/// their helpers ([`work`]). An error when the processes cannot all be
+/// read: a partial read could miss the one that matters.
+pub fn work_of(meta: &TaskMeta) -> Result<Vec<Proc>> {
+    let Some(wt) = meta.worktree.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let m = read_machine()?;
+    if !m.complete {
+        bail!("lsof could not read every process");
+    }
+    let mine = owned(&m.procs, &m.cwds, wt);
+    Ok(work(&mine).into_iter().cloned().collect())
+}
+
 /// The tasks that own a worktree's processes: one per worktree, a cook ahead
 /// of the inspections that run in its worktree.
 fn owners(open: &[TaskMeta]) -> Vec<&TaskMeta> {
@@ -226,6 +241,14 @@ fn label(m: &TaskMeta) -> String {
         .map_or_else(|| m.id.to_string(), |i| format!("cook #{i}"))
 }
 
+/// A process as `kitchn procs --json` lists it.
+#[derive(Serialize)]
+struct Listed<'a> {
+    #[serde(flatten)]
+    proc: &'a Proc,
+    kind: ProcKind,
+}
+
 /// `kitchn procs [ID] [--json]`.
 pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
     let home = Home::from_env()?;
@@ -244,7 +267,19 @@ pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
         }
     }
     if json {
-        let v: BTreeMap<_, _> = all.iter().map(|(k, (_, p))| (k, p)).collect();
+        let v: BTreeMap<_, Vec<Listed<'_>>> = all
+            .iter()
+            .map(|(k, (_, mine))| {
+                let listed = mine
+                    .iter()
+                    .map(|p| Listed {
+                        proc: p,
+                        kind: kind_of(p, mine),
+                    })
+                    .collect();
+                (k, listed)
+            })
+            .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -254,7 +289,11 @@ pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
     for (task, (what, mine)) in &all {
         println!("{what} ({task})");
         for p in mine {
-            let tag = if p.is_agent() { "◆" } else { " " };
+            let tag = match kind_of(p, mine) {
+                ProcKind::Agent => "◆",
+                ProcKind::Helper => "·",
+                ProcKind::Work => " ",
+            };
             let cmd: String = p.command.chars().take(110).collect();
             println!(
                 "  {tag} {:>6} {:>8} {:>6.0}% {:>6}M  {cmd}",
@@ -312,13 +351,107 @@ fn lineage<'a>(p: &'a Proc, mine: &'a [Proc]) -> Vec<&'a Proc> {
 /// Programs the agents run for themselves, not as a command.
 const AGENT_TOOLS: &[&str] = &["caffeinate", "rg"];
 
-/// One of an agent's own helpers, by identity: a tool server (MCP) or one of
-/// its tools.
+/// The settings that mark the agent harness's own git watcher: a long-lived
+/// `git -c protocol.ext.allow=never -c core.alternateRefsCommand=…` it keeps
+/// on the checkout, and the `sh -c 'exec 3<&0; "$@" & …' sh git …` shells
+/// that run and stop it. An agent's commands set neither.
+const HARNESS_GIT_SAFE: &str = "protocol.ext.allow=never";
+const HARNESS_GIT_REFS: &str = "core.alternateRefsCommand=";
+
+/// Whether `p` is the agent harness's git watcher or one of its shells, by
+/// their arguments: they run git with both settings.
+fn is_harness_git(p: &Proc) -> bool {
+    let words = || p.command.split_whitespace();
+    words().any(|w| w == "git" || w.ends_with("/git"))
+        && words().any(|w| w == HARNESS_GIT_SAFE)
+        && words().any(|w| w.starts_with(HARNESS_GIT_REFS))
+}
+
+/// Runtimes and launchers whose program is the script or package they run
+/// (`node …/mcp-server.js`, `npx @modelcontextprotocol/server-git`).
+const RUNNERS: &[&str] = &[
+    "node", "npx", "npm", "pnpm", "yarn", "bun", "bunx", "deno", "python", "python3", "uv", "uvx",
+    "pipx",
+];
+
+/// The program a process runs, by name: its executable's, or for a runtime
+/// the script or package it runs (its first word that is not a flag or a
+/// launcher's `exec`/`dlx`/`run`/`x`). Never any other word of its arguments.
+fn program_names(p: &Proc) -> Vec<&str> {
+    let mut words = p.command.split_whitespace();
+    let exe = words.next().unwrap_or_default();
+    let exe = exe.rsplit('/').next().unwrap_or(exe);
+    let mut names = vec![exe];
+    if RUNNERS.contains(&exe)
+        && let Some(script) =
+            words.find(|w| !w.starts_with('-') && !matches!(*w, "exec" | "dlx" | "run" | "x"))
+    {
+        names.push(script.rsplit('/').next().unwrap_or(script));
+        // A scoped package names its scope before the slash.
+        if let Some(scope) = script.strip_prefix('@') {
+            names.push(scope.split('/').next().unwrap_or(scope));
+        }
+    }
+    names
+}
+
+/// Whether a program's name is a tool server's (MCP), such as
+/// `github-mcp-server`, `mcp-proxy` or `@modelcontextprotocol/…`.
+fn names_mcp(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "modelcontextprotocol" || name.split(['-', '_', '.']).any(|part| part == "mcp")
+}
+
+/// One of an agent's own helpers, decided by the program itself (its name,
+/// or the harness git watcher's settings), never by words in its
+/// arguments: `python train.py /data/mcp` is work. Only the agent's own
+/// children are read this way ([`kind_of`]), except the git watcher.
 fn is_agent_helper(p: &Proc) -> bool {
-    let command = p.command.to_ascii_lowercase();
     AGENT_TOOLS.contains(&p.program())
-        || command.contains("mcp")
-        || command.contains("modelcontextprotocol")
+        || is_harness_git(p)
+        || program_names(p).into_iter().any(names_mcp)
+}
+
+/// What one of a task's processes is. `kitchn procs`, the watchdog and
+/// tidy all go by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcKind {
+    /// An agent kitchn launched, or what runs it (the pane's shell).
+    Agent,
+    /// An agent's own helper or what runs under one: a tool server, a tool,
+    /// the harness's git watcher.
+    Helper,
+    /// Work the task started: a command, or what it left running.
+    Work,
+}
+
+/// What `p` is among `mine`, the processes of its task.
+pub fn kind_of(p: &Proc, mine: &[Proc]) -> ProcKind {
+    let runs_an_agent = mine
+        .iter()
+        .filter(|a| a.is_agent())
+        .any(|a| lineage(a, mine).iter().any(|q| q.pid == p.pid));
+    if runs_an_agent {
+        return ProcKind::Agent;
+    }
+    // The harness's git watcher can outlive its shell; other helpers are
+    // known by being the agent's own children (below).
+    if is_harness_git(p) {
+        return ProcKind::Helper;
+    }
+    match origin(p, mine) {
+        Origin::AgentHelper => ProcKind::Helper,
+        Origin::Command(_) | Origin::NoAgent => ProcKind::Work,
+    }
+}
+
+/// The task's work among `mine`: every process but its agents and their
+/// helpers.
+pub fn work(mine: &[Proc]) -> Vec<&Proc> {
+    mine.iter()
+        .filter(|p| kind_of(p, mine) == ProcKind::Work)
+        .collect()
 }
 
 /// How a process came to run, as its lineage shows.
@@ -348,22 +481,9 @@ fn origin<'a>(p: &'a Proc, mine: &'a [Proc]) -> Origin<'a> {
 /// shell, nor an agent's helper; and only the top one of each such tree (a
 /// hung `cargo test`, not also its test binary).
 fn long_running(mine: &[Proc], limit: u64) -> Vec<&Proc> {
-    let above_agents: BTreeSet<u32> = mine
-        .iter()
-        .filter(|p| p.is_agent())
-        .flat_map(|a| lineage(a, mine).into_iter().map(|q| q.pid))
-        .collect();
-    let long: BTreeSet<u32> = mine
-        .iter()
-        .filter(|p| {
-            p.secs > limit
-                && !above_agents.contains(&p.pid)
-                && !is_shell(p)
-                && match origin(p, mine) {
-                    Origin::Command(_) | Origin::NoAgent => true,
-                    Origin::AgentHelper => false,
-                }
-        })
+    let long: BTreeSet<u32> = work(mine)
+        .into_iter()
+        .filter(|p| p.secs > limit && !is_shell(p))
         .map(|p| p.pid)
         .collect();
     mine.iter()
@@ -602,12 +722,12 @@ fn sweep(
             }
         }
         if keep != alerted {
-            // Saved over the record as it is now, not as it was read.
-            let mut current = home.load(&m.id)?;
-            current
-                .extra
-                .insert("alerted_procs".into(), serde_json::json!(keep));
-            home.save(&current)?;
+            // Only the alert keys, over the record as it is now.
+            home.update(&m.id, |current| {
+                current
+                    .extra
+                    .insert("alerted_procs".into(), serde_json::json!(keep));
+            })?;
         }
     }
     Ok(())
@@ -774,7 +894,7 @@ mod tests {
         let mut procs = vec![
             proc(100, 1, 7_200, "-zsh"),
             proc(200, 100, 7_100, "claude --resume"),
-            proc(250, 200, 7_100, "node /opt/mcp/server.js"),
+            proc(250, 200, 7_100, "node /opt/tools/mcp-server.js"),
         ];
         procs.extend_from_slice(more);
         Machine {
@@ -878,6 +998,37 @@ mod tests {
             complete: true,
         };
         assert!(sweep_once(&home, "t1", &later, true).is_empty());
+    }
+
+    #[test]
+    fn the_watchdogs_alert_save_keeps_a_protection_made_meanwhile() {
+        let (_t, home, m) = setup(&[start(2_401, "cargo test")]);
+        let mut sent = 0;
+        sweep(
+            &home,
+            &[&m],
+            &machine(&hung_test()),
+            LIMIT,
+            true,
+            &mut |t, _| {
+                // Protected while the alert went out.
+                home.update(&t.id, |r| {
+                    r.extra
+                        .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+                })?;
+                sent += 1;
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home.load(&m.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(sent, 1);
+        assert!(back.extra_str("protected_at").is_some());
+        assert!(
+            back.extra
+                .get("alerted_procs")
+                .is_some_and(|v| v.as_array().is_some_and(|a| a.len() == 1))
+        );
     }
 
     #[test]
@@ -1025,6 +1176,84 @@ mod tests {
             "{text}"
         );
         assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    /// The harness's git watcher and the shell that runs it, as `ps` shows
+    /// them.
+    const HARNESS_GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f -c submodule.recurse=false -c gc.auto=0";
+    const HARNESS_SH: &str = "/bin/sh -c exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /usr/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref; }; f -c gc.auto=0";
+
+    #[test]
+    fn the_harness_git_watcher_is_an_agent_helper_wherever_it_runs() {
+        let (_t, home, _) = setup(&[]);
+        // Under the agent, and left over without one: never task work.
+        let m = machine(&[
+            proc(259, 200, 7_000, HARNESS_SH),
+            proc(260, 259, 7_000, HARNESS_GIT),
+            proc(262, 259, 7_000, HARNESS_SH),
+            proc(261, 1, 7_000, HARNESS_GIT),
+        ]);
+        let mut cwds = m.cwds.clone();
+        cwds.insert(261, PathBuf::from(WT));
+        let mine = owned(&m.procs, &cwds, Path::new(WT));
+        let kinds: Vec<(u32, ProcKind)> = mine.iter().map(|p| (p.pid, kind_of(p, &mine))).collect();
+        assert_eq!(
+            kinds,
+            [
+                (100, ProcKind::Agent),
+                (200, ProcKind::Agent),
+                (250, ProcKind::Helper),
+                (259, ProcKind::Helper),
+                (260, ProcKind::Helper),
+                (262, ProcKind::Helper),
+                (261, ProcKind::Helper),
+            ]
+        );
+        assert!(work(&mine).is_empty());
+        let m = Machine { cwds, ..m };
+        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    #[test]
+    fn a_command_that_only_mentions_mcp_is_work() {
+        let m = machine(&[
+            proc(300, 200, 9_000, "python train.py /data/mcp"),
+            proc(301, 200, 9_000, "/w/t1/post.py --to mcp"),
+            // A tool server left without its agent is not the agent's.
+            proc(302, 1, 9_000, "node /opt/tools/mcp-server.js"),
+            // Its own: by the package the launcher runs.
+            proc(303, 200, 9_000, "npx -y @modelcontextprotocol/server-git"),
+        ]);
+        let mut cwds = m.cwds.clone();
+        cwds.insert(302, PathBuf::from(WT));
+        let mine = owned(&m.procs, &cwds, Path::new(WT));
+        let pids: Vec<u32> = work(&mine).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [300, 301, 302]);
+        assert!(names_mcp("github-mcp-server") && names_mcp("mcp"));
+        assert!(!names_mcp("train.py") && !names_mcp("mcpx"));
+    }
+
+    #[test]
+    fn a_git_the_agent_runs_and_a_long_background_child_are_work() {
+        let fetch = proc(300, 200, 9_000, "git fetch origin");
+        let alias = proc(
+            301,
+            200,
+            9_000,
+            "git -c core.alternateRefsCommand=true fetch",
+        );
+        let script = proc(302, 200, 25_200, "/bin/bash ./long-backfill.sh");
+        let m = machine(&[fetch, alias, script]);
+        let mine = owned(&m.procs, &m.cwds, Path::new(WT));
+        let pids: Vec<u32> = work(&mine).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [300, 301, 302]);
+        let named = proc(
+            1,
+            0,
+            1,
+            "/usr/bin/gitx -c protocol.ext.allow=never -c core.alternateRefsCommand=x",
+        );
+        assert!(!is_harness_git(&named), "it runs git");
     }
 
     #[test]

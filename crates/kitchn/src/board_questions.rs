@@ -1040,10 +1040,10 @@ fn push_lines(p: &crate::push::PushPreview, width: usize, most: usize) -> Vec<Li
             "{} commit{} {}",
             p.commits.len(),
             if p.commits.len() == 1 { "" } else { "s" },
-            if p.against == "origin/HEAD" {
-                "on a branch never pushed"
-            } else {
-                "GitHub does not have yet"
+            match p.upstream {
+                crate::push::Upstream::Pushed => "GitHub does not have yet",
+                crate::push::Upstream::NeverPushed => "on a branch never pushed",
+                crate::push::Upstream::NoRemote => "with no remote to push to",
             }
         ))
         .dim(),
@@ -1346,6 +1346,7 @@ mod tests {
             who: "cook #100".into(),
             branch: "david/board".into(),
             against: "origin/david/board".into(),
+            upstream: crate::push::Upstream::Pushed,
             pr: Some(115),
             commits: vec![("51e6a3b5".into(), "fix: the close heading".into())],
             files: vec![("design/a.html".into(), 3, 1), ("notes.md".into(), 1, 0)],

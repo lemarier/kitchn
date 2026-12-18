@@ -19,7 +19,22 @@ const PROTECTED_AT: &str = "protected_at";
 #[derive(Debug)]
 #[must_use = "the lock is released when this is dropped"]
 pub struct HouseLock {
+    /// The locked file.
     _file: fs::File,
+    /// The home it locks.
+    root: PathBuf,
+}
+
+thread_local! {
+    /// The homes whose lock this thread holds: one guard each, so taking it
+    /// again is refused ([`Error::LockHeld`]) instead of waiting on itself.
+    static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for HouseLock {
+    fn drop(&mut self) {
+        HELD.with_borrow_mut(|held| held.retain(|r| *r != self.root));
+    }
 }
 
 impl Home {
@@ -165,15 +180,59 @@ impl Home {
         self.save(&meta)
     }
 
+    /// Changes one task's record: takes the house lock, reloads the record,
+    /// applies `change` and saves it. A writer that did slow work since it
+    /// read the record changes only the fields it owns this way, so a
+    /// protection, release or pane saved meanwhile stays. Returns the saved
+    /// record and what `change` returned.
+    ///
+    /// Not for a caller that holds the lock already ([`Error::LockHeld`]):
+    /// [`Home::update_held`].
+    ///
+    /// # Errors
+    /// When the lock cannot be taken or the record cannot be read or written.
+    pub fn update<T>(
+        &self,
+        id: &TaskId,
+        change: impl FnOnce(&mut TaskMeta) -> T,
+    ) -> Result<(TaskMeta, T)> {
+        let held = self.lock()?;
+        self.update_held(&held, id, change)
+    }
+
+    /// [`Home::update`] for a caller that already holds the house lock.
+    ///
+    /// # Errors
+    /// When the record cannot be read or written.
+    pub fn update_held<T>(
+        &self,
+        _held: &HouseLock,
+        id: &TaskId,
+        change: impl FnOnce(&mut TaskMeta) -> T,
+    ) -> Result<(TaskMeta, T)> {
+        let mut meta = self.load(id)?;
+        let out = change(&mut meta);
+        self.save(&meta)?;
+        Ok((meta, out))
+    }
+
     /// Takes kitchn's house-wide lock, waiting for it. `dishwash --confirm`
     /// holds it for its whole pass; every command that launches a worker or
     /// changes protection holds it around its record save, so no record
     /// changes under a dishwash. The operating system releases it when the
-    /// guard is dropped or the process ends.
+    /// guard is dropped or the process ends. One guard at a time: a thread
+    /// that holds it already is refused, so no step nests a lock it would
+    /// lose when an inner guard drops.
     ///
     /// # Errors
-    /// When the lock file cannot be created or locked.
+    /// [`Error::LockHeld`] when this thread holds it already; otherwise when
+    /// the lock file cannot be created or locked.
     pub fn lock(&self) -> Result<HouseLock> {
+        if HELD.with_borrow(|held| held.contains(&self.root)) {
+            return Err(Error::LockHeld {
+                path: self.root.join("house.lock"),
+            });
+        }
         fs::create_dir_all(&self.root).map_err(|source| Error::Write {
             path: self.root.clone(),
             source,
@@ -190,7 +249,11 @@ impl Home {
             })?;
         file.lock()
             .map_err(|source| Error::Write { path, source })?;
-        Ok(HouseLock { _file: file })
+        HELD.with_borrow_mut(|held| held.push(self.root.clone()));
+        Ok(HouseLock {
+            _file: file,
+            root: self.root.clone(),
+        })
     }
 
     /// Every task that has not been released. Unreadable records are skipped
@@ -215,7 +278,7 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::{Agent, Role};
+    use crate::task::{Agent, BlockId, Role};
 
     fn meta(id: &str) -> TaskMeta {
         TaskMeta {
@@ -341,6 +404,101 @@ mod tests {
             home.save_launched(&meta("r-i2")),
             Err(Error::Record { .. })
         ));
+    }
+
+    #[test]
+    fn update_changes_only_its_fields_over_the_record_as_saved_now() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let stale = meta("r-i1");
+        home.save(&stale).unwrap_or_else(|e| unreachable!("{e}"));
+        // Protected and given a pane after `stale` was read.
+        let mut now = stale.clone();
+        now.extra
+            .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        now.block = Some(BlockId::new("block:9").unwrap_or_else(|e| unreachable!("{e}")));
+        home.save(&now).unwrap_or_else(|e| unreachable!("{e}"));
+        let (saved, out) = home
+            .update(&stale.id, |m| {
+                m.extra.insert("ci_state".into(), "green".into());
+                7
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, 7);
+        let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+        for m in [&saved, &back] {
+            assert_eq!(m.extra_str("ci_state").as_deref(), Some("green"));
+            assert!(m.extra_str("protected_at").is_some());
+            assert_eq!(m.block.as_ref().map(BlockId::as_str), Some("block:9"));
+        }
+    }
+
+    #[test]
+    fn update_refuses_a_missing_record_and_creates_none() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(home.update(&id, |_| ()), Err(Error::NoTask(_))));
+        assert!(!home.task_dir(&id).exists());
+    }
+
+    #[test]
+    fn update_waits_for_the_house_lock_and_held_updates_under_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        home.save(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let id = meta("r-i1").id;
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let waiting = {
+            let (home, id) = (home.clone(), id.clone());
+            std::thread::spawn(move || {
+                home.update(&id, |m| m.subject = Some(m.id.clone()))
+                    .map(|(m, ())| m.subject.is_some())
+            })
+        };
+        home.update_held(&held, &id, |m| m.issue = Some(9))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !waiting.is_finished(),
+            "update waits while the lock is held"
+        );
+        drop(held);
+        let done = waiting.join().unwrap_or_else(|_| unreachable!());
+        assert!(matches!(done, Ok(true)));
+        let back = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((back.issue, back.subject.is_some()), (Some(9), true));
+    }
+
+    #[test]
+    fn a_second_lock_on_the_same_thread_is_refused_and_the_first_still_holds() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        home.save(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let id = meta("r-i1").id;
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(home.lock(), Err(Error::LockHeld { .. })));
+        assert!(matches!(
+            home.update(&id, |m| m.issue = Some(3)),
+            Err(Error::LockHeld { .. })
+        ));
+        home.update_held(&held, &id, |m| m.issue = Some(4))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let probe = fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path().join("house.lock"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            probe.try_lock().is_err(),
+            "the refusal kept the first guard"
+        );
+        drop(held);
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
+        assert!(home.lock().is_ok(), "taken again once dropped");
+        assert_eq!(home.load(&id).ok().and_then(|m| m.issue), Some(4));
     }
 
     #[test]

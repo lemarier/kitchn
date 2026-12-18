@@ -365,10 +365,14 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                 } else {
                     String::new()
                 };
-                let state = state_of(home, &m, rex).unwrap_or_else(|e| {
+                let read = state_of(home, &m, rex);
+                if let Err(e) = &read {
                     snap.errors.push(format!("{}: {e}", m.id));
-                    TaskState::Failed
-                });
+                }
+                // A read error shows in the errors; the state shown is the
+                // one the watcher settled, failed when it settled none.
+                let state =
+                    crate::status::steady_state(home, &m, read).unwrap_or(TaskState::Failed);
                 let mut step = None;
                 let (stage_label, stage_color) = if m.role == Role::Cook {
                     let round = m

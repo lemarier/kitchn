@@ -22,6 +22,52 @@ pub struct InspectArgs<'a> {
     pub model: Option<String>,
 }
 
+/// Inspections a cook may start itself in one round: its brief allows two.
+const SELF_INSPECTIONS: usize = 2;
+
+/// Why a cook may not inspect itself now, if it may not: after
+/// `kitchn fix --again`, or once it started [`SELF_INSPECTIONS`] this round.
+/// The sous-chef starts the next one; anyone but the cook is never refused.
+fn self_inspection_refused(home: &Home, subject: &TaskMeta, requester: &str) -> Option<String> {
+    if subject.role != Role::Cook || requester != subject.id.as_str() {
+        return None;
+    }
+    let id = &subject.id;
+    if crate::fix::inspects_by_hand(subject) {
+        return Some(format!(
+            "{id} is past its round limit (kitchn fix --again): the sous-chef starts its inspections. Write your report and stop."
+        ));
+    }
+    let since = subject
+        .extra_str(crate::fix::ROUND_STARTED_AT)
+        .or_else(|| subject.created_at.clone())
+        .and_then(|at| crate::util::unix_from_utc(&at));
+    let all = match crate::tidy::inspections_of(home, id) {
+        Ok(all) => all,
+        Err(e) => {
+            return Some(format!(
+                "{id}'s inspections cannot all be read ({e:#}): the sous-chef starts the next one"
+            ));
+        }
+    };
+    let this_round = all
+        .iter()
+        .filter(|i| i.extra_str("requested_by").as_deref() == Some(id.as_str()))
+        .filter(|i| {
+            let at = i.created_at.as_deref().and_then(crate::util::unix_from_utc);
+            match (since, at) {
+                (Some(since), Some(at)) => at >= since,
+                _ => true,
+            }
+        })
+        .count();
+    (this_round >= SELF_INSPECTIONS).then(|| {
+        format!(
+            "{id} already ran {this_round} inspections this round: the sous-chef starts the next one. List what is still open in your report and stop."
+        )
+    })
+}
+
 /// The first free `<subject>-inspect-<n>` (at most 999 inspections).
 fn next_id(home: &Home, subject: &TaskId) -> Result<TaskId> {
     for n in 1..=999 {
@@ -69,20 +115,61 @@ fn inspectable(subject: &TaskMeta, artifact_path: &Path) -> Result<String> {
     Ok(artifact)
 }
 
-/// Saves the inspection's first record under the house lock, which
-/// `dishwash --confirm` holds for its whole pass: once saved, dishwash sees
-/// the inspection uses the worktree; if dishwash removed it first, this
-/// refuses.
-fn save_in_worktree(home: &Home, meta: &TaskMeta, wt: &Path, subject_id: &TaskId) -> Result<()> {
+/// The commit an inspection of a cook reviews: its branch's current head
+/// (full SHA), and the commit its report names when that is another one.
+/// A report written before the newer commits must not send the inspector
+/// back to findings those commits fixed.
+fn cook_heads(wt: &Path, branch: Option<&str>, report: &str) -> Result<(String, String)> {
+    let rev = branch.map_or_else(|| "HEAD".to_owned(), |b| format!("refs/heads/{b}"));
+    let head = crate::repo::run(
+        "git",
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+        Some(wt),
+    )
+    .with_context(|| format!("reading the head of {rev} in {}", wt.display()))?
+    .trim()
+    .to_owned();
+    if head.len() != 40 {
+        bail!("{rev} in {} has no commit to inspect", wt.display());
+    }
+    let named = crate::tidy::report_head(report)
+        .filter(|h| !(h.len() >= 7 && head.starts_with(h)))
+        .unwrap_or_default();
+    Ok((head, named.to_owned()))
+}
+
+/// Picks the inspection's id and saves its first record (`make` builds it
+/// for the id) in one step under the house lock, which `dishwash --confirm`
+/// holds for its whole pass: once saved, dishwash sees the inspection uses
+/// the worktree; if dishwash removed it first, this refuses. The round limit
+/// of a cook inspecting itself is checked in the same step, so two
+/// inspections started at once cannot both take the last one, nor one id.
+fn reserve(
+    home: &Home,
+    wt: &Path,
+    subject_id: &TaskId,
+    requester: &str,
+    make: impl FnOnce(TaskId) -> TaskMeta,
+) -> Result<TaskMeta> {
     let _lock = home.lock()?;
     if !wt.is_dir() {
         bail!("its worktree is gone: {}", wt.display());
     }
-    if !home.load(subject_id)?.is_open() {
+    let subject = home.load(subject_id)?;
+    if !subject.is_open() {
         bail!("{subject_id} was released");
     }
-    home.save(meta)?;
-    Ok(())
+    if let Some(why) = self_inspection_refused(home, &subject, requester) {
+        bail!(why);
+    }
+    let meta = make(next_id(home, subject_id)?);
+    home.save(&meta)?;
+    Ok(meta)
 }
 
 /// The error for an inspection whose pane did not open. When Rex did not
@@ -102,6 +189,37 @@ fn not_opened(home: &Home, meta: &mut TaskMeta, e: anyhow::Error) -> anyhow::Err
     }
 }
 
+/// The inspection's brief for `subject`, its result `artifact` and its
+/// checkout `wt`.
+fn render_brief(home: &Home, subject: &TaskMeta, wt: &Path, artifact: String) -> Result<String> {
+    let (head, report_head) = if subject.role == Role::Cook {
+        cook_heads(wt, subject.branch.as_deref(), &artifact)?
+    } else {
+        (subject.extra_str("head").unwrap_or_default(), String::new())
+    };
+    let standards_dir = install_standards(home.root())?;
+    let brief = Briefs::new()?.render(
+        "inspect.md",
+        &InspectBrief {
+            subject: subject.id.to_string(),
+            subject_role: subject.role.to_string(),
+            subject_agent: subject.agent.to_string(),
+            worktree: wt.display().to_string(),
+            base: subject.extra_str("base").unwrap_or_default(),
+            head,
+            report_head,
+            role_card: role_card(Card::Inspector),
+            standards_dir: standards_dir.display().to_string(),
+            standards: standards_for(Reader::Reviewer, wt)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            artifact,
+        },
+    )?;
+    Ok(brief)
+}
+
 /// `kitchn inspect`.
 pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
@@ -111,6 +229,10 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     crate::account::use_root(&home, &subject.root)?;
     let artifact_path = output_path(&home, &subject);
     let artifact = inspectable(&subject, &artifact_path)?;
+    let requester = std::env::var("KR_TASK").unwrap_or_default();
+    if let Some(why) = self_inspection_refused(&home, &subject, &requester) {
+        bail!(why);
+    }
     let (station_agent, station_model) =
         crate::launch::station(&home, &subject.root, kitchn_core::Post::Inspector)?;
     let agent = args
@@ -126,37 +248,12 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         bail!("its worktree is gone: {}", wt.display());
     }
 
-    let id = next_id(&home, &subject_id)?;
-    let tdir = home.task_dir(&id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
-    let standards_dir = install_standards(home.root())?;
-    let brief = Briefs::new()?.render(
-        "inspect.md",
-        &InspectBrief {
-            subject: subject_id.to_string(),
-            subject_role: subject.role.to_string(),
-            subject_agent: subject.agent.to_string(),
-            worktree: wt.display().to_string(),
-            base: subject.extra_str("base").unwrap_or_default(),
-            head: subject.extra_str("head").unwrap_or_default(),
-            role_card: role_card(Card::Inspector),
-            standards_dir: standards_dir.display().to_string(),
-            standards: standards_for(Reader::Reviewer, &wt)
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            artifact,
-        },
-    )?;
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
-
+    // Before anything is written: a branch with no head refuses here.
+    let brief = render_brief(&home, &subject, &wt, artifact)?;
     let mut extra = BTreeMap::new();
-    extra.insert(
-        "requested_by".into(),
-        std::env::var("KR_TASK").unwrap_or_default().into(),
-    );
-    let mut meta = TaskMeta {
-        id: id.clone(),
+    extra.insert("requested_by".into(), requester.clone().into());
+    let make = |id: TaskId| TaskMeta {
+        id,
         role: Role::Inspector,
         repo: subject.repo.clone(),
         root: subject.root.clone(),
@@ -177,7 +274,18 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     // here leaves none.
     let place = place_for(&rex, &subject)?;
     crate::launch::agent_bin(agent)?;
-    save_in_worktree(&home, &meta, &wt, &subject_id)?;
+    let mut meta = reserve(&home, &wt, &subject_id, &requester, make)?;
+    let id = meta.id.clone();
+    let tdir = home.task_dir(&id);
+    // Reserved but not started: a brief that cannot be written marks it
+    // failed, so it never reads starting.
+    if let Err(e) = fs::write(tdir.join("brief.md"), &brief) {
+        return Err(not_opened(
+            &home,
+            &mut meta,
+            anyhow::Error::from(e).context("writing the brief"),
+        ));
+    }
 
     let out = output_path(&home, &meta);
     let opened = Headless {
@@ -262,6 +370,144 @@ mod tests {
         assert!(format!("{e:#}").contains("check session app"));
         let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(!saved.launch_failed() && saved.is_open());
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        crate::repo::run(
+            "git",
+            &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat(),
+            Some(dir),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"))
+        .trim()
+        .to_owned()
+    }
+
+    #[test]
+    fn a_cook_is_inspected_at_its_branch_head_over_a_stale_report() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let wt = tmp.path();
+        git(wt, &["init", "-q", "-b", "feat"]);
+        git(wt, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let reported = git(wt, &["rev-parse", "HEAD"]);
+        git(
+            wt,
+            &["commit", "-q", "--allow-empty", "-m", "fix the findings"],
+        );
+        let head = git(wt, &["rev-parse", "HEAD"]);
+        let report = format!("Outcome: done\nHead: {}\n", &reported[..8]);
+        let (h, named) =
+            cook_heads(wt, Some("feat"), &report).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (h.as_str(), named.as_str()),
+            (head.as_str(), &reported[..8])
+        );
+        // A report naming the head, or none, names nothing extra.
+        let current = format!("Head: {head}\n");
+        let (_, named) =
+            cook_heads(wt, Some("feat"), &current).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(named, "");
+        let (h, named) = cook_heads(wt, None, "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((h.as_str(), named.as_str()), (head.as_str(), ""));
+        // A branch that is not there is refused, not inspected at HEAD.
+        assert!(cook_heads(wt, Some("gone"), &report).is_err());
+    }
+
+    /// A cook `r-c1`, and `n` inspections it started itself at `at`.
+    fn cook_with_inspections(home: &Home, n: usize, at: &str) -> TaskMeta {
+        let mut cook = commis(home, "r-c1");
+        cook.role = Role::Cook;
+        cook.created_at = Some("2026-12-18T00:00:00Z".into());
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        for k in 1..=n {
+            let mut insp = commis(home, &format!("r-c1-inspect-{k}"));
+            insp.role = Role::Inspector;
+            insp.created_at = Some(at.into());
+            insp.extra.insert("requested_by".into(), "r-c1".into());
+            home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        cook
+    }
+
+    #[test]
+    fn a_cook_inspects_itself_twice_a_round_then_the_sous_chef_does() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cook = cook_with_inspections(&home, 1, "2026-12-18T01:00:00Z");
+        assert_eq!(self_inspection_refused(&home, &cook, "r-c1"), None);
+        let cook = cook_with_inspections(&home, 2, "2026-12-18T01:00:00Z");
+        let why = self_inspection_refused(&home, &cook, "r-c1").unwrap_or_default();
+        assert!(
+            why.contains("already ran 2 inspections this round"),
+            "{why}"
+        );
+        // The sous-chef (or the owner) is never refused.
+        assert_eq!(self_inspection_refused(&home, &cook, "r-sous"), None);
+        assert_eq!(self_inspection_refused(&home, &cook, ""), None);
+        // A new fix round starts the count again.
+        let mut next = cook;
+        next.extra.insert(
+            crate::fix::ROUND_STARTED_AT.into(),
+            "2026-12-18T02:00:00Z".into(),
+        );
+        assert_eq!(self_inspection_refused(&home, &next, "r-c1"), None);
+    }
+
+    #[test]
+    fn the_round_limit_and_the_id_are_taken_in_one_locked_step() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cook = cook_with_inspections(&home, 1, "2026-12-18T01:00:00Z");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        let make = |id: TaskId| {
+            let mut m = commis(&home, "scratch");
+            m.id = id;
+            m.role = Role::Inspector;
+            m.created_at = Some("2026-12-18T01:30:00Z".into());
+            m.extra.insert("requested_by".into(), "r-c1".into());
+            m
+        };
+        let second =
+            reserve(&home, &wt, &cook.id, "r-c1", make).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(second.id.as_str(), "r-c1-inspect-2");
+        assert!(home.load(&second.id).is_ok());
+        // The second took the round's last slot: a third is refused, and
+        // nothing is saved for it.
+        let err = reserve(&home, &wt, &cook.id, "r-c1", make)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("already ran 2"), "{err}");
+        assert!(
+            !home
+                .task_dir(&TaskId::new("r-c1-inspect-3").unwrap_or_else(|e| unreachable!("{e}")))
+                .exists()
+        );
+        // The sous-chef's takes the next id.
+        let third =
+            reserve(&home, &wt, &cook.id, "r-sous", make).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(third.id.as_str(), "r-c1-inspect-3");
+    }
+
+    #[test]
+    fn after_fix_again_no_inspection_starts_by_itself() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut cook = cook_with_inspections(&home, 0, "2026-12-18T01:00:00Z");
+        cook.extra.insert(
+            crate::fix::INSPECT_BY_HAND.into(),
+            serde_json::Value::Bool(true),
+        );
+        let why = self_inspection_refused(&home, &cook, "r-c1").unwrap_or_default();
+        assert!(why.contains("past its round limit"), "{why}");
+        assert_eq!(self_inspection_refused(&home, &cook, "r-sous"), None);
+        // Not a cook: its own inspections are never limited.
+        let commis = commis(&home, "app-research-z");
+        assert_eq!(
+            self_inspection_refused(&home, &commis, "app-research-z"),
+            None
+        );
     }
 
     #[test]

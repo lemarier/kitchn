@@ -190,6 +190,15 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Hold a cook's finished inspections for the sous-chef instead of
+    /// typing them into its tab; --off delivers the ones waiting.
+    Hold {
+        /// Lift the hold and deliver what waits.
+        #[arg(long)]
+        off: bool,
+        /// The cook.
+        task: String,
+    },
     /// Keep tasks' worktrees from dishwash and clean until you decide on them
     /// (new cooks start protected).
     Protect {
@@ -445,6 +454,11 @@ enum Command {
         /// Print JSON: each record with its state and output path.
         #[arg(long)]
         json: bool,
+        /// Keep each state and what decided it, and note its changes in the
+        /// task's feed; a done task reads failed only on a second look (the
+        /// watcher's mode). Only with --json.
+        #[arg(long, requires = "json")]
+        record: bool,
         /// Only these tasks.
         ids: Vec<String>,
     },
@@ -564,7 +578,7 @@ enum SousAction {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Status { json, ids } => status::run(json, &ids),
+        Command::Status { json, record, ids } => status::run(json, record, &ids),
         Command::Board { project } => board::run(project),
         Command::Hook { phase } => {
             hook::run_hook(&phase);
@@ -633,6 +647,7 @@ fn run(cli: Cli) -> Result<()> {
             text,
         } => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(&by, relayed)?),
         Command::Protect { off, ids } => ops::protect(off, &ids),
+        Command::Hold { off, task } => ops::hold(off, &task),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
         Command::Inspect {
@@ -827,5 +842,17 @@ fn main() -> ExitCode {
             eprintln!("kitchn: {e:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_records_only_with_json() {
+        assert!(Cli::try_parse_from(["kitchn", "status", "--record"]).is_err());
+        assert!(Cli::try_parse_from(["kitchn", "status", "--json", "--record"]).is_ok());
+        assert!(Cli::try_parse_from(["kitchn", "status"]).is_ok());
     }
 }

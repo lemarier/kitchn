@@ -138,8 +138,12 @@ pub struct InspectBrief {
     pub worktree: String,
     /// A cook's base, for its diff.
     pub base: String,
-    /// A review's head commit.
+    /// The commit to inspect: a review's head, or a cook branch's current
+    /// head (full SHA).
     pub head: String,
+    /// The commit a cook's report names when it is not `head`; empty
+    /// otherwise.
+    pub report_head: String,
     /// The inspector role card.
     pub role_card: String,
     /// Where the standards are.
@@ -253,6 +257,9 @@ pub struct FixBrief {
     pub threads: String,
     /// The owner's note, or empty.
     pub note: String,
+    /// Past the round limit (`kitchn fix --again`): the sous-chef starts
+    /// the inspection, not the fixing agent.
+    pub inspect_by_hand: bool,
 }
 
 /// What an issue-drafting tab's brief says.
@@ -434,6 +441,7 @@ mod tests {
             worktree: "/w".into(),
             base: "origin/main".into(),
             head: "abc".into(),
+            report_head: String::new(),
             role_card: "# Inspector".into(),
             standards_dir: "/s".into(),
             standards: vec!["review.md".into()],
@@ -448,8 +456,19 @@ mod tests {
             .render("inspect.md", &inspect("cook"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
-            cook.contains("git diff origin/main..HEAD")
+            cook.contains("git diff origin/main..abc")
+                && cook.contains("the branch's head, abc")
+                && !cook.contains("The report names")
                 && cook.ends_with("Outcome: draft {{ x }}\n")
+        );
+        let mut stale = inspect("cook");
+        stale.report_head = "0ld".into();
+        let stale = b
+            .render("inspect.md", &stale)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            stale.contains("The report names 0ld, not the branch's head: inspect abc"),
+            "{stale}"
         );
         let plan = b
             .render("inspect.md", &inspect("gardener"))
@@ -653,6 +672,7 @@ mod tests {
             pr: None,
             threads: String::new(),
             note: note.into(),
+            inspect_by_hand: false,
         }
     }
 
@@ -678,6 +698,20 @@ mod tests {
             assert!(text.contains(want), "missing {want:?}");
         }
         assert!(!text.contains("From the owner") && !text.contains("previous report"));
+        assert!(!text.contains("Do not start an inspection"));
+    }
+
+    #[test]
+    fn a_fix_round_past_the_limit_leaves_the_inspection_to_the_sous_chef() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut brief = fix(vec![], "Try again");
+        brief.inspect_by_hand = true;
+        let text = b
+            .render("fix.md", &brief)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("Do not start an inspection"), "{text}");
+        assert!(!text.contains("/bin/kitchn inspect r-i7"));
+        assert!(text.contains("Head: <40-hex sha of your last commit>"));
     }
 
     #[test]

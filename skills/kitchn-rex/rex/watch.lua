@@ -30,8 +30,11 @@ local known = {}  -- task id -> last state seen
 local blocks = {} -- block id -> task id
 
 local function status(ids)
-  -- kitchn status gives the same JSON as kr's, several times faster.
-  local argv = { installed(KITCHN) and KITCHN or KR, "status", "--json" }
+  -- kitchn status gives the same JSON as kr's, several times faster. With
+  -- --record it keeps each state and its cause, notes changes in the task's
+  -- feed, and reads a done task failed only on a second look.
+  local argv = installed(KITCHN) and { KITCHN, "status", "--json", "--record" }
+    or { KR, "status", "--json" }
   for _, id in ipairs(ids or {}) do argv[#argv + 1] = id end
   local r = rex.exec(argv, { env = ENV, timeout = 30 })
   if not r or not r.ok then
@@ -109,27 +112,29 @@ local function flush()
 end
 
 local function check(tasks, quiet)
-  for _, t in ipairs(tasks) do
+  for _, t in ipairs(tasks) do if t.block then -- no pane yet: nothing to watch
     blocks[t.block] = t.id
     local before = known[t.id]
     known[t.id] = t.state
     if not quiet and before ~= t.state and worth_telling(t.state) then tell(t) end
     if not quiet and before ~= t.state then
-      queue(t.root, what(t) .. " " .. (before and (before .. " → ") or "started, ") .. t.state .. " (" .. t.id .. ")")
+      local why = t.cause and ("; " .. t.cause) or ""
+      queue(t.root, what(t) .. " " .. (before and (before .. " → ") or "started, ") .. t.state .. " (" .. t.id .. why .. ")")
     end
     -- An inspection someone else started goes back to its cook (kr deliver
-    -- skips the ones the cook asked for itself, and ones already delivered).
+    -- skips the ones the cook asked for itself, and ones already delivered;
+    -- for a held cook, kitchn hold, it tells the sous-chef the result waits).
     if t.role == "inspector" and t.state == "done" and before ~= "done" then
       kitchn_detached({ "deliver", t.id }, true)
     end
-  end
+  end end
 end
 
 -- Repositories with open work, for the Cook picker's saved list.
 local function roots(tasks)
   local seen, out = {}, {}
   for _, t in ipairs(tasks) do
-    if t.root and t.root ~= "" and not seen[t.root] then seen[t.root] = true; out[#out + 1] = t.root end
+    if t.block and t.root and t.root ~= "" and not seen[t.root] then seen[t.root] = true; out[#out + 1] = t.root end
   end
   return out
 end

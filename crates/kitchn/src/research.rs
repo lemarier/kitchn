@@ -60,7 +60,7 @@ pub fn detached_checkout(repo: &Repo, wt: &Path, base: Option<&str>) -> Result<S
         .to_owned();
     let path = wt.display().to_string();
     if wt.exists() {
-        reusable(wt, &sha)?;
+        reusable(repo, wt, &sha)?;
         return Ok(sha);
     }
     if let Some(parent) = wt.parent() {
@@ -73,7 +73,7 @@ pub fn detached_checkout(repo: &Repo, wt: &Path, base: Option<&str>) -> Result<S
 /// Refuses to reuse `wt` unless it is its own checkout, detached at `sha`,
 /// with no changed tracked files: a brief must not name a commit its
 /// checkout does not hold.
-fn reusable(wt: &Path, sha: &str) -> Result<()> {
+fn reusable(repo: &Repo, wt: &Path, sha: &str) -> Result<()> {
     let path = wt.display().to_string();
     let git = |args: &[&str]| {
         let mut all = vec!["-C", path.as_str()];
@@ -87,6 +87,17 @@ fn reusable(wt: &Path, sha: &str) -> Result<()> {
         bail!(
             "{path} is inside another checkout ({}), not its own",
             top.trim()
+        );
+    }
+    // Two clones with the same folder name share worktree paths: only this
+    // repository's own worktree is reused.
+    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let theirs = git(&common)?;
+    let ours = repo.git(&common)?;
+    if same(Path::new(theirs.trim())) != same(Path::new(ours.trim())) {
+        bail!(
+            "{path} belongs to another repository ({}); dishwash the task that used it",
+            theirs.trim()
         );
     }
     if git(&["symbolic-ref", "-q", "HEAD"]).is_ok() {
@@ -152,6 +163,7 @@ pub struct Prepared {
     pub out: PathBuf,
 }
 
+#[cfg(test)]
 impl Prepared {
     /// Its task id.
     #[must_use]
@@ -252,8 +264,43 @@ pub fn open(home: &Home, rex: &RexCli, mut p: Prepared, place: Place) -> Result<
     };
     p.meta.window = Some(pane.window.clone());
     p.meta.block = Some(pane.block.clone());
-    home.save(&p.meta)?;
+    if let Err(e) = home.save(&p.meta) {
+        // The researcher runs: its record must never be released as unopened.
+        return Err(anyhow::Error::new(OpenedUnsaved {
+            id: p.meta.id.clone(),
+            block: pane.block,
+        })
+        .context(e));
+    }
     Ok(pane)
+}
+
+/// A pane that opened, but whose record could not be saved with it: the
+/// worker runs, so cleanup must leave its task open.
+#[derive(Debug)]
+pub struct OpenedUnsaved {
+    /// The task.
+    pub id: TaskId,
+    /// Its running pane.
+    pub block: kitchn_core::BlockId,
+}
+
+impl std::fmt::Display for OpenedUnsaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} opened in pane {} but its record was not saved; the pane keeps running",
+            self.id, self.block
+        )
+    }
+}
+
+impl std::error::Error for OpenedUnsaved {}
+
+/// The task a failure left running in an unsaved pane, if any.
+#[must_use]
+pub fn opened_unsaved(e: &anyhow::Error) -> Option<&OpenedUnsaved> {
+    e.chain().find_map(|c| c.downcast_ref::<OpenedUnsaved>())
 }
 
 /// `kitchn research`.
@@ -443,6 +490,51 @@ mod tests {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(err.contains("at another commit"), "{err}");
+    }
+
+    #[test]
+    fn another_repositorys_checkout_of_the_same_name_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (one, two) = (tmp.path().join("one/app"), tmp.path().join("two/app"));
+        fs::create_dir_all(&one).unwrap_or_else(|e| unreachable!("{e}"));
+        let first = repo_at(&one);
+        // A clone of it: same commit, another repository.
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                &one.display().to_string(),
+                &two.display().to_string(),
+            ],
+        );
+        let second = Repo {
+            root: two.clone(),
+            ..first.clone()
+        };
+        let wt = tmp.path().join("wt/research-x");
+        detached_checkout(&first, &wt, Some("HEAD")).unwrap_or_else(|e| unreachable!("{e}"));
+        let err = detached_checkout(&second, &wt, Some("HEAD"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("belongs to another repository"), "{err}");
+        assert!(detached_checkout(&first, &wt, Some("HEAD")).is_ok());
+    }
+
+    #[test]
+    fn an_opened_unsaved_pane_is_found_through_context() {
+        let id = TaskId::new("app-research-x-claude").unwrap_or_else(|e| unreachable!("{e}"));
+        let block = kitchn_core::BlockId::new("block:01a2894e-22e7-78d1-beec-6a7dce65db6b")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let e = anyhow::Error::new(OpenedUnsaved {
+            id: id.clone(),
+            block,
+        })
+        .context("disk full")
+        .context("opening the plan");
+        assert_eq!(opened_unsaved(&e).map(|o| o.id.clone()), Some(id));
+        assert!(opened_unsaved(&anyhow::anyhow!("rex refused")).is_none());
     }
 
     fn refusal(repo: &Repo, wt: &Path) -> String {

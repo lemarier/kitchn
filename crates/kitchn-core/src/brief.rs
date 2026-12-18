@@ -232,9 +232,11 @@ pub struct IssueDraftBrief {
     pub slug: String,
     /// The main checkout, read only.
     pub root: String,
+    /// The main checkout, quoted for a shell command.
+    pub root_arg: String,
     /// The working title.
     pub title: String,
-    /// The `kitchn` program, by absolute path.
+    /// The `kitchn` program, by absolute path, quoted for a shell command.
     pub kitchn: String,
     /// Where the repository is hosted: github, gitlab or azure.
     pub host: String,
@@ -533,6 +535,7 @@ mod tests {
                         owner: "Dana".into(),
                         slug: "acme/app".into(),
                         root: "/r/app".into(),
+                        root_arg: "/r/app".into(),
                         title: "Export {{ csv }}".into(),
                         kitchn: "/bin/kitchn".into(),
                         host: host.into(),

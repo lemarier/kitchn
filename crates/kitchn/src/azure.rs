@@ -264,7 +264,7 @@ impl AzureRepo {
             "--api-version",
             "7.1",
         ])?;
-        if has_type(&types, ISSUE_TYPE) {
+        if has_type(&types, ISSUE_TYPE).context("az listed no work item types")? {
             return Ok(ISSUE_TYPE.to_owned());
         }
         let category = self.az(&[
@@ -292,12 +292,14 @@ impl AzureRepo {
 /// The work item type kitchn creates issues as, when the process has it.
 const ISSUE_TYPE: &str = "Issue";
 
-/// Whether a `workitemtypes` answer lists `name`.
-fn has_type(types: &serde_json::Value, name: &str) -> bool {
-    types
-        .get("value")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|all| all.iter().any(|t| text(t, "name") == name))
+/// Whether a `workitemtypes` answer lists `name`; None when it is no list
+/// of types, so a malformed answer never leads to the fallback type.
+fn has_type(types: &serde_json::Value, name: &str) -> Option<bool> {
+    let all = types.get("value")?.as_array()?;
+    if all.is_empty() {
+        return None;
+    }
+    Some(all.iter().any(|t| text(t, "name") == name))
 }
 
 /// A work item type category's default type.
@@ -319,7 +321,8 @@ fn created(v: &serde_json::Value, project_url: &str) -> Result<(u64, String)> {
 }
 
 /// Markdown as a work item description, which Azure DevOps reads as HTML:
-/// the text escaped, its line breaks kept.
+/// the text escaped, its line breaks kept (as `<br>` for the page, and as
+/// line breaks for readers of the raw text, such as "Depends on" lines).
 fn description_html(body: &str) -> String {
     let mut html = String::with_capacity(body.len());
     for c in body.chars() {
@@ -328,7 +331,7 @@ fn description_html(body: &str) -> String {
             '<' => html.push_str("&lt;"),
             '>' => html.push_str("&gt;"),
             '"' => html.push_str("&quot;"),
-            '\n' => html.push_str("<br>"),
+            '\n' => html.push_str("<br>\n"),
             '\r' => {}
             other => html.push(other),
         }
@@ -601,11 +604,17 @@ mod tests {
     #[test]
     fn issue_type_is_issue_when_the_process_has_it() {
         let agile = json!({"count": 3, "value": [{"name": "Bug"}, {"name": "Issue"}, {"name": "User Story"}]});
-        assert!(has_type(&agile, ISSUE_TYPE));
+        assert_eq!(has_type(&agile, ISSUE_TYPE), Some(true));
         let scrum =
             json!({"count": 2, "value": [{"name": "Bug"}, {"name": "Product Backlog Item"}]});
-        assert!(!has_type(&scrum, ISSUE_TYPE));
-        assert!(!has_type(&json!({}), ISSUE_TYPE));
+        assert_eq!(has_type(&scrum, ISSUE_TYPE), Some(false));
+    }
+
+    #[test]
+    fn a_malformed_type_list_gives_no_answer() {
+        assert_eq!(has_type(&json!({}), ISSUE_TYPE), None);
+        assert_eq!(has_type(&json!({"value": []}), ISSUE_TYPE), None);
+        assert_eq!(has_type(&json!({"value": "Issue"}), ISSUE_TYPE), None);
     }
 
     #[test]
@@ -640,9 +649,11 @@ mod tests {
     fn a_description_is_escaped_with_its_line_breaks() {
         assert_eq!(
             description_html("Fix <b> & \"x\"\r\n- one\n"),
-            "Fix &lt;b&gt; &amp; &quot;x&quot;<br>- one<br>"
+            "Fix &lt;b&gt; &amp; &quot;x&quot;<br>\n- one<br>\n"
         );
         assert_eq!(description_html(""), "");
+        let body = description_html("Implement export\nDepends on: #42");
+        assert_eq!(crate::repo::deps_in_body(&body), [42]);
     }
 
     #[test]

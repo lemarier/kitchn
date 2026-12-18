@@ -3,10 +3,12 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Agent, Briefs, Config, Home, IssueDraftBrief, RexCli, TaskId};
+#[cfg(test)]
+use kitchn_core::TaskId;
+use kitchn_core::{Agent, Briefs, Config, Home, IssueDraftBrief, RexCli};
 
 use crate::code_host::CodeHost;
 use crate::launch::{Interactive, kitchn_exe, repo_place};
@@ -101,11 +103,26 @@ fn check_labels(labels: &[String]) -> Result<()> {
 }
 
 /// The record of issues the owner already created from the palette for
-/// `task`'s plan, when there is one.
-fn palette_record(home: &Home, task: Option<&str>) -> Option<PathBuf> {
-    let id = TaskId::new(task.filter(|t| !t.is_empty())?).ok()?;
-    let path = home.task_dir(&id).join(PALETTE_CREATED);
-    path.exists().then_some(path)
+/// `task`'s plan, when there is one. kr names tasks after the checkout's
+/// folder as it is (`MyApp-plan-export`), which [`TaskId`] refuses, so any
+/// single plain folder name counts.
+///
+/// # Errors
+/// When `task` is not one plain folder name, or the record cannot be looked up.
+fn palette_record(home: &Home, task: Option<&str>) -> Result<Option<PathBuf>> {
+    let Some(task) = task.filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let mut parts = Path::new(task).components();
+    let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) else {
+        bail!("KR_TASK {task:?} is not a task name");
+    };
+    // Home::task_dir's layout, for a name TaskId would refuse.
+    let path = home.root().join("tasks").join(name).join(PALETTE_CREATED);
+    let found = path
+        .try_exists()
+        .with_context(|| format!("looking for {}", path.display()))?;
+    Ok(found.then_some(path))
 }
 
 /// `kitchn issue new`. Outward-facing: run it only once the owner approved
@@ -114,7 +131,7 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
     let title = check_title(args.title)?;
     check_labels(args.labels)?;
     let home = Home::from_env()?;
-    if let Some(record) = palette_record(&home, std::env::var("KR_TASK").ok().as_deref()) {
+    if let Some(record) = palette_record(&home, std::env::var("KR_TASK").ok().as_deref())? {
         bail!(
             "the owner already created this plan's issues from the palette; see {}",
             record.display()
@@ -126,6 +143,20 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
     println!("{number}\t{url}");
     say(&format!("Created #{number} in {}: {title}", repo.name));
     Ok(())
+}
+
+/// `arg` as one word for a POSIX shell: as it is when it is plain, else in
+/// single quotes.
+fn shell_word(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    if plain {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
 }
 
 /// The drafting tab's title: `issue: <first words>`.
@@ -153,8 +184,9 @@ fn render_draft(home: &Home, repo: &Repo, title: &str) -> Result<String> {
             owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
             slug: repo.slug.clone(),
             root: repo.root.display().to_string(),
+            root_arg: shell_word(&repo.root.display().to_string()),
             title: title.to_owned(),
-            kitchn: kitchn_exe(),
+            kitchn: shell_word(&kitchn_exe()),
             host: repo.host.kind().to_owned(),
         },
     )?)
@@ -256,21 +288,43 @@ mod tests {
         let id = TaskId::new("app-plan-export").unwrap_or_else(|e| unreachable!("{e}"));
         let dir = home.task_dir(&id);
         fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(palette_record(&home, Some("app-plan-export")), None);
+        let record =
+            |task| palette_record(&home, Some(task)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(record("app-plan-export"), None);
+        fs::write(dir.join(PALETTE_CREATED), "[]").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(record("app-plan-export"), Some(dir.join(PALETTE_CREATED)));
+    }
+
+    #[test]
+    fn a_kr_task_named_after_a_capitalised_checkout_is_checked() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let dir = tmp.path().join("tasks").join("MyApp-plan-export");
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(dir.join(PALETTE_CREATED), "[]").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
-            palette_record(&home, Some("app-plan-export")),
-            Some(dir.join(PALETTE_CREATED))
+            palette_record(&home, Some("MyApp-plan-export")).ok(),
+            Some(Some(dir.join(PALETTE_CREATED)))
         );
     }
 
     #[test]
-    fn no_task_or_a_bad_one_has_no_palette_record() {
+    fn no_task_has_no_palette_record_and_a_path_is_refused() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        assert_eq!(palette_record(&home, None), None);
-        assert_eq!(palette_record(&home, Some("")), None);
-        assert_eq!(palette_record(&home, Some("../etc")), None);
+        assert_eq!(palette_record(&home, None).ok(), Some(None));
+        assert_eq!(palette_record(&home, Some("")).ok(), Some(None));
+        for bad in ["../etc", "a/b", "/abs", ".", ".."] {
+            assert!(palette_record(&home, Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shell_words_are_quoted_only_when_needed() {
+        assert_eq!(shell_word("/r/app-1.2_x"), "/r/app-1.2_x");
+        assert_eq!(shell_word("/work/My App"), "'/work/My App'");
+        assert_eq!(shell_word("/w/Dana's"), r"'/w/Dana'\''s'");
+        assert_eq!(shell_word(""), "''");
     }
 
     #[test]
@@ -312,5 +366,16 @@ mod tests {
             render_draft(&home, &lab, "Export as CSV").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(brief.contains("# Draft an issue for git.example.org/team/app"));
         assert!(brief.contains("Working title: Export as CSV"));
+        let spaced = Repo {
+            root: "/work/My App".into(),
+            ..lab
+        };
+        let brief =
+            render_draft(&home, &spaced, "Export as CSV").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            brief.contains("issue new -C '/work/My App' --title"),
+            "{brief}"
+        );
+        assert!(brief.contains("cook -C '/work/My App' <number>"));
     }
 }

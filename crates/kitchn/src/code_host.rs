@@ -494,7 +494,8 @@ impl CodeHost {
                     "issue".to_owned(),
                     "create".to_owned(),
                     "-R".to_owned(),
-                    slug.clone(),
+                    // With the host named, GH_HOST cannot send it to another one.
+                    format!("github.com/{slug}"),
                     format!("--title={title}"),
                     format!("--body={body}"),
                 ];

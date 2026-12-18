@@ -308,11 +308,14 @@ fn key(p: &mut Preview, code: KeyCode) -> bool {
 
 /// Today's board over the demo: Tab cycles its screens, q quits.
 fn run_current(terminal: &mut ratatui::DefaultTerminal, demo: &Demo) -> Result<()> {
+    // One board per screen, made once: each reads the demo's memory
+    // through a temporary folder.
+    let mut apps: Vec<App> = Screen::EVERY.iter().map(|s| App::demo(demo, *s)).collect();
     let mut at = 0;
     loop {
-        let screen = Screen::EVERY.get(at).copied().unwrap_or(Screen::Cooking);
-        let mut app = App::demo(demo, screen);
-        terminal.draw(|f| app.draw(f))?;
+        if let Some(app) = apps.get_mut(at) {
+            terminal.draw(|f| app.draw(f))?;
+        }
         if !event::poll(Duration::from_millis(250))? {
             continue;
         }

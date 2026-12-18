@@ -319,13 +319,19 @@ fn open_tab(
         None => place,
     };
     let pane = ops.open_gardener(place)?;
-    meta.window = Some(pane.window.clone());
-    meta.block = Some(pane.block.clone());
-    if let Err(e) = crate::launch::save_launched_locked(home, meta) {
-        // Its agent has not started (no go file): close it rather than leave
-        // a pane no record names.
-        ops.close(&pane.block);
-        return Err(e);
+    // Only the pane's fields: the record may have changed since it was
+    // saved (a release, a protection, `kitchn done`).
+    match home.update(&meta.id, |m| {
+        m.window = Some(pane.window.clone());
+        m.block = Some(pane.block.clone());
+    }) {
+        Ok((saved, ())) => *meta = saved,
+        Err(e) => {
+            // Its agent has not started (no go file): close it rather than
+            // leave a pane no record names.
+            ops.close(&pane.block);
+            return Err(e.into());
+        }
     }
     let rest = first.as_ref().map_or(Ok(()), |a| {
         research.try_for_each(|p| {
@@ -867,6 +873,11 @@ mod tests {
                     .unwrap_or_else(|e| unreachable!("{e}"));
                 m.extra
                     .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+                // And marked done, as `kitchn done` may.
+                m.done = Some(kitchn_core::MarkedDone {
+                    at: "2026-12-18T00:00:01Z".into(),
+                    why: "owner stopped it".into(),
+                });
                 self.home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
             }
             self.log.borrow_mut().push(format!(
@@ -970,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn a_protection_made_while_the_gardener_opens_is_kept() {
+    fn a_protection_or_done_mark_made_while_the_gardener_opens_is_kept() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, _repo, mut meta, research) = tab_fixture(tmp.path());
         let go = home.task_dir(&meta.id).join(GO_FILE);
@@ -989,6 +1000,11 @@ mod tests {
         let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(saved.block.is_some());
         assert!(saved.extra_str("protected_at").is_some());
+        assert_eq!(
+            saved.done.as_ref().map(|d| d.why.as_str()),
+            Some("owner stopped it"),
+            "a done mark made meanwhile stays"
+        );
     }
 
     fn set_mode(path: &Path, mode: u32) {

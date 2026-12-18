@@ -35,7 +35,7 @@ pub struct ExpediteArgs<'a> {
 /// # Errors
 /// When the repository's name makes no valid id.
 pub fn task_id(repo_name: &str, number: u64, head: &CommitSha) -> Result<TaskId> {
-    Ok(TaskId::new(&format!(
+    Ok(TaskId::fresh(&format!(
         "{repo_name}-pr{number}-{}",
         head.short()
     ))?)

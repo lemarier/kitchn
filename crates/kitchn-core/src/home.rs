@@ -105,6 +105,34 @@ impl Home {
         Ok(ids)
     }
 
+    /// Task folders holding a record whose name is no task id: nothing can
+    /// load them, so whoever acts on worktrees must assume they own any.
+    ///
+    /// # Errors
+    /// [`Error::Read`] when the tasks folder exists but cannot be listed.
+    pub fn unlisted_task_folders(&self) -> Result<Vec<String>> {
+        let dir = self.root.join("tasks");
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(Error::Read { path: dir, source }),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| Error::Read {
+                path: dir.clone(),
+                source,
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let has_record = entry.path().join("meta.json").try_exists().unwrap_or(true);
+            if has_record && TaskId::new(&name).is_err() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     /// One task's record.
     ///
     /// # Errors
@@ -309,6 +337,54 @@ mod tests {
         let back = home.load(&m.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(back.issue, Some(7));
         assert!(!home.task_dir(&m.id).join("meta.json.tmp").exists());
+    }
+
+    #[test]
+    fn an_old_runners_task_is_listed_and_loaded() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let legacy = meta("MyApp-i7");
+        home.save(&legacy).unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let ids = home.task_ids().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            ids.iter().map(TaskId::as_str).collect::<Vec<_>>(),
+            ["MyApp-i7", "r-i1"]
+        );
+        assert_eq!(home.load(&legacy.id).ok().map(|m| m.issue), Some(Some(7)));
+        assert!(
+            home.unlisted_task_folders()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_folder_named_no_id_is_reported_not_skipped() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let odd = tmp.path().join("tasks/my app-i7");
+        fs::create_dir_all(&odd).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(odd.join("meta.json"), "{}").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(tmp.path().join("tasks/no record"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            home.task_ids()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .is_empty()
+        );
+        assert_eq!(
+            home.unlisted_task_folders()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+            ["my app-i7"]
+        );
+        assert!(
+            Home::new(tmp.path().join("missing"))
+                .unlisted_task_folders()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .is_empty()
+        );
     }
 
     #[test]

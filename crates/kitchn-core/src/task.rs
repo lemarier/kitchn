@@ -19,15 +19,33 @@ use crate::error::{Error, Result};
 pub struct TaskId(String);
 
 impl TaskId {
-    /// Checks the id: lowercase letters, digits, `.`, `_` and `-`, not empty.
+    /// An existing task's id: ASCII letters, digits, `.`, `_` and `-`, not
+    /// empty. Uppercase letters are read because kitchn's earlier shell
+    /// runner kept the checkout's case (`MyApp-i7`); new ids come from
+    /// [`TaskId::fresh`].
     ///
     /// # Errors
     /// [`Error::InvalidTaskId`] for anything else, which keeps ids safe in paths.
     pub fn new(s: &str) -> Result<Self> {
+        Self::checked(s, true)
+    }
+
+    /// A new task's id: lowercase letters, digits, `.`, `_` and `-`, not empty.
+    ///
+    /// # Errors
+    /// [`Error::InvalidTaskId`] for anything else, uppercase included.
+    pub fn fresh(s: &str) -> Result<Self> {
+        Self::checked(s, false)
+    }
+
+    fn checked(s: &str, upper: bool) -> Result<Self> {
         let ok = !s.is_empty()
             && !s.starts_with('.')
             && s.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                b.is_ascii_lowercase()
+                    || (upper && b.is_ascii_uppercase())
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'_' | b'-')
             });
         if ok {
             Ok(Self(s.to_owned()))
@@ -383,9 +401,25 @@ mod tests {
 
     #[test]
     fn task_id_rejects_empty_and_path_tricks() {
-        for bad in ["", "../x", "A", "a/b", ".hidden", "a b"] {
+        for bad in ["", "../x", "a/b", ".hidden", "a b", "É-i7"] {
             assert!(TaskId::new(bad).is_err(), "{bad:?} should be refused");
+            assert!(TaskId::fresh(bad).is_err(), "{bad:?} should be refused");
         }
+    }
+
+    #[test]
+    fn an_old_runners_id_reads_but_is_never_made() {
+        assert_eq!(
+            TaskId::new("MyApp-i7").ok().as_ref().map(TaskId::as_str),
+            Some("MyApp-i7")
+        );
+        assert!(matches!(
+            TaskId::fresh("MyApp-i7"),
+            Err(Error::InvalidTaskId(id)) if id == "MyApp-i7"
+        ));
+        assert!(TaskId::fresh("myapp-i7").is_ok());
+        let read: std::result::Result<TaskId, _> = serde_json::from_str("\"MyApp-i7\"");
+        assert!(read.is_ok());
     }
 
     #[test]

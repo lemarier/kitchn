@@ -253,6 +253,11 @@ impl Inventory {
                 Err(e) => inventory.unreadable.push(e.to_string()),
             }
         }
+        inventory.unreadable.extend(
+            home.unlisted_task_folders()?
+                .into_iter()
+                .map(|name| format!("tasks/{name}: its name is no task id")),
+        );
         Ok((inventory, released))
     }
 

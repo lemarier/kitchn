@@ -227,7 +227,7 @@ pub fn task_id(name: &str) -> Result<TaskId> {
             _ => '-',
         })
         .collect();
-    Ok(TaskId::new(&format!(
+    Ok(TaskId::fresh(&format!(
         "{}-sous",
         clean.trim_start_matches('.')
     ))?)

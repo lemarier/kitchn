@@ -474,7 +474,7 @@ fn reserve(home: &Home, rex: &impl Rex, plan: &Plan<'_>) -> Result<TaskMeta> {
     others.extend(attempts_in(&plan.branch_stem, branches));
     let suffix = pick_suffix(home, rex, &repo.name, &base_key, others)?;
     let key = format!("{base_key}{suffix}");
-    let id = TaskId::new(&format!("{}-{key}", repo.name))?;
+    let id = TaskId::fresh(&format!("{}-{key}", repo.name))?;
     let branch = format!("{}{suffix}", plan.branch_stem);
     if !suffix.is_empty() {
         eprintln!(

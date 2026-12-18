@@ -71,7 +71,7 @@ fn self_inspection_refused(home: &Home, subject: &TaskMeta, requester: &str) -> 
 /// The first free `<subject>-inspect-<n>` (at most 999 inspections).
 fn next_id(home: &Home, subject: &TaskId) -> Result<TaskId> {
     for n in 1..=999 {
-        let id = TaskId::new(&format!("{subject}-inspect-{n}"))?;
+        let id = TaskId::fresh(&format!("{subject}-inspect-{n}"))?;
         if !home.task_dir(&id).join("meta.json").is_file() {
             return Ok(id);
         }

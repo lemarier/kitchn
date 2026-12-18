@@ -337,7 +337,7 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
     let (station_agent, station_model) = crate::launch::station(&home, &repo.root, Post::Commis)?;
     let (agent, model) = choose_worker(args.agent, args.model, (station_agent, station_model));
     crate::launch::agent_bin(agent)?;
-    let id = TaskId::new(&format!("{}-research-{slug}-{agent}", repo.name))?;
+    let id = TaskId::fresh(&format!("{}-research-{slug}-{agent}", repo.name))?;
     refuse_open(&home, &rex, &id)?;
 
     let wt = home

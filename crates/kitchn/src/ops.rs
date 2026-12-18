@@ -390,12 +390,27 @@ pub fn disk(log: bool, guard: bool) -> Result<()> {
 /// Removes `target/` from kitchn's worktrees whose worker is not running.
 /// Preview unless `confirm`.
 pub fn clean(confirm: bool) -> Result<()> {
-    let home = Home::from_env()?;
-    let rex = RexCli::from_env();
+    clean_in(&Home::from_env()?, &RexCli::from_env(), confirm)
+}
+
+/// [`clean`] in `home`. A worktree no readable record owns is kept while any
+/// record is unreadable: that record may be its owner.
+fn clean_in(home: &Home, rex: &RexCli, confirm: bool) -> Result<()> {
     // worktree -> task; an open task wins over a released one.
     let mut owner: BTreeMap<PathBuf, kitchn_core::TaskMeta> = BTreeMap::new();
+    let mut unreadable: Vec<String> = home
+        .unlisted_task_folders()?
+        .into_iter()
+        .map(|name| format!("tasks/{name}: its name is no task id"))
+        .collect();
     for id in home.task_ids()? {
-        let Ok(m) = home.load(&id) else { continue };
+        let m = match home.load(&id) {
+            Ok(m) => m,
+            Err(e) => {
+                unreadable.push(e.to_string());
+                continue;
+            }
+        };
         let Some(wt) = m.worktree.clone() else {
             continue;
         };
@@ -417,6 +432,9 @@ pub fn clean(confirm: bool) -> Result<()> {
         }
     }
     worktrees.sort();
+    for why in &unreadable {
+        eprintln!("kitchn: unreadable task record, its worktree is kept: {why}");
+    }
     let (mut total, mut n) = (0_u64, 0_u32);
     for wt in worktrees {
         let target = wt.join("target");
@@ -425,7 +443,11 @@ pub fn clean(confirm: bool) -> Result<()> {
         }
         let task = owner.get(&wt);
         let busy = match task {
-            Some(m) if m.is_open() => match state_of(&home, m, &rex)? {
+            None if !unreadable.is_empty() => Some(format!(
+                "no readable task owns it; {} unreadable",
+                unreadable.len()
+            )),
+            Some(m) if m.is_open() => match state_of(home, m, rex)? {
                 s @ (TaskState::Working | TaskState::Blocked(_) | TaskState::Starting) => {
                     Some(format!("{} is {s}", m.id))
                 }
@@ -502,6 +524,49 @@ fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A home with one worktree holding build output, no task naming it.
+    fn home_with_build_output(dir: &Path) -> (Home, PathBuf) {
+        let home = Home::new(dir.join("home"));
+        let target = home.root().join("worktrees/r/wt/target");
+        fs::create_dir_all(&target).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(target.join("big"), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        (home, target)
+    }
+
+    #[test]
+    fn clean_removes_build_output_no_task_owns() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, target) = home_with_build_output(tmp.path());
+        let rex = crate::test_rex::script(tmp.path(), "");
+        assert!(clean_in(&home, &rex, true).is_ok());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn clean_keeps_unowned_build_output_while_a_record_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, target) = home_with_build_output(tmp.path());
+        let bad = home.root().join("tasks/r-i1");
+        fs::create_dir_all(&bad).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(bad.join("meta.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        assert!(clean_in(&home, &rex, true).is_ok());
+        assert!(target.join("big").is_file());
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+    }
+
+    #[test]
+    fn clean_keeps_unowned_build_output_beside_a_folder_named_no_id() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, target) = home_with_build_output(tmp.path());
+        let odd = home.root().join("tasks/my app-i7");
+        fs::create_dir_all(&odd).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(odd.join("meta.json"), "{}").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        assert!(clean_in(&home, &rex, true).is_ok());
+        assert!(target.join("big").is_file());
+    }
 
     /// A cook in `block:1` and a finished inspection of it the sous-chef
     /// started.

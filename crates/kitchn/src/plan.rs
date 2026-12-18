@@ -545,7 +545,7 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
         crate::launch::agent_bin(*a)?;
     }
     let slug = plan_slug(goal, &now_utc());
-    let id = TaskId::new(&format!("{}-plan-{slug}", repo.name))?;
+    let id = TaskId::fresh(&format!("{}-plan-{slug}", repo.name))?;
     refuse_open(&home, &rex, &id)?;
     let tdir = home.task_dir(&id);
 

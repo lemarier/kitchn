@@ -108,3 +108,56 @@ fn the_fake_gh_refuses_a_write_to_another_repository() {
         .ok("a write to the fixture's repository");
     assert_eq!(k.gh_writes().len(), 1);
 }
+
+#[test]
+fn the_fake_gh_refuses_an_api_write_to_another_repository() {
+    // As kitchn calls it: `gh api --hostname github.com ...`, the endpoint
+    // after the options' values.
+    let k = Kitchen::on_github();
+    for (call, to) in [
+        (
+            "gh api --hostname github.com -X POST repos/acme/other/issues",
+            "acme/other",
+        ),
+        (
+            "gh api --hostname=github.com --method=PATCH /repos/acme/other/issues/7",
+            "acme/other",
+        ),
+        // Fields make it a POST, as gh does.
+        (
+            "gh api --hostname github.com repos/acme/other/issues -f title=t",
+            "acme/other",
+        ),
+        (
+            "gh api graphql -f o=acme -f n=other -f 'query=mutation{x}'",
+            "acme/other",
+        ),
+        // A mutation that names no repository goes nowhere known.
+        ("gh api graphql -f 'query=mutation{x}'", "no repository"),
+        ("gh pr comment 7 --repo acme/other --body b", "acme/other"),
+    ] {
+        let out = k.shell(call);
+        assert_eq!(out.code, Some(1), "{call}: {}", out.stderr);
+        assert!(
+            out.stderr
+                .contains(&format!("a write to {to}, not acme/shop")),
+            "{call}: {}",
+            out.stderr
+        );
+    }
+    assert!(k.gh_writes().is_empty(), "{:?}", k.gh_writes());
+
+    for call in [
+        "gh api --hostname github.com -X POST repos/acme/shop/issues -f title=t",
+        "gh api --hostname github.com -X POST 'repos/{owner}/{repo}/issues' -f title=t",
+        "gh api graphql -f o=acme -f n=shop -f 'query=mutation{x}'",
+    ] {
+        k.shell(call).ok(call);
+    }
+    let writes = k.gh_writes();
+    assert_eq!(writes.len(), 3, "{writes:?}");
+    assert!(
+        writes.iter().all(|w| w["repo"] == "acme/shop"),
+        "{writes:?}"
+    );
+}

@@ -60,10 +60,11 @@ and exits; with no rule it approves.
 
 **`gh`** serves issues and pull requests from `issues.json` and `pulls.json`
 (`Kitchen::gh_issues`), logs every call to `gh-calls.jsonl` and records writes
-(create, edit, comment, close, and non-GET `api` calls) in `gh-writes.jsonl`,
-with the repository each went to; it refuses a write to any repository but
-`acme/shop`. It
-does not evaluate `--jq`: such a call answers from `answers.json` or fails, as
+(create, edit, comment, close, and `api` calls whose method is not GET, given
+or implied by fields, but a GraphQL query) in `gh-writes.jsonl`, with the
+repository each went to; it refuses a write to any repository but
+`acme/shop`, and a GraphQL mutation that names none. It does not evaluate
+`--jq`: such a call answers from `answers.json` or fails, as
 gh without a network would.
 
 ## Adding a scenario

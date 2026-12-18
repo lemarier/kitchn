@@ -208,14 +208,16 @@ On the board:
 | Key | Does |
 | --- | --- |
 | `n` | Start a cook: an issue number, or what to do in words. In a workspace, start with the repository: `web: fix the footer`. |
-| `j` / `k` | Move through tasks. |
-| `o` or Enter | Open the selected task's tab. |
-| `/` | Search; `f` cycles the filter. |
+| `j` / `k` | Move through the list. |
+| Enter | Answer the focused question, or open the focused task. |
+| `o` | Jump to the focused task's tab. |
+| `/` | Search; `f` shows needs you and working, needs you only, or everything. |
 | `r` | Refresh. |
 | `q` | Quit the board (the agents keep running). |
 
-When a question reaches you, answer it on the board's Questions tab, or just
-tell the sous-chef in its tab; it records your answer either way.
+The list starts with what needs you. When a sous-chef asks you something, it
+is there: pick an answer with its digit and confirm with Enter, or just tell
+the sous-chef in its tab; it records your answer either way.
 
 ## The CLI
 

@@ -1,18 +1,20 @@
 # Board directions
 
 Two redesigns of `kitchn board`, drawn by real rendering code over the same
-demo house as the [audit](board-audit.md). Every screen exists at 120x36 and
-200x50 under
-[`crates/kitchn/tests/snapshots/board/`](../../crates/kitchn/tests/snapshots/board/)
-(`direction-a/`, `direction-b/`, ten screens each). Every 120x36 frame is
-inline below; the 200x50 ones are linked under each direction.
+demo house as the [audit](board-audit.md). Every screen existed at 120x36
+and 200x50 under `crates/kitchn/tests/snapshots/board/` (`direction-a/`,
+`direction-b/`, ten screens each). Every 120x36 frame is inline below.
 
-Open either one live:
+The owner picked direction B, the ticket rail, and it became the live
+board: `kitchn board --demo` opens it over the same house, and its frames
+are kept under
+[`crates/kitchn/tests/snapshots/board/`](../../crates/kitchn/tests/snapshots/board/).
+Direction A, the previews and their frames were removed; they are in git
+history (commit 71ec39df), where these commands opened them:
 
 ```sh
 kitchn board --demo --preview a   # the pass
 kitchn board --demo --preview b   # the ticket rail
-kitchn board --demo               # today's board, same house
 ```
 
 Keys in a preview: `1`–`5` or Tab for sections, `j`/`k` to move, `f` to
@@ -505,7 +507,7 @@ The idea:
  ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit
 ```
 
-At 200x50: [tasks-cooking](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-cooking-200x50.txt), [tasks-needs-you](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-needs-you-200x50.txt), [tasks-all](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-all-200x50.txt), [task-detail](../../crates/kitchn/tests/snapshots/board/direction-a/task-detail-200x50.txt), [issues](../../crates/kitchn/tests/snapshots/board/direction-a/issues-200x50.txt), [questions](../../crates/kitchn/tests/snapshots/board/direction-a/questions-200x50.txt), [memory](../../crates/kitchn/tests/snapshots/board/direction-a/memory-200x50.txt), [setup](../../crates/kitchn/tests/snapshots/board/direction-a/setup-200x50.txt), [tasks-empty](../../crates/kitchn/tests/snapshots/board/direction-a/tasks-empty-200x50.txt), [all-projects](../../crates/kitchn/tests/snapshots/board/direction-a/all-projects-200x50.txt).
+At 200x50, in git history: tasks-cooking, tasks-needs-you, tasks-all, task-detail, issues, questions, memory, setup, tasks-empty, all-projects.
 
 ### What A costs to build
 
@@ -965,7 +967,7 @@ The idea:
  ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit
 ```
 
-At 200x50: [tasks-cooking](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-cooking-200x50.txt), [tasks-needs-you](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-needs-you-200x50.txt), [tasks-all](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-all-200x50.txt), [task-detail](../../crates/kitchn/tests/snapshots/board/direction-b/task-detail-200x50.txt), [issues](../../crates/kitchn/tests/snapshots/board/direction-b/issues-200x50.txt), [questions](../../crates/kitchn/tests/snapshots/board/direction-b/questions-200x50.txt), [memory](../../crates/kitchn/tests/snapshots/board/direction-b/memory-200x50.txt), [setup](../../crates/kitchn/tests/snapshots/board/direction-b/setup-200x50.txt), [tasks-empty](../../crates/kitchn/tests/snapshots/board/direction-b/tasks-empty-200x50.txt), [all-projects](../../crates/kitchn/tests/snapshots/board/direction-b/all-projects-200x50.txt).
+At 200x50, in git history: tasks-cooking, tasks-needs-you, tasks-all, task-detail, issues, questions, memory, setup, tasks-empty, all-projects.
 
 ### What B costs to build
 

@@ -12,8 +12,10 @@ of the tab it takes (80% by default).
 one, by its checkout's folder name, such as `acme-web`. Quitting the board
 leaves the agents running.
 
-The bottom line always lists the keys that work where you are, and only
-those: a key shows when pressing it would do something.
+The top line names the project, the views with what waits in each, the
+sous-chefs, usage and free disk. Below it the view; then a status line with
+the last action's outcome; then the key bar, which lists the keys that work
+on what is focused, and only those.
 
 ## Views
 
@@ -21,7 +23,7 @@ Tab (⇥) moves through the views in this order:
 
 | View | Shows |
 | --- | --- |
-| Tasks | Open tasks and their stage. |
+| Tasks | What needs you, what works and what settled, beside the focused item. |
 | Issues | What `kitchn next` ranks: ready issues first, then the ones that wait and why. |
 | Questions | Open questions for you, one at a time, with an answer box. |
 | Memory | The project context, its memory files and the facts workers proposed. |
@@ -33,32 +35,43 @@ single project's board too.
 
 ## Tasks
 
-Each row is an open task and its stage. A cook moves through cooking,
-inspecting, revise or fixing, ready, and pull request; a cook waiting on an
-answer shows that too.
+The list has three groups, each with its count:
 
-`f` cycles three filters:
-
-| Filter | Shows |
+| Group | Holds |
 | --- | --- |
-| Cooking | Tasks running, or waiting on a question. |
-| Needs you | Cooks that finished or failed (decide: pull request, fix, close), and ones that wait on you. |
-| All | Everything open. |
+| Needs you | A sous-chef's question to you, a failed cook, a cook blocked on you, finished work waiting to be pushed or opened as a pull request. Each decision shows once: a task a question is about shows as that question. |
+| Working | Cooks cooking, being inspected or fixed, cooks asking their sous-chef, reviews. |
+| Settled | Sound work, pull requests in review, finished tasks. |
+
+Each line is a state glyph, the issue or pull request number, the title (a
+written task shows its title) and when it was last heard from. `f` cycles
+what shows: needs you and working, needs you only, or everything.
+
+Beside the list is the focused item; below it when the pane is narrower than
+100 columns. A question shows its text, what a yes would push, and its
+numbered answers: a digit picks one (the digit after them types your own on
+the Questions view) and Enter opens the [confirm box](#the-confirm-box). A
+task shows its pipeline, what it said last and does next, what it runs, its
+report, inspection, pull request, branch and commits, and its activity.
 
 | Key | Does |
 | --- | --- |
 | `n` | Start a cook: type an issue number, or what to do in words. In a workspace, start with the repository: `acme-web: fix the footer`. Enter starts it; Esc cancels. |
-| ↑ ↓ or `j` `k` | Select a task. |
-| Enter | Open the task's details. |
-| `o` | Jump to the task's tab. |
+| ↑ ↓ or `j` `k` | Move through the list. |
+| Enter | Answer the focused question, or open the focused task. |
+| 1–9 | Pick an answer of the focused question. |
+| `o` | Jump to the focused task's tab, or the tab that asked. |
+| `g` | Ask the code host about the focused task's pull request again. |
 | `/` | Search; Esc clears it. |
-| `f` | Cycle the filter. |
+| `f` | Cycle what shows. |
 | `r` | Refresh. |
 | `q` | Quit the board (the agents keep running). |
 
-The details show the task's stage, facts, report, questions, activity feed
-and latest screen. There, `o` jumps to its tab, `g` asks the code host about
-its pull request again, `r` refreshes and Esc goes back to the list.
+An opened task takes its keys: `o`, `g`, `r` refreshes it and Esc goes back
+to the list. On a narrow pane it takes the whole view.
+
+A click selects what it lands on and does nothing more; a click on an answer
+opens the confirm box. The wheel moves through the list.
 
 ## Issues
 
@@ -122,8 +135,8 @@ board reports one of three states:
 
 | State | When |
 | --- | --- |
-| Needs you (blocked, with a question) | A task waits under "Needs you", or a sous-chef asked you something. |
-| Working | A task is working and nothing waits on you. |
+| Needs you (blocked, with a question) | Something is under "Needs you". |
+| Working | Something is under "Working" and nothing waits on you. |
 | Idle | Nothing works and nothing waits. |
 
 You come first: a board with a question for you reports "needs you" even

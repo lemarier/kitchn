@@ -1,14 +1,16 @@
 # Board audit
 
-What `kitchn board` shows today, view by view, and what gets in the way of
-the owner. Every frame is drawn by the board's own code over a fixed demo
-house and kept as text under
-[`crates/kitchn/tests/snapshots/board/current/`](../../crates/kitchn/tests/snapshots/board/current/),
-at 120x36 and 200x50.
+What `kitchn board` showed before its redesign, view by view, and what got
+in the way of the owner. Every frame was drawn by the board's own code over
+a fixed demo house and kept as text under
+`crates/kitchn/tests/snapshots/board/current/`, at 120x36 and 200x50.
 
-Open the same frames live with `kitchn board --demo` (Tab moves between
-them, q quits). The demo reads nothing from kitchn's home and starts
-nothing.
+The redesign replaced that board with direction B of
+[the directions](board-directions.md), and the old frames with the live
+board's own under
+[`crates/kitchn/tests/snapshots/board/`](../../crates/kitchn/tests/snapshots/board/).
+The frames quoted here are in git history (commit 71ec39df). `kitchn board
+--demo` now opens the redesigned board over the same house.
 
 ## The demo house
 

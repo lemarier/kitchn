@@ -247,6 +247,22 @@ else
     show
 fi
 
+run "$fake_bin" REX_BIN=rex
+if [ "$status" -eq 0 ] && installed aarch64-apple-darwin; then
+    pass "a REX_BIN naming a program on PATH counts as Rex"
+else
+    fail "a REX_BIN naming a program on PATH counts as Rex (status $status)"
+    show
+fi
+
+run "$no_rex_bin" REX_BIN=rex
+if [ "$status" -ne 0 ] && [ ! -e "$dest" ] && contains "REX_BIN=rex is not an executable file or a program on PATH"; then
+    pass "a REX_BIN naming no program on PATH stops, naming it"
+else
+    fail "a REX_BIN naming no program on PATH stops, naming it (status $status)"
+    show
+fi
+
 run "$fake_bin" REX_BIN="$not_executable"
 if [ "$status" -ne 0 ] && [ ! -e "$dest" ] && contains "REX_BIN=$not_executable is not an executable file"; then
     pass "a REX_BIN that is not executable stops, even with rex on PATH"

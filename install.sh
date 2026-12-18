@@ -51,8 +51,14 @@ rex_found() {
     [ -f "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" ]
 }
 if [ -n "${REX_BIN:-}" ]; then
-    if [ ! -f "$REX_BIN" ] || [ ! -x "$REX_BIN" ]; then
-        say "✗ REX_BIN=$REX_BIN is not an executable file. Point it at Rex's rex program, or unset it." >&2
+    # A bare name is looked up on PATH, as kitchn runs it; a path is used
+    # as written.
+    case $REX_BIN in
+        */*) rex_bin=$REX_BIN ;;
+        *) rex_bin=$(command -v "$REX_BIN" 2>/dev/null || true) ;;
+    esac
+    if [ -z "$rex_bin" ] || [ ! -f "$rex_bin" ] || [ ! -x "$rex_bin" ]; then
+        say "✗ REX_BIN=$REX_BIN is not an executable file or a program on PATH. Point it at Rex's rex program, or unset it." >&2
         missing=1
     fi
 elif ! rex_found; then

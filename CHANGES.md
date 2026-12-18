@@ -21,6 +21,8 @@ them.
 - `kitchn hold <task>` keeps an inspection's hand-back from a cook until
   `kitchn hold --off <task>`.
 - The board confirms an answer in a box before sending it.
+- Two `kitchn fix` calls for one cook at once start one fixing agent; the
+  other stops with "kitchn fix <task> is already running (round N)".
 - `kitchn boot` is now `kitchn new`.
 - A worker that asks a question in its terminal is sent back once to ask it
   with `kitchn ask` (setting `askGuard`), and kitchn ships as macOS release

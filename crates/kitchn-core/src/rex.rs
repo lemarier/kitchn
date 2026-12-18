@@ -183,6 +183,15 @@ impl RexCli {
         Ok(self.run(&["block", "close", "-s", b, b])?.is_some())
     }
 
+    /// Whether the Rex server answers at all: without it, a pane that does not
+    /// answer cannot be told from a pane that is gone.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run.
+    pub fn answers(&self) -> Result<bool> {
+        Ok(self.run(&["session", "list"])?.is_some())
+    }
+
     /// Whether the pane still exists.
     ///
     /// # Errors

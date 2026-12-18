@@ -42,6 +42,7 @@ mod status;
 #[cfg(test)]
 mod test_rex;
 mod tidy;
+mod trust;
 mod util;
 mod verdict;
 mod watch;
@@ -375,11 +376,15 @@ enum Command {
         confirm: bool,
     },
     /// Mark a cook finished by hand: it counts as done and tidy closes its tab.
+    #[command(override_usage = "kitchn done <TASK> <WHY>...")]
     Done {
         /// The task id.
         task: String,
-        /// Why it is done.
-        why: String,
+        // Optional to clap, so that a missing reason gets kitchn's message
+        // naming it rather than clap's generic one.
+        /// Why it is done (required; several words need no quotes).
+        #[arg(value_name = "WHY")]
+        why: Vec<String>,
     },
     /// The exact brief a task or a project's sous-chef was started with.
     Brief {
@@ -586,7 +591,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),
-        Command::Done { task, why } => done::run_done(&task, &why),
+        Command::Done { task, why } => done::run_done(&task, &why.join(" ")),
         Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
         Command::Ping { task, text, next } => {
             activity::run_ping(task.as_deref(), &text, next.as_deref())
@@ -854,5 +859,48 @@ mod tests {
         assert!(Cli::try_parse_from(["kitchn", "status", "--record"]).is_err());
         assert!(Cli::try_parse_from(["kitchn", "status", "--json", "--record"]).is_ok());
         assert!(Cli::try_parse_from(["kitchn", "status"]).is_ok());
+    }
+
+    fn done(args: &[&str]) -> std::result::Result<String, String> {
+        let cli = Cli::try_parse_from(["kitchn", "done"].iter().chain(args))
+            .map_err(|e| e.to_string())?;
+        let Command::Done { task, why } = cli.command else {
+            return Err("not done".into());
+        };
+        Ok(format!("{task}: {}", why.join(" ")))
+    }
+
+    #[test]
+    fn done_without_a_reason_names_it() {
+        let cli = Cli::try_parse_from(["kitchn", "done", "shop-i3"])
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let err = run(cli).err().map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some("kitchn done needs a reason: kitchn done shop-i3 \"<why>\"")
+        );
+    }
+
+    #[test]
+    fn done_takes_its_reason_quoted_or_in_words() {
+        assert_eq!(
+            done(&["shop-i3", "merged, checks green"]).as_deref(),
+            Ok("shop-i3: merged, checks green")
+        );
+        assert_eq!(
+            done(&["shop-i3", "merged,", "checks", "green"]).as_deref(),
+            Ok("shop-i3: merged, checks green")
+        );
+        // The usage says the reason is required, as kitchn enforces.
+        let usage = Cli::try_parse_from(["kitchn", "done", "--help"])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            usage.contains("Usage: kitchn done <TASK> <WHY>..."),
+            "{usage}"
+        );
+        // The task itself is still required by clap.
+        assert!(done(&[]).is_err_and(|e| e.contains("<TASK>")));
     }
 }

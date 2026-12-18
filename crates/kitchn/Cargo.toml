@@ -22,6 +22,7 @@ kitchn-core.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = "1.2.3"
 uuid.workspace = true
 
 [lints]
@@ -29,4 +30,3 @@ workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-toml = "1.2.3"

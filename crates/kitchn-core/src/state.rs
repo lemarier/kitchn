@@ -384,6 +384,8 @@ pub enum Cause {
     PaneGone,
     /// A folder-trust dialog on its screen.
     TrustDialog,
+    /// Codex's agent command center on its screen, where no task runs.
+    CommandCenter,
     /// The agent's Rex status (`none` when it reports none).
     RexStatus(String),
 }
@@ -397,6 +399,7 @@ impl fmt::Display for Cause {
             Self::Runner { open: false } => f.write_str("runner gone without an exit code"),
             Self::PaneGone => f.write_str("pane gone"),
             Self::TrustDialog => f.write_str("folder-trust dialog"),
+            Self::CommandCenter => f.write_str("codex command center"),
             Self::RexStatus(state) => write!(f, "rex status {state}"),
         }
     }
@@ -547,23 +550,26 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
         };
         return Ok(seen(state, Cause::PaneGone, result));
     };
-    // A folder-trust dialog reports no status: read the screen for it.
-    if status.records.is_empty() {
-        let screen = rex
-            .screen_tail(block, 15)?
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if screen.contains("do you trust") || screen.contains("one you trust") {
-            return Ok(seen(
-                TaskState::Blocked("trust".into()),
-                Cause::TrustDialog,
-                result,
-            ));
-        }
-    }
     let (state, kind) = status
         .agent_record()
         .map_or(("none", None), |r| (r.state.as_str(), r.kind.clone()));
+    // A folder-trust dialog reports no status, and Codex keeps its last
+    // status on its command center: read the screen for them, unless the
+    // task is finished (its result stands, whatever the pane shows).
+    let codex_unsettled = meta.agent == Agent::Codex && !matches!(state, "blocked" | "error");
+    if !finished && (status.records.is_empty() || codex_unsettled) {
+        let screen = rex
+            .screen_tail(block, screen_lines(meta.agent))?
+            .unwrap_or_default();
+        if let Some(kind) = stalled_screen(meta.agent, &screen) {
+            let cause = if kind == "trust" {
+                Cause::TrustDialog
+            } else {
+                Cause::CommandCenter
+            };
+            return Ok(seen(TaskState::Blocked(kind.into()), cause, result));
+        }
+    }
     let decided = match state {
         "blocked" => TaskState::Blocked(kind.unwrap_or_else(|| "unknown".into())),
         "error" => TaskState::Failed,
@@ -579,6 +585,60 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
         _ => TaskState::Working,
     };
     Ok(seen(decided, Cause::RexStatus(state.to_owned()), result))
+}
+
+/// How much of an agent's screen [`stalled_screen`] reads: Claude's trust
+/// dialog sits at the bottom; Codex's command center names itself on its
+/// first row, above a list that may be empty, so its whole screen.
+const fn screen_lines(agent: Agent) -> usize {
+    match agent {
+        Agent::Claude => 15,
+        Agent::Codex => 200,
+    }
+}
+
+/// The block an agent's screen shows that no status reports: `trust` for
+/// its folder-trust prompt, `stalled` for Codex's agent command center,
+/// where no task runs. Codex's screens are matched on whole lines of its
+/// own interface, not on words a conversation could quote.
+fn stalled_screen(agent: Agent, screen: &str) -> Option<&'static str> {
+    let screen = screen.to_lowercase();
+    match agent {
+        Agent::Claude => {
+            (screen.contains("do you trust") || screen.contains("one you trust")).then_some("trust")
+        }
+        Agent::Codex => {
+            let lines = || {
+                screen
+                    .lines()
+                    .map(|l| l.trim_start_matches(['›', '>', ' ']))
+            };
+            // Its trust prompt also offers "Back to Agent Command Center".
+            if lines().any(|l| l.starts_with("trust this folder?"))
+                && lines().any(|l| l.starts_with("1. trust and continue"))
+            {
+                Some("trust")
+            } else if command_center(&screen) {
+                Some("stalled")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Whether a (lowercased) Codex screen is its agent command center: its
+/// header on the screen's first row and its key help on the last, where
+/// the command center draws them, not anywhere in a conversation.
+fn command_center(screen: &str) -> bool {
+    let rows: Vec<&str> = screen.trim_end().lines().map(str::trim).collect();
+    let header = rows
+        .first()
+        .is_some_and(|r| r.starts_with("agent command center") && r.contains("group:"));
+    let footer = rows
+        .last()
+        .is_some_and(|r| r.starts_with("? help ·") && r.contains("enter open"));
+    rows.len() > 1 && header && footer
 }
 
 #[cfg(test)]
@@ -634,8 +694,11 @@ mod tests {
         fn program_status(&self, _: &BlockId) -> Result<Option<ProgramStatus>> {
             Ok(self.status.clone())
         }
-        fn screen_tail(&self, _: &BlockId, _: usize) -> Result<Option<String>> {
-            Ok(Some(self.screen.into()))
+        /// As Rex's: trailing blank lines trimmed, then the last `lines`.
+        fn screen_tail(&self, _: &BlockId, lines: usize) -> Result<Option<String>> {
+            let all: Vec<&str> = self.screen.trim_end().lines().collect();
+            let skip = all.len().saturating_sub(lines);
+            Ok(Some(all.get(skip..).unwrap_or_default().join("\n")))
         }
     }
 
@@ -821,6 +884,114 @@ mod tests {
             state_of(&home, &m, &trust).ok(),
             Some(TaskState::Blocked("trust".into()))
         );
+    }
+
+    const CODEX_TRUST: &str = include_str!("../tests/fixtures/screens/codex-trust.txt");
+    const CODEX_COMMAND_CENTER: &str =
+        include_str!("../tests/fixtures/screens/codex-command-center.txt");
+
+    fn codex_cook(home: &Home, wt: &Path) -> TaskMeta {
+        let mut m = cook(home, wt);
+        m.agent = Agent::Codex;
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        m
+    }
+
+    #[test]
+    fn codex_trust_and_command_center_screens_are_blocked() {
+        let (_t, home, wt) = setup();
+        let m = codex_cook(&home, &wt);
+        // No status yet: the trust prompt, not "Back to Agent Command Center".
+        let trust = FakeRex {
+            status: Some(ProgramStatus::default()),
+            screen: CODEX_TRUST,
+        };
+        assert_eq!(
+            state_of(&home, &m, &trust).ok(),
+            Some(TaskState::Blocked("trust".into()))
+        );
+        // A stale working status on the command center is still stalled.
+        let mut center = agent("working");
+        center.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(
+            state_of(&home, &m, &center).ok(),
+            Some(TaskState::Blocked("stalled".into()))
+        );
+    }
+
+    #[test]
+    fn codex_screens_quoted_in_a_conversation_are_not_blocks() {
+        let (_t, home, wt) = setup();
+        let m = codex_cook(&home, &wt);
+        let mut quoting = agent("working");
+        quoting.screen = "• The cook stalled on Agent command center and on\n  \"Trust this folder?\", so do you trust it?";
+        assert_eq!(state_of(&home, &m, &quoting).ok(), Some(TaskState::Working));
+        // An agent's own block is kept, whatever its screen shows.
+        let mut blocked = agent("blocked");
+        blocked.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(
+            state_of(&home, &m, &blocked).ok(),
+            Some(TaskState::Blocked("permission".into()))
+        );
+    }
+
+    #[test]
+    fn codex_screens_on_a_claude_pane_and_a_finished_codex_cook() {
+        let (_t, home, wt) = setup();
+        // Claude's own pane never shows Codex's screens.
+        let claude = cook(&home, &wt);
+        let mut center = agent("working");
+        center.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(
+            state_of(&home, &claude, &center).ok(),
+            Some(TaskState::Working)
+        );
+        // A Codex cook whose report is in stays done on its command center.
+        let m = codex_cook(&home, &wt);
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut idle = agent("idle");
+        idle.screen = CODEX_COMMAND_CENTER;
+        assert_eq!(state_of(&home, &m, &idle).ok(), Some(TaskState::Done));
+        // Nor does a pane that reports no status turn it back to blocked.
+        let silent = FakeRex {
+            status: Some(ProgramStatus::default()),
+            screen: CODEX_COMMAND_CENTER,
+        };
+        assert_eq!(state_of(&home, &m, &silent).ok(), Some(TaskState::Done));
+    }
+
+    #[test]
+    fn the_command_center_is_matched_by_header_and_footer_in_place() {
+        // The fixture's header line printed inside a working pane.
+        let quoted =
+            format!("• Here is the fixture:\n{CODEX_COMMAND_CENTER}\n• Next I run the tests.\n› ");
+        assert_eq!(stalled_screen(Agent::Codex, &quoted), None);
+        // Header on top without the footer, or the footer alone: not it.
+        let header = CODEX_COMMAND_CENTER.lines().next().unwrap_or_default();
+        assert_eq!(
+            stalled_screen(Agent::Codex, &format!("{header}\nworking…\n")),
+            None
+        );
+        let footer = CODEX_COMMAND_CENTER.lines().last().unwrap_or_default();
+        assert_eq!(
+            stalled_screen(Agent::Codex, &format!("output\n{footer}\n")),
+            None
+        );
+        assert_eq!(stalled_screen(Agent::Codex, ""), None);
+    }
+
+    #[test]
+    fn the_command_center_header_is_found_above_an_empty_list() {
+        // The fixture keeps the pane's 24 rows: its header is on row 1, far
+        // above the bottom 15 a trust dialog needs.
+        assert_eq!(CODEX_COMMAND_CENTER.lines().count(), 24);
+        assert!(screen_lines(Agent::Codex) >= 24);
+        assert_eq!(
+            stalled_screen(Agent::Codex, CODEX_COMMAND_CENTER),
+            Some("stalled")
+        );
+        let bottom: Vec<&str> = CODEX_COMMAND_CENTER.lines().skip(9).collect();
+        assert_eq!(stalled_screen(Agent::Codex, &bottom.join("\n")), None);
     }
 
     #[test]

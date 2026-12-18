@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Home, TaskId};
+use kitchn_core::{Home, Rex, Role, TaskMeta, state_of};
 
 use crate::code_host::CodeHost;
 
@@ -119,18 +119,68 @@ impl Repo {
         deps
     }
 
-    /// The unmerged branch holding work for an issue: its open cook task's
-    /// branch, else the head of an open pull request that closes it.
-    pub fn issue_branch(&self, home: &Home, issue: u64) -> Option<String> {
-        let id = TaskId::new(&format!("{}-i{issue}", self.name)).ok()?;
-        if let Ok(m) = home.load(&id)
-            && m.is_open()
-            && let Some(b) = m.branch
-        {
-            return Some(b);
-        }
-        self.host.closing_branch(issue)
+    /// The unmerged branch holding work for an issue: the branch of its
+    /// latest cook (see [`latest_attempt`]), else the head of an open pull
+    /// request that closes it.
+    pub fn issue_branch(&self, home: &Home, rex: &impl Rex, issue: u64) -> Option<String> {
+        let stem = format!("{}-i{issue}", self.name);
+        let cooks: Vec<(u32, bool, TaskMeta)> = home
+            .task_ids()
+            .ok()?
+            .into_iter()
+            .filter_map(|id| {
+                let n = attempt_of(&stem, id.as_str())?;
+                let m = home.load(&id).ok()?;
+                (m.role == Role::Cook
+                    && m.is_open()
+                    && m.issue == Some(issue)
+                    && m.branch.is_some())
+                .then_some(m)
+                .map(|m| {
+                    // A state that cannot be read counts as working.
+                    let live = state_of(home, &m, rex).map_or(true, |s| !s.is_settled());
+                    (n, live, m)
+                })
+            })
+            .collect();
+        latest_attempt(cooks.iter().map(|(n, live, m)| (*n, *live, m)))
+            .and_then(|m| m.branch.clone())
+            .or_else(|| self.host.closing_branch(issue))
     }
+}
+
+/// The attempt `name` is of a brief whose first task, branch or worktree is
+/// named `stem`: 1 for `stem` itself, `n` for `stem-n` (n ≥ 2), else none.
+#[must_use]
+pub fn attempt_of(stem: &str, name: &str) -> Option<u32> {
+    if name == stem {
+        return Some(1);
+    }
+    let n = name.strip_prefix(stem)?.strip_prefix('-')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
+        return None;
+    }
+    n.parse().ok().filter(|n| *n >= 2)
+}
+
+/// The suffix of a brief's next attempt after those that exist: none
+/// existing gives the stem itself (empty); else `-(highest + 1)`, never a
+/// gap below the highest.
+#[must_use]
+pub fn next_suffix(existing: impl IntoIterator<Item = u32>) -> Option<String> {
+    match existing.into_iter().max() {
+        None => Some(String::new()),
+        Some(top) => top.max(1).checked_add(1).map(|n| format!("-{n}")),
+    }
+}
+
+/// The latest of a brief's unreleased attempts, `(attempt, working, item)`:
+/// the highest attempt that is working, else the highest one.
+pub fn latest_attempt<T>(attempts: impl IntoIterator<Item = (u32, bool, T)>) -> Option<T> {
+    attempts
+        .into_iter()
+        .max_by_key(|(n, live, _)| (*live, *n))
+        .map(|(_, _, t)| t)
 }
 
 /// Issue numbers on "Depends on" lines (optionally bold), in order of appearance.
@@ -273,6 +323,131 @@ fn default_base(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attempts_are_read_from_names() {
+        assert_eq!(attempt_of("shop-i12", "shop-i12"), Some(1));
+        assert_eq!(attempt_of("shop-i12", "shop-i12-2"), Some(2));
+        assert_eq!(attempt_of("shop-i12", "shop-i12-17"), Some(17));
+        for other in [
+            "shop-i1",
+            "shop-i120",
+            "shop-i12-",
+            "shop-i12-1",
+            "shop-i12-02",
+            "shop-i12-2x",
+            "shop-i12-inspect-1",
+        ] {
+            assert_eq!(attempt_of("shop-i12", other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_next_attempt_follows_the_highest_and_fills_no_gap() {
+        assert_eq!(next_suffix([]).as_deref(), Some(""));
+        assert_eq!(next_suffix([1]).as_deref(), Some("-2"));
+        // -2 is gone, -3 remains: -4, not -2.
+        assert_eq!(next_suffix([1, 3]).as_deref(), Some("-4"));
+        // Only a later attempt left (the first dishwashed): still after it.
+        assert_eq!(next_suffix([5]).as_deref(), Some("-6"));
+        assert_eq!(next_suffix([u32::MAX]), None);
+    }
+
+    /// Every pane idle: a task marked done reads done, any other working.
+    struct Idle;
+    impl Rex for Idle {
+        fn program_status(
+            &self,
+            _: &kitchn_core::BlockId,
+        ) -> kitchn_core::Result<Option<kitchn_core::ProgramStatus>> {
+            Ok(Some(kitchn_core::ProgramStatus {
+                records: vec![kitchn_core::StatusRecord {
+                    id: None,
+                    state: "idle".into(),
+                    kind: None,
+                    msg: None,
+                }],
+            }))
+        }
+        fn screen_tail(
+            &self,
+            _: &kitchn_core::BlockId,
+            _: usize,
+        ) -> kitchn_core::Result<Option<String>> {
+            Ok(Some(String::new()))
+        }
+    }
+
+    fn save(home: &Home, id: &str, issue: Option<u64>, done: bool, released: bool) {
+        let m = TaskMeta {
+            id: kitchn_core::TaskId::new(id).unwrap_or_else(|e| unreachable!("{e}")),
+            role: Role::Cook,
+            repo: "o/shop".into(),
+            root: "/src/shop".into(),
+            worktree: None,
+            agent: kitchn_core::Agent::Claude,
+            window: None,
+            block: Some(
+                kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}")),
+            ),
+            issue,
+            pr: None,
+            branch: Some(format!("d/{id}")),
+            subject: None,
+            created_at: None,
+            released_at: released.then(|| "2026-12-18T10:00:00Z".to_owned()),
+            done: done.then(|| kitchn_core::MarkedDone {
+                at: "2026-12-18T10:00:00Z".into(),
+                why: "merged".into(),
+            }),
+            extra: std::collections::BTreeMap::new(),
+        };
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn an_issue_stacks_on_its_latest_unreleased_cook() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let repo = Repo {
+            root: tmp.path().to_path_buf(),
+            name: "shop".into(),
+            project: "shop".into(),
+            slug: "o/shop".into(),
+            host: CodeHost::Local {
+                name: "shop".into(),
+            },
+        };
+        let branch = || repo.issue_branch(&home, &Idle, 12);
+        assert_eq!(branch(), None);
+        save(&home, "shop-i12", Some(12), true, false);
+        assert_eq!(branch().as_deref(), Some("d/shop-i12"));
+        // A done -3 and a working -2 (taken later): the working one.
+        save(&home, "shop-i12-3", Some(12), true, false);
+        save(&home, "shop-i12-2", Some(12), false, false);
+        assert_eq!(branch().as_deref(), Some("d/shop-i12-2"));
+        // -2 released: the highest of the rest.
+        save(&home, "shop-i12-2", Some(12), false, true);
+        assert_eq!(branch().as_deref(), Some("d/shop-i12-3"));
+        // A written task whose words make the same id, without the issue,
+        // is not the issue's cook.
+        save(&home, "shop-i12-4", None, false, false);
+        assert_eq!(branch().as_deref(), Some("d/shop-i12-3"));
+    }
+
+    #[test]
+    fn the_latest_attempt_is_the_highest_working_else_the_highest() {
+        assert_eq!(latest_attempt::<&str>([]), None);
+        assert_eq!(
+            latest_attempt([(1, false, "a"), (3, false, "c"), (2, false, "b")]),
+            Some("c")
+        );
+        assert_eq!(
+            latest_attempt([(1, false, "a"), (3, false, "c"), (2, true, "b")]),
+            Some("b")
+        );
+        assert_eq!(latest_attempt([(4, true, "d"), (2, true, "b")]), Some("d"));
+    }
 
     #[test]
     fn slugify_keeps_whole_words_under_the_limit() {

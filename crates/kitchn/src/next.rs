@@ -90,6 +90,8 @@ struct RepoData {
 #[derive(Debug, Clone)]
 pub struct Cook {
     issue: u64,
+    /// Which attempt at the issue it is: 1, then 2 for `-2` (a re-cook) …
+    attempt: u32,
     id: String,
     agent: String,
     state: TaskState,
@@ -320,7 +322,18 @@ pub fn classify(
                 .map(move |n| (n.number, pr))
         })
         .collect();
-    let cook_for: BTreeMap<u64, &Cook> = cooks.iter().map(|c| (c.issue, c)).collect();
+    // An issue's latest attempt: a working one, else the highest.
+    let mut attempts: BTreeMap<u64, Vec<(u32, bool, &Cook)>> = BTreeMap::new();
+    for c in cooks {
+        attempts
+            .entry(c.issue)
+            .or_default()
+            .push((c.attempt, !c.state.is_settled(), c));
+    }
+    let cook_for: BTreeMap<u64, &Cook> = attempts
+        .into_iter()
+        .filter_map(|(issue, a)| Some((issue, crate::repo::latest_attempt(a)?)))
+        .collect();
     let order: BTreeMap<u64, (u64, usize)> = issues
         .iter()
         .flat_map(|i| {
@@ -490,8 +503,11 @@ fn read(dir: &Path) -> Result<(std::path::PathBuf, Vec<Item>)> {
                 (Some(wt), s) if *s != TaskState::Done => changed_files(wt, &base),
                 _ => BTreeSet::new(),
             };
+            let issue = m.issue?;
             Some(Cook {
-                issue: m.issue?,
+                issue,
+                attempt: crate::repo::attempt_of(&format!("{}-i{issue}", repo.name), m.id.as_str())
+                    .unwrap_or(1),
                 id: m.id.to_string(),
                 agent: m.agent.to_string(),
                 state,
@@ -610,6 +626,7 @@ mod tests {
     fn cook(issue: u64, state: TaskState, keys: &[&str]) -> Cook {
         Cook {
             issue,
+            attempt: 1,
             id: format!("r-i{issue}"),
             agent: "claude".into(),
             state,
@@ -619,6 +636,38 @@ mod tests {
 
     fn state_of_item(items: &[Item], n: u64) -> Option<NextState> {
         items.iter().find(|i| i.number == n).map(|i| i.state)
+    }
+
+    #[test]
+    fn a_re_cook_at_work_shows_over_the_done_first_attempt() {
+        let attempt = |n: u32, state: TaskState| Cook {
+            attempt: n,
+            id: if n == 1 {
+                "r-i12".into()
+            } else {
+                format!("r-i12-{n}")
+            },
+            ..cook(12, state, &[])
+        };
+        let shown = |cooks: &[Cook]| {
+            classify(&[issue(12)], &[], cooks, &BTreeMap::new())
+                .first()
+                .map(|i| (i.state, i.task.clone().unwrap_or_default()))
+        };
+        // The working -2 listed before the done first (task folder order).
+        assert_eq!(
+            shown(&[attempt(2, TaskState::Working), attempt(1, TaskState::Done)]),
+            Some((NextState::Cooking, "r-i12-2".into()))
+        );
+        // Both settled: the highest attempt.
+        assert_eq!(
+            shown(&[attempt(1, TaskState::Done), attempt(3, TaskState::Failed)]),
+            Some((NextState::Cooking, "r-i12-3".into()))
+        );
+        assert_eq!(
+            shown(&[attempt(3, TaskState::Done), attempt(1, TaskState::Failed)]),
+            Some((NextState::Cooked, "r-i12-3".into()))
+        );
     }
 
     #[test]

@@ -475,6 +475,13 @@ impl Inbox {
         self.drafts.entry((q.task.clone(), q.n)).or_default()
     }
 
+    /// Whether Enter sends something now: the highlighted option, or a
+    /// typed answer that is not blank.
+    #[must_use]
+    pub fn can_send(&self, q: &QuestionRow) -> bool {
+        self.cursor < q.options.len() || !self.draft(q).trim().is_empty()
+    }
+
     fn draft(&self, q: &QuestionRow) -> &str {
         self.drafts
             .get(&(q.task.clone(), q.n))

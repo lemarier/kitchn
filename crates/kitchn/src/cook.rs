@@ -85,7 +85,8 @@ impl Order {
     /// folder to cook in.
     ///
     /// # Errors
-    /// As [`Self::from_cli`] and [`crate::workspace::pick`].
+    /// As [`Self::from_cli`] and [`crate::workspace::pick`], and when
+    /// `--repo` is not exactly a member's folder name.
     pub fn in_dir(
         dir: &Path,
         repo: Option<&str>,
@@ -105,6 +106,20 @@ impl Order {
             }
             None => what.unwrap_or_default(),
         };
+        // --repo names a member exactly: a part of a name could pick another
+        // repository (`api` for `api-tools` once `api` is gone).
+        if let Some(r) = repo {
+            let names: Vec<&str> = members
+                .iter()
+                .filter_map(|m| m.file_name().and_then(|n| n.to_str()))
+                .collect();
+            if !names.contains(&r) {
+                bail!(
+                    "no repository {r} in this workspace; --repo takes one of {}",
+                    names.join(", ")
+                );
+            }
+        }
         let (checkout, rest) = crate::workspace::pick(&members, repo, text.trim())?;
         Ok((checkout, Self::parse(&rest)?))
     }
@@ -493,6 +508,42 @@ mod tests {
         assert_eq!(task.tab(), "cook: Rename the export settings");
         assert_eq!(Order::Issue(12).key(), "i12");
         assert_eq!(Order::Issue(12).tab(), "cook #12");
+    }
+
+    #[test]
+    fn repo_names_a_workspace_member_exactly() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        for name in ["api", "api-tools"] {
+            fs::create_dir_all(tmp.path().join(name).join(".git"))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let pick = |repo: &str| {
+            Order::in_dir(tmp.path(), Some(repo), Some("#3".into()), None)
+                .map(|(dir, order)| (dir.file_name().map(std::borrow::ToOwned::to_owned), order))
+        };
+        let (dir, order) = pick("api").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(dir.as_deref(), Some(std::ffi::OsStr::new("api")));
+        assert_eq!(order, Order::Issue(3));
+        // A part of a name is refused, not matched to the one it fits.
+        let err = pick("tools")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.starts_with("no repository tools in this workspace"),
+            "{err}"
+        );
+        // Once api is gone, --repo api does not fall through to api-tools.
+        fs::remove_dir_all(tmp.path().join("api")).unwrap_or_else(|e| unreachable!("{e}"));
+        let err = pick("api").err().map(|e| e.to_string()).unwrap_or_default();
+        assert_eq!(
+            err,
+            "no repository api in this workspace; --repo takes one of api-tools"
+        );
+        // Without --repo, a `<repo>: ` prefix still picks by part of a name.
+        let (dir, _) = Order::in_dir(tmp.path(), None, Some("tools: #3".into()), None)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new("api-tools")));
     }
 
     #[test]

@@ -647,7 +647,12 @@ impl App {
         ])
         .areas(frame.area());
         let Some(snap) = &self.snap else {
-            frame.render_widget(Paragraph::new("reading tasks…").dim(), body);
+            // The Issues list needs no snapshot: draw it as soon as it is read.
+            if self.view == View::Issues {
+                self.issues.draw(frame, body, self.project.is_some());
+            } else {
+                frame.render_widget(Paragraph::new("reading tasks…").dim(), body);
+            }
             self.draw_foot(frame, foot);
             return;
         };
@@ -833,26 +838,37 @@ impl App {
     /// Where the owner is, for the key bar (not typing).
     fn mode(&self) -> crate::board_keys::Mode {
         use crate::board_keys::Mode;
+        let terminal = self.selected_block().is_some();
         match self.view {
-            View::Tasks if self.detail.is_some() => Mode::Detail,
+            View::Tasks if self.detail.is_some() => Mode::Detail { terminal },
             View::Tasks => Mode::Tasks {
                 project: self.project.is_some(),
                 rows: self
                     .snap
                     .as_ref()
-                    .is_some_and(|s| !visible(&s.tasks, self.filter, &self.query).is_empty()),
+                    .map_or(0, |s| visible(&s.tasks, self.filter, &self.query).len()),
+                terminal,
                 query: !self.query.is_empty(),
             },
             View::Issues => Mode::Issues {
                 project: self.project.is_some(),
-                many: self.issues.len() > 1,
+                rows: self.issues.len(),
                 selected: self.issues.selected_ready(),
                 loading: self.issues.loading(),
             },
-            View::Questions => Mode::Questions {
-                history: self.inbox.history,
-                any: self.selected_question().is_some(),
-            },
+            View::Questions => {
+                let q = self.selected_question();
+                Mode::Questions {
+                    history: self.inbox.history,
+                    shown: self
+                        .snap
+                        .as_ref()
+                        .map_or(0, |s| self.inbox.shown(&s.questions, &s.answered).len()),
+                    send: q.is_some_and(|q| self.inbox.can_send(q)),
+                    options: q.is_some_and(|q| !q.options.is_empty()),
+                    terminal,
+                }
+            }
             View::Setup => Mode::Setup {
                 ready: self.setup.is_some(),
             },
@@ -1342,8 +1358,10 @@ impl App {
             KeyCode::Char(c) => draft.push(c),
             KeyCode::Enter if !draft.trim().is_empty() => {
                 let what = draft.trim().to_owned();
-                self.new_cook = None;
-                self.start_cook(what, None);
+                // The draft stays until the launch is accepted.
+                if self.start_cook(what, None) {
+                    self.new_cook = None;
+                }
             }
             _ => {}
         }
@@ -1351,15 +1369,15 @@ impl App {
 
     /// Starts `kitchn cook` for this board's project off the UI thread; in
     /// a workspace `repo` names the repository. One at a time, so no
-    /// outcome goes unseen.
-    fn start_cook(&mut self, what: String, repo: Option<String>) {
+    /// outcome goes unseen. Returns whether it started.
+    fn start_cook(&mut self, what: String, repo: Option<String>) -> bool {
         if self.cook_rx.is_some() {
             self.message = "a cook is still starting: wait for its answer".into();
-            return;
+            return false;
         }
         let Some(root) = self.project_root() else {
             self.message = "this project's checkout is unknown: run kitchn boot in it".into();
-            return;
+            return false;
         };
         let (tx, rx) = mpsc::channel();
         self.cook_rx = Some(rx);
@@ -1386,6 +1404,7 @@ impl App {
             };
             let _ = tx.send(text);
         });
+        true
     }
 
     /// This board's project's checkout (a workspace's folder), from its
@@ -1420,7 +1439,9 @@ impl App {
             KeyCode::Enter if self.project.is_none() => self.message = NEEDS_PROJECT.into(),
             KeyCode::Enter if self.issues.loading() => {}
             KeyCode::Enter => match self.issues.enter() {
-                Some(Enter::Cook { repo, what }) => self.start_cook(what, repo),
+                Some(Enter::Cook { repo, what }) => {
+                    self.start_cook(what, repo);
+                }
                 Some(Enter::Waits(why)) => self.message = why,
                 None => {}
             },
@@ -2084,6 +2105,7 @@ mod tests {
         app.issues
             .take(vec![(None, Ok(crate::board_issues::tests::fixture()))]);
         app.view = View::Issues;
+        screen(&mut app, 100);
         app.issues_key(KeyCode::Down);
         app.issues_key(KeyCode::Down);
         assert!(!app.issues_key(KeyCode::Enter));
@@ -2120,12 +2142,68 @@ mod tests {
     }
 
     #[test]
-    fn a_second_cook_waits_for_the_first_answer() {
+    fn a_second_cook_waits_for_the_first_answer_and_keeps_its_draft() {
         let mut app = board(Some("eu"));
         let (_tx, rx) = mpsc::channel();
         app.cook_rx = Some(rx);
-        app.start_cook("#5".into(), None);
+        app.new_cook = Some("fix the export page".into());
+        app.new_cook_key(KeyCode::Enter);
         assert_eq!(app.message, "a cook is still starting: wait for its answer");
+        assert_eq!(app.new_cook.as_deref(), Some("fix the export page"));
+    }
+
+    #[test]
+    fn issues_read_before_the_first_snapshot_show_before_enter_acts() {
+        let mut app = App::blank(Some("eu"));
+        app.issues
+            .take(vec![(None, Ok(crate::board_issues::tests::fixture()))]);
+        app.view = View::Issues;
+        // Not drawn yet: Enter does nothing and the bar does not offer it.
+        app.issues_key(KeyCode::Down);
+        app.issues_key(KeyCode::Up);
+        assert!(app.issues.enter().is_none());
+        let lines = screen(&mut app, 100);
+        assert!(
+            lines.iter().any(|l| l.contains("▌ #3")),
+            "the rows show without a snapshot: {lines:#?}"
+        );
+        assert!(app.issues.enter().is_some());
+    }
+
+    #[test]
+    fn the_key_bar_offers_only_what_the_state_can_do() {
+        let mut app = board(Some("eu"));
+        app.take(Snapshot {
+            tasks: vec![
+                row("a", TaskState::Working, true),
+                row("b", TaskState::Working, true),
+            ],
+            ..Snapshot::default()
+        });
+        // Two tasks: ↑↓ moves; neither has a terminal to open.
+        assert_eq!(
+            screen(&mut app, 120).last().map(String::as_str),
+            Some(
+                "n new cook · / search · f filter · ⏎ open · ↑↓ select · ⇥ views · r refresh · q quit"
+            )
+        );
+        // One free-text question with nothing typed: Enter and ↑↓ do nothing.
+        let asked: kitchn_core::Question = serde_json::from_value(serde_json::json!({
+            "n": 1, "task": "eu-i3", "asked_at": "2026-12-17T10:00:00Z",
+            "text": "What should the export be called?"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let q = QuestionRow::new(&asked, "cook #3".into());
+        assert!(q.options.is_empty());
+        app.take(Snapshot {
+            questions: vec![q],
+            ..Snapshot::default()
+        });
+        app.view = View::Questions;
+        assert_eq!(
+            screen(&mut app, 120).last().map(String::as_str),
+            Some("type your own · ⌃a answered · ⇥ views · ⌃c quit")
+        );
     }
 
     #[test]

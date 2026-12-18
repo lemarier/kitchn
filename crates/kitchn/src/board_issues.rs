@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use crate::next::{Item, NextState};
 
@@ -108,6 +108,9 @@ pub struct Issues {
     rx: Option<mpsc::Receiver<Loaded>>,
     /// A list has been read once.
     loaded: bool,
+    /// The list read last has been drawn: until then Enter does nothing,
+    /// so it never acts on an issue the owner has not seen.
+    drawn: std::cell::Cell<bool>,
 }
 
 impl Issues {
@@ -152,6 +155,7 @@ impl Issues {
     pub fn take(&mut self, loaded: Loaded) {
         (self.rows, self.errors) = rows(loaded);
         self.loaded = true;
+        self.drawn.set(false);
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
     }
 
@@ -168,10 +172,19 @@ impl Issues {
         self.rows.len()
     }
 
-    /// Whether the selected issue is ready; None when there is none.
+    /// Whether the selected issue is ready; None when there is none or
+    /// the list is not drawn yet.
     #[must_use]
     pub fn selected_ready(&self) -> Option<bool> {
-        self.rows.get(self.selected).map(|r| r.ready)
+        self.shown().map(|r| r.ready)
+    }
+
+    /// The selected issue, once the list holding it has been drawn.
+    fn shown(&self) -> Option<&IssueRow> {
+        self.drawn
+            .get()
+            .then(|| self.rows.get(self.selected))
+            .flatten()
     }
 
     pub fn down(&mut self) {
@@ -185,10 +198,10 @@ impl Issues {
         self.selected = self.selected.saturating_sub(1);
     }
 
-    /// What Enter does on the selected issue.
+    /// What Enter does on the selected issue; nothing before it is drawn.
     #[must_use]
     pub fn enter(&self) -> Option<Enter> {
-        let r = self.rows.get(self.selected)?;
+        let r = self.shown()?;
         Some(if r.ready {
             Enter::Cook {
                 repo: r.repo.clone(),
@@ -219,28 +232,36 @@ impl Issues {
         let room = usize::from(inner.height).max(1);
         let first = at.saturating_sub(room - 1);
         let shown: Vec<Line> = lines.into_iter().skip(first).map(|(_, l)| l).collect();
-        // Rows fit the width already; only a long error wraps.
-        frame.render_widget(Paragraph::new(shown).wrap(Wrap { trim: false }), inner);
+        // Every line fits the width: one line is one screen row, so the
+        // scroll above keeps the selected issue on screen.
+        frame.render_widget(Paragraph::new(shown), inner);
+        if project && !self.rows.is_empty() && inner.height > 0 {
+            self.drawn.set(true);
+        }
     }
 
     /// The tab's lines, each with the row it shows, if any.
     fn lines(&self, project: bool, width: usize) -> Vec<(Option<usize>, Line<'static>)> {
         let mut out = Vec::new();
         if !project {
-            out.push((
-                None,
-                Line::from("Issues are listed per project: kitchn board <project>").dim(),
-            ));
+            for l in wrap(
+                "Issues are listed per project: kitchn board <project>",
+                width,
+            ) {
+                out.push((None, Line::from(l).dim()));
+            }
             return out;
         }
         if self.loading() {
-            out.push((None, Line::from("reading issues…").dim()));
+            out.push((None, Line::from(cut("reading issues…", width)).dim()));
         }
         for e in &self.errors {
-            out.push((None, Line::from(format!("can't read issues: {e}")).red()));
+            for l in wrap(&format!("can't read issues: {e}"), width) {
+                out.push((None, Line::from(l).red()));
+            }
         }
         if self.loaded && self.rows.is_empty() && self.errors.is_empty() {
-            out.push((None, Line::from("No open issues.").dim()));
+            out.push((None, Line::from(cut("No open issues.", width)).dim()));
         }
         let mut heading = None;
         for (i, r) in self.rows.iter().enumerate() {
@@ -252,9 +273,9 @@ impl Issues {
                 out.push((
                     None,
                     if r.ready {
-                        Line::from("ready to cook").bold().green()
+                        Line::from(cut("ready to cook", width)).bold().green()
                     } else {
-                        Line::from("waiting").bold().yellow()
+                        Line::from(cut("waiting", width)).bold().yellow()
                     },
                 ));
             }
@@ -264,29 +285,64 @@ impl Issues {
     }
 }
 
-/// One issue: its number, title and reason, fit to `width` columns.
+/// One issue on one line of `width` columns: its number (and repository
+/// in a workspace), title and reason, each cut with "…" to fit.
 fn row_line(r: &IssueRow, on: bool, width: usize) -> Line<'static> {
     let bar = if on {
         Span::from("▌ ").fg(Color::Cyan)
     } else {
         Span::from("  ")
     };
-    let label = pad(&r.label(), 7);
-    let why_room = cols(&r.why).min(width * 2 / 5);
-    let title_room = width.saturating_sub(2 + cols(&label) + 2 + why_room);
+    let room = width.saturating_sub(2);
+    // The label takes at most a third, the reason at most two fifths.
+    let label_cap = room / 3;
+    // A long repository name gives way; the number stays whole.
+    let number = format!("#{}", r.number);
+    let label = match &r.repo {
+        Some(repo) => {
+            let repo_room = label_cap.saturating_sub(cols(&number) + 1);
+            format!("{} {number}", cut(repo, repo_room))
+        }
+        None => number,
+    };
+    let label = pad(&label, cols(&label).max(7.min(label_cap)));
+    let after_label = room.saturating_sub(cols(&label));
+    let why_room = cols(&r.why)
+        .min(room * 2 / 5)
+        .min(after_label.saturating_sub(2));
+    let title_room = after_label.saturating_sub(why_room + 2);
     let title = pad(&cut(&r.title, title_room), title_room);
     let title = if on {
         Span::from(title).bold().fg(Color::Cyan)
     } else {
         Span::from(title)
     };
-    let why = Span::from(format!("  {}", cut(&r.why, why_room)));
+    let gap = if after_label >= 2 { "  " } else { "" };
+    let why = Span::from(format!("{gap}{}", cut(&r.why, why_room)));
     Line::from(vec![
         bar,
         Span::from(label).dim(),
         title,
         if r.ready { why.dim() } else { why.yellow() },
     ])
+}
+
+/// `text` broken into lines of at most `width` columns.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for ch in text.chars() {
+        let w = cols(ch.encode_utf8(&mut [0; 4]));
+        if used + w > width.max(1) {
+            lines.push(String::new());
+            used = 0;
+        }
+        used += w;
+        if let Some(last) = lines.last_mut() {
+            last.push(ch);
+        }
+    }
+    lines
 }
 
 /// How many terminal columns `text` takes (a CJK character takes two).
@@ -386,11 +442,37 @@ pub mod tests {
         assert!(none.is_empty() && errors.is_empty());
     }
 
+    /// `tab` drawn at `width` x `height`, as text.
+    fn drawn(tab: &Issues, width: u16, height: u16) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        term.draw(|f| tab.draw(f, f.area(), true))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn enter_does_nothing_until_the_list_is_drawn() {
+        let mut tab = Issues::default();
+        tab.take(vec![(None, Ok(fixture()))]);
+        assert_eq!(tab.enter(), None);
+        assert_eq!(tab.selected_ready(), None);
+        drawn(&tab, 60, 20);
+        assert_eq!(tab.enter(), Some(cook(None, "#3")));
+        // A fresh list waits for its own drawing.
+        tab.take(vec![(None, Ok(fixture()))]);
+        assert_eq!(tab.enter(), None);
+    }
+
     #[test]
     fn enter_cooks_a_ready_issue_and_explains_a_waiting_one() {
         let mut tab = Issues::default();
         assert_eq!(tab.enter(), None);
         tab.take(vec![(None, Ok(fixture()))]);
+        drawn(&tab, 60, 20);
         assert_eq!(tab.enter(), Some(cook(None, "#3")));
         tab.down();
         tab.down();
@@ -463,14 +545,7 @@ pub mod tests {
         for _ in 0..11 {
             tab.down();
         }
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        term.draw(|f| tab.draw(f, f.area(), true))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        let buf = term.backend().buffer();
-        let text: Vec<String> = (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
-            .collect();
+        let text = drawn(&tab, 60, 10);
         assert!(text.iter().any(|l| l.contains("▌ #12")), "{text:#?}");
         for (_, l) in tab.lines(true, 56) {
             assert!(l.width() <= 56, "{l}");
@@ -478,9 +553,36 @@ pub mod tests {
     }
 
     #[test]
+    fn long_repository_names_and_errors_keep_one_issue_per_line() {
+        let long = "a-repository-name-far-longer-than-any-narrow-pane-could-show";
+        let mut tab = Issues::default();
+        tab.take(vec![
+            (Some("web".into()), Err("x".repeat(300))),
+            (Some(long.into()), Ok((1..=12).map(wide).collect())),
+        ]);
+        for _ in 0..11 {
+            tab.down();
+        }
+        let text = drawn(&tab, 60, 12);
+        let last = text
+            .iter()
+            .find(|l| l.contains("▌ "))
+            .unwrap_or_else(|| unreachable!("{text:#?}"));
+        assert!(last.contains("#12"), "{text:#?}");
+        for width in [10, 20, 56, 96] {
+            for (_, l) in tab.lines(true, width) {
+                assert!(l.width() <= width, "{width}: {l}");
+            }
+        }
+        assert_eq!(wrap("abcdef", 4), ["abcd", "ef"]);
+        assert_eq!(wrap("", 4), [""]);
+    }
+
+    #[test]
     fn a_workspace_issue_names_its_repository_apart() {
         let mut tab = Issues::default();
         tab.take(vec![(Some("api service".into()), Ok(fixture()))]);
+        drawn(&tab, 60, 20);
         assert_eq!(tab.enter(), Some(cook(Some("api service"), "#3")));
     }
 }

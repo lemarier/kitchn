@@ -1,0 +1,774 @@
+//! The one way kitchn types a line into a running sous-chef: update notes,
+//! context notices, draft-ready notices and memory proposals all go through
+//! [`tell_sous`].
+//!
+//! A line is first written to the sous-chef's outbox (`sous/<name>/outbox/
+//! <key>.json`), then delivered under its lock when its pane is open and
+//! its opening message was seen received: the input line is cleared
+//! (Ctrl-U), the line typed and Enter pressed, and only then is the key's
+//! marker written (`sous/<name>/delivered/<key>`). A line that cannot go
+//! now stays in the outbox, and every ensure and keep-alive sweep drains it
+//! the same way. A key is delivered at most once; a line no longer worth
+//! saying (a version already received, a proposal decided, a draft
+//! replaced) is dropped instead.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use kitchn_core::{BlockId, Home, ProposalId, RexCli};
+use serde::{Deserialize, Serialize};
+
+use crate::changes::{Receipt, Version};
+use crate::keepalive::{SousLock, present};
+use crate::sous::Sous;
+
+/// The folder of lines waiting to be delivered.
+const OUTBOX: &str = "outbox";
+
+/// The folder of delivered keys.
+const DELIVERED: &str = "delivered";
+
+/// How long a teller waits for another kitchn holding the sous-chef; past
+/// it, the line waits in the outbox for the next drain.
+const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long a delivered marker is kept: past it, each kind's own record
+/// (the announced version, the told ledger, the context run) stops repeats.
+const KEEP_DELIVERED: Duration = Duration::from_hours(30 * 24);
+
+/// The longest key value, in bytes.
+const MAX_VALUE: usize = 128;
+
+/// What a line is, and so whether it was already delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Key {
+    /// The update note bringing the sous-chef to this version.
+    News(Version),
+    /// A worker's memory proposal.
+    Proposal(ProposalId),
+    /// The accepted context, made at this commit, has gone stale.
+    ContextStale(String),
+    /// A context draft (`<task>@<hash>`) waits for a decision.
+    ContextDraft(String),
+}
+
+impl Key {
+    /// A stale-context key for the accepted context's commit.
+    ///
+    /// # Errors
+    /// When the commit is not a safe file name.
+    pub fn context_stale(commit: &str) -> Result<Self> {
+        Ok(Self::ContextStale(checked(commit)?))
+    }
+
+    /// A draft-ready key for a draft's `<task>@<hash>`.
+    ///
+    /// # Errors
+    /// When the name is not a safe file name.
+    pub fn context_draft(draft: &impl fmt::Display) -> Result<Self> {
+        Ok(Self::ContextDraft(checked(&draft.to_string())?))
+    }
+}
+
+/// `value`, when it is a safe file name part.
+fn checked(value: &str) -> Result<String> {
+    let safe = !value.is_empty()
+        && value.len() <= MAX_VALUE
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'));
+    if !safe {
+        bail!("{value:?} cannot name a sous-chef message");
+    }
+    Ok(value.to_owned())
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::News(v) => write!(f, "news.{v}"),
+            Self::Proposal(id) => write!(f, "proposal.{}", id.as_str()),
+            Self::ContextStale(c) => write!(f, "context-stale.{c}"),
+            Self::ContextDraft(d) => write!(f, "context-draft.{d}"),
+        }
+    }
+}
+
+impl FromStr for Key {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let (kind, value) = s
+            .split_once('.')
+            .ok_or_else(|| anyhow!("{s:?} is not a sous-chef message key"))?;
+        match kind {
+            "news" => Ok(Self::News(value.parse()?)),
+            "proposal" => Ok(Self::Proposal(ProposalId::new(value)?)),
+            "context-stale" => Ok(Self::ContextStale(checked(value)?)),
+            "context-draft" => Ok(Self::ContextDraft(checked(value)?)),
+            _ => bail!("{s:?} is not a sous-chef message key"),
+        }
+    }
+}
+
+/// What became of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Told {
+    /// Typed and entered now.
+    Delivered,
+    /// Its key was delivered before: nothing typed.
+    Already,
+    /// It waits in the outbox: the sous-chef is busy, off, closed, or its
+    /// opening message is not yet seen received.
+    Queued,
+}
+
+impl Told {
+    /// Whether the sous-chef has the line.
+    #[must_use]
+    pub fn reached(self) -> bool {
+        match self {
+            Self::Delivered | Self::Already => true,
+            Self::Queued => false,
+        }
+    }
+}
+
+/// Proof that the caller holds the sous-chef's lock.
+pub struct Held<'a> {
+    _lock: &'a SousLock,
+}
+
+impl<'a> Held<'a> {
+    /// The caller's hold on the sous-chef.
+    pub fn by(lock: &'a SousLock) -> Self {
+        Self { _lock: lock }
+    }
+}
+
+/// A line waiting in the outbox.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Queued {
+    text: String,
+    /// When it was queued (UTC, to the millisecond), for the order.
+    at: String,
+}
+
+/// Tells `sous` the line `text` under `key`: delivered now when it can be,
+/// else kept in its outbox for the next drain.
+///
+/// # Errors
+/// When the sous-chef's folder is a link or outside the house, a record
+/// cannot be read or written, or Rex refuses the line (it stays queued).
+pub fn tell_sous(
+    home: &Home,
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    key: &Key,
+    text: &str,
+) -> Result<Told> {
+    let dir = own_folder(home, sous)?;
+    queue_in(&dir, key, text)?;
+    let Some(lock) = SousLock::take(&dir, LOCK_PATIENCE)? else {
+        return Ok(Told::Queued);
+    };
+    let held = Held::by(&lock);
+    if let Some(told) = settled(home, sous, &dir, key, &held)? {
+        return Ok(told);
+    }
+    let Some(block) = ready(home, rex, sous)? else {
+        return Ok(Told::Queued);
+    };
+    // A receipt confirmed just now may have made it unneeded.
+    if let Some(told) = settled(home, sous, &dir, key, &held)? {
+        return Ok(told);
+    }
+    deliver(home, rex, sous, &dir, &block, key, &held)
+}
+
+/// Keeps `text` under `key` in `sous`'s outbox without delivering it.
+///
+/// # Errors
+/// When the folder is not the house's own or the line cannot be written.
+pub fn queue(home: &Home, sous: &Sous<'_>, key: &Key, text: &str) -> Result<()> {
+    queue_in(&own_folder(home, sous)?, key, text)
+}
+
+/// Delivers what waits in `sous`'s outbox, in the order it was queued,
+/// when it is free, open and its opening message was received. The number
+/// delivered.
+///
+/// # Errors
+/// As [`tell_sous`].
+pub fn drain(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<usize> {
+    let dir = own_folder(home, sous)?;
+    let Some(lock) = SousLock::take(&dir, LOCK_PATIENCE)? else {
+        return Ok(0);
+    };
+    drain_held(home, rex, sous, &Held::by(&lock))
+}
+
+/// [`drain`] for a caller that holds the sous-chef's lock.
+///
+/// # Errors
+/// As [`tell_sous`].
+pub fn drain_held(home: &Home, rex: &RexCli, sous: &Sous<'_>, held: &Held<'_>) -> Result<usize> {
+    let dir = own_folder(home, sous)?;
+    prune_delivered(&dir)?;
+    let keys = queued_keys(&dir)?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    // Checked first: confirming the opening receipt updates the records
+    // that make a line unneeded.
+    let block = ready(home, rex, sous)?;
+    let mut sent = 0;
+    for key in &keys {
+        if settled(home, sous, &dir, key, held)?.is_some() {
+            continue;
+        }
+        let Some(block) = &block else { continue };
+        if deliver(home, rex, sous, &dir, block, key, held)? == Told::Delivered {
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
+/// The sous-chef's folder, when it is this house's own: neither `sous/`
+/// nor it a link, and inside the house once resolved. Created when absent.
+fn own_folder(home: &Home, sous: &Sous<'_>) -> Result<PathBuf> {
+    let root = home.root().join("sous");
+    let dir = sous.dir();
+    for path in [&root, &dir] {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                bail!(
+                    "{} is a link: kitchn types nothing through it",
+                    path.display()
+                )
+            }
+            Ok(m) if !m.is_dir() => bail!("{} is not a folder", path.display()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(path).with_context(|| format!("creating {}", path.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    let house = home
+        .root()
+        .canonicalize()
+        .with_context(|| format!("resolving {}", home.root().display()))?;
+    let resolved = dir
+        .canonicalize()
+        .with_context(|| format!("resolving {}", dir.display()))?;
+    if !resolved.starts_with(&house) {
+        bail!(
+            "{} resolves outside the house ({}): kitchn types nothing into it",
+            dir.display(),
+            resolved.display()
+        );
+    }
+    Ok(dir)
+}
+
+fn queue_in(dir: &Path, key: &Key, text: &str) -> Result<()> {
+    let folder = dir.join(OUTBOX);
+    fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    let path = folder.join(format!("{key}.json"));
+    // Queued again (a retry): it keeps its place.
+    let at = read_queued(&path)?.map_or_else(kitchn_core::now_utc_millis, |q| q.at);
+    let tmp = folder.join(format!("{key}.json.tmp"));
+    let line = Queued {
+        text: text.to_owned(),
+        at,
+    };
+    fs::write(&tmp, serde_json::to_string(&line)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
+}
+
+fn read_queued(path: &Path) -> Result<Option<Queued>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str(&text).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The keys waiting, oldest first; a file that names no key is said and
+/// left alone.
+fn queued_keys(dir: &Path) -> Result<Vec<Key>> {
+    let folder = dir.join(OUTBOX);
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", folder.display())),
+    };
+    let mut keyed = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", folder.display()))?;
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+            continue;
+        };
+        match stem.parse::<Key>() {
+            Ok(key) => {
+                let at = read_queued(&entry.path())?
+                    .map(|q| q.at)
+                    .unwrap_or_default();
+                keyed.push((at, stem.to_owned(), key));
+            }
+            Err(e) => crate::util::say(&format!(
+                "kitchn: {} is not a sous-chef message: {e:#}",
+                entry.path().display()
+            )),
+        }
+    }
+    keyed.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    Ok(keyed.into_iter().map(|(_, _, key)| key).collect())
+}
+
+/// Under the lock: `Some` when `key` needs no typing (delivered before, or
+/// no longer worth saying), its queued line dropped and its kind's record
+/// brought up to date; `None` when it still waits.
+fn settled(
+    home: &Home,
+    sous: &Sous<'_>,
+    dir: &Path,
+    key: &Key,
+    _held: &Held<'_>,
+) -> Result<Option<Told>> {
+    let told = if dir.join(DELIVERED).join(key.to_string()).exists() {
+        record(home, sous, key)?;
+        Told::Already
+    } else if obsolete(home, sous, key)? {
+        Told::Already
+    } else {
+        return Ok(None);
+    };
+    remove_if_there(&dir.join(OUTBOX).join(format!("{key}.json")))?;
+    Ok(Some(told))
+}
+
+/// The sous-chef's pane, when it is on, open and its opening message was
+/// seen received; `None` otherwise.
+fn ready(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<BlockId>> {
+    if sous.is_off() {
+        return Ok(None);
+    }
+    let Some(block) = sous.meta().and_then(|m| m.block) else {
+        return Ok(None);
+    };
+    if !present(rex, Some(&block))? {
+        return Ok(None);
+    }
+    match crate::changes::settle_given(home, rex, sous, Some(&block))? {
+        Receipt::Clear => Ok(Some(block)),
+        Receipt::Unconfirmed => Ok(None),
+    }
+}
+
+/// Under the lock, with the pane ready: clears the input line, types the
+/// queued line and presses Enter, then marks the key delivered. A refused
+/// call leaves it queued.
+fn deliver(
+    home: &Home,
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    dir: &Path,
+    block: &BlockId,
+    key: &Key,
+    _held: &Held<'_>,
+) -> Result<Told> {
+    let path = dir.join(OUTBOX).join(format!("{key}.json"));
+    let Some(line) = read_queued(&path)? else {
+        // Unreadable: dropped rather than typed half-known.
+        remove_if_there(&path)?;
+        return Ok(Told::Already);
+    };
+    rex.clear_input(block)?;
+    rex.send_line(block, &line.text)?;
+    let marks = dir.join(DELIVERED);
+    fs::create_dir_all(&marks).with_context(|| format!("creating {}", marks.display()))?;
+    let mark = marks.join(key.to_string());
+    fs::write(&mark, format!("{}\n", crate::util::now_utc()))
+        .with_context(|| format!("writing {}", mark.display()))?;
+    remove_if_there(&path)?;
+    record(home, sous, key)?;
+    Ok(Told::Delivered)
+}
+
+/// Brings the kind's own record up to date with a delivered key.
+fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
+    match key {
+        Key::News(v) => crate::changes::mark_announced(sous, *v),
+        Key::Proposal(id) => {
+            crate::memory::mark_told_ids(home, sous.name(), std::slice::from_ref(id))
+        }
+        // The heartbeat records these when it finds the key delivered.
+        Key::ContextStale(_) | Key::ContextDraft(_) => Ok(()),
+    }
+}
+
+/// Whether the line no longer needs saying.
+fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
+    match key {
+        Key::News(v) => Ok(crate::changes::announced(sous).is_some_and(|told| told >= *v)),
+        Key::Proposal(id) => {
+            let memory = crate::memory::open(home, sous.name())?;
+            Ok(!memory.untold()?.iter().any(|p| p.id == *id))
+        }
+        Key::ContextStale(commit) => {
+            let memory = crate::memory::open(home, sous.name())?;
+            let current = memory.context()?.is_some_and(|c| c.draft.commit == *commit);
+            let run = memory.context_run()?;
+            // A run or a draft on its way replaces the notice.
+            Ok(!current
+                || run.task.is_some()
+                || memory.context_draft()?.is_some()
+                || run.told_stale.as_deref() == Some(commit))
+        }
+        Key::ContextDraft(name) => {
+            let memory = crate::memory::open(home, sous.name())?;
+            Ok(memory
+                .context_draft()?
+                .is_none_or(|d| d.key().to_string() != *name))
+        }
+    }
+}
+
+/// Removes delivered markers older than [`KEEP_DELIVERED`].
+fn prune_delivered(dir: &Path) -> Result<()> {
+    let folder = dir.join(DELIVERED);
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", folder.display())),
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age > KEEP_DELIVERED);
+        if old {
+            remove_if_there(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changes::{Changes, Moment, Notes};
+    use crate::sous::SousMeta;
+
+    const NOTES: &str =
+        "# What's new\n\nIntro.\n\n## 0.4.0\n\n- Cooks ping.\n\n## 0.3.0\n\n- Usage.\n";
+
+    fn v(s: &str) -> Version {
+        s.parse().unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn ok<T>(r: Result<T>) -> T {
+        r.unwrap_or_else(|e| unreachable!("{e:#}"))
+    }
+
+    /// A house and a fake `rex` whose panes are open and take every line,
+    /// unless `cases` says otherwise first.
+    fn house(dir: &Path, cases: &str) -> (Home, RexCli) {
+        let home = Home::new(dir.join("home"));
+        ok(fs::create_dir_all(home.root()).map_err(anyhow::Error::from));
+        let rex = crate::test_rex::script(
+            dir,
+            &format!("{cases}\n  'block inspect'*|send*) exit 0 ;;"),
+        );
+        (home, rex)
+    }
+
+    fn sous_chef<'a>(home: &'a Home, name: &str, block: Option<&str>) -> Sous<'a> {
+        let sous = Sous::new(home, name);
+        ok(sous.save(&SousMeta {
+            name: name.into(),
+            block: block.and_then(|b| BlockId::new(b).ok()),
+            ..SousMeta::default()
+        }));
+        sous
+    }
+
+    fn calls(dir: &Path) -> String {
+        crate::test_rex::calls(dir)
+    }
+
+    fn news() -> Key {
+        Key::News(v("0.4.0"))
+    }
+
+    #[test]
+    fn keys_round_trip_and_unsafe_names_are_refused() {
+        for key in [
+            news(),
+            Key::Proposal(ok(ProposalId::new("0a-1f").map_err(anyhow::Error::from))),
+            ok(Key::context_stale("abc123")),
+            ok(Key::context_draft(&"shop-context-1@0123456789abcdef")),
+        ] {
+            assert_eq!(ok(key.to_string().parse::<Key>()), key);
+        }
+        for bad in [
+            "",
+            "news",
+            "other.x",
+            "proposal.zz",
+            "context-stale.a/b",
+            "context-stale..x",
+        ] {
+            assert!(bad.parse::<Key>().is_err(), "{bad:?} parsed");
+        }
+        assert!(Key::context_stale("../up").is_err());
+        assert!(Key::context_draft(&"").is_err());
+    }
+
+    #[test]
+    fn a_line_is_cleared_typed_entered_then_marked_once() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &shop, &news(), "hello")),
+            Told::Delivered
+        );
+        let sent = calls(tmp.path());
+        let at = |s: &str| sent.find(s).unwrap_or(usize::MAX);
+        assert!(
+            at("ctrl+u") < at("send -s block:1 -b block:1 hello"),
+            "{sent}"
+        );
+        assert!(
+            at("send -s block:1 -b block:1 hello") < at(" enter"),
+            "{sent}"
+        );
+        assert!(shop.dir().join("delivered/news.0.4.0").exists());
+        assert!(!shop.dir().join("outbox/news.0.4.0.json").exists());
+        assert_eq!(crate::changes::announced(&shop), Some(v("0.4.0")));
+
+        // The same key again types nothing.
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &shop, &news(), "hello")),
+            Told::Already
+        );
+        assert_eq!(calls(tmp.path()), sent);
+    }
+
+    #[test]
+    fn a_refused_enter_leaves_the_line_queued_and_unmarked() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(
+            tmp.path(),
+            "  'send-key -s block:1 -b block:1 enter') exit 1 ;;",
+        );
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+
+        assert!(tell_sous(&home, &rex, &shop, &news(), "hello").is_err());
+        assert!(!shop.dir().join("delivered/news.0.4.0").exists());
+        assert!(shop.dir().join("outbox/news.0.4.0.json").exists());
+
+        // Rex takes Enter again: the next drain clears the half-typed line
+        // first and delivers it once.
+        let (_, rex) = house(tmp.path(), "");
+        let before = calls(tmp.path()).len();
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        let retry = calls(tmp.path())
+            .get(before..)
+            .unwrap_or_default()
+            .to_owned();
+        assert!(retry.starts_with("block inspect"), "{retry}");
+        assert_eq!(retry.matches("ctrl+u").count(), 1, "{retry}");
+        assert!(shop.dir().join("delivered/news.0.4.0").exists());
+    }
+
+    #[test]
+    fn lines_wait_for_the_opening_message_then_drain_in_order() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        ok(crate::changes::mark_announced(&shop, v("0.3.0")));
+        let changes = ok(Changes::parse(NOTES));
+        ok(Notes::gather(&home, &shop, Moment::Start, &changes, v("0.4.0")).record_given(&shop));
+
+        let stale = ok(Key::context_stale("c1"));
+        let draft = ok(Key::context_draft(&"shop-context-1@0123456789abcdef"));
+        // Not typed over an opening message its agent has not run.
+        ok(queue(&home, &shop, &draft, "second"));
+        std::thread::sleep(Duration::from_millis(5));
+        ok(queue(&home, &shop, &stale, "third"));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert!(
+            !calls(tmp.path()).contains("send -s"),
+            "{}",
+            calls(tmp.path())
+        );
+
+        // Its first turn ends: drained oldest first, once.
+        let id = ok(crate::sous::task_id(shop.name()));
+        let dir = home.task_dir(&id);
+        ok(fs::create_dir_all(&dir).map_err(anyhow::Error::from));
+        let turn = ok(serde_json::to_string(&crate::hook::Turn::ended("Started."))
+            .map_err(anyhow::Error::from));
+        ok(fs::write(dir.join("turn.json"), turn).map_err(anyhow::Error::from));
+        let order = |c: &str| {
+            c.lines()
+                .filter_map(|l| l.strip_prefix("send -s block:1 -b block:1 "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        // No context in memory: the draft and stale notices are obsolete.
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert!(order(&calls(tmp.path())).is_empty());
+        assert!(ok(queued_keys(&shop.dir())).is_empty());
+
+        // Two live lines are delivered in the order they were queued.
+        ok(queue(&home, &shop, &Key::News(v("0.5.0")), "first"));
+        std::thread::sleep(Duration::from_millis(5));
+        ok(queue(&home, &shop, &Key::News(v("0.6.0")), "later"));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 2);
+        assert_eq!(order(&calls(tmp.path())), vec!["first", "later"]);
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+    }
+
+    #[test]
+    fn a_note_its_opening_message_gave_is_not_typed_once_received() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        ok(crate::changes::mark_announced(&shop, v("0.3.0")));
+        let changes = ok(Changes::parse(NOTES));
+        // Queued while it was off, then given again in its opening message.
+        ok(queue(&home, &shop, &news(), "kitchn 0.4.0 is installed"));
+        ok(Notes::gather(&home, &shop, Moment::Start, &changes, v("0.4.0")).record_given(&shop));
+        let id = ok(crate::sous::task_id(shop.name()));
+        let dir = home.task_dir(&id);
+        ok(fs::create_dir_all(&dir).map_err(anyhow::Error::from));
+        let turn = ok(serde_json::to_string(&crate::hook::Turn::ended("Started."))
+            .map_err(anyhow::Error::from));
+        ok(fs::write(dir.join("turn.json"), turn).map_err(anyhow::Error::from));
+
+        // Telling confirms the receipt, which records the version: dropped.
+        assert_eq!(
+            ok(tell_sous(
+                &home,
+                &rex,
+                &shop,
+                &news(),
+                "kitchn 0.4.0 is installed"
+            )),
+            Told::Already
+        );
+        assert!(
+            !calls(tmp.path()).contains("send -s"),
+            "{}",
+            calls(tmp.path())
+        );
+        assert_eq!(crate::changes::announced(&shop), Some(v("0.4.0")));
+        assert!(ok(queued_keys(&shop.dir())).is_empty());
+    }
+
+    #[test]
+    fn a_closed_or_off_sous_chef_keeps_the_line_queued() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let closed = sous_chef(&home, "closed", None);
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &closed, &news(), "x")),
+            Told::Queued
+        );
+        let off = sous_chef(&home, "off", Some("block:2"));
+        ok(fs::write(off.dir().join("off"), "").map_err(anyhow::Error::from));
+        assert_eq!(ok(tell_sous(&home, &rex, &off, &news(), "x")), Told::Queued);
+        assert!(!calls(tmp.path()).contains("send"), "{}", calls(tmp.path()));
+        assert!(off.dir().join("outbox/news.0.4.0.json").exists());
+
+        // Turned on again: the next drain delivers it.
+        ok(fs::remove_file(off.dir().join("off")).map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &off)), 1);
+    }
+
+    #[test]
+    fn a_key_another_kitchn_delivered_is_not_typed_again() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let stale = ok(Key::context_stale("c1"));
+        // Another heartbeat delivered it after this one decided to tell.
+        ok(fs::create_dir_all(shop.dir().join(DELIVERED)).map_err(anyhow::Error::from));
+        ok(
+            fs::write(shop.dir().join(DELIVERED).join(stale.to_string()), "")
+                .map_err(anyhow::Error::from),
+        );
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &shop, &stale, "stale")),
+            Told::Already
+        );
+        assert_eq!(calls(tmp.path()), "");
+        assert!(ok(queued_keys(&shop.dir())).is_empty());
+    }
+
+    #[test]
+    fn a_linked_folder_is_refused_before_anything_is_written() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let other = Home::new(tmp.path().join("other"));
+        let theirs = sous_chef(&other, "theirs", Some("block:7"));
+        ok(fs::create_dir_all(home.root().join("sous")).map_err(anyhow::Error::from));
+        ok(
+            std::os::unix::fs::symlink(theirs.dir(), home.root().join("sous/theirs"))
+                .map_err(anyhow::Error::from),
+        );
+        let linked = Sous::new(&home, "theirs");
+        let err = tell_sous(&home, &rex, &linked, &news(), "x")
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("is a link")),
+            "{err:?}"
+        );
+
+        // A linked sous/ is refused the same way.
+        let tmp2 = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home2, rex2) = house(tmp2.path(), "");
+        ok(
+            std::os::unix::fs::symlink(other.root().join("sous"), home2.root().join("sous"))
+                .map_err(anyhow::Error::from),
+        );
+        let through = Sous::new(&home2, "theirs");
+        assert!(tell_sous(&home2, &rex2, &through, &news(), "x").is_err());
+        assert!(drain(&home2, &rex2, &through).is_err());
+
+        assert_eq!(calls(tmp.path()), "");
+        assert_eq!(calls(tmp2.path()), "");
+        let written: Vec<_> = ok(fs::read_dir(theirs.dir()).map_err(anyhow::Error::from))
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(written, vec![std::ffi::OsString::from("meta.json")]);
+    }
+}

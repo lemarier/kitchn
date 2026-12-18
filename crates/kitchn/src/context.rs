@@ -281,7 +281,15 @@ pub fn collect(home: &Home, rex: &RexCli, project: &str) -> Result<Collected> {
                     draft.commit.get(..12).unwrap_or(&draft.commit),
                     draft.text.len(),
                 );
-                let _ = crate::memory::tell_if_open(home, project, &line);
+                // Kept in the outbox until delivered; a failure is said.
+                let sous = crate::sous::Sous::new(home, project);
+                if let Err(e) = crate::outbox::Key::context_draft(&key)
+                    .and_then(|k| crate::outbox::tell_sous(home, rex, &sous, &k, &line))
+                {
+                    say(&format!(
+                        "kitchn: {project}'s sous-chef was not told of draft {key}: {e:#}"
+                    ));
+                }
                 return Ok(Collected::Drafted(draft));
             }
             Err(e @ (kitchn_core::Error::Invalid(_) | kitchn_core::Error::ContextFull { .. })) => {
@@ -419,7 +427,13 @@ fn beat(home: &Home, rex: &RexCli, cfg: &Config, project: &str, confirm: bool) -
         }
         return Ok(());
     }
-    let told = tell && crate::memory::tell_if_open(home, project, &stale_message(project, count))?;
+    let told = if tell {
+        let key = crate::outbox::Key::context_stale(&accepted.draft.commit)?;
+        let sous = crate::sous::Sous::new(home, project);
+        crate::outbox::tell_sous(home, rex, &sous, &key, &stale_message(project, count))?.reached()
+    } else {
+        false
+    };
     if run.behind != Some(count) || told {
         memory.note_context_staleness(count, told.then_some(accepted.draft.commit.as_str()))?;
     }

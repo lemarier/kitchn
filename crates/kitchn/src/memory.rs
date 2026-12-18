@@ -208,7 +208,7 @@ pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
                     &format!("proposed memory {}: {}", p.id, p.text.as_str()),
                 );
             }
-            if deliver(&home, &project, &memory, &p)? {
+            if deliver(&home, &project, &p)? {
                 println!(
                     "proposed to the sous-chef as {} (for {}); carry on, it decides.",
                     p.id,
@@ -216,7 +216,7 @@ pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
                 );
             } else {
                 println!(
-                    "saved as proposal {} (for {}), but {project}'s sous-chef is not running: it waits on the board's Memory tab until the sous-chef or the owner decides. Carry on.",
+                    "saved as proposal {} (for {}); {project}'s sous-chef cannot take it now, so it is told once it can, and it waits on the board's Memory tab until the sous-chef or the owner decides. Carry on.",
                     p.id,
                     file.file_name()
                 );
@@ -226,33 +226,20 @@ pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Types `line` into `project`'s sous-chef when this house's record names
-/// a live pane for it; false (the proposal stays pending) when it is off,
-/// never started, or closed. Never opens a tab: a proposal is no reason to
-/// start a sous-chef, and the pane comes from this house's own record.
-fn deliver(home: &Home, project: &str, memory: &Memory, p: &Proposal) -> Result<bool> {
-    if !tell_if_open(home, project, &proposal_event(p))? {
-        return Ok(false);
-    }
-    memory.mark_told(std::slice::from_ref(&p.id))?;
-    Ok(true)
-}
-
-/// Types `line` into `project`'s sous-chef through the same guard as the
-/// update notes ([`crate::changes::ready_pane`]); false when it is off,
-/// never started, closed, held by another kitchn, or its opening message
-/// is not yet seen received. Never opens a tab.
-///
-/// # Errors
-/// When the lock or Rex fails, or Rex refuses the line.
-pub fn tell_if_open(home: &Home, project: &str, line: &str) -> Result<bool> {
+/// Tells `project`'s sous-chef about the proposal through its outbox
+/// ([`crate::outbox::tell_sous`]); false when it waits there (off, never
+/// started, closed, busy, or its opening message not yet received). Never
+/// opens a tab: a proposal is no reason to start a sous-chef.
+fn deliver(home: &Home, project: &str, p: &Proposal) -> Result<bool> {
     let sous = crate::sous::Sous::new(home, project);
-    let rex = kitchn_core::RexCli::from_env();
-    let Some(pane) = crate::changes::ready_pane(home, &rex, &sous)? else {
-        return Ok(false);
-    };
-    rex.send_line(&pane.block, line)?;
-    Ok(true)
+    let told = crate::outbox::tell_sous(
+        home,
+        &kitchn_core::RexCli::from_env(),
+        &sous,
+        &crate::outbox::Key::Proposal(p.id.clone()),
+        &proposal_event(p),
+    )?;
+    Ok(told.reached())
 }
 
 /// The event lines of `project`'s pending proposals its sous-chef was not
@@ -274,45 +261,12 @@ pub fn untold_events(home: &Home, project: &str) -> Vec<(ProposalId, String)> {
     }
 }
 
-/// Records that `project`'s sous-chef was told about `untold`.
+/// Records that `project`'s sous-chef was told about `ids`.
 ///
 /// # Errors
 /// When the ledger cannot be written.
-pub fn mark_told(home: &Home, project: &str, untold: &[(ProposalId, String)]) -> Result<()> {
-    let ids: Vec<ProposalId> = untold.iter().map(|(id, _)| id.clone()).collect();
-    Ok(open(home, project)?.mark_told(&ids)?)
-}
-
-/// A starting sous-chef's first message: `first`, then the untold
-/// proposals' lines.
-#[must_use]
-pub fn first_with(first: Option<&str>, untold: &[(ProposalId, String)]) -> Option<String> {
-    let lines: Vec<&str> = first
-        .into_iter()
-        .chain(untold.iter().map(|(_, l)| l.as_str()))
-        .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-/// Types the untold proposals into a running sous-chef's pane, then marks
-/// them told.
-///
-/// # Errors
-/// When Rex refuses a line or the ledger cannot be written.
-pub fn send_untold(
-    home: &Home,
-    project: &str,
-    rex: &kitchn_core::RexCli,
-    block: Option<&kitchn_core::BlockId>,
-    untold: &[(ProposalId, String)],
-) -> Result<()> {
-    let Some(block) = block.filter(|_| !untold.is_empty()) else {
-        return Ok(());
-    };
-    for (_, line) in untold {
-        rex.send_line(block, line)?;
-    }
-    mark_told(home, project, untold)
+pub fn mark_told_ids(home: &Home, project: &str, ids: &[ProposalId]) -> Result<()> {
+    Ok(open(home, project)?.mark_told(ids)?)
 }
 
 /// Who may accept or reject: the sous-chef or the owner.
@@ -526,14 +480,22 @@ mod tests {
         else {
             unreachable!("a proposal")
         };
-        assert!(matches!(deliver(&home, "kitchen", &memory, &p), Ok(false)));
+        assert!(matches!(deliver(&home, "kitchen", &p), Ok(false)));
         sous(&home, "kitchen");
         // A record without a pane.
-        assert!(matches!(deliver(&home, "kitchen", &memory, &p), Ok(false)));
+        assert!(matches!(deliver(&home, "kitchen", &p), Ok(false)));
         std::fs::write(home.root().join("sous/kitchen/off"), "")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(matches!(deliver(&home, "kitchen", &memory, &p), Ok(false)));
-        // Undelivered, so the next start replays it.
+        assert!(matches!(deliver(&home, "kitchen", &p), Ok(false)));
+        // Undelivered: kept in its outbox, and still untold for the next start.
+        assert!(
+            home.root()
+                .join(format!(
+                    "sous/kitchen/outbox/proposal.{}.json",
+                    p.id.as_str()
+                ))
+                .exists()
+        );
         assert_eq!(
             untold_events(&home, "kitchen")
                 .into_iter()
@@ -541,13 +503,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![p.id.clone()]
         );
-        let untold = untold_events(&home, "kitchen");
-        assert_eq!(
-            first_with(Some("events"), &untold),
-            Some(format!("events\n{}", proposal_event(&p)))
-        );
-        assert_eq!(first_with(None, &[]), None);
-        mark_told(&home, "kitchen", &untold).unwrap_or_else(|e| unreachable!("{e}"));
+        mark_told_ids(&home, "kitchen", std::slice::from_ref(&p.id))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(untold_events(&home, "kitchen").is_empty());
     }
 

@@ -25,13 +25,16 @@ fn announced(k: &Kitchen) -> String {
         .to_owned()
 }
 
-/// Makes the sous-chef look as if it last received an older kitchn.
+/// Makes the sous-chef look as if it last received an older kitchn: its
+/// record says so, and it holds no delivered note for this build.
 fn age(k: &Kitchen) {
-    fs::write(
-        k.kr_home().join("sous").join(PROJECT).join("announced"),
-        "0.0.1\n",
-    )
-    .unwrap_or_else(|e| unreachable!("{e}"));
+    let dir = k.kr_home().join("sous").join(PROJECT);
+    fs::write(dir.join("announced"), "0.0.1\n").unwrap_or_else(|e| unreachable!("{e}"));
+    match fs::remove_file(dir.join("delivered").join(format!("news.{BUILD}"))) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => unreachable!("{e}"),
+    }
 }
 
 /// How many watchers have run (`rex do watch.lua`).

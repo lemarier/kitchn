@@ -18,13 +18,11 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use kitchn_core::{BlockId, Home, Rex, RexCli};
 use serde::{Deserialize, Serialize};
 
-use crate::keepalive::{SousLock, present};
 use crate::sous::Sous;
 
 /// The notes, as built into this binary.
@@ -34,10 +32,6 @@ const CHANGES_MD: &str = include_str!("../../../CHANGES.md");
 /// newest sections that fit and a pointer to `kitchn changes`.
 pub const MAX_NOTE_BYTES: usize = 2048;
 
-/// How long the watcher waits for another kitchn holding a sous-chef; past
-/// it, that sous-chef is told when kitchn next ensures it.
-const LOCK_PATIENCE: Duration = Duration::from_secs(5);
-
 /// The file in a sous-chef's folder naming the last version it received.
 const ANNOUNCED: &str = "announced";
 
@@ -46,10 +40,6 @@ const IMPORT_ASKED: &str = "memory-import-asked";
 
 /// Notes given in an opening message, not yet seen received.
 const GIVEN: &str = "notes-given.json";
-
-/// The marker of an update note being typed: present on the next try, the
-/// pane's input line may still hold it and is cleared first.
-const TYPING: &str = "announce-typing";
 
 /// A kitchn version, `major.minor.patch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -315,6 +305,18 @@ impl Notes {
         }
     }
 
+    /// The update note and the version it brings the sous-chef to.
+    #[must_use]
+    pub fn news(&self) -> Option<(&str, Version)> {
+        self.news.as_ref().map(|(n, v)| (n.as_str(), *v))
+    }
+
+    /// The version to record without a note.
+    #[must_use]
+    pub fn settled(&self) -> Option<Version> {
+        self.settle
+    }
+
     /// The lines to give, in order.
     pub fn lines(&self) -> Vec<&str> {
         self.news
@@ -322,24 +324,6 @@ impl Notes {
             .map(|(n, _)| n.as_str())
             .chain(self.import.as_deref())
             .collect()
-    }
-
-    /// Records the update note given (or the version settled).
-    fn mark_news(&self, sous: &Sous<'_>) -> Result<()> {
-        match self.news.as_ref().map(|(_, v)| *v).or(self.settle) {
-            Some(v) => write_version(&sous.dir().join(ANNOUNCED), v),
-            None => Ok(()),
-        }
-    }
-
-    /// Records the memory import asked.
-    fn mark_import(&self, sous: &Sous<'_>) -> Result<()> {
-        if self.import.is_none() {
-            return Ok(());
-        }
-        let path = sous.dir().join(IMPORT_ASKED);
-        fs::write(&path, format!("{}\n", crate::util::now_utc()))
-            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// Records the lines of an opening message as given, before its pane
@@ -368,30 +352,6 @@ impl Notes {
         fs::write(&tmp, serde_json::to_string(&given)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
-    }
-
-    /// Types the lines into an open sous-chef's pane, recording each right
-    /// after Rex took it: a refused line is given again next time, a taken
-    /// one never. A note whose last try may have left text in the input
-    /// line (typed, then Enter refused) clears that line first.
-    ///
-    /// # Errors
-    /// When Rex refuses a line or a record cannot be written.
-    pub fn send(&self, rex: &RexCli, sous: &Sous<'_>, block: &BlockId) -> Result<()> {
-        let typing = sous.dir().join(TYPING);
-        if let Some((note, _)) = &self.news {
-            if typing.exists() {
-                rex.clear_input(block)?;
-            }
-            fs::write(&typing, "").with_context(|| format!("writing {}", typing.display()))?;
-            rex.send_line(block, note)?;
-        }
-        self.mark_news(sous)?;
-        remove_if_there(&typing)?;
-        if let Some(ask) = &self.import {
-            rex.send_line(block, ask)?;
-        }
-        self.mark_import(sous)
     }
 }
 
@@ -529,11 +489,10 @@ fn memory_empty(home: &Home, project: &str) -> bool {
         .is_ok_and(|files| files.iter().all(|f| f.entries.is_empty()))
 }
 
-/// Tells each open sous-chef that is on the update note it has not had, on
-/// `current`; a busy, closed or off one is told later (the next sweep, or
-/// its next start). Each is recorded only once its own note was taken, so
-/// one that failed is tried again on the next sweep and none is told twice.
-/// The number told, and one error per sous-chef that could not be.
+/// Tells each sous-chef the update note it has not had, on `current`, and
+/// drains what else waits in its outbox ([`crate::outbox`]): a busy,
+/// closed or off one keeps it queued for the next sweep or ensure. The
+/// number told the note, and one error per sous-chef that could not be.
 pub fn announce(
     home: &Home,
     rex: &RexCli,
@@ -549,55 +508,24 @@ pub fn announce(
     };
     for name in names {
         let sous = Sous::new(home, &name);
-        // Read without the lock first: a sweep costs one file read each.
-        if read_version(&sous.dir().join(ANNOUNCED)).is_some_and(|v| v >= current) {
-            continue;
-        }
         match announce_to(home, rex, &sous, changes, current) {
             Ok(true) => told += 1,
             Ok(false) => {}
-            Err(e) => failed.push(format!("{name}: {e:#}")),
+            // Its outbox is tried again on the next sweep, not at once.
+            Err(e) => {
+                failed.push(format!("{name}: {e:#}"));
+                continue;
+            }
+        }
+        if let Err(e) = crate::outbox::drain(home, rex, &sous) {
+            failed.push(format!("{name}: {e:#}"));
         }
     }
     (told, failed)
 }
 
-/// A running sous-chef's pane, ready to be told a line: held under its
-/// lock until dropped, so no start or other kitchn types into it meanwhile.
-#[must_use = "the pane is only safe to type into while this is held"]
-pub struct ReadyPane {
-    _lock: SousLock,
-    /// The sous-chef's agent pane.
-    pub block: BlockId,
-}
-
-/// The sous-chef's pane when it is on, open, not held by another kitchn,
-/// and its opening message's notes are seen received (nothing is typed
-/// over them); `None` otherwise, to be told later. Every line kitchn
-/// types into a running sous-chef goes through here.
-///
-/// # Errors
-/// When the lock, Rex or a notes record fails.
-pub fn ready_pane(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<ReadyPane>> {
-    let Some(lock) = SousLock::take(&sous.dir(), LOCK_PATIENCE)? else {
-        return Ok(None);
-    };
-    if sous.is_off() {
-        return Ok(None);
-    }
-    let Some(block) = sous.meta().and_then(|m| m.block) else {
-        return Ok(None);
-    };
-    if !present(rex, Some(&block))? {
-        return Ok(None);
-    }
-    match settle_given(home, rex, sous, Some(&block))? {
-        Receipt::Clear => Ok(Some(ReadyPane { _lock: lock, block })),
-        Receipt::Unconfirmed => Ok(None),
-    }
-}
-
-/// Tells one sous-chef, when it is on, open and not held by another kitchn.
+/// Tells one sous-chef the update note through its outbox; true when it
+/// was typed now.
 fn announce_to(
     home: &Home,
     rex: &RexCli,
@@ -605,12 +533,49 @@ fn announce_to(
     changes: &Changes,
     current: Version,
 ) -> Result<bool> {
-    let Some(pane) = ready_pane(home, rex, sous)? else {
+    // Read first: a sweep costs one file read each.
+    if announced(sous).is_some_and(|v| v >= current) {
         return Ok(false);
-    };
+    }
     let notes = Notes::gather(home, sous, Moment::Open, changes, current);
-    notes.send(rex, sous, &pane.block)?;
-    Ok(notes.news.is_some())
+    news_to(home, rex, sous, &notes)
+}
+
+/// Gives an open sous-chef the update note in `notes` through its outbox,
+/// or records a version that brings no note; true when it was typed now.
+///
+/// # Errors
+/// As [`crate::outbox::tell_sous`].
+pub fn news_to(home: &Home, rex: &RexCli, sous: &Sous<'_>, notes: &Notes) -> Result<bool> {
+    match (notes.news(), notes.settled()) {
+        (Some((note, v)), _) => {
+            let told =
+                crate::outbox::tell_sous(home, rex, sous, &crate::outbox::Key::News(v), note)?;
+            Ok(told == crate::outbox::Told::Delivered)
+        }
+        (None, Some(v)) => {
+            mark_announced(sous, v)?;
+            Ok(false)
+        }
+        (None, None) => Ok(false),
+    }
+}
+
+/// The last version `sous` received.
+pub fn announced(sous: &Sous<'_>) -> Option<Version> {
+    read_version(&sous.dir().join(ANNOUNCED))
+}
+
+/// Records that `sous` received the notes up to `version`; an older one
+/// leaves a newer record alone.
+///
+/// # Errors
+/// When the record cannot be written.
+pub fn mark_announced(sous: &Sous<'_>, version: Version) -> Result<()> {
+    if announced(sous).is_some_and(|told| told >= version) {
+        return Ok(());
+    }
+    write_version(&sous.dir().join(ANNOUNCED), version)
 }
 
 /// The names of the house's sous-chefs, sorted: real folders of `sous/`
@@ -705,6 +670,8 @@ pub fn run(since: Option<&str>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::sous::SousMeta;
 
@@ -1137,7 +1104,7 @@ mod tests {
         );
         assert_eq!(crate::test_rex::calls(tmp.path()), "");
         assert_eq!(told(&theirs), None);
-        assert!(!theirs.dir().join(TYPING).exists());
+        assert!(!theirs.dir().join("outbox").exists());
     }
 
     #[test]
@@ -1154,34 +1121,6 @@ mod tests {
             announce(&home, &rex, &changes(THREE), v("0.4.0"), false),
             (1, Vec::new())
         );
-    }
-
-    #[test]
-    fn other_lines_wait_until_the_opening_message_is_received() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, rex) = house(tmp.path());
-        let ready = |sous: &Sous<'_>| {
-            ready_pane(&home, &rex, sous)
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .map(|p| p.block.as_str().to_owned())
-        };
-        assert_eq!(ready(&sous_chef(&home, "idle", None)), None, "no pane");
-
-        let shop = sous_chef(&home, "shop", Some("block:1"));
-        assert_eq!(ready(&shop).as_deref(), Some("block:1"));
-        write_version(&shop.dir().join(ANNOUNCED), v("0.3.0"))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        Notes::gather(&home, &shop, Moment::Start, &changes(THREE), v("0.4.0"))
-            .record_given(&shop)
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        // A context notice or memory proposal is not typed over the
-        // opening message before its agent ran.
-        assert_eq!(ready(&shop), None, "opening message unconfirmed");
-
-        turn_ends(&home, &shop);
-        assert_eq!(ready(&shop).as_deref(), Some("block:1"));
-        fs::write(shop.dir().join("off"), "").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(ready(&shop), None, "turned off");
     }
 
     #[test]
@@ -1271,7 +1210,8 @@ mod tests {
         assert_eq!((told_now, failed.len()), (0, 1), "{failed:?}");
         assert_eq!(told(&shop), None);
         let first = crate::test_rex::calls(tmp.path());
-        assert!(!first.contains("ctrl+u"), "{first}");
+        assert_eq!(first.matches("ctrl+u").count(), 1, "{first}");
+        assert!(shop.dir().join("outbox/news.0.4.0.json").exists());
 
         // Rex presses Enter again: the half-typed note is cleared, then
         // typed once and recorded.
@@ -1291,6 +1231,7 @@ mod tests {
             "{retry}"
         );
         assert_eq!(told(&shop), Some(v("0.4.0")));
-        assert!(!shop.dir().join(TYPING).exists());
+        assert!(!shop.dir().join("outbox/news.0.4.0.json").exists());
+        assert!(shop.dir().join("delivered/news.0.4.0").exists());
     }
 }

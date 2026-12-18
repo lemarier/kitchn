@@ -34,6 +34,7 @@ mod memory;
 mod new;
 mod next;
 mod ops;
+mod outbox;
 mod peek;
 mod pipe;
 mod plan;

@@ -542,9 +542,10 @@ pub fn ensure_by(
     let rex = RexCli::from_env();
     let (root, name, slug) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
-    let Some(_lock) = SousLock::for_trigger(&sous.dir(), trigger)? else {
+    let Some(lock) = SousLock::for_trigger(&sous.dir(), trigger)? else {
         return Ok(Ensured::Busy);
     };
+    let held = crate::outbox::Held::by(&lock);
     // Checked under the lock, which `off` takes too.
     if sous.is_off() {
         eprintln!(
@@ -557,13 +558,10 @@ pub fn ensure_by(
     let untold = crate::memory::untold_events(&home, &name);
     let first_start = sous.meta().is_none();
     let mut meta = sous.meta().unwrap_or_default();
-    // What's new since it was last told; a start also the memory import.
-    let open_notes = || crate::changes::Notes::for_sous(&home, &sous, Moment::Open);
     if present(&rex, meta.block.as_ref())? {
         let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
         ensure_watcher(&home, &rex, &meta)?;
-        crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
-        send_notes(&home, &rex, &sous, meta.block.as_ref(), open_notes)?;
+        tell_open(&home, &rex, &sous, &untold, &held)?;
         return Ok(ensured);
     }
     let now = unix_now();
@@ -576,8 +574,7 @@ pub fn ensure_by(
             sous.save(&meta)?;
             let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
             ensure_watcher(&home, &rex, &meta)?;
-            crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
-            send_notes(&home, &rex, &sous, meta.block.as_ref(), open_notes)?;
+            tell_open(&home, &rex, &sous, &untold, &held)?;
             return Ok(ensured);
         }
     }
@@ -597,8 +594,10 @@ pub fn ensure_by(
         Moment::Start
     };
     let notes = crate::changes::Notes::for_sous(&home, &sous, moment);
-    let first = first_with_notes(crate::memory::first_with(first, &untold).as_deref(), &notes);
-    let ensured = Start {
+    // Proposals wait in its outbox until its opening message is received.
+    queue_untold(&home, &sous, &untold)?;
+    let first = first_with_notes(first, &notes);
+    Start {
         home: &home,
         rex: &rex,
         sous: &sous,
@@ -607,9 +606,7 @@ pub fn ensure_by(
         trigger,
         notes: &notes,
     }
-    .run(meta, first.as_deref(), now)?;
-    crate::memory::mark_told(&home, &name, &untold)?;
-    Ok(ensured)
+    .run(meta, first.as_deref(), now)
 }
 
 /// A starting sous-chef's first message: `first`, then its notes' lines.
@@ -618,25 +615,34 @@ fn first_with_notes(first: Option<&str>, notes: &crate::changes::Notes) -> Optio
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// Types the notes into an open sous-chef, when there are any and its
-/// opening message's notes were seen received.
-fn send_notes(
+/// Queues what an open sous-chef was not told (proposals made while it
+/// was down, the update note) and drains its outbox, under its lock.
+fn tell_open(
     home: &Home,
     rex: &RexCli,
     sous: &Sous<'_>,
-    block: Option<&BlockId>,
-    notes: impl FnOnce() -> crate::changes::Notes,
+    untold: &[(kitchn_core::ProposalId, String)],
+    held: &crate::outbox::Held<'_>,
 ) -> Result<()> {
-    let Some(b) = block else { return Ok(()) };
-    match crate::changes::settle_given(home, rex, sous, Some(b))? {
-        crate::changes::Receipt::Clear => {}
-        crate::changes::Receipt::Unconfirmed => return Ok(()),
+    queue_untold(home, sous, untold)?;
+    let notes = crate::changes::Notes::for_sous(home, sous, Moment::Open);
+    if let Some((note, v)) = notes.news() {
+        crate::outbox::queue(home, sous, &crate::outbox::Key::News(v), note)?;
+    } else if let Some(v) = notes.settled() {
+        crate::changes::mark_announced(sous, v)?;
     }
-    let notes = notes();
-    if notes.lines().is_empty() {
-        return Ok(());
-    }
-    notes.send(rex, sous, b)
+    crate::outbox::drain_held(home, rex, sous, held).map(drop)
+}
+
+/// Puts proposals the sous-chef was not told about in its outbox.
+fn queue_untold(
+    home: &Home,
+    sous: &Sous<'_>,
+    untold: &[(kitchn_core::ProposalId, String)],
+) -> Result<()> {
+    untold.iter().try_for_each(|(id, line)| {
+        crate::outbox::queue(home, sous, &crate::outbox::Key::Proposal(id.clone()), line)
+    })
 }
 
 /// How long keep-alive leaves a start that recorded no pane to finish:

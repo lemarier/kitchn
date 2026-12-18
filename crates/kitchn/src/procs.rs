@@ -1,7 +1,7 @@
 //! What each task launched: processes started in its worktree, and their
 //! children. `kitchn procs` lists them; `kitchn watchdog` alerts a task's
-//! sous-chef once about each that runs long; `kitchn stop` stops one, and only
-//! one of that task's own.
+//! sous-chef once about each command that still runs long; `kitchn stop` stops
+//! one, and only one of that task's own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -9,12 +9,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use kitchn_core::{ActivityKind, Config, Home, Role, TaskId, TaskMeta};
+use kitchn_core::{ActivityKind, Config, Home, RexCli, Role, TaskId, TaskMeta, state_of};
 use serde::Serialize;
 
 use crate::activity::note;
+use crate::hook::{OpenRun, open_runs, run_starts};
 use crate::repo::run;
-use crate::util::now_utc;
+use crate::util::{now_utc, unix_from_utc};
 
 /// One process.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -140,21 +141,39 @@ fn owned(procs: &[Proc], cwds: &BTreeMap<u32, PathBuf>, worktree: &Path) -> Vec<
         .collect()
 }
 
+/// Every process on the machine and every working directory, as read at one
+/// time.
+struct Machine {
+    procs: Vec<Proc>,
+    cwds: BTreeMap<u32, PathBuf>,
+    /// When `ps` answered, in seconds since 1970: [`Proc::secs`] counts back
+    /// from it.
+    at: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Every process on the machine and every working directory, now.
-fn read_machine() -> Result<(Vec<Proc>, BTreeMap<u32, PathBuf>)> {
+fn read_machine() -> Result<Machine> {
     let ps = run(
         "ps",
         &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,command="],
         None,
     )?;
+    let at = unix_now();
     // lsof exits 1 when some processes cannot be read: its output still counts.
     let lsof = std::process::Command::new("lsof")
         .args(["-d", "cwd", "-Fpn"])
         .output()?;
-    Ok((
-        parse_ps(&ps),
-        parse_cwds(&String::from_utf8_lossy(&lsof.stdout)),
-    ))
+    Ok(Machine {
+        procs: parse_ps(&ps),
+        cwds: parse_cwds(&String::from_utf8_lossy(&lsof.stdout)),
+        at,
+    })
 }
 
 /// What `meta` launched, now.
@@ -162,8 +181,8 @@ pub fn of_task(meta: &TaskMeta) -> Result<Vec<Proc>> {
     let Some(wt) = meta.worktree.as_deref() else {
         return Ok(Vec::new());
     };
-    let (procs, cwds) = read_machine()?;
-    Ok(owned(&procs, &cwds, wt))
+    let m = read_machine()?;
+    Ok(owned(&m.procs, &m.cwds, wt))
 }
 
 /// The tasks that own a worktree's processes: one per worktree, a cook ahead
@@ -193,7 +212,7 @@ fn label(m: &TaskMeta) -> String {
 pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
     let home = Home::from_env()?;
     let (open, _) = home.open_tasks()?;
-    let (procs, cwds) = read_machine()?;
+    let Machine { procs, cwds, .. } = read_machine()?;
     let mut all = BTreeMap::new();
     for m in owners(&open)
         .into_iter()
@@ -231,31 +250,161 @@ pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `kitchn watchdog [--confirm]`: one alert per long-running process to its
-/// task's sous-chef, with the choices; nothing is stopped.
+/// The tasks the watchdog watches: open, not settled (done or failed), one
+/// per worktree as [`owners`] picks them.
+fn watched(open: &[TaskMeta], settled: impl Fn(&TaskMeta) -> bool) -> Vec<&TaskMeta> {
+    let live: Vec<TaskMeta> = open
+        .iter()
+        .filter(|m| m.is_open() && !settled(m))
+        .cloned()
+        .collect();
+    let ids: BTreeSet<&TaskId> = owners(&live).into_iter().map(|m| &m.id).collect();
+    open.iter().filter(|m| ids.contains(&m.id)).collect()
+}
+
+/// A run counts as having launched a process that started up to this many
+/// seconds before it: `ps` times are whole seconds.
+const START_SLACK_SECS: u64 = 2;
+
+/// Words that never name a long-running program of their own.
+const SHELL_WORDS: &[&str] = &[
+    ".", ":", "[", "cd", "echo", "eval", "exit", "export", "false", "local", "printf", "pwd",
+    "read", "set", "source", "test", "true", "unset", "wait",
+];
+/// Words that run the program after them.
+const WRAPPERS: &[&str] = &["command", "env", "exec", "nice", "nohup", "sudo", "time"];
+
+/// The programs a command line runs: the first word of each of its pieces
+/// (`a && b | c`), without shell words, wrappers and `VAR=value`.
+fn programs(command: &str) -> BTreeSet<&str> {
+    command
+        .split(['\n', ';', '&', '|', '(', ')', '`'])
+        .filter_map(|piece| {
+            let first = piece
+                .split_whitespace()
+                .find(|w| !w.contains('=') && !WRAPPERS.contains(w))?;
+            let name = first.rsplit('/').next().unwrap_or(first);
+            (!name.is_empty() && !SHELL_WORDS.contains(&name)).then_some(name)
+        })
+        .collect()
+}
+
+/// Whether `p`, or one of its ancestors below the agent, names a program
+/// `command` runs. A command with no program to look for passes.
+fn names_program(command: &str, p: &Proc, mine: &[Proc]) -> bool {
+    let wanted = programs(command);
+    if wanted.is_empty() {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    let mut cur = Some(p);
+    while let Some(q) = cur.filter(|q| !q.is_agent() && seen.insert(q.pid)) {
+        let hit = q
+            .command
+            .split(|c: char| c.is_whitespace() || "'\"/;&|()`".contains(c))
+            .any(|w| wanted.contains(w));
+        if hit {
+            return true;
+        }
+        cur = mine.iter().find(|a| a.pid == q.ppid);
+    }
+    false
+}
+
+/// Whether a live process of the task is `run`'s command: not an agent,
+/// launched by `run` (the last run that started by the time it did), and
+/// naming one of the run's programs. `starts` are every run's id and start,
+/// in seconds; `now` is when `mine` was read.
+fn runs_live(run: &OpenRun, starts: &[(String, u64)], mine: &[Proc], now: u64) -> bool {
+    mine.iter().filter(|p| !p.is_agent()).any(|p| {
+        let began = now.saturating_sub(p.secs);
+        let launcher = starts
+            .iter()
+            .filter(|(_, at)| *at <= began.saturating_add(START_SLACK_SECS))
+            .max_by_key(|(_, at)| *at);
+        launcher.is_some_and(|(id, _)| *id == run.id) && names_program(&run.command, p, mine)
+    })
+}
+
+/// What the watchdog does with a foreground run open past its limit.
+#[derive(Debug, PartialEq)]
+enum Due {
+    /// A live process of the task still runs it: alert once.
+    Alert(OpenRun),
+    /// Nothing of the task runs it (its end was never logged): recorded as
+    /// handled, and nothing is sent.
+    Stale(String),
+}
+
+/// The foreground runs of a task's run `log` that started more than `limit`
+/// seconds before `now` and are not in `alerted`, each judged against the
+/// task's processes `mine` (read at `now`). A run whose start cannot be read
+/// is left out.
+fn due_runs(log: &str, alerted: &[String], mine: &[Proc], now: u64, limit: u64) -> Vec<Due> {
+    let starts: Vec<(String, u64)> = run_starts(log)
+        .into_iter()
+        .filter_map(|(id, at)| Some((id, unix_from_utc(&at)?)))
+        .collect();
+    open_runs(log)
+        .into_iter()
+        .filter(|r| !r.background && !alerted.contains(&r.id))
+        .filter_map(|r| {
+            let at = unix_from_utc(&r.started_at)?;
+            (at.saturating_add(limit) < now).then(|| {
+                if runs_live(&r, &starts, mine, now) {
+                    Due::Alert(r)
+                } else {
+                    Due::Stale(r.id)
+                }
+            })
+        })
+        .collect()
+}
+
+/// `kitchn watchdog [--confirm]`: one alert per command still running long to
+/// its task's sous-chef, with the choices; nothing is stopped. A command whose
+/// end was never logged and that no process of the task runs any more is
+/// recorded as handled, without an alert.
 pub fn run_watchdog(confirm: bool) -> Result<()> {
     let home = Home::from_env()?;
     let limit = u64::from(Config::load(&home)?.process_alert_minutes) * 60;
     if limit == 0 {
         return Ok(());
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let cutoff = crate::util::utc_from_unix(now.saturating_sub(limit));
+    let rex = RexCli::from_env();
     let (open, _) = home.open_tasks()?;
-    for m in owners(&open) {
+    let settled = |m: &TaskMeta| state_of(&home, m, &rex).is_ok_and(|s| s.is_settled());
+    let mut machine: Option<Machine> = None;
+    for m in watched(&open, settled) {
+        let Some(wt) = m.worktree.as_deref() else {
+            continue;
+        };
         let mut alerted: Vec<String> = m
             .extra
             .get("alerted_runs")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let mut fresh = Vec::new();
-        // Foreground commands the agent launched (hook log) still running.
-        for r in crate::hook::task_runs(&home, &m.id)
-            .into_iter()
-            .filter(|r| !r.background && r.started_at < cutoff && !alerted.contains(&r.id))
-        {
+        let log = crate::hook::task_log(&home, &m.id);
+        if open_runs(&log).is_empty() {
+            continue;
+        }
+        // Read once, and only when some task has a run to judge.
+        if machine.is_none() {
+            machine = Some(read_machine()?);
+        }
+        let Some(machine) = machine.as_ref() else {
+            continue;
+        };
+        let mine = owned(&machine.procs, &machine.cwds, wt);
+        let mut handled = Vec::new();
+        for due in due_runs(&log, &alerted, &mine, machine.at, limit) {
+            let r = match due {
+                Due::Alert(r) => r,
+                Due::Stale(id) => {
+                    handled.push(id);
+                    continue;
+                }
+            };
             let cmd: String = r
                 .command
                 .split_whitespace()
@@ -284,10 +433,10 @@ pub fn run_watchdog(confirm: bool) -> Result<()> {
                 ),
             );
             let _ = crate::sous::tell(&m.root, &text);
-            fresh.push(r.id);
+            handled.push(r.id);
         }
-        if !fresh.is_empty() {
-            alerted.extend(fresh);
+        if confirm && !handled.is_empty() {
+            alerted.extend(handled);
             let mut updated = m.clone();
             updated
                 .extra
@@ -392,6 +541,196 @@ mod tests {
         let ids: Vec<&str> = owners(&open).iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["i8", "i9"]);
         assert!(owners(&[]).is_empty());
+    }
+
+    const NOW: u64 = 1_766_066_709;
+    const LIMIT: u64 = 20 * 60;
+
+    fn at(secs_ago: u64) -> String {
+        crate::util::utc_from_unix(NOW - secs_ago)
+    }
+
+    fn start(id: &str, secs_ago: u64, command: &str) -> String {
+        serde_json::json!({"event": "start", "id": id, "at": at(secs_ago), "command": command})
+            .to_string()
+    }
+
+    fn end(id: &str, secs_ago: u64) -> String {
+        serde_json::json!({"event": "end", "id": id, "at": at(secs_ago)}).to_string()
+    }
+
+    fn proc(pid: u32, parent: u32, secs: u64, command: &str) -> Proc {
+        Proc {
+            pid,
+            ppid: parent,
+            secs,
+            cpu: 0.0,
+            mem_mib: 1,
+            command: command.into(),
+        }
+    }
+
+    /// The agent and its long-lived shell, as `owned` gives them.
+    fn agent() -> Vec<Proc> {
+        vec![
+            proc(100, 1, 7_200, "/bin/zsh"),
+            proc(200, 100, 7_100, "claude --resume"),
+        ]
+    }
+
+    fn ids(due: &[Due]) -> Vec<(&str, &str)> {
+        due.iter()
+            .map(|d| match d {
+                Due::Alert(r) => ("alert", r.id.as_str()),
+                Due::Stale(id) => ("stale", id.as_str()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_whose_end_was_never_logged_is_stale_once() {
+        // A sed and a heredoc from an hour ago never got their end; the cook
+        // has run and finished other commands since; nothing of theirs runs.
+        let log = [
+            start("t1", 3_600, "sed -n 1,40p src/lib.rs"),
+            start("t2", 3_500, "cat > notes.md <<'EOF'\nhello\nEOF"),
+            start("t3", 3_000, "cargo build"),
+            end("t3", 2_900),
+        ]
+        .join("\n");
+        let mine = agent();
+        let due = due_runs(&log, &[], &mine, NOW, LIMIT);
+        assert_eq!(ids(&due), [("stale", "t1"), ("stale", "t2")]);
+
+        // Recorded as handled, they are never reported again.
+        let handled: Vec<String> = vec!["t1".into(), "t2".into()];
+        assert!(due_runs(&log, &handled, &mine, NOW, LIMIT).is_empty());
+    }
+
+    #[test]
+    fn a_later_command_is_not_taken_for_an_old_run() {
+        // The old run never ended; a cargo test started by a later run (and
+        // background server, also later) runs now: neither is the old run's.
+        let log = [
+            start("old", 3_600, "sed -n 1p f"),
+            serde_json::json!({"event": "start", "id": "srv", "at": at(2_000), "command": "fstp-e2e-cell --port 8740", "background": true}).to_string(),
+            start("new", 1_800, "cargo test -p kitchn"),
+        ]
+        .join("\n");
+        let mut mine = agent();
+        mine.extend([
+            proc(300, 200, 2_000, "/bin/zsh -c fstp-e2e-cell --port 8740"),
+            proc(301, 300, 2_000, "fstp-e2e-cell --port 8740"),
+            proc(310, 200, 1_799, "/bin/zsh -c eval 'cargo test -p kitchn'"),
+            proc(311, 310, 1_799, "cargo test -p kitchn"),
+        ]);
+        let due = due_runs(&log, &[], &mine, NOW, LIMIT);
+        assert_eq!(ids(&due), [("stale", "old"), ("alert", "new")]);
+    }
+
+    #[test]
+    fn a_live_long_run_is_alerted_exactly_once() {
+        let log = [
+            start("t1", 3_000, "ls"),
+            end("t1", 3_000),
+            start("t2", 2_400, "cd crates/kitchn && cargo test"),
+        ]
+        .join("\n");
+        let mut mine = agent();
+        // A shell launched for t2, a second after its hook line, and the
+        // test binary it started minutes later.
+        mine.extend([
+            proc(
+                300,
+                200,
+                2_399,
+                "/bin/zsh -c cd crates/kitchn && cargo test",
+            ),
+            proc(301, 300, 2_398, "cargo test"),
+            proc(302, 301, 1_200, "/w/target/debug/deps/kitchn-0a1b --quiet"),
+        ]);
+        let due = due_runs(&log, &[], &mine, NOW, LIMIT);
+        assert_eq!(ids(&due), [("alert", "t2")]);
+        assert!(due_runs(&log, &["t2".into()], &mine, NOW, LIMIT).is_empty());
+
+        // Under the limit, nothing is due yet.
+        assert!(due_runs(&log, &[], &mine, NOW, 3_600).is_empty());
+    }
+
+    #[test]
+    fn a_process_that_names_another_program_does_not_count() {
+        // Started right after the run, but not by it (an MCP server, say):
+        // the run names cargo, the process does not.
+        let log = start("t1", 2_400, "cargo build");
+        let mut mine = agent();
+        mine.push(proc(300, 200, 2_399, "node /opt/mcp/server.js"));
+        let due = due_runs(&log, &[], &mine, NOW, LIMIT);
+        assert_eq!(ids(&due), [("stale", "t1")]);
+        // Nor does the agent itself, which outlives every run.
+        assert_eq!(
+            ids(&due_runs(&log, &[], &agent(), NOW, LIMIT)),
+            [("stale", "t1")]
+        );
+    }
+
+    #[test]
+    fn background_runs_and_unreadable_starts_are_left_out() {
+        let bg = serde_json::json!({"event": "start", "id": "b1", "at": at(3_600), "command": "serve", "background": true}).to_string();
+        let odd = serde_json::json!({"event": "start", "id": "o1", "at": "10:00", "command": "ls"})
+            .to_string();
+        let log = [bg, odd].join("\n");
+        assert!(due_runs(&log, &[], &agent(), NOW, LIMIT).is_empty());
+        assert!(due_runs("", &[], &agent(), NOW, LIMIT).is_empty());
+    }
+
+    #[test]
+    fn the_programs_of_a_command_line() {
+        let p: Vec<&str> =
+            programs("cd x && FOO=1 time cargo test | tee out; /usr/bin/sed -n 1p f")
+                .into_iter()
+                .collect();
+        assert_eq!(p, ["cargo", "sed", "tee"]);
+        assert!(programs("cd x && export A=1").is_empty());
+        assert!(programs("").is_empty());
+    }
+
+    #[test]
+    fn settled_and_released_tasks_are_not_watched() {
+        let task = |id: &str, wt: &str, released: bool| -> TaskMeta {
+            let mut v = serde_json::json!({
+                "id": id, "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude", "worktree": wt,
+            });
+            if released {
+                v["released_at"] = serde_json::json!("2026-12-18T00:00:00Z");
+            }
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let open = [
+            task("i7", "/w/i7", false),
+            task("i8", "/w/i8", false),
+            task("i9", "/w/i9", true),
+        ];
+        let ids =
+            |w: Vec<&TaskMeta>| -> Vec<String> { w.iter().map(|m| m.id.to_string()).collect() };
+        assert_eq!(ids(watched(&open, |m| m.id.as_str() == "i7")), ["i8"]);
+        assert_eq!(ids(watched(&open, |_| false)), ["i7", "i8"]);
+        assert!(watched(&open, |_| true).is_empty());
+    }
+
+    #[test]
+    fn an_inspection_is_watched_once_its_cook_is_done() {
+        let task = |id: &str, role: &str| -> TaskMeta {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "role": role, "repo": "o/r", "root": "/r", "agent": "codex", "worktree": "/w/i9",
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let open = [task("i9-inspect-1", "inspector"), task("i9", "cook")];
+        let ids: Vec<&str> = watched(&open, |m| m.id.as_str() == "i9")
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["i9-inspect-1"]);
     }
 
     #[test]

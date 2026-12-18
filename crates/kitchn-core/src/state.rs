@@ -163,9 +163,20 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
     read_state(home, &collect(home, meta)?, rex)
 }
 
+/// A result as it stands: `in_worktree` (relative to the worktree) when the
+/// worker wrote it there, else its `collected` copy.
+fn current(meta: &TaskMeta, in_worktree: &str, collected: PathBuf) -> PathBuf {
+    meta.worktree
+        .as_deref()
+        .map(|wt| wt.join(in_worktree))
+        .filter(|p| non_empty(p))
+        .unwrap_or(collected)
+}
+
 /// The worker's state by the rules of [`state_of`], without collecting its
-/// files first: it writes nothing. A cook's report is read in its worktree,
-/// or as last collected; other results as last collected.
+/// files first: it writes nothing. A cook's report and a planner's plan and
+/// outcome are read in the worktree, or as last collected; other results as
+/// last collected.
 ///
 /// # Errors
 /// When Rex answers something unexpected.
@@ -197,15 +208,17 @@ pub fn read_state(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskSt
         return Ok(TaskState::Done);
     }
     // Interactive: settled when its final file exists and it stopped working.
-    let in_worktree = meta
-        .worktree
-        .as_deref()
-        .map(|wt| wt.join(COOK_REPORT))
-        .filter(|r| meta.role == Role::Cook && non_empty(r));
-    let final_file = if meta.role == Role::Gardener {
-        dir.join("plan/outcome.md")
-    } else {
-        in_worktree.unwrap_or_else(|| out.clone())
+    let (final_file, out) = match meta.role {
+        Role::Cook => (current(meta, COOK_REPORT, out.clone()), out),
+        Role::Gardener => (
+            current(
+                meta,
+                &format!("{PLAN_DIR}/outcome.md"),
+                dir.join("plan/outcome.md"),
+            ),
+            current(meta, &format!("{PLAN_DIR}/plan.md"), out),
+        ),
+        Role::Expediter | Role::Commis | Role::Inspector => (out.clone(), out),
     };
     let finished = non_empty(&final_file) && !(meta.role == Role::Cook && is_draft(&final_file));
     let Some(status) = rex.program_status(block)? else {
@@ -365,6 +378,30 @@ mod tests {
         );
         assert!(!dir.join("report.md").exists());
         assert_eq!(fs::read(dir.join("meta.json")).ok(), Some(record));
+    }
+
+    #[test]
+    fn a_planners_outcome_in_its_worktree_settles_it_without_collecting() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Gardener;
+        let plan = wt.join(PLAN_DIR);
+        fs::create_dir_all(&plan).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read_state(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        fs::write(plan.join("plan.md"), "plan").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read_state(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Blocked("owner".into()))
+        );
+        fs::write(plan.join("outcome.md"), "declined").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read_state(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        assert!(!home.task_dir(&m.id).join("plan").exists());
     }
 
     #[test]

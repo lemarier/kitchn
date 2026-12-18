@@ -174,10 +174,8 @@ impl Prepared {
 
 /// Writes the commis brief and record.
 pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
-    let tdir = home.task_dir(run.id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
     let standards_dir = install_standards(home.root())?;
-    let memory =
+    let notes =
         crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Commis);
     let brief = Briefs::new()?.render(
         "research.md",
@@ -193,12 +191,25 @@ pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
                 .collect(),
             question: run.question.to_owned(),
         },
-        &memory,
+        &notes,
     )?;
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
-
     let mut extra = BTreeMap::new();
     extra.insert("question".into(), run.question.into());
+    prepare_brief(home, repo, run, brief, extra)
+}
+
+/// Writes a read-only commis's `brief` and its record, with `extra` and its
+/// base commit in the record.
+pub fn prepare_brief(
+    home: &Home,
+    repo: &Repo,
+    run: Start<'_>,
+    brief: String,
+    mut extra: BTreeMap<String, serde_json::Value>,
+) -> Result<Prepared> {
+    let tdir = home.task_dir(run.id);
+    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
     extra.insert("base".into(), run.base_sha.into());
     let meta = TaskMeta {
         id: run.id.clone(),

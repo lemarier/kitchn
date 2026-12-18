@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::home::Home;
 
+mod context;
+pub use context::{
+    AcceptedContext, Busy, ContextDraft, ContextRun, DiffLine, DraftKey, RunStart, line_diff,
+};
+
 /// The longest fact, in characters: memory holds short notes, not documents.
 pub const MAX_FACT_CHARS: usize = 400;
 
@@ -313,6 +318,36 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     f.write_all(text.as_bytes()).map_err(write)
 }
 
+/// Replaces the file at `path` with `text`, private to the owner: refused
+/// when `path` is a link; written whole to `<path>.tmp` beside it, created
+/// new (a leftover or a link there is removed, never written through),
+/// then renamed into place.
+fn replace_private(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    not_a_link(path)?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    let tmp = PathBuf::from(name);
+    let write = |p: &Path, source| Error::Write {
+        path: p.to_path_buf(),
+        source,
+    };
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(write(&tmp, source)),
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| write(&tmp, e))?;
+    f.write_all(text.as_bytes()).map_err(|e| write(&tmp, e))?;
+    fs::rename(&tmp, path).map_err(|e| write(path, e))
+}
+
 /// Six random hex digits for a proposal id.
 fn random_suffix() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -529,16 +564,14 @@ impl Memory {
 
     fn write(&self, file: MemoryFile, text: &str) -> Result<()> {
         self.ensure_dirs()?;
-        let path = self.path(file);
-        let tmp = self.dir.join(format!("{}.tmp", file.file_name()));
-        write_private(&tmp, text)?;
-        fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
+        replace_private(&self.path(file), text)
     }
 
     /// Ids listed in one of the folder's ledgers (`decided.log`, `told.log`).
     fn ledger(&self, name: &str) -> Result<Vec<String>> {
         self.checked()?;
         let path = self.dir.join(name);
+        not_a_link(&path)?;
         match fs::read_to_string(&path) {
             Ok(t) => Ok(t
                 .lines()
@@ -553,6 +586,7 @@ impl Memory {
     /// Adds lines to a ledger (under the lock).
     fn note_in_ledger(&self, name: &str, lines: &[String]) -> Result<()> {
         let path = self.dir.join(name);
+        not_a_link(&path)?;
         let mut text = match fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -562,9 +596,7 @@ impl Memory {
             text.push_str(l);
             text.push('\n');
         }
-        let tmp = self.dir.join(format!("{name}.tmp"));
-        write_private(&tmp, &text)?;
-        fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
+        replace_private(&path, &text)
     }
 
     /// Whether `id` was accepted or rejected already.
@@ -1274,6 +1306,33 @@ mod tests {
         {
             assert_eq!(mode(f), 0o600, "{}", f.display());
         }
+    }
+
+    #[test]
+    fn the_ledger_and_files_refuse_links_and_never_write_through_them() {
+        let (tmp, m) = mem(4096);
+        let p = m
+            .propose("kitchen-i7", "cook", MemoryFile::Cook, &fact("a"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, "keep\n").unwrap_or_else(|e| unreachable!("{e}"));
+        // A link where the aside copies go is removed, not written through.
+        for tmp_name in ["decided.log.tmp", "cook.md.tmp"] {
+            std::os::unix::fs::symlink(&outside, m.dir().join(tmp_name))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        m.accept(&p.id, None, "owner", NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(fs::read_to_string(&outside).unwrap_or_default(), "keep\n");
+        // A linked ledger is refused for reading and writing.
+        let q = m
+            .propose("kitchen-i7", "cook", MemoryFile::Cook, &fact("b"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::remove_file(m.dir().join("decided.log")).unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&outside, m.dir().join("decided.log"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(m.reject(&q.id), Err(Error::Invalid(_))));
+        assert_eq!(fs::read_to_string(&outside).unwrap_or_default(), "keep\n");
     }
 
     #[test]

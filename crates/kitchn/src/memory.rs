@@ -8,7 +8,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Config, Fact, Home, Memory, MemoryFile, Proposal, ProposalId, TaskId, TaskMeta, entry_line,
+    Config, Fact, Home, Memory, MemoryFile, Notes, Proposal, ProposalId, TaskId, TaskMeta,
+    entry_line,
 };
 
 use crate::util::now_utc;
@@ -72,27 +73,42 @@ pub fn open(home: &Home, project: &str) -> Result<Memory> {
     Ok(Memory::new(home, project, cap)?)
 }
 
-/// The memory a brief for a worker in `root` (a checkout) includes: its
-/// project's `all.md`, then `file`.
+/// What a brief for a worker in `root` (a checkout) carries about its
+/// project: the accepted context, then its `all.md` and `file`.
 ///
-/// A memory that cannot be read becomes a note saying so.
+/// A part that cannot be read becomes a note saying so.
 #[must_use]
-pub fn for_brief(home: &Home, root: &Path, file: MemoryFile) -> String {
+pub fn for_brief(home: &Home, root: &Path, file: MemoryFile) -> Notes {
     for_project_brief(home, &crate::workspace::project_of(home, root), file)
 }
 
 /// [`for_brief`] for a project named directly (the sous-chef's).
 #[must_use]
-pub fn for_project_brief(home: &Home, project: &str, file: MemoryFile) -> String {
+pub fn for_project_brief(home: &Home, project: &str, file: MemoryFile) -> Notes {
     // A memory that cannot be read must not stop a launch halfway (a cook's
     // branch and worktree already exist): the brief says so instead.
-    let read = open(home, project).and_then(|m| Ok(m.for_brief(file)?));
-    read.unwrap_or_else(|e| {
-        crate::util::say(&format!("kitchn: {project}'s memory could not be read: {e:#}"));
+    let unread = |what: &str, e: &anyhow::Error| {
+        crate::util::say(&format!(
+            "kitchn: {project}'s {what} could not be read: {e:#}"
+        ));
         format!(
-            "(This project's memory could not be read: {e:#}. Work without it and say so in your report.)"
+            "(This project's {what} could not be read: {e:#}. Work without it and say so in your report.)"
         )
-    })
+    };
+    let opened = open(home, project);
+    let memory = opened
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+        .and_then(|m| Ok(m.for_brief(file)?))
+        .unwrap_or_else(|e| unread("memory", &e));
+    let context = match &opened {
+        Ok(m) => m
+            .context_for_brief()
+            .unwrap_or_else(|e| unread("context", &e.into())),
+        // Said once, under the memory.
+        Err(_) => String::new(),
+    };
+    Notes { context, memory }
 }
 
 /// The project a folder belongs to: a workspace folder's name, else its
@@ -113,7 +129,7 @@ fn project_of_dir(home: &Home, dir: &Path) -> Result<String> {
 
 /// The project a caller works on: the sous-chef's or worker's own, else the
 /// folder's.
-fn project(home: &Home, caller: &Caller, dir: &Path) -> Result<String> {
+pub fn project(home: &Home, caller: &Caller, dir: &Path) -> Result<String> {
     match caller {
         Caller::Owner => project_of_dir(home, dir),
         Caller::SousChef { project } => Ok(project.clone()),
@@ -215,6 +231,19 @@ pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
 /// never started, or closed. Never opens a tab: a proposal is no reason to
 /// start a sous-chef, and the pane comes from this house's own record.
 fn deliver(home: &Home, project: &str, memory: &Memory, p: &Proposal) -> Result<bool> {
+    if !tell_if_open(home, project, &proposal_event(p))? {
+        return Ok(false);
+    }
+    memory.mark_told(std::slice::from_ref(&p.id))?;
+    Ok(true)
+}
+
+/// Types `line` into `project`'s sous-chef if its pane is open; false when
+/// it is off, never started, or closed. Never opens a tab.
+///
+/// # Errors
+/// When Rex cannot be asked or refuses the line.
+pub fn tell_if_open(home: &Home, project: &str, line: &str) -> Result<bool> {
     let sous = crate::sous::Sous::new(home, project);
     if sous.is_off() {
         return Ok(false);
@@ -226,8 +255,7 @@ fn deliver(home: &Home, project: &str, memory: &Memory, p: &Proposal) -> Result<
     if !rex.pane_exists(&block)? {
         return Ok(false);
     }
-    rex.send_line(&block, &proposal_event(p))?;
-    memory.mark_told(std::slice::from_ref(&p.id))?;
+    rex.send_line(&block, line)?;
     Ok(true)
 }
 
@@ -292,7 +320,7 @@ pub fn send_untold(
 }
 
 /// Who may accept or reject: the sous-chef or the owner.
-fn decider(caller: &Caller) -> Result<&'static str> {
+pub fn decider(caller: &Caller) -> Result<&'static str> {
     match caller {
         Caller::Owner => Ok("owner"),
         Caller::SousChef { .. } => Ok("sous-chef"),
@@ -585,15 +613,18 @@ mod tests {
         std::fs::create_dir_all(memory.dir()).unwrap_or_else(|e| unreachable!("{e}"));
         std::fs::write(memory.path(MemoryFile::All), [0xff_u8, 0xfe])
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let text = for_project_brief(&home, "kitchen", MemoryFile::Cook);
+        let text = for_project_brief(&home, "kitchen", MemoryFile::Cook).memory;
         assert!(
             text.starts_with("(This project's memory could not be read: "),
             "{text}"
         );
-        let bad_name = for_project_brief(&home, ".hidden", MemoryFile::Cook);
+        let bad_name = for_project_brief(&home, ".hidden", MemoryFile::Cook).memory;
         assert!(bad_name.contains("is not a project name"), "{bad_name}");
         std::fs::remove_file(memory.path(MemoryFile::All)).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(for_project_brief(&home, "kitchen", MemoryFile::Cook), "");
+        assert_eq!(
+            for_project_brief(&home, "kitchen", MemoryFile::Cook),
+            Notes::default()
+        );
     }
 
     #[test]

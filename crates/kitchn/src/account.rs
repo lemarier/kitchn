@@ -6,15 +6,23 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Config, Home, valid_login};
 
 use crate::repo::which;
 
-/// The wrapper this process uses for `gh`, once a project is known.
-static GH: OnceLock<PathBuf> = OnceLock::new();
+/// The wrapper this process uses for `gh`: the account of the project last
+/// named with [`use_project`], resolved again for every project (one process
+/// may work for several, such as the heartbeat). None: gh's active account.
+static GH: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+fn current() -> Option<PathBuf> {
+    GH.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 /// A GitHub login `gh` holds credentials for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -69,7 +77,7 @@ pub fn accounts() -> Vec<GhAccount> {
 
 /// The `gh` program for this process: the project's wrapper, or `gh`.
 pub fn gh_program() -> PathBuf {
-    GH.get().cloned().unwrap_or_else(|| PathBuf::from("gh"))
+    current().unwrap_or_else(|| PathBuf::from("gh"))
 }
 
 /// The wrapper's text, for `login` and the real `gh` at `real`.
@@ -113,7 +121,7 @@ pub fn wrapper_dir(home: &Home, project: &str) -> Result<Option<PathBuf>> {
 
 /// The wrapper folder this process uses, if any.
 pub fn current_dir() -> Option<PathBuf> {
-    GH.get().and_then(|p| p.parent().map(Path::to_path_buf))
+    current().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
 /// [`use_project`] for the checkout at `root` (its project).
@@ -121,11 +129,13 @@ pub fn use_root(home: &Home, root: &Path) -> Result<()> {
     use_project(home, &crate::workspace::project_of(home, root))
 }
 
-/// From now on this process's `gh` calls use `project`'s account.
+/// From now on this process's `gh` calls, and the tabs it opens, use
+/// `project`'s account (gh's active one when it has none), whatever an
+/// earlier project used.
 pub fn use_project(home: &Home, project: &str) -> Result<()> {
-    if let Some(dir) = wrapper_dir(home, project)? {
-        let _ = GH.set(dir.join("gh"));
-    }
+    let gh = wrapper_dir(home, project)?.map(|dir| dir.join("gh"));
+    *GH.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = gh;
     Ok(())
 }
 
@@ -152,6 +162,21 @@ pub fn tab_env(dir: &Path) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_project_resolves_its_own_account_not_the_first_one_seen() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        // An earlier project's wrapper in this process.
+        *GH.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(PathBuf::from("/kr/gh/dana-work/gh"));
+        assert_eq!(current_dir(), Some(PathBuf::from("/kr/gh/dana-work")));
+        // A project without an account of its own uses gh's active one.
+        use_project(&home, "shop").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(current_dir(), None);
+        assert_eq!(gh_program(), PathBuf::from("gh"));
+    }
 
     #[test]
     fn wrapper_asks_for_the_accounts_token_then_runs_gh() {

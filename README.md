@@ -180,7 +180,10 @@ default.
 | `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef once; 0: never. |
 | `quietMinutes` | `30` | A quiet cook is asked for a status after this long, its sous-chef told after as long again; 0: never. |
 | `askGuard` | `true` | When a sous-chef or cook ends a turn by asking in its terminal without `kitchn ask`, its stop hook sends it back once to ask through kitchn. `false` turns it off. The gardener and the issue drafter, which talk to you in their tabs, and the one-shot expediter, commis and inspector are never sent back. |
-| `memoryMaxBytes` | `4096` | Each project memory file's size cap. |
+| `memoryMaxBytes` | `4096` | Each project memory file's size cap, and the project context's. |
+| `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale (against the local `origin/<default>`; it fetches and starts nothing); `false`: it says nothing. |
+| `contextRefreshCommits` | `50` | The accepted context is stale this many commits behind its branch. |
+| `contextRefreshDays` | `14` | Or this many days old with any new commit. |
 | `ghUser` | none | The GitHub account kitchn and its agents use; none: gh's active account. |
 | `skills` | none | Skills the briefs tell agents to use. |
 | `projects` | none | Per-project overrides (stations, skills), by the checkout's folder name. |
@@ -225,6 +228,9 @@ kitchn board             # every project's board
 kitchn peek <task>       # a task's latest activity and screen
 kitchn souschef tell 'text'   # type a line into this project's sous-chef
 kitchn config            # show or edit your settings
+kitchn context           # draft a project overview for every brief
+kitchn context show      # the accepted one and the draft, as a diff
+kitchn context accept <task>@<hash>   # or: kitchn context reject <task>@<hash> --why '...'
 ```
 
 `kitchn --help` lists every command.

@@ -1,12 +1,17 @@
-//! The board's Memory tab: one project's memory files with their entries,
-//! and the facts workers proposed. Enter accepts a proposal, `d` deletes an
-//! entry or rejects a proposal (after a `y`), `e` opens the file in `$EDITOR`.
+//! The board's Memory tab: one project's context (and its draft, as a diff
+//! against the accepted one), its memory files with their entries, and the
+//! facts workers proposed. Enter accepts a proposal or the context draft,
+//! `d` deletes an entry or rejects a proposal or the draft (after a `y`), `e`
+//! opens a file in `$EDITOR`.
 //!
 //! The files are small and local, so they are read on the UI thread.
 
 use std::path::Path;
 
-use kitchn_core::{Home, Memory, MemoryFile, MemoryFileState, Proposal};
+use kitchn_core::{
+    AcceptedContext, Config, ContextDraft, ContextRun, DiffLine, Home, Memory, MemoryFile,
+    MemoryFileState, Proposal, line_diff, unix_from_utc,
+};
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
@@ -19,6 +24,18 @@ use crate::board_keys::{Confirming, MemorySel};
 /// One line of the tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
+    /// The project context's heading: where the accepted one was made from
+    /// (none yet: `None`), and how many commits old it is when stale.
+    Context {
+        from: Option<String>,
+        stale: Option<u64>,
+    },
+    /// The draft waiting for a decision.
+    ContextDraft(Box<ContextDraft>),
+    /// One screen line of the draft's diff against the accepted context:
+    /// the diff line it belongs to (for its colour) and its text, wrapped to
+    /// the tab's width. Review only: ↑↓ scroll through them.
+    Diff { line: DiffLine, text: String },
     /// A memory file: its size, and whether it is over the cap.
     File {
         file: MemoryFile,
@@ -40,7 +57,10 @@ impl Row {
             Self::File { .. } => Some(MemorySel::File),
             Self::Entry { .. } => Some(MemorySel::Entry),
             Self::Proposal(_) => Some(MemorySel::Proposal),
-            Self::Proposals(_) => None,
+            Self::ContextDraft(_) => Some(MemorySel::ContextDraft),
+            // Each diff line is a stop, so ↑↓ scrolls the diff by line.
+            Self::Diff { .. } => Some(MemorySel::Diff),
+            Self::Proposals(_) | Self::Context { .. } => None,
         }
     }
 
@@ -49,7 +69,10 @@ impl Row {
         match self {
             Self::File { file, .. } | Self::Entry { file, .. } => Some(*file),
             Self::Proposal(p) => Some(p.role),
-            Self::Proposals(_) => None,
+            Self::Proposals(_)
+            | Self::Context { .. }
+            | Self::ContextDraft(_)
+            | Self::Diff { .. } => None,
         }
     }
 }
@@ -76,6 +99,57 @@ pub fn rows(files: &[MemoryFileState], proposals: &[Proposal], cap: u64) -> Vec<
             .cloned()
             .map(|p| Row::Proposal(Box::new(p))),
     );
+    out
+}
+
+/// The context's rows: its heading, then a draft and its diff, one row per
+/// screen line at `width`. None when there is neither an accepted context
+/// nor a draft. `now` in seconds.
+#[must_use]
+pub fn context_rows(
+    accepted: Option<&AcceptedContext>,
+    draft: Option<&ContextDraft>,
+    run: &ContextRun,
+    cfg: &Config,
+    (now, width): (u64, usize),
+) -> Vec<Row> {
+    if accepted.is_none() && draft.is_none() {
+        return Vec::new();
+    }
+    let from = accepted.map(|c| {
+        format!(
+            "{} at {}, accepted by {}",
+            c.draft.branch,
+            c.draft.commit.get(..12).unwrap_or(&c.draft.commit),
+            c.accepted_by
+        )
+    });
+    let stale = accepted.and_then(|c| {
+        run.behind.filter(|b| {
+            crate::context::stale(
+                *b,
+                &c.draft.made_at,
+                now,
+                cfg.context_refresh_commits,
+                cfg.context_refresh_days,
+            )
+        })
+    });
+    let mut out = vec![Row::Context { from, stale }];
+    if let Some(d) = draft {
+        out.push(Row::ContextDraft(Box::new(d.clone())));
+        let old = accepted.map(|c| c.draft.text.as_str()).unwrap_or_default();
+        for line in line_diff(old, &d.text) {
+            out.extend(
+                wrap(&format!("    {line}"), width, "      ")
+                    .into_iter()
+                    .map(|text| Row::Diff {
+                        line: line.clone(),
+                        text,
+                    }),
+            );
+        }
+    }
     out
 }
 
@@ -110,7 +184,16 @@ pub struct MemoryTab {
     approver: &'static str,
     /// The project, to reread its settings (the cap) on refresh.
     project: Option<String>,
+    /// The width the tab was last drawn at, for the diff's screen lines.
+    drawn_width: std::cell::Cell<usize>,
+    /// The width the rows were split at.
+    rows_width: usize,
+    /// A reason being typed to reject the context draft shown.
+    reason: Option<(String, Box<ContextDraft>)>,
 }
+
+/// The width the diff is split at before the tab is first drawn.
+const DEFAULT_WIDTH: usize = 100;
 
 /// Who may decide on `project`'s board for `caller`, and as whom: the owner
 /// anywhere; a sous-chef only for its own project; nobody else.
@@ -188,9 +271,30 @@ impl MemoryTab {
             }
         }
         let Some(m) = &self.memory else { return };
-        match m.files().and_then(|f| Ok((f, m.proposals()?))) {
-            Ok((files, proposals)) => {
-                self.rows = rows(&files, &proposals, m.cap());
+        let cfg = Home::from_env()
+            .ok()
+            .and_then(|h| Config::load(&h).ok())
+            .unwrap_or_default();
+        let now = unix_from_utc(&crate::util::now_utc()).unwrap_or(0);
+        let width = match self.drawn_width.get() {
+            0 => DEFAULT_WIDTH,
+            w => w,
+        };
+        self.rows_width = width;
+        let read = m.files().and_then(|f| {
+            let context = context_rows(
+                m.context()?.as_ref(),
+                m.context_draft()?.as_ref(),
+                &m.context_run()?,
+                &cfg,
+                (now, width),
+            );
+            Ok((context, f, m.proposals()?))
+        });
+        match read {
+            Ok((context, files, proposals)) => {
+                self.rows = context;
+                self.rows.extend(rows(&files, &proposals, m.cap()));
                 self.error = None;
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -206,12 +310,12 @@ impl MemoryTab {
         }
     }
 
-    /// Pending proposals, for the tab's label.
+    /// Pending proposals and context draft, for the tab's label.
     #[must_use]
     pub fn pending(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| matches!(r, Row::Proposal(_)))
+            .filter(|r| matches!(r, Row::Proposal(_) | Row::ContextDraft(_)))
             .count()
     }
 
@@ -249,12 +353,20 @@ impl MemoryTab {
             project: self.memory.is_some() && self.read_only.is_none(),
             rows: self.rows.iter().filter(|r| r.sel().is_some()).count(),
             selected: self.current().and_then(Row::sel),
-            confirming: self.confirm.as_ref().map(|(c, _)| *c),
+            confirming: if self.reason.is_some() {
+                Some(Confirming::Reason)
+            } else {
+                self.confirm.as_ref().map(|(c, _)| *c)
+            },
         }
     }
 
     /// A key on the tab.
     pub fn key(&mut self, code: KeyCode) -> Action {
+        if self.reason.is_some() {
+            return self.reason_key(code);
+        }
+        self.rewrap();
         if let Some((confirm, row)) = self.confirm.take() {
             return match code {
                 KeyCode::Char('y') => self.confirmed(confirm, row),
@@ -296,9 +408,31 @@ impl MemoryTab {
                     self.reload();
                     Action::Say(said)
                 }
-                Some(Row::File { .. } | Row::Entry { .. } | Row::Proposals(_)) | None => {
-                    Action::None
+                Some(Row::ContextDraft(d)) => {
+                    // The draft on screen, by its key: a changed one is refused.
+                    let said = match memory.accept_context(
+                        &d.key(),
+                        self.approver,
+                        &crate::util::now_utc(),
+                    ) {
+                        Ok(c) => format!(
+                            "context from {} at {} accepted: every brief carries it now",
+                            c.draft.branch,
+                            c.draft.commit.get(..12).unwrap_or(&c.draft.commit)
+                        ),
+                        Err(e) => format!("not accepted: {e}"),
+                    };
+                    self.reload();
+                    Action::Say(said)
                 }
+                Some(
+                    Row::File { .. }
+                    | Row::Entry { .. }
+                    | Row::Proposals(_)
+                    | Row::Context { .. }
+                    | Row::Diff { .. },
+                )
+                | None => Action::None,
             },
             KeyCode::Char('d') => match self.current().cloned() {
                 Some(row @ Row::Entry { .. }) => {
@@ -309,7 +443,17 @@ impl MemoryTab {
                     self.confirm = Some((Confirming::Reject, row));
                     Action::Say("reject this proposal? y rejects, any other key keeps it".into())
                 }
-                Some(Row::File { .. } | Row::Proposals(_)) | None => Action::None,
+                Some(Row::ContextDraft(d)) => {
+                    let d = d.clone();
+                    self.reason = Some((String::new(), d));
+                    Action::Say(
+                        "why reject this draft? type the reason; ⏎ rejects, esc keeps it".into(),
+                    )
+                }
+                Some(
+                    Row::File { .. } | Row::Proposals(_) | Row::Context { .. } | Row::Diff { .. },
+                )
+                | None => Action::None,
             },
             KeyCode::Char('e') => Action::Edit(
                 self.current()
@@ -318,6 +462,61 @@ impl MemoryTab {
             ),
             _ => Action::None,
         }
+    }
+
+    /// Splits the diff again when the tab was drawn at another width since.
+    fn rewrap(&mut self) {
+        let drawn = self.drawn_width.get();
+        if drawn != 0 && drawn != self.rows_width {
+            self.reload();
+        }
+    }
+
+    /// A key while a rejection reason is typed: characters add to it,
+    /// ⏎ rejects the draft that was shown (by its key) with it, esc keeps
+    /// the draft.
+    fn reason_key(&mut self, code: KeyCode) -> Action {
+        let Some((mut text, draft)) = self.reason.take() else {
+            return Action::None;
+        };
+        match code {
+            KeyCode::Esc => Action::Say("kept".into()),
+            KeyCode::Enter if text.trim().is_empty() => {
+                self.reason = Some((text, draft));
+                Action::Say("a reason is needed: the next draft learns from it".into())
+            }
+            KeyCode::Enter => {
+                let said = match &self.memory {
+                    Some(m) => match m.reject_context(&draft.key(), self.approver, &text) {
+                        Ok(_) => format!("rejected the context draft from {}", draft.task),
+                        Err(e) => format!("not rejected: {e}"),
+                    },
+                    None => "no project memory here".into(),
+                };
+                self.reload();
+                Action::Say(said)
+            }
+            KeyCode::Backspace => {
+                text.pop();
+                self.reason = Some((text, draft));
+                Action::None
+            }
+            KeyCode::Char(c) => {
+                text.push(c);
+                self.reason = Some((text, draft));
+                Action::None
+            }
+            _ => {
+                self.reason = Some((text, draft));
+                Action::None
+            }
+        }
+    }
+
+    /// Drops a reason being typed (the board left the tab).
+    pub fn cancel(&mut self) {
+        self.reason = None;
+        self.confirm = None;
     }
 
     /// Does the delete or reject `confirm` was asked for, on the row it was
@@ -335,7 +534,9 @@ impl MemoryTab {
                 Ok(_) => format!("rejected {}", p.id),
                 Err(e) => format!("not rejected: {e}"),
             },
-            (Confirming::Delete | Confirming::Reject, _) => {
+            // Only the draft that was on screen, by its key: a newer one is
+            // not rejected unseen.
+            (Confirming::Delete | Confirming::Reject | Confirming::Reason, _) => {
                 "the selection changed: nothing done".into()
             }
         };
@@ -381,6 +582,10 @@ impl MemoryTab {
         if let Some(e) = &self.error {
             lines.push(Line::from(e.clone()).red());
         }
+        // Inside the border: the diff is split into screen lines this wide.
+        self.drawn_width
+            .set(usize::from(area.width.saturating_sub(2)).max(8));
+        let mut selected_end = 0;
         for (i, row) in self.rows.iter().enumerate() {
             let on = i == self.selected;
             let mut line = match row {
@@ -396,6 +601,36 @@ impl MemoryTab {
                 }
                 Row::Entry { line, .. } => Line::from(format!("  {line}")),
                 Row::Proposals(n) => Line::from(format!("Proposals ({n})")).bold().magenta(),
+                Row::Context { from, stale } => {
+                    let mut spans = vec![Span::from("Context").bold()];
+                    spans.push(
+                        Span::from(match from {
+                            Some(f) => format!("  {f}"),
+                            None => "  none accepted yet".to_owned(),
+                        })
+                        .dim(),
+                    );
+                    if let Some(n) = stale {
+                        spans.push(Span::from(format!("  context: {n} commits old")).yellow());
+                    }
+                    Line::from(spans)
+                }
+                Row::ContextDraft(d) => Line::from(vec![
+                    Span::from("  draft ").magenta().bold(),
+                    Span::from(format!(
+                        "from {} ({} at {}, {} / {} bytes)",
+                        d.task,
+                        d.branch,
+                        d.commit.get(..12).unwrap_or(&d.commit),
+                        d.text.len(),
+                        memory.cap()
+                    )),
+                ]),
+                Row::Diff { line, text } => match line {
+                    DiffLine::Same(_) => Line::from(text.clone()).dim(),
+                    DiffLine::Removed(_) => Line::from(text.clone()).red(),
+                    DiffLine::Added(_) => Line::from(text.clone()).green(),
+                },
                 Row::Proposal(p) => Line::from(vec![
                     Span::from(format!("  {} ", p.id)).dim(),
                     Span::from(format!("{} → {}: ", p.task, p.role.file_name())),
@@ -406,15 +641,39 @@ impl MemoryTab {
                 line = line.reversed();
             }
             lines.push(line);
+            if on {
+                selected_end = lines.len();
+            }
         }
-        // Keep the selection on screen.
+        if let Some((text, _)) = &self.reason {
+            lines.push(Line::from(format!("reason: {text}▏")).yellow().bold());
+            selected_end = lines.len();
+        }
+        // Keep the selection (or the reason being typed) on screen.
         let room = usize::from(area.height.saturating_sub(2));
-        let skip = self.selected.saturating_add(1).saturating_sub(room);
+        let skip = selected_end.saturating_sub(room);
         frame.render_widget(
             Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()).block(block),
             area,
         );
     }
+}
+
+/// `text` cut into pieces of at most `width` characters, the pieces after
+/// the first starting with `indent`.
+fn wrap(text: &str, width: usize, indent: &str) -> Vec<String> {
+    let room = width.saturating_sub(indent.chars().count()).max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let first = chars.len().min(width.max(1));
+    let mut out = vec![chars.iter().take(first).collect::<String>()];
+    out.extend(
+        chars
+            .get(first..)
+            .unwrap_or_default()
+            .chunks(room)
+            .map(|c| format!("{indent}{}", c.iter().collect::<String>())),
+    );
+    out
 }
 
 /// A fresh copy of `file` holding `text`, for one edit: created exclusively
@@ -548,6 +807,7 @@ mod tests {
                 Row::Entry { line, .. } => line.clone(),
                 Row::Proposals(n) => format!("proposals {n}"),
                 Row::Proposal(p) => p.text.as_str().to_owned(),
+                Row::Context { .. } | Row::ContextDraft(_) | Row::Diff { .. } => "context".into(),
             })
             .collect();
         assert_eq!(
@@ -566,6 +826,291 @@ mod tests {
             ]
         );
         assert_eq!((t.pending(), t.over_cap()), (1, false));
+    }
+
+    /// The pending context draft's name.
+    fn pending_key(m: &Memory) -> kitchn_core::ContextDraftKey {
+        m.context_draft()
+            .ok()
+            .flatten()
+            .map_or_else(|| unreachable!("a draft"), |d| d.key())
+    }
+
+    /// `text`, then enough filler lines to be kept as a draft.
+    fn padded(text: &str) -> String {
+        let filler: Vec<String> = (0..24)
+            .map(|n| format!("filler line {n:02} {}", "z".repeat(30)))
+            .collect();
+        format!("{text}\n{}", filler.join("\n"))
+    }
+
+    /// A context draft from `task` with `text` (padded), made from `commit`.
+    fn draft_context(m: &Memory, task: &str, commit: &str, text: &str) {
+        m.start_context_run(
+            &kitchn_core::ContextRunStart {
+                task,
+                commit,
+                branch: "main",
+                root: "/src/kitchen".into(),
+                now: NOW,
+            },
+            || Ok::<(), kitchn_core::Error>(()),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        m.draft_context(task, &padded(text), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// The text of the selected diff row.
+    fn diff_text(t: &MemoryTab) -> Option<String> {
+        match t.current() {
+            Some(Row::Diff { text, .. }) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_context_draft_shows_as_a_diff_and_enter_accepts_it() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        draft_context(&m, "kitchen-context-1", "c1", "# Kitchen\nold");
+        let first = pending_key(&m);
+        m.accept_context(&first, "owner", NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        draft_context(&m, "kitchen-context-2", "c2", "# Kitchen\nnew");
+        let mut t = MemoryTab::over(m);
+        assert_eq!(t.pending(), 2, "the proposal and the draft");
+        let head: Vec<&Row> = t.rows.iter().take(5).collect();
+        assert!(
+            matches!(head.first(), Some(Row::Context { from: Some(f), stale: None }) if f == "main at c1, accepted by owner"),
+            "{head:?}"
+        );
+        assert!(matches!(head.get(1), Some(Row::ContextDraft(d)) if d.commit == "c2"));
+        let diff = |line: DiffLine, text: &str| Row::Diff {
+            line,
+            text: text.into(),
+        };
+        assert_eq!(
+            head.get(2..),
+            Some(
+                &[
+                    &diff(DiffLine::Same("# Kitchen".into()), "      # Kitchen"),
+                    &diff(DiffLine::Removed("old".into()), "    - old"),
+                    &diff(DiffLine::Added("new".into()), "    + new"),
+                ][..]
+            )
+        );
+        select(&mut t, MemorySel::ContextDraft);
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(
+            said.starts_with("context from main at c2 accepted"),
+            "{said}"
+        );
+        let m = mem(&t);
+        assert_eq!(
+            m.context()
+                .ok()
+                .flatten()
+                .map(|c| (c.draft.text, c.accepted_by)),
+            Some((padded("# Kitchen\nnew"), "owner".to_owned()))
+        );
+        assert_eq!(t.pending(), 1);
+    }
+
+    #[test]
+    fn a_draft_replaced_after_it_was_shown_is_neither_accepted_nor_rejected() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        draft_context(&m, "kitchen-context-1", "c1", "shown");
+        let mut t = MemoryTab::over(m.clone());
+        // Another decider replaces it before Enter is handled.
+        let shown = pending_key(&m);
+        m.reject_context(&shown, "sous-chef", "redo")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        draft_context(&m, "kitchen-context-2", "c2", "unseen");
+        select(&mut t, MemorySel::ContextDraft);
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(
+            said.starts_with("not accepted: ")
+                && said.contains("the pending context draft is kitchen-context-2@"),
+            "{said}"
+        );
+        assert_eq!(m.context().ok().flatten(), None);
+        // The reloaded tab shows the new one; rejecting the old row does nothing.
+        let mut stale = MemoryTab::over(m.clone());
+        m.reject_context(&pending_key(&m), "owner", "again")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        draft_context(&m, "kitchen-context-3", "c3", "newest");
+        select(&mut stale, MemorySel::ContextDraft);
+        stale.key(KeyCode::Char('d'));
+        stale.key(KeyCode::Char('x'));
+        let Action::Say(said) = stale.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(said.starts_with("not rejected: "), "{said}");
+        assert!(
+            m.context_draft()
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.text == padded("newest"))
+        );
+    }
+
+    /// What `t` draws on a `w` by `h` screen.
+    fn screen(t: &MemoryTab, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        term.draw(|f| t.draw(f, f.area()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_diff_scrolls_by_screen_line_at_the_drawn_width() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        let long = format!("{}END", "x".repeat(60));
+        draft_context(
+            &m,
+            "kitchen-context-1",
+            "c1",
+            &format!("line 1\n{long}\nline 3"),
+        );
+        let mut t = MemoryTab::over(m);
+        // Drawn 30 wide: the next key splits the diff into 28-column lines.
+        let _ = screen(&t, 30, 8);
+        select(&mut t, MemorySel::ContextDraft);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            t.key(KeyCode::Down);
+            seen.extend(diff_text(&t));
+        }
+        assert_eq!(
+            seen,
+            [
+                "    + line 1".to_owned(),
+                format!("    + {}", "x".repeat(22)),
+                format!("      {}", "x".repeat(22)),
+                format!("      {}xEND", "x".repeat(15)),
+                "    + line 3".to_owned(),
+            ]
+        );
+        assert!(matches!(
+            t.mode(),
+            Mode::Memory {
+                selected: Some(MemorySel::Diff),
+                ..
+            }
+        ));
+        // Every screen line is a stop, and the selected one shows.
+        t.selected -= 1;
+        assert!(screen(&t, 30, 8).contains("xEND"));
+        // Review only: Enter and d on a diff line decide nothing.
+        assert_eq!(t.key(KeyCode::Enter), Action::None);
+        assert!(mem(&t).context_draft().ok().flatten().is_some());
+    }
+
+    #[test]
+    fn wrap_cuts_long_text_with_an_indent() {
+        assert_eq!(wrap("abcdefgh", 4, "  "), ["abcd", "  ef", "  gh"]);
+        assert_eq!(wrap("abc", 4, "  "), ["abc"]);
+        assert_eq!(wrap("", 4, "  "), [""]);
+    }
+
+    #[test]
+    fn d_asks_for_a_reason_then_rejects_the_context_draft_with_it() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        draft_context(&m, "kitchen-context-1", "c1", "first");
+        let mut t = MemoryTab::over(m);
+        assert!(matches!(
+            t.rows.first(),
+            Some(Row::Context { from: None, .. })
+        ));
+        select(&mut t, MemorySel::ContextDraft);
+        assert!(matches!(t.key(KeyCode::Char('d')), Action::Say(_)));
+        assert!(matches!(
+            t.mode(),
+            Mode::Memory {
+                confirming: Some(Confirming::Reason),
+                ..
+            }
+        ));
+        // Esc keeps it.
+        assert_eq!(t.key(KeyCode::Esc), Action::Say("kept".into()));
+        assert!(mem(&t).context_draft().ok().flatten().is_some());
+        // An empty reason is refused; typed keys (even y, q, j) are text.
+        select(&mut t, MemorySel::ContextDraft);
+        t.key(KeyCode::Char('d'));
+        assert!(matches!(t.key(KeyCode::Enter), Action::Say(w) if w.contains("reason is needed")));
+        for c in "too vague!".chars().chain(['x']) {
+            assert_eq!(t.key(KeyCode::Char(c)), Action::None);
+        }
+        t.key(KeyCode::Backspace);
+        assert!(screen(&t, 60, 40).contains("reason: too vague!"));
+        assert_eq!(
+            t.key(KeyCode::Enter),
+            Action::Say("rejected the context draft from kitchen-context-1".into())
+        );
+        let m = mem(&t);
+        assert_eq!(m.context_draft().ok().flatten(), None);
+        assert_eq!(m.context().ok().flatten(), None);
+        let log = std::fs::read_to_string(m.dir().join("decided.log")).unwrap_or_default();
+        assert!(log.contains("rejected by owner: too vague!"), "{log}");
+        assert!(!t.rows.iter().any(|r| matches!(r, Row::Context { .. })));
+    }
+
+    #[test]
+    fn a_stale_context_says_how_many_commits_old() {
+        let accepted = AcceptedContext {
+            draft: ContextDraft {
+                text: "x".into(),
+                branch: "main".into(),
+                commit: "c1".into(),
+                root: "/r".into(),
+                task: "t".into(),
+                made_at: "2026-12-01T00:00:00Z".into(),
+            },
+            accepted_by: "owner".into(),
+            accepted_at: NOW.into(),
+        };
+        let run = |behind| ContextRun {
+            behind: Some(behind),
+            ..ContextRun::default()
+        };
+        let now = unix_from_utc("2026-12-02T00:00:00Z").unwrap_or(0);
+        let head = |behind| {
+            context_rows(
+                Some(&accepted),
+                None,
+                &run(behind),
+                &Config::default(),
+                (now, 80),
+            )
+            .into_iter()
+            .next()
+        };
+        assert!(matches!(
+            head(50),
+            Some(Row::Context {
+                stale: Some(50),
+                ..
+            })
+        ));
+        assert!(matches!(head(49), Some(Row::Context { stale: None, .. })));
+        assert!(context_rows(None, None, &run(80), &Config::default(), (now, 80)).is_empty());
     }
 
     #[test]

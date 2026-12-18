@@ -50,6 +50,13 @@ pub struct Config {
     /// Each project memory file's size cap, in bytes: over it, accepting an
     /// entry is refused and briefs include only this much.
     pub memory_max_bytes: u64,
+    /// Whether the heartbeat starts a commis to refresh a project's accepted
+    /// context once it is stale. Off: only `kitchn context` makes one.
+    pub context_refresh: bool,
+    /// The accepted context is stale this many commits behind its branch.
+    pub context_refresh_commits: u32,
+    /// Or this many days old with any new commit on its branch.
+    pub context_refresh_days: u32,
     /// The GitHub account (`gh auth status`) kitchn and its agents use;
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -304,6 +311,9 @@ impl Default for Config {
             quiet_minutes: 30,
             ask_guard: true,
             memory_max_bytes: 4096,
+            context_refresh: true,
+            context_refresh_commits: 50,
+            context_refresh_days: 14,
             gh_user: None,
             skills: Vec::new(),
             projects: BTreeMap::new(),
@@ -422,6 +432,11 @@ impl Config {
         if self.memory_max_bytes == 0 {
             return Err(Error::Invalid(
                 "memoryMaxBytes is 0: project memory needs room (default 4096)".into(),
+            ));
+        }
+        if self.context_refresh_commits == 0 || self.context_refresh_days == 0 {
+            return Err(Error::Invalid(
+                "contextRefreshCommits and contextRefreshDays must be at least 1; set contextRefresh to false to stop refreshes".into(),
             ));
         }
         let users = self
@@ -759,6 +774,39 @@ mod tests {
             },
         );
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn context_refresh_reads_its_settings_and_refuses_a_zero_bound() {
+        let c: Config = serde_json::from_str(
+            r#"{"contextRefresh":false,"contextRefreshCommits":10,"contextRefreshDays":3}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (
+                c.context_refresh,
+                c.context_refresh_commits,
+                c.context_refresh_days
+            ),
+            (false, 10, 3)
+        );
+        let d = Config::default();
+        assert_eq!(
+            (
+                d.context_refresh,
+                d.context_refresh_commits,
+                d.context_refresh_days
+            ),
+            (true, 50, 14)
+        );
+        for (commits, days) in [(0, 14), (50, 0)] {
+            let c = Config {
+                context_refresh_commits: commits,
+                context_refresh_days: days,
+                ..Config::default()
+            };
+            assert!(c.validate().is_err(), "{commits} {days}");
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod changes;
 mod ci;
 mod code_host;
 mod codex_session;
+mod context;
 mod cook;
 mod dishwash;
 mod done;
@@ -291,6 +292,22 @@ enum Command {
         /// A folder inside the project (the owner's terminal only).
         #[arg(short = 'C', default_value = ".", global = true)]
         dir: std::path::PathBuf,
+    },
+    /// The project overview every brief carries once accepted. Alone, it
+    /// starts a read-only commis that drafts one from the default branch;
+    /// show, accept or reject the draft (the owner or the sous-chef).
+    Context {
+        #[command(subcommand)]
+        action: Option<ContextAction>,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".", global = true)]
+        dir: std::path::PathBuf,
+        /// claude or codex (default: the commis station in kitchn's settings).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the commis station's).
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Tie a pull request to a cook by hand; the heartbeat then watches it.
     Attach {
@@ -618,6 +635,25 @@ enum PlanAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum ContextAction {
+    /// The accepted context, and the draft as a diff against it.
+    Show,
+    /// Put the draft into every brief from now on.
+    Accept {
+        /// The draft as `kitchn context show` names it: `<task>@<hash>`.
+        draft: String,
+    },
+    /// Drop the draft; the accepted context stays.
+    Reject {
+        /// The draft as `kitchn context show` names it: `<task>@<hash>`.
+        draft: String,
+        /// Why, kept with the decision.
+        #[arg(long)]
+        why: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum MemoryAction {
     /// Every file's entries and the pending proposals.
     List {
@@ -754,6 +790,7 @@ fn run(cli: Cli) -> Result<()> {
         ),
         Command::Attach { id, pr } => ci::attach(&id, pr),
         cmd @ (Command::Remember { .. } | Command::Memory { .. }) => run_memory(cmd),
+        cmd @ Command::Context { .. } => run_context(cmd),
         Command::Answer {
             by,
             question,
@@ -791,6 +828,28 @@ fn run(cli: Cli) -> Result<()> {
         } => dishwash::restore(&task),
         Command::Dishwash { confirm, ids, .. } => dishwash::run(confirm, &ids),
         cmd @ Command::Headless { .. } => run_headless(cmd),
+    }
+}
+
+/// `kitchn context`.
+fn run_context(cmd: Command) -> Result<()> {
+    let Command::Context {
+        action,
+        dir,
+        agent,
+        model,
+    } = cmd
+    else {
+        anyhow::bail!("not a context command");
+    };
+    match action {
+        None => context::run_start(&dir, agent, model),
+        Some(_) if agent.is_some() || model.is_some() => {
+            anyhow::bail!("--agent and --model are for starting a draft: kitchn context")
+        }
+        Some(ContextAction::Show) => context::run_show(&dir),
+        Some(ContextAction::Accept { draft }) => context::run_accept(&dir, &draft),
+        Some(ContextAction::Reject { draft, why }) => context::run_reject(&dir, &draft, &why),
     }
 }
 

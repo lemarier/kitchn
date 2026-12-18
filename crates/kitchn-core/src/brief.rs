@@ -42,6 +42,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     ),
     ("expedite.md", include_str!("../templates/expedite.md")),
     ("research.md", include_str!("../templates/research.md")),
+    ("context.md", include_str!("../templates/context.md")),
     ("plan.md", include_str!("../templates/plan.md")),
 ];
 
@@ -64,17 +65,40 @@ impl Briefs {
     }
 
     /// Renders a brief (`cook.md`, …) with its context and the project's
-    /// memory for its role ([`crate::Memory::for_brief`]; empty for none,
-    /// which leaves the section out).
+    /// accepted overview and memory ([`Notes`]; empty parts are left out).
     ///
     /// # Errors
     /// [`Error::Template`] when the context lacks a field the template uses.
-    pub fn render(&self, name: &str, ctx: &impl Serialize, memory: &str) -> Result<String> {
+    pub fn render(&self, name: &str, ctx: &impl Serialize, notes: &Notes) -> Result<String> {
         let mut ctx = Context::from_serialize(ctx).map_err(|e| Error::Template(e.to_string()))?;
-        ctx.insert("memory", memory);
+        ctx.insert("context", &notes.context);
+        ctx.insert("memory", &notes.memory);
         self.tera
             .render(name, &ctx)
             .map_err(|e| Error::Template(format!("{name}: {e}")))
+    }
+}
+
+/// What every brief carries about its project, ahead of the task: the
+/// accepted overview ([`crate::Memory::context_for_brief`]) and the memory
+/// for its role ([`crate::Memory::for_brief`]). Empty strings leave their
+/// part out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Notes {
+    /// The accepted project context.
+    pub context: String,
+    /// The project memory.
+    pub memory: String,
+}
+
+impl Notes {
+    /// Memory only, without a context.
+    #[must_use]
+    pub fn memory(memory: &str) -> Self {
+        Self {
+            context: String::new(),
+            memory: memory.to_owned(),
+        }
     }
 }
 
@@ -309,6 +333,27 @@ pub struct ResearchBrief {
     pub question: String,
 }
 
+/// What a context commis's brief says.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextBrief {
+    /// What tasks keep as `repo` (`owner/name`, …).
+    pub slug: String,
+    /// The read-only checkout.
+    pub worktree: String,
+    /// The default branch it reads.
+    pub branch: String,
+    /// The commit it is detached at.
+    pub base_sha: String,
+    /// The most the overview may take, in bytes (the memory cap).
+    pub cap: u64,
+    /// The commis role card.
+    pub role_card: String,
+    /// Where the standards are.
+    pub standards_dir: String,
+    /// Which standards to read.
+    pub standards: Vec<String>,
+}
+
 /// What a planner's (gardener) brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanBrief {
@@ -408,7 +453,7 @@ mod tests {
     #[test]
     fn cook_brief_has_every_section() {
         let text = Briefs::new()
-            .and_then(|b| b.render("cook.md", &cook(None), ""))
+            .and_then(|b| b.render("cook.md", &cook(None), &Notes::default()))
             .unwrap_or_else(|e| unreachable!("{e}"));
         for want in [
             "# Cook brief: o/r #7",
@@ -432,7 +477,7 @@ mod tests {
         brief.issue = None;
         brief.issue_url = String::new();
         let text = Briefs::new()
-            .and_then(|b| b.render("cook.md", &brief, ""))
+            .and_then(|b| b.render("cook.md", &brief, &Notes::default()))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.starts_with("# Cook brief: o/r\n"),
@@ -453,7 +498,7 @@ mod tests {
                         issue: 3,
                         branch: "david/lower".into(),
                     })),
-                    "",
+                    &Notes::default(),
                 )
             })
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -484,7 +529,7 @@ mod tests {
     fn inspect_brief_focus_follows_the_role() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let cook = b
-            .render("inspect.md", &inspect("cook"), "")
+            .render("inspect.md", &inspect("cook"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             cook.contains("git diff origin/main..abc")
@@ -495,14 +540,14 @@ mod tests {
         let mut stale = inspect("cook");
         stale.report_head = "0ld".into();
         let stale = b
-            .render("inspect.md", &stale, "")
+            .render("inspect.md", &stale, &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             stale.contains("The report names 0ld, not the branch's head: inspect abc"),
             "{stale}"
         );
         let plan = b
-            .render("inspect.md", &inspect("gardener"), "")
+            .render("inspect.md", &inspect("gardener"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(plan.contains("This is a plan.") && !plan.contains("git diff"));
     }
@@ -511,7 +556,7 @@ mod tests {
     fn inspect_brief_unknown_role_gets_the_general_focus() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let text = b
-            .render("inspect.md", &inspect("dishwasher"), "")
+            .render("inspect.md", &inspect("dishwasher"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("Check its claims against the code in this checkout."));
         assert!(text.contains("- Read only."));
@@ -532,7 +577,7 @@ mod tests {
                         standards: vec!["research.md".into()],
                         question: "Why is {{ export }} slow? <b>".into(),
                     },
-                    "",
+                    &Notes::default(),
                 )
             })
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -567,7 +612,7 @@ mod tests {
                         research: research.iter().map(|s| (*s).to_owned()).collect(),
                         goal: "Export {{ csv }}".into(),
                     },
-                    "",
+                    &Notes::default(),
                 )
             })
             .unwrap_or_else(|e| unreachable!("{e}"))
@@ -629,7 +674,7 @@ mod tests {
                         skills: skills.iter().map(|s| (*s).to_owned()).collect(),
                         members: members.iter().map(|s| (*s).to_owned()).collect(),
                     },
-                    "",
+                    &Notes::default(),
                 )
             })
             .unwrap_or_else(|e| unreachable!("{e}"))
@@ -720,7 +765,7 @@ mod tests {
             text: "1. [high] bug".into(),
         };
         let text = b
-            .render("fix.md", &fix(vec![f], ""), "")
+            .render("fix.md", &fix(vec![f], ""), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         for want in [
             "# Fix round 2: o/r #7",
@@ -741,7 +786,7 @@ mod tests {
         let mut brief = fix(vec![], "Try again");
         brief.inspect_by_hand = true;
         let text = b
-            .render("fix.md", &brief, "")
+            .render("fix.md", &brief, &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("Do not start an inspection"), "{text}");
         assert!(!text.contains("/bin/kitchn inspect r-i7"));
@@ -752,7 +797,7 @@ mod tests {
     fn fix_brief_with_only_a_note() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let text = b
-            .render("fix.md", &fix(vec![], "Rename it"), "")
+            .render("fix.md", &fix(vec![], "Rename it"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("### From the owner\n\nRename it"));
     }
@@ -778,7 +823,7 @@ mod tests {
                         kitchn: "/bin/kitchn".into(),
                         host: host.into(),
                     },
-                    "",
+                    &Notes::default(),
                 )
             })
             .unwrap_or_else(|e| unreachable!("{e}"))
@@ -830,7 +875,7 @@ mod tests {
     fn expedite_brief_names_the_exact_head_and_keeps_intent_verbatim() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let text = b
-            .render("expedite.md", &expedite("github"), "")
+            .render("expedite.md", &expedite("github"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         let (head, base) = ("a".repeat(40), "b".repeat(40));
         for want in [
@@ -851,7 +896,7 @@ mod tests {
     fn a_gitlab_expedite_brief_says_merge_request() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let text = b
-            .render("expedite.md", &expedite("gitlab"), "")
+            .render("expedite.md", &expedite("gitlab"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.starts_with("# Expediter brief: acme/app MR !12\n"));
         assert!(!text.contains("PR #12"));
@@ -860,13 +905,16 @@ mod tests {
     #[test]
     fn expedite_brief_refuses_a_context_without_its_fields() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(b.render("expedite.md", &inspect("cook"), "").is_err());
+        assert!(
+            b.render("expedite.md", &inspect("cook"), &Notes::default())
+                .is_err()
+        );
     }
 
     #[test]
     fn unknown_template_is_an_error() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(b.render("nope.md", &cook(None), "").is_err());
+        assert!(b.render("nope.md", &cook(None), &Notes::default()).is_err());
     }
 
     /// Every template rendered with `memory`, by name.
@@ -894,6 +942,16 @@ mod tests {
             standards_dir: "/s".into(),
             standards: vec![],
             question: "Why?".into(),
+        };
+        let context = ContextBrief {
+            slug: "acme/app".into(),
+            worktree: "/w".into(),
+            branch: "main".into(),
+            base_sha: "abc".into(),
+            cap: 4096,
+            role_card: "# Commis".into(),
+            standards_dir: "/s".into(),
+            standards: vec![],
         };
         let draft = IssueDraftBrief {
             owner: "Dana".into(),
@@ -923,20 +981,42 @@ mod tests {
             (name, text.unwrap_or_else(|e| unreachable!("{name}: {e}")))
         };
         vec![
-            r("cook.md", b.render("cook.md", &cook(None), memory)),
-            r("fix.md", b.render("fix.md", &fix(vec![], ""), memory)),
+            r(
+                "cook.md",
+                b.render("cook.md", &cook(None), &Notes::memory(memory)),
+            ),
+            r(
+                "fix.md",
+                b.render("fix.md", &fix(vec![], ""), &Notes::memory(memory)),
+            ),
             r(
                 "inspect.md",
-                b.render("inspect.md", &inspect("cook"), memory),
+                b.render("inspect.md", &inspect("cook"), &Notes::memory(memory)),
             ),
             r(
                 "expedite.md",
-                b.render("expedite.md", &expedite("github"), memory),
+                b.render("expedite.md", &expedite("github"), &Notes::memory(memory)),
             ),
-            r("research.md", b.render("research.md", &research, memory)),
-            r("plan.md", b.render("plan.md", &plan, memory)),
-            r("issue-draft.md", b.render("issue-draft.md", &draft, memory)),
-            r("sous.md", b.render("sous.md", &sous, memory)),
+            r(
+                "research.md",
+                b.render("research.md", &research, &Notes::memory(memory)),
+            ),
+            r(
+                "context.md",
+                b.render("context.md", &context, &Notes::memory(memory)),
+            ),
+            r(
+                "plan.md",
+                b.render("plan.md", &plan, &Notes::memory(memory)),
+            ),
+            r(
+                "issue-draft.md",
+                b.render("issue-draft.md", &draft, &Notes::memory(memory)),
+            ),
+            r(
+                "sous.md",
+                b.render("sous.md", &sous, &Notes::memory(memory)),
+            ),
         ]
     }
 
@@ -988,7 +1068,7 @@ mod tests {
                 "sous.md" => {
                     "If a turn ends by asking in this tab anyway, kitchn sends you back once: put the question on the board with `/bin/kitchn ask`"
                 }
-                "inspect.md" | "expedite.md" | "research.md" => {
+                "inspect.md" | "expedite.md" | "research.md" | "context.md" => {
                     "Nobody can answer you during this run: do not end by asking."
                 }
                 // They get the owner's approval in their own terminal.
@@ -1015,13 +1095,50 @@ mod tests {
     }
 
     #[test]
+    fn every_brief_puts_the_context_ahead_of_the_memory() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let notes = Notes {
+            context: "Made from main at abc.\n\n# Shop {{ x }}".into(),
+            memory: "From all.md:\n\n- a note".into(),
+        };
+        let both = b
+            .render("cook.md", &cook(None), &notes)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let at = |t: &str, s: &str| t.find(s).unwrap_or(usize::MAX);
+        assert!(at(&both, MEMORY_START) < at(&both, "## Project context"));
+        assert!(at(&both, "## Project context") < at(&both, "# Shop {{ x }}"));
+        assert!(at(&both, "# Shop {{ x }}") < at(&both, "## Project memory"));
+        assert!(at(&both, "## Project memory") < at(&both, MEMORY_END));
+        assert!(at(&both, MEMORY_END) < at(&both, "## Task (written"));
+        // A context alone still makes the section; without_memory drops it
+        // whole, as a fix round re-adds the current one.
+        let alone = Notes {
+            context: notes.context.clone(),
+            memory: String::new(),
+        };
+        let only = b
+            .render("cook.md", &cook(None), &alone)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(only.contains("## Project context") && !only.contains("## Project memory"));
+        assert!(
+            only.contains("# Shop {{ x }}\n<!-- /kitchn:memory -->"),
+            "{only}"
+        );
+        let none = b
+            .render("cook.md", &cook(None), &Notes::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(without_memory(&both), none);
+        assert_eq!(without_memory(&only), none);
+    }
+
+    #[test]
     fn without_memory_drops_only_the_section() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let with = b
-            .render("cook.md", &cook(None), "- old note")
+            .render("cook.md", &cook(None), &Notes::memory("- old note"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let without = b
-            .render("cook.md", &cook(None), "")
+            .render("cook.md", &cook(None), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(without_memory(&with), without);
         assert_eq!(without_memory("no section"), "no section");

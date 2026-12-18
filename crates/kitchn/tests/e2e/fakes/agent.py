@@ -11,6 +11,13 @@ Steps of a rule's `do` list, in order:
   {"commit": "<file>"}            write the file and commit it
   {"report": "done"}              write .kr-report.md naming the head
   {"kitchn": ["ping", "..."]}     run kitchn (KR_TASK comes from the tab)
+  {"kitchn": [...], "hooked": true}  the same as a tool call, between
+                                  `kitchn hook pre` and `kitchn hook post`
+  {"stop": "<message>"}           end a turn with this last message: run
+                                  `kitchn hook stop` and log its answer to
+                                  `stops.jsonl`; "continuing": true passes
+                                  stop_hook_active, as on the stop after a
+                                  hook sent the agent back
   {"child": <seconds>}            leave a `sleep` running in the worktree
   {"status": "idle"}              report a program status (OSC 7501)
   {"result": "<text>"}            a headless agent's final message
@@ -22,8 +29,10 @@ pane closes, as a `sleep` whose argv[0] is the agent's name.
 import fcntl
 import json
 import os
+import shlex
 import subprocess
 import sys
+import time
 import shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,11 +40,35 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = os.environ["FAKE_AGENT"]
 
 
-def log(entry):
+def log(entry, name="agents.jsonl"):
     with open(os.path.join(HERE, "agents.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with open(os.path.join(HERE, "agents.jsonl"), "a") as f:
+        with open(os.path.join(HERE, name), "a") as f:
             f.write(json.dumps(entry) + "\n")
+
+
+def hook(phase, payload):
+    """Runs `kitchn hook <phase>` as the agent would, with `payload` on
+    stdin; its stdout."""
+    return subprocess.run(
+        [os.environ["E2E_KITCHN"], "hook", phase],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def run_kitchn(args, hooked):
+    """Runs kitchn; `hooked`, as a tool call the agent's hooks log."""
+    argv = [os.environ["E2E_KITCHN"], *args]
+    call = {"tool_use_id": f"toolu_{os.getpid()}_{time.monotonic_ns()}",
+            "tool_input": {"command": shlex.join(argv)}}
+    if hooked:
+        hook("pre", call)
+    subprocess.run(argv, check=True)
+    if hooked:
+        hook("post", call)
 
 
 def rules():
@@ -84,7 +117,14 @@ def step(action, cwd, result):
                 "Acceptance: met\nChecks: none (fake agent)\n"
             )
     elif "kitchn" in action:
-        subprocess.run([os.environ["E2E_KITCHN"], *action["kitchn"]], check=True)
+        run_kitchn(action["kitchn"], action.get("hooked", False))
+    elif "stop" in action:
+        continuing = action.get("continuing", False)
+        out = hook("stop", {"hook_event_name": "Stop",
+                            "stop_hook_active": continuing,
+                            "last_assistant_message": action["stop"]})
+        log({"task": os.environ.get("KR_TASK", ""), "message": action["stop"],
+             "continuing": continuing, "output": out}, "stops.jsonl")
     elif "child" in action:
         # Left running in the background, as `cmd &` from a shell: the shell
         # ends at once and the child's parent becomes init, which reaps it.

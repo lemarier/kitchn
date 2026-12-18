@@ -51,8 +51,11 @@ missing pane exits 3, like Rex. Calls starting with a line of `refuse` exit 1
 mode, task, working folder, arguments and brief) to `agents.jsonl` and follows
 the first rule in `agents.json` whose `when` text is in its brief. A rule's
 steps can commit a file, write `.kr-report.md` naming the head, run `kitchn`
-(`ping`, `ask`, `remember`…), leave a `sleep` running in the worktree, report a
-status, or give a headless run its result; see the script's header. An
+(`ping`, `ask`, `remember`…), optionally as a tool call its hooks log
+(`kitchn hook pre` and `post`), end a turn through the real `kitchn hook stop`
+(its answer goes to `stops.jsonl`, `Kitchen::stops`), leave a `sleep` running
+in the worktree, report a status, or give a headless run its result; see the
+script's header. An
 interactive agent then reports idle and waits, as a `sleep` whose name is the
 agent's, since kitchn tells an agent from what it launched by its program's
 name. A headless agent (`claude -p`, `codex exec`) prints or writes its result

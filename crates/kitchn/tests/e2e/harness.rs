@@ -292,6 +292,12 @@ impl Kitchen {
         read_lines(&self.fakes().join("agents.jsonl"))
     }
 
+    /// Every turn a fake agent ended with a `stop` step, in order: its task,
+    /// message, whether it was continuing, and the stop hook's output.
+    pub fn stops(&self) -> Vec<Value> {
+        read_lines(&self.fakes().join("stops.jsonl"))
+    }
+
     /// Makes the fake Rex refuse calls starting with `words` (exit 1).
     pub fn refuse(&self, words: &str) {
         write(&self.fakes().join("refuse"), &format!("{words}\n"));

@@ -3,6 +3,7 @@
 
 mod harness;
 
+mod ask_guard;
 mod closed_stdout;
 mod cook_to_done;
 mod github;

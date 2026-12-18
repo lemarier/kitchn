@@ -216,6 +216,126 @@ impl AzureRepo {
     }
 }
 
+impl AzureRepo {
+    /// Creates a work item of type Issue, or of the project's default
+    /// requirement type when its process has no Issue (Scrum), and returns its
+    /// number and page. Labels become tags.
+    ///
+    /// # Errors
+    /// When `az` fails or its answer names no work item.
+    pub fn create_issue(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<(u64, String)> {
+        let kind = self.issue_type()?;
+        let project = format!("--project={}", self.project);
+        let mut args = vec![
+            "boards".to_owned(),
+            "work-item".to_owned(),
+            "create".to_owned(),
+            project,
+            format!("--type={kind}"),
+            format!("--title={title}"),
+            format!("--description={}", description_html(body)),
+        ];
+        if !labels.is_empty() {
+            args.push("--fields".to_owned());
+            args.push(format!("System.Tags={}", labels.join("; ")));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        created(&self.az(&args)?, &self.project_url())
+    }
+
+    /// The work item type an issue is created as: Issue when the project has
+    /// it, else its default requirement type.
+    fn issue_type(&self) -> Result<String> {
+        let project = format!("project={}", self.project);
+        let types = self.az(&[
+            "devops",
+            "invoke",
+            "--area",
+            "wit",
+            "--resource",
+            "workitemtypes",
+            "--route-parameters",
+            &project,
+            "--api-version",
+            "7.1",
+        ])?;
+        if has_type(&types, ISSUE_TYPE) {
+            return Ok(ISSUE_TYPE.to_owned());
+        }
+        let category = self.az(&[
+            "devops",
+            "invoke",
+            "--area",
+            "wit",
+            "--resource",
+            "workitemtypecategories",
+            "--route-parameters",
+            &project,
+            "category=Microsoft.RequirementCategory",
+            "--api-version",
+            "7.1",
+        ])?;
+        default_type(&category).with_context(|| {
+            format!(
+                "{} has no Issue work item type and no default requirement type",
+                self.project
+            )
+        })
+    }
+}
+
+/// The work item type kitchn creates issues as, when the process has it.
+const ISSUE_TYPE: &str = "Issue";
+
+/// Whether a `workitemtypes` answer lists `name`.
+fn has_type(types: &serde_json::Value, name: &str) -> bool {
+    types
+        .get("value")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|all| all.iter().any(|t| text(t, "name") == name))
+}
+
+/// A work item type category's default type.
+fn default_type(category: &serde_json::Value) -> Option<String> {
+    category
+        .pointer("/defaultWorkItemType/name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+}
+
+/// The number and page of the work item `az boards work-item create` made.
+fn created(v: &serde_json::Value, project_url: &str) -> Result<(u64, String)> {
+    let id = v
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .context("az's answer names no work item")?;
+    Ok((id, format!("{project_url}/_workitems/edit/{id}")))
+}
+
+/// Markdown as a work item description, which Azure DevOps reads as HTML:
+/// the text escaped, its line breaks kept.
+fn description_html(body: &str) -> String {
+    let mut html = String::with_capacity(body.len());
+    for c in body.chars() {
+        match c {
+            '&' => html.push_str("&amp;"),
+            '<' => html.push_str("&lt;"),
+            '>' => html.push_str("&gt;"),
+            '"' => html.push_str("&quot;"),
+            '\n' => html.push_str("<br>"),
+            '\r' => {}
+            other => html.push(other),
+        }
+    }
+    html
+}
+
 fn text(v: &serde_json::Value, key: &str) -> String {
     v.get(key)
         .and_then(serde_json::Value::as_str)
@@ -476,6 +596,53 @@ mod tests {
         assert_eq!(AzureRepo::from_slug(&sx().slug()), Some(sx()));
         assert_eq!(AzureRepo::from_slug("dev.azure.com/acme/Shop"), None);
         assert_eq!(AzureRepo::from_slug("gitlab.com/a/b/c"), None);
+    }
+
+    #[test]
+    fn issue_type_is_issue_when_the_process_has_it() {
+        let agile = json!({"count": 3, "value": [{"name": "Bug"}, {"name": "Issue"}, {"name": "User Story"}]});
+        assert!(has_type(&agile, ISSUE_TYPE));
+        let scrum =
+            json!({"count": 2, "value": [{"name": "Bug"}, {"name": "Product Backlog Item"}]});
+        assert!(!has_type(&scrum, ISSUE_TYPE));
+        assert!(!has_type(&json!({}), ISSUE_TYPE));
+    }
+
+    #[test]
+    fn the_default_requirement_type_is_the_fallback() {
+        let category = json!({"name": "Requirement Category", "referenceName": "Microsoft.RequirementCategory",
+            "defaultWorkItemType": {"name": "Product Backlog Item", "url": "u"}});
+        assert_eq!(
+            default_type(&category).as_deref(),
+            Some("Product Backlog Item")
+        );
+        assert_eq!(
+            default_type(&json!({"defaultWorkItemType": {"name": ""}})),
+            None
+        );
+        assert_eq!(default_type(&json!({})), None);
+    }
+
+    #[test]
+    fn a_created_work_item_gives_its_page() {
+        let v = json!({"id": 2071, "rev": 1, "url": "https://dev.azure.com/acme/_apis/wit/workItems/2071"});
+        assert_eq!(
+            created(&v, "https://dev.azure.com/acme/My%20Shop").ok(),
+            Some((
+                2071,
+                "https://dev.azure.com/acme/My%20Shop/_workitems/edit/2071".to_owned()
+            ))
+        );
+        assert!(created(&json!({"message": "denied"}), "u").is_err());
+    }
+
+    #[test]
+    fn a_description_is_escaped_with_its_line_breaks() {
+        assert_eq!(
+            description_html("Fix <b> & \"x\"\r\n- one\n"),
+            "Fix &lt;b&gt; &amp; &quot;x&quot;<br>- one<br>"
+        );
+        assert_eq!(description_html(""), "");
     }
 
     #[test]

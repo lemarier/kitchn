@@ -18,6 +18,7 @@ mod headless;
 mod heartbeat;
 mod hook;
 mod inspect;
+mod issue;
 mod launch;
 mod next;
 mod ops;
@@ -92,6 +93,12 @@ enum Command {
         model: Option<String>,
         /// The task to inspect.
         subject: String,
+    },
+    /// Create an issue on the repository's code host, or draft one with an
+    /// agent first.
+    Issue {
+        #[command(subcommand)]
+        action: IssueAction,
     },
     /// Close finished panes: inspections with a saved result, and cooks that
     /// finished, went quiet and asked nothing.
@@ -379,6 +386,36 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum IssueAction {
+    /// Create one issue (Azure DevOps: a work item) and print
+    /// "<number>\t<url>". Run it only once the owner approved it.
+    New {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The title.
+        #[arg(long)]
+        title: String,
+        /// The body, from a file, or "-" for standard input.
+        #[arg(long)]
+        body_file: Option<std::path::PathBuf>,
+        /// A label (repeat it).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+    },
+    /// Open a Claude tab that drafts the issue with you and creates it once
+    /// you approve it.
+    Draft {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The working title.
+        #[arg(required = true)]
+        title: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SousAction {
     /// Start or reopen it, with its board.
     Ensure,
@@ -479,6 +516,7 @@ fn run(cli: Cli) -> Result<()> {
         }),
         Command::Boot { dir } => boot::run_boot(&dir),
         cmd @ Command::Cook { .. } => run_cook(cmd),
+        Command::Issue { action } => run_issue(action),
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
@@ -512,6 +550,24 @@ fn run_headless(cmd: Command) -> Result<()> {
         label,
         extra,
     })
+}
+
+/// `kitchn issue new` and `kitchn issue draft`.
+fn run_issue(action: IssueAction) -> Result<()> {
+    match action {
+        IssueAction::New {
+            dir,
+            title,
+            body_file,
+            labels,
+        } => issue::run_new(&issue::NewArgs {
+            dir: &dir,
+            title: &title,
+            body: issue::BodySource::from_cli(body_file),
+            labels: &labels,
+        }),
+        IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
+    }
 }
 
 /// `kitchn cook`, in a repository or a workspace.

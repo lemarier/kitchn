@@ -284,6 +284,10 @@ pub struct MarkedDone {
     pub why: String,
 }
 
+/// The record's mark (in [`TaskMeta::extra`]) for a task whose last pane did
+/// not open.
+pub const LAUNCH_FAILED: &str = "launch_failed";
+
 impl TaskMeta {
     /// A field kitchn keeps as text in [`TaskMeta::extra`], such as `goal` or
     /// `requested_by`; numbers are given as text too.
@@ -300,6 +304,12 @@ impl TaskMeta {
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.released_at.is_none()
+    }
+
+    /// Whether the task's last launch failed: its pane never opened.
+    #[must_use]
+    pub fn launch_failed(&self) -> bool {
+        self.extra.get(LAUNCH_FAILED) == Some(&serde_json::Value::Bool(true))
     }
 }
 
@@ -344,6 +354,25 @@ mod tests {
         let mut bad = base;
         bad["done"] = serde_json::json!("yes");
         assert!(serde_json::from_value::<TaskMeta>(bad).is_err());
+    }
+
+    #[test]
+    fn only_a_true_launch_failed_mark_counts() {
+        let base = serde_json::json!({
+            "id": "eu-i1", "role": "cook", "repo": "x/eu", "root": "/r", "agent": "claude"
+        });
+        let read = |v: serde_json::Value| -> TaskMeta {
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        assert!(!read(base.clone()).launch_failed());
+        let mut marked = base.clone();
+        marked[LAUNCH_FAILED] = serde_json::json!(true);
+        assert!(read(marked).launch_failed());
+        for odd in [serde_json::json!(false), serde_json::json!("true")] {
+            let mut v = base.clone();
+            v[LAUNCH_FAILED] = odd;
+            assert!(!read(v).launch_failed());
+        }
     }
 
     #[test]

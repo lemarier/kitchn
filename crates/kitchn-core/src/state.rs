@@ -299,9 +299,13 @@ pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState
         Role::Gardener => in_place(meta, "plan.md", collected),
         Role::Expediter | Role::Commis | Role::Inspector => collected,
     };
+    // No pane yet: starting while its launch may still open one; failed once
+    // the launch gave up (marked, or the record released).
     let Some(block) = &meta.block else {
         return Ok(if meta.done.is_some() {
             TaskState::Done
+        } else if !meta.is_open() || meta.launch_failed() {
+            TaskState::Failed
         } else {
             TaskState::Starting
         });
@@ -680,6 +684,43 @@ mod tests {
         assert_eq!(
             state_of(&home, &m, &agent("idle")).ok(),
             Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn a_pane_less_task_whose_launch_gave_up_is_failed_not_starting() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.block = None;
+        // Open, unmarked: its launch may still open the pane.
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Starting)
+        );
+        // Marked launch_failed (still open): the pane never opened.
+        let mut marked = m.clone();
+        marked.extra.insert(
+            crate::task::LAUNCH_FAILED.into(),
+            serde_json::Value::Bool(true),
+        );
+        assert_eq!(
+            observe(&home, &marked, &agent("idle")).ok(),
+            Some(TaskState::Failed)
+        );
+        // Released without a pane, as a failed launch leaves it.
+        let mut released = m.clone();
+        released.released_at = Some("2026-12-18T00:00:00Z".into());
+        assert_eq!(
+            state_of(&home, &released, &agent("idle")).ok(),
+            Some(TaskState::Failed)
+        );
+        // A mark that is not `true` is no mark.
+        let mut odd = m;
+        odd.extra
+            .insert(crate::task::LAUNCH_FAILED.into(), "yes".into());
+        assert_eq!(
+            observe(&home, &odd, &agent("idle")).ok(),
+            Some(TaskState::Starting)
         );
     }
 

@@ -226,14 +226,13 @@ pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
     })
 }
 
-/// The record's mark for a task whose last pane did not open.
-pub const LAUNCH_FAILED: &str = "launch_failed";
-
 /// Releases a task whose pane did not open, so a retry is not refused.
 pub fn release_unlaunched(home: &Home, meta: &mut TaskMeta) {
     meta.released_at = Some(now_utc());
-    meta.extra
-        .insert(LAUNCH_FAILED.into(), serde_json::Value::Bool(true));
+    meta.extra.insert(
+        kitchn_core::LAUNCH_FAILED.into(),
+        serde_json::Value::Bool(true),
+    );
     // Best effort: the launch error is what the caller reports.
     let _ = crate::launch::save_locked(home, meta);
 }

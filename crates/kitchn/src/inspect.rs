@@ -51,7 +51,7 @@ fn place_for(rex: &RexCli, subject: &TaskMeta) -> Result<Place> {
 /// Refuses a task whose last launch failed, even with a result from an
 /// earlier run on disk, and a task with no result yet; else its result.
 fn inspectable(subject: &TaskMeta, artifact_path: &Path) -> Result<String> {
-    if subject.extra.get(crate::research::LAUNCH_FAILED) == Some(&serde_json::Value::Bool(true)) {
+    if subject.launch_failed() {
         bail!(
             "{}'s last launch failed: {} is from an earlier run; run it again first",
             subject.id,

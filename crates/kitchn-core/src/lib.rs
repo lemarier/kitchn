@@ -35,4 +35,4 @@ pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, S
 pub use state::{
     COOK_REPORT, PLAN_DIR, Staged, TaskState, collect, observe, output_path, stage, state_of,
 };
-pub use task::{Agent, BlockId, MarkedDone, Role, TaskId, TaskMeta};
+pub use task::{Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, TaskId, TaskMeta};

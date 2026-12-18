@@ -42,7 +42,15 @@ fn self_inspection_refused(home: &Home, subject: &TaskMeta, requester: &str) -> 
         .extra_str(crate::fix::ROUND_STARTED_AT)
         .or_else(|| subject.created_at.clone())
         .and_then(|at| crate::util::unix_from_utc(&at));
-    let this_round = crate::tidy::inspections_of(home, id)
+    let all = match crate::tidy::inspections_of(home, id) {
+        Ok(all) => all,
+        Err(e) => {
+            return Some(format!(
+                "{id}'s inspections cannot all be read ({e:#}): the sous-chef starts the next one"
+            ));
+        }
+    };
+    let this_round = all
         .iter()
         .filter(|i| i.extra_str("requested_by").as_deref() == Some(id.as_str()))
         .filter(|i| {
@@ -135,20 +143,33 @@ fn cook_heads(wt: &Path, branch: Option<&str>, report: &str) -> Result<(String, 
     Ok((head, named.to_owned()))
 }
 
-/// Saves the inspection's first record under the house lock, which
-/// `dishwash --confirm` holds for its whole pass: once saved, dishwash sees
-/// the inspection uses the worktree; if dishwash removed it first, this
-/// refuses.
-fn save_in_worktree(home: &Home, meta: &TaskMeta, wt: &Path, subject_id: &TaskId) -> Result<()> {
+/// Picks the inspection's id and saves its first record (`make` builds it
+/// for the id) in one step under the house lock, which `dishwash --confirm`
+/// holds for its whole pass: once saved, dishwash sees the inspection uses
+/// the worktree; if dishwash removed it first, this refuses. The round limit
+/// of a cook inspecting itself is checked in the same step, so two
+/// inspections started at once cannot both take the last one, nor one id.
+fn reserve(
+    home: &Home,
+    wt: &Path,
+    subject_id: &TaskId,
+    requester: &str,
+    make: impl FnOnce(TaskId) -> TaskMeta,
+) -> Result<TaskMeta> {
     let _lock = home.lock()?;
     if !wt.is_dir() {
         bail!("its worktree is gone: {}", wt.display());
     }
-    if !home.load(subject_id)?.is_open() {
+    let subject = home.load(subject_id)?;
+    if !subject.is_open() {
         bail!("{subject_id} was released");
     }
-    home.save(meta)?;
-    Ok(())
+    if let Some(why) = self_inspection_refused(home, &subject, requester) {
+        bail!(why);
+    }
+    let meta = make(next_id(home, subject_id)?);
+    home.save(&meta)?;
+    Ok(meta)
 }
 
 /// The error for an inspection whose pane did not open. When Rex did not
@@ -229,15 +250,10 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
 
     // Before anything is written: a branch with no head refuses here.
     let brief = render_brief(&home, &subject, &wt, artifact)?;
-    let id = next_id(&home, &subject_id)?;
-    let tdir = home.task_dir(&id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
-
     let mut extra = BTreeMap::new();
-    extra.insert("requested_by".into(), requester.into());
-    let mut meta = TaskMeta {
-        id: id.clone(),
+    extra.insert("requested_by".into(), requester.clone().into());
+    let make = |id: TaskId| TaskMeta {
+        id,
         role: Role::Inspector,
         repo: subject.repo.clone(),
         root: subject.root.clone(),
@@ -258,7 +274,10 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     // here leaves none.
     let place = place_for(&rex, &subject)?;
     crate::launch::agent_bin(agent)?;
-    save_in_worktree(&home, &meta, &wt, &subject_id)?;
+    let mut meta = reserve(&home, &wt, &subject_id, &requester, make)?;
+    let id = meta.id.clone();
+    let tdir = home.task_dir(&id);
+    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     let out = output_path(&home, &meta);
     let opened = Headless {
@@ -424,6 +443,43 @@ mod tests {
             "2026-12-18T02:00:00Z".into(),
         );
         assert_eq!(self_inspection_refused(&home, &next, "r-c1"), None);
+    }
+
+    #[test]
+    fn the_round_limit_and_the_id_are_taken_in_one_locked_step() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cook = cook_with_inspections(&home, 1, "2026-12-18T01:00:00Z");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        let make = |id: TaskId| {
+            let mut m = commis(&home, "scratch");
+            m.id = id;
+            m.role = Role::Inspector;
+            m.created_at = Some("2026-12-18T01:30:00Z".into());
+            m.extra.insert("requested_by".into(), "r-c1".into());
+            m
+        };
+        let second =
+            reserve(&home, &wt, &cook.id, "r-c1", make).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(second.id.as_str(), "r-c1-inspect-2");
+        assert!(home.load(&second.id).is_ok());
+        // The second took the round's last slot: a third is refused, and
+        // nothing is saved for it.
+        let err = reserve(&home, &wt, &cook.id, "r-c1", make)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("already ran 2"), "{err}");
+        assert!(
+            !home
+                .task_dir(&TaskId::new("r-c1-inspect-3").unwrap_or_else(|e| unreachable!("{e}")))
+                .exists()
+        );
+        // The sous-chef's takes the next id.
+        let third =
+            reserve(&home, &wt, &cook.id, "r-sous", make).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(third.id.as_str(), "r-c1-inspect-3");
     }
 
     #[test]

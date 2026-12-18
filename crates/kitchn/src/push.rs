@@ -120,9 +120,11 @@ pub fn subject<'a>(
         .find_map(|n| cooks().find(|m| m.issue == Some(n) || m.pr == Some(n)))
 }
 
-/// What pushing `cook`'s branch would send now: the commits on it that are
-/// neither on its upstream (when it has one) nor on its base. `None` when
-/// git cannot read the branch, or it has neither to count against.
+/// What pushing `cook`'s branch would send now: the commits on the branch
+/// it names (whatever its worktree has checked out) that are neither on its
+/// upstream (when it has one) nor on its base. `None` when git cannot read
+/// the branch, or it has neither to count against ([`remote_absent`] tells
+/// the second apart).
 #[must_use]
 pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
     let worktree = cook.worktree.as_deref()?;
@@ -166,14 +168,18 @@ pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
         (None, true) => Upstream::NeverPushed,
         (None, false) => Upstream::NoRemote,
     };
+    let tip = format!("refs/heads/{branch}");
+    if !resolves(&tip) {
+        return None;
+    }
     let against = pushed.clone().or_else(|| base.clone())?;
-    let mut log = vec!["log", "--format=%h%x09%s", "HEAD", "--not"];
+    let mut log = vec!["log", "--format=%h%x09%s", tip.as_str(), "--not"];
     log.extend(pushed.iter().chain(base.iter()).map(String::as_str));
     let commits = parse_log(&git(worktree, &log)?);
     let files = parse_numstat(
         &git(
             worktree,
-            &["diff", "--numstat", &format!("{against}...HEAD")],
+            &["diff", "--numstat", &format!("{against}...{tip}")],
         )
         .unwrap_or_default(),
     );
@@ -186,6 +192,17 @@ pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
         commits,
         files,
     })
+}
+
+/// Whether `cook`'s worktree is a readable repository with no remote at
+/// all: then it has nothing to push to, whether or not its commits count.
+#[must_use]
+pub fn remote_absent(cook: &TaskMeta) -> bool {
+    let Some(worktree) = cook.worktree.as_deref() else {
+        return false;
+    };
+    git(worktree, &["rev-parse", "--git-dir"]).is_some()
+        && git(worktree, &["remote"]).is_some_and(|r| r.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -306,13 +323,22 @@ mod tests {
         sh(tmp.path(), &["switch", "-q", "-c", "feat"]);
         commit(tmp.path(), 2);
         assert_eq!(counted(&m), Some((2, Upstream::NoRemote)));
-        // No remote and no base: nothing to count against.
+        assert!(remote_absent(&m));
+        // No remote and no base: nothing to count against, but readable.
         let mut bare = m.clone();
         bare.extra.remove("base");
         assert_eq!(counted(&bare), None);
+        assert!(remote_absent(&bare));
+        // Counted on the branch the task names, not what is checked out.
+        sh(tmp.path(), &["switch", "-q", "main"]);
+        assert_eq!(counted(&m), Some((2, Upstream::NoRemote)));
+        let mut other = m.clone();
+        other.branch = Some("no-such-branch".into());
+        assert_eq!(counted(&other), None);
         let mut gone = m;
         gone.worktree = Some(tmp.path().join("missing"));
         assert_eq!(counted(&gone), None);
+        assert!(!remote_absent(&gone));
     }
 
     #[test]
@@ -338,6 +364,7 @@ mod tests {
         assert_eq!(counted(&m), Some((0, Upstream::NeverPushed)));
         commit(&work, 2);
         assert_eq!(counted(&m), Some((2, Upstream::NeverPushed)));
+        assert!(!remote_absent(&m));
     }
 
     #[test]

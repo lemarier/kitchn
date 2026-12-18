@@ -228,13 +228,18 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
             m.extra
                 .insert("pr_looked_head".into(), pushed.unwrap_or_default().into());
             m.extra.insert("pr_looked_at".into(), now.clone().into());
-            if let Some(n) = found {
-                m.pr = Some(n);
+            // Not over one attached by hand during the lookup.
+            match found {
+                Some(n) if m.pr.is_none() => {
+                    m.pr = Some(n);
+                    Some(n)
+                }
+                _ => None,
             }
         });
         match saved {
-            Ok(_) => {
-                if let Some(n) = found {
+            Ok((_, attached)) => {
+                if let Some(n) = attached {
                     note(
                         home,
                         meta,
@@ -266,6 +271,7 @@ fn idle_message(
     minutes: i64,
     said: &str,
     unpushed: Option<(usize, Upstream)>,
+    no_remote: bool,
 ) -> String {
     let label = crate::ask::label(meta);
     let id = &meta.id;
@@ -287,6 +293,7 @@ fn idle_message(
         (Some((n, Upstream::Pushed | Upstream::NeverPushed)), None) => {
             format!("{n} commits not pushed, no pull request.")
         }
+        (None, _) if no_remote => "No remote, and no base to count its commits against.".to_owned(),
         (None, _) => "Its branch could not be read.".to_owned(),
     };
     format!(
@@ -322,7 +329,8 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
         };
         let unpushed =
             crate::push::preview(meta, String::new()).map(|p| (p.commits.len(), p.upstream));
-        let text = idle_message(meta, minutes, &turn.message, unpushed);
+        let no_remote = unpushed.is_none() && crate::push::remote_absent(meta);
+        let text = idle_message(meta, minutes, &turn.message, unpushed, no_remote);
         if !confirm {
             println!("would tell the sous-chef: {text}");
             continue;
@@ -437,6 +445,7 @@ mod tests {
             7,
             "Should I push\n the fix?",
             Some((0, Upstream::Pushed)),
+            false,
         );
         assert!(
             text.contains("cook #105 (eu-i105) has been idle 7 min"),
@@ -445,13 +454,15 @@ mod tests {
         assert!(text.contains("\"Should I push the fix?\""));
         assert!(text.contains("Everything is pushed to PR #113."));
         assert!(
-            idle_message(&m, 7, "", Some((2, Upstream::Pushed)))
+            idle_message(&m, 7, "", Some((2, Upstream::Pushed)), false)
                 .contains("2 commits not on PR #113 yet.")
         );
-        let none = idle_message(&m, 7, "", Some((3, Upstream::NoRemote)));
+        let none = idle_message(&m, 7, "", Some((3, Upstream::NoRemote)), false);
         assert!(none.contains("No remote: 3 commits of its own"), "{none}");
         assert!(!none.contains("could not be read"));
-        assert!(idle_message(&m, 7, "", None).contains("could not be read"));
+        assert!(idle_message(&m, 7, "", None, false).contains("could not be read"));
+        let bare = idle_message(&m, 7, "", None, true);
+        assert!(bare.contains("No remote, and no base"), "{bare}");
     }
 
     #[test]

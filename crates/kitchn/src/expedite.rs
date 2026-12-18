@@ -547,13 +547,17 @@ mod tests {
             extra: BTreeMap::new(),
         };
         earlier.extra.insert("head".into(), "abcdef0".into());
+        home.save(&earlier).unwrap_or_else(|e| unreachable!("{e}"));
+        // Protected after the rerun read `earlier`, while it prepared.
+        home.update(&earlier.id, |m| {
+            m.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        // The rerun's new record, built without it, replaces the old one.
         let mut fresh = earlier.clone();
         fresh.extra.insert("head".into(), "new".into());
-        // Protected after `earlier` was read, before the rollback.
-        fresh
-            .extra
-            .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
-        home.save(&fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        crate::launch::save_new_in_worktree(&home, &fresh).unwrap_or_else(|e| unreachable!("{e}"));
         unopened(&home, Some(&earlier), &mut fresh).unwrap_or_else(|e| unreachable!("{e}"));
         let saved = home
             .load(&earlier.id)
@@ -563,7 +567,7 @@ mod tests {
         assert_eq!(
             saved.extra_str("protected_at").as_deref(),
             Some("2026-12-18T00:00:00Z"),
-            "the rollback keeps a protection made meanwhile"
+            "the rerun and its rollback keep a protection made meanwhile"
         );
     }
 

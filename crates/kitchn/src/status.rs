@@ -73,6 +73,31 @@ fn settle(prev: Option<&Observed>, seen: &Observation, at: &str) -> Settled {
     }
 }
 
+/// The state the watcher last settled for a task (`status --record`).
+fn last_settled(home: &Home, id: &TaskId) -> Option<TaskState> {
+    fs::read_to_string(home.task_dir(id).join(OBSERVED))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Observed>(&t).ok())
+        .map(|o| o.state)
+}
+
+/// A reader's state for a task that does not record it (the board, plain
+/// `status`, `wait`): a task the watcher last settled done stays done on a
+/// failed or unreadable read, which only the watcher's second look turns
+/// failed. Any other read error is returned.
+pub fn steady_state(
+    home: &Home,
+    meta: &TaskMeta,
+    read: Result<TaskState, kitchn_core::Error>,
+) -> Result<TaskState> {
+    let done_before = || last_settled(home, &meta.id) == Some(TaskState::Done);
+    match read {
+        Ok(TaskState::Failed) | Err(_) if done_before() => Ok(TaskState::Done),
+        Ok(state) => Ok(state),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The task's state as `status --record` reports it, recording the look.
 fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskState, String)> {
     let seen = state_why(home, meta, rex)?;
@@ -123,9 +148,16 @@ pub fn run(json: bool, record: bool, ids: &[String]) -> Result<()> {
                 let (state, cause) = if record {
                     recorded_state(&home, &rex, m)?
                 } else {
-                    let seen = state_why(&home, m, &rex)?;
-                    let cause = seen.to_string();
-                    (seen.state, cause)
+                    match state_why(&home, m, &rex) {
+                        Ok(seen) => {
+                            let state = steady_state(&home, m, Ok(seen.state.clone()))?;
+                            (state, seen.to_string())
+                        }
+                        Err(e) => {
+                            let cause = format!("unreadable: {e}");
+                            (steady_state(&home, m, Err(e))?, cause)
+                        }
+                    }
                 };
                 let mut v = serde_json::to_value(m)?;
                 if let Some(obj) = v.as_object_mut() {
@@ -153,7 +185,7 @@ pub fn run(json: bool, record: bool, ids: &[String]) -> Result<()> {
         "TASK", "ROLE", "AGENT", "STATE"
     )?;
     for m in &tasks {
-        let state = state_of(&home, m, &rex)?;
+        let state = steady_state(&home, m, state_of(&home, m, &rex))?;
         writeln!(
             out,
             "{:<44} {:<9} {:<7} {:<14} {}",
@@ -187,6 +219,43 @@ mod tests {
             at: "2026-12-18T02:00:00Z".into(),
             failing: None,
         }
+    }
+
+    #[test]
+    fn readers_that_do_not_record_keep_a_settled_done_on_a_refused_read() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "r-c1", "role": "cook", "repo": "r", "root": "/r", "agent": "claude",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let refused = || {
+            Err(kitchn_core::Error::Rex {
+                command: "block call program_status".into(),
+                message: "refused".into(),
+            })
+        };
+        // Never settled: a refusal is an error, a failed read failed.
+        assert!(steady_state(&home, &meta, refused()).is_err());
+        assert_eq!(
+            steady_state(&home, &meta, Ok(TaskState::Failed)).ok(),
+            Some(TaskState::Failed)
+        );
+        let dir = home.task_dir(&meta.id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(
+            dir.join(OBSERVED),
+            serde_json::to_string(&done()).unwrap_or_default(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        for read in [refused(), Ok(TaskState::Failed)] {
+            assert_eq!(steady_state(&home, &meta, read).ok(), Some(TaskState::Done));
+        }
+        // New work still shows.
+        assert_eq!(
+            steady_state(&home, &meta, Ok(TaskState::Working)).ok(),
+            Some(TaskState::Working)
+        );
     }
 
     #[test]

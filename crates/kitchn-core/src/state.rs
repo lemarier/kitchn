@@ -237,17 +237,21 @@ impl Staged {
     pub fn install(self, home: &Home, meta: &TaskMeta) -> Result<TaskMeta> {
         let dir = home.task_dir(&meta.id);
         move_into(&self.dir, &dir)?;
-        let mut meta = meta.clone();
         if let Ok(used) = fs::read_to_string(dir.join("agent.used"))
             && let Ok(agent) = used.parse::<Agent>()
             && agent != meta.agent
         {
-            meta.extra
-                .insert("fallback_from".into(), meta.agent.as_str().into());
-            meta.agent = agent;
-            home.save(&meta)?;
+            // Only the agent fields, over the record as it is now.
+            let (saved, ()) = home.update(&meta.id, |m| {
+                if m.agent != agent {
+                    m.extra
+                        .insert("fallback_from".into(), m.agent.as_str().into());
+                    m.agent = agent;
+                }
+            })?;
+            return Ok(saved);
         }
-        Ok(meta)
+        Ok(meta.clone())
     }
 }
 
@@ -1131,5 +1135,25 @@ mod tests {
             observe(&home, &m, &agent("idle")).ok(),
             Some(TaskState::Done)
         );
+    }
+
+    #[test]
+    fn a_fallback_agent_is_recorded_without_undoing_a_protection_made_meanwhile() {
+        let (_t, home, wt) = setup();
+        let stale = cook(&home, &wt);
+        home.update(&stale.id, |m| {
+            m.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(home.task_dir(&stale.id).join("agent.used"), "codex")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let seen = collect(&home, &stale).unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+        for m in [&seen, &back] {
+            assert_eq!(m.agent, Agent::Codex);
+            assert_eq!(m.extra_str("fallback_from").as_deref(), Some("claude"));
+            assert!(m.extra_str("protected_at").is_some());
+        }
     }
 }

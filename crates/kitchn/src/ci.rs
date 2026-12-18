@@ -263,15 +263,36 @@ pub fn worth_asking(
     }
 }
 
-/// Asks the code host about the task's change request and saves the answer
-/// for the board.
+/// Asks the code host about the task's change request.
 fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> Option<PrInfo> {
-    let c = host_for(home, meta).change(pr, &now_utc()).ok()?;
-    if let Ok(json) = serde_json::to_string(&c) {
-        let _ = std::fs::write(saved_path(home, &meta.id), json);
-        let _ = std::fs::remove_file(legacy_path(home, &meta.id));
-    }
-    Some(c)
+    host_for(home, meta).change(pr, &now_utc()).ok()
+}
+
+/// Records the code host's answer about pull request `pr` on the task, its
+/// CI fields and the board's copy, under the house lock, and `also` with
+/// them; only while the task still names `pr`: one attached meanwhile does
+/// not take another's checks. Whether it was recorded.
+fn record_answer(
+    home: &Home,
+    id: &kitchn_core::TaskId,
+    pr: u64,
+    c: &PrInfo,
+    at: &str,
+    also: impl FnOnce(&mut TaskMeta),
+) -> kitchn_core::Result<bool> {
+    let (_, recorded) = home.update(id, |m| {
+        if m.pr != Some(pr) {
+            return false;
+        }
+        record_ci(m, &verdict_of(c), &c.head, at);
+        also(m);
+        if let Ok(json) = serde_json::to_string(c) {
+            let _ = std::fs::write(saved_path(home, id), json);
+            let _ = std::fs::remove_file(legacy_path(home, id));
+        }
+        true
+    })?;
+    Ok(recorded)
 }
 
 /// Fetches the task's pull request now (the board's `g`), records its checks'
@@ -296,9 +317,9 @@ fn refresh_with(
     let c = fetch(&meta, pr)
         .ok_or_else(|| anyhow::anyhow!("the code host did not answer for #{pr}"))?;
     // The fetch is slow: only the CI fields go over the record as it is now.
-    home.update(id, |m| {
-        record_ci(m, &verdict_of(&c), &c.head, &c.checked_at);
-    })?;
+    if !record_answer(home, id, pr, &c, &c.checked_at, |_| ())? {
+        anyhow::bail!("{id} names another pull request than #{pr} now: refresh again");
+    }
     Ok(c)
 }
 
@@ -472,14 +493,18 @@ fn watch_with(
             _ => {}
         }
         // Only the CI fields, over the record as it is now.
-        let saved = home.update(&meta.id, |m| {
-            record_ci(m, &v, &head, &now_utc());
+        let saved = record_answer(home, &meta.id, pr, &c, &now_utc(), |m| {
             if told_now {
                 m.extra.insert("ci_told".into(), head.clone().into());
             }
         });
-        if let Err(e) = saved {
-            eprintln!("kitchn heartbeat: {}: {e}", meta.id);
+        match saved {
+            Ok(true) => {}
+            Ok(false) => eprintln!(
+                "kitchn heartbeat: {}: another pull request was attached while #{pr} was read",
+                meta.id
+            ),
+            Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
         }
     }
 }
@@ -536,6 +561,26 @@ mod tests {
         })
         .unwrap_or_else(|e| unreachable!("{e}"));
         home.load(&id).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn a_pr_attached_during_a_refresh_does_not_take_the_old_ones_checks() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cook(&home);
+        let id = kitchn_core::TaskId::new("r-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        let closed = from_github(&pr("CLOSED", PASS), "2026-12-18T00:00:00Z")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let refused = refresh_with(&home, &id, |_, _| {
+            home.update(&id, |m| m.pr = Some(99))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            Some(closed)
+        });
+        assert!(refused.is_err());
+        let back = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.pr, Some(99));
+        assert_eq!(back.extra_str("ci_state"), None);
+        assert!(!saved_path(&home, &id).exists());
     }
 
     #[test]

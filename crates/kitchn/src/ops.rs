@@ -33,7 +33,8 @@ enum Poll {
 fn poll(home: &Home, rex: &impl Rex, ids: &[TaskId]) -> Result<Poll> {
     let (mut working, mut failed) = (false, false);
     for id in ids {
-        match state_of(home, &home.load(id)?, rex)? {
+        let meta = home.load(id)?;
+        match crate::status::steady_state(home, &meta, state_of(home, &meta, rex))? {
             TaskState::Blocked(kind) => return Ok(Poll::Blocked(id.clone(), kind)),
             TaskState::Failed => failed = true,
             TaskState::Working | TaskState::Starting => working = true,
@@ -207,13 +208,24 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
 pub fn hold(off: bool, task: &str) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
+    let mut failed = Vec::new();
     for (insp, done) in hold_in(&home, &rex, off, &TaskId::new(task)?)? {
         match done {
             Ok(Delivery::Sent(v)) => println!("delivered {insp} ({v})"),
             Ok(Delivery::Held(_)) => println!("{insp} waits: {task} is held again"),
             Ok(Delivery::Skipped(why)) => println!("{why}"),
-            Err(e) => eprintln!("kitchn: {insp} not delivered: {e:#}"),
+            Err(e) => {
+                eprintln!("kitchn: {insp} not delivered: {e:#}");
+                failed.push(insp.to_string());
+            }
         }
+    }
+    // Not delivered, they still wait (no delivered_at): a rerun tries again.
+    if !failed.is_empty() {
+        bail!(
+            "not delivered: {}; they still wait: kitchn hold --off {task} tries again",
+            failed.join(", ")
+        );
     }
     Ok(())
 }
@@ -251,7 +263,7 @@ fn hold_in(
         return Ok(Vec::new());
     }
     println!("released the hold on {task}");
-    Ok(crate::tidy::inspections_of(home, task)
+    Ok(crate::tidy::inspections_of(home, task)?
         .into_iter()
         .filter(|i| {
             i.is_open()
@@ -542,6 +554,21 @@ mod tests {
         assert!(delivery.join().unwrap_or(false), "it found the hold");
         assert!(!delivered(&home, &insp));
         assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+    }
+
+    #[test]
+    fn a_delivery_that_fails_on_lifting_the_hold_still_waits_and_retries() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp) = cook_and_inspection(&home);
+        let closed = crate::test_rex::script(tmp.path(), "  send*) exit 1 ;;");
+        let lifted = hold_in(&home, &closed, true, &cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(lifted.as_slice(), [(id, Err(_))] if *id == insp));
+        assert!(!delivered(&home, &insp));
+        let open = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let again = hold_in(&home, &open, true, &cook).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(again.as_slice(), [(_, Ok(Delivery::Sent(_)))]));
+        assert!(delivered(&home, &insp));
     }
 
     #[test]

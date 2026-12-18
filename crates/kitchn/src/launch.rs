@@ -397,7 +397,8 @@ pub fn save_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
 
 /// Saves a launcher's first record of a task in a checkout under the house
 /// lock, refusing when the checkout is gone: a dishwash may have moved it
-/// between the launcher's checks and this save.
+/// between the launcher's checks and this save. A record it replaces (a
+/// rerun) keeps its protection: the owner has not decided on it yet.
 pub fn save_new_in_worktree(home: &Home, meta: &TaskMeta) -> Result<()> {
     let _lock = home.lock()?;
     if let Some(wt) = meta.worktree.as_deref()
@@ -405,8 +406,20 @@ pub fn save_new_in_worktree(home: &Home, meta: &TaskMeta) -> Result<()> {
     {
         bail!("its worktree is gone: {}", wt.display());
     }
-    Ok(home.save(meta)?)
+    let kept = match home.load(&meta.id) {
+        Ok(stored) => stored.extra.get(PROTECTED_AT).cloned(),
+        Err(kitchn_core::Error::NoTask(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut meta = meta.clone();
+    if let Some(at) = kept {
+        meta.extra.insert(PROTECTED_AT.into(), at);
+    }
+    Ok(home.save(&meta)?)
 }
+
+/// A record's protection from dishwash and clean.
+const PROTECTED_AT: &str = "protected_at";
 
 /// [`Home::save_launched`] under the house lock.
 pub fn save_launched_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
@@ -481,6 +494,18 @@ mod tests {
         let m = record(Some(tmp.path().to_path_buf()));
         assert!(save_new_in_worktree(&home, &m).is_ok());
         assert!(home.load(&m.id).is_ok());
+        // A rerun's record keeps the protection of the one it replaces,
+        // made while the rerun prepared.
+        home.update(&m.id, |s| {
+            s.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(save_new_in_worktree(&home, &m).is_ok());
+        assert!(
+            home.load(&m.id)
+                .is_ok_and(|s| s.extra_str("protected_at").is_some())
+        );
         // A record with no checkout has nothing to check.
         assert!(save_new_in_worktree(&home, &record(None)).is_ok());
     }

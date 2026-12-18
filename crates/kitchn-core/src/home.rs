@@ -19,7 +19,28 @@ const PROTECTED_AT: &str = "protected_at";
 #[derive(Debug)]
 #[must_use = "the lock is released when this is dropped"]
 pub struct HouseLock {
-    _file: fs::File,
+    /// The locked file; `None` for a guard taken again by the thread that
+    /// holds the lock already.
+    _file: Option<fs::File>,
+    /// The home it locks.
+    root: PathBuf,
+}
+
+thread_local! {
+    /// The homes whose lock this thread holds, once per guard: a thread
+    /// that holds the lock takes it again at once instead of waiting on
+    /// itself.
+    static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for HouseLock {
+    fn drop(&mut self) {
+        HELD.with_borrow_mut(|held| {
+            if let Some(at) = held.iter().rposition(|r| *r == self.root) {
+                held.remove(at);
+            }
+        });
+    }
 }
 
 impl Home {
@@ -171,7 +192,8 @@ impl Home {
     /// protection, release or pane saved meanwhile stays. Returns the saved
     /// record and what `change` returned.
     ///
-    /// Not for a caller that holds the lock already: [`Home::update_held`].
+    /// A thread that holds the lock already changes the record at once
+    /// ([`Home::lock`] is taken again, not waited on).
     ///
     /// # Errors
     /// When the lock cannot be taken or the record cannot be read or written.
@@ -204,11 +226,19 @@ impl Home {
     /// holds it for its whole pass; every command that launches a worker or
     /// changes protection holds it around its record save, so no record
     /// changes under a dishwash. The operating system releases it when the
-    /// guard is dropped or the process ends.
+    /// guard is dropped or the process ends. A thread that holds it already
+    /// gets another guard at once.
     ///
     /// # Errors
     /// When the lock file cannot be created or locked.
     pub fn lock(&self) -> Result<HouseLock> {
+        if HELD.with_borrow(|held| held.contains(&self.root)) {
+            HELD.with_borrow_mut(|held| held.push(self.root.clone()));
+            return Ok(HouseLock {
+                _file: None,
+                root: self.root.clone(),
+            });
+        }
         fs::create_dir_all(&self.root).map_err(|source| Error::Write {
             path: self.root.clone(),
             source,
@@ -225,7 +255,11 @@ impl Home {
             })?;
         file.lock()
             .map_err(|source| Error::Write { path, source })?;
-        Ok(HouseLock { _file: file })
+        HELD.with_borrow_mut(|held| held.push(self.root.clone()));
+        Ok(HouseLock {
+            _file: Some(file),
+            root: self.root.clone(),
+        })
     }
 
     /// Every task that has not been released. Unreadable records are skipped
@@ -441,6 +475,28 @@ mod tests {
         assert!(matches!(done, Ok(true)));
         let back = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!((back.issue, back.subject.is_some()), (Some(9), true));
+    }
+
+    #[test]
+    fn the_thread_holding_the_lock_takes_it_again_and_updates_under_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        home.save(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let id = meta("r-i1").id;
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let again = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        home.update(&id, |m| m.issue = Some(3))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        drop(again);
+        let probe = fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path().join("house.lock"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(probe.try_lock().is_err(), "still held by the first guard");
+        drop(held);
+        assert!(probe.try_lock().is_ok());
+        assert_eq!(home.load(&id).ok().and_then(|m| m.issue), Some(3));
     }
 
     #[test]

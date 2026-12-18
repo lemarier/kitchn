@@ -1,0 +1,20 @@
+# What's new in kitchn
+
+One section per version, newest first, in plain words: what a sous-chef or a
+cook does differently. kitchn is built with this file and, after an update,
+tells each sous-chef the sections it has not seen yet. `kitchn changes` prints
+them.
+
+## 0.2.0
+
+- After an update, kitchn tells each sous-chef what changed, once. The
+  sous-chef passes what applies on to its active cooks with `kitchn tell`, in
+  a line or two. `kitchn changes [--since <version>]` prints these notes.
+- A sous-chef whose project memory is empty is asked once to import 5 to 15
+  durable facts from its journal and handoff with `kitchn remember`.
+- Project memory: workers propose facts with `kitchn remember`, the sous-chef
+  accepts or rejects them, and every brief carries the accepted ones.
+- `kitchn hold <task>` keeps an inspection's hand-back from a cook until
+  `kitchn hold --off <task>`.
+- The board confirms an answer in a box before sending it.
+- `kitchn boot` is now `kitchn new`.

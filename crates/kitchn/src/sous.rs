@@ -554,11 +554,15 @@ pub fn ensure_by(
     }
     // Memory proposals made while it was down, never told.
     let untold = crate::memory::untold_events(&home, &name);
+    let first_start = sous.meta().is_none();
     let mut meta = sous.meta().unwrap_or_default();
+    // What's new since it was last told, and the memory import it may owe.
+    let notes = crate::changes::Notes::for_sous(&home, &sous, first_start);
     if present(&rex, meta.block.as_ref())? {
         let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
         ensure_watcher(&home, &rex, &meta)?;
         crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
+        send_notes(&rex, &sous, meta.block.as_ref(), &notes)?;
         return Ok(ensured);
     }
     let now = unix_now();
@@ -572,6 +576,7 @@ pub fn ensure_by(
             let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
             ensure_watcher(&home, &rex, &meta)?;
             crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
+            send_notes(&rex, &sous, meta.block.as_ref(), &notes)?;
             return Ok(ensured);
         }
     }
@@ -579,7 +584,7 @@ pub fn ensure_by(
         return Ok(Ensured::Capped);
     }
     close_old_board(&rex, &mut meta)?;
-    let first = crate::memory::first_with(first, &untold);
+    let first = first_with_notes(crate::memory::first_with(first, &untold).as_deref(), &notes);
     let ensured = Start {
         home: &home,
         rex: &rex,
@@ -590,7 +595,30 @@ pub fn ensure_by(
     }
     .run(meta, first.as_deref(), now)?;
     crate::memory::mark_told(&home, &name, &untold)?;
+    notes.mark_given(&sous)?;
     Ok(ensured)
+}
+
+/// A starting sous-chef's first message: `first`, then its notes' lines.
+fn first_with_notes(first: Option<&str>, notes: &crate::changes::Notes) -> Option<String> {
+    let lines: Vec<&str> = first
+        .into_iter()
+        .chain(notes.lines.iter().map(String::as_str))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Types the notes into an open sous-chef, when there are any.
+fn send_notes(
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    block: Option<&BlockId>,
+    notes: &crate::changes::Notes,
+) -> Result<()> {
+    match block {
+        Some(b) if !notes.lines.is_empty() => notes.send(rex, sous, b),
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// How long keep-alive leaves a start that recorded no pane to finish:

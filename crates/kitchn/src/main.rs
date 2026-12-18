@@ -13,6 +13,7 @@ mod board_questions;
 mod board_status;
 mod briefs;
 mod change_head;
+mod changes;
 mod ci;
 mod code_host;
 mod codex_session;
@@ -328,6 +329,12 @@ enum Command {
         /// Start it even after 3 starts in 10 minutes.
         #[arg(long, global = true)]
         force: bool,
+    },
+    /// What's new in kitchn, by version, newest first.
+    Changes {
+        /// Only what came after this version.
+        #[arg(long)]
+        since: Option<String>,
     },
     /// Run kitchn's Rex watcher (events, hand-backs, tidy, disk).
     Watch {
@@ -725,6 +732,7 @@ fn run(cli: Cli) -> Result<()> {
             again,
         }),
         Command::Next { dir, json } => next::run_next(&dir, json),
+        Command::Changes { since } => changes::run(since.as_deref()),
         Command::Watch { tab } => watch::run(tab),
         Command::Sous { action, dir, force } => souschef(action, &dir, force),
         Command::Ask {

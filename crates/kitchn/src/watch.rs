@@ -154,6 +154,8 @@ pub fn run(tab: bool) -> Result<()> {
         eprintln!("kitchn: another watcher started first");
         return Ok(());
     }
+    // A newer build tells each open sous-chef what's new, once.
+    crate::changes::announce_on_watch(&home);
     // exec: the watcher keeps this process id, so watch.pid stays right.
     // KITCHN_BIN: the script calls this binary, not whatever is on PATH.
     let err = Command::new(RexCli::from_env().bin())

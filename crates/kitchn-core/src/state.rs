@@ -1338,17 +1338,28 @@ mod tests {
         let mut m = cook(&home, &wt);
         let report = wt.join(COOK_REPORT);
         fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
-        // The report, then the order, within one second.
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        m.extra
-            .insert(ORDER_AT.into(), crate::time::now_utc_precise().into());
+        // The report at .200, then the order at .300, of one second: this
+        // one, so the order is still new work when observe reads the clock.
+        let second = unix_now();
+        let written_at = |millis: u64| {
+            let at =
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(second * 1_000 + millis);
+            fs::File::options()
+                .write(true)
+                .open(&report)
+                .and_then(|f| f.set_modified(at))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        written_at(200);
+        let whole = crate::time::utc_from_unix(second);
+        let order = format!("{}.300000000Z", whole.trim_end_matches('Z'));
+        m.extra.insert(ORDER_AT.into(), order.into());
         assert_eq!(
             observe(&home, &m, &agent("idle")).ok(),
             Some(TaskState::Working)
         );
-        // Rewritten after it: done.
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        // Rewritten after it, at .400: done.
+        written_at(400);
         assert_eq!(
             observe(&home, &m, &agent("idle")).ok(),
             Some(TaskState::Done)

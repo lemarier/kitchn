@@ -189,17 +189,21 @@ mod tests {
 
     #[test]
     fn now_in_milliseconds_has_three_digits_and_is_now() {
-        let before = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let secs_now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        };
+        let before = secs_now();
         let at = now_utc_millis();
+        let after = secs_now();
         let frac = at
             .strip_suffix('Z')
             .and_then(|b| b.split_once('.'))
             .map(|(_, f)| f.len());
         assert_eq!(frac, Some(3), "{at}");
         let secs = unix_from_utc(&at).unwrap_or_default();
-        assert!(secs >= before && secs <= before + 1, "{at}");
+        assert!((before..=after).contains(&secs), "{at}");
     }
 
     #[test]

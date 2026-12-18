@@ -7,6 +7,7 @@ mod ask_guard;
 mod closed_stdout;
 mod context;
 mod cook_to_done;
+mod fix_race;
 mod github;
 mod memory;
 mod new_project;

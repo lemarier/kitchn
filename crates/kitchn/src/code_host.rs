@@ -13,6 +13,10 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+/// The host a [`CodeHost::GitHub`] repository is on: kitchn names it to `gh`
+/// so `GH_HOST` cannot send a call to another host.
+pub const GITHUB_HOST: &str = "github.com";
+
 /// Where a repository is hosted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeHost {
@@ -167,7 +171,7 @@ impl CodeHost {
             return Self::Azure(az);
         }
         match parsed {
-            Some((host, slug)) if host == "github.com" => Self::GitHub { slug, gh },
+            Some((host, slug)) if host == GITHUB_HOST => Self::GitHub { slug, gh },
             Some((host, path)) if glab_knows(&host) => Self::GitLab { host, path },
             _ => Self::Local { name },
         }
@@ -495,7 +499,7 @@ impl CodeHost {
                     "create".to_owned(),
                     "-R".to_owned(),
                     // With the host named, GH_HOST cannot send it to another one.
-                    format!("github.com/{slug}"),
+                    format!("{GITHUB_HOST}/{slug}"),
                     format!("--title={title}"),
                     format!("--body={body}"),
                 ];
@@ -570,6 +574,41 @@ impl CodeHost {
     pub fn gh_run(&self, args: &[&str]) -> Result<String> {
         self.gh(args)
     }
+
+    /// Runs `gh api --hostname github.com` with `args` (GitHub only): the
+    /// same host issues are created on, whatever `GH_HOST` says.
+    ///
+    /// # Errors
+    /// When this is not GitHub or `gh` fails.
+    pub fn gh_api(&self, args: &[&str]) -> Result<String> {
+        let mut all = Vec::with_capacity(args.len() + 3);
+        all.extend(["api", "--hostname", GITHUB_HOST]);
+        all.extend_from_slice(args);
+        self.gh(&all)
+    }
+}
+
+/// A fake `gh` for tests: it runs as if `GH_HOST` named another host
+/// (ghe.example.com), picks its host as `gh` does (`--hostname` wins), logs
+/// `<host> <args>` per call to the returned log, and prints `77`.
+#[cfg(all(test, unix))]
+pub fn fake_gh_elsewhere(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join("gh.log");
+    let gh = dir.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\nGH_HOST=ghe.example.com\nhost=$GH_HOST\nprev=\n\
+             for a in \"$@\"; do [ \"$prev\" = --hostname ] && host=$a; prev=$a; done\n\
+             echo \"$host $*\" >> '{}'\necho 77\n",
+            log.display()
+        ),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    (gh, log)
 }
 
 /// Whether `glab` is logged in to `host`.
@@ -824,6 +863,33 @@ mod tests {
             (7, "https://git.example.org/team/app/-/issues/7")
         );
         assert!(gitlab_created(&json!({"message": "403 Forbidden"})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_api_names_github_com_over_gh_host() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (gh, log) = fake_gh_elsewhere(tmp.path());
+        let hub = CodeHost::GitHub {
+            slug: "acme/app".into(),
+            gh,
+        };
+        assert_eq!(
+            hub.gh_api(&["repos/acme/app"]).ok().as_deref(),
+            Some("77\n")
+        );
+        // Without --hostname, the fake's GH_HOST decides: the case gh_api avoids.
+        assert!(hub.gh_run(&["api", "repos/acme/app"]).is_ok());
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                "github.com api --hostname github.com repos/acme/app",
+                "ghe.example.com api repos/acme/app",
+            ]
+        );
+        let local = CodeHost::from_repo("local/notes", PathBuf::from("gh"));
+        assert!(local.gh_api(&["user"]).is_err());
     }
 
     #[test]

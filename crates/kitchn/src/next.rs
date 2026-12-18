@@ -402,6 +402,22 @@ fn github_only(repo: &Repo) -> Result<()> {
     }
 }
 
+/// The repository's issue graph, read from github.com (where `plan issues`
+/// creates them), whatever `GH_HOST` says.
+fn issue_graph(host: &crate::code_host::CodeHost, owner: &str, name: &str) -> Result<String> {
+    host.gh_api(&[
+        "graphql",
+        "-f",
+        &format!("o={owner}"),
+        "-f",
+        &format!("n={name}"),
+        "-f",
+        &format!("query={QUERY}"),
+        "--jq",
+        ".data.repository",
+    ])
+}
+
 /// `kitchn next`: prints the list (a table, or JSON) and saves it.
 pub fn run_next(dir: &Path, json: bool) -> Result<()> {
     let home = Home::from_env()?;
@@ -411,20 +427,7 @@ pub fn run_next(dir: &Path, json: bool) -> Result<()> {
     let (owner, name) = repo.slug.split_once('/').context("odd repository name")?;
     let (o, n) = (owner.to_owned(), name.to_owned());
     let host = repo.host.clone();
-    let gh = thread::spawn(move || {
-        host.gh_run(&[
-            "api",
-            "graphql",
-            "-f",
-            &format!("o={o}"),
-            "-f",
-            &format!("n={n}"),
-            "-f",
-            &format!("query={QUERY}"),
-            "--jq",
-            ".data.repository",
-        ])
-    });
+    let gh = thread::spawn(move || issue_graph(&host, &o, &n));
 
     let base = repo.default_base();
     let (open, _) = home.open_tasks()?;
@@ -512,6 +515,40 @@ pub fn run_next(dir: &Path, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refresh `plan issues` starts reads the host it created the
+    /// issues on, even when `GH_HOST` names another host.
+    #[cfg(unix)]
+    #[test]
+    fn the_issue_graph_is_read_from_github_com_over_gh_host() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (gh, log) = crate::code_host::fake_gh_elsewhere(tmp.path());
+        let host = crate::code_host::CodeHost::GitHub {
+            slug: "acme/app".into(),
+            gh,
+        };
+        assert_eq!(
+            issue_graph(&host, "acme", "app").ok().as_deref(),
+            Some("77\n")
+        );
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let call = calls.lines().next().unwrap_or_default();
+        assert!(
+            call.starts_with("github.com api --hostname github.com graphql -f o=acme -f n=app "),
+            "{call}"
+        );
+        assert!(
+            calls.trim_end().ends_with("--jq .data.repository"),
+            "{calls}"
+        );
+        assert!(!calls.contains("ghe.example.com"), "{calls}");
+    }
+
+    #[test]
+    fn the_issue_graph_is_refused_off_github() {
+        let local = crate::code_host::CodeHost::from_repo("local/notes", "gh".into());
+        assert!(issue_graph(&local, "local", "notes").is_err());
+    }
 
     fn issue(n: u64) -> Issue {
         Issue {

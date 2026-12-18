@@ -4,7 +4,7 @@
 //!
 //! The files are small and local, so they are read on the UI thread.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use kitchn_core::{Home, Memory, MemoryFile, MemoryFileState, Proposal};
 use ratatui::Frame;
@@ -86,8 +86,8 @@ pub enum Action {
     None,
     /// Leave the board.
     Quit,
-    /// Open this file in `$EDITOR`, then come back.
-    Edit(PathBuf),
+    /// Open this file in `$EDITOR` (through [`MemoryTab::edit`]), then come back.
+    Edit(MemoryFile),
     /// Say this in the foot.
     Say(String),
 }
@@ -99,10 +99,13 @@ pub struct MemoryTab {
     rows: Vec<Row>,
     /// The selected row's index in `rows`.
     selected: usize,
-    /// A delete or reject waiting for `y`.
-    confirm: Option<Confirming>,
+    /// A delete or reject waiting for `y`, with the row it was asked on.
+    confirm: Option<(Confirming, Row)>,
     /// Why the memory could not be read.
     error: Option<String>,
+    /// Why this board may only look: it runs in a worker's tab, or its
+    /// caller is unknown. Deciding is the sous-chef's or the owner's.
+    read_only: Option<String>,
 }
 
 impl MemoryTab {
@@ -110,9 +113,20 @@ impl MemoryTab {
     #[must_use]
     pub fn new(project: Option<&str>) -> Self {
         let mut tab = Self::default();
+        let home = Home::from_env();
+        tab.read_only = match &home {
+            Ok(h) => match crate::memory::Caller::of(h, std::env::var("KR_TASK").ok().as_deref()) {
+                Ok(crate::memory::Caller::Owner | crate::memory::Caller::SousChef { .. }) => None,
+                Ok(crate::memory::Caller::Worker(m)) => Some(format!(
+                    "read only: {} is a worker; the sous-chef or the owner decides",
+                    m.id
+                )),
+                Err(e) => Some(format!("read only: {e:#}")),
+            },
+            Err(e) => Some(format!("read only: {e}")),
+        };
         let opened = project.map(|p| {
-            Home::from_env()
-                .map_err(anyhow::Error::from)
+            home.map_err(anyhow::Error::from)
                 .and_then(|home| crate::memory::open(&home, p))
         });
         match opened {
@@ -196,18 +210,18 @@ impl MemoryTab {
     #[must_use]
     pub fn mode(&self) -> crate::board_keys::Mode {
         crate::board_keys::Mode::Memory {
-            project: self.memory.is_some(),
+            project: self.memory.is_some() && self.read_only.is_none(),
             rows: self.rows.iter().filter(|r| r.sel().is_some()).count(),
             selected: self.current().and_then(Row::sel),
-            confirming: self.confirm,
+            confirming: self.confirm.as_ref().map(|(c, _)| *c),
         }
     }
 
     /// A key on the tab.
     pub fn key(&mut self, code: KeyCode) -> Action {
-        if let Some(confirm) = self.confirm.take() {
+        if let Some((confirm, row)) = self.confirm.take() {
             return match code {
-                KeyCode::Char('y') => self.confirmed(confirm),
+                KeyCode::Char('y') => self.confirmed(confirm, row),
                 _ => Action::Say("kept".into()),
             };
         }
@@ -219,6 +233,9 @@ impl MemoryTab {
                 ),
             };
         };
+        if let (Some(why), KeyCode::Enter | KeyCode::Char('d' | 'e')) = (&self.read_only, code) {
+            return Action::Say(why.clone());
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
             KeyCode::Down | KeyCode::Char('j') => {
@@ -246,31 +263,30 @@ impl MemoryTab {
                     Action::None
                 }
             },
-            KeyCode::Char('d') => match self.current() {
-                Some(Row::Entry { .. }) => {
-                    self.confirm = Some(Confirming::Delete);
+            KeyCode::Char('d') => match self.current().cloned() {
+                Some(row @ Row::Entry { .. }) => {
+                    self.confirm = Some((Confirming::Delete, row));
                     Action::Say("delete this entry? y deletes, any other key keeps it".into())
                 }
-                Some(Row::Proposal(_)) => {
-                    self.confirm = Some(Confirming::Reject);
+                Some(row @ Row::Proposal(_)) => {
+                    self.confirm = Some((Confirming::Reject, row));
                     Action::Say("reject this proposal? y rejects, any other key keeps it".into())
                 }
                 Some(Row::File { .. } | Row::Proposals(_)) | None => Action::None,
             },
-            KeyCode::Char('e') => {
-                let file = self
-                    .current()
+            KeyCode::Char('e') => Action::Edit(
+                self.current()
                     .and_then(Row::file)
-                    .unwrap_or(MemoryFile::All);
-                Action::Edit(memory.path(file))
-            }
+                    .unwrap_or(MemoryFile::All),
+            ),
             _ => Action::None,
         }
     }
 
-    /// Does the delete or reject `confirm` was waiting for.
-    fn confirmed(&mut self, confirm: Confirming) -> Action {
-        let (Some(memory), Some(row)) = (self.memory.clone(), self.current().cloned()) else {
+    /// Does the delete or reject `confirm` was asked for, on the row it was
+    /// asked on (not whatever a refresh has put under the cursor since).
+    fn confirmed(&mut self, confirm: Confirming, row: Row) -> Action {
+        let Some(memory) = self.memory.clone() else {
             return Action::None;
         };
         let said = match (confirm, row) {
@@ -288,6 +304,22 @@ impl MemoryTab {
         };
         self.reload();
         Action::Say(said)
+    }
+
+    /// Edits `file` through a copy: `run` opens the copy in an editor; the
+    /// file is replaced only if nobody changed it meanwhile (an accepted
+    /// proposal is never lost to an older buffer). Says how it went.
+    pub fn edit(
+        &mut self,
+        file: MemoryFile,
+        run: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> String {
+        let Some(memory) = self.memory.clone() else {
+            return "no project memory here".into();
+        };
+        let said = edit_copy(&memory, file, run);
+        self.reload();
+        said
     }
 
     /// Draws the tab in `area`.
@@ -348,6 +380,54 @@ impl MemoryTab {
     }
 }
 
+/// [`MemoryTab::edit`]'s work.
+fn edit_copy(
+    memory: &Memory,
+    file: MemoryFile,
+    run: impl FnOnce(&Path) -> Result<(), String>,
+) -> String {
+    let original = match memory.read(file) {
+        Ok(t) => t,
+        Err(e) => return format!("not opened: {e}"),
+    };
+    let copy = memory.dir().join(format!(".edit-{}", file.file_name()));
+    if let Err(e) =
+        std::fs::create_dir_all(memory.dir()).and_then(|()| std::fs::write(&copy, &original))
+    {
+        return format!("not opened: {e}");
+    }
+    if let Err(e) = run(&copy) {
+        return format!("{e}; your copy is at {}", copy.display());
+    }
+    let edited = match std::fs::read_to_string(&copy) {
+        Ok(t) => t,
+        Err(e) => return format!("could not read your copy {}: {e}", copy.display()),
+    };
+    let outcome = if edited == original {
+        Ok(None)
+    } else {
+        memory
+            .replace_if_unchanged(file, &original, &edited)
+            .map(Some)
+    };
+    match outcome {
+        Ok(None) => {
+            let _ = std::fs::remove_file(&copy);
+            format!("{} unchanged", file.file_name())
+        }
+        Ok(Some(true)) => {
+            let _ = std::fs::remove_file(&copy);
+            format!("saved {}", file.file_name())
+        }
+        Ok(Some(false)) => format!(
+            "{} changed while you edited; nothing replaced. Your version is at {}",
+            file.file_name(),
+            copy.display()
+        ),
+        Err(e) => format!("not saved: {e}; your version is at {}", copy.display()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,7 +445,7 @@ mod tests {
             "kitchen-i7",
             "cook",
             MemoryFile::Cook,
-            kitchn_core::Fact::new("tests need KR_HOME").unwrap_or_else(|e| unreachable!("{e}")),
+            &kitchn_core::Fact::new("tests need KR_HOME").unwrap_or_else(|e| unreachable!("{e}")),
             NOW,
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
@@ -516,6 +596,88 @@ mod tests {
     }
 
     #[test]
+    fn y_rejects_the_proposal_d_was_pressed_on_even_after_a_refresh() {
+        let (_tmp, mut t) = tab(4096);
+        let m = mem(&t);
+        m.propose(
+            "kitchen-i8",
+            "cook",
+            MemoryFile::All,
+            &kitchn_core::Fact::new("second").unwrap_or_else(|e| unreachable!("{e}")),
+            "2026-12-18T11:00:00Z",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        t.reload();
+        select(&mut t, MemorySel::Proposal);
+        t.key(KeyCode::Char('d'));
+        // The sous-chef accepts that first proposal meanwhile; a refresh
+        // moves the second one under the cursor.
+        let first =
+            kitchn_core::ProposalId::new("20261218-101500").unwrap_or_else(|e| unreachable!("{e}"));
+        m.accept(&first, None, "sous-chef", NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        t.reload();
+        let Action::Say(said) = t.key(KeyCode::Char('y')) else {
+            unreachable!("it says what happened")
+        };
+        assert!(said.starts_with("not rejected: "), "{said}");
+        assert_eq!(t.pending(), 1, "the second proposal is untouched");
+    }
+
+    #[test]
+    fn editing_replaces_the_file_only_if_nobody_changed_it() {
+        let (_tmp, mut t) = tab(4096);
+        let m = mem(&t);
+        let said = t.edit(MemoryFile::All, |copy| {
+            std::fs::write(copy, "- mine\n").map_err(|e| e.to_string())
+        });
+        assert_eq!(said, "saved all.md");
+        assert_eq!(m.read(MemoryFile::All).unwrap_or_default(), "- mine\n");
+        assert!(!m.dir().join(".edit-all.md").exists());
+        // The sous-chef writes while the editor is open.
+        let said = t.edit(MemoryFile::All, |copy| {
+            m.append(MemoryFile::All, "- accepted meanwhile")
+                .map_err(|e| e.to_string())?;
+            std::fs::write(copy, "- older buffer\n").map_err(|e| e.to_string())
+        });
+        assert!(
+            said.starts_with("all.md changed while you edited; nothing replaced."),
+            "{said}"
+        );
+        assert_eq!(
+            m.read(MemoryFile::All).unwrap_or_default(),
+            "- mine\n- accepted meanwhile\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(m.dir().join(".edit-all.md")).unwrap_or_default(),
+            "- older buffer\n"
+        );
+        let said = t.edit(MemoryFile::Cook, |_| {
+            Err("vi ended with exit status: 1".into())
+        });
+        assert!(
+            said.starts_with("vi ended with exit status: 1; your copy is at"),
+            "{said}"
+        );
+        assert_eq!(m.read(MemoryFile::Cook).unwrap_or_default(), "");
+    }
+
+    #[test]
+    fn a_read_only_tab_decides_nothing() {
+        let (_tmp, mut t) = tab(4096);
+        t.read_only = Some("read only: kitchen-i7 is a worker".into());
+        select(&mut t, MemorySel::Proposal);
+        for k in [KeyCode::Enter, KeyCode::Char('d'), KeyCode::Char('e')] {
+            assert_eq!(
+                t.key(k),
+                Action::Say("read only: kitchen-i7 is a worker".into())
+            );
+        }
+        assert_eq!(t.pending(), 1);
+        assert!(matches!(t.mode(), Mode::Memory { project: false, .. }));
+    }
+
+    #[test]
     fn d_on_a_file_heading_asks_nothing() {
         let (_tmp, mut t) = tab(4096);
         select(&mut t, MemorySel::File);
@@ -533,15 +695,9 @@ mod tests {
     fn e_opens_the_selected_rows_file() {
         let (_tmp, mut t) = tab(4096);
         select(&mut t, MemorySel::Proposal);
-        assert_eq!(
-            t.key(KeyCode::Char('e')),
-            Action::Edit(mem(&t).path(MemoryFile::Cook))
-        );
+        assert_eq!(t.key(KeyCode::Char('e')), Action::Edit(MemoryFile::Cook));
         select(&mut t, MemorySel::Entry);
-        assert_eq!(
-            t.key(KeyCode::Char('e')),
-            Action::Edit(mem(&t).path(MemoryFile::All))
-        );
+        assert_eq!(t.key(KeyCode::Char('e')), Action::Edit(MemoryFile::All));
     }
 
     #[test]

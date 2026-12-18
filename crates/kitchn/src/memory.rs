@@ -36,6 +36,16 @@ impl Caller {
         let Some(task) = kr_task.filter(|t| !t.is_empty()) else {
             return Ok(Self::Owner);
         };
+        let record = TaskId::new(task).ok().and_then(|id| home.load(&id).ok());
+        let privileged = crate::sous::of_task(home, task).is_some()
+            || task
+                .strip_suffix("-board")
+                .is_some_and(|p| crate::sous::Sous::new(home, p).meta().is_some());
+        if privileged && record.is_some() {
+            bail!(
+                "KR_TASK {task:?} names both a task and a project's sous-chef or board: refusing to guess who is asking"
+            );
+        }
         if crate::sous::of_task(home, task).is_some() {
             let project = task.strip_suffix("-sous").unwrap_or(task).to_owned();
             return Ok(Self::SousChef { project });
@@ -46,10 +56,7 @@ impl Caller {
         {
             return Ok(Self::Owner);
         }
-        let meta = TaskId::new(task)
-            .ok()
-            .and_then(|id| home.load(&id).ok())
-            .with_context(|| {
+        let meta = record.with_context(|| {
                 format!("KR_TASK {task:?} is no task kitchn knows: run this from the owner's terminal or a worker's tab")
             })?;
         Ok(Self::Worker(Box::new(meta)))
@@ -68,20 +75,24 @@ pub fn open(home: &Home, project: &str) -> Result<Memory> {
 /// The memory a brief for a worker in `root` (a checkout) includes: its
 /// project's `all.md`, then `file`.
 ///
-/// # Errors
-/// When a memory file exists but cannot be read.
-pub fn for_brief(home: &Home, root: &Path, file: MemoryFile) -> Result<String> {
+/// A memory that cannot be read becomes a note saying so.
+#[must_use]
+pub fn for_brief(home: &Home, root: &Path, file: MemoryFile) -> String {
     for_project_brief(home, &crate::workspace::project_of(home, root), file)
 }
 
 /// [`for_brief`] for a project named directly (the sous-chef's).
-///
-/// # Errors
-/// When a memory file exists but cannot be read.
-pub fn for_project_brief(home: &Home, project: &str, file: MemoryFile) -> Result<String> {
-    open(home, project)?
-        .for_brief(file)
-        .with_context(|| format!("reading {project}'s memory"))
+#[must_use]
+pub fn for_project_brief(home: &Home, project: &str, file: MemoryFile) -> String {
+    // A memory that cannot be read must not stop a launch halfway (a cook's
+    // branch and worktree already exist): the brief says so instead.
+    let read = open(home, project).and_then(|m| Ok(m.for_brief(file)?));
+    read.unwrap_or_else(|e| {
+        crate::util::say(&format!("kitchn: {project}'s memory could not be read: {e:#}"));
+        format!(
+            "(This project's memory could not be read: {e:#}. Work without it and say so in your report.)"
+        )
+    })
 }
 
 /// The project a folder belongs to: a workspace folder's name, else its
@@ -97,7 +108,18 @@ fn project_of_dir(home: &Home, dir: &Path) -> Result<String> {
     }
     let root = crate::repo::run("git", &["rev-parse", "--show-toplevel"], Some(&dir))
         .with_context(|| format!("not a git checkout or a workspace: {}", dir.display()))?;
-    Ok(crate::workspace::project_of(home, Path::new(root.trim())))
+    // A linked worktree (a cook's) belongs to the checkout that owns it.
+    let common = crate::repo::run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        Some(&dir),
+    )?;
+    let common = Path::new(common.trim());
+    let root = match common.parent() {
+        Some(main) if common.file_name().is_some_and(|n| n == ".git") => main.to_path_buf(),
+        Some(_) | None => std::path::PathBuf::from(root.trim()),
+    };
+    Ok(crate::workspace::project_of(home, &root))
 }
 
 /// The project a caller works on: the sous-chef's or worker's own, else the
@@ -137,7 +159,7 @@ pub fn remember_in(
                 meta.id.as_str(),
                 meta.role.as_str(),
                 file,
-                fact,
+                &fact,
                 now,
             )?));
         }
@@ -180,17 +202,43 @@ pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
                     kitchn_core::ActivityKind::Event,
                     &format!("proposed memory {}: {}", p.id, p.text.as_str()),
                 );
-                crate::sous::tell(&meta.root, &proposal_event(&p))
-                    .context("the proposal is saved, but the sous-chef did not get it")?;
             }
-            println!(
-                "proposed to the sous-chef as {} (for {}); carry on, it decides.",
-                p.id,
-                file.file_name()
-            );
+            if deliver(&home, &project, &proposal_event(&p))? {
+                println!(
+                    "proposed to the sous-chef as {} (for {}); carry on, it decides.",
+                    p.id,
+                    file.file_name()
+                );
+            } else {
+                println!(
+                    "saved as proposal {} (for {}), but {project}'s sous-chef is not running: it waits on the board's Memory tab until the sous-chef or the owner decides. Carry on.",
+                    p.id,
+                    file.file_name()
+                );
+            }
         }
     }
     Ok(())
+}
+
+/// Types `line` into `project`'s sous-chef when this house's record names
+/// a live pane for it; false (the proposal stays pending) when it is off,
+/// never started, or closed. Never opens a tab: a proposal is no reason to
+/// start a sous-chef, and the pane comes from this house's own record.
+fn deliver(home: &Home, project: &str, line: &str) -> Result<bool> {
+    let sous = crate::sous::Sous::new(home, project);
+    if sous.is_off() {
+        return Ok(false);
+    }
+    let Some(block) = sous.meta().and_then(|m| m.block) else {
+        return Ok(false);
+    };
+    let rex = kitchn_core::RexCli::from_env();
+    if !rex.pane_exists(&block)? {
+        return Ok(false);
+    }
+    rex.send_line(&block, line)?;
+    Ok(true)
 }
 
 /// Who may accept or reject: the sous-chef or the owner.
@@ -278,7 +326,8 @@ pub fn listing(memory: &Memory, only: Option<MemoryFile>, proposals: bool) -> Re
         .into_iter()
         .filter(|p| only.is_none_or(|o| o == p.role))
         .collect();
-    if proposals || !pending.is_empty() {
+    let damaged = memory.damaged_proposals();
+    if proposals || !pending.is_empty() || !damaged.is_empty() {
         out.push(format!("proposals ({})", pending.len()));
         out.extend(pending.iter().map(|p| {
             format!(
@@ -290,6 +339,11 @@ pub fn listing(memory: &Memory, only: Option<MemoryFile>, proposals: bool) -> Re
                 p.text.as_str()
             )
         }));
+        out.extend(
+            damaged
+                .iter()
+                .map(|d| format!("  damaged, not read: {}", d.display())),
+        );
     }
     Ok(out.join("\n"))
 }
@@ -371,6 +425,111 @@ mod tests {
             Caller::of(&home, Some("kitchen-i7")),
             Ok(Caller::Worker(m)) if m.role == Role::Inspector
         ));
+    }
+
+    #[test]
+    fn a_task_whose_id_looks_like_the_sous_chef_is_refused() {
+        let (_tmp, home, _) = setup();
+        sous(&home, "kitchen");
+        // A written cook order keyed "sous" or "board".
+        task(&home, "kitchen-sous", Role::Cook);
+        task(&home, "kitchen-board", Role::Cook);
+        for id in ["kitchen-sous", "kitchen-board"] {
+            let err = Caller::of(&home, Some(id)).err().map(|e| e.to_string());
+            assert!(
+                err.as_deref()
+                    .is_some_and(|e| e.contains("refusing to guess")),
+                "{id}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sous_chef_that_is_off_or_never_started_gets_nothing_typed() {
+        let (_tmp, home, _) = setup();
+        assert!(matches!(deliver(&home, "kitchen", "x"), Ok(false)));
+        sous(&home, "kitchen");
+        // A record without a pane.
+        assert!(matches!(deliver(&home, "kitchen", "x"), Ok(false)));
+        std::fs::write(home.root().join("sous/kitchen/off"), "")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(deliver(&home, "kitchen", "x"), Ok(false)));
+    }
+
+    #[test]
+    fn a_linked_worktree_belongs_to_its_checkouts_project() {
+        let (tmp, home, _) = setup();
+        let main = tmp.path().join("kitchen");
+        let wt = tmp.path().join("worktrees/add-thing");
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir_all(&main).unwrap_or_else(|e| unreachable!("{e}"));
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "x",
+                &wt.display().to_string(),
+            ],
+        );
+        assert_eq!(
+            project_of_dir(&home, &main).ok().as_deref(),
+            Some("kitchen")
+        );
+        assert_eq!(project_of_dir(&home, &wt).ok().as_deref(), Some("kitchen"));
+        assert!(project_of_dir(&home, &tmp.path().join("nowhere")).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_memory_is_said_in_the_brief_not_fatal() {
+        let (_tmp, home, memory) = setup();
+        std::fs::create_dir_all(memory.dir()).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(memory.path(MemoryFile::All), [0xff_u8, 0xfe])
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let text = for_project_brief(&home, "kitchen", MemoryFile::Cook);
+        assert!(
+            text.starts_with("(This project's memory could not be read: "),
+            "{text}"
+        );
+        let bad_name = for_project_brief(&home, ".hidden", MemoryFile::Cook);
+        assert!(bad_name.contains("is not a project name"), "{bad_name}");
+        std::fs::remove_file(memory.path(MemoryFile::All)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(for_project_brief(&home, "kitchen", MemoryFile::Cook), "");
+    }
+
+    #[test]
+    fn the_listing_names_a_damaged_proposal() {
+        let (_tmp, _home, memory) = setup();
+        let dir = memory.dir().join("proposals");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(dir.join("1.json"), "{half").unwrap_or_else(|e| unreachable!("{e}"));
+        let text = listing(&memory, None, true).unwrap_or_default();
+        assert!(
+            text.ends_with(&format!(
+                "proposals (0)\n  damaged, not read: {}",
+                dir.join("1.json").display()
+            )),
+            "{text}"
+        );
     }
 
     #[test]

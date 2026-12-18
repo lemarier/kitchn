@@ -298,7 +298,7 @@ fn render_brief(
     .trim()
     .to_owned();
     let memory =
-        crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Cook)?;
+        crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Cook);
     Ok(Briefs::new()?.render(
         "cook.md",
         &CookBrief {

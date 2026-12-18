@@ -178,7 +178,7 @@ pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
     let standards_dir = install_standards(home.root())?;
     let memory =
-        crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Commis)?;
+        crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Commis);
     let brief = Briefs::new()?.render(
         "research.md",
         &ResearchBrief {

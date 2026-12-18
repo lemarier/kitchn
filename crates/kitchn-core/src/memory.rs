@@ -9,7 +9,6 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -400,6 +399,25 @@ impl Memory {
         self.write(file, &kept)
     }
 
+    /// Replaces `file` with `new` if it still holds `original` (what an
+    /// editor started from); false, changing nothing, when it moved on.
+    ///
+    /// # Errors
+    /// When the file cannot be read or written.
+    pub fn replace_if_unchanged(
+        &self,
+        file: MemoryFile,
+        original: &str,
+        new: &str,
+    ) -> Result<bool> {
+        let _lock = self.lock()?;
+        if self.read(file)? != original {
+            return Ok(false);
+        }
+        self.write(file, new)?;
+        Ok(true)
+    }
+
     fn write(&self, file: MemoryFile, text: &str) -> Result<()> {
         fs::create_dir_all(&self.dir).map_err(|source| Error::Write {
             path: self.dir.clone(),
@@ -426,13 +444,15 @@ impl Memory {
         }
         let mut parts = Vec::new();
         for f in files {
-            let text = self.read(f)?;
-            let text = text.trim_end();
+            let raw = self.read(f)?;
+            let text = raw.trim_end();
             if text.is_empty() {
                 continue;
             }
-            let (kept, cut) = capped(text, self.cap);
-            let note = if cut {
+            // Over the cap as the board counts it: the file's own bytes.
+            let over = u64::try_from(raw.len()).unwrap_or(u64::MAX) > self.cap;
+            let (kept, _) = capped(text, self.cap);
+            let note = if over {
                 format!(
                     "\n\n(Cut: {} is over its {}-byte cap; the rest is left out until it is pruned.)",
                     f.file_name(),
@@ -459,7 +479,7 @@ impl Memory {
         task: &str,
         by_role: &str,
         role: MemoryFile,
-        text: Fact,
+        text: &Fact,
         now: &str,
     ) -> Result<Proposal> {
         let dir = self.proposals_dir();
@@ -480,32 +500,33 @@ impl Memory {
             } else {
                 format!("{stamp}-{n}")
             };
-            let id = ProposalId::new(&raw)?;
             let path = dir.join(format!("{raw}.json"));
-            let mut out = match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(source) => return Err(Error::Write { path, source }),
-            };
             let p = Proposal {
-                id,
+                id: ProposalId::new(&raw)?,
                 task: task.to_owned(),
                 by_role: by_role.to_owned(),
                 role,
-                text,
+                text: text.clone(),
                 at: now.to_owned(),
             };
             let json = serde_json::to_string_pretty(&p).map_err(|source| Error::Record {
                 path: path.clone(),
                 source,
             })?;
-            out.write_all(json.as_bytes())
-                .map_err(|source| Error::Write { path, source })?;
-            return Ok(p);
+            // Written whole aside, then linked into place: a reader never
+            // sees half a proposal, and a taken id is never overwritten.
+            let tmp = dir.join(format!(".{raw}.{}.tmp", std::process::id()));
+            fs::write(&tmp, json).map_err(|source| Error::Write {
+                path: tmp.clone(),
+                source,
+            })?;
+            let linked = fs::hard_link(&tmp, &path);
+            let _ = fs::remove_file(&tmp);
+            match linked {
+                Ok(()) => return Ok(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(source) => return Err(Error::Write { path, source }),
+            }
         }
         Err(Error::Invalid(format!(
             "too many proposals at {now}; try again"
@@ -532,6 +553,28 @@ impl Memory {
             .collect();
         all.sort_by(|a, b| (&a.at, a.id.as_str()).cmp(&(&b.at, b.id.as_str())));
         Ok(all)
+    }
+
+    /// Proposal files that cannot be read or parsed, to show rather than
+    /// hide.
+    #[must_use]
+    pub fn damaged_proposals(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(self.proposals_dir()) else {
+            return Vec::new();
+        };
+        let mut bad: Vec<PathBuf> = entries
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter(|p| {
+                fs::read_to_string(p)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Proposal>(&t).ok())
+                    .is_none()
+            })
+            .collect();
+        bad.sort();
+        bad
     }
 
     /// One proposal.
@@ -568,6 +611,19 @@ impl Memory {
         let p = self.proposal(id)?;
         let fact = edit.unwrap_or(p.text);
         let line = entry_line(&fact, &format!("{}; accepted by {by}", p.task), now);
+        // An accept that stopped after its append left the entry: finish it
+        // without a second copy.
+        let marker = format!("({}; accepted by ", p.task);
+        let suffix = format!("): {}", fact.as_str());
+        let done = self
+            .read(p.role)?
+            .lines()
+            .find(|l| l.starts_with("- ") && l.contains(&marker) && l.ends_with(&suffix))
+            .map(str::to_owned);
+        if let Some(existing) = done {
+            self.remove_proposal(id)?;
+            return Ok(existing);
+        }
         self.append_locked(p.role, &line)?;
         self.remove_proposal(id)?;
         Ok(line)
@@ -775,13 +831,13 @@ mod tests {
                 "kitchen-i7",
                 "cook",
                 MemoryFile::Cook,
-                fact("use just"),
+                &fact("use just"),
                 NOW,
             )
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(p.id.as_str(), "20261218-101500");
         let second = m
-            .propose("kitchen-i8", "inspector", MemoryFile::All, fact("x"), NOW)
+            .propose("kitchen-i8", "inspector", MemoryFile::All, &fact("x"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(second.id.as_str(), "20261218-101500-2");
         assert_eq!(
@@ -814,7 +870,7 @@ mod tests {
     fn accept_with_an_edit_keeps_the_edit() {
         let (_tmp, m) = mem(4096);
         let p = m
-            .propose("t", "cook", MemoryFile::All, fact("draft"), NOW)
+            .propose("t", "cook", MemoryFile::All, &fact("draft"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
         m.accept(&p.id, Some(fact("better")), "owner", NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -832,7 +888,7 @@ mod tests {
                 "t",
                 "cook",
                 MemoryFile::All,
-                fact("a fact too long to fit"),
+                &fact("a fact too long to fit"),
                 NOW,
             )
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -848,12 +904,93 @@ mod tests {
     fn reject_removes_it_and_an_unknown_id_is_an_error() {
         let (_tmp, m) = mem(4096);
         let p = m
-            .propose("t", "cook", MemoryFile::All, fact("no"), NOW)
+            .propose("t", "cook", MemoryFile::All, &fact("no"), NOW)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(m.reject(&p.id).ok(), Some(p.clone()));
         assert!(m.proposals().unwrap_or_default().is_empty());
         assert!(matches!(m.reject(&p.id), Err(Error::Invalid(_))));
         assert_eq!(m.read(MemoryFile::All).unwrap_or_default(), "");
+    }
+
+    #[test]
+    fn a_file_one_byte_over_the_cap_gets_the_note() {
+        let (_tmp, m) = mem(8);
+        fs::create_dir_all(m.dir()).unwrap_or_else(|e| unreachable!("{e}"));
+        // Eight bytes of text and its newline: nine bytes, over a cap of 8.
+        fs::write(m.path(MemoryFile::All), "- 345678\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let text = m.for_brief(MemoryFile::All).unwrap_or_default();
+        assert!(
+            text.starts_with("From all.md:\n\n- 345678\n\n(Cut: all.md"),
+            "{text}"
+        );
+        fs::write(m.path(MemoryFile::All), "- 34567\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            !m.for_brief(MemoryFile::All)
+                .unwrap_or_default()
+                .contains("Cut")
+        );
+    }
+
+    #[test]
+    fn an_accept_that_stopped_after_its_append_finishes_without_a_copy() {
+        let (_tmp, m) = mem(4096);
+        let p = m
+            .propose("t", "cook", MemoryFile::All, &fact("once"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // The append landed; removing the proposal did not.
+        m.append(MemoryFile::All, "- 2026-12-18 (t; accepted by owner): once")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let line = m
+            .accept(&p.id, None, "sous-chef", "2026-12-19T00:00:00Z")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(line, "- 2026-12-18 (t; accepted by owner): once");
+        assert_eq!(
+            m.read(MemoryFile::All).unwrap_or_default(),
+            "- 2026-12-18 (t; accepted by owner): once\n"
+        );
+        assert!(m.proposals().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn replace_if_unchanged_refuses_a_file_that_moved_on() {
+        let (_tmp, m) = mem(4096);
+        m.append(MemoryFile::Cook, "- a")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            m.replace_if_unchanged(MemoryFile::Cook, "- a\n", "- b\n"),
+            Ok(true)
+        ));
+        assert_eq!(m.read(MemoryFile::Cook).unwrap_or_default(), "- b\n");
+        assert!(matches!(
+            m.replace_if_unchanged(MemoryFile::Cook, "- a\n", "- c\n"),
+            Ok(false)
+        ));
+        assert_eq!(m.read(MemoryFile::Cook).unwrap_or_default(), "- b\n");
+        // A file that did not exist yet counts as empty.
+        assert!(matches!(
+            m.replace_if_unchanged(MemoryFile::Sous, "", "- s\n"),
+            Ok(true)
+        ));
+    }
+
+    #[test]
+    fn proposals_publish_whole_and_damaged_ones_are_named() {
+        let (_tmp, m) = mem(4096);
+        m.propose("t", "cook", MemoryFile::All, &fact("x"), NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let names: Vec<String> = fs::read_dir(m.dir().join("proposals"))
+            .map(|d| {
+                d.filter_map(std::result::Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(names, ["20261218-101500.json"], "no temporary file left");
+        assert!(m.damaged_proposals().is_empty());
+        let bad = m.dir().join("proposals/20261218-000000.json");
+        fs::write(&bad, "{half").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(m.damaged_proposals(), vec![bad]);
+        assert_eq!(m.proposals().unwrap_or_default().len(), 1);
     }
 
     #[test]

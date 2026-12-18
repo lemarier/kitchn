@@ -306,7 +306,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             threads: threads.trim().to_owned(),
             note: note.trim().to_owned(),
         },
-        &crate::memory::for_brief(&home, &meta.root, kitchn_core::MemoryFile::Cook)?,
+        &crate::memory::for_brief(&home, &meta.root, kitchn_core::MemoryFile::Cook),
     )?;
     let brief_path = tdir.join(format!("fix-round{round}.md"));
     fs::write(&brief_path, &brief).context("writing the fix brief")?;

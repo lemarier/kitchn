@@ -147,7 +147,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
                 .collect(),
             artifact,
         },
-        &crate::memory::for_brief(&home, &subject.root, kitchn_core::MemoryFile::Inspector)?,
+        &crate::memory::for_brief(&home, &subject.root, kitchn_core::MemoryFile::Inspector),
     )?;
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 

@@ -1597,9 +1597,8 @@ impl App {
             Action::None => {}
             Action::Quit => return true,
             Action::Say(said) => self.message = said,
-            Action::Edit(path) => {
-                self.message = edit_file(terminal, &path);
-                self.memory.reload();
+            Action::Edit(file) => {
+                self.message = self.memory.edit(file, |path| edit_file(terminal, path));
             }
         }
         false
@@ -1662,15 +1661,10 @@ fn send_answer(task: &str, n: u32, text: &str) -> String {
     }
 }
 
-/// Opens `path` in `$EDITOR` (else vi), handing it the terminal, and says
-/// how it went.
-fn edit_file(terminal: &mut DefaultTerminal, path: &Path) -> String {
+/// Opens `path` in `$EDITOR` (else vi), handing it the terminal; an error
+/// says why the editor did not finish.
+fn edit_file(terminal: &mut DefaultTerminal, path: &Path) -> std::result::Result<(), String> {
     use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
-    if let Some(dir) = path.parent()
-        && let Err(e) = fs::create_dir_all(dir)
-    {
-        return format!("not opened: {e}");
-    }
     let editor = std::env::var("EDITOR")
         .ok()
         .filter(|e| !e.trim().is_empty())
@@ -1683,9 +1677,9 @@ fn edit_file(terminal: &mut DefaultTerminal, path: &Path) -> String {
     *terminal = ratatui::init();
     let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     match status {
-        Ok(s) if s.success() => format!("edited {}", path.display()),
-        Ok(s) => format!("{program} ended with {s}"),
-        Err(e) => format!("could not run {program}: {e}"),
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{program} ended with {s}")),
+        Err(e) => Err(format!("could not run {program}: {e}")),
     }
 }
 
@@ -2091,7 +2085,7 @@ mod tests {
                 "eu-i3",
                 "cook",
                 kitchn_core::MemoryFile::Cook,
-                kitchn_core::Fact::new("ci is slow").unwrap_or_else(|e| unreachable!("{e}")),
+                &kitchn_core::Fact::new("ci is slow").unwrap_or_else(|e| unreachable!("{e}")),
                 "2026-12-18T10:00:00Z",
             )
             .unwrap_or_else(|e| unreachable!("{e}"));

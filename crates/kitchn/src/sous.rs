@@ -346,7 +346,7 @@ fn workspace_members(root: &Path, slug: &str) -> Vec<(String, crate::code_host::
 fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String> {
     let standards_dir = install_standards(home.root())?;
     let members = workspace_members(root, slug);
-    let memory = crate::memory::for_project_brief(home, &sous.name, kitchn_core::MemoryFile::Sous)?;
+    let memory = crate::memory::for_project_brief(home, &sous.name, kitchn_core::MemoryFile::Sous);
     Ok(Briefs::new()?.render(
         "sous.md",
         &SousBrief {

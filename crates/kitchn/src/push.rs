@@ -6,6 +6,17 @@ use std::process::Command;
 
 use kitchn_core::{Role, TaskMeta};
 
+/// Where a cook's branch stands with its remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream {
+    /// It has an upstream: its commits not there are unpushed.
+    Pushed,
+    /// The repository has a remote; the branch was never pushed.
+    NeverPushed,
+    /// The repository has no `origin` remote to push to.
+    NoRemote,
+}
+
 /// A cook's unpushed work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushPreview {
@@ -13,9 +24,11 @@ pub struct PushPreview {
     pub who: String,
     /// Its branch.
     pub branch: String,
-    /// What the commits are counted from: `origin/<branch>`, or the base
-    /// when the branch was never pushed.
+    /// What its changes are shown against: its upstream, or its base when
+    /// it has none.
     pub against: String,
+    /// Where the branch stands with its remote.
+    pub upstream: Upstream,
     /// Its pull request, if any.
     pub pr: Option<u64>,
     /// Unpushed commits, newest first: (short hash, subject).
@@ -107,35 +120,68 @@ pub fn subject<'a>(
         .find_map(|n| cooks().find(|m| m.issue == Some(n) || m.pr == Some(n)))
 }
 
-/// What pushing `cook`'s branch would send now.
+/// What pushing `cook`'s branch would send now: the commits on it that are
+/// neither on its upstream (when it has one) nor on its base. `None` when
+/// git cannot read the branch, or it has neither to count against.
 #[must_use]
 pub fn preview(cook: &TaskMeta, who: String) -> Option<PushPreview> {
     let worktree = cook.worktree.as_deref()?;
     let branch = cook.branch.clone()?;
-    let remote = format!("origin/{branch}");
-    let against = if git(
+    let resolves = |rev: &str| {
+        git(
+            worktree,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{rev}^{{commit}}"),
+            ],
+        )
+        .is_some()
+    };
+    let has_origin = git(worktree, &["remote", "get-url", "origin"]).is_some();
+    let tracked = git(
         worktree,
         &[
             "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/remotes/{remote}"),
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            &format!("{branch}@{{upstream}}"),
         ],
     )
-    .is_some()
-    {
-        remote
-    } else {
-        // Never pushed: everything since it left the default branch.
-        "origin/HEAD".to_owned()
+    .map(|u| u.trim().to_owned())
+    .filter(|u| !u.is_empty());
+    let pushed = tracked.or_else(|| {
+        let remote = format!("origin/{branch}");
+        (has_origin && resolves(&format!("refs/remotes/{remote}"))).then_some(remote)
+    });
+    // The task's base; an older record without one counts from the
+    // remote's default branch.
+    let base = cook
+        .extra_str("base")
+        .filter(|b| resolves(b))
+        .or_else(|| (has_origin && resolves("origin/HEAD")).then(|| "origin/HEAD".to_owned()));
+    let upstream = match (&pushed, has_origin) {
+        (Some(_), _) => Upstream::Pushed,
+        (None, true) => Upstream::NeverPushed,
+        (None, false) => Upstream::NoRemote,
     };
-    let range = format!("{against}..HEAD");
-    let commits = parse_log(&git(worktree, &["log", "--format=%h%x09%s", &range])?);
-    let files = parse_numstat(&git(worktree, &["diff", "--numstat", &range]).unwrap_or_default());
+    let against = pushed.clone().or_else(|| base.clone())?;
+    let mut log = vec!["log", "--format=%h%x09%s", "HEAD", "--not"];
+    log.extend(pushed.iter().chain(base.iter()).map(String::as_str));
+    let commits = parse_log(&git(worktree, &log)?);
+    let files = parse_numstat(
+        &git(
+            worktree,
+            &["diff", "--numstat", &format!("{against}...HEAD")],
+        )
+        .unwrap_or_default(),
+    );
     Some(PushPreview {
         who,
         branch,
         against,
+        upstream,
         pr: cook.pr,
         commits,
         files,
@@ -193,6 +239,127 @@ mod tests {
         m.issue = Some(issue);
         m.pr = pr;
         m
+    }
+
+    /// Runs git in `dir`, as a test author.
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn commit(dir: &Path, n: usize) {
+        for i in 0..n {
+            sh(
+                dir,
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &format!("fix: step {i}"),
+                ],
+            );
+        }
+    }
+
+    /// A repository with one commit on main, and a cook on `branch` in it
+    /// whose base is `base`.
+    fn repo_cook(dir: &Path, base: Option<&str>) -> TaskMeta {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| unreachable!("{e}"));
+        sh(dir, &["init", "-q"]);
+        commit(dir, 1);
+        let mut m = cook("r-i1", 1, None);
+        m.worktree = Some(dir.to_path_buf());
+        m.branch = Some("feat".into());
+        if let Some(b) = base {
+            m.extra.insert("base".into(), b.into());
+        }
+        m
+    }
+
+    fn counted(m: &TaskMeta) -> Option<(usize, Upstream)> {
+        preview(m, String::new()).map(|p| (p.commits.len(), p.upstream))
+    }
+
+    #[test]
+    fn without_origin_the_branch_counts_against_its_base_and_says_no_remote() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let m = repo_cook(tmp.path(), Some("main"));
+        sh(tmp.path(), &["switch", "-q", "-c", "feat"]);
+        commit(tmp.path(), 2);
+        assert_eq!(counted(&m), Some((2, Upstream::NoRemote)));
+        // No remote and no base: nothing to count against.
+        let mut bare = m.clone();
+        bare.extra.remove("base");
+        assert_eq!(counted(&bare), None);
+        let mut gone = m;
+        gone.worktree = Some(tmp.path().join("missing"));
+        assert_eq!(counted(&gone), None);
+    }
+
+    #[test]
+    fn a_never_pushed_branch_counts_only_its_own_commits_past_its_base() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (origin, work) = (tmp.path().join("origin.git"), tmp.path().join("w"));
+        let m = repo_cook(&work, Some("origin/stack"));
+        sh(
+            tmp.path(),
+            &["init", "-q", "--bare", &origin.display().to_string()],
+        );
+        sh(
+            &work,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        sh(&work, &["push", "-q", "origin", "main"]);
+        sh(&work, &["remote", "set-head", "origin", "main"]);
+        // The base branch has commits main does not; the cook none.
+        sh(&work, &["switch", "-q", "-c", "stack"]);
+        commit(&work, 5);
+        sh(&work, &["push", "-q", "origin", "stack"]);
+        sh(&work, &["switch", "-q", "-c", "feat"]);
+        assert_eq!(counted(&m), Some((0, Upstream::NeverPushed)));
+        commit(&work, 2);
+        assert_eq!(counted(&m), Some((2, Upstream::NeverPushed)));
+    }
+
+    #[test]
+    fn a_pushed_branch_counts_what_its_upstream_lacks() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (origin, work) = (tmp.path().join("origin.git"), tmp.path().join("w"));
+        let m = repo_cook(&work, Some("main"));
+        sh(
+            tmp.path(),
+            &["init", "-q", "--bare", &origin.display().to_string()],
+        );
+        sh(
+            &work,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        sh(&work, &["switch", "-q", "-c", "feat"]);
+        commit(&work, 2);
+        sh(&work, &["push", "-q", "-u", "origin", "feat"]);
+        assert_eq!(counted(&m), Some((0, Upstream::Pushed)));
+        commit(&work, 1);
+        let p = preview(&m, String::new()).unwrap_or_else(|| unreachable!());
+        assert_eq!((p.commits.len(), p.against.as_str()), (1, "origin/feat"));
     }
 
     #[test]

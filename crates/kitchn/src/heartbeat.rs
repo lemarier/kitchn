@@ -15,6 +15,7 @@ use kitchn_core::{
 };
 
 use crate::activity::note;
+use crate::push::Upstream;
 use crate::tidy::last_message;
 use crate::util::{now_utc, utc_from_unix};
 
@@ -260,16 +261,32 @@ fn idle_for(turn_at: &str, last_run_at: Option<&str>, now: &str) -> Option<i64> 
 }
 
 /// What the sous-chef is told about an idle cook.
-fn idle_message(meta: &TaskMeta, minutes: i64, said: &str, unpushed: Option<usize>) -> String {
+fn idle_message(
+    meta: &TaskMeta,
+    minutes: i64,
+    said: &str,
+    unpushed: Option<(usize, Upstream)>,
+) -> String {
     let label = crate::ask::label(meta);
     let id = &meta.id;
     let said =
         crate::board_detail::clip(&said.split_whitespace().collect::<Vec<_>>().join(" "), 400);
     let work = match (unpushed, meta.pr) {
-        (Some(0), Some(pr)) => format!("Everything is pushed to PR #{pr}."),
-        (Some(0), None) => "Nothing to push, and no pull request.".to_owned(),
-        (Some(n), Some(pr)) => format!("{n} commits not on PR #{pr} yet."),
-        (Some(n), None) => format!("{n} commits not pushed, no pull request."),
+        (Some((n, Upstream::NoRemote)), _) => {
+            format!("No remote: {n} commits of its own on its branch.")
+        }
+        (Some((0, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => {
+            format!("Everything is pushed to PR #{pr}.")
+        }
+        (Some((0, Upstream::Pushed | Upstream::NeverPushed)), None) => {
+            "Nothing to push, and no pull request.".to_owned()
+        }
+        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => {
+            format!("{n} commits not on PR #{pr} yet.")
+        }
+        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), None) => {
+            format!("{n} commits not pushed, no pull request.")
+        }
         (None, _) => "Its branch could not be read.".to_owned(),
     };
     format!(
@@ -303,7 +320,8 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
         else {
             continue;
         };
-        let unpushed = crate::push::preview(meta, String::new()).map(|p| p.commits.len());
+        let unpushed =
+            crate::push::preview(meta, String::new()).map(|p| (p.commits.len(), p.upstream));
         let text = idle_message(meta, minutes, &turn.message, unpushed);
         if !confirm {
             println!("would tell the sous-chef: {text}");
@@ -414,14 +432,25 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         m.issue = Some(105);
         m.pr = Some(113);
-        let text = idle_message(&m, 7, "Should I push\n the fix?", Some(0));
+        let text = idle_message(
+            &m,
+            7,
+            "Should I push\n the fix?",
+            Some((0, Upstream::Pushed)),
+        );
         assert!(
             text.contains("cook #105 (eu-i105) has been idle 7 min"),
             "{text}"
         );
         assert!(text.contains("\"Should I push the fix?\""));
         assert!(text.contains("Everything is pushed to PR #113."));
-        assert!(idle_message(&m, 7, "", Some(2)).contains("2 commits not on PR #113 yet."));
+        assert!(
+            idle_message(&m, 7, "", Some((2, Upstream::Pushed)))
+                .contains("2 commits not on PR #113 yet.")
+        );
+        let none = idle_message(&m, 7, "", Some((3, Upstream::NoRemote)));
+        assert!(none.contains("No remote: 3 commits of its own"), "{none}");
+        assert!(!none.contains("could not be read"));
         assert!(idle_message(&m, 7, "", None).contains("could not be read"));
     }
 

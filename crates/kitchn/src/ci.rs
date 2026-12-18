@@ -401,7 +401,7 @@ pub fn failure_message(
     )
 }
 
-fn local_head(worktree: &Path) -> Option<String> {
+pub(crate) fn local_head(worktree: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(worktree)

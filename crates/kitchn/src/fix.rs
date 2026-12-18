@@ -189,7 +189,8 @@ fn gather(
     Ok((sources, threads, note))
 }
 
-/// A fix round: its number, and whether it is past the limit (`--again`).
+/// A fix round: its number, whether it is past the limit (`--again`), and
+/// its agent.
 #[derive(Debug, Clone, Copy)]
 struct Round {
     n: u32,
@@ -197,8 +198,20 @@ struct Round {
     agent: Agent,
 }
 
-/// What a `kitchn fix` read of the cook it relaunches: another round or
-/// pane saved since means another `kitchn fix` got there first.
+/// The claim id of a round that is starting: set under the house lock
+/// before anything else, cleared once its pane is recorded.
+const FIX_CLAIM: &str = "fix_claim";
+/// When the starting round was claimed.
+const FIX_CLAIMED_AT: &str = "fix_claimed_at";
+/// The round before the claimed one, restored when nothing started.
+const FIX_CLAIM_FROM: &str = "fix_claim_from";
+/// Why a claimed round was marked failed.
+const FIX_START_FAILED: &str = "fix_start_failed";
+/// Minutes a claimed round may go without a pane before it is marked failed.
+const CLAIM_MINUTES: i64 = 10;
+
+/// What a `kitchn fix` read of the cook: another round or pane saved since
+/// means another `kitchn fix` got there first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
     round: Option<String>,
@@ -214,38 +227,147 @@ impl Seen {
     }
 }
 
-/// Takes the house lock and runs `start` under it, only while the cook is
-/// open and its round and pane are still those `seen`: one writer per
-/// branch, however many `kitchn fix` run at once.
-fn under_claim<T>(
-    home: &Home,
-    id: &TaskId,
-    seen: &Seen,
-    start: impl FnOnce(&HouseLock) -> Result<T>,
-) -> Result<T> {
+/// A round this call claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "a claim is released or completed, never dropped"]
+struct Claim {
+    id: String,
+    round: u32,
+}
+
+impl Claim {
+    fn fresh(round: u32) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self {
+            id: format!("{}-{nanos}", std::process::id()),
+            round,
+        }
+    }
+
+    fn holds(&self, meta: &TaskMeta) -> bool {
+        meta.extra_str(FIX_CLAIM).as_deref() == Some(self.id.as_str())
+    }
+}
+
+/// Claims round `claim.round` under the house lock, before anything else
+/// is read, moved or opened: only while the record still shows the round
+/// and pane `seen`, settled. Everyone else is refused; a claim past
+/// [`CLAIM_MINUTES`] without a pane is marked failed (with its cause) and
+/// refused too, never taken over.
+fn take_claim(home: &Home, id: &TaskId, seen: &Seen, claim: &Claim, now: &str) -> Result<()> {
     let lock = home.lock()?;
-    let now = home.load(id)?;
-    if !now.is_open() {
+    let current = home.load(id)?;
+    if !current.is_open() {
         bail!("{id} was released");
     }
-    let current = Seen::of(&now);
-    let round = current.round.as_deref().unwrap_or("0");
-    if current.round != seen.round {
+    let round = current.extra_str("fix_round").unwrap_or_else(|| "0".into());
+    if current.extra_str(FIX_CLAIM).is_some() {
+        let at = current.extra_str(FIX_CLAIMED_AT).unwrap_or_default();
+        let stale =
+            crate::board_questions::minutes_between(&at, now).is_none_or(|m| m >= CLAIM_MINUTES);
+        if !stale {
+            bail!("kitchn fix {id} is already running (round {round})");
+        }
+        let cause = format!(
+            "round {round} was claimed at {at} and recorded no pane within {CLAIM_MINUTES} min"
+        );
+        let (failed, ()) = home.update_held(&lock, id, |m| {
+            for key in [FIX_CLAIM, FIX_CLAIMED_AT, FIX_CLAIM_FROM] {
+                m.extra.remove(key);
+            }
+            m.extra
+                .insert(FIX_START_FAILED.into(), cause.clone().into());
+        })?;
+        crate::activity::note(
+            home,
+            &failed,
+            kitchn_core::ActivityKind::Guard,
+            &format!("fix start failed: {cause}"),
+        );
+        bail!("{id}: {cause}; marked failed. Look for its pane before another kitchn fix");
+    }
+    let now_seen = Seen::of(&current);
+    if now_seen.round != seen.round {
         bail!("kitchn fix {id} is already running (round {round})");
     }
-    if current.block != seen.block {
+    if now_seen.block != seen.block {
         bail!("{id} got another pane meanwhile (round {round}): look at it before fixing");
     }
-    start(&lock)
+    home.update_held(&lock, id, |m| {
+        m.extra
+            .insert("fix_round".into(), claim.round.to_string().into());
+        m.extra.insert(FIX_CLAIM.into(), claim.id.clone().into());
+        m.extra.insert(FIX_CLAIMED_AT.into(), now.into());
+        match &seen.round {
+            Some(r) => m.extra.insert(FIX_CLAIM_FROM.into(), r.clone().into()),
+            None => m.extra.remove(FIX_CLAIM_FROM),
+        };
+    })?;
+    Ok(())
+}
+
+/// Gives a claim back when nothing started: the round before is restored.
+/// A claim no longer this call's is left alone.
+fn release_held(home: &Home, lock: &HouseLock, id: &TaskId, claim: &Claim) -> Result<()> {
+    home.update_held(lock, id, |m| {
+        if !claim.holds(m) {
+            return;
+        }
+        match m.extra.remove(FIX_CLAIM_FROM) {
+            Some(from) => m.extra.insert("fix_round".into(), from),
+            None => m.extra.remove("fix_round"),
+        };
+        m.extra.remove(FIX_CLAIM);
+        m.extra.remove(FIX_CLAIMED_AT);
+    })?;
+    Ok(())
+}
+
+/// [`release_held`], taking the house lock.
+fn release(home: &Home, id: &TaskId, claim: &Claim) -> Result<()> {
+    let lock = home.lock()?;
+    release_held(home, &lock, id, claim)
+}
+
+/// The commit a report names on its `Head:` line.
+fn report_head(report: &str) -> Option<&str> {
+    report
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Head:"))
+        .and_then(|h| h.split_whitespace().next())
+}
+
+/// Keeps round `from`'s report as `report-round<from>.md`, only while it is
+/// still that round's: one naming another head than `head` is refused.
+fn keep_report(tdir: &Path, from: u32, head: Option<&str>) -> Result<std::path::PathBuf> {
+    let report = tdir.join("report.md");
+    let kept = tdir.join(format!("report-round{from}.md"));
+    let text = fs::read_to_string(&report).unwrap_or_default();
+    if text.trim().is_empty() {
+        return Ok(kept);
+    }
+    if let (Some(named), Some(head)) = (report_head(&text), head)
+        && named != head
+    {
+        bail!(
+            "its report names {named}, not round {from}'s head {head}: kept in place, look at it first"
+        );
+    }
+    fs::rename(&report, &kept).context("keeping the previous report")?;
+    Ok(kept)
 }
 
 /// Closes the cook's last pane and opens the fixing agent in a new tab,
-/// only while the cook's round and pane are still those `seen`.
+/// under the house lock and only while `claim` is still this call's. A
+/// launch that failed for sure gives the claim back; one Rex did not
+/// confirm keeps it (its pane may run).
 fn relaunch(
     home: &Home,
     rex: &RexCli,
     meta: &TaskMeta,
-    seen: &Seen,
+    claim: &Claim,
     wt: &Path,
     Round {
         n: round,
@@ -259,19 +381,29 @@ fn relaunch(
     // The station's model fits only the station's agent.
     let model = station_model.filter(|_| station_agent.is_none_or(|a| a == agent));
     // The house lock from closing the old tab to saving the new one, so a
-    // dishwash never judges the old pane while the new agent starts, and a
-    // second `kitchn fix` of the same round finds this one's pane.
-    under_claim(home, &meta.id, seen, |lock| {
+    // dishwash never judges the old pane while the new agent starts.
+    let lock = home.lock()?;
+    let current = home.load(&meta.id)?;
+    if !claim.holds(&current) {
+        bail!(
+            "round {round} of {} is no longer this call's: it was marked failed",
+            meta.id
+        );
+    }
+    let opened = (|| {
+        if !current.is_open() {
+            bail!("{} was released", meta.id);
+        }
         if !wt.is_dir() {
             bail!("its worktree is gone: {}", wt.display());
         }
         // Retire the previous agent's tab: its turn is over and one writer is allowed.
-        if let Some(b) = &meta.block {
+        if let Some(b) = &current.block {
             rex.close_block(b)?;
         }
         let name = crate::workspace::project_of_root(&meta.root);
         let issue = meta.issue.unwrap_or_default();
-        let pane = Interactive {
+        Interactive {
             title: format!("fix #{issue} (round {round})"),
             cwd: wt,
             task_id: meta.id.as_str(),
@@ -280,27 +412,40 @@ fn relaunch(
             prompt: brief,
             place: repo_place(rex, &name)?,
         }
-        .open(rex, home)?;
-        // The watcher's settled state was the last round's.
-        let _ = fs::remove_file(home.task_dir(&meta.id).join(crate::status::OBSERVED));
-        // Only the round's fields, over the record as it is now.
-        let (meta, ()) = home.update_held(lock, &meta.id, |meta| {
-            meta.window = Some(pane.window);
-            meta.block = Some(pane.block.clone());
-            meta.agent = agent;
+        .open(rex, home)
+    })();
+    let pane = match opened {
+        Ok(pane) => pane,
+        Err(e) if crate::launch::open_unconfirmed(&e) => {
+            return Err(crate::launch::left_starting(&e, &meta.id));
+        }
+        Err(e) => {
+            release_held(home, &lock, &meta.id, claim)?;
+            return Err(e);
+        }
+    };
+    // The watcher's settled state was the last round's.
+    let _ = fs::remove_file(home.task_dir(&meta.id).join(crate::status::OBSERVED));
+    // Only the round's fields, over the record as it is now.
+    let (meta, ()) = home.update_held(&lock, &meta.id, |meta| {
+        meta.window = Some(pane.window);
+        meta.block = Some(pane.block.clone());
+        meta.agent = agent;
+        meta.extra
+            .insert("fix_round".into(), round.to_string().into());
+        for key in [FIX_CLAIM, FIX_CLAIMED_AT, FIX_CLAIM_FROM, FIX_START_FAILED] {
+            meta.extra.remove(key);
+        }
+        meta.extra.remove("closed_at");
+        meta.extra.insert(ROUND_STARTED_AT.into(), now_utc().into());
+        if again {
             meta.extra
-                .insert("fix_round".into(), round.to_string().into());
-            meta.extra.remove("closed_at");
-            meta.extra.insert(ROUND_STARTED_AT.into(), now_utc().into());
-            if again {
-                meta.extra
-                    .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
-            }
-            // A new round is not done until it says so again.
-            meta.done = None;
-        })?;
-        Ok(meta)
-    })
+                .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
+        }
+        // A new round is not done until it says so again.
+        meta.done = None;
+    })?;
+    Ok(meta)
 }
 
 /// The findings each source task saved.
@@ -328,58 +473,36 @@ fn sources_said(reviews: usize, threads: &str, note: &str) -> String {
     what
 }
 
-/// `kitchn fix`.
-pub fn run_fix(args: &FixArgs) -> Result<()> {
-    let home = Home::from_env()?;
-    let rex = RexCli::from_env();
-    let id = TaskId::new(&args.id)?;
-    let meta = home.load(&id)?;
-    // The round and pane this call starts from: the relaunch proceeds only
-    // while they are still the cook's.
-    let seen = Seen::of(&meta);
-    crate::account::use_root(&home, &meta.root)?;
-    if meta.role != Role::Cook {
-        bail!("{id} is not a cook");
-    }
-    if meta.released_at.is_some() {
-        bail!("{id} was released");
-    }
-    let wt = meta
-        .worktree
-        .clone()
-        .filter(|w| w.is_dir())
-        .with_context(|| format!("{id}: its worktree is gone"))?;
+/// What a claimed round starts with.
+struct Prepared {
+    /// The cook, its last round collected.
+    meta: TaskMeta,
+    brief: String,
+    brief_path: std::path::PathBuf,
+    /// What the round works from, for the feed.
+    what: String,
+}
+
+/// For a claimed round: its findings, the previous round's report kept,
+/// and its brief, written.
+fn prepare(
+    home: &Home,
+    args: &FixArgs,
+    meta: &TaskMeta,
+    wt: &Path,
+    round: u32,
+    head: Option<&str>,
+) -> Result<Prepared> {
+    let id = &meta.id;
     let branch = meta.branch.clone().context("the cook has no branch")?;
-    let state = state_of(&home, &meta, &rex)?;
-    if !matches!(state, TaskState::Done | TaskState::Failed) {
-        bail!("{id} is {state}: one writer per branch, so let it finish first");
-    }
-    let round = meta
-        .extra_str("fix_round")
-        .and_then(|r| r.parse::<u32>().ok())
-        .unwrap_or(0)
-        .saturating_add(1);
-    if round > MAX_ROUNDS && !args.again {
-        bail!(
-            "{id} already had {MAX_ROUNDS} fix rounds; question the premise with the owner before another (--again)"
-        );
-    }
-    let agent = args.agent.unwrap_or(meta.agent);
-
-    let pr = open_pr(&home, &meta, &branch);
-    let (sources, threads, note) = gather(&home, args, &meta, &id, &branch, pr)?;
-
+    let pr = open_pr(home, meta, &branch);
+    let (sources, threads, note) = gather(home, args, meta, id, &branch, pr)?;
     // Keep the previous report; the new agent writes a fresh one.
-    let meta = collect(&home, &meta)?;
-    let tdir = home.task_dir(&id);
-    let report = tdir.join("report.md");
-    let previous_path = tdir.join(format!("report-round{}.md", round - 1));
-    if fs::metadata(&report).is_ok_and(|m| m.len() > 0) {
-        fs::rename(&report, &previous_path).context("keeping the previous report")?;
-    }
+    let meta = collect(home, meta)?;
+    let tdir = home.task_dir(id);
+    let previous_path = keep_report(&tdir, round - 1, head)?;
     let _ = fs::remove_file(wt.join(COOK_REPORT));
-
-    let findings = findings_of(&home, &sources);
+    let findings = findings_of(home, &sources);
     let brief = Briefs::new()?.render(
         "fix.md",
         &FixBrief {
@@ -401,32 +524,98 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             note: note.trim().to_owned(),
             inspect_by_hand: args.again || inspects_by_hand(&meta),
         },
-        &crate::memory::for_brief(&home, &meta.root, kitchn_core::MemoryFile::Cook),
+        &crate::memory::for_brief(home, &meta.root, kitchn_core::MemoryFile::Cook),
     )?;
+    // The brief first: a brief that cannot be written starts nothing.
     let brief_path = tdir.join(format!("fix-round{round}.md"));
+    fs::write(&brief_path, &brief).context("writing the fix brief")?;
+    let what = sources_said(findings.len(), &threads, &note);
+    Ok(Prepared {
+        meta,
+        brief,
+        brief_path,
+        what,
+    })
+}
+
+/// `kitchn fix`.
+pub fn run_fix(args: &FixArgs) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let id = TaskId::new(&args.id)?;
+    let meta = home.load(&id)?;
+    // The round and pane this call starts from: it claims the next round
+    // only while they are still the cook's.
+    let seen = Seen::of(&meta);
+    crate::account::use_root(&home, &meta.root)?;
+    if meta.role != Role::Cook {
+        bail!("{id} is not a cook");
+    }
+    if meta.released_at.is_some() {
+        bail!("{id} was released");
+    }
+    let wt = meta
+        .worktree
+        .clone()
+        .filter(|w| w.is_dir())
+        .with_context(|| format!("{id}: its worktree is gone"))?;
+    if meta.branch.is_none() {
+        bail!("the cook has no branch");
+    }
+    let state = state_of(&home, &meta, &rex)?;
+    if !matches!(state, TaskState::Done | TaskState::Failed) {
+        bail!("{id} is {state}: one writer per branch, so let it finish first");
+    }
+    let round = meta
+        .extra_str("fix_round")
+        .and_then(|r| r.parse::<u32>().ok())
+        .unwrap_or(0)
+        .saturating_add(1);
+    if round > MAX_ROUNDS && !args.again {
+        bail!(
+            "{id} already had {MAX_ROUNDS} fix rounds; question the premise with the owner before another (--again)"
+        );
+    }
+    let agent = args.agent.unwrap_or(meta.agent);
+
+    // Claimed first: findings, reports and panes are the claimer's alone.
+    let claim = Claim::fresh(round);
+    let head = crate::ci::local_head(&wt);
+    take_claim(&home, &id, &seen, &claim, &now_utc())?;
+    let prepared = prepare(&home, args, &meta, &wt, round, head.as_deref());
+    let Prepared {
+        meta,
+        brief,
+        brief_path,
+        what,
+    } = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            if let Err(r) = release(&home, &id, &claim) {
+                eprintln!("kitchn fix: {id}: round {round} stays claimed: {r:#}");
+            }
+            return Err(e);
+        }
+    };
 
     let meta = relaunch(
         &home,
         &rex,
         &meta,
-        &seen,
+        &claim,
         &wt,
         Round {
             n: round,
             again: args.again,
             agent,
         },
-        brief.clone(),
+        brief,
     )?;
-    // Written once the round is this call's: a refused one leaves the
-    // winner's brief alone.
-    fs::write(&brief_path, &brief).context("writing the fix brief")?;
     let issue = meta.issue.unwrap_or_default();
     spawn_detached(
         Path::new(&kitchn_exe()),
         &["next", "-C", &meta.root.display().to_string(), "--json"],
     );
-    let what = sources_said(findings.len(), &threads, &note);
     crate::activity::note(
         &home,
         &meta,
@@ -464,60 +653,122 @@ mod tests {
         m
     }
 
-    /// Opens a round as the relaunch does: a new pane, saved under the lock.
-    fn open_round(home: &Home, lock: &HouseLock, id: &TaskId, pane: usize) -> Result<TaskMeta> {
-        let (m, ()) = home.update_held(lock, id, |m| {
-            m.block = BlockId::new(&format!("block:{pane}")).ok();
-            m.extra.insert("fix_round".into(), "1".into());
-        })?;
-        Ok(m)
+    const NOW: &str = "2026-12-18T10:00:00Z";
+
+    fn refusal(r: Result<()>) -> String {
+        r.err().map(|e| e.to_string()).unwrap_or_default()
     }
 
     #[test]
-    fn two_fixes_of_one_round_start_one_writer() {
+    fn two_fixes_of_one_round_claim_it_once() {
         let tmp = ok(tempfile::tempdir());
         let home = Home::new(tmp.path());
         let cook = finished_cook(&home, None);
         let seen = Seen::of(&cook);
-        let panes = AtomicUsize::new(0);
+        let won = AtomicUsize::new(0);
         let errors = Mutex::new(Vec::new());
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
                     start.wait();
-                    let done = under_claim(&home, &cook.id, &seen, |lock| {
-                        // Slow, like Rex opening a tab.
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        let pane = panes.fetch_add(1, Ordering::SeqCst) + 2;
-                        open_round(&home, lock, &cook.id, pane)
-                    });
-                    if let Err(e) = done {
-                        errors
+                    match take_claim(&home, &cook.id, &seen, &Claim::fresh(1), NOW) {
+                        Ok(()) => {
+                            won.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => errors
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(e.to_string());
+                            .push(e.to_string()),
                     }
                 });
             }
         });
-        assert_eq!(panes.load(Ordering::SeqCst), 1, "one pane opened");
+        assert_eq!(won.load(Ordering::SeqCst), 1, "one claim");
         let errors = errors
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(errors, ["kitchn fix shop-i7 is already running (round 1)"]);
         let back = ok(home.load(&cook.id));
-        assert_eq!(back.block.as_ref().map(BlockId::as_str), Some("block:2"));
         assert_eq!(back.extra_str("fix_round").as_deref(), Some("1"));
+        assert!(back.extra_str(FIX_CLAIM).is_some());
+        assert_eq!(back.extra_str(FIX_CLAIMED_AT).as_deref(), Some(NOW));
+        // The pane is the claimer's to change.
+        assert_eq!(back.block.as_ref().map(BlockId::as_str), Some("block:1"));
     }
 
     #[test]
-    fn a_fix_proceeds_when_nothing_changed_since_its_read() {
+    fn a_claim_given_back_restores_the_round_before() {
         let tmp = ok(tempfile::tempdir());
         let home = Home::new(tmp.path());
         let cook = finished_cook(&home, Some("1"));
-        let out = ok(under_claim(&home, &cook.id, &Seen::of(&cook), |_| Ok(7)));
-        assert_eq!(out, 7);
+        let claim = Claim::fresh(2);
+        ok(take_claim(&home, &cook.id, &Seen::of(&cook), &claim, NOW));
+        // Someone else's claim id gives nothing back.
+        ok(release(&home, &cook.id, &Claim::fresh(2)));
+        assert_eq!(
+            ok(home.load(&cook.id)).extra_str("fix_round").as_deref(),
+            Some("2")
+        );
+        ok(release(&home, &cook.id, &claim));
+        let back = ok(home.load(&cook.id));
+        assert_eq!(back.extra_str("fix_round").as_deref(), Some("1"));
+        assert_eq!(back.extra_str(FIX_CLAIM), None);
+        assert_eq!(back.extra_str(FIX_CLAIM_FROM), None);
+        // A first round given back has no round at all.
+        let first = finished_cook(&home, None);
+        let claim = Claim::fresh(1);
+        ok(take_claim(&home, &first.id, &Seen::of(&first), &claim, NOW));
+        ok(release(&home, &first.id, &claim));
+        assert_eq!(ok(home.load(&first.id)).extra_str("fix_round"), None);
+        // And it can be claimed again.
+        ok(take_claim(&home, &first.id, &Seen::of(&first), &claim, NOW));
+    }
+
+    #[test]
+    fn a_starting_round_is_refused_then_marked_failed_after_ten_minutes() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let cook = finished_cook(&home, None);
+        ok(take_claim(
+            &home,
+            &cook.id,
+            &Seen::of(&cook),
+            &Claim::fresh(1),
+            NOW,
+        ));
+        let starting = ok(home.load(&cook.id));
+        let seen = Seen::of(&starting);
+
+        let soon = "2026-12-18T10:09:00Z";
+        assert_eq!(
+            refusal(take_claim(&home, &cook.id, &seen, &Claim::fresh(2), soon)),
+            "kitchn fix shop-i7 is already running (round 1)"
+        );
+        let late = "2026-12-18T10:10:00Z";
+        let said = refusal(take_claim(&home, &cook.id, &seen, &Claim::fresh(2), late));
+        assert!(said.contains("marked failed"), "{said}");
+        let back = ok(home.load(&cook.id));
+        assert_eq!(
+            back.extra_str(FIX_START_FAILED).as_deref(),
+            Some("round 1 was claimed at 2026-12-18T10:00:00Z and recorded no pane within 10 min")
+        );
+        assert_eq!(back.extra_str(FIX_CLAIM), None);
+        assert_eq!(back.extra_str("fix_round").as_deref(), Some("1"));
+        let feed = kitchn_core::recent_activity(&home, &cook.id, 5);
+        assert!(
+            feed.iter()
+                .any(|a| a.text.starts_with("fix start failed: round 1")),
+            "{feed:?}"
+        );
+        // Marked failed, it is not taken over: the next call claims round 2.
+        ok(take_claim(
+            &home,
+            &cook.id,
+            &Seen::of(&back),
+            &Claim::fresh(2),
+            late,
+        ));
     }
 
     #[test]
@@ -526,37 +777,71 @@ mod tests {
         let home = Home::new(tmp.path());
         let cook = finished_cook(&home, Some("1"));
         let seen = Seen::of(&cook);
-        let never = |_: &HouseLock| -> Result<()> { unreachable!("started") };
+        let claim = Claim::fresh(2);
 
         // Another pane at the same round: reopened meanwhile.
         ok(home.update(&cook.id, |m| m.block = BlockId::new("block:9").ok()));
-        let e = under_claim(&home, &cook.id, &seen, never)
-            .err()
-            .map(|e| e.to_string());
         assert_eq!(
-            e.as_deref(),
-            Some("shop-i7 got another pane meanwhile (round 1): look at it before fixing")
+            refusal(take_claim(&home, &cook.id, &seen, &claim, NOW)),
+            "shop-i7 got another pane meanwhile (round 1): look at it before fixing"
         );
 
         ok(home.update(&cook.id, |m| {
             m.block = BlockId::new("block:1").ok();
             m.extra.insert("fix_round".into(), "2".into());
         }));
-        let e = under_claim(&home, &cook.id, &seen, never)
-            .err()
-            .map(|e| e.to_string());
         assert_eq!(
-            e.as_deref(),
-            Some("kitchn fix shop-i7 is already running (round 2)")
+            refusal(take_claim(&home, &cook.id, &seen, &claim, NOW)),
+            "kitchn fix shop-i7 is already running (round 2)"
         );
 
         ok(home.update(&cook.id, |m| {
             m.released_at = Some("2026-12-18T00:00:00Z".into());
         }));
-        let e = under_claim(&home, &cook.id, &Seen::of(&cook), never)
+        assert_eq!(
+            refusal(take_claim(&home, &cook.id, &Seen::of(&cook), &claim, NOW)),
+            "shop-i7 was released"
+        );
+    }
+
+    #[test]
+    fn the_previous_report_is_kept_only_while_it_names_that_rounds_head() {
+        let tmp = ok(tempfile::tempdir());
+        let report = tmp.path().join("report.md");
+        ok(fs::write(&report, "Outcome: done\nHead: abc123\n"));
+        let kept = ok(keep_report(tmp.path(), 1, Some("abc123")));
+        assert_eq!(kept, tmp.path().join("report-round1.md"));
+        assert!(kept.exists() && !report.exists());
+
+        ok(fs::write(&report, "Outcome: done\nHead: def456\n"));
+        let said = keep_report(tmp.path(), 1, Some("abc123"))
             .err()
-            .map(|e| e.to_string());
-        assert_eq!(e.as_deref(), Some("shop-i7 was released"));
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            said.contains("names def456, not round 1's head abc123"),
+            "{said}"
+        );
+        assert!(report.exists(), "left in place");
+        assert_eq!(
+            ok(fs::read_to_string(&kept)),
+            "Outcome: done\nHead: abc123\n"
+        );
+
+        // No head to compare (an older report), or no report: kept as is.
+        ok(fs::write(&report, "Outcome: done\n"));
+        ok(keep_report(tmp.path(), 2, Some("abc123")));
+        assert!(tmp.path().join("report-round2.md").exists());
+        ok(keep_report(tmp.path(), 3, None));
+        assert!(!tmp.path().join("report-round3.md").exists());
+    }
+
+    #[test]
+    fn a_reports_head_is_its_head_line() {
+        assert_eq!(report_head("Outcome: done\nHead: abc def\n"), Some("abc"));
+        assert_eq!(report_head("  Head:  abc\n"), Some("abc"));
+        assert_eq!(report_head("Outcome: done\n"), None);
+        assert_eq!(report_head("Head:\n"), None);
     }
 
     fn thread(resolved: bool, line: Option<u64>) -> Thread {

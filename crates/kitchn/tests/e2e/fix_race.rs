@@ -125,6 +125,7 @@ fn two_fixes_at_once_start_one_writer() {
     assert!(k.pane(&block).is_none(), "the cook's pane was retired");
     let task = k.task(&id);
     assert_eq!(task["fix_round"], "1");
+    assert!(task["fix_claim"].is_null(), "the claim ends with the pane");
     assert_eq!(
         task["block"].as_str(),
         fix_panes.first().map(|p| p.block.as_str())

@@ -29,14 +29,10 @@ const SEVEN_DAYS: u32 = 10_080;
 const STALE_SECS: u64 = 15 * 60;
 /// An unchanged reading is saved again only after this, to keep its age true.
 const RESAVE_SECS: u64 = 60;
-/// How much of a Codex session log's end is read first for its last
-/// limits, then at most, when a long turn pushed them further back.
-const CODEX_TAILS: [u64; 2] = [512 * 1024, 8 * 1024 * 1024];
-/// How many of the newest Codex session logs are tried.
+/// How much of a Codex session log is read at a time, from its end back.
+const CODEX_CHUNK: usize = 64 * 1024;
+/// How many of the most recently changed Codex session logs are tried.
 const CODEX_FILES: usize = 5;
-/// How many of the latest Codex day folders are searched: a session resumed
-/// days later keeps writing to the log of the day it began.
-const CODEX_DAYS: usize = 7;
 /// The longest the user's own status-line command may take, input and
 /// output included.
 const USER_LINE_LIMIT: Duration = Duration::from_secs(5);
@@ -134,11 +130,6 @@ impl Reading {
         windows.retain(|w| !w.expired(now));
         windows.sort_by_key(|w| (w.minutes, w.overage));
         (!windows.is_empty()).then_some(Self { provider, windows })
-    }
-
-    /// When its oldest window was read.
-    fn at(&self) -> u64 {
-        self.windows.iter().map(|w| w.at).min().unwrap_or(0)
     }
 
     /// The most used window, the one that runs out first.
@@ -417,13 +408,17 @@ fn claude_dir() -> Option<PathBuf> {
 }
 
 /// Runs the user's status-line `command` with `payload` on its input and
-/// returns what it prints, all within `limit`: nothing when it fails to
-/// start or is still running then. Its input and output move on their own
-/// threads, so a command that reads nothing, never ends, or leaves a child
-/// holding its output cannot hold the line past the limit.
+/// returns what it prints (its first [`USER_LINE_MAX`] bytes), all within
+/// `limit`: nothing when it fails to start or is still running then. Its
+/// input and output move on their own threads, so a command that reads
+/// nothing, never ends, or leaves a child holding its output cannot hold the
+/// line past the limit; it runs in its own process group, and a timeout ends
+/// the whole group (every process of a pipeline, not only the shell).
 fn run_user_line(command: &str, payload: &[u8], limit: Duration) -> Vec<u8> {
+    use std::os::unix::process::CommandExt as _;
     let Ok(mut child) = Command::new("/bin/sh")
         .args(["-c", command])
+        .process_group(0)
         .env(NESTED, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -443,11 +438,16 @@ fn run_user_line(command: &str, payload: &[u8], limit: Duration) -> Vec<u8> {
     if let Some(mut stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            // Kept up to the cap; the rest is read and dropped, so the
+            // command never blocks on a full pipe.
+            let mut room = USER_LINE_MAX;
             while let Ok(n) = stdout.read(&mut buf) {
                 let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
                     break;
                 };
-                if tx.send(chunk.to_vec()).is_err() {
+                let kept = chunk.get(..room.min(chunk.len())).unwrap_or_default();
+                room -= kept.len();
+                if !kept.is_empty() && tx.send(kept.to_vec()).is_err() {
                     break;
                 }
             }
@@ -465,10 +465,7 @@ fn run_user_line(command: &str, payload: &[u8], limit: Duration) -> Vec<u8> {
             break;
         }
         match rx.recv_timeout(left.min(Duration::from_millis(10))) {
-            Ok(chunk) => {
-                let room = USER_LINE_MAX.saturating_sub(out.len());
-                out.extend(chunk.into_iter().take(room));
-            }
+            Ok(chunk) => out.extend(chunk),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             // Output closed: the line is whole once the command ends too.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -480,11 +477,22 @@ fn run_user_line(command: &str, payload: &[u8], limit: Duration) -> Vec<u8> {
         }
     }
     if ended.is_none() {
+        kill_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
         return Vec::new();
     }
     out
+}
+
+/// Ends every process of the group `pgid` (std has no call for a group).
+fn kill_group(pgid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// `kitchn statusline`: Claude Code's status line in kitchn's sessions.
@@ -559,111 +567,120 @@ fn codex_time(at: &str) -> Option<u64> {
     crate::util::unix_from_utc(&whole)
 }
 
-/// The windows of the last token count with rate limits in `log` (the end
-/// of a Codex session log); `fallback_at` when the event has no time.
-fn codex_windows(log: &str, fallback_at: u64) -> Vec<Window> {
-    log.lines()
-        .rev()
-        .filter(|l| l.contains("\"token_count\""))
-        .find_map(|l| {
-            let line: CodexLine = serde_json::from_str(l).ok()?;
-            let CodexPayload::TokenCount {
-                rate_limits: Some(limits),
-            } = line.payload
-            else {
-                return None;
-            };
-            let at = line
-                .timestamp
-                .as_deref()
-                .and_then(codex_time)
-                .unwrap_or(fallback_at);
-            let windows: Vec<Window> = [limits.primary, limits.secondary]
-                .into_iter()
-                .flatten()
-                .map(|w| Window {
-                    minutes: w.window_minutes,
-                    used_percent: w.used_percent,
-                    resets_at: w.resets_at,
-                    at,
-                    overage: false,
-                })
-                .collect();
-            (!windows.is_empty()).then_some(windows)
-        })
-        .unwrap_or_default()
-}
-
-/// The end of `path`, from the start of a line.
-fn tail(path: &Path, max: u64) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let from = len.saturating_sub(max);
-    f.seek(SeekFrom::Start(from)).ok()?;
-    let mut bytes = Vec::new();
-    f.take(max).read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    if from == 0 {
-        return Some(text);
+/// The windows of one session-log line, when it is a token count with
+/// rate limits.
+fn codex_line_windows(line: &str, fallback_at: u64) -> Option<Vec<Window>> {
+    if !line.contains("\"token_count\"") {
+        return None;
     }
-    text.split_once('\n').map(|(_, rest)| rest.to_owned())
-}
-
-/// The subfolders of `dir`, newest name first.
-fn subdirs_desc(dir: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(dir)
+    let line: CodexLine = serde_json::from_str(line).ok()?;
+    let CodexPayload::TokenCount {
+        rate_limits: Some(limits),
+    } = line.payload
+    else {
+        return None;
+    };
+    let at = line
+        .timestamp
+        .as_deref()
+        .and_then(codex_time)
+        .unwrap_or(fallback_at);
+    let windows: Vec<Window> = [limits.primary, limits.secondary]
         .into_iter()
         .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .map(|w| Window {
+            minutes: w.window_minutes,
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            at,
+            overage: false,
+        })
         .collect();
-    dirs.sort_unstable_by(|a, b| b.cmp(a));
-    dirs
+    (!windows.is_empty()).then_some(windows)
 }
 
-/// The newest Codex session logs under `sessions` (`YYYY/MM/DD/*.jsonl`):
-/// those of the latest days, newest change first, with their times.
-fn newest_rollouts(sessions: &Path) -> Vec<(PathBuf, u64)> {
-    let days: Vec<PathBuf> = subdirs_desc(sessions)
+/// The windows of the last token count with rate limits in the log at
+/// `path`, read from its end back `chunk` bytes at a time, so the file's
+/// size does not matter; empty when it has none.
+fn last_codex_windows(path: &Path, fallback_at: u64, chunk: usize) -> Vec<Window> {
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut end) = f.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let step = u64::try_from(chunk.max(1)).unwrap_or(u64::MAX);
+    // The start of a line whose end was read with the later chunk.
+    let mut carry: Vec<u8> = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(step);
+        let Ok(size) = usize::try_from(end - start) else {
+            return Vec::new();
+        };
+        let mut buf = vec![0u8; size];
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut buf).is_err() {
+            return Vec::new();
+        }
+        buf.extend_from_slice(&carry);
+        // Before the first newline, a line may begin in an earlier chunk.
+        let (head, whole) = match buf.iter().position(|b| *b == b'\n') {
+            Some(nl) if start > 0 => buf.split_at(nl),
+            Some(_) | None if start == 0 => (&[][..], buf.as_slice()),
+            Some(_) | None => (buf.as_slice(), &[][..]),
+        };
+        let found = whole
+            .split(|b| *b == b'\n')
+            .rev()
+            .find_map(|l| codex_line_windows(&String::from_utf8_lossy(l), fallback_at));
+        if let Some(windows) = found {
+            return windows;
+        }
+        carry = head.to_vec();
+        end = start;
+    }
+    Vec::new()
+}
+
+/// Every Codex session log under `sessions` (`YYYY/MM/DD/*.jsonl`), most
+/// recently changed first, with when it changed. All day folders count: a
+/// session resumed days later keeps writing to the log of the day it began.
+fn newest_rollouts(sessions: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let subdirs = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    let mut files: Vec<(PathBuf, SystemTime)> = subdirs(sessions)
         .iter()
-        .flat_map(|y| subdirs_desc(y))
-        .flat_map(|m| subdirs_desc(&m))
-        .take(CODEX_DAYS)
-        .collect();
-    let mut files: Vec<(PathBuf, u64)> = days
-        .iter()
+        .flat_map(|y| subdirs(y))
+        .flat_map(|m| subdirs(&m))
         .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
         .filter_map(|p| {
             let modified = fs::metadata(&p).ok()?.modified().ok()?;
-            let secs = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
-            Some((p, secs))
+            Some((p, modified))
         })
         .collect();
     files.sort_unstable_by_key(|f| std::cmp::Reverse(f.1));
-    files.truncate(CODEX_FILES);
     files
 }
 
-/// Codex's latest windows: from the newest session log that has any.
+/// Codex's latest windows: from the most recently changed session log that
+/// has any (of the few newest).
 fn read_codex(sessions: &Path) -> Vec<Window> {
     newest_rollouts(sessions)
         .into_iter()
-        .map(|(path, at)| {
-            let len = fs::metadata(&path).map_or(0, |m| m.len());
-            // The usual end first; further back only when the file is longer.
-            let mut found = Vec::new();
-            for max in CODEX_TAILS {
-                found = tail(&path, max)
-                    .map(|t| codex_windows(&t, at))
-                    .unwrap_or_default();
-                if !found.is_empty() || max >= len {
-                    break;
-                }
-            }
-            found
+        .take(CODEX_FILES)
+        .map(|(path, modified)| {
+            let at = modified
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            last_codex_windows(&path, at, CODEX_CHUNK)
         })
         .find(|w| !w.is_empty())
         .unwrap_or_default()
@@ -885,7 +902,9 @@ fn pieces(readings: &[Reading], now: u64, zone: Zone, detail: Detail) -> Vec<Pie
                 reset_time(reset, now, zone)
             )));
         }
-        let old = now.saturating_sub(r.at());
+        // The age of what is shown, not of a window left out.
+        let read_at = shown.iter().map(|w| w.at).min().unwrap_or(now);
+        let old = now.saturating_sub(read_at);
         if detail != Detail::Bare && old >= STALE_SECS {
             out.push(Piece::Quiet(format!(" · {}", age(old))));
         }
@@ -964,6 +983,14 @@ pub fn run(json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The windows of the last token count with limits in a whole log.
+    fn codex_windows(log: &str, fallback_at: u64) -> Vec<Window> {
+        log.lines()
+            .rev()
+            .find_map(|l| codex_line_windows(l, fallback_at))
+            .unwrap_or_default()
+    }
 
     const NOW: u64 = 1_798_000_000;
     const LIMIT: Duration = Duration::from_millis(500);
@@ -1185,6 +1212,40 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_ends_every_process_of_the_users_line() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let pid_file = dir.path().join("pid");
+        // A pipeline: the shell's children, not the shell, do the waiting.
+        let cmd = format!(
+            "sh -c 'echo $$ > {}; exec sleep 30' | cat",
+            pid_file.display()
+        );
+        assert!(run_user_line(&cmd, b"{}", LIMIT).is_empty());
+        let pid = fs::read_to_string(&pid_file).unwrap_or_default();
+        let pid = pid.trim();
+        assert!(!pid.is_empty());
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let began = Instant::now();
+        while alive() && began.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "sleep {pid} outlived the timeout");
+    }
+
+    #[test]
+    fn the_users_line_is_cut_at_the_cap() {
+        let out = run_user_line("head -c 1000000 /dev/zero", b"{}", Duration::from_secs(5));
+        assert_eq!(out.len(), USER_LINE_MAX);
+        assert_eq!(run_user_line("printf abc", b"{}", LIMIT), b"abc");
+    }
+
+    #[test]
     fn a_child_left_holding_the_output_does_not_hold_the_line() {
         let began = Instant::now();
         let out = run_user_line("(sleep 30 &); echo mine", b"{}", Duration::from_secs(5));
@@ -1279,10 +1340,10 @@ mod tests {
             &week_log(30.0),
             900,
         );
-        // Begun three days back, written to a moment ago.
+        // Begun weeks back, written to a moment ago.
         rollout(
             dir.path(),
-            "2026/12/16",
+            "2026/11/02",
             "resumed.jsonl",
             &week_log(44.0),
             5,
@@ -1306,15 +1367,24 @@ mod tests {
     }
 
     #[test]
-    fn tail_starts_at_a_whole_line() {
+    fn reading_back_in_chunks_finds_the_same_limits_at_any_chunk_size() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let f = dir.path().join("log");
-        fs::write(&f, "first line\nsecond\nthird\n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(tail(&f, 10).as_deref(), Some("third\n"));
-        assert_eq!(
-            tail(&f, 100).as_deref(),
-            Some("first line\nsecond\nthird\n")
-        );
+        let f = dir.path().join("log.jsonl");
+        fs::write(&f, ROLLOUT).unwrap_or_else(|e| unreachable!("{e}"));
+        let whole = codex_windows(ROLLOUT, 1);
+        assert_eq!(whole.len(), 2);
+        // Smaller than a line, odd sizes that split lines anywhere, the file.
+        for chunk in [1, 7, 64, 333, ROLLOUT.len(), 1 << 20] {
+            assert_eq!(last_codex_windows(&f, 1, chunk), whole, "chunk {chunk}");
+        }
+        // Without a trailing newline the last line still counts.
+        fs::write(&f, ROLLOUT.trim_end()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(last_codex_windows(&f, 1, 50), whole);
+        fs::write(&f, "{\"type\":\"x\"}\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(last_codex_windows(&f, 1, 50).is_empty());
+        fs::write(&f, "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(last_codex_windows(&f, 1, 50).is_empty());
+        assert!(last_codex_windows(&dir.path().join("missing"), 1, 50).is_empty());
     }
 
     fn readings(claude_5h: f64, at: u64) -> Vec<Reading> {
@@ -1385,6 +1455,23 @@ mod tests {
         assert_eq!(got, "claude 61% 5h · 2h ago   codex 34% wk · 2h ago");
         assert_eq!(age(15 * 60), "15m ago");
         assert_eq!(age(3 * 86_400), "3d ago");
+    }
+
+    #[test]
+    fn a_narrow_line_ages_only_the_window_it_shows() {
+        // A fresh 96% five hours beside a two-hour-old week.
+        let r = vec![Reading {
+            provider: Provider::Claude,
+            windows: vec![
+                w(FIVE_HOURS, 96.0, NOW + 3_600, NOW - 30),
+                w(SEVEN_DAYS, 34.0, NOW + 3 * 86_400, NOW - 2 * 3_600),
+            ],
+        }];
+        assert_eq!(plain(&fitted(&r, NOW, UTC, 30)), "claude 96% 5h");
+        assert_eq!(
+            plain(&fitted(&r, NOW, UTC, 100)),
+            "claude 96% 5h · 34% wk · resets 05:26 · 2h ago"
+        );
     }
 
     #[test]

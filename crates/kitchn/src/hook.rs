@@ -6,13 +6,20 @@
 //! `tasks/<id>/turn.json`, so kitchn knows a worker is idle and what it said
 //! last without reading its screen.
 //!
+//! stop is also the ask guard: when a turn ends by asking something in the
+//! terminal and no `kitchn ask` ran in it, the hook sends the agent back once
+//! with the line its role needs (see [`Asker::ask_rule`]), unless the
+//! settings' `askGuard` is off. Claude Code and Codex both take a Stop hook's
+//! `{"decision":"block","reason":…}` and pass `stop_hook_active` on the
+//! stop that follows, which is let through.
+//!
 //! A hook must never get in the agent's way: it reads its input, appends one
-//! line, prints nothing and always succeeds.
+//! line, prints nothing but the ask guard's answer and always succeeds.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 
-use kitchn_core::{Home, TaskId};
+use kitchn_core::{Home, Role, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::util::now_utc;
@@ -30,6 +37,9 @@ struct HookInput {
     /// Stop: Claude Code's transcript, to read the last message from.
     #[serde(default)]
     transcript_path: Option<String>,
+    /// Stop: the agent already continues because a stop hook sent it back.
+    #[serde(default)]
+    stop_hook_active: bool,
 }
 
 /// The end of an agent's latest turn.
@@ -43,18 +53,155 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// Whether the message ends by asking something: one of its last lines
-    /// ends with `?`.
+    /// Whether the message ends by asking something: one of its last three
+    /// prose lines ends with `?`, or its last one asks with a phrase such as
+    /// "should I" or "want me to". Code (fenced blocks and inline spans) and
+    /// quoted lines (`>`) are not prose: a `?` there asks nothing.
     #[must_use]
     pub fn asks(&self) -> bool {
-        self.message
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
+        let prose = prose_lines(&self.message);
+        prose
+            .iter()
             .rev()
             .take(3)
-            .any(|l| l.ends_with('?'))
+            .any(|l| l.trim_end_matches(['*', '_']).ends_with('?'))
+            || prose.last().is_some_and(|l| opens_a_question(l))
     }
+}
+
+/// Phrases that ask someone something when they open a sentence.
+const ASKING_PHRASES: [&str; 5] = [
+    "shall i",
+    "should i",
+    "want me to",
+    "do you want",
+    "which would you",
+];
+
+/// A message's prose lines, trimmed, without fenced code blocks, quoted
+/// lines or inline code spans; empty lines dropped.
+fn prose_lines(message: &str) -> Vec<String> {
+    let mut fenced = false;
+    message
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            if l.starts_with("```") || l.starts_with("~~~") {
+                fenced = !fenced;
+                return false;
+            }
+            !fenced && !l.starts_with('>')
+        })
+        .map(|l| {
+            l.split('`')
+                .step_by(2)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Whether `line` has a sentence (or a clause after a comma) that opens with
+/// one of [`ASKING_PHRASES`].
+fn opens_a_question(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    ASKING_PHRASES.iter().any(|phrase| {
+        lower.match_indices(phrase).any(|(at, _)| {
+            let before = lower.get(..at).unwrap_or_default().trim_end();
+            let after = lower.get(at + phrase.len()..).unwrap_or_default();
+            let opens = before.is_empty()
+                || before.ends_with(['.', '!', '?', ':', ';', ',', '(', '-', '—']);
+            let whole = !after.starts_with(|c: char| c.is_alphanumeric());
+            opens && whole
+        })
+    })
+}
+
+/// Who ends a turn, for the ask guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    /// A project's sous-chef: its questions go to the owner on the board.
+    SousChef,
+    /// A worker kitchn tracks as a task.
+    Worker(Role),
+    /// The issue-drafting tab (`kitchn issue draft`), not a tracked task.
+    IssueDrafter,
+}
+
+/// What the ask guard tells a sous-chef that asked in its terminal.
+pub const SOUS_ASK_RULE: &str = "Put that question on the board with kitchn ask (options, a recommendation, --action), then end with what is on the board.";
+
+/// What the ask guard tells any other covered tab that asked in its terminal.
+pub const WORKER_ASK_RULE: &str = "Ask the sous-chef with kitchn ask instead of asking here, then carry on or wait for the answer.";
+
+impl Asker {
+    /// The ask guard's line for this tab; `None` when the guard does not
+    /// cover it. Not covered, each for its reason:
+    /// - the gardener and the issue drafter get the owner's approval in their
+    ///   own terminal by design;
+    /// - the expediter, commis and inspector run one-shot (`kitchn headless`)
+    ///   without kitchn's hooks, and nobody can answer them during the run:
+    ///   their briefs say to put open decisions in their output instead.
+    #[must_use]
+    pub const fn ask_rule(self) -> Option<&'static str> {
+        match self {
+            Self::SousChef => Some(SOUS_ASK_RULE),
+            Self::Worker(Role::Cook) => Some(WORKER_ASK_RULE),
+            Self::Worker(Role::Gardener | Role::Expediter | Role::Commis | Role::Inspector)
+            | Self::IssueDrafter => None,
+        }
+    }
+
+    /// The tab running as task `task`, if kitchn knows it.
+    fn of(home: &Home, task: &TaskId) -> Option<Self> {
+        if task.as_str() == crate::issue::DRAFT_TASK {
+            return Some(Self::IssueDrafter);
+        }
+        if crate::sous::of_task(home, task.as_str()).is_some() {
+            return Some(Self::SousChef);
+        }
+        home.load(task).ok().map(|m| Self::Worker(m.role))
+    }
+}
+
+/// Whether a logged command line runs `kitchn ask` (bare, by path, quoted,
+/// or inside a shell's `-c` words).
+fn runs_kitchn_ask(command: &str) -> bool {
+    let words: Vec<&str> = command
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ';' | '&' | '|')))
+        .collect();
+    words
+        .windows(2)
+        .any(|w| matches!(w, [exe, "ask"] if *exe == "kitchn" || exe.ends_with("/kitchn")))
+}
+
+/// Why a stop is sent back, or `None` to let it stop. A turn is sent back
+/// when the guard is on and covers `asker`, the turn ends by asking, no
+/// `kitchn ask` started since the previous turn ended (`since`; none: the
+/// whole log), and the agent is not already continuing because of this hook
+/// (`continuing`), so a turn is sent back at most once.
+fn ask_guard(
+    turn: &Turn,
+    continuing: bool,
+    since: Option<&str>,
+    log: &str,
+    asker: Asker,
+    enabled: bool,
+) -> Option<&'static str> {
+    if !enabled || continuing || !turn.asks() {
+        return None;
+    }
+    let used_kitchn_ask = run_starts(log)
+        .iter()
+        .filter(|r| since.is_none_or(|s| r.at.as_str() >= s))
+        .any(|r| runs_kitchn_ask(&r.command));
+    if used_kitchn_ask {
+        return None;
+    }
+    asker.ask_rule()
 }
 
 /// The text of the last assistant message in a Claude Code transcript (JSON
@@ -281,6 +428,26 @@ pub fn run_hook(phase: &str) {
             at: now_utc(),
             message: message.chars().take(4000).collect(),
         };
+        let since = last_turn(&home, &id).map(|t| t.at);
+        let reason = Asker::of(&home, &id).and_then(|asker| {
+            ask_guard(
+                &turn,
+                input.stop_hook_active,
+                since.as_deref(),
+                &task_log(&home, &id),
+                asker,
+                kitchn_core::Config::load(&home).is_ok_and(|c| c.ask_guard),
+            )
+        });
+        if let Some(reason) = reason {
+            // Claude Code and Codex both read this from a Stop hook: the turn
+            // goes on with `reason` as the agent's next instruction.
+            println!(
+                "{}",
+                serde_json::json!({ "decision": "block", "reason": reason })
+            );
+            return;
+        }
         if let Ok(json) = serde_json::to_string(&turn) {
             let _ = fs::write(home.task_dir(&id).join("turn.json"), json);
         }
@@ -330,6 +497,151 @@ mod tests {
         assert!(turn("Done.\nShould I push the fix?\n").asks());
         assert!(!turn("Why? Because.\nAll pushed.\nDone.\nNext.").asks());
         assert!(!turn("").asks());
+    }
+
+    #[test]
+    fn asking_phrases_in_the_last_line_ask() {
+        let turn = |m: &str| Turn {
+            at: "t".into(),
+            message: m.into(),
+        };
+        assert!(turn("Tests pass.\nShall I push the branch.").asks());
+        assert!(turn("Done. Want me to open the PR").asks());
+        assert!(turn("Two ways: a or b. Which would you prefer").asks());
+        assert!(turn("If that suits you, do you want the long form").asks());
+        // Not at the start of a sentence or clause, or not the whole phrase.
+        assert!(!turn("I did what you want me to do.").asks());
+        assert!(!turn("Fixed: should it fail, it retries once.").asks());
+        // Only the last prose line counts for phrases.
+        assert!(!turn("Should I push.\nNo: pushing is not mine.\nDone.\nCommitted.").asks());
+    }
+
+    #[test]
+    fn a_question_mark_in_code_or_a_quote_asks_nothing() {
+        let turn = |m: &str| Turn {
+            at: "t".into(),
+            message: m.into(),
+        };
+        assert!(!turn("Fixed the parser:\n```rust\nlet x = y?\n```").asks());
+        assert!(!turn("It now returns early with `parse(s)?`").asks());
+        assert!(!turn("The issue says:\n> Why does it fail?\nFixed in a1b2c3.").asks());
+        assert!(!turn("> Should I push?").asks());
+        // An unclosed fence hides the rest.
+        assert!(!turn("Done.\n```\nwhat?").asks());
+        // A question after code still asks.
+        assert!(turn("```\nx?\n```\nShould I keep `x?` as is?").asks());
+    }
+
+    fn asking() -> Turn {
+        Turn {
+            at: "2026-12-18T10:05:00Z".into(),
+            message: "Tests pass.\nShould I push the branch?".into(),
+        }
+    }
+
+    fn started(at: &str, command: &str) -> String {
+        log(&[RunEvent::Start {
+            id: format!("t-{at}"),
+            at: at.into(),
+            command: command.into(),
+            description: String::new(),
+            background: false,
+        }])
+    }
+
+    #[test]
+    fn a_question_without_kitchn_ask_is_sent_back_with_its_roles_line() {
+        let since = Some("2026-12-18T10:00:00Z");
+        let log = started("2026-12-18T10:01:00Z", "cargo test -p kitchn");
+        let guard = |asker| ask_guard(&asking(), false, since, &log, asker, true);
+        assert_eq!(guard(Asker::SousChef), Some(SOUS_ASK_RULE));
+        assert_eq!(guard(Asker::Worker(Role::Cook)), Some(WORKER_ASK_RULE));
+        // With no earlier turn and an empty log, the whole log is this turn.
+        assert_eq!(
+            ask_guard(&asking(), false, None, "", Asker::Worker(Role::Cook), true),
+            Some(WORKER_ASK_RULE)
+        );
+        assert!(SOUS_ASK_RULE.contains("on the board with kitchn ask"));
+        assert!(WORKER_ASK_RULE.starts_with("Ask the sous-chef with kitchn ask"));
+    }
+
+    #[test]
+    fn tabs_the_guard_does_not_cover_are_never_sent_back() {
+        for asker in [
+            Asker::Worker(Role::Gardener),
+            Asker::IssueDrafter,
+            Asker::Worker(Role::Expediter),
+            Asker::Worker(Role::Commis),
+            Asker::Worker(Role::Inspector),
+        ] {
+            assert_eq!(asker.ask_rule(), None);
+            assert_eq!(ask_guard(&asking(), false, None, "", asker, true), None);
+        }
+    }
+
+    #[test]
+    fn a_turn_that_ran_kitchn_ask_is_not_sent_back() {
+        let since = Some("2026-12-18T10:00:00Z");
+        let cook = Asker::Worker(Role::Cook);
+        for command in [
+            "kitchn ask \"Push?\" --option yes",
+            "/Users/dana/.cargo/bin/kitchn ask \"Push?\"",
+            "'/k it/kitchn' ask Push?",
+            "bash -lc kitchn ask Push?",
+        ] {
+            let log = started("2026-12-18T10:02:00Z", command);
+            assert_eq!(
+                ask_guard(&asking(), false, since, &log, cook, true),
+                None,
+                "{command}"
+            );
+        }
+        // An ask from an earlier turn does not cover this one.
+        let earlier = started("2026-12-18T09:59:59Z", "kitchn ask \"Push?\"");
+        assert_eq!(
+            ask_guard(&asking(), false, since, &earlier, cook, true),
+            Some(WORKER_ASK_RULE)
+        );
+        // Other kitchn commands, or the word ask elsewhere, are no ask.
+        let other = started("2026-12-18T10:02:00Z", "kitchn ping ask later && git ask");
+        assert_eq!(
+            ask_guard(&asking(), false, since, &other, cook, true),
+            Some(WORKER_ASK_RULE)
+        );
+    }
+
+    #[test]
+    fn a_turn_is_sent_back_at_most_once() {
+        let cook = Asker::Worker(Role::Cook);
+        assert_eq!(
+            ask_guard(&asking(), false, None, "", cook, true),
+            Some(WORKER_ASK_RULE)
+        );
+        // The stop after the hook sent it back: let it stop.
+        assert_eq!(ask_guard(&asking(), true, None, "", cook, true), None);
+    }
+
+    #[test]
+    fn the_guard_off_or_a_statement_never_sends_back() {
+        let cook = Asker::Worker(Role::Cook);
+        assert_eq!(ask_guard(&asking(), false, None, "", cook, false), None);
+        assert_eq!(
+            ask_guard(&asking(), false, None, "", Asker::SousChef, false),
+            None
+        );
+        let statement = Turn {
+            at: "t".into(),
+            message: "Committed a1b2c3; `x?` now returns early.".into(),
+        };
+        assert_eq!(ask_guard(&statement, false, None, "", cook, true), None);
+    }
+
+    #[test]
+    fn stop_input_reads_stop_hook_active() {
+        let raw = r#"{"hook_event_name":"Stop","stop_hook_active":true,"last_assistant_message":"Push?"}"#;
+        let parsed: HookInput = serde_json::from_str(raw).unwrap_or_default();
+        assert!(parsed.stop_hook_active);
+        assert!(!HookInput::default().stop_hook_active);
     }
 
     fn input(_tool: &str, id: &str, command: &str, background: bool) -> HookInput {

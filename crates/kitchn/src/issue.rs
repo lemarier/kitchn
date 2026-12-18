@@ -20,7 +20,7 @@ use crate::util::say;
 const PALETTE_CREATED: &str = "issues-created.json";
 
 /// `KR_TASK` of the drafting tab: not a tracked task, it changes no code.
-const DRAFT_TASK: &str = "issue-draft";
+pub const DRAFT_TASK: &str = "issue-draft";
 
 /// Where an issue's text comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]

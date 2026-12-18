@@ -1484,7 +1484,14 @@ EOF
 # Starts or reopens the repository's sous-chef. Extra text goes into its first
 # message, so events that woke it are not typed into a Claude still starting.
 sous_ensure() { # extra-text
-  local d n uuid now recent prompt b sid fresh=1
+  local d n uuid now recent prompt b sid fresh=1 kb
+  # The Rust kitchn starts sous-chefs when installed: one writer, under its
+  # lock and its start cap, as keep-alive does.
+  kb=$(command -v kitchn || true); [ -n "$kb" ] || [ ! -x "$HOME/.cargo/bin/kitchn" ] || kb="$HOME/.cargo/bin/kitchn"
+  if [ -n "$kb" ]; then
+    if [ -n "${1:-}" ]; then "$kb" souschef tell -C "$ROOT" "$1"; else "$kb" souschef ensure -C "$ROOT"; fi
+    return
+  fi
   d=$(sous_dir "$NAME"); mkdir -p "$d"
   [ -f "$d/off" ] && { note "sous-chef is off for $NAME (kr sous on -C $ROOT)"; return 3; }
   if sous_alive "$NAME"; then sous_board "$d"; return 0; fi

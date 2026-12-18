@@ -237,6 +237,19 @@ impl RexCli {
         Ok(self.run(&["block", "inspect", "-s", b, b])?.is_some())
     }
 
+    /// Whether the pane still exists, `false` only when Rex confirms it is
+    /// gone: a caller that reopens what is gone must not act on an outage.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run or fails for another reason (no server, a
+    /// timeout, a refused call).
+    pub fn pane_confirmed(&self, block: &BlockId) -> Result<bool> {
+        let b = block.as_str();
+        Ok(self
+            .on_pane("block inspect", &["block", "inspect", "-s", b, b])?
+            .is_some())
+    }
+
     /// Brings a pane's tab to the front; `false` when it is gone.
     ///
     /// # Errors
@@ -705,6 +718,23 @@ mod tests {
         let refused = fake_rex(tmp.path(), 1, "");
         assert!(matches!(
             refused.screen_tail(&block(), 2),
+            Err(Error::Rex { .. })
+        ));
+    }
+
+    #[test]
+    fn a_pane_is_gone_only_when_rex_says_so() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            fake_rex(tmp.path(), 0, "{}").pane_confirmed(&block()),
+            Ok(true)
+        ));
+        assert!(matches!(
+            fake_rex(tmp.path(), PANE_NOT_FOUND, "").pane_confirmed(&block()),
+            Ok(false)
+        ));
+        assert!(matches!(
+            fake_rex(tmp.path(), 4, "").pane_confirmed(&block()),
             Err(Error::Rex { .. })
         ));
     }

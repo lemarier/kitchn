@@ -6,7 +6,9 @@
 //! (see [`crate::codex_session`]); without one it starts fresh from its brief
 //! and journal.
 //!
-//! It is not a task: its record lives in `<home>/sous/<name>/`.
+//! It is not a task: its record lives in `<home>/sous/<name>/`. Keep-alive
+//! (`kitchn souschef ensure --all`, [`crate::keepalive`]) reopens it when its
+//! pane closes, within the start cap.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,18 +18,47 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
     Agent, BlockId, Briefs, Card, Home, Launch, Place, Reader, RexCli, SousBrief, SplitDirection,
-    install_standards, role_card, standards_for,
+    TaskId, install_standards, role_card, standards_for,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::keepalive::{self, Cause, SousLock, Trigger, present};
 use crate::launch::{Interactive, kitchn_exe, model_args, repo_place, tab_command, tab_env};
 use crate::repo::run;
 use crate::util::{now_utc, say};
 
 /// At most this many starts in [`START_WINDOW`] seconds: a sous-chef that
 /// keeps dying must not be restarted in a loop.
-const MAX_STARTS: usize = 3;
-const START_WINDOW: u64 = 600;
+pub(crate) const MAX_STARTS: usize = 3;
+pub(crate) const START_WINDOW: u64 = 600;
+
+/// Seconds since 1970 (0 if the clock is before it).
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What [`ensure_by`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ensured {
+    /// It is off: nothing opened.
+    Off,
+    /// It and its board were open: nothing opened.
+    Open,
+    /// It was open; its board was re-added.
+    BoardAdded,
+    /// Another kitchn holds it; keep-alive left it to that one.
+    Busy,
+    /// It started too often: not reopened, the owner was asked.
+    Capped,
+    /// Reopened on its own session.
+    Resumed,
+    /// Started for the first time (or on another agent or checkout).
+    Fresh,
+    /// Started fresh because its earlier session could not be resumed.
+    FreshNoSession,
+}
 
 /// A sous-chef's record.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -58,6 +89,15 @@ pub struct SousMeta {
     /// When it last started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// A start in progress since then: written before Rex opens the pane,
+    /// cleared once the start is done. A later run that finds it with a
+    /// live pane adopts that pane instead of opening another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting: Option<String>,
+    /// When it last started fresh because its session could not be
+    /// resumed; cleared when it next resumes. The board shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_start: Option<String>,
     /// Fields this version does not know, kept as they are.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -173,10 +213,33 @@ fn opening(
     }
 }
 
-/// The sous-chef whose tab runs as task `id` (`<project>-sous`), if any.
+/// The task id a sous-chef's tab runs as, and its questions and activity
+/// live under: `<project>-sous`, the name lowercased and anything a task id
+/// cannot hold made `-`.
+pub fn task_id(name: &str) -> Result<TaskId> {
+    let clean: String = name
+        .chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            l @ ('a'..='z' | '0'..='9' | '.' | '_' | '-') => l,
+            _ => '-',
+        })
+        .collect();
+    Ok(TaskId::new(&format!(
+        "{}-sous",
+        clean.trim_start_matches('.')
+    ))?)
+}
+
+/// The sous-chef whose tab runs as task `id` ([`task_id`]), if any.
 pub fn of_task(home: &Home, id: &str) -> Option<SousMeta> {
-    let name = id.strip_suffix("-sous")?;
-    Sous::new(home, name).meta()
+    id.strip_suffix("-sous")?;
+    let named = |name: &str| task_id(name).is_ok_and(|t| t.as_str() == id);
+    fs::read_dir(home.root().join("sous"))
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter_map(|d| d.file_name().to_str().map(str::to_owned))
+        .find(|n| named(n))
+        .and_then(|n| Sous::new(home, &n).meta())
 }
 
 pub struct Sous<'a> {
@@ -193,8 +256,13 @@ impl<'a> Sous<'a> {
         }
     }
 
-    fn dir(&self) -> PathBuf {
+    pub(crate) fn dir(&self) -> PathBuf {
         self.home.root().join("sous").join(&self.name)
+    }
+
+    /// The project's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// Its record, if it was ever started.
@@ -231,22 +299,30 @@ impl<'a> Sous<'a> {
         self.dir().join("journal.md")
     }
 
-    /// Records a start; refuses past [`MAX_STARTS`] in the window.
-    fn note_start(&self, now: u64, force: bool) -> Result<()> {
+    /// The starts recorded in the window before `now`.
+    fn recent_starts(&self, now: u64) -> Vec<u64> {
+        fs::read_to_string(self.dir().join("starts"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .filter(|t| now.saturating_sub(*t) < START_WINDOW)
+            .collect()
+    }
+
+    /// Whether it started [`MAX_STARTS`] times in the window before `now`.
+    pub(crate) fn capped(&self, now: u64) -> bool {
+        self.recent_starts(now).len() >= MAX_STARTS
+    }
+
+    /// Records a start; refuses past [`MAX_STARTS`] in the window unless
+    /// `force`, which allows this one start and keeps the history: the next
+    /// start is still counted against the window.
+    pub(crate) fn note_start(&self, now: u64, force: bool) -> Result<()> {
         fs::create_dir_all(self.dir())
             .with_context(|| format!("creating {}", self.dir().display()))?;
         let path = self.dir().join("starts");
-        let recent: Vec<u64> = if force {
-            Vec::new()
-        } else {
-            fs::read_to_string(&path)
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| l.trim().parse().ok())
-                .filter(|t| now.saturating_sub(*t) < START_WINDOW)
-                .collect()
-        };
-        if recent.len() >= MAX_STARTS {
+        let recent = self.recent_starts(now);
+        if !force && recent.len() >= MAX_STARTS {
             bail!(
                 "the {} sous-chef started {MAX_STARTS} times in 10 minutes; not again (kitchn souschef --force)",
                 self.name
@@ -260,13 +336,21 @@ impl<'a> Sous<'a> {
 
 /// Whether a Claude session with this id has run (it then has a transcript).
 fn session_exists(uuid: &str) -> bool {
-    let Some(home) = std::env::var_os("HOME") else {
-        return false;
+    std::env::var_os("HOME")
+        .is_some_and(|home| session_in(&PathBuf::from(home).join(".claude/projects"), uuid))
+}
+
+/// Whether `projects` (Claude's folder of them) holds a transcript of
+/// `uuid` that can be resumed: an empty or unreadable one cannot.
+fn session_in(projects: &Path, uuid: &str) -> bool {
+    let usable = |path: &Path| {
+        fs::File::open(path)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
     };
-    let projects = PathBuf::from(home).join(".claude/projects");
     fs::read_dir(projects).is_ok_and(|dirs| {
         dirs.filter_map(std::result::Result::ok)
-            .any(|d| d.path().join(format!("{uuid}.jsonl")).is_file())
+            .any(|d| usable(&d.path().join(format!("{uuid}.jsonl"))))
     })
 }
 
@@ -385,12 +469,13 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
 
 /// The project's board above the sous-chef, as the tab's main pane (the top
 /// two thirds; the agent keeps the bottom third); re-added when gone.
-fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
+/// Whether it was added.
+fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta) -> Result<bool> {
     let (Some(block), Some(window)) = (meta.block.clone(), meta.window.clone()) else {
-        return Ok(());
+        return Ok(false);
     };
-    if alive(rex, meta.board_block.as_ref()) {
-        return Ok(());
+    if present(rex, meta.board_block.as_ref())? {
+        return Ok(false);
     }
     let share = kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90));
     let wait = std::time::Duration::from_secs(15);
@@ -422,7 +507,8 @@ fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta)
         pane = rex.open(&launch)?;
     }
     meta.board_block = Some(pane.block);
-    sous.save(meta)
+    sous.save(meta)?;
+    Ok(true)
 }
 
 /// Whether a board of `board` rows over an agent of `agent` rows is within
@@ -432,68 +518,176 @@ fn share_holds(board: u16, agent: u16, share: u8) -> bool {
     total == 0 || (u32::from(board) * 100 / total).abs_diff(u32::from(share)) <= 10
 }
 
-/// Starts or reopens the project's sous-chef; `first` rides in its first
-/// message so events that woke it are not typed into a Claude still starting.
-/// `Ok(false)` when it is off.
+/// Starts or reopens the project's sous-chef for the owner; `first` rides in
+/// its first message so events that woke it are not typed into a Claude still
+/// starting. `Ok(false)` when it is off.
 pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
+    ensure_by(dir, first, force, Trigger::Owner).map(|e| e != Ensured::Off)
+}
+
+/// [`ensure`] for `trigger`, holding the project's lock: keep-alive gives way
+/// to another kitchn at work on it, and past the start cap raises the notice
+/// instead of failing. Each start is recorded in its activity with the trigger.
+pub fn ensure_by(
+    dir: &Path,
+    first: Option<&str>,
+    force: bool,
+    trigger: Trigger,
+) -> Result<Ensured> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let (root, name, slug) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
+    let Some(_lock) = SousLock::for_trigger(&sous.dir(), trigger)? else {
+        return Ok(Ensured::Busy);
+    };
+    // Checked under the lock, which `off` takes too.
     if sous.is_off() {
         eprintln!(
             "kitchn: the {name} sous-chef is off (kitchn souschef on -C {})",
             root.display()
         );
-        return Ok(false);
+        return Ok(Ensured::Off);
     }
     // Memory proposals made while it was down, never told.
     let untold = crate::memory::untold_events(&home, &name);
     let mut meta = sous.meta().unwrap_or_default();
-    if alive(&rex, meta.block.as_ref()) {
-        record_codex_session(&sous, &mut meta)?;
-        ensure_board(&rex, &home, &sous, &mut meta)?;
+    if present(&rex, meta.block.as_ref())? {
+        let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
         crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
-        return Ok(true);
+        return Ok(ensured);
     }
+    let now = unix_now();
+    if !admit(&home, &sous, now, force, trigger)? {
+        return Ok(Ensured::Capped);
+    }
+    close_old_board(&rex, &mut meta)?;
     let first = crate::memory::first_with(first, &untold);
-    let first = first.as_deref();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    sous.note_start(now, force)?;
-    if !sous.journal().is_file() {
-        fs::write(sous.journal(), format!("# Sous-chef journal: {slug}\n\n"))
-            .context("starting the journal")?;
+    let ensured = Start {
+        home: &home,
+        rex: &rex,
+        sous: &sous,
+        root,
+        slug,
+        trigger,
     }
-    let label = format!("sous-chef · {name}");
-    let (agent, model) = kitchn_core::Config::load(&home)?
-        .for_project(&name)
-        .station(kitchn_core::Post::SousChef);
-    let agent = agent.unwrap_or(Agent::Claude);
-    let had_codex = meta.codex.is_some() && meta.agent == Some(Agent::Codex);
-    let sessions = crate::codex_session::sessions_dir();
-    if other_checkout(&meta, &root) {
-        sous.keep_other(&meta)?;
-        say(&format!(
-            "The {name} sous-chef's record is from {}: it starts fresh here",
-            meta.root.display()
-        ));
-    }
-    let open = opening(&mut meta, agent, &root, &label, now, session_exists, |c| {
-        c.session(sessions.as_deref()?, &root)
-    });
-    let prompt = if open.resumes {
-        let mut text =
-            "You were reopened. Read your journal, run kitchn status, and carry on.".to_owned();
-        if let Some(f) = first {
-            text = format!("{text} {f}");
+    .run(meta, first.as_deref(), now)?;
+    crate::memory::mark_told(&home, &name, &untold)?;
+    Ok(ensured)
+}
+
+/// One start of a sous-chef whose pane is gone, under its lock.
+struct Start<'a> {
+    home: &'a Home,
+    rex: &'a RexCli,
+    sous: &'a Sous<'a>,
+    root: PathBuf,
+    slug: String,
+    trigger: Trigger,
+}
+
+impl Start<'_> {
+    /// Opens it, saving a `starting` record before Rex opens the pane and
+    /// the pane as soon as Rex returns it; notes the start before the board.
+    fn run(self, mut meta: SousMeta, first: Option<&str>, now: u64) -> Result<Ensured> {
+        let (home, sous) = (self.home, self.sous);
+        let name = sous.name().to_owned();
+        if meta.starting.is_some() {
+            keepalive::note(
+                home,
+                &name,
+                kitchn_core::ActivityKind::Event,
+                "a start that did not finish left no pane: starting again",
+            );
         }
-        text
-    } else {
-        let mut text = brief(&home, &sous, &root, &slug)?;
-        // Kept so `kitchn brief <project>` shows what it was told.
-        fs::write(sous.dir().join("brief.md"), &text).context("writing the sous-chef brief")?;
+        if !sous.journal().is_file() {
+            fs::write(
+                sous.journal(),
+                format!("# Sous-chef journal: {}\n\n", self.slug),
+            )
+            .context("starting the journal")?;
+        }
+        let label = format!("sous-chef · {name}");
+        let (agent, model) = kitchn_core::Config::load(home)?
+            .for_project(&name)
+            .station(kitchn_core::Post::SousChef);
+        let agent = agent.unwrap_or(Agent::Claude);
+        let had_session = has_own_session(&meta, &self.root, agent);
+        if other_checkout(&meta, &self.root) {
+            sous.keep_other(&meta)?;
+            say(&format!(
+                "The {name} sous-chef's record is from {}: it starts fresh here",
+                meta.root.display()
+            ));
+        }
+        let had_codex = meta.codex.is_some() && meta.agent == Some(Agent::Codex);
+        let sessions = crate::codex_session::sessions_dir();
+        let open = opening(
+            &mut meta,
+            agent,
+            &self.root,
+            &label,
+            now,
+            session_exists,
+            |c| c.session(sessions.as_deref()?, &self.root),
+        );
+        let ensured = started(sous, open.resumes, had_session, self.trigger)?;
+        let prompt = self.prompt(&meta, open.resumes, first, had_codex)?;
+        meta = SousMeta {
+            name: name.clone(),
+            root: self.root.clone(),
+            repo: self.slug.clone(),
+            block: None,
+            board_block: None,
+            starting: Some(now_utc()),
+            fresh_start: (ensured == Ensured::FreshNoSession).then(now_utc),
+            ..meta
+        };
+        sous.save(&meta)?;
+        let mut args = open.args;
+        args.extend(model_args(model));
+        let pane = Interactive {
+            title: label,
+            cwd: &self.root,
+            task_id: task_id(&name)?.as_str(),
+            agent,
+            args,
+            prompt,
+            place: repo_place(self.rex, &name)?,
+        }
+        .open(self.rex, home)?;
+        meta.window = Some(pane.window);
+        meta.block = Some(pane.block);
+        meta.started_at = Some(now_utc());
+        sous.save(&meta)?;
+        note_started(home, &name, self.trigger, ensured);
+        ensure_board(self.rex, home, sous, &mut meta)?;
+        // The watcher carries its events: start it in this session if it is not running.
+        if let Some(b) = &meta.block {
+            crate::watch::start_tab(home, b.as_str())?;
+        }
+        meta.starting = None;
+        sous.save(&meta)?;
+        say(&format!("Started the {name} sous-chef"));
+        Ok(ensured)
+    }
+
+    /// Its first message: a resumed one is told it was reopened; a fresh one
+    /// gets its brief (kept for `kitchn brief`).
+    fn prompt(
+        &self,
+        meta: &SousMeta,
+        resumes: bool,
+        first: Option<&str>,
+        had_codex: bool,
+    ) -> Result<String> {
+        if resumes {
+            let text = "You were reopened. Read your journal, run kitchn status, and carry on.";
+            return Ok(first.map_or_else(|| text.to_owned(), |f| format!("{text} {f}")));
+        }
+        let mut text = brief(self.home, self.sous, &self.root, &self.slug)?;
+        fs::write(self.sous.dir().join("brief.md"), &text)
+            .context("writing the sous-chef brief")?;
         if let Some(c) = &meta.codex {
             text = format!("{text}\n\n(kitchn tags this session: {})", c.tag);
         }
@@ -502,42 +696,113 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
         }
         if had_codex {
             say(&format!(
-                "No Codex session found for the {name} sous-chef: it starts fresh from its brief and journal"
+                "No Codex session found for the {} sous-chef: it starts fresh from its brief and journal",
+                self.sous.name()
             ));
         }
-        text
-    };
-    let mut args = open.args;
-    args.extend(model_args(model));
-    let pane = Interactive {
-        title: label,
-        cwd: &root,
-        task_id: &format!("{name}-sous"),
-        agent,
-        args,
-        prompt,
-        place: repo_place(&rex, &name)?,
+        Ok(text)
     }
-    .open(&rex, &home)?;
-    meta = SousMeta {
-        name: name.clone(),
-        root,
-        repo: slug,
-        window: Some(pane.window),
-        block: Some(pane.block),
-        board_block: None,
-        started_at: Some(now_utc()),
-        ..meta
-    };
-    sous.save(&meta)?;
-    ensure_board(&rex, &home, &sous, &mut meta)?;
-    // The watcher carries its events: start it in this session if it is not running.
-    if let Some(b) = &meta.block {
-        crate::watch::start_tab(&home, b.as_str())?;
+}
+
+/// An open sous-chef: its Codex session noted, its board re-added if gone.
+fn keep_open(
+    rex: &RexCli,
+    home: &Home,
+    sous: &Sous<'_>,
+    meta: &mut SousMeta,
+    trigger: Trigger,
+) -> Result<Ensured> {
+    if meta.starting.take().is_some() {
+        // A start that stopped after Rex opened its pane: that pane is it.
+        sous.save(meta)?;
+        keepalive::note(
+            home,
+            sous.name(),
+            kitchn_core::ActivityKind::Event,
+            &format!("adopted the pane of a start that did not finish (by {trigger})"),
+        );
     }
-    crate::memory::mark_told(&home, &name, &untold)?;
-    say(&format!("Started the {name} sous-chef"));
+    record_codex_session(sous, meta)?;
+    if !ensure_board(rex, home, sous, meta)? {
+        return Ok(Ensured::Open);
+    }
+    note_started(home, sous.name(), trigger, Ensured::BoardAdded);
+    Ok(Ensured::BoardAdded)
+}
+
+/// Closes the board recorded with a sous-chef whose own pane is gone: when
+/// only its pane closed, the board is left alone in that tab, and the new
+/// tab brings its own.
+fn close_old_board(rex: &RexCli, meta: &mut SousMeta) -> Result<()> {
+    if let Some(board) = meta.board_block.take() {
+        rex.close_block(&board)?;
+    }
+    Ok(())
+}
+
+/// Records a start at `now`, or for keep-alive past the cap raises the
+/// notice (once) and says no; the owner's start past the cap fails.
+fn admit(home: &Home, sous: &Sous<'_>, now: u64, force: bool, trigger: Trigger) -> Result<bool> {
+    if !force && sous.capped(now) {
+        match trigger {
+            Trigger::Auto(_) => {
+                keepalive::raise_notice(home, sous.name())?;
+                return Ok(false);
+            }
+            Trigger::Owner | Trigger::Answer => {}
+        }
+    }
+    sous.note_start(now, force)?;
     Ok(true)
+}
+
+/// Whether `meta` holds a session of its own to resume on `agent` in `root`:
+/// same agent, same checkout.
+fn has_own_session(meta: &SousMeta, root: &Path, agent: Agent) -> bool {
+    !other_checkout(meta, root)
+        && meta.agent.unwrap_or(Agent::Claude) == agent
+        && match agent {
+            Agent::Claude => !meta.uuid.is_empty(),
+            Agent::Codex => meta.codex.is_some(),
+        }
+}
+
+/// How the start went; a session that could not be resumed is said in the
+/// journal, so the fresh sous-chef reads why.
+fn started(sous: &Sous<'_>, resumes: bool, had_session: bool, trigger: Trigger) -> Result<Ensured> {
+    let ensured = match (resumes, had_session) {
+        (true, _) => Ensured::Resumed,
+        (false, true) => Ensured::FreshNoSession,
+        (false, false) => Ensured::Fresh,
+    };
+    if ensured == Ensured::FreshNoSession {
+        note_in_journal(
+            &sous.journal(),
+            &format!(
+                "{}: kitchn could not resume your earlier session (reopened by {trigger}); you started fresh from your brief.",
+                now_utc()
+            ),
+        )?;
+    }
+    Ok(ensured)
+}
+
+/// Records a start or a re-added board in the sous-chef's activity.
+fn note_started(home: &Home, name: &str, trigger: Trigger, ensured: Ensured) {
+    if let Some(text) = keepalive::started_note(trigger, ensured) {
+        keepalive::note(home, name, kitchn_core::ActivityKind::Event, &text);
+    }
+}
+
+/// Appends `line` to the journal, as an item of its own.
+fn note_in_journal(journal: &Path, line: &str) -> Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(journal)
+        .with_context(|| format!("opening {}", journal.display()))?;
+    std::io::Write::write_all(&mut f, format!("\n- {line}\n").as_bytes())
+        .with_context(|| format!("writing {}", journal.display()))
 }
 
 /// Records a running Codex sous-chef's session id once its rollout shows.
@@ -565,13 +830,25 @@ pub fn tell(dir: &Path, text: &str) -> Result<()> {
     if sous.is_off() {
         return Ok(());
     }
-    match sous
-        .meta()
-        .and_then(|m| m.block)
-        .filter(|b| rex.pane_exists(b).unwrap_or(false))
-    {
-        Some(block) => Ok(rex.send_line(&block, text)?),
-        None => ensure(dir, Some(text), false).map(drop),
+    let open_block = || {
+        sous.meta()
+            .and_then(|m| m.block)
+            .filter(|b| rex.pane_exists(b).unwrap_or(false))
+    };
+    if let Some(block) = open_block() {
+        return Ok(rex.send_line(&block, text)?);
+    }
+    match ensure_by(dir, Some(text), false, Trigger::Auto(Cause::PaneGone))? {
+        Ensured::Off | Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(()),
+        // Another kitchn opened it meanwhile: the line was not in its start.
+        Ensured::Open | Ensured::BoardAdded => match open_block() {
+            Some(block) => Ok(rex.send_line(&block, text)?),
+            None => bail!("the {name} sous-chef's tab closed again"),
+        },
+        Ensured::Capped => {
+            bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
+        }
+        Ensured::Busy => bail!("another kitchn is starting the {name} sous-chef"),
     }
 }
 
@@ -586,16 +863,23 @@ pub fn switch(dir: &Path, on: bool) -> Result<()> {
         let _ = fs::remove_file(&off);
         ensure(dir, None, false).map(drop)
     } else {
-        fs::create_dir_all(sous.dir())?;
-        fs::write(&off, "").context("turning it off")?;
-        if let Some(m) = sous.meta() {
-            for b in [m.block, m.board_block].into_iter().flatten() {
-                rex.close_block(&b)?;
-            }
-        }
+        turn_off(&rex, &sous)?;
         say(&format!("The {name} sous-chef is off"));
         Ok(())
     }
+}
+
+/// Marks it off and closes its panes, holding the lock a start holds: a
+/// start in progress finishes first, and its panes are the ones closed.
+fn turn_off(rex: &RexCli, sous: &Sous<'_>) -> Result<()> {
+    let _lock = SousLock::for_trigger(&sous.dir(), Trigger::Owner)?;
+    fs::write(sous.dir().join("off"), "").context("turning it off")?;
+    if let Some(m) = sous.meta() {
+        for b in [m.block, m.board_block].into_iter().flatten() {
+            rex.close_block(&b)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every sous-chef, as JSON with `alive` and `off`.
@@ -649,8 +933,10 @@ mod tests {
         assert!(sous.note_start(1_300, false).is_err());
         assert!(
             sous.note_start(1_300, true).is_ok(),
-            "--force clears the count"
+            "--force allows one start"
         );
+        assert!(sous.capped(1_301), "and keeps the history");
+        assert!(sous.note_start(1_301, false).is_err());
     }
 
     #[test]
@@ -945,6 +1231,238 @@ mod tests {
         let mut m = m;
         let open = opening(&mut m, Agent::Claude, r(), "x", 1, |u| u == "u", not_found);
         assert_eq!(open.args, ["--resume", "u"]);
+    }
+
+    #[test]
+    fn a_session_is_its_own_only_on_the_same_agent_and_checkout() {
+        let claude = SousMeta {
+            root: r().into(),
+            uuid: "u".into(),
+            ..SousMeta::default()
+        };
+        assert!(has_own_session(&claude, r(), Agent::Claude));
+        assert!(!has_own_session(&claude, r(), Agent::Codex));
+        assert!(!has_own_session(
+            &claude,
+            Path::new("/other/eu"),
+            Agent::Claude
+        ));
+        assert!(
+            !has_own_session(&SousMeta::default(), r(), Agent::Claude),
+            "never started"
+        );
+        let codex = SousMeta {
+            agent: Some(Agent::Codex),
+            codex: Some(CodexSous {
+                tag: "t".into(),
+                since: 1,
+                id: None,
+            }),
+            ..SousMeta::default()
+        };
+        assert!(has_own_session(&codex, r(), Agent::Codex));
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_resumed_is_said_in_the_journal() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let sous = Sous::new(&home, "eu");
+        fs::create_dir_all(sous.dir()).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(sous.journal(), "# Sous-chef journal: o/eu\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let sweep = Trigger::Auto(Cause::Sweep);
+        let journal = || fs::read_to_string(sous.journal()).unwrap_or_default();
+        assert_eq!(
+            started(&sous, true, true, sweep).ok(),
+            Some(Ensured::Resumed)
+        );
+        assert_eq!(
+            started(&sous, false, false, sweep).ok(),
+            Some(Ensured::Fresh)
+        );
+        assert_eq!(journal(), "# Sous-chef journal: o/eu\n", "nothing to say");
+        assert_eq!(
+            started(&sous, false, true, sweep).ok(),
+            Some(Ensured::FreshNoSession)
+        );
+        let text = journal();
+        assert!(text.starts_with("# Sous-chef journal: o/eu\n\n- "));
+        assert!(text.contains(
+            "kitchn could not resume your earlier session (reopened by the keep-alive sweep); you started fresh from your brief."
+        ));
+    }
+
+    #[test]
+    fn keep_alive_past_the_cap_raises_the_notice_and_the_owner_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let sous = Sous::new(&home, "eu");
+        let sweep = Trigger::Auto(Cause::Sweep);
+        for t in [1_000, 1_100, 1_200] {
+            assert!(admit(&home, &sous, t, false, sweep).unwrap_or(false));
+        }
+        assert!(!admit(&home, &sous, 1_300, false, sweep).unwrap_or(true));
+        assert!(!admit(&home, &sous, 1_310, false, sweep).unwrap_or(true));
+        let id = keepalive::task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(kitchn_core::questions(&home, &id).len(), 1, "one notice");
+        assert!(admit(&home, &sous, 1_320, false, Trigger::Owner).is_err());
+        assert!(
+            admit(&home, &sous, 1_330, true, Trigger::Answer).unwrap_or(false),
+            "the answer forces one start"
+        );
+        let qs = || kitchn_core::questions(&home, &id);
+        kitchn_core::answer_open_questions(&home, &id, Some(1), "reopen it", "owner", "t")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            !admit(&home, &sous, 1_340, false, sweep).unwrap_or(true),
+            "the next close inside the window is not reopened"
+        );
+        assert_eq!(qs().len(), 2, "the notice is raised again");
+        assert!(qs().last().is_some_and(kitchn_core::Question::is_open));
+        assert!(
+            admit(&home, &sous, 1_330 + START_WINDOW, false, sweep).unwrap_or(false),
+            "the window passed"
+        );
+    }
+
+    #[test]
+    fn task_ids_are_made_from_any_project_name() {
+        let id = |n: &str| task_id(n).map(|t| t.as_str().to_owned()).ok();
+        assert_eq!(id("eu-fstp").as_deref(), Some("eu-fstp-sous"));
+        assert_eq!(id("Demo App").as_deref(), Some("demo-app-sous"));
+        assert_eq!(id(".hidden").as_deref(), Some("hidden-sous"));
+        assert_eq!(id("").as_deref(), Some("-sous"));
+    }
+
+    #[test]
+    fn a_sous_chefs_task_finds_its_record_by_the_sanitized_id() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let sous = Sous::new(&home, "Demo");
+        sous.save(&SousMeta {
+            name: "Demo".into(),
+            ..SousMeta::default()
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            of_task(&home, "demo-sous").map(|m| m.name).as_deref(),
+            Some("Demo")
+        );
+        assert!(of_task(&home, "other-sous").is_none());
+        assert!(of_task(&home, "demo").is_none(), "not a sous-chef's id");
+    }
+
+    #[test]
+    fn only_a_transcript_with_content_is_resumed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = tmp.path().join("-r-eu");
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!session_in(tmp.path(), "u1"), "none");
+        fs::write(dir.join("u1.jsonl"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!session_in(tmp.path(), "u1"), "empty");
+        fs::write(dir.join("u1.jsonl"), "{}\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(session_in(tmp.path(), "u1"));
+        fs::create_dir_all(dir.join("u2.jsonl")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!session_in(tmp.path(), "u2"), "not a file");
+        assert!(!session_in(&tmp.path().join("missing"), "u1"));
+    }
+
+    #[test]
+    fn a_start_that_did_not_finish_is_adopted_not_relaunched() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let sous = Sous::new(&home, "eu");
+        let mut meta = SousMeta {
+            name: "eu".into(),
+            window: Some("window:1".into()),
+            block: BlockId::new("block:1").ok(),
+            board_block: BlockId::new("block:2").ok(),
+            starting: Some("t".into()),
+            ..SousMeta::default()
+        };
+        sous.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 0 ;;");
+        let kept = keep_open(&rex, &home, &sous, &mut meta, Trigger::Auto(Cause::Sweep));
+        assert_eq!(kept.ok(), Some(Ensured::Open));
+        assert_eq!(sous.meta().and_then(|m| m.starting), None);
+        let calls = crate::test_rex::calls(tmp.path());
+        assert!(
+            calls.lines().all(|l| l.starts_with("block inspect")),
+            "{calls}"
+        );
+        let feed = kitchn_core::recent_activity(
+            &home,
+            &task_id("eu").unwrap_or_else(|e| unreachable!("{e}")),
+            5,
+        );
+        assert!(
+            feed.iter()
+                .any(|a| a.text.starts_with("adopted the pane of a start"))
+        );
+    }
+
+    #[test]
+    fn off_waits_for_a_start_and_closes_its_new_panes() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let sous = Sous::new(&home, "eu");
+        let old = SousMeta {
+            name: "eu".into(),
+            block: BlockId::new("block:old").ok(),
+            ..SousMeta::default()
+        };
+        sous.save(&old).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  'block close'*) exit 0 ;;");
+        let start = SousLock::take(&sous.dir(), std::time::Duration::ZERO)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let (h, r) = (home.clone(), rex.clone());
+        let off = std::thread::spawn(move || turn_off(&r, &Sous::new(&h, "eu")).is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!sous.is_off(), "off waits for the start");
+        sous.save(&SousMeta {
+            block: BlockId::new("block:new").ok(),
+            board_block: BlockId::new("block:board").ok(),
+            ..old
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        drop(start);
+        assert!(off.join().unwrap_or(false));
+        assert!(sous.is_off());
+        assert_eq!(
+            crate::test_rex::calls(tmp.path()),
+            "block close -s block:new block:new\nblock close -s block:board block:board\n"
+        );
+    }
+
+    #[test]
+    fn a_reopen_closes_the_board_left_alone_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  'block close'*) exit 0 ;;");
+        let mut meta = SousMeta {
+            block: BlockId::new("block:1").ok(),
+            board_block: BlockId::new("block:2").ok(),
+            ..SousMeta::default()
+        };
+        assert!(close_old_board(&rex, &mut meta).is_ok());
+        assert_eq!(meta.board_block, None);
+        assert_eq!(
+            crate::test_rex::calls(tmp.path()),
+            "block close -s block:2 block:2\n"
+        );
+        assert!(close_old_board(&rex, &mut meta).is_ok());
+        assert_eq!(
+            crate::test_rex::calls(tmp.path()).lines().count(),
+            1,
+            "no board recorded: no call"
+        );
+        let refused = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let down = crate::test_rex::script(refused.path(), "  *) exit 4 ;;");
+        let mut meta = SousMeta {
+            board_block: BlockId::new("block:2").ok(),
+            ..SousMeta::default()
+        };
+        assert!(close_old_board(&down, &mut meta).is_err());
     }
 
     #[test]

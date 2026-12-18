@@ -49,7 +49,7 @@ local function worth_telling(state)
 end
 
 local function what(t)
-  if t.role == "cook" then return "cook #" .. tostring(t.issue) end
+  if t.role == "cook" then return t.issue and ("cook #" .. tostring(t.issue)) or ("cook: " .. t.id) end
   if t.role == "expediter" then return "review #" .. tostring(t.pr) end
   if t.role == "gardener" then return "plan " .. (t.goal or t.id) end
   if t.role == "commis" then return "research (" .. tostring(t.agent) .. ")" end
@@ -95,7 +95,7 @@ local function kitchn_detached(args, fallback)
 end
 
 -- Events for each repository's sous-chef, sent in batches (kr sous tell),
--- which also reopens a closed sous-chef: activity brings it back.
+-- which also reopens a closed sous-chef, as keep-alive below does.
 local pending = {} -- root -> list of lines
 local function queue(root, line)
   if not root or root == "" then return end
@@ -162,6 +162,13 @@ end)
 rex.every(60, function() kitchn_detached({ "tidy", "--confirm" }) end)
 -- Long runs a task launched: one alert each to its sous-chef (nothing stopped).
 rex.every(60, function() kitchn_detached({ "watchdog", "--confirm" }) end)
+-- Keep-alive: kitchn reopens each sous-chef that is on and closed (and its
+-- board); all the deciding is kitchn's. A closed pane asks it at once.
+rex.every(60, function() kitchn_detached({ "souschef", "ensure", "--all" }) end)
+rex.on("block_closed", function(ctx, ev)
+  local id = (ev and ev.block_id) or (ctx and ctx.block_id)
+  if id then kitchn_detached({ "souschef", "ensure", "--all", "--closed", id }) end
+end)
 -- Cooks' latest messages into their feeds; quiet ones asked for a status.
 rex.every(300, function() kitchn_detached({ "heartbeat", "--confirm" }) end)
 

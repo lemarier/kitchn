@@ -328,26 +328,24 @@ pub fn protect(off: bool, ids: &[String]) -> Result<()> {
 fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
     // Under the house lock: a dishwash pass sees the protection or finishes
     // before it, never half of each.
-    let _lock = home.lock()?;
+    let lock = home.lock()?;
     for raw in ids {
         let id = TaskId::new(raw)?;
-        let mut m = home.load(&id)?;
+        let m = home.load(&id)?;
         if !off
             && let Some(at) = &m.released_at
             && !m.worktree.as_ref().is_some_and(|w| w.exists())
         {
             bail!("{id} was released at {at} and its worktree is gone; nothing to protect");
         }
-        if off {
-            m.extra.remove("protected_at");
-            println!("unprotected {id}");
-        } else {
-            if m.extra_str("protected_at").is_none() {
+        home.update_held(&lock, &id, |m| {
+            if off {
+                m.extra.remove("protected_at");
+            } else if m.extra_str("protected_at").is_none() {
                 m.extra.insert("protected_at".into(), now_utc().into());
             }
-            println!("protected   {id}");
-        }
-        home.save(&m)?;
+        })?;
+        println!("{} {id}", if off { "unprotected" } else { "protected  " });
     }
     Ok(())
 }

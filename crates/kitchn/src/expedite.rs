@@ -335,12 +335,13 @@ fn earlier_review(
 }
 
 /// Puts the records right after a review's pane did not open. Headless kept
-/// the last result, so the `earlier` record that goes with it is put back; a
-/// first review's record is marked launch failed, so it reads failed and
-/// `--again` may retry it.
+/// the last result, so the `earlier` record that goes with it is put back,
+/// keeping a release or protection made since it was read; a first review's
+/// record is marked launch failed, so it reads failed and `--again` may
+/// retry it.
 fn unopened(home: &Home, earlier: Option<&TaskMeta>, meta: &mut TaskMeta) -> Result<()> {
     if let Some(prev) = earlier {
-        crate::launch::save_locked(home, prev)
+        crate::launch::save_launched_locked(home, prev)
     } else {
         meta.extra.insert(
             kitchn_core::LAUNCH_FAILED.into(),
@@ -548,6 +549,10 @@ mod tests {
         earlier.extra.insert("head".into(), "abcdef0".into());
         let mut fresh = earlier.clone();
         fresh.extra.insert("head".into(), "new".into());
+        // Protected after `earlier` was read, before the rollback.
+        fresh
+            .extra
+            .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
         home.save(&fresh).unwrap_or_else(|e| unreachable!("{e}"));
         unopened(&home, Some(&earlier), &mut fresh).unwrap_or_else(|e| unreachable!("{e}"));
         let saved = home
@@ -555,6 +560,11 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(saved.extra_str("head").as_deref(), Some("abcdef0"));
         assert!(!saved.launch_failed());
+        assert_eq!(
+            saved.extra_str("protected_at").as_deref(),
+            Some("2026-12-18T00:00:00Z"),
+            "the rollback keeps a protection made meanwhile"
+        );
     }
 
     #[test]

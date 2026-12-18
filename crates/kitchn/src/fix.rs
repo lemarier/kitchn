@@ -181,7 +181,7 @@ fn gather(
 fn relaunch(
     home: &Home,
     rex: &RexCli,
-    meta: TaskMeta,
+    meta: &TaskMeta,
     wt: &Path,
     agent: Agent,
     round: u32,
@@ -193,7 +193,7 @@ fn relaunch(
     let model = station_model.filter(|_| station_agent.is_none_or(|a| a == agent));
     // The house lock from closing the old tab to saving the new one, so a
     // dishwash never judges the old pane while the new agent starts.
-    let _lock = home.lock()?;
+    let lock = home.lock()?;
     if !home.load(&meta.id)?.is_open() {
         bail!("{} was released", meta.id);
     }
@@ -216,16 +216,17 @@ fn relaunch(
         place: repo_place(rex, &name)?,
     }
     .open(rex, home)?;
-    let mut meta = meta;
-    meta.window = Some(pane.window);
-    meta.block = Some(pane.block.clone());
-    meta.agent = agent;
-    meta.extra
-        .insert("fix_round".into(), round.to_string().into());
-    meta.extra.remove("closed_at");
-    // A new round is not done until it says so again.
-    meta.done = None;
-    home.save_launched(&meta)?;
+    // Only the round's fields, over the record as it is now.
+    let (meta, ()) = home.update_held(&lock, &meta.id, |meta| {
+        meta.window = Some(pane.window);
+        meta.block = Some(pane.block.clone());
+        meta.agent = agent;
+        meta.extra
+            .insert("fix_round".into(), round.to_string().into());
+        meta.extra.remove("closed_at");
+        // A new round is not done until it says so again.
+        meta.done = None;
+    })?;
     Ok(meta)
 }
 
@@ -310,7 +311,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
     let brief_path = tdir.join(format!("fix-round{round}.md"));
     fs::write(&brief_path, &brief).context("writing the fix brief")?;
 
-    let meta = relaunch(&home, &rex, meta, &wt, agent, round, brief)?;
+    let meta = relaunch(&home, &rex, &meta, &wt, agent, round, brief)?;
     let issue = meta.issue.unwrap_or_default();
     spawn_detached(
         Path::new(&kitchn_exe()),

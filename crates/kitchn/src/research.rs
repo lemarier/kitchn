@@ -227,14 +227,26 @@ pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
 }
 
 /// Releases a task whose pane did not open, so a retry is not refused.
+/// Only the release and the mark change on a saved record: a protection made
+/// since the launcher read it stays.
 pub fn release_unlaunched(home: &Home, meta: &mut TaskMeta) {
-    meta.released_at = Some(now_utc());
-    meta.extra.insert(
-        kitchn_core::LAUNCH_FAILED.into(),
-        serde_json::Value::Bool(true),
-    );
+    let at = now_utc();
+    let mark = |m: &mut TaskMeta| {
+        m.released_at = Some(at.clone());
+        m.extra.insert(
+            kitchn_core::LAUNCH_FAILED.into(),
+            serde_json::Value::Bool(true),
+        );
+    };
+    mark(meta);
     // Best effort: the launch error is what the caller reports.
-    let _ = crate::launch::save_locked(home, meta);
+    match home.update(&meta.id, mark) {
+        Ok((saved, ())) => *meta = saved,
+        Err(kitchn_core::Error::NoTask(_)) => {
+            let _ = crate::launch::save_locked(home, meta);
+        }
+        Err(_) => {}
+    }
 }
 
 /// Opens a prepared run's pane at `place`.
@@ -359,6 +371,45 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(id: &str) -> TaskMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "role": "commis", "repo": "o/r", "root": "/r", "agent": "claude",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn a_failed_launchs_release_keeps_a_protection_made_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut launcher = record("r-research-a");
+        home.save(&launcher).unwrap_or_else(|e| unreachable!("{e}"));
+        home.update(&launcher.id, |m| {
+            m.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        release_unlaunched(&home, &mut launcher);
+        let back = home
+            .load(&launcher.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(back.released_at.is_some() && back.launch_failed());
+        assert!(back.extra_str("protected_at").is_some());
+        assert_eq!(launcher.released_at, back.released_at);
+    }
+
+    #[test]
+    fn a_failed_launch_with_no_saved_record_saves_it_released() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut launcher = record("r-research-b");
+        release_unlaunched(&home, &mut launcher);
+        let back = home
+            .load(&launcher.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(back.released_at.is_some() && back.launch_failed());
+    }
 
     #[test]
     fn the_station_picks_agent_and_model_without_flags() {

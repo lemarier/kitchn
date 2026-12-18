@@ -602,12 +602,12 @@ fn sweep(
             }
         }
         if keep != alerted {
-            // Saved over the record as it is now, not as it was read.
-            let mut current = home.load(&m.id)?;
-            current
-                .extra
-                .insert("alerted_procs".into(), serde_json::json!(keep));
-            home.save(&current)?;
+            // Only the alert keys, over the record as it is now.
+            home.update(&m.id, |current| {
+                current
+                    .extra
+                    .insert("alerted_procs".into(), serde_json::json!(keep));
+            })?;
         }
     }
     Ok(())
@@ -878,6 +878,37 @@ mod tests {
             complete: true,
         };
         assert!(sweep_once(&home, "t1", &later, true).is_empty());
+    }
+
+    #[test]
+    fn the_watchdogs_alert_save_keeps_a_protection_made_meanwhile() {
+        let (_t, home, m) = setup(&[start(2_401, "cargo test")]);
+        let mut sent = 0;
+        sweep(
+            &home,
+            &[&m],
+            &machine(&hung_test()),
+            LIMIT,
+            true,
+            &mut |t, _| {
+                // Protected while the alert went out.
+                home.update(&t.id, |r| {
+                    r.extra
+                        .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+                })?;
+                sent += 1;
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home.load(&m.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(sent, 1);
+        assert!(back.extra_str("protected_at").is_some());
+        assert!(
+            back.extra
+                .get("alerted_procs")
+                .is_some_and(|v| v.as_array().is_some_and(|a| a.len() == 1))
+        );
     }
 
     #[test]

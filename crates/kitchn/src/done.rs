@@ -16,16 +16,20 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
     }
     let home = Home::from_env()?;
     let id = TaskId::new(task)?;
-    let mut meta = home.load(&id)?;
-    if let Some(done) = &meta.done {
-        println!("{task} was already marked done: {}", done.why);
+    let (meta, earlier) = home.update(&id, |meta| {
+        if let Some(done) = &meta.done {
+            return Some(done.why.clone());
+        }
+        meta.done = Some(kitchn_core::MarkedDone {
+            at: now_utc(),
+            why: why.clone(),
+        });
+        None
+    })?;
+    if let Some(earlier) = earlier {
+        println!("{task} was already marked done: {earlier}");
         return Ok(());
     }
-    meta.done = Some(kitchn_core::MarkedDone {
-        at: now_utc(),
-        why: why.clone(),
-    });
-    home.save(&meta)?;
     crate::activity::note(
         &home,
         &meta,

@@ -105,7 +105,6 @@ fn beat(
     let label = meta
         .issue
         .map_or_else(|| meta.id.to_string(), |i| format!("cook #{i}"));
-    let mut fresh = meta.clone();
     match decide(
         &heard,
         extra(meta, "status_requested_at"),
@@ -130,10 +129,10 @@ fn beat(
                 ActivityKind::Guard,
                 &format!("quiet {quiet} min: asked for a status"),
             );
-            fresh
-                .extra
-                .insert("status_requested_at".into(), now_utc().into());
-            home.save(&fresh)?;
+            home.update(&meta.id, |m| {
+                m.extra
+                    .insert("status_requested_at".into(), now_utc().into());
+            })?;
         }
         Step::Escalate => {
             let id = &meta.id;
@@ -147,10 +146,10 @@ fn beat(
                 "still quiet after a status request: sous-chef told",
             );
             let _ = crate::sous::tell(&meta.root, &text);
-            fresh
-                .extra
-                .insert("quiet_escalated_at".into(), now_utc().into());
-            home.save(&fresh)?;
+            home.update(&meta.id, |m| {
+                m.extra
+                    .insert("quiet_escalated_at".into(), now_utc().into());
+            })?;
         }
     }
     Ok(())
@@ -223,21 +222,17 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
             }
             continue;
         }
-        // Reread: something may have saved the task since `open` was read.
-        let Ok(mut fresh) = home.load(&meta.id) else {
-            continue;
-        };
-        fresh
-            .extra
-            .insert("pr_looked_head".into(), pushed.unwrap_or_default().into());
-        fresh
-            .extra
-            .insert("pr_looked_at".into(), now.clone().into());
-        if let Some(n) = found {
-            fresh.pr = Some(n);
-        }
-        match home.save(&fresh) {
-            Ok(()) => {
+        // Only these fields, over the record as it is now.
+        let saved = home.update(&meta.id, |m| {
+            m.extra
+                .insert("pr_looked_head".into(), pushed.unwrap_or_default().into());
+            m.extra.insert("pr_looked_at".into(), now.clone().into());
+            if let Some(n) = found {
+                m.pr = Some(n);
+            }
+        });
+        match saved {
+            Ok(_) => {
                 if let Some(n) = found {
                     note(
                         home,
@@ -315,11 +310,10 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
             continue;
         }
         if crate::sous::tell(&meta.root, &text).is_ok() {
-            if let Ok(mut fresh) = home.load(&meta.id) {
-                fresh
-                    .extra
-                    .insert("idle_told".into(), turn.at.clone().into());
-                let _ = home.save(&fresh);
+            if let Err(e) = home.update(&meta.id, |m| {
+                m.extra.insert("idle_told".into(), turn.at.clone().into());
+            }) {
+                eprintln!("kitchn heartbeat: {}: {e}", meta.id);
             }
             crate::activity::note(
                 home,

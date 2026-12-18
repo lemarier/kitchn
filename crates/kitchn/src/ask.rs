@@ -171,8 +171,8 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
     if text.is_empty() {
         bail!("an empty order says nothing");
     }
-    let _lock = home.lock()?;
-    let mut meta = home.load(&TaskId::new(task)?)?;
+    let lock = home.lock()?;
+    let meta = home.load(&TaskId::new(task)?)?;
     let block = meta
         .block
         .clone()
@@ -181,9 +181,7 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
         bail!("{task}'s tab is closed: kitchn reopen {task}, then tell it again");
     }
     rex.send_line(&block, &format!("Order from the sous-chef: {text}"))?;
-    if meta.done.take().is_some() {
-        home.save(&meta)?;
-    }
+    let (meta, ()) = home.update_held(&lock, &meta.id, |m| m.done = None)?;
     crate::activity::note(
         home,
         &meta,

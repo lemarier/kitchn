@@ -181,8 +181,12 @@ fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
 /// When the task or its questions cannot be written.
 pub fn ask(home: &Home, meta: &mut TaskMeta, asking: Asking<'_>, now: &str) -> Result<Question> {
     let q = record(home, &meta.id, asking, now)?;
-    meta.extra.insert("question_at".into(), now.into());
-    home.save(meta)?;
+    // Only the mark, over the record as it is now.
+    *meta = home
+        .update(&meta.id, |m| {
+            m.extra.insert("question_at".into(), now.into());
+        })?
+        .0;
     Ok(q)
 }
 
@@ -232,8 +236,11 @@ pub fn answer(
     let Some(open) = answer_open(home, &meta.id, None, text, by, now)? else {
         return Ok(None);
     };
-    meta.extra.remove("question_at");
-    home.save(meta)?;
+    *meta = home
+        .update(&meta.id, |m| {
+            m.extra.remove("question_at");
+        })?
+        .0;
     Ok(Some(open))
 }
 

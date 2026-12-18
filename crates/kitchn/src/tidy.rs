@@ -217,9 +217,9 @@ pub fn run(confirm: bool) -> Result<()> {
             fs::write(&path, tail).with_context(|| format!("saving {}", path.display()))?;
         }
         let was_open = rex.close_block(block)?;
-        let mut fresh = fresh;
-        fresh.extra.insert("closed_at".into(), now_utc().into());
-        home.save(&fresh)?;
+        let (fresh, ()) = home.update(&fresh.id, |m| {
+            m.extra.insert("closed_at".into(), now_utc().into());
+        })?;
         if was_open {
             crate::activity::note(
                 &home,
@@ -295,14 +295,13 @@ fn cook_session(wt: &Path) -> Option<String> {
 
 /// The record of a cook reopened in a new pane: a running worker again, so
 /// an earlier `kitchn done` no longer stands (as for a fix round).
-fn reopened(mut meta: TaskMeta, window: String, block: kitchn_core::BlockId) -> TaskMeta {
+fn reopened(meta: &mut TaskMeta, window: String, block: kitchn_core::BlockId) {
     meta.window = Some(window);
     meta.block = Some(block);
     meta.extra.remove("closed_at");
     // A release-only proof: an open task's checkout moves on.
     meta.extra.remove(crate::dishwash::CHECKOUT);
     meta.done = None;
-    meta
 }
 
 /// What reopening starts from, read under the house lock.
@@ -352,7 +351,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     // The house lock until the new tab is saved, so a dishwash cannot remove
     // the worktree under the reopened agent; the save starts from the record
     // read under it, so a protection made meanwhile stays.
-    let _lock = home.lock()?;
+    let lock = home.lock()?;
     let meta = match base(&home, &rex, &meta.id)? {
         Reopen::Focus(block) => {
             rex.focus(&block)?;
@@ -389,8 +388,9 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         command: tab_command(&agent_bin(meta.agent)?, &resume),
         place: repo_place(&rex, &name)?,
     })?;
-    let meta = reopened(meta, pane.window, pane.block.clone());
-    home.save(&meta)?;
+    let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
+        reopened(m, pane.window, pane.block.clone());
+    })?;
     crate::activity::note(
         &home,
         &meta,
@@ -596,7 +596,8 @@ mod tests {
             serde_json::json!({"gitDir": "/x", "branch": null, "head": "0"}),
         );
         let block = kitchn_core::BlockId::new("block:7").unwrap_or_else(|e| unreachable!("{e}"));
-        let back = reopened(m, "window:7".into(), block.clone());
+        reopened(&mut m, "window:7".into(), block.clone());
+        let back = m;
         assert!(back.done.is_none());
         assert!(back.extra_str("closed_at").is_none());
         assert!(
@@ -657,8 +658,9 @@ mod tests {
         let Ok(Reopen::From(base_meta)) = base(&home, &rex, &before.id) else {
             unreachable!("the closed pane is reopened from the fresh record")
         };
-        let saved = reopened(
-            *base_meta,
+        let mut saved = *base_meta;
+        reopened(
+            &mut saved,
             "window:2".into(),
             kitchn_core::BlockId::new("block:2").unwrap_or_else(|e| unreachable!("{e}")),
         );

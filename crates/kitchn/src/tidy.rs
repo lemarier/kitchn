@@ -272,7 +272,7 @@ fn done_verdict(
     }
     if kitchn_core::questions(home, &meta.id)
         .iter()
-        .any(|q| q.answered_at.is_none())
+        .any(kitchn_core::Question::is_open)
     {
         return Verdict::Keep("it asked you something".into());
     }
@@ -368,7 +368,7 @@ fn finished_verdict(
     };
     if kitchn_core::questions(home, &meta.id)
         .iter()
-        .any(|q| q.answered_at.is_none())
+        .any(kitchn_core::Question::is_open)
     {
         return Ok(Verdict::Keep("it asked you something".into()));
     }
@@ -1221,21 +1221,58 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
         assert_eq!(why, "it asked you something");
-        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
-        let ns = kitchn_core::answer(
+        // Answered but not yet typed into its pane: still open, so the
+        // pane a retry types into stays.
+        let ns = claim_answer(&home, &mut cook);
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "it asked you something");
+        deliver(&home, &cook, &ns);
+        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+    }
+
+    #[test]
+    fn a_reported_cook_is_kept_while_an_answer_is_being_delivered() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut cook) = closable_cook(tmp.path());
+        let hour_ago = kitchn_core::utc_from_unix(now_secs().saturating_sub(3_600));
+        kitchn_core::ask(
             &home,
-            &held,
             &mut cook,
+            kitchn_core::Asking::text("Which one?"),
+            &hour_ago,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let ns = claim_answer(&home, &mut cook);
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "it asked you something");
+        deliver(&home, &cook, &ns);
+        assert!(matches!(
+            cook_verdict(&home, &Gone, &cook, no_work()),
+            Ok(Verdict::Close(_))
+        ));
+    }
+
+    /// Claims an answer to `cook`'s open questions, as `kitchn answer` does
+    /// before typing it.
+    fn claim_answer(home: &Home, cook: &mut TaskMeta) -> Vec<u32> {
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::answer(
+            home,
+            &held,
+            cook,
             kitchn_core::Pick::Open { except: None },
             "this one",
             "owner",
             &now_utc(),
         )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        kitchn_core::answer_delivered(&home, &held, &cook.id, &ns)
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// Marks the answer to `ns` typed into `cook`'s pane.
+    fn deliver(home: &Home, cook: &TaskMeta, ns: &[u32]) {
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::answer_delivered(home, &held, &cook.id, ns)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        drop(held);
-        assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
     }
 
     #[test]

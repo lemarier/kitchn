@@ -10,7 +10,7 @@
                    │  │ acme #44  export invoices as csv        12m │ │ acme rename the export settings page    38m │
  sous-chef         │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
   ● acme           │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
-  ● demo           │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+  ● demo fresh     │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
                    │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
  f everything      │  │ acme #37  fix the flaky login redirect…  2m │ │ acme #41  add rate limiter to the api …  1m │
                    │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │

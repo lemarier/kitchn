@@ -100,9 +100,8 @@ pub(super) fn draw(p: &Preview, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(line), keys);
 }
 
-/// One line: the board, the views with their counts, then the sous-chefs,
-/// usage at its tightest, disk and the read's age, against the right edge.
-fn draw_head(p: &Preview, frame: &mut Frame, area: Rect) {
+/// The board's name and its views, each with the count that matters there.
+fn views(p: &Preview) -> Vec<Span<'static>> {
     let snap = p.snap();
     let (issues, _) = p.issues();
     let counts = [
@@ -144,6 +143,14 @@ fn draw_head(p: &Preview, frame: &mut Frame, area: Rect) {
             left.push(Span::raw(" "));
         }
     }
+    left
+}
+
+/// One line: the board, the views with their counts, then the sous-chefs,
+/// usage at its tightest, disk and the read's age, against the right edge.
+fn draw_head(p: &Preview, frame: &mut Frame, area: Rect) {
+    let snap = p.snap();
+    let left = views(p);
     let width = usize::from(area.width);
     let left_w: usize = left.iter().map(Span::width).sum();
     // The most that fits: names, then dots, for the sous-chefs; the read's
@@ -151,7 +158,10 @@ fn draw_head(p: &Preview, frame: &mut Frame, area: Rect) {
     let named: String = snap
         .sous
         .iter()
-        .map(|s| format!("{} {}", if s.alive { "●" } else { "○" }, s.name))
+        .map(|s| {
+            let fresh = if s.fresh { " fresh" } else { "" };
+            format!("{} {}{fresh}", if s.alive { "●" } else { "○" }, s.name)
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let dots: String = snap
@@ -161,13 +171,21 @@ fn draw_head(p: &Preview, frame: &mut Frame, area: Rect) {
         .collect();
     let usage = tight_usage(snap);
     let usage_w: usize = usage.iter().map(Span::width).sum();
+    let unreadable = if snap.errors.is_empty() {
+        String::new()
+    } else {
+        format!("  {} unreadable", snap.errors.len())
+    };
     let options = [
         (
             named.clone(),
-            format!("   {} free · read 0s ago ", snap.free),
+            format!("{unreadable}   {} free · read 0s ago ", snap.free),
         ),
-        (named, format!("  {} free ", snap.free)),
-        (format!("sous {dots}"), format!("  {} ", snap.free)),
+        (named, format!("{unreadable}  {} free ", snap.free)),
+        (
+            format!("sous {dots}"),
+            format!("{unreadable}  {} ", snap.free),
+        ),
     ];
     let (sous, tail) = options
         .iter()

@@ -1,4 +1,4 @@
- kitchn all projects    Tasks 4  Issues 3  Questions 3  Memory 12+2  Setup                                    ● acme ● demo   claude 87% 5h · 62% wk   codex 41% 5h · 96% wk   182Gi free · read 0s ago
+ kitchn all projects    Tasks 4  Issues 3  Questions 3  Memory 12+2  Setup                              ● acme ● demo fresh   claude 87% 5h · 62% wk   codex 41% 5h · 96% wk   182Gi free · read 0s ago
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                                                                 │
  NEEDS YOU                                                    4 │ Q1  sous-chef · demo                                                                                                    asked 48m ago

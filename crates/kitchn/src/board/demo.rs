@@ -483,13 +483,14 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         .collect();
     super::sort_tasks(&mut tasks);
     let (questions, answered, owner_questions) = questions(project);
-    let sous = [("acme", true), ("demo", true)]
+    // The demo's sous-chef started fresh: its session could not be resumed.
+    let sous = [("acme", false), ("demo", true)]
         .into_iter()
         .filter(|(n, _)| project.is_none_or(|p| p == *n))
-        .map(|(name, alive)| SousRow {
+        .map(|(name, fresh)| SousRow {
             name: name.into(),
-            alive,
-            fresh: false,
+            alive: true,
+            fresh,
         })
         .collect();
     Snapshot {

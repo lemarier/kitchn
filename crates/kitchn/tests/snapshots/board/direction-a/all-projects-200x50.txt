@@ -10,7 +10,7 @@
                    │  │ acme #44  export invoices as csv    12m │ │ acme rename the export settings p…  38m │ │ acme #37  fix the flaky login redi…  2m │ │ acme #41  add rate limiter to the …  1m │
  sous-chef         │  │ ? asked its sous-chef · claude    ●○○○○ │ │ ● done: inspection next · claude  ●●○○○ │ │ ● fixing (round 2) · claude · r…  ●●●○○ │ │ ● cooking · claude                ●○○○○ │
   ● acme           │  │ ↳ export endpoint drafted; asked which… │ │ ↳ done: page renamed, old URL redirects │ │ ↳ fixing finding 2: the redirect waits… │ │ ↳ limiter middleware wired into the ro… │
-  ● demo           │  ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯
+  ● demo fresh     │  ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯ ╰─────────────────────────────────────────╯
                    │  ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮ ╭─────────────────────────────────────────╮
  f everything      │  │ acme #42  move billing webhooks on…  6m │ │ demo #7  onboarding checklist copy      │ │ acme PR #118  review                 3m │
                    │  │ ● inspecting · codex              ●●○○○ │ │ ◌ starting · claude               ●○○○○ │ │ ● working · codex                       │

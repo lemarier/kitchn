@@ -318,14 +318,14 @@ fn merged(old: &[Window], new: &[Window]) -> Option<Vec<Window>> {
 struct SaveLock(File);
 
 impl SaveLock {
-    /// Waits for the lock up to [`SAVE_WAIT`]; `None` when it stays taken.
-    fn take(dir: &Path) -> Option<Self> {
+    /// Waits for the lock up to `wait`; `None` when it stays taken.
+    fn take(dir: &Path, wait: Duration) -> Option<Self> {
         let file = File::create(dir.join("claude.lock")).ok()?;
         let began = Instant::now();
         loop {
             match file.try_lock() {
                 Ok(()) => return Some(Self(file)),
-                Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < SAVE_WAIT => {
+                Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => return None,
@@ -343,12 +343,17 @@ impl Drop for SaveLock {
 /// Saves Claude's windows (nothing when `new` is empty), replacing the file
 /// whole so a reader never sees half of it.
 fn save_claude(path: &Path, new: &[Window]) -> Result<()> {
+    save_claude_within(path, new, SAVE_WAIT)
+}
+
+/// [`save_claude`], waiting up to `wait` for another save to finish.
+fn save_claude_within(path: &Path, new: &[Window], wait: Duration) -> Result<()> {
     if new.is_empty() {
         return Ok(());
     }
     let dir = path.parent().context("usage file has no folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let _lock = SaveLock::take(dir).context("another save holds the usage lock")?;
+    let _lock = SaveLock::take(dir, wait).context("another save holds the usage lock")?;
     let Some(windows) = merged(&read_claude_file(path), new) else {
         return Ok(());
     };
@@ -994,6 +999,9 @@ mod tests {
 
     const NOW: u64 = 1_798_000_000;
     const LIMIT: Duration = Duration::from_millis(500);
+    /// A limit for a line that ends by itself: far past its run, so a
+    /// loaded machine never cuts it.
+    const ROOM: Duration = Duration::from_secs(10);
 
     const UTC: Zone = Zone(|_| Some(0));
 
@@ -1135,7 +1143,9 @@ mod tests {
                         1 => w(SEVEN_DAYS, used, NOW + 99, at),
                         _ => overage(used, NOW + 99, at),
                     };
-                    save_claude(&path, &[one])
+                    // Each waits as long as a loaded machine needs: the
+                    // test is about the merge, not the 1 s production wait.
+                    save_claude_within(&path, &[one], Duration::from_mins(1))
                 })
             })
             .collect();
@@ -1170,7 +1180,7 @@ mod tests {
         // The user's line reads the payload, as a real one does.
         let claude = claude_with_line(dir.path(), "printf 'mine:'; head -c 13");
         let cmd = user_status_command(&claude).unwrap_or_default();
-        let out = run_user_line(&cmd, PAYLOAD.as_bytes(), LIMIT);
+        let out = run_user_line(&cmd, PAYLOAD.as_bytes(), ROOM);
         assert_eq!(String::from_utf8_lossy(&out), "mine:{\"session_id\"");
     }
 
@@ -1194,9 +1204,9 @@ mod tests {
 
     #[test]
     fn a_failing_or_hanging_user_line_prints_nothing_in_time() {
-        assert!(run_user_line("exit 3", b"{}", LIMIT).is_empty());
+        assert!(run_user_line("exit 3", b"{}", ROOM).is_empty());
         assert_eq!(
-            run_user_line("echo partial; exit 3", b"{}", LIMIT),
+            run_user_line("echo partial; exit 3", b"{}", ROOM),
             b"partial\n"
         );
         let began = Instant::now();
@@ -1221,7 +1231,8 @@ mod tests {
             "sh -c 'echo $$ > {}; exec sleep 30' | cat",
             pid_file.display()
         );
-        assert!(run_user_line(&cmd, b"{}", LIMIT).is_empty());
+        // Long enough for the pipeline to record its pid when loaded.
+        assert!(run_user_line(&cmd, b"{}", Duration::from_secs(3)).is_empty());
         let pid = fs::read_to_string(&pid_file).unwrap_or_default();
         let pid = pid.trim();
         assert!(!pid.is_empty());
@@ -1243,7 +1254,7 @@ mod tests {
     fn the_users_line_is_cut_at_the_cap() {
         let out = run_user_line("head -c 1000000 /dev/zero", b"{}", Duration::from_secs(5));
         assert_eq!(out.len(), USER_LINE_MAX);
-        assert_eq!(run_user_line("printf abc", b"{}", LIMIT), b"abc");
+        assert_eq!(run_user_line("printf abc", b"{}", ROOM), b"abc");
     }
 
     #[test]

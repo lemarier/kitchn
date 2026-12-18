@@ -32,11 +32,17 @@ pub fn quiet_when_closed(main: impl FnOnce() -> ExitCode) -> ExitCode {
     }
 }
 
-/// Whether a command's error is a broken pipe: its output's reader went away.
+/// Whether a command's error is a broken pipe: its output's reader went
+/// away. JSON written straight to stdout fails as a `serde_json::Error`,
+/// which keeps the io error's kind but not the error in its chain.
 pub fn is_broken_pipe(e: &anyhow::Error) -> bool {
-    e.chain()
-        .filter_map(|c| c.downcast_ref::<io::Error>())
-        .any(|e| e.kind() == io::ErrorKind::BrokenPipe)
+    e.chain().any(|c| {
+        let kind = c
+            .downcast_ref::<io::Error>()
+            .map(io::Error::kind)
+            .or_else(|| c.downcast_ref::<serde_json::Error>()?.io_error_kind());
+        kind == Some(io::ErrorKind::BrokenPipe)
+    })
 }
 
 fn message(payload: &(dyn Any + Send)) -> Option<&str> {
@@ -85,6 +91,34 @@ mod tests {
         let other = anyhow::Error::from(io::Error::from(io::ErrorKind::NotFound));
         assert!(!is_broken_pipe(&other));
         assert!(!is_broken_pipe(&anyhow::anyhow!("broken pipe")));
+    }
+
+    /// A writer whose reader went away, or that fails with `kind`.
+    struct Failing(io::ErrorKind);
+    impl io::Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_written_into_a_closed_pipe_is_a_broken_pipe() {
+        let rows = vec!["row"; 10_000];
+        let failed = |kind| {
+            let e = serde_json::to_writer(Failing(kind), &rows)
+                .err()
+                .unwrap_or_else(|| unreachable!("the writer fails"));
+            anyhow::Error::from(e).context("printing the tasks")
+        };
+        assert!(is_broken_pipe(&failed(io::ErrorKind::BrokenPipe)));
+        assert!(!is_broken_pipe(&failed(io::ErrorKind::StorageFull)));
+        let syntax = serde_json::from_str::<u8>("x")
+            .err()
+            .map(anyhow::Error::from);
+        assert!(syntax.is_some_and(|e| !is_broken_pipe(&e)));
     }
 
     #[test]

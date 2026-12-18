@@ -68,7 +68,12 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/kitchn" "dist/$name/kitchn"
           strip -x "dist/$name/kitchn"
-          lipo -archs "dist/$name/kitchn"
+          case "$TARGET" in
+            aarch64-apple-darwin) arch=arm64 ;;
+            x86_64-apple-darwin) arch=x86_64 ;;
+            *) echo "::error::unknown target $TARGET"; exit 1 ;;
+          esac
+          [ "$(lipo -archs "dist/$name/kitchn")" = "$arch" ]
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/$name/"
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
           tar -tzf "dist/$name.tar.gz"

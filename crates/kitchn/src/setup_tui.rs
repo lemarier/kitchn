@@ -121,8 +121,37 @@ pub enum Outcome {
     Cancel,
 }
 
+/// The values a form opened with: saving applies only what differs from
+/// them, over a fresh read of the settings, so a change made elsewhere
+/// meanwhile survives.
+struct Opened {
+    owner: String,
+    prefix: String,
+    min_free: String,
+    gh: usize,
+    own: Stations,
+}
+
+/// `fresh`, with each station field that `now` changed from `opened`.
+fn apply_changes(fresh: &Stations, opened: &Stations, now: &Stations) -> Stations {
+    let mut out = fresh.clone();
+    for post in Post::ALL {
+        let (was, is) = (opened.get(post), now.get(post));
+        let s = out.get_mut(post);
+        if was.agent != is.agent {
+            s.agent = is.agent;
+        }
+        if was.model != is.model {
+            s.model.clone_from(&is.model);
+        }
+    }
+    out
+}
+
 /// The form's state.
 pub struct Form {
+    /// What it opened with.
+    opened: Opened,
     owner: String,
     prefix: String,
     /// The prefix was typed by hand: stop deriving it from the name.
@@ -165,7 +194,26 @@ impl Form {
             .as_ref()
             .and_then(|u| accounts.iter().position(|a| &a.login == u))
             .map_or(0, |i| i + 1);
+        // A project's form sets what the project stores, even where it
+        // equals the global value; the global form, the global stations.
+        let own = project.map_or_else(
+            || current.stations.clone(),
+            |p| {
+                current
+                    .projects
+                    .get(p)
+                    .map(|c| c.stations.clone())
+                    .unwrap_or_default()
+            },
+        );
         Self {
+            opened: Opened {
+                owner: current.owner.clone(),
+                prefix: current.branch_prefix.clone(),
+                min_free: current.min_free_gb.to_string(),
+                gh,
+                own: own.clone(),
+            },
             fields: if project.is_some() {
                 &Field::PROJECT
             } else {
@@ -179,18 +227,7 @@ impl Form {
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
-            // A project's form sets what the project stores, even where it
-            // equals the global value; the global form, the global stations.
-            own: project.map_or_else(
-                || current.stations.clone(),
-                |p| {
-                    current
-                        .projects
-                        .get(p)
-                        .map(|c| c.stations.clone())
-                        .unwrap_or_default()
-                },
-            ),
+            own,
             base: Stations::default(),
             min_free: current.min_free_gb.to_string(),
             palette: if palette_already {
@@ -305,9 +342,10 @@ impl Form {
         }
     }
 
-    /// The settings as typed, or what is wrong with them. For a project's
+    /// `base`, a fresh read of the settings, with the fields changed in the
+    /// form since it opened; or what is wrong with them. For a project's
     /// form, `base` is the project's settings (`for_project`), and its
-    /// stations as set in the form are under `projects`.
+    /// stations as set are under `projects`.
     ///
     /// # Errors
     /// A message for the first invalid field.
@@ -333,20 +371,37 @@ impl Form {
                 a.login, a.login
             ));
         }
+        let was = &self.opened;
         let mut c = base.clone();
-        owner.clone_into(&mut c.owner);
-        prefix.clone_into(&mut c.branch_prefix);
-        c.stations = self.base.overridden_by(&self.own);
+        if self.owner != was.owner {
+            owner.clone_into(&mut c.owner);
+        }
+        if self.prefix != was.prefix {
+            prefix.clone_into(&mut c.branch_prefix);
+        }
         if let Some(p) = &self.project {
             // What the project stores: saved as it is (save_choice).
-            c.projects.entry(p.clone()).or_default().stations = self.own.clone();
+            let fresh = base
+                .projects
+                .get(p)
+                .map(|x| x.stations.clone())
+                .unwrap_or_default();
+            let own = apply_changes(&fresh, &was.own, &self.own);
+            c.stations = self.base.overridden_by(&own);
+            c.projects.entry(p.clone()).or_default().stations = own;
+        } else {
+            c.stations = apply_changes(&base.stations, &was.own, &self.own);
         }
-        c.gh_user = self
-            .gh
-            .checked_sub(1)
-            .and_then(|i| self.accounts.get(i))
-            .map(|a| a.login.clone());
-        c.min_free_gb = min_free_gb;
+        if self.gh != was.gh {
+            c.gh_user = self
+                .gh
+                .checked_sub(1)
+                .and_then(|i| self.accounts.get(i))
+                .map(|a| a.login.clone());
+        }
+        if self.min_free != was.min_free {
+            c.min_free_gb = min_free_gb;
+        }
         c.validate().map_err(|e| e.to_string())?;
         Ok((c, self.palette == Palette::Load))
     }
@@ -1128,6 +1183,47 @@ mod tests {
         assert_eq!(
             global.for_project("eu").station(Post::Cook).1.as_deref(),
             Some("sol")
+        );
+    }
+
+    #[test]
+    fn a_change_made_elsewhere_survives_an_unrelated_save() {
+        let mut global = Config::for_name("Dana");
+        global
+            .projects
+            .insert("eu".into(), kitchn_core::ProjectConfig::default());
+        let mut f = project_form(&global);
+        // Elsewhere, the project's cook model changes.
+        if let Some(eu) = global.projects.get_mut("eu") {
+            eu.stations.cook.model = Some("luna".into());
+        }
+        while f.field() != Field::Station(Post::Inspector) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Right);
+        save_eu(&f, &mut global);
+        let eu = global.for_project("eu");
+        assert_eq!(
+            (
+                eu.station(Post::Cook).1.as_deref(),
+                eu.station(Post::Inspector).0
+            ),
+            (Some("luna"), Some(Agent::Claude))
+        );
+        // The global form: only the edited station field is applied.
+        let mut g = at_station(Post::Gardener);
+        typed(&mut g, "sol");
+        let mut fresh = Config::for_name("Dana");
+        fresh.stations.cook.model = Some("luna".into());
+        fresh.min_free_gb = 99;
+        let (c, _) = g.result(&fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (
+                c.stations.cook.model.as_deref(),
+                c.stations.gardener.model.as_deref(),
+                c.min_free_gb
+            ),
+            (Some("luna"), Some("sol"), 99)
         );
     }
 

@@ -61,6 +61,20 @@ goes in the question. `--action` says what a yes does and `--about` names the
 worker: for push and pr the board shows the commits and files that would go
 out. Then stop: the answer arrives as "Answer from {{ owner }} (Qn): …".
 
+## Memory
+
+kitchn keeps short facts about this project outside the repository and puts
+them in every brief: all.md for every role, cook.md, inspector.md,
+expediter.md, commis.md, gardener.md and sous.md for one. Workers propose
+facts; lines that start with "kitchn memory proposal" carry one. Accept a
+fact that will hold for later work with `{{ kitchn }} memory accept <id>`
+(`--edit "<better wording>"` to tighten it), else `{{ kitchn }} memory reject
+<id> --why "<reason>"`. When only {{ owner }} can judge one, put it on the board
+with `{{ kitchn }} ask --action decision`. Add a fact yourself with
+`{{ kitchn }} remember "<fact>" [--role <role>]`; `{{ kitchn }} memory list` shows
+them all. Keep entries short and true; a file over its cap refuses new ones
+until pruned.
+
 ## Journal
 
 Keep {{ journal }}: decisions (what, who, when), open questions for {{ owner }},
@@ -101,4 +115,4 @@ Ask {{ owner }} first, one action per question, in plain words:
 
 Never: edit files or write code yourself (cooks do), merge, or add AI
 attribution anywhere.
-{% include "parts/standards.md" %}
+{% include "parts/standards.md" %}{% include "parts/memory.md" %}

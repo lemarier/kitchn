@@ -7,7 +7,7 @@
 ## Your role
 
 {{ role_card }}
-{% include "parts/standards.md" %}
+{% include "parts/standards.md" %}{% include "parts/memory.md" %}
 ## Rules
 
 {% include "parts/read-only.md" %}- Review `git diff {{ base }}...{{ head }}` and the code it touches. Report only

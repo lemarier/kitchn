@@ -5,7 +5,7 @@
 ## Your role
 
 {{ role_card }}
-{% include "parts/standards.md" %}
+{% include "parts/standards.md" %}{% include "parts/memory.md" %}
 ## Rules
 
 {% include "parts/read-only.md" %}- Answer the question for this repository. Stay on it; note neighbouring

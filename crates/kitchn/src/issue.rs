@@ -201,6 +201,7 @@ fn render_draft(home: &Home, repo: &Repo, title: &str) -> Result<String> {
             repo.name
         ),
     }
+    let memory = crate::memory::for_brief(home, &repo.root, kitchn_core::MemoryFile::All)?;
     Ok(Briefs::new()?.render(
         "issue-draft.md",
         &IssueDraftBrief {
@@ -213,6 +214,7 @@ fn render_draft(home: &Home, repo: &Repo, title: &str) -> Result<String> {
             kitchn: shell_word(&kitchn_exe()),
             host: repo.host.kind().to_owned(),
         },
+        &memory,
     )?)
 }
 

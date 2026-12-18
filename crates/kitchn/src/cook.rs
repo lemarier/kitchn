@@ -297,6 +297,8 @@ fn render_brief(
     )?
     .trim()
     .to_owned();
+    let memory =
+        crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Cook)?;
     Ok(Briefs::new()?.render(
         "cook.md",
         &CookBrief {
@@ -331,6 +333,7 @@ fn render_brief(
                 .map(|c| c.for_project(&repo.project).skills)
                 .unwrap_or_default(),
         },
+        &memory,
     )?)
 }
 

@@ -72,6 +72,18 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    /// A project memory file would pass its size cap.
+    #[error(
+        "{file} would be {size} bytes, over its {cap}-byte cap: prune it first (kitchn memory list, then edit or delete entries)"
+    )]
+    MemoryFull {
+        /// The file, such as `cook.md`.
+        file: &'static str,
+        /// Its size with the new entry.
+        size: u64,
+        /// The cap (`memoryMaxBytes`).
+        cap: u64,
+    },
     /// A brief template failed to parse or render.
     #[error("brief template: {0}")]
     Template(String),

@@ -450,6 +450,8 @@ fn render_brief(
     goal: &str,
 ) -> Result<String> {
     let standards_dir = install_standards(home.root())?;
+    let memory =
+        crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Gardener)?;
     Ok(Briefs::new()?.render(
         "plan.md",
         &PlanBrief {
@@ -469,6 +471,7 @@ fn render_brief(
             research: research.to_vec(),
             goal: goal.to_owned(),
         },
+        &memory,
     )?)
 }
 

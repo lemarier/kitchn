@@ -26,6 +26,7 @@ mod hook;
 mod inspect;
 mod issue;
 mod launch;
+mod memory;
 mod next;
 mod ops;
 mod peek;
@@ -247,6 +248,29 @@ enum Command {
         /// The task it is about, when not your own (a sous-chef asking about a cook).
         #[arg(long)]
         about: Option<String>,
+    },
+    /// Remember a fact about this project for later briefs. From the owner's
+    /// terminal or the sous-chef it is kept at once; from another worker it
+    /// is proposed to the sous-chef.
+    Remember {
+        /// The fact, one short line.
+        text: String,
+        /// Only for this role: cook, inspector, expediter, commis, gardener
+        /// or sous (default: all).
+        #[arg(long, default_value = "all")]
+        role: kitchn_core::MemoryFile,
+        /// A folder inside the project (the owner's terminal only; workers
+        /// use their own project).
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// The project's memory: list it, or accept or reject a proposed fact.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+        /// A folder inside the project (the owner's terminal only).
+        #[arg(short = 'C', default_value = ".", global = true)]
+        dir: std::path::PathBuf,
     },
     /// Tie a pull request to a cook by hand; the heartbeat then watches it.
     Attach {
@@ -546,6 +570,36 @@ enum PlanAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum MemoryAction {
+    /// Every file's entries and the pending proposals.
+    List {
+        /// Only this role's file: all, cook, inspector, expediter, commis,
+        /// gardener or sous.
+        #[arg(long)]
+        role: Option<kitchn_core::MemoryFile>,
+        /// Only the pending proposals.
+        #[arg(long)]
+        proposals: bool,
+    },
+    /// Keep a proposed fact (the sous-chef or the owner).
+    Accept {
+        /// The proposal's id.
+        id: String,
+        /// Keep this wording instead.
+        #[arg(long)]
+        edit: Option<String>,
+    },
+    /// Drop a proposed fact (the sous-chef or the owner).
+    Reject {
+        /// The proposal's id.
+        id: String,
+        /// Why, noted in the proposer's feed.
+        #[arg(long)]
+        why: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SousAction {
     /// Start or reopen it, with its board.
     Ensure,
@@ -625,6 +679,7 @@ fn run(cli: Cli) -> Result<()> {
             },
         ),
         Command::Attach { id, pr } => ci::attach(&id, pr),
+        cmd @ (Command::Remember { .. } | Command::Memory { .. }) => run_memory(cmd),
         Command::Answer {
             by,
             question,
@@ -661,6 +716,19 @@ fn run(cli: Cli) -> Result<()> {
         } => dishwash::restore(&task),
         Command::Dishwash { confirm, ids, .. } => dishwash::run(confirm, &ids),
         cmd @ Command::Headless { .. } => run_headless(cmd),
+    }
+}
+
+/// `kitchn remember` and `kitchn memory`.
+fn run_memory(cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Remember { text, role, dir } => memory::run_remember(&text, role, &dir),
+        Command::Memory { action, dir } => match action {
+            MemoryAction::List { role, proposals } => memory::run_list(role, proposals, &dir),
+            MemoryAction::Accept { id, edit } => memory::run_accept(&id, edit.as_deref(), &dir),
+            MemoryAction::Reject { id, why } => memory::run_reject(&id, why.as_deref(), &dir),
+        },
+        _ => anyhow::bail!("not a memory command"),
     }
 }
 

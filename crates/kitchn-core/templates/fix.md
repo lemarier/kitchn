@@ -9,7 +9,7 @@ You are a fresh agent taking over an existing branch for one fix round. Read
 `git log` and the diff against the base to learn what was done. Your scope is
 the findings below: verify each against the code, fix the real ones, and
 decline the others with a reason. Do not redo or widen the original work.
-
+{% include "parts/memory.md" %}
 ## The original brief
 
 Its role, standards, authority and commit rules still apply. Its finish steps are

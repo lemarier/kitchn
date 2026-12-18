@@ -103,12 +103,62 @@ pub enum Post {
     Gardener,
 }
 
+impl Post {
+    /// Every post, in the brigade's order.
+    pub const ALL: [Self; 6] = [
+        Self::SousChef,
+        Self::Cook,
+        Self::Inspector,
+        Self::Expediter,
+        Self::Commis,
+        Self::Gardener,
+    ];
+
+    /// Its name on screen.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SousChef => "Sous-chef",
+            Self::Cook => "Cook",
+            Self::Inspector => "Inspector",
+            Self::Expediter => "Expediter",
+            Self::Commis => "Commis",
+            Self::Gardener => "Gardener",
+        }
+    }
+
+    /// What it does, in one line.
+    #[must_use]
+    pub const fn what(self) -> &'static str {
+        match self {
+            Self::SousChef => "Coordinates the project in its tab, under the board.",
+            Self::Cook => "Writes the code for a task, and its fix rounds.",
+            Self::Inspector => "Checks a finished result, read only.",
+            Self::Expediter => "Reviews pull requests.",
+            Self::Commis => "Researches a question.",
+            Self::Gardener => "Plans and keeps issues tidy.",
+        }
+    }
+
+    /// kitchn's agent for it when no station sets one: `None` for the
+    /// inspector, which takes the agent that did not write the result.
+    #[must_use]
+    pub const fn default_agent(self) -> Option<Agent> {
+        match self {
+            Self::Inspector => None,
+            Self::Expediter => Some(Agent::Codex),
+            Self::SousChef | Self::Cook | Self::Commis | Self::Gardener => Some(Agent::Claude),
+        }
+    }
+}
+
 /// Every post's station.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct Stations {
-    /// The sous-chef (Claude only: it resumes by session id).
+    /// The sous-chef. Claude resumes it by the session id kitchn gives it;
+    /// Codex by the session kitchn finds in `~/.codex/sessions`.
     #[serde(skip_serializing_if = "Station::is_unset")]
     pub sous_chef: Station,
     /// Cooks and their fix rounds.
@@ -139,6 +189,18 @@ impl Stations {
             Post::Expediter => &self.expediter,
             Post::Commis => &self.commis,
             Post::Gardener => &self.gardener,
+        }
+    }
+
+    /// The station of `post`, to edit.
+    pub const fn get_mut(&mut self, post: Post) -> &mut Station {
+        match post {
+            Post::SousChef => &mut self.sous_chef,
+            Post::Cook => &mut self.cook,
+            Post::Inspector => &mut self.inspector,
+            Post::Expediter => &mut self.expediter,
+            Post::Commis => &mut self.commis,
+            Post::Gardener => &mut self.gardener,
         }
     }
 
@@ -302,12 +364,7 @@ impl Config {
     #[must_use]
     pub fn station(&self, post: Post) -> (Option<Agent>, Option<String>) {
         let s = self.stations.get(post);
-        let default = match post {
-            Post::Inspector => None,
-            Post::Expediter => Some(Agent::Codex),
-            Post::SousChef | Post::Cook | Post::Commis | Post::Gardener => Some(Agent::Claude),
-        };
-        (s.agent.or(default), s.model.clone())
+        (s.agent.or(post.default_agent()), s.model.clone())
     }
 
     /// The cook's agent: its station's, else claude.
@@ -342,25 +399,12 @@ impl Config {
     /// # Errors
     /// [`Error::Invalid`] naming the bad value.
     pub fn validate(&self) -> Result<()> {
-        let sous =
+        let all =
             std::iter::once(&self.stations).chain(self.projects.values().map(|p| &p.stations));
-        for st in sous {
-            if st.sous_chef.agent == Some(Agent::Codex) {
-                return Err(Error::Invalid(
-                    "the sous-chef runs on claude for now (stations.sousChef.agent)".into(),
-                ));
-            }
-            let models = [
-                &st.sous_chef,
-                &st.cook,
-                &st.inspector,
-                &st.expediter,
-                &st.commis,
-                &st.gardener,
-            ];
-            if let Some(m) = models
+        for st in all {
+            if let Some(m) = Post::ALL
                 .iter()
-                .filter_map(|x| x.model.as_deref())
+                .filter_map(|p| st.get(*p).model.as_deref())
                 .find(|m| !valid_model(m))
             {
                 return Err(Error::Invalid(format!("{m:?} is not a model name")));
@@ -547,6 +591,31 @@ mod tests {
     }
 
     #[test]
+    fn every_post_has_its_station_and_default() {
+        let mut s = Stations::default();
+        for (i, p) in Post::ALL.iter().enumerate() {
+            s.get_mut(*p).model = Some(format!("m{i}"));
+        }
+        assert_eq!(s.sous_chef.model.as_deref(), Some("m0"));
+        assert_eq!(s.gardener.model.as_deref(), Some("m5"));
+        assert_eq!(
+            Post::ALL.map(|p| s.get(p).model.clone().unwrap_or_default()),
+            ["m0", "m1", "m2", "m3", "m4", "m5"]
+        );
+        assert_eq!(
+            Post::ALL.map(Post::default_agent),
+            [
+                Some(Agent::Claude),
+                Some(Agent::Claude),
+                None,
+                Some(Agent::Codex),
+                Some(Agent::Claude),
+                Some(Agent::Claude)
+            ]
+        );
+    }
+
+    #[test]
     fn beyond_keeps_only_what_differs() {
         let global = Stations {
             cook: Station {
@@ -573,10 +642,19 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_sous_chef_and_odd_models_are_refused() {
+    fn a_codex_sous_chef_is_accepted_and_odd_models_are_refused() {
         let mut c = Config::for_name("Dana");
         c.stations.sous_chef.agent = Some(Agent::Codex);
-        assert!(c.validate().is_err());
+        assert!(c.validate().is_ok());
+        c.projects.insert("eu".into(), ProjectConfig::default());
+        if let Some(p) = c.projects.get_mut("eu") {
+            p.stations.gardener.model = Some("luna sol".into());
+        }
+        assert!(
+            c.validate()
+                .is_err_and(|e| e.to_string().contains("luna sol")),
+            "a project's model is checked too"
+        );
         let mut c = Config::for_name("Dana");
         c.stations.cook.model = Some("opus; rm -rf".into());
         assert!(c.validate().is_err());

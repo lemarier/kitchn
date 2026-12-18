@@ -135,6 +135,14 @@ its palette to Rex.
 kitchn setup
 ```
 
+Its Stations section picks who works each post (sous-chef, cook, inspector,
+expediter, commis, gardener): an agent, claude or codex (unset keeps kitchn's
+default), and a model, passed to the agent as `--model` as written.
+`kitchn setup <project>` sets a project's own stations, which override the
+global ones field by field; `kitchn config` lists who works each post. A Codex
+sous-chef reopens its Codex session (`codex resume`) once kitchn has found it
+in `~/.codex/sessions`; otherwise it starts again from its brief and journal.
+
 **5. Boot a repository.**
 
 ```sh

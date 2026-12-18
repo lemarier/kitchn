@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Agent, Config, Home, ProjectConfig, install_standards};
+use kitchn_core::{Agent, Config, Home, Post, ProjectConfig, install_standards};
 
 use crate::repo::on_path;
 
@@ -152,7 +152,7 @@ pub fn tool_checks() -> Vec<Tool> {
             name: "codex",
             found: on_path("codex") || env("KR_CODEX_BIN"),
             needed: false,
-            what: "Codex, for inspections",
+            what: "Codex: inspections, and posts set to it",
         },
         Tool {
             name: "git-cow",
@@ -314,21 +314,25 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
     }
     writeln!(
         out,
-        "\nReady. Per project (a GitHub account, a prefix): kitchn setup <project>"
+        "\nReady. Per project (a GitHub account, a prefix, stations): kitchn setup <project>"
     )?;
     Ok(())
 }
 
-/// What `chosen` changes from `global`, as a project's overrides.
-fn overrides(global: &Config, chosen: &Config) -> ProjectConfig {
-    let mut p = ProjectConfig::default();
-    if chosen.gh_user != global.gh_user {
-        p.gh_user.clone_from(&chosen.gh_user);
-    }
-    if chosen.branch_prefix != global.branch_prefix {
-        p.branch_prefix = Some(chosen.branch_prefix.clone());
-    }
-    p.stations = chosen.stations.beyond(&global.stations);
+/// `project`'s overrides after a form chose `chosen`: its account and prefix
+/// where they differ from `global`, its stations as the form set them (else
+/// what differs from the global ones), and the rest (skills) as stored.
+fn overrides(global: &Config, project: &str, chosen: &Config) -> ProjectConfig {
+    let mut p = global.projects.get(project).cloned().unwrap_or_default();
+    p.gh_user = chosen
+        .gh_user
+        .clone()
+        .filter(|_| chosen.gh_user != global.gh_user);
+    p.branch_prefix = Some(chosen.branch_prefix.clone()).filter(|b| *b != global.branch_prefix);
+    p.stations = chosen.projects.get(project).map_or_else(
+        || chosen.stations.beyond(&global.stations),
+        |c| c.stations.clone(),
+    );
     p
 }
 
@@ -345,7 +349,7 @@ pub fn save_choice(
         *global = chosen;
         return Ok(format!("saved {}", path.display()));
     };
-    let p = overrides(global, &chosen);
+    let p = overrides(global, project, &chosen);
     if p == ProjectConfig::default() {
         global.projects.remove(project);
     } else {
@@ -366,7 +370,7 @@ pub fn save_choice(
     Ok(said)
 }
 
-/// `kitchn setup <project>`: that project's account, prefix and agent.
+/// `kitchn setup <project>`: that project's account, prefix and stations.
 fn setup_project(home: &Home, mut global: Config, project: &str) -> Result<()> {
     use std::io::IsTerminal;
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
@@ -382,7 +386,8 @@ fn setup_project(home: &Home, mut global: Config, project: &str) -> Result<()> {
         true,
         &crate::account::accounts(),
         Some(project),
-    );
+    )
+    .under(&global.stations);
     let Some((chosen, _)) = crate::setup_tui::run(form, &merged)? else {
         println!("setup cancelled; nothing changed");
         return Ok(());
@@ -407,6 +412,45 @@ fn editor() -> Vec<String> {
     vec!["open".into(), "-t".into(), "-W".into()]
 }
 
+/// Who works each post, as comment lines under `kitchn config`: the global
+/// stations (marking kitchn's defaults), then each project's overrides.
+fn stations_summary(c: &Config) -> Vec<String> {
+    let mut lines = vec!["# stations (agent · model):".to_owned()];
+    for post in Post::ALL {
+        let (agent, model) = c.station(post);
+        let agent = match (agent, c.stations.get(post).agent) {
+            (None, _) => "the other agent".to_owned(),
+            (Some(a), None) => format!("{a} (default)"),
+            (Some(a), Some(_)) => a.to_string(),
+        };
+        lines.push(format!(
+            "#   {:<10} {agent} · {}",
+            post.label().to_lowercase(),
+            model.as_deref().unwrap_or("default model")
+        ));
+    }
+    for (name, p) in &c.projects {
+        let own: Vec<String> = Post::ALL
+            .iter()
+            .filter_map(|post| {
+                let s = p.stations.get(*post);
+                let set: Vec<&str> = s
+                    .agent
+                    .map(Agent::as_str)
+                    .into_iter()
+                    .chain(s.model.as_deref())
+                    .collect();
+                (!set.is_empty())
+                    .then(|| format!("{} {}", post.label().to_lowercase(), set.join(" · ")))
+            })
+            .collect();
+        if !own.is_empty() {
+            lines.push(format!("# {name} overrides: {}", own.join("; ")));
+        }
+    }
+    lines
+}
+
 /// `kitchn config [edit]`.
 pub fn run_config(edit: bool) -> Result<()> {
     let home = Home::from_env()?;
@@ -419,6 +463,12 @@ pub fn run_config(edit: bool) -> Result<()> {
     if !edit {
         println!("{}", fs::read_to_string(&path)?.trim_end());
         println!("# {}", path.display());
+        // An invalid file is shown above, then refused, as any command would.
+        let config = Config::read(&home)
+            .with_context(|| format!("{} is not valid (kitchn config edit)", path.display()))?;
+        for line in stations_summary(&config) {
+            println!("{line}");
+        }
         return Ok(());
     }
     let cmd = editor();
@@ -449,14 +499,43 @@ mod tests {
     fn overrides_keep_only_what_differs() {
         let global = Config::for_name("Dana");
         let mut chosen = global.clone();
-        assert_eq!(overrides(&global, &chosen), ProjectConfig::default());
+        assert_eq!(overrides(&global, "eu", &chosen), ProjectConfig::default());
         chosen.gh_user = Some("work".into());
         chosen.stations.cook.agent = Some(Agent::Codex);
-        let p = overrides(&global, &chosen);
+        let p = overrides(&global, "eu", &chosen);
         assert_eq!(
             (p.gh_user.as_deref(), p.branch_prefix, p.stations.cook.agent),
             (Some("work"), None, Some(Agent::Codex))
         );
+    }
+
+    #[test]
+    fn config_lists_stations_and_project_overrides() {
+        let mut c = Config::for_name("Dana");
+        c.stations.sous_chef.agent = Some(Agent::Codex);
+        c.stations.cook.model = Some("claude-fable-5-2".into());
+        let mut eu = ProjectConfig::default();
+        eu.stations.cook.agent = Some(Agent::Codex);
+        eu.stations.cook.model = Some("luna".into());
+        eu.stations.gardener.model = Some("sol".into());
+        c.projects.insert("eu".into(), eu);
+        c.projects.insert("bare".into(), ProjectConfig::default());
+        let lines = stations_summary(&c);
+        assert_eq!(
+            lines.get(..4).map(<[String]>::to_vec),
+            Some(vec![
+                "# stations (agent · model):".to_owned(),
+                "#   sous-chef  codex · default model".to_owned(),
+                "#   cook       claude (default) · claude-fable-5-2".to_owned(),
+                "#   inspector  the other agent · default model".to_owned(),
+            ])
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("# eu overrides: cook codex · luna; gardener sol")
+        );
+        assert!(!lines.iter().any(|l| l.contains("bare")), "{lines:?}");
+        assert_eq!(stations_summary(&Config::default()).len(), 7);
     }
 
     #[test]

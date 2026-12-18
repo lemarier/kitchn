@@ -47,8 +47,8 @@ earned, never assumed.
 — [David Lemarier](https://lemarier.ca)
 
 > [!NOTE]
-> kitchn is early and changes quickly. It runs on macOS with Rex today. Build
-> it from source (below); there is no crates.io release yet.
+> kitchn is early and changes quickly. It runs on macOS with Rex today, from a
+> release binary or a source build (below); there is no crates.io release.
 
 ## The brigade
 
@@ -106,21 +106,40 @@ task names.
 - macOS with the Rex terminal app installed.
 - [Claude Code](https://claude.com/claude-code) (`claude`), logged in.
   [Codex](https://github.com/openai/codex) is optional, for inspections.
-- git, rustup and [just](https://just.systems).
+- git. To build from source, also rustup and [just](https://just.systems).
 - The CLI for where your code lives: `gh` for GitHub, `glab` for GitLab, or
   `az` with the `azure-devops` extension for Azure DevOps, logged in. A
   repository without a remote works too, with written tasks only.
 
-**2. Install.**
+**2. Install.** On Apple Silicon or Intel:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh
+```
+
+To read the script before it runs:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh
+less install.sh
+sh install.sh
+```
+
+It installs the latest release's binary into `~/.local/bin` after checking it
+against the release's SHA256SUMS, and says how to add that folder to your
+`PATH` if it isn't there. Set `KITCHN_VERSION` (`... | KITCHN_VERSION=0.3.0 sh`)
+for a given release, or `KITCHN_INSTALL_DIR` for another folder. It checks for Rex and git and stops if
+either is missing.
+
+Or build from source, into `~/.cargo/bin`:
 
 ```sh
 git clone https://github.com/lemarier/kitchn && cd kitchn
 just install
 ```
 
-This builds `kitchn` into `~/.cargo/bin` (make sure it's on your `PATH`).
-
 **3. Link the skill.** kitchn's agents read it; the commands need nothing from it.
+From a clone of the repository:
 
 ```sh
 mkdir -p ~/.claude/skills
@@ -203,13 +222,13 @@ kitchn config            # show or edit your settings
 ## Development
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) first. You
-need rustup, Python 3.11+, just, and actionlint; the website also needs Node
+need rustup, Python 3.11+, just, actionlint and shellcheck; the website also needs Node
 22.12+ and pnpm.
 
 ```sh
 just skills-sync       # install current engineering guidance into an ignored local cache
 cargo fetch --locked   # checks run offline after this
-just check             # fmt, clippy, tests, build, docs, MSRV, workflow lint
+just check             # fmt, clippy, tests, install.sh, build, docs, MSRV, workflow lint
 just website-check     # website only; kept out of `just check`
 ```
 

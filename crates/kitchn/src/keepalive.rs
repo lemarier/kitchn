@@ -319,6 +319,15 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
             Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
+    // An open sous-chef not yet told what's new (its earlier tell failed,
+    // or it was busy when the watcher started) is told now.
+    if closed.is_none() {
+        failed.extend(
+            crate::changes::announce_built_in(&home, &rex, false)
+                .into_iter()
+                .map(|e| format!("what's new: {e}")),
+        );
+    }
     // Once a sweep, whatever the projects' state: open panes alone do not
     // mean events reach them.
     if let Err(e) = house_watcher(&home, &rex) {

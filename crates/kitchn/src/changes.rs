@@ -1,17 +1,17 @@
 //! What's new in kitchn: `CHANGES.md`, built into the binary, one section
 //! per version. After an update each sous-chef is told the sections it has
-//! not seen, once: the watcher tells the open ones when it starts on a newer
-//! build than the house last announced (`<home>/announced`), and a sous-chef
-//! that was off or closed is told when it next starts. What each was told
-//! last is `sous/<name>/announced`.
+//! not had, once: `sous/<name>/announced` names the last version it
+//! received. The watcher tells the open ones as it starts and each
+//! keep-alive sweep retries any not yet told; one that was off or closed is
+//! told in its opening message when it next starts.
 //!
-//! A starting sous-chef whose project memory is empty, and that has a journal
-//! or a handoff, is also asked once to import its project's durable facts
-//! (`sous/<name>/memory-import-asked`).
+//! A sous-chef whose project memory is empty, and that has a journal or a
+//! handoff, is asked once, in its opening message, to import its project's
+//! durable facts (`sous/<name>/memory-import-asked`).
 
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -32,8 +32,7 @@ pub const MAX_NOTE_BYTES: usize = 2048;
 /// it, that sous-chef is told when kitchn next ensures it.
 const LOCK_PATIENCE: Duration = Duration::from_secs(5);
 
-/// The file in a sous-chef's folder (or the house) naming the last version
-/// announced there.
+/// The file in a sous-chef's folder naming the last version it received.
 const ANNOUNCED: &str = "announced";
 
 /// The marker of a sous-chef asked to import its project's memory.
@@ -170,7 +169,8 @@ impl Changes {
 
     /// The line a sous-chef last told about `since` (never: `None`) gets on
     /// `current`, at most [`MAX_NOTE_BYTES`]: the newest sections that fit,
-    /// then where to read the rest. `None` when no section is newer.
+    /// then, only when some were left out, where to read them. `None` when
+    /// no section is newer.
     #[must_use]
     pub fn note(&self, current: Version, since: Option<Version>) -> Option<String> {
         let sections = self.between(since, current);
@@ -182,42 +182,31 @@ impl Changes {
             None => "kitchn changes".to_owned(),
         };
         let ask = "Tell each active cook what applies to it, in a line or two, with kitchn tell.";
-        let head = format!("kitchn {current} is installed:");
-        let rest_note = format!("(Older notes: {more}.)");
-        let mut shown: Vec<String> = Vec::new();
-        for s in &sections {
-            let line = s.one_line();
-            let candidate = [head.as_str()]
+        let lines: Vec<String> = sections.iter().map(|s| s.one_line()).collect();
+        // The most sections that fit, newest first, with the pointer when
+        // any is left out.
+        let fitting = (1..=lines.len()).rev().find_map(|shown| {
+            let kept = lines.get(..shown)?;
+            let pointer = (shown < lines.len()).then(|| format!("(Older notes: {more}.)"));
+            let text = [format!("kitchn {current} is installed:")]
                 .into_iter()
-                .chain(shown.iter().map(String::as_str))
-                .chain([line.as_str(), rest_note.as_str(), ask])
+                .chain(kept.iter().cloned())
+                .chain(pointer)
+                .chain([ask.to_owned()])
                 .collect::<Vec<_>>()
                 .join(" ");
-            if candidate.len() > MAX_NOTE_BYTES {
-                break;
-            }
-            shown.push(line);
-        }
-        let text = if shown.is_empty() {
+            (text.len() <= MAX_NOTE_BYTES).then_some(text)
+        });
+        Some(fitting.unwrap_or_else(|| {
             format!(
                 "kitchn {current} is installed, with more changes than fit here: read them with {more}. {ask}"
             )
-        } else {
-            let tail = (shown.len() < sections.len()).then_some(rest_note);
-            [head]
-                .into_iter()
-                .chain(shown)
-                .chain(tail)
-                .chain([ask.to_owned()])
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        Some(text)
+        }))
     }
 }
 
 /// Reads the version named in `path`; none when it is missing or unreadable
-/// (that place was never told, so it is told everything).
+/// (that sous-chef was never told, so it is told everything).
 fn read_version(path: &Path) -> Option<Version> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -230,54 +219,65 @@ fn write_version(path: &Path, version: Version) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
 
-/// The house's record of the last version the watcher announced.
-fn house_file(home: &Home) -> PathBuf {
-    home.root().join(ANNOUNCED)
+/// When a sous-chef is given its notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// Its first start ever: its brief is current, so no update note; it is
+    /// recorded as told this build. It may be asked for the memory import.
+    FirstStart,
+    /// A start or reopen: the update note it has not had and the memory
+    /// import, in its opening message.
+    Start,
+    /// Found open (the watcher, a sweep, an ensure): the update note only.
+    Open,
 }
 
-/// What a sous-chef is told as it starts or is found open: the update note
-/// it has not had and, once per project, the request to import its memory.
+/// What a sous-chef is told: the update note it has not had and, once per
+/// project and only in an opening message, the request to import its memory.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Notes {
-    /// The lines to give it, in order.
-    pub lines: Vec<String>,
-    /// The version to record as told, once the lines are given.
-    told: Option<Version>,
-    /// Whether the lines ask for the memory import.
-    asks_import: bool,
+    /// The update note and the version it brings the sous-chef to.
+    news: Option<(String, Version)>,
+    /// The version to record without a note (a first start).
+    settle: Option<Version>,
+    /// The memory import request.
+    import: Option<String>,
 }
 
 impl Notes {
-    /// The notes for `sous` on `current`. A sous-chef never started before
-    /// (`first_start`) has its brief, which is current: it is told no update
-    /// note, only recorded as told.
+    /// The notes for `sous` on `current` at `moment`.
     pub fn gather(
         home: &Home,
         sous: &Sous<'_>,
-        first_start: bool,
+        moment: Moment,
         changes: &Changes,
         current: Version,
     ) -> Self {
         let mut notes = Self::default();
         let told = read_version(&sous.dir().join(ANNOUNCED));
-        if first_start {
-            notes.told = Some(current);
-        } else if told.is_none_or(|v| v < current) {
-            notes.told = Some(current);
-            notes.lines.extend(changes.note(current, told));
+        match moment {
+            Moment::FirstStart => notes.settle = Some(current),
+            Moment::Start | Moment::Open => {
+                if told.is_none_or(|v| v < current) {
+                    match changes.note(current, told) {
+                        Some(note) => notes.news = Some((note, current)),
+                        None => notes.settle = Some(current),
+                    }
+                }
+            }
         }
-        if let Some(ask) = import_request(home, sous) {
-            notes.lines.push(ask);
-            notes.asks_import = true;
+        match moment {
+            Moment::FirstStart | Moment::Start => notes.import = import_request(home, sous),
+            Moment::Open => {}
         }
         notes
     }
 
     /// [`Self::gather`] with this binary's notes; none when they cannot be
     /// read (said, not fatal: the sous-chef still starts).
-    pub fn for_sous(home: &Home, sous: &Sous<'_>, first_start: bool) -> Self {
+    pub fn for_sous(home: &Home, sous: &Sous<'_>, moment: Moment) -> Self {
         match Changes::built_in().and_then(|c| Ok((c, build_version()?))) {
-            Ok((changes, current)) => Self::gather(home, sous, first_start, &changes, current),
+            Ok((changes, current)) => Self::gather(home, sous, moment, &changes, current),
             Err(e) => {
                 crate::util::say(&format!(
                     "kitchn: its update notes could not be read: {e:#}"
@@ -287,34 +287,60 @@ impl Notes {
         }
     }
 
-    /// Records that the lines were given: the version told and the import
-    /// asked, so neither is given again.
+    /// The lines to give, in order.
+    pub fn lines(&self) -> Vec<&str> {
+        self.news
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .chain(self.import.as_deref())
+            .collect()
+    }
+
+    /// Records the update note given (or the version settled).
+    fn mark_news(&self, sous: &Sous<'_>) -> Result<()> {
+        match self.news.as_ref().map(|(_, v)| *v).or(self.settle) {
+            Some(v) => write_version(&sous.dir().join(ANNOUNCED), v),
+            None => Ok(()),
+        }
+    }
+
+    /// Records the memory import asked.
+    fn mark_import(&self, sous: &Sous<'_>) -> Result<()> {
+        if self.import.is_none() {
+            return Ok(());
+        }
+        let path = sous.dir().join(IMPORT_ASKED);
+        fs::write(&path, format!("{}\n", crate::util::now_utc()))
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Records that every line was given (in an opening message, once its
+    /// pane opened), so none is given again.
     ///
     /// # Errors
     /// When a record cannot be written.
     pub fn mark_given(&self, sous: &Sous<'_>) -> Result<()> {
         let dir = sous.dir();
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        if let Some(v) = self.told {
-            write_version(&dir.join(ANNOUNCED), v)?;
-        }
-        if self.asks_import {
-            let path = dir.join(IMPORT_ASKED);
-            fs::write(&path, format!("{}\n", crate::util::now_utc()))
-                .with_context(|| format!("writing {}", path.display()))?;
-        }
-        Ok(())
+        self.mark_news(sous)?;
+        self.mark_import(sous)
     }
 
-    /// Types the lines into an open sous-chef's pane, then records them.
+    /// Types the lines into an open sous-chef's pane, recording each right
+    /// after Rex took it: a refused line is given again next time, a taken
+    /// one never.
     ///
     /// # Errors
     /// When Rex refuses a line or a record cannot be written.
     pub fn send(&self, rex: &RexCli, sous: &Sous<'_>, block: &kitchn_core::BlockId) -> Result<()> {
-        for line in &self.lines {
-            rex.send_line(block, line)?;
+        if let Some((note, _)) = &self.news {
+            rex.send_line(block, note)?;
         }
-        self.mark_given(sous)
+        self.mark_news(sous)?;
+        if let Some(ask) = &self.import {
+            rex.send_line(block, ask)?;
+        }
+        self.mark_import(sous)
     }
 }
 
@@ -351,33 +377,33 @@ fn memory_empty(home: &Home, project: &str) -> bool {
         .is_ok_and(|files| files.iter().all(|f| f.entries.is_empty()))
 }
 
-/// The watcher's start on `current`: when it is newer than the house last
-/// announced (or the house never announced), each open sous-chef that is on
-/// is told what it has not been, under its lock; a busy, closed or off one is
-/// told when it next starts. Records `current` as announced. The number told.
-///
-/// # Errors
-/// When the house's record cannot be written; a sous-chef that cannot be told
-/// is said and skipped.
-pub fn announce(home: &Home, rex: &RexCli, changes: &Changes, current: Version) -> Result<usize> {
-    if read_version(&house_file(home)).is_some_and(|v| v >= current) {
-        return Ok(0);
-    }
+/// Tells each open sous-chef that is on the update note it has not had, on
+/// `current`; a busy, closed or off one is told later (the next sweep, or
+/// its next start). Each is recorded only once its own note was taken, so
+/// one that failed is tried again on the next sweep and none is told twice.
+/// The number told, and one error per sous-chef that could not be.
+pub fn announce(
+    home: &Home,
+    rex: &RexCli,
+    changes: &Changes,
+    current: Version,
+    report_links: bool,
+) -> (usize, Vec<String>) {
     let mut told = 0;
-    for name in sous_names(home) {
+    let mut failed = Vec::new();
+    for name in sous_names(home, report_links) {
         let sous = Sous::new(home, &name);
+        // Read without the lock first: a sweep costs one file read each.
+        if read_version(&sous.dir().join(ANNOUNCED)).is_some_and(|v| v >= current) {
+            continue;
+        }
         match announce_to(home, rex, &sous, changes, current) {
             Ok(true) => told += 1,
             Ok(false) => {}
-            Err(e) => crate::util::say(&format!(
-                "kitchn: could not tell the {name} sous-chef what's new: {e:#}"
-            )),
+            Err(e) => failed.push(format!("{name}: {e:#}")),
         }
     }
-    fs::create_dir_all(home.root())
-        .with_context(|| format!("creating {}", home.root().display()))?;
-    write_version(&house_file(home), current)?;
-    Ok(told)
+    (told, failed)
 }
 
 /// Tells one sous-chef, when it is on, open and not held by another kitchn.
@@ -400,21 +426,31 @@ fn announce_to(
     if !present(rex, Some(&block))? {
         return Ok(false);
     }
-    let notes = Notes::gather(home, sous, false, changes, current);
-    if notes.lines.is_empty() {
-        notes.mark_given(sous)?;
-        return Ok(false);
-    }
+    let notes = Notes::gather(home, sous, Moment::Open, changes, current);
     notes.send(rex, sous, &block)?;
-    Ok(true)
+    Ok(notes.news.is_some())
 }
 
-/// The names of the house's sous-chefs, sorted.
-fn sous_names(home: &Home) -> Vec<String> {
+/// The names of the house's sous-chefs, sorted: real folders of `sous/`
+/// only. A link is skipped, never followed out of the house; with
+/// `report_links` each is said.
+fn sous_names(home: &Home, report_links: bool) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(home.root().join("sous"))
         .map(|dirs| {
             dirs.filter_map(std::result::Result::ok)
-                .filter(|d| d.path().is_dir())
+                .filter(|d| match d.file_type() {
+                    Ok(t) if t.is_symlink() => {
+                        if report_links {
+                            eprintln!(
+                                "kitchn: {} is a link: not told what's new",
+                                d.path().display()
+                            );
+                        }
+                        false
+                    }
+                    Ok(t) => t.is_dir(),
+                    Err(_) => false,
+                })
                 .filter_map(|d| d.file_name().to_str().map(str::to_owned))
                 .collect()
         })
@@ -423,14 +459,20 @@ fn sous_names(home: &Home) -> Vec<String> {
     names
 }
 
-/// The watcher's announcement with this binary's notes; failures are said,
-/// never in the way of the watcher.
+/// [`announce`] with this binary's notes: from the watcher as it starts
+/// (`report_links`) and from each keep-alive sweep, which retries a failed
+/// one. A failure is said, never in the way of the caller.
+pub fn announce_built_in(home: &Home, rex: &RexCli, report_links: bool) -> Vec<String> {
+    match Changes::built_in().and_then(|c| Ok((c, build_version()?))) {
+        Ok((changes, current)) => announce(home, rex, &changes, current, report_links).1,
+        Err(e) => vec![format!("the update notes could not be read: {e:#}")],
+    }
+}
+
+/// The watcher's announcement as it starts; failures are said.
 pub fn announce_on_watch(home: &Home) {
-    let result = Changes::built_in()
-        .and_then(|c| Ok((c, build_version()?)))
-        .and_then(|(c, v)| announce(home, &RexCli::from_env(), &c, v));
-    if let Err(e) = result {
-        eprintln!("kitchn: the update notes were not announced: {e:#}");
+    for e in announce_built_in(home, &RexCli::from_env(), true) {
+        eprintln!("kitchn: could not tell a sous-chef what's new: {e}");
     }
 }
 
@@ -581,6 +623,18 @@ mod tests {
             "{note}"
         );
 
+        // One section that fits exactly: shown whole, with no pointer.
+        let fixed = "kitchn 0.2.0 is installed: New in 0.2.0:  \
+             Tell each active cook what applies to it, in a line or two, with kitchn tell."
+            .len();
+        let exact = changes(&format!(
+            "\n## 0.2.0\n\n- {}\n",
+            "z".repeat(MAX_NOTE_BYTES - fixed)
+        ));
+        let note = exact.note(v("0.2.0"), None).unwrap_or_default();
+        assert_eq!(note.len(), MAX_NOTE_BYTES, "{note}");
+        assert!(!note.contains("Older notes"), "{note}");
+
         // One section past the bound: only the pointer.
         let huge = changes(&format!("\n## 0.2.0\n\n- {}\n", "y".repeat(MAX_NOTE_BYTES)));
         assert_eq!(
@@ -611,11 +665,10 @@ mod tests {
         let c = changes(THREE);
         let shop = sous_chef(&home, "shop", Some("block:1"));
         let cafe = sous_chef(&home, "cafe", Some("block:2"));
-        write_version(&house_file(&home), v("0.3.0")).unwrap_or_else(|e| unreachable!("{e}"));
         write_version(&shop.dir().join(ANNOUNCED), v("0.3.0"))
             .unwrap_or_else(|e| unreachable!("{e}"));
 
-        assert_eq!(announce(&home, &rex, &c, v("0.4.0")).ok(), Some(2));
+        assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (2, Vec::new()));
         let shop_lines = typed(tmp.path(), "block:1");
         assert_eq!(shop_lines.len(), 1, "{shop_lines:?}");
         assert!(
@@ -631,28 +684,63 @@ mod tests {
         );
         assert_eq!(told(&shop), Some(v("0.4.0")));
         assert_eq!(told(&cafe), Some(v("0.4.0")));
-        assert_eq!(read_version(&house_file(&home)), Some(v("0.4.0")));
 
-        // The same build again, or an older one, announces nothing.
+        // The same build again, or an older one, tells nothing.
         let before = crate::test_rex::calls(tmp.path());
-        assert_eq!(announce(&home, &rex, &c, v("0.4.0")).ok(), Some(0));
-        assert_eq!(announce(&home, &rex, &c, v("0.3.0")).ok(), Some(0));
+        assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (0, Vec::new()));
+        assert_eq!(announce(&home, &rex, &c, v("0.3.0"), true), (0, Vec::new()));
         assert_eq!(crate::test_rex::calls(tmp.path()), before);
-        assert_eq!(read_version(&house_file(&home)), Some(v("0.4.0")));
+        assert_eq!(told(&shop), Some(v("0.4.0")));
     }
 
     #[test]
-    fn a_sous_chef_told_already_is_not_told_again_by_a_new_house() {
+    fn a_refused_tell_is_retried_and_the_others_are_not_told_twice() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let refusing = crate::test_rex::script(
+            tmp.path(),
+            "  'send -s block:2 '*) exit 1 ;;\n  'block inspect'*|send*) exit 0 ;;",
+        );
+        let c = changes(THREE);
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let cafe = sous_chef(&home, "cafe", Some("block:2"));
+
+        let (told_now, failed) = announce(&home, &refusing, &c, v("0.4.0"), false);
+        assert_eq!(told_now, 1);
+        assert!(
+            matches!(failed.as_slice(), [e] if e.starts_with("cafe: ")),
+            "{failed:?}"
+        );
+        assert_eq!(told(&shop), Some(v("0.4.0")));
+        assert_eq!(told(&cafe), None);
+
+        // Rex takes lines again: the next sweep tells cafe, and only cafe.
+        let (_, rex) = house(tmp.path());
+        assert_eq!(
+            announce(&home, &rex, &c, v("0.4.0"), false),
+            (1, Vec::new())
+        );
+        assert_eq!(typed(tmp.path(), "block:1").len(), 1);
+        assert_eq!(told(&cafe), Some(v("0.4.0")));
+    }
+
+    #[test]
+    fn a_linked_sous_chef_folder_is_never_followed() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, rex) = house(tmp.path());
-        let shop = sous_chef(&home, "shop", Some("block:1"));
-        write_version(&shop.dir().join(ANNOUNCED), v("0.4.0"))
+        let other = Home::new(tmp.path().join("other"));
+        let theirs = sous_chef(&other, "theirs", Some("block:7"));
+        fs::create_dir_all(home.root().join("sous")).unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(theirs.dir(), home.root().join("sous").join("theirs"))
             .unwrap_or_else(|e| unreachable!("{e}"));
+
+        assert_eq!(sous_names(&home, false), Vec::<String>::new());
         assert_eq!(
-            announce(&home, &rex, &changes(THREE), v("0.4.0")).ok(),
-            Some(0)
+            announce(&home, &rex, &changes(THREE), v("0.4.0"), false),
+            (0, Vec::new())
         );
-        assert_eq!(typed(tmp.path(), "block:1"), Vec::<String>::new());
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+        assert_eq!(told(&theirs), None);
     }
 
     #[test]
@@ -668,22 +756,22 @@ mod tests {
                 .unwrap_or_else(|e| unreachable!("{e}"));
         }
 
-        assert_eq!(announce(&home, &rex, &c, v("0.4.0")).ok(), Some(0));
+        assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (0, Vec::new()));
         assert_eq!(crate::test_rex::calls(tmp.path()), "");
         for s in [&off, &closed] {
             assert_eq!(told(s), Some(v("0.3.0")));
             // Its next start carries the note; once given, never again.
-            let notes = Notes::gather(&home, s, false, &c, v("0.4.0"));
-            assert_eq!(notes.lines.len(), 1, "{:?}", notes.lines);
+            let notes = Notes::gather(&home, s, Moment::Start, &c, v("0.4.0"));
+            let lines = notes.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(
-                notes
-                    .lines
+                lines
                     .iter()
                     .all(|l| l.starts_with("kitchn 0.4.0 is installed: New in 0.4.0:"))
             );
             notes.mark_given(s).unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(
-                Notes::gather(&home, s, false, &c, v("0.4.0")),
+                Notes::gather(&home, s, Moment::Start, &c, v("0.4.0")),
                 Notes::default()
             );
         }
@@ -694,8 +782,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, _) = house(tmp.path());
         let new = Sous::new(&home, "new");
-        let notes = Notes::gather(&home, &new, true, &changes(THREE), v("0.4.0"));
-        assert_eq!(notes.lines, Vec::<String>::new());
+        let notes = Notes::gather(&home, &new, Moment::FirstStart, &changes(THREE), v("0.4.0"));
+        assert_eq!(notes.lines(), Vec::<&str>::new());
         notes
             .mark_given(&new)
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -703,29 +791,41 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_memory_with_a_journal_is_asked_to_import_once() {
+    fn an_empty_memory_with_a_journal_is_asked_once_in_an_opening_message() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, _) = house(tmp.path());
+        let (home, rex) = house(tmp.path());
         let c = changes(THREE);
-        let shop = sous_chef(&home, "shop", None);
-        write_version(&shop.dir().join(ANNOUNCED), v("0.4.0"))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let shop = sous_chef(&home, "shop", Some("block:1"));
         // A journal with only kitchn's heading is nothing to import from.
         fs::write(
             shop.dir().join("journal.md"),
             "# Sous-chef journal: acme/shop\n\n",
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
+        write_version(&shop.dir().join(ANNOUNCED), v("0.4.0"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
-            Notes::gather(&home, &shop, false, &c, v("0.4.0")),
+            Notes::gather(&home, &shop, Moment::Start, &c, v("0.4.0")),
             Notes::default()
         );
 
+        // The watcher's tell to an open sous-chef never asks it.
         fs::write(shop.dir().join("handoff.md"), "Build with just check.\n")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let notes = Notes::gather(&home, &shop, false, &c, v("0.4.0"));
-        assert_eq!(notes.lines.len(), 1, "{:?}", notes.lines);
-        let ask = notes.lines.first().cloned().unwrap_or_default();
+        fs::remove_file(shop.dir().join(ANNOUNCED)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (1, Vec::new()));
+        assert!(!shop.dir().join(IMPORT_ASKED).exists());
+        assert!(
+            typed(tmp.path(), "block:1")
+                .iter()
+                .all(|l| !l.contains("memory is empty"))
+        );
+
+        // Its next opening message asks, once.
+        let notes = Notes::gather(&home, &shop, Moment::Start, &c, v("0.4.0"));
+        let lines = notes.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let ask = lines.first().copied().unwrap_or_default();
         assert!(
             ask.contains("read your handoff and keep 5 to 15 durable project facts"),
             "{ask}"
@@ -737,8 +837,9 @@ mod tests {
         notes
             .mark_given(&shop)
             .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(shop.dir().join(IMPORT_ASKED).exists());
         assert_eq!(
-            Notes::gather(&home, &shop, false, &c, v("0.4.0")),
+            Notes::gather(&home, &shop, Moment::Start, &c, v("0.4.0")),
             Notes::default()
         );
     }
@@ -757,21 +858,33 @@ mod tests {
                 "- 2026-12-18 (owner): Run just check",
             )
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let notes = Notes::gather(&home, &shop, true, &changes(THREE), v("0.4.0"));
-        assert_eq!(notes.lines, Vec::<String>::new());
-        assert!(!notes.asks_import);
+        let notes = Notes::gather(
+            &home,
+            &shop,
+            Moment::FirstStart,
+            &changes(THREE),
+            v("0.4.0"),
+        );
+        assert_eq!(notes.lines(), Vec::<&str>::new());
+        assert_eq!(notes.import, None);
 
         // The same journal with an empty memory is asked, on its first start too.
         let cafe = sous_chef(&home, "cafe", None);
         fs::write(cafe.dir().join("journal.md"), "# J\n\n- 2026: decided X\n")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let notes = Notes::gather(&home, &cafe, true, &changes(THREE), v("0.4.0"));
-        assert!(notes.asks_import);
+        let notes = Notes::gather(
+            &home,
+            &cafe,
+            Moment::FirstStart,
+            &changes(THREE),
+            v("0.4.0"),
+        );
         assert!(
             notes
-                .lines
-                .iter()
-                .all(|l| l.contains("read your journal and keep"))
+                .import
+                .as_deref()
+                .is_some_and(|l| l.contains("read your journal and keep")),
+            "{notes:?}"
         );
     }
 }

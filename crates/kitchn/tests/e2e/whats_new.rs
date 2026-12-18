@@ -1,6 +1,6 @@
 //! What's new after an update: the watcher, started on a build newer than the
-//! house last announced, tells the open sous-chef once; the same build never
-//! tells it again; a sous-chef that was off is told when it next starts.
+//! sous-chef last received, tells it once; the same build never tells it
+//! again; a sous-chef that was off is told when it next starts.
 
 use std::fs;
 
@@ -14,15 +14,21 @@ fn note() -> String {
     format!("kitchn {BUILD} is installed: New in {BUILD}:")
 }
 
-/// Makes the house and its sous-chef look as if they last announced an
-/// older kitchn.
+/// The last version the sous-chef received.
+fn announced(k: &Kitchen) -> String {
+    fs::read_to_string(k.kr_home().join("sous").join(PROJECT).join("announced"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// Makes the sous-chef look as if it last received an older kitchn.
 fn age(k: &Kitchen) {
-    for path in [
-        k.kr_home().join("announced"),
+    fs::write(
         k.kr_home().join("sous").join(PROJECT).join("announced"),
-    ] {
-        fs::write(path, "0.0.1\n").unwrap_or_else(|e| unreachable!("{e}"));
-    }
+        "0.0.1\n",
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
 }
 
 /// How many watchers have run (`rex do watch.lua`).
@@ -55,9 +61,14 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
     let k = Kitchen::new();
     k.start();
     wait_for("the first watcher", || (watchers(&k) > 0).then_some(()));
-    // A new house announces nothing: its sous-chef's brief is current.
-    let announced = || fs::read_to_string(k.kr_home().join("announced")).unwrap_or_default();
-    assert_eq!(announced().trim(), BUILD);
+    // A new sous-chef is told nothing: its brief is current.
+    assert_eq!(announced(&k), BUILD);
+    let brief = k
+        .agent_runs()
+        .iter()
+        .find_map(|r| r["brief"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert!(!brief.contains(&note()), "{brief}");
     assert!(!sous_input(&k).contains(&note()), "{}", sous_input(&k));
 
     // Updated from an older kitchn: the open sous-chef is told once.
@@ -73,7 +84,7 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
         ),
         "{told}"
     );
-    assert_eq!(announced().trim(), BUILD);
+    assert_eq!(announced(&k), BUILD);
 
     // The same build starting again tells nothing.
     restart_watcher(&k);
@@ -97,8 +108,5 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
             .and_then(|r| r["brief"].as_str().map(str::to_owned))
     });
     assert!(first.contains(&note()), "{first}");
-    assert_eq!(announced().trim(), BUILD);
-    let told = fs::read_to_string(k.kr_home().join("sous").join(PROJECT).join("announced"))
-        .unwrap_or_default();
-    assert_eq!(told.trim(), BUILD);
+    assert_eq!(announced(&k), BUILD);
 }

@@ -325,13 +325,7 @@ impl Config {
     /// Defaults from git's identity: the first name, and `<name>/` branches.
     #[must_use]
     pub fn from_git() -> Self {
-        let name = Command::new("git")
-            .args(["config", "--global", "user.name"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
-        Self::for_name(&name)
+        Self::for_name(&git_user_name())
     }
 
     /// Defaults for an owner called `name` (empty: generic ones).
@@ -468,21 +462,48 @@ impl Config {
     }
 
     /// The settings as stored (the file, else git's defaults), without
-    /// environment overrides: what an editor of the file starts from.
+    /// environment overrides: what an editor of the file starts from. An
+    /// `owner` or `branchPrefix` the file leaves out comes from git, as it
+    /// does when there is no file, so `{}` and no file agree.
     ///
     /// # Errors
     /// [`Error::Record`] when the file exists but is not valid JSON;
     /// [`Error::Invalid`] when a value is unusable.
     pub fn read(home: &Home) -> Result<Self> {
+        Self::read_with(home, git_user_name)
+    }
+
+    /// [`Config::read`], with git's `user.name` from `git_name`, asked only
+    /// when a default needs it.
+    fn read_with(home: &Home, git_name: impl FnOnce() -> String) -> Result<Self> {
         let path = Self::path(home);
         let c = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|source| Error::Record {
+            Ok(text) => Self::parse(&text, git_name).map_err(|source| Error::Record {
                 path: path.clone(),
                 source,
             })?,
-            Err(_) => Self::from_git(),
+            Err(_) => Self::for_name(&git_name()),
         };
         c.validate()?;
+        Ok(c)
+    }
+
+    /// The settings in `text`, with an `owner` or `branchPrefix` it leaves
+    /// out taken from `git_name`'s defaults.
+    fn parse(text: &str, git_name: impl FnOnce() -> String) -> serde_json::Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        let has_owner = value.get("owner").is_some();
+        let has_prefix = value.get("branchPrefix").is_some();
+        let mut c: Self = serde_json::from_value(value)?;
+        if !(has_owner && has_prefix) {
+            let git = Self::for_name(&git_name());
+            if !has_owner {
+                c.owner = git.owner;
+            }
+            if !has_prefix {
+                c.branch_prefix = git.branch_prefix;
+            }
+        }
         Ok(c)
     }
 
@@ -532,9 +553,95 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     })
 }
 
+/// git's global `user.name`; empty when git has none or cannot run.
+fn git_user_name() -> String {
+    Command::new("git")
+        .args(["config", "--global", "user.name"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A house in a temporary folder, with `text` as its settings file
+    /// (none when `None`).
+    fn house(text: Option<&str>) -> (tempfile::TempDir, Home) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        if let Some(text) = text {
+            fs::write(Config::path(&home), text).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        (tmp, home)
+    }
+
+    #[test]
+    fn an_empty_file_gives_the_same_defaults_as_no_file() {
+        let (_a, none) = house(None);
+        let (_b, empty) = house(Some("{}"));
+        let missing = Config::read_with(&none, || "Dana Q. Smith".into());
+        let blank = Config::read_with(&empty, || "Dana Q. Smith".into());
+        let (missing, blank) = (
+            missing.unwrap_or_else(|e| unreachable!("{e}")),
+            blank.unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        assert_eq!(blank, missing);
+        assert_eq!(
+            (blank.owner.as_str(), blank.branch_prefix.as_str()),
+            ("Dana", "dana/")
+        );
+    }
+
+    #[test]
+    fn a_partial_file_takes_only_what_it_leaves_out_from_git() {
+        let (_t, home) = house(Some(r#"{"owner":"Sam"}"#));
+        let c = Config::read_with(&home, || "Dana".into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.owner.as_str(), c.branch_prefix.as_str()),
+            ("Sam", "dana/")
+        );
+        let (_u, home) = house(Some(r#"{"branchPrefix":"acme/"}"#));
+        let c = Config::read_with(&home, || "Dana".into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.owner.as_str(), c.branch_prefix.as_str()),
+            ("Dana", "acme/")
+        );
+    }
+
+    #[test]
+    fn a_file_with_both_never_asks_git() {
+        let (_t, home) = house(Some(r#"{"owner":"Sam","branchPrefix":"sam/"}"#));
+        let c = Config::read_with(&home, || unreachable!("git asked"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.owner.as_str(), c.branch_prefix.as_str()),
+            ("Sam", "sam/")
+        );
+    }
+
+    #[test]
+    fn without_a_git_name_an_empty_file_keeps_generic_defaults() {
+        let (_t, home) = house(Some("{}"));
+        let c = Config::read_with(&home, String::new).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn a_broken_or_mistyped_file_is_still_refused() {
+        for text in ["{", r#"{"owner": 3}"#, r#"{"branchPrefix": null}"#] {
+            let (_t, home) = house(Some(text));
+            assert!(
+                matches!(
+                    Config::read_with(&home, || "Dana".into()),
+                    Err(Error::Record { .. })
+                ),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn a_project_skills_list_replaces_the_global_one() {
@@ -572,11 +679,8 @@ mod tests {
 
     #[test]
     fn file_round_trips_and_fills_missing_fields() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let home = Home::new(tmp.path());
-        fs::write(Config::path(&home), r#"{"owner":"Dana","minFreeGb":50}"#)
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        let c = Config::read(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        let (_t, home) = house(Some(r#"{"owner":"Dana","minFreeGb":50}"#));
+        let c = Config::read_with(&home, String::new).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             (c.owner.as_str(), c.min_free_gb, c.branch_prefix.as_str()),
             ("Dana", 50, "kitchn/")

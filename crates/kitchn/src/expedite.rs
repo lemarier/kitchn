@@ -1,0 +1,394 @@
+//! `kitchn expedite`: a read-only expediter reviews a pull or merge request at
+//! its exact head, in a detached worktree.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{
+    Agent, Briefs, Card, ExpediteBrief, Home, Reader, RexCli, Role, TaskId, TaskMeta, TaskState,
+    install_standards, output_path, role_card, standards_for, state_of,
+};
+
+use crate::change_head::{ChangeHead, ChangeState, CommitSha};
+use crate::launch::{Headless, repo_place};
+use crate::repo::Repo;
+use crate::util::{now_utc, say};
+
+/// The options of `kitchn expedite`.
+pub struct ExpediteArgs<'a> {
+    /// A folder inside the repository.
+    pub dir: &'a Path,
+    /// The pull or merge request.
+    pub number: u64,
+    /// The reviewing agent (default: the expediter station's, else Codex).
+    pub agent: Option<Agent>,
+    /// `--model` for the agent.
+    pub model: Option<String>,
+    /// Review again at a head already reviewed.
+    pub again: bool,
+}
+
+/// A review's task id: `<repo>-pr<N>-<sha7>`, one per head.
+///
+/// # Errors
+/// When the repository's name makes no valid id.
+pub fn task_id(repo_name: &str, number: u64, head: &CommitSha) -> Result<TaskId> {
+    Ok(TaskId::new(&format!(
+        "{repo_name}-pr{number}-{}",
+        head.short()
+    ))?)
+}
+
+/// Refuses a change that is merged or closed.
+fn require_open(change: &ChangeHead) -> Result<()> {
+    match change.state {
+        ChangeState::Open => Ok(()),
+        ChangeState::Merged | ChangeState::Closed => {
+            bail!("#{} is not open ({})", change.number, change.state)
+        }
+    }
+}
+
+/// Whether a review may start at a head: once per head without `--again`, and
+/// never beside a review of that head that still runs.
+fn check_rerun(id: &TaskId, earlier: Option<&TaskState>, again: bool, out: &Path) -> Result<()> {
+    match earlier {
+        Some(state) if !again => bail!(
+            "an expediter already ran at this head ({id}, {state}): {}; pass --again to rerun",
+            out.display()
+        ),
+        Some(state @ (TaskState::Working | TaskState::Blocked(_))) => {
+            bail!("the review {id} is still {state}; wait for it before --again")
+        }
+        Some(TaskState::Done | TaskState::Failed) | None => Ok(()),
+    }
+}
+
+/// The reviewing agent and model: the flags, else the Expediter station's,
+/// else Codex (kr's default) and the agent's own model.
+fn pick_agent(
+    flag_agent: Option<Agent>,
+    flag_model: Option<String>,
+    (station_agent, station_model): (Option<Agent>, Option<String>),
+) -> (Agent, Option<String>) {
+    (
+        flag_agent.or(station_agent).unwrap_or(Agent::Codex),
+        flag_model.or(station_model),
+    )
+}
+
+/// Fetches the change's head and its target branch; returns the merge base.
+/// Refuses when the head the code host gave is not the one it serves now.
+fn fetch_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
+    if !repo.has_origin() {
+        bail!("the checkout has no origin remote to fetch the head from");
+    }
+    let head_ref = repo.host.change_ref(change)?;
+    repo.git(&["fetch", "-q", "origin", &head_ref])
+        .with_context(|| format!("fetching {head_ref}"))?;
+    let serves = repo.git(&["ls-remote", "origin", &head_ref])?;
+    let now = serves
+        .lines()
+        .find_map(|l| l.split_whitespace().next())
+        .unwrap_or_default();
+    if now != change.head.as_str() {
+        bail!(
+            "#{} head moved while fetching ({} now, not {}); rerun",
+            change.number,
+            if now.is_empty() { "none" } else { now },
+            change.head.short()
+        );
+    }
+    repo.git(&[
+        "cat-file",
+        "-e",
+        &format!("{}^{{commit}}", change.head.as_str()),
+    ])
+    .with_context(|| format!("commit {} did not arrive", change.head.short()))?;
+    let base = &change.base_branch;
+    repo.git(&[
+        "fetch",
+        "-q",
+        "origin",
+        &format!("+refs/heads/{base}:refs/remotes/origin/{base}"),
+    ])
+    .with_context(|| format!("fetching the target branch {base}"))?;
+    Ok(repo
+        .git(&[
+            "merge-base",
+            change.head.as_str(),
+            &format!("refs/remotes/origin/{base}"),
+        ])?
+        .trim()
+        .to_owned())
+}
+
+/// A detached checkout at the head, kept when it is there already.
+fn detached_worktree(repo: &Repo, wt: &Path, head: &CommitSha) -> Result<()> {
+    if wt.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = wt.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        &wt.display().to_string(),
+        head.as_str(),
+    ])
+    .map(drop)
+}
+
+fn render_brief(
+    home: &Home,
+    repo: &Repo,
+    change: &ChangeHead,
+    base: &str,
+    wt: &Path,
+) -> Result<String> {
+    let standards_dir = install_standards(home.root())?;
+    Ok(Briefs::new()?.render(
+        "expedite.md",
+        &ExpediteBrief {
+            slug: repo.slug.clone(),
+            host: repo.host.kind().to_owned(),
+            number: change.number,
+            base: base.to_owned(),
+            head: change.head.to_string(),
+            worktree: wt.display().to_string(),
+            role_card: role_card(Card::Expediter),
+            standards_dir: standards_dir.display().to_string(),
+            standards: standards_for(Reader::Reviewer, wt)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            title: change.title.clone(),
+            url: change.url.clone(),
+            body: change.body.clone(),
+        },
+    )?)
+}
+
+fn record(
+    id: &TaskId,
+    repo: &Repo,
+    change: &ChangeHead,
+    base: &str,
+    wt: PathBuf,
+    agent: Agent,
+) -> TaskMeta {
+    let mut extra = BTreeMap::new();
+    extra.insert("head".into(), change.head.as_str().into());
+    extra.insert("base".into(), base.into());
+    TaskMeta {
+        id: id.clone(),
+        role: Role::Expediter,
+        repo: repo.slug.clone(),
+        root: repo.root.clone(),
+        worktree: Some(wt),
+        agent,
+        window: None,
+        block: None,
+        issue: None,
+        pr: Some(change.number),
+        branch: None,
+        subject: None,
+        created_at: Some(now_utc()),
+        released_at: None,
+        done: None,
+        extra,
+    }
+}
+
+/// `kitchn expedite`.
+pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let repo = Repo::resolve(args.dir)?;
+    let change = repo.host.change_head(args.number)?;
+    require_open(&change)?;
+    let id = task_id(&repo.name, change.number, &change.head)?;
+    let earlier = match home.load(&id) {
+        Ok(m) => Some(state_of(&home, &m, &rex)?),
+        Err(_) => None,
+    };
+    let review = home.task_dir(&id).join(Role::Expediter.output_file());
+    check_rerun(&id, earlier.as_ref(), args.again, &review)?;
+
+    let (agent, model) = pick_agent(
+        args.agent,
+        args.model.clone(),
+        crate::launch::station(&home, &repo.root, kitchn_core::Post::Expediter)?,
+    );
+
+    let base = fetch_head(&repo, &change)?;
+    let wt = home.root().join("worktrees").join(&repo.name).join(format!(
+        "pr{}-{}",
+        change.number,
+        change.head.short()
+    ));
+    detached_worktree(&repo, &wt, &change.head)?;
+
+    let tdir = home.task_dir(&id);
+    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    let brief = render_brief(&home, &repo, &change, &base, &wt)?;
+    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+
+    let mut meta = record(&id, &repo, &change, &base, wt.clone(), agent);
+    home.save(&meta)?;
+    let out = output_path(&home, &meta);
+    let pane = Headless {
+        title: format!("expedite #{}", change.number),
+        cwd: &wt,
+        task_id: id.as_str(),
+        task_dir: &tdir,
+        agent,
+        args: crate::launch::model_args(model),
+        prompt: brief,
+        out: &out,
+        place: repo_place(&rex, &repo.project)?,
+    }
+    .open(&rex, &home)?;
+    meta.window = Some(pane.window);
+    meta.block = Some(pane.block.clone());
+    home.save(&meta)?;
+    println!("{id}\t{}\t{}", pane.block, out.display());
+    say(&format!(
+        "Review of #{} started with {agent} in {}",
+        change.number, repo.name
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_host::CodeHost;
+
+    fn sha() -> CommitSha {
+        CommitSha::new("abcdef0123456789abcdef0123456789abcdef01")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn change(state: ChangeState) -> ChangeHead {
+        ChangeHead {
+            number: 12,
+            title: "t".into(),
+            body: String::new(),
+            url: String::new(),
+            state,
+            head: sha(),
+            head_branch: "ana/export".into(),
+            base_branch: "main".into(),
+        }
+    }
+
+    #[test]
+    fn the_task_id_names_the_head() {
+        let id = task_id("app", 12, &sha()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(id.as_str(), "app-pr12-abcdef0");
+        assert!(task_id("App Name", 12, &sha()).is_err());
+    }
+
+    #[test]
+    fn only_an_open_change_is_reviewed() {
+        assert!(require_open(&change(ChangeState::Open)).is_ok());
+        let merged = require_open(&change(ChangeState::Merged)).map_err(|e| e.to_string());
+        assert_eq!(merged, Err("#12 is not open (merged)".to_owned()));
+        assert!(require_open(&change(ChangeState::Closed)).is_err());
+    }
+
+    #[test]
+    fn a_head_is_reviewed_once_unless_again() {
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/k/tasks/app-pr12-abcdef0/review.md");
+        assert!(check_rerun(&id, None, false, out).is_ok());
+        let refused = check_rerun(&id, Some(&TaskState::Done), false, out)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(refused.contains("already ran") && refused.contains("--again"));
+        assert!(check_rerun(&id, Some(&TaskState::Done), true, out).is_ok());
+        assert!(check_rerun(&id, Some(&TaskState::Failed), true, out).is_ok());
+    }
+
+    #[test]
+    fn again_never_runs_beside_a_live_review() {
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/r.md");
+        assert!(check_rerun(&id, Some(&TaskState::Working), true, out).is_err());
+        assert!(check_rerun(&id, Some(&TaskState::Blocked("owner".into())), true, out).is_err());
+    }
+
+    #[test]
+    fn the_expediter_station_sets_the_default_agent_and_model() {
+        let station = (Some(Agent::Claude), Some("opus".to_owned()));
+        assert_eq!(
+            pick_agent(None, None, station),
+            (Agent::Claude, Some("opus".to_owned()))
+        );
+        assert_eq!(pick_agent(None, None, (None, None)), (Agent::Codex, None));
+    }
+
+    #[test]
+    fn flags_override_the_expediter_station() {
+        let station = (Some(Agent::Claude), Some("opus".to_owned()));
+        assert_eq!(
+            pick_agent(Some(Agent::Codex), Some("m2".into()), station.clone()),
+            (Agent::Codex, Some("m2".to_owned()))
+        );
+        assert_eq!(
+            pick_agent(Some(Agent::Codex), None, station),
+            (Agent::Codex, Some("opus".to_owned()))
+        );
+    }
+
+    #[test]
+    fn each_host_names_where_the_head_is_fetched() {
+        let c = change(ChangeState::Open);
+        let gh = CodeHost::from_repo("acme/app", PathBuf::from("gh"));
+        let lab = CodeHost::from_repo("git.example.org/team/app", PathBuf::from("gh"));
+        let az = CodeHost::from_repo("dev.azure.com/acme/Shop/shop-api", PathBuf::from("gh"));
+        let local = CodeHost::from_repo("local/notes", PathBuf::from("gh"));
+        assert_eq!(gh.change_ref(&c).ok().as_deref(), Some("refs/pull/12/head"));
+        assert_eq!(
+            lab.change_ref(&c).ok().as_deref(),
+            Some("refs/merge-requests/12/head")
+        );
+        assert_eq!(
+            az.change_ref(&c).ok().as_deref(),
+            Some("refs/heads/ana/export")
+        );
+        assert!(local.change_ref(&c).is_err());
+        assert!(local.change_head(12).is_err());
+    }
+
+    #[test]
+    fn the_record_keeps_head_and_base_for_inspection() {
+        let repo = Repo {
+            root: PathBuf::from("/r/app"),
+            name: "app".into(),
+            project: "app".into(),
+            slug: "acme/app".into(),
+            host: CodeHost::from_repo("acme/app", PathBuf::from("gh")),
+        };
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let m = record(
+            &id,
+            &repo,
+            &change(ChangeState::Open),
+            "f00d",
+            PathBuf::from("/w"),
+            Agent::Codex,
+        );
+        assert_eq!((m.role, m.pr), (Role::Expediter, Some(12)));
+        assert_eq!(m.extra_str("head").as_deref(), Some(sha().as_str()));
+        assert_eq!(m.extra_str("base").as_deref(), Some("f00d"));
+        assert_eq!(m.issue, None);
+    }
+}

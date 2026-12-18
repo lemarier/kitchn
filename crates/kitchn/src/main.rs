@@ -9,10 +9,12 @@ mod board_detail;
 mod board_questions;
 mod boot;
 mod briefs;
+mod change_head;
 mod ci;
 mod code_host;
 mod cook;
 mod done;
+mod expedite;
 mod fix;
 mod headless;
 mod heartbeat;
@@ -31,6 +33,7 @@ mod sous;
 mod status;
 mod tidy;
 mod util;
+mod verdict;
 mod watch;
 mod workspace;
 
@@ -92,6 +95,33 @@ enum Command {
         model: Option<String>,
         /// The task to inspect.
         subject: String,
+    },
+    /// Review a pull or merge request at its exact head, read only, in a
+    /// detached worktree (once per head without --again).
+    Expedite {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// claude or codex (default: the expediter station's, else codex).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the expediter station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Review again at a head already reviewed.
+        #[arg(long)]
+        again: bool,
+        /// The pull or merge request's number.
+        number: u64,
+    },
+    /// Print the settled review at a pull or merge request's live head; exits
+    /// 1 when there is none. Reviews at older heads are noted as stale.
+    Verdict {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The pull or merge request's number.
+        number: u64,
     },
     /// Close finished panes: inspections with a saved result, and cooks that
     /// finished, went quiet and asked nothing.
@@ -479,6 +509,8 @@ fn run(cli: Cli) -> Result<()> {
         }),
         Command::Boot { dir } => boot::run_boot(&dir),
         cmd @ Command::Cook { .. } => run_cook(cmd),
+        cmd @ Command::Expedite { .. } => run_expedite(cmd),
+        Command::Verdict { dir, number } => verdict::run(&dir, number),
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
@@ -511,6 +543,27 @@ fn run_headless(cmd: Command) -> Result<()> {
         bin,
         label,
         extra,
+    })
+}
+
+/// `kitchn expedite`.
+fn run_expedite(cmd: Command) -> Result<()> {
+    let Command::Expedite {
+        dir,
+        agent,
+        model,
+        again,
+        number,
+    } = cmd
+    else {
+        anyhow::bail!("not an expedite command");
+    };
+    expedite::run(&expedite::ExpediteArgs {
+        dir: &dir,
+        number,
+        agent,
+        model,
+        again,
     })
 }
 

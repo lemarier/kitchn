@@ -192,6 +192,14 @@ impl AzureRepo {
         ))
     }
 
+    /// A pull request as `az repos pr show` gives it.
+    ///
+    /// # Errors
+    /// When `az` fails.
+    pub fn pr_json(&self, number: u64) -> Result<serde_json::Value> {
+        self.az(&["repos", "pr", "show", "--id", &number.to_string()])
+    }
+
     /// A pull request's active review threads, as Markdown.
     ///
     /// # Errors

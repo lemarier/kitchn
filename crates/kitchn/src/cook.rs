@@ -12,7 +12,7 @@ use kitchn_core::{
 };
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
-use crate::repo::{Repo, cook_worktree, exclude_add, run, slugify};
+use crate::repo::{MAX_SUFFIX, Repo, attempts, cook_worktree, exclude_add, run, slugify};
 use crate::util::{now_utc, say};
 
 /// The options of `kitchn cook`.
@@ -190,14 +190,12 @@ pub fn refuse_open(home: &Home, rex: &impl Rex, id: &TaskId) -> Result<()> {
     Ok(())
 }
 
-/// The most suffixes tried after a settled task's key (`-2` to `-99`).
-const MAX_SUFFIX: u32 = 99;
-
-/// A new cook's key: `key` when no task holds it; else, while the tasks
-/// holding it are settled (done, failed or released), the first suffix
-/// (`-2`, `-3`, …) that no task holds and `in_use` does not refuse (its
-/// worktree or branch is there). A task still working, blocked or starting
-/// refuses the key, as before. Returns the suffix: empty for `key` itself.
+/// A new cook's key: `key` when no task holds it; else, while every task
+/// holding it or one of its suffixes is settled (done, failed or released),
+/// the first suffix (`-2`, `-3`, …) that no task holds and `in_use` does not
+/// refuse (its worktree or branch is there). Any attempt still working,
+/// blocked or starting refuses the brief, as before; so does a record that
+/// cannot be read. Returns the suffix: empty for `key` itself.
 fn fresh_suffix(
     home: &Home,
     rex: &impl Rex,
@@ -205,20 +203,23 @@ fn fresh_suffix(
     key: &str,
     in_use: impl Fn(&str) -> bool,
 ) -> Result<String> {
-    let id = TaskId::new(&format!("{name}-{key}"))?;
-    let Ok(held) = home.load(&id) else {
-        return Ok(String::new());
-    };
-    refuse_live(home, rex, &held)?;
-    for n in 2..=MAX_SUFFIX {
-        let suffix = format!("-{n}");
-        match home.load(&TaskId::new(&format!("{name}-{key}{suffix}"))?) {
+    let mut free = None;
+    for (suffix, id) in attempts(name, key)? {
+        match home.load(&id) {
             Ok(m) => refuse_live(home, rex, &m)?,
-            Err(_) if !in_use(&suffix) => return Ok(suffix),
-            Err(_) => {}
+            Err(kitchn_core::Error::NoTask(_)) => {
+                if free.is_none() && (suffix.is_empty() || !in_use(&suffix)) {
+                    free = Some(suffix);
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading task {id}")),
         }
     }
-    bail!("task {id} and its suffixes up to -{MAX_SUFFIX} are taken; dishwash some first")
+    free.with_context(|| {
+        format!(
+            "task {name}-{key} and its suffixes up to -{MAX_SUFFIX} are taken; dishwash some first"
+        )
+    })
 }
 
 /// Refuses a task that is not settled: one live task per brief.
@@ -440,14 +441,13 @@ fn new_task(
         |suffix: &str| format!("{}{}{suffix}", config.branch_prefix, slugify(title, 32));
     let base_key = order.key();
     let worktrees = home.root().join("worktrees").join(&repo.name);
+    // Origin's branches as last fetched (run_cook fetches first).
     let suffix = fresh_suffix(home, rex, &repo.name, &base_key, |suffix| {
+        let branch = branch_of(suffix);
         worktrees.join(format!("{base_key}{suffix}")).exists()
-            || repo.git_ok(&[
-                "show-ref",
-                "-q",
-                "--verify",
-                &format!("refs/heads/{}", branch_of(suffix)),
-            ])
+            || ["refs/heads", "refs/remotes/origin"].iter().any(|refs| {
+                repo.git_ok(&["show-ref", "-q", "--verify", &format!("{refs}/{branch}")])
+            })
     })?;
     let key = format!("{base_key}{suffix}");
     let id = TaskId::new(&format!("{}-{key}", repo.name))?;
@@ -471,10 +471,10 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let (station_agent, station_model) = config.station(kitchn_core::Post::Cook);
     let agent = args.agent.or(station_agent).unwrap_or(Agent::Claude);
     let model = args.model.clone().or(station_model);
-    let (key, id, branch) = new_task(&home, &rex, &repo, &args.order, &config, &issue.title)?;
     if repo.has_origin() {
         repo.git(&["fetch", "-q", "origin"])?;
     }
+    let (key, id, branch) = new_task(&home, &rex, &repo, &args.order, &config, &issue.title)?;
     let (base, stack) = args
         .order
         .base(&repo, &home, &issue.body, args.base.clone())?;
@@ -714,6 +714,32 @@ mod tests {
             suffix(&home, |_| false),
             Err("task shop-fix-login-2 is already open (working); dishwash it first".into())
         );
+    }
+
+    #[test]
+    fn a_live_later_attempt_refuses_even_with_an_earlier_gap() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        save(&home, "fix-login", true, false);
+        // -2 was skipped (its branch was there then); -3 is working.
+        save(&home, "fix-login-3", false, false);
+        assert_eq!(
+            suffix(&home, |_| false),
+            Err("task shop-fix-login-3 is already open (working); dishwash it first".into())
+        );
+    }
+
+    #[test]
+    fn an_unreadable_attempt_is_an_error_not_a_free_id() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        save(&home, "fix-login", true, false);
+        let id = TaskId::new("shop-fix-login-2").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(home.task_dir(&id)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(home.task_dir(&id).join("meta.json"), "{\"id\":")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let err = suffix(&home, |_| false).err().unwrap_or_default();
+        assert!(err.starts_with("reading task shop-fix-login-2"), "{err}");
     }
 
     #[test]

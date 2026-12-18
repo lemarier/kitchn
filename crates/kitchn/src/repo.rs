@@ -119,18 +119,42 @@ impl Repo {
         deps
     }
 
-    /// The unmerged branch holding work for an issue: its open cook task's
-    /// branch, else the head of an open pull request that closes it.
+    /// The unmerged branch holding work for an issue: the branch of its
+    /// latest open cook (a re-cook's `-2`, `-3` … over the first), else the
+    /// head of an open pull request that closes it.
     pub fn issue_branch(&self, home: &Home, issue: u64) -> Option<String> {
-        let id = TaskId::new(&format!("{}-i{issue}", self.name)).ok()?;
-        if let Ok(m) = home.load(&id)
-            && m.is_open()
-            && let Some(b) = m.branch
-        {
-            return Some(b);
-        }
-        self.host.closing_branch(issue)
+        latest_open_branch(home, &self.name, &format!("i{issue}"))
+            .or_else(|| self.host.closing_branch(issue))
     }
+}
+
+/// The most suffixes a brief's cooks take (`-2` to `-99`).
+pub const MAX_SUFFIX: u32 = 99;
+
+/// Every task id a brief's cooks can take, with its suffix: `name-key`
+/// (suffix empty), then `name-key-2` to `name-key-99`.
+///
+/// # Errors
+/// When `name-key` is not a task id.
+pub fn attempts(name: &str, key: &str) -> Result<Vec<(String, TaskId)>> {
+    std::iter::once(String::new())
+        .chain((2..=MAX_SUFFIX).map(|n| format!("-{n}")))
+        .map(|suffix| {
+            let id = TaskId::new(&format!("{name}-{key}{suffix}"))?;
+            Ok((suffix, id))
+        })
+        .collect()
+}
+
+/// The branch of the latest open cook among a brief's attempts.
+fn latest_open_branch(home: &Home, name: &str, key: &str) -> Option<String> {
+    attempts(name, key)
+        .ok()?
+        .into_iter()
+        .rev()
+        .filter_map(|(_, id)| home.load(&id).ok())
+        .find(|m| m.is_open() && m.branch.is_some())
+        .and_then(|m| m.branch)
 }
 
 /// Issue numbers on "Depends on" lines (optionally bold), in order of appearance.
@@ -273,6 +297,55 @@ fn default_base(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cook(home: &Home, id: &str, branch: &str, released: bool) {
+        let m = kitchn_core::TaskMeta {
+            id: TaskId::new(id).unwrap_or_else(|e| unreachable!("{e}")),
+            role: kitchn_core::Role::Cook,
+            repo: "o/shop".into(),
+            root: "/src/shop".into(),
+            worktree: None,
+            agent: kitchn_core::Agent::Claude,
+            window: None,
+            block: None,
+            issue: Some(12),
+            pr: None,
+            branch: Some(branch.into()),
+            subject: None,
+            created_at: None,
+            released_at: released.then(|| "2026-12-18T10:00:00Z".to_owned()),
+            done: None,
+            extra: std::collections::BTreeMap::new(),
+        };
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_re_cooked_issue_stacks_on_its_latest_open_cook() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        assert_eq!(latest_open_branch(&home, "shop", "i12"), None);
+        cook(&home, "shop-i12", "d/first", false);
+        assert_eq!(
+            latest_open_branch(&home, "shop", "i12").as_deref(),
+            Some("d/first")
+        );
+        // A re-cook: the first is settled but kept; -2 is the current one.
+        cook(&home, "shop-i12-2", "d/first-2", false);
+        assert_eq!(
+            latest_open_branch(&home, "shop", "i12").as_deref(),
+            Some("d/first-2")
+        );
+        // The first released: -2 still found.
+        cook(&home, "shop-i12", "d/first", true);
+        assert_eq!(
+            latest_open_branch(&home, "shop", "i12").as_deref(),
+            Some("d/first-2")
+        );
+        // -2 released too: nothing open.
+        cook(&home, "shop-i12-2", "d/first-2", true);
+        assert_eq!(latest_open_branch(&home, "shop", "i12"), None);
+    }
 
     #[test]
     fn slugify_keeps_whole_words_under_the_limit() {

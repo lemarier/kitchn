@@ -29,3 +29,7 @@ them.
 - A worker that asks a question in its terminal is sent back once to ask it
   with `kitchn ask` (setting `askGuard`), and kitchn ships as macOS release
   binaries installed with `install.sh`.
+- `kitchn status`, `next`, `peek`, `memory list`, `dishwash` and the other
+  everyday commands start with a one-line summary, group and align their rows,
+  and end with the next step; `--json` and `kitchn cook`'s line for scripts
+  are unchanged, and an error is one line (`--verbose` for its causes).

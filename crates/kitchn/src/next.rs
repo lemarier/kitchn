@@ -464,12 +464,63 @@ pub fn run_next(dir: &Path, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else {
-        for i in &items {
-            let title: String = i.title.chars().take(60).collect();
-            println!("{:<9} #{:<5} {title:<60} {}", i.state, i.number, i.why);
-        }
+        print!("{}", render(&crate::human::Look::stdout(), &items));
     }
     Ok(())
+}
+
+/// Whether an issue can be cooked now: nothing in the way, or one branch
+/// to stack on.
+const fn cookable(state: NextState) -> bool {
+    match state {
+        NextState::Ready | NextState::Stack => true,
+        NextState::Overlap
+        | NextState::Blocked
+        | NextState::Cooked
+        | NextState::Cooking
+        | NextState::Pr
+        | NextState::Tracking => false,
+    }
+}
+
+/// Plain `kitchn next`: a summary, the issues to cook now, those that
+/// wait and why, and the best one to cook.
+fn render(look: &crate::human::Look, items: &[Item]) -> String {
+    use crate::human::{Cell, Table, Tone};
+    if items.is_empty() {
+        return "No open issues.\n".into();
+    }
+    let ready = items.iter().filter(|i| cookable(i.state)).count();
+    let waiting = items.len() - ready;
+    let mut text = format!("{ready} ready to cook · {waiting} waiting\n\n");
+    for (heading, now) in [("READY", true), ("WAITING", false)] {
+        let mut table = Table::with_flex(1);
+        for i in items.iter().filter(|i| cookable(i.state) == now) {
+            let why = i.why.strip_prefix("ready").unwrap_or(&i.why);
+            let why = why.strip_prefix(" · ").unwrap_or(why);
+            let number = Cell::new(format!("#{}", i.number));
+            table.row(vec![
+                if now { number.tone(Tone::Work) } else { number },
+                Cell::new(i.title.as_str()),
+                Cell::new(why).tone(Tone::Dim),
+            ]);
+        }
+        if table.is_empty() {
+            continue;
+        }
+        text.push_str(&look.section(heading));
+        text.push('\n');
+        for line in table.lines(look, 2) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    if let Some(best) = items.iter().find(|i| cookable(i.state)) {
+        text.push('\n');
+        text.push_str(&look.next(&format!("kitchn cook {}", best.number)));
+        text.push('\n');
+    }
+    text
 }
 
 /// The list `kitchn next` prints for the checkout at `dir`, best first.
@@ -784,5 +835,90 @@ mod tests {
         assert!(is_file_key("src/a.rs"));
         assert!(!is_file_key("src/a"));
         assert!(!is_file_key("a.rs"));
+    }
+
+    fn listed(number: u64, title: &str, state: NextState, why: &str) -> Item {
+        Item {
+            number,
+            title: title.into(),
+            labels: Vec::new(),
+            parent: None,
+            plan_pos: None,
+            blockers: Vec::new(),
+            state,
+            why: why.into(),
+            task: None,
+            stack_on: None,
+            overlaps: None,
+        }
+    }
+
+    #[test]
+    fn the_list_groups_what_is_ready_and_suggests_the_best() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
+        let items = [
+            listed(
+                45,
+                "Retry failed webhook deliveries",
+                NextState::Ready,
+                "ready · part of #40",
+            ),
+            listed(48, "Show the rate limit", NextState::Ready, "ready"),
+            listed(
+                46,
+                "Alert on a backed-up queue",
+                NextState::Blocked,
+                "blocked by #45",
+            ),
+            listed(
+                40,
+                "Billing reliability",
+                NextState::Tracking,
+                "tracking issue: 0/3 done",
+            ),
+        ];
+        assert_eq!(
+            render(&look, &items),
+            "2 ready to cook · 2 waiting\n\
+             \n\
+             READY\n\
+             \x20 #45  Retry failed webhook deliveries  part of #40\n\
+             \x20 #48  Show the rate limit\n\
+             WAITING\n\
+             \x20 #46  Alert on a backed-up queue  blocked by #45\n\
+             \x20 #40  Billing reliability         tracking issue: 0/3 done\n\
+             \n\
+             next: kitchn cook 45\n"
+        );
+    }
+
+    #[test]
+    fn nothing_ready_suggests_nothing_and_no_issue_says_so() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
+        let waiting = [listed(4, "Email the receipt", NextState::Pr, "PR #9 open")];
+        assert_eq!(
+            render(&look, &waiting),
+            "0 ready to cook · 1 waiting\n\nWAITING\n  #4  Email the receipt  PR #9 open\n"
+        );
+        assert_eq!(render(&look, &[]), "No open issues.\n");
+    }
+
+    #[test]
+    fn a_narrow_terminal_cuts_titles_with_an_ellipsis() {
+        let look = crate::human::Look {
+            width: Some(40),
+            ..crate::human::Look::plain("2026-12-18T15:00:00Z", "/h")
+        };
+        let long = [listed(
+            45,
+            "Retry failed webhook deliveries from the dashboard",
+            NextState::Ready,
+            "ready",
+        )];
+        assert!(
+            render(&look, &long).contains("\n  #45  Retry failed webhook deliveries…\n"),
+            "{}",
+            render(&look, &long)
+        );
     }
 }

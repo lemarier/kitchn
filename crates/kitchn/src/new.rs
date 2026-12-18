@@ -9,24 +9,33 @@ use anyhow::Result;
 use kitchn_core::Home;
 
 use crate::code_host::{CodeHost, parse_remote};
+use crate::human::{Glyph, Look, report};
 use crate::repo::{Repo, probe};
 use crate::trust::{TrustFiles, station_agents, untrusted_lines};
 
-/// Prints a line for each agent of `project`'s stations that does not trust
-/// the main checkout of the repository at `root` yet (`root` may be a
-/// linked worktree). Reads only; unreadable settings mean kitchn's
-/// defaults.
-fn print_trust(home: &Home, project: &str, root: &Path) {
+/// A line for each agent of `project`'s stations that does not trust the
+/// main checkout of the repository at `root` yet (`root` may be a linked
+/// worktree). Reads only; unreadable settings mean kitchn's defaults.
+fn trust_lines(home: &Home, project: &str, root: &Path) -> Vec<String> {
     let Some(files) = TrustFiles::from_env() else {
-        return;
+        return Vec::new();
     };
     let config = kitchn_core::Config::load(home)
         .unwrap_or_default()
         .for_project(project);
     let main = crate::workspace::main_checkout(root);
-    for line in untrusted_lines(&files, &station_agents(&config), &main) {
-        println!("  {line}");
-    }
+    untrusted_lines(&files, &station_agents(&config), &main)
+}
+
+/// The settings row on a first run, before `kitchn setup`.
+fn first_time(home: &Home) -> Option<(&'static str, String)> {
+    (!home.root().join("config.json").exists()).then(|| {
+        (
+            "settings",
+            "kitchn's defaults for now: kitchn setup sets your name and the agents, and checks the tools"
+                .to_owned(),
+        )
+    })
 }
 
 /// What to tell the owner about a repository kitchn treats as git only.
@@ -65,22 +74,30 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
         .iter()
         .map(|m| CodeHost::detect(m, crate::account::gh_program()))
         .collect();
-    println!(
-        "{name} · a workspace of {} repositories: {}",
-        members.len(),
-        host_counts(&hosts).join(", ")
-    );
-    println!(
-        "  cook in one of them: kitchn cook --repo <name> \"<task>\", or \"<name>: <task>\" (n on the board)"
-    );
+    let mut facts = vec![(
+        "repositories",
+        format!("{}: {}", members.len(), host_counts(&hosts).join(", ")),
+    )];
+    facts.extend(first_time(home));
     // The workspace's own settings: its sous-chef, which makes members
     // known as its own, may not be saved yet.
     for m in members {
-        print_trust(home, name, m);
+        facts.extend(trust_lines(home, name, m).into_iter().map(|l| ("trust", l)));
     }
     crate::watch::ensure_running(home)?;
     crate::sous::ensure(dir, None, false)?;
-    println!("sous-chef and board are open in Rex: one for the whole workspace");
+    print!(
+        "{}",
+        report(
+            &Look::stdout(),
+            Glyph::Done,
+            &format!(
+                "{name} is ready: one sous-chef and board for the whole workspace, open in Rex"
+            ),
+            &facts,
+            "cook in one of them: kitchn cook --repo <name> \"<task>\", or \"<name>: <task>\" (n on the board)",
+        )
+    );
     Ok(())
 }
 
@@ -93,24 +110,37 @@ pub fn run_new(dir: &Path) -> Result<()> {
         return boot_workspace(&home, &dir, &members);
     }
     let repo = Repo::resolve(&dir)?;
-    println!("{} · {}", repo.name, repo.host.describe());
+    let mut facts = vec![("repository", repo.host.describe())];
     if let CodeHost::Local { .. } = repo.host {
         let remote = probe("git", &["remote", "get-url", "origin"], Some(&repo.root));
         if let Some(hint) = local_hint(remote.as_deref()) {
-            println!("  {hint}");
+            facts.push(("hint", hint));
         }
-        println!("  cooks work from written tasks: kitchn cook \"<what to do>\"");
+        facts.push((
+            "tasks",
+            "cooks work from written tasks: kitchn cook \"<what to do>\"".to_owned(),
+        ));
     }
-    if !home.root().join("config.json").exists() {
-        println!(
-            "  first time: kitchn setup sets your name, the agents and checks the tools; defaults meanwhile"
-        );
-    }
-    print_trust(&home, &repo.project, &repo.root);
+    facts.extend(first_time(&home));
+    facts.extend(
+        trust_lines(&home, &repo.project, &repo.root)
+            .into_iter()
+            .map(|l| ("trust", l)),
+    );
     crate::watch::ensure_running(&home)?;
     crate::sous::ensure(&repo.root, None, false)?;
-    println!(
-        "sous-chef and board are open in Rex: tell the sous-chef what to cook, or press n on the board"
+    print!(
+        "{}",
+        report(
+            &Look::stdout(),
+            Glyph::Done,
+            &format!(
+                "{} is ready: its sous-chef and board are open in Rex",
+                repo.name
+            ),
+            &facts,
+            "tell the sous-chef what to cook, or press n on the board",
+        )
     );
     Ok(())
 }

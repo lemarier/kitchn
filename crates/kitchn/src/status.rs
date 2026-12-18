@@ -5,6 +5,8 @@ use std::io::Write;
 use std::fs;
 
 use anyhow::{Context, Result};
+
+use crate::human::{self, Cell, Glyph, Look, Table, Tone};
 use kitchn_core::{
     Home, Observation, RexCli, TaskId, TaskMeta, TaskState, output_path, state_of, state_why,
 };
@@ -136,7 +138,7 @@ pub fn load_tasks(home: &Home, ids: &[String]) -> Result<Vec<TaskMeta>> {
         .collect()
 }
 
-pub fn run(json: bool, record: bool, ids: &[String]) -> Result<()> {
+pub fn run(json: bool, record: bool, paths: bool, ids: &[String]) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let tasks = load_tasks(&home, ids)?;
@@ -175,28 +177,145 @@ pub fn run(json: bool, record: bool, ids: &[String]) -> Result<()> {
         writeln!(out)?;
         return Ok(());
     }
-    if tasks.is_empty() {
-        eprintln!("no open tasks");
-        return Ok(());
-    }
-    writeln!(
-        out,
-        "{:<44} {:<9} {:<7} {:<14} OUTPUT",
-        "TASK", "ROLE", "AGENT", "STATE"
-    )?;
-    for m in &tasks {
-        let state = steady_state(&home, m, state_of(&home, m, &rex))?;
-        writeln!(
-            out,
-            "{:<44} {:<9} {:<7} {:<14} {}",
-            m.id,
-            m.role,
-            m.agent,
-            state,
-            output_path(&home, m).display()
-        )?;
-    }
+    let rows = tasks
+        .into_iter()
+        .map(|meta| {
+            let state = steady_state(&home, &meta, state_of(&home, &meta, &rex))?;
+            let heard = kitchn_core::recent_activity(&home, &meta.id, 1)
+                .pop()
+                .map(|a| a.at)
+                .or_else(|| meta.created_at.clone());
+            let output = output_path(&home, &meta);
+            Ok(Row {
+                meta,
+                state,
+                heard,
+                output,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    write!(out, "{}", render(&Look::stdout(), &rows, paths))?;
     Ok(())
+}
+
+/// A task as plain `status` shows it.
+#[derive(Debug)]
+struct Row {
+    meta: TaskMeta,
+    state: TaskState,
+    /// When it was last heard from (its latest activity, else its start).
+    heard: Option<String>,
+    output: std::path::PathBuf,
+}
+
+/// Where a state is grouped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    NeedsYou,
+    Working,
+    Settled,
+}
+
+impl Group {
+    const ALL: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Settled];
+
+    const fn of(state: &TaskState) -> Self {
+        match state {
+            TaskState::Blocked(_) | TaskState::Failed => Self::NeedsYou,
+            TaskState::Working | TaskState::Starting => Self::Working,
+            TaskState::Done => Self::Settled,
+        }
+    }
+
+    const fn heading(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "NEEDS YOU",
+            Self::Working => "WORKING",
+            Self::Settled => "SETTLED",
+        }
+    }
+
+    fn count(self, n: usize) -> String {
+        match self {
+            Self::NeedsYou if n == 1 => "1 needs you".into(),
+            Self::NeedsYou => format!("{n} need you"),
+            Self::Working => format!("{n} working"),
+            Self::Settled => format!("{n} settled"),
+        }
+    }
+}
+
+/// Plain `status`: a summary, the tasks grouped as the board groups them,
+/// and the next step when something waits on the owner.
+fn render(look: &Look, rows: &[Row], paths: bool) -> String {
+    if rows.is_empty() {
+        return format!("Nothing open.\n{}\n", look.next("kitchn cook \"<task>\""));
+    }
+    let counts: Vec<(Group, usize)> = Group::ALL
+        .iter()
+        .map(|g| {
+            (
+                *g,
+                rows.iter().filter(|r| Group::of(&r.state) == *g).count(),
+            )
+        })
+        .collect();
+    let summary = counts
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(g, n)| g.count(*n))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut text = format!("{summary}\n\n");
+    let mut table = Table::with_flex(2);
+    let mut headings = Vec::new();
+    for (group, n) in &counts {
+        if *n == 0 {
+            continue;
+        }
+        headings.push((table.len(), group.heading()));
+        for r in rows.iter().filter(|r| Group::of(&r.state) == *group) {
+            let glyph = Glyph::of_state(&r.state);
+            let named = human::named(&r.meta);
+            let tone = match group {
+                Group::NeedsYou if r.state == TaskState::Failed => Tone::Failed,
+                Group::NeedsYou => Tone::Owner,
+                Group::Working => Tone::Work,
+                Group::Settled => Tone::Done,
+            };
+            let mut cells = vec![
+                Cell::new(look.glyph(glyph)),
+                Cell::new(r.meta.id.as_str()),
+                Cell::new(named),
+                Cell::new(r.meta.agent.to_string()),
+                Cell::new(r.state.to_string()).tone(tone),
+                Cell::new(r.heard.as_deref().map(|h| look.ago(h)).unwrap_or_default()).right(),
+            ];
+            if paths {
+                cells.push(Cell::new(look.path(&r.output)));
+            }
+            table.row(cells);
+        }
+    }
+    let lines = table.lines(look, 2);
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((_, heading)) = headings.iter().find(|(at, _)| *at == i) {
+            text.push_str(&look.section(heading));
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    let waiting = counts.first().map_or(0, |(_, n)| *n);
+    if waiting > 0 {
+        let what = if waiting == 1 { "it" } else { "them" };
+        text.push('\n');
+        text.push_str(&look.next(&format!(
+            "kitchn board to answer or settle {what} (kitchn peek <task> to look first)"
+        )));
+        text.push('\n');
+    }
+    text
 }
 
 #[cfg(test)]
@@ -333,5 +452,92 @@ mod tests {
             failed.event.as_deref(),
             Some("state working → failed (exit code 1, no result)")
         );
+    }
+
+    fn row(id: &str, issue: Option<u64>, state: TaskState, heard: &str) -> Row {
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": id, "role": "cook", "repo": "acme/shop", "root": "/r", "agent": "claude",
+            "issue": issue, "branch": format!("dana/{id}-work"),
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        Row {
+            output: format!("/Users/dana/.kitchn-rex/tasks/{id}/report.md").into(),
+            meta,
+            state,
+            heard: Some(heard.into()),
+        }
+    }
+
+    fn rows() -> Vec<Row> {
+        vec![
+            row("shop-i9", Some(9), TaskState::Done, "2026-12-18T11:00:00Z"),
+            row(
+                "shop-i4",
+                Some(4),
+                TaskState::Blocked("question".into()),
+                "2026-12-18T14:48:00Z",
+            ),
+            row("shop-tax", None, TaskState::Working, "2026-12-18T14:58:00Z"),
+            row(
+                "shop-i7",
+                Some(7),
+                TaskState::Failed,
+                "2026-12-16T15:00:00Z",
+            ),
+        ]
+    }
+
+    const NOW: &str = "2026-12-18T15:00:00Z";
+
+    #[test]
+    fn plain_status_groups_tasks_as_the_board_does() {
+        let look = Look::plain(NOW, "/Users/dana");
+        assert_eq!(
+            render(&look, &rows(), false),
+            "2 need you · 1 working · 1 settled\n\
+             \n\
+             NEEDS YOU\n\
+             \x20 shop-i4   #4 shop i4 work  claude  blocked:question  12m\n\
+             \x20 shop-i7   #7 shop i7 work  claude  failed             2d\n\
+             WORKING\n\
+             \x20 shop-tax  shop tax work    claude  working            2m\n\
+             SETTLED\n\
+             \x20 shop-i9   #9 shop i9 work  claude  done               4h\n\
+             \n\
+             next: kitchn board to answer or settle them (kitchn peek <task> to look first)\n"
+        );
+    }
+
+    #[test]
+    fn paths_show_only_when_asked_and_from_the_home_folder() {
+        let look = Look::plain(NOW, "/Users/dana");
+        let one = [row("shop-tax", None, TaskState::Working, NOW)];
+        assert_eq!(
+            render(&look, &one, true),
+            "1 working\n\nWORKING\n  shop-tax  shop tax work  claude  working  now  \
+             ~/.kitchn-rex/tasks/shop-tax/report.md\n"
+        );
+        assert!(!render(&look, &one, false).contains("report.md"));
+    }
+
+    #[test]
+    fn nothing_open_says_what_to_do() {
+        let look = Look::plain(NOW, "/h");
+        assert_eq!(
+            render(&look, &[], false),
+            "Nothing open.\nnext: kitchn cook \"<task>\"\n"
+        );
+    }
+
+    #[test]
+    fn on_a_terminal_rows_carry_glyphs_and_colour() {
+        let look = Look {
+            fancy: true,
+            ..Look::plain(NOW, "/h")
+        };
+        let text = render(&look, &rows(), false);
+        assert!(text.contains("\x1b[31m✗\x1b[0m"), "{text}");
+        assert!(text.contains("\x1b[31mfailed\x1b[0m"), "{text}");
+        assert!(text.contains("\x1b[1mNEEDS YOU\x1b[0m"), "{text}");
     }
 }

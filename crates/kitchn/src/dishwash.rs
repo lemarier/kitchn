@@ -866,8 +866,9 @@ fn still_holds(r: &Removal) -> Option<Keep> {
     }
 }
 
-/// The preview line for a task.
-pub fn preview_line(id: &TaskId, plan: &Plan) -> String {
+/// The preview line for a task, as dishwash's tests read decisions.
+#[cfg(test)]
+fn preview_line(id: &TaskId, plan: &Plan) -> String {
     match plan {
         Plan::Keep(why) => format!("keep    {id}: {why}"),
         Plan::ReleaseShared { with } => format!("release {id} (worktree stays: {with} uses it)"),
@@ -1435,30 +1436,220 @@ fn select(home: &Home, ids: &[String]) -> Result<(Vec<TaskMeta>, Inventory)> {
 /// the release of the listed tasks (default: every open one).
 pub fn run(confirm: bool, ids: &[String]) -> Result<()> {
     let cow = std::env::var_os("KR_NO_COW").is_none_or(|v| v.is_empty()) && on_path("git-cow");
-    let released = run_in(
-        &Home::from_env()?,
-        &RexCli::from_env(),
-        confirm,
-        ids,
-        cow,
-        &mut std::io::stdout().lock(),
-    )?;
+    let home = Home::from_env()?;
+    let washed = run_in(&home, &RexCli::from_env(), confirm, ids, cow)?;
+    let trash = home.root().join("trash");
+    print!(
+        "{}",
+        render(&crate::human::Look::stdout(), &washed, confirm, &trash)
+    );
+    let released = washed
+        .iter()
+        .filter(|w| matches!(w, Washed::Released { .. }))
+        .count();
     if released > 0 {
         say(&format!("Released {released} task(s)"));
     }
     Ok(())
 }
 
-/// [`run`] with its home, Rex and output given; returns how many tasks it
-/// released.
+/// What dishwash decided, or did, about one task.
+#[derive(Debug)]
+pub enum Washed {
+    /// Released before, its worktree gone: nothing to do.
+    Skipped {
+        /// The task.
+        meta: TaskMeta,
+        /// When it was released.
+        at: String,
+    },
+    /// It stays.
+    Kept {
+        /// The task.
+        meta: TaskMeta,
+        /// Why.
+        why: Keep,
+    },
+    /// The preview's plan to release it: [`Plan::Release`] or
+    /// [`Plan::ReleaseShared`].
+    WouldRelease {
+        /// The task.
+        meta: TaskMeta,
+        /// What its release does.
+        plan: Plan,
+    },
+    /// Released; its worktree moved to this path in the trash, if it had one
+    /// to move.
+    Released {
+        /// The task.
+        meta: TaskMeta,
+        /// Where the worktree went.
+        trash: Option<PathBuf>,
+    },
+}
+
+impl Washed {
+    const fn meta(&self) -> &TaskMeta {
+        match self {
+            Self::Skipped { meta, .. }
+            | Self::Kept { meta, .. }
+            | Self::WouldRelease { meta, .. }
+            | Self::Released { meta, .. } => meta,
+        }
+    }
+
+    /// The line dishwash's tests read: what was decided, by task id.
+    #[cfg(test)]
+    fn ledger(&self) -> String {
+        match self {
+            Self::Skipped { meta, at } => format!("skip    {}: released at {at}", meta.id),
+            Self::Kept { meta, why } => preview_line(&meta.id, &Plan::Keep(why.clone())),
+            Self::WouldRelease { meta, plan } => preview_line(&meta.id, plan),
+            Self::Released { meta, .. } => format!("released {}", meta.id),
+        }
+    }
+}
+
+/// The sections of dishwash's output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Release,
+    Keep,
+    Before,
+}
+
+impl Washed {
+    /// Its section, what happens to its worktree or why it stays, and how
+    /// that reads.
+    fn shown(&self, look: &crate::human::Look) -> (Section, String, crate::human::Tone) {
+        use crate::human::Tone;
+        match self {
+            Self::WouldRelease {
+                plan: Plan::Release { remove: Some(r) },
+                ..
+            } => (Section::Release, look.path(&r.worktree), Tone::Done),
+            Self::WouldRelease {
+                plan: Plan::ReleaseShared { with },
+                ..
+            } => (
+                Section::Release,
+                format!("worktree stays: {with} uses it"),
+                Tone::Dim,
+            ),
+            Self::WouldRelease { .. } | Self::Released { trash: None, .. } => {
+                (Section::Release, "no worktree to move".into(), Tone::Dim)
+            }
+            Self::Released { trash: Some(t), .. } => (
+                Section::Release,
+                format!("moved to {}", look.path(t)),
+                Tone::Done,
+            ),
+            Self::Kept { why, .. } => (Section::Keep, why.to_string(), Tone::Owner),
+            Self::Skipped { at, .. } => (Section::Before, format!("released at {at}"), Tone::Dim),
+        }
+    }
+
+    /// Whether it moves (or moved) a worktree to the trash.
+    const fn moves(&self) -> bool {
+        matches!(
+            self,
+            Self::WouldRelease {
+                plan: Plan::Release { remove: Some(_) },
+                ..
+            } | Self::Released { trash: Some(_), .. }
+        )
+    }
+}
+
+/// What dishwash prints: a summary, the tasks it releases (or released)
+/// and those it keeps with why, then the next step: `--confirm` after a
+/// preview, how to restore each worktree moved to `trash` after it.
+fn render(look: &crate::human::Look, washed: &[Washed], confirm: bool, trash: &Path) -> String {
+    use crate::human::{Cell, Glyph, Table};
+    use std::fmt::Write as _;
+    if washed.is_empty() {
+        return "Nothing open to wash.\n".into();
+    }
+    let count = |section| washed.iter().filter(|w| w.shown(look).0 == section).count();
+    let (released, kept, before) = (
+        count(Section::Release),
+        count(Section::Keep),
+        count(Section::Before),
+    );
+    let mut summary = if confirm {
+        format!("released {released} · kept {kept}")
+    } else {
+        format!("{released} can be released · {kept} kept")
+    };
+    if before > 0 {
+        let _ = write!(summary, " · {before} released before");
+    }
+    let mut text = if confirm {
+        look.summary(Glyph::Done, &summary)
+    } else {
+        format!("{summary}   (preview: nothing was moved)")
+    };
+    text.push('\n');
+    let headings = [
+        (
+            Section::Release,
+            if confirm { "RELEASED" } else { "RELEASE" },
+        ),
+        (Section::Keep, "KEEP"),
+        (Section::Before, "RELEASED BEFORE"),
+    ];
+    for (section, heading) in headings {
+        let mut table = Table::with_flex(1);
+        for w in washed {
+            let (at, what, tone) = w.shown(look);
+            if at == section {
+                table.row(vec![
+                    Cell::new(w.meta().id.as_str()),
+                    Cell::new(crate::human::named(w.meta())),
+                    Cell::new(what).tone(tone),
+                ]);
+            }
+        }
+        if table.is_empty() {
+            continue;
+        }
+        let _ = write!(text, "\n{}\n", look.section(heading));
+        for line in table.lines(look, 2) {
+            let _ = writeln!(text, "{line}");
+        }
+    }
+    let moves = washed.iter().filter(|w| w.moves()).count();
+    if confirm && moves > 0 {
+        text.push_str("\nto bring a worktree back:\n");
+        for w in washed.iter().filter(|w| w.moves()) {
+            let _ = writeln!(text, "  kitchn dishwash --restore {}", w.meta().id);
+        }
+    } else if !confirm && released > 0 {
+        let to = match moves {
+            0 => "moves no worktree".to_owned(),
+            1 => format!("moves 1 worktree to {}", look.path(trash)),
+            n => format!("moves {n} worktrees to {}", look.path(trash)),
+        };
+        let _ = writeln!(
+            text,
+            "\n{}",
+            look.next(&format!(
+                "kitchn dishwash --confirm, once the owner approves   ({to}; kitchn dishwash --restore <task> brings one back)"
+            ))
+        );
+    }
+    text
+}
+
+/// [`run`] with its home and Rex given: what it decided, or did, for each
+/// task.
 fn run_in(
     home: &Home,
     rex: &RexCli,
     confirm: bool,
     ids: &[String],
     cow: bool,
-    out: &mut impl std::io::Write,
-) -> Result<u32> {
+) -> Result<Vec<Washed>> {
     // A Rex that does not answer makes every pane look gone, and every
     // worker failed: nothing could be told apart.
     if !rex.answers()? {
@@ -1466,25 +1657,22 @@ fn run_in(
     }
     let _lock = if confirm { Some(home.lock()?) } else { None };
     let (tasks, inventory) = select(home, ids)?;
-    if tasks.is_empty() {
-        if !inventory.unreadable.is_empty() {
-            bail!(
-                "no task to judge, and records that cannot be read:\n{}",
-                inventory.unreadable.join("\n")
-            );
-        }
-        eprintln!("no open tasks");
-        return Ok(0);
+    if tasks.is_empty() && !inventory.unreadable.is_empty() {
+        bail!(
+            "no task to judge, and records that cannot be read:\n{}",
+            inventory.unreadable.join("\n")
+        );
     }
+    let mut washed = Vec::with_capacity(tasks.len());
     let mut judged = Vec::with_capacity(tasks.len());
     for meta in tasks {
-        if let Some(at) = &meta.released_at
+        if let Some(at) = meta.released_at.clone()
             && !meta
                 .worktree
                 .as_deref()
                 .is_some_and(|wt| present(wt).unwrap_or(true))
         {
-            writeln!(out, "skip    {}: released at {at}", meta.id)?;
+            washed.push(Washed::Skipped { meta, at });
             continue;
         }
         // An unclear Rex answer keeps the task; it stays a user of its
@@ -1493,52 +1681,39 @@ fn run_in(
             // A settled worker whose pane does not say so stays.
             Ok(state)
                 if gate(&meta, &state).is_none()
-                    && let Some(keep) = pane_settled(rex, &meta) =>
+                    && let Some(why) = pane_settled(rex, &meta) =>
             {
-                writeln!(out, "{}", preview_line(&meta.id, &Plan::Keep(keep)))?;
+                washed.push(Washed::Kept { meta, why });
             }
             Ok(state) => judged.push((meta, state)),
-            Err(e) => writeln!(
-                out,
-                "{}",
-                preview_line(&meta.id, &Plan::Keep(Keep::Rex(e.to_string())))
-            )?,
+            Err(e) => washed.push(Washed::Kept {
+                meta,
+                why: Keep::Rex(e.to_string()),
+            }),
         }
     }
-    let mut released = 0_u32;
     for (meta, plan) in plan_batch(&judged, &inventory) {
-        if !confirm || matches!(plan, Plan::Keep(_)) {
-            writeln!(out, "{}", preview_line(&meta.id, &plan))?;
+        if let Plan::Keep(why) = plan {
+            washed.push(Washed::Kept { meta, why });
+            continue;
+        }
+        if !confirm {
+            washed.push(Washed::WouldRelease { meta, plan });
             continue;
         }
         let outcome = release(home, rex, &meta, &plan, cow)
             .unwrap_or_else(|e| Outcome::Kept(Keep::Unknown(format!("{e:#}"))));
         match outcome {
-            Outcome::Kept(keep) => {
-                writeln!(out, "{}", preview_line(&meta.id, &Plan::Keep(keep)))?;
-                continue;
-            }
-            Outcome::Released(trashed) => {
-                if let Some(to) = trashed {
-                    eprintln!(
-                        "kitchn: {}'s worktree is in {}; to restore it: kitchn dishwash --restore {}",
-                        meta.id,
-                        to.display(),
-                        meta.id
-                    );
+            Outcome::Kept(why) => washed.push(Washed::Kept { meta, why }),
+            Outcome::Released(trash) => {
+                if meta.role == Role::Cook {
+                    refresh_next(&meta.root);
                 }
+                washed.push(Washed::Released { meta, trash });
             }
         }
-        if meta.role == Role::Cook {
-            refresh_next(&meta.root);
-        }
-        released += 1;
-        writeln!(out, "released {}", meta.id)?;
     }
-    if !confirm {
-        eprintln!("preview only; rerun with --confirm after the owner approves");
-    }
-    Ok(released)
+    Ok(washed)
 }
 
 /// Whether `t` is a UTC time as kitchn writes it: `YYYY-MM-DDTHH:MM:SSZ`.
@@ -2607,9 +2782,8 @@ mod tests {
 
     fn run_out(k: &Kitchen, rex: &RexCli, confirm: bool, list: &[&str]) -> Result<String> {
         let ids: Vec<String> = list.iter().map(|s| (*s).to_owned()).collect();
-        let mut out = Vec::new();
-        run_in(&k.home, rex, confirm, &ids, false, &mut out)?;
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        let washed = run_in(&k.home, rex, confirm, &ids, false)?;
+        Ok(washed.iter().map(|w| w.ledger() + "\n").collect())
     }
 
     #[test]
@@ -3239,8 +3413,7 @@ mod tests {
         fs::write(bad.join("meta.json"), "{").unwrap_or_else(|e| unreachable!("{e}"));
         let rex = fake_rex(tmp.path(), 0, 0);
         for confirm in [false, true] {
-            let mut out = Vec::new();
-            let r = run_in(&home, &rex, confirm, &[], false, &mut out);
+            let r = run_in(&home, &rex, confirm, &[], false);
             assert!(
                 r.as_ref()
                     .is_err_and(|e| e.to_string().contains("cannot be read")),
@@ -3249,11 +3422,7 @@ mod tests {
         }
         // An empty house is not an error.
         let empty = Home::new(tmp.path().join("empty"));
-        let mut out = Vec::new();
-        assert_eq!(
-            run_in(&empty, &rex, false, &[], false, &mut out).ok(),
-            Some(0)
-        );
+        assert!(run_in(&empty, &rex, false, &[], false).is_ok_and(|w| w.is_empty()));
     }
 
     #[test]
@@ -3879,5 +4048,101 @@ mod tests {
             );
         }
         assert!(!is_utc("2026-12-18 10:00:00Z") && is_utc(t));
+    }
+
+    fn washed_meta(id: &str, issue: Option<u64>) -> TaskMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "role": "cook", "repo": "acme/shop", "root": "/r", "agent": "codex",
+            "issue": issue, "branch": format!("dana/{id}"),
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn removal(wt: &str) -> Removal {
+        Removal {
+            worktree: wt.into(),
+            head: "abc".into(),
+            checkout: Checkout {
+                git_dir: "/r/.git".into(),
+                branch: None,
+                head: "abc".into(),
+            },
+            origin: true,
+            proof: Vec::new(),
+        }
+    }
+
+    const TRASH: &str = "/Users/dana/.kitchn-rex/trash";
+
+    #[test]
+    fn the_preview_groups_releases_and_keeps_and_says_how_to_confirm() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/Users/dana");
+        let washed = [
+            Washed::Kept {
+                meta: washed_meta("shop-i37", Some(37)),
+                why: Keep::Unpushed(3),
+            },
+            Washed::WouldRelease {
+                meta: washed_meta("shop-i29", Some(29)),
+                plan: Plan::Release {
+                    remove: Some(removal("/Users/dana/.kitchn-rex/worktrees/shop/i29")),
+                },
+            },
+            Washed::WouldRelease {
+                meta: washed_meta("shop-plan", None),
+                plan: Plan::Release { remove: None },
+            },
+        ];
+        assert_eq!(
+            render(&look, &washed, false, Path::new(TRASH)),
+            "2 can be released · 1 kept   (preview: nothing was moved)\n\
+             \n\
+             RELEASE\n\
+             \x20 shop-i29   #29 shop i29  ~/.kitchn-rex/worktrees/shop/i29\n\
+             \x20 shop-plan  shop plan     no worktree to move\n\
+             \n\
+             KEEP\n\
+             \x20 shop-i37  #37 shop i37  3 commit(s) not on origin\n\
+             \n\
+             next: kitchn dishwash --confirm, once the owner approves   (moves 1 worktree to \
+             ~/.kitchn-rex/trash; kitchn dishwash --restore <task> brings one back)\n"
+        );
+    }
+
+    #[test]
+    fn after_confirming_each_moved_worktree_says_how_to_restore_it() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/Users/dana");
+        let washed = [
+            Washed::Skipped {
+                meta: washed_meta("shop-i2", Some(2)),
+                at: "2026-12-01T00:00:00Z".into(),
+            },
+            Washed::Released {
+                meta: washed_meta("shop-i29", Some(29)),
+                trash: Some(format!("{TRASH}/shop-i29").into()),
+            },
+            Washed::Released {
+                meta: washed_meta("shop-i30", Some(30)),
+                trash: None,
+            },
+        ];
+        assert_eq!(
+            render(&look, &washed, true, Path::new(TRASH)),
+            "released 2 · kept 0 · 1 released before\n\
+             \n\
+             RELEASED\n\
+             \x20 shop-i29  #29 shop i29  moved to ~/.kitchn-rex/trash/shop-i29\n\
+             \x20 shop-i30  #30 shop i30  no worktree to move\n\
+             \n\
+             RELEASED BEFORE\n\
+             \x20 shop-i2  #2 shop i2  released at 2026-12-01T00:00:00Z\n\
+             \n\
+             to bring a worktree back:\n\
+             \x20 kitchn dishwash --restore shop-i29\n"
+        );
+        assert_eq!(
+            render(&look, &[], true, Path::new(TRASH)),
+            "Nothing open to wash.\n"
+        );
     }
 }

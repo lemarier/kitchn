@@ -21,7 +21,8 @@ fn new_opens_the_sous_chef_board_and_watcher_once() {
     let k = Kitchen::new();
     let run = k.start();
     assert!(
-        run.stdout.starts_with("shop · shop · git only"),
+        run.stdout.starts_with("shop is ready")
+            && run.stdout.contains("\n  repository  shop · git only"),
         "{}",
         run.stdout
     );
@@ -76,7 +77,11 @@ fn new_opens_the_sous_chef_board_and_watcher_once() {
     let opened = opens(&k);
     assert_eq!(opened.len(), 3, "{opened:?}");
     let again = k.start();
-    assert!(again.stdout.contains("sous-chef and board are open"));
+    assert!(
+        again
+            .stdout
+            .starts_with("shop is ready: its sous-chef and board are open in Rex\n")
+    );
     assert_eq!(opens(&k), opened, "a second kitchn new opened panes");
     let after = read_json(&k.kr_home().join("sous/shop/meta.json"));
     assert_eq!(after["block"], sous["block"]);

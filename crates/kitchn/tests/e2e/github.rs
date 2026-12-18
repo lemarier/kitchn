@@ -17,7 +17,10 @@ fn issues_come_from_and_go_to_the_code_host() {
     ]));
     let run = k.start();
     assert!(
-        run.stdout.starts_with("shop · GitHub acme/shop · gh"),
+        run.stdout.starts_with("shop is ready")
+            && run
+                .stdout
+                .contains("\n  repository  GitHub acme/shop · gh\n"),
         "{}",
         run.stdout
     );

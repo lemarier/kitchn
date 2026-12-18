@@ -6,7 +6,7 @@
 //! mark); its worktree stays.
 
 use anyhow::{Result, bail};
-use kitchn_core::{ActivityKind, Home, TaskId};
+use kitchn_core::{ActivityKind, Home, TaskId, TaskMeta};
 
 /// How done's own note in the task's feed starts; tidy does not count it
 /// as the cook's activity.
@@ -32,13 +32,45 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
         });
         None
     })?;
+    let look = crate::human::Look::stdout();
     if let Some(earlier) = earlier {
-        println!("{task} was already marked done: {earlier}");
+        print!("{}", already(&look, &meta, &earlier));
         return Ok(());
     }
     crate::activity::note(&home, &meta, ActivityKind::Event, &format!("{NOTE}{why}"));
-    println!("{task} marked done; kitchn tidy closes its tab");
+    print!("{}", marked(&look, &meta, &why));
     Ok(())
+}
+
+/// What `kitchn done` prints once it marked the task.
+fn marked(look: &crate::human::Look, meta: &TaskMeta, why: &str) -> String {
+    let worktree = if meta.worktree.is_some() {
+        "\n  its worktree and branch stay until kitchn dishwash"
+    } else {
+        ""
+    };
+    format!(
+        "{}{worktree}\n\n{}\n",
+        look.summary(
+            crate::human::Glyph::Done,
+            &format!("{} is done: {why}", crate::human::id_named(meta))
+        ),
+        look.next("kitchn tidy closes its tab")
+    )
+}
+
+/// What `kitchn done` prints for a task marked before.
+fn already(look: &crate::human::Look, meta: &TaskMeta, earlier: &str) -> String {
+    format!(
+        "{}\n",
+        look.summary(
+            crate::human::Glyph::Done,
+            &format!(
+                "{} was already done: {earlier}",
+                crate::human::id_named(meta)
+            )
+        )
+    )
 }
 
 #[cfg(test)]
@@ -51,6 +83,36 @@ mod tests {
         assert_eq!(
             err.as_deref(),
             Some("kitchn done needs a reason: kitchn done eu-i1 \"<why>\"")
+        );
+    }
+
+    fn cook(worktree: Option<&str>) -> TaskMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": "shop-i39", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "codex", "issue": 39, "branch": "dana/dark-mode-for-settings",
+            "worktree": worktree,
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn marking_names_the_task_and_what_comes_next() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
+        assert_eq!(
+            marked(&look, &cook(Some("/h/wt")), "runner replaced, redo later"),
+            "shop-i39 (#39 dark mode for settings) is done: runner replaced, redo later\n\
+             \x20 its worktree and branch stay until kitchn dishwash\n\
+             \n\
+             next: kitchn tidy closes its tab\n"
+        );
+        // No worktree: nothing to say about one.
+        assert_eq!(
+            marked(&look, &cook(None), "merged"),
+            "shop-i39 (#39 dark mode for settings) is done: merged\n\nnext: kitchn tidy closes its tab\n"
+        );
+        assert_eq!(
+            already(&look, &cook(None), "merged"),
+            "shop-i39 (#39 dark mode for settings) was already done: merged\n"
         );
     }
 }

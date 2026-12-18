@@ -9,7 +9,7 @@
 //! here without writing anything.
 
 use std::fs::{self, File};
-use std::io::{IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -972,18 +972,99 @@ pub fn run(json: bool) -> Result<()> {
     } else if readings.is_empty() {
         println!("no usage known yet: start a Claude session from kitchn, or use Codex");
     } else {
-        // Into a pipe, everything; on a terminal, what fits.
-        let width = if std::io::stdout().is_terminal() {
-            crossterm::terminal::size().map_or(100, |(w, _)| usize::from(w))
+        let look = crate::human::Look::stdout();
+        if look.terminal {
+            print!("{}", table(&look, &readings, now_secs(), Zone::local()));
         } else {
-            usize::MAX
-        };
-        println!(
-            "{}",
-            plain(&fitted(&readings, now_secs(), Zone::local(), width))
-        );
+            // Into a pipe, the whole line, as scripts read it.
+            println!(
+                "{}",
+                plain(&fitted(&readings, now_secs(), Zone::local(), usize::MAX))
+            );
+        }
     }
     Ok(())
+}
+
+/// How many cells a usage bar has.
+const BAR: u32 = 9;
+
+/// `used` percent as a bar of [`BAR`] cells, each filled from half its share.
+fn bar(used: f64) -> String {
+    let cells = used.clamp(0.0, 100.0) / 100.0 * f64::from(BAR);
+    let filled = (1..=BAR).filter(|k| cells >= f64::from(*k) - 0.5).count();
+    let empty = (1..=BAR).count() - filled;
+    format!("{}{}", "▮".repeat(filled), "▯".repeat(empty))
+}
+
+/// `kitchn usage` on a terminal: the tightest limit in words, then each
+/// window with its share used, a bar and its reset.
+fn table(look: &crate::human::Look, readings: &[Reading], now: u64, zone: Zone) -> String {
+    use crate::human::{Cell, Table, Tone};
+    let tone = |used: f64| match Level::of(used) {
+        Level::Fine => None,
+        Level::Amber => Some(Tone::Owner),
+        Level::Red => Some(Tone::Failed),
+    };
+    let tightest = readings
+        .iter()
+        .filter_map(|r| r.tightest().map(|w| (r.provider, w)))
+        .max_by(|a, b| a.1.used_percent.total_cmp(&b.1.used_percent));
+    let summary = match tightest {
+        Some((who, w)) => {
+            let resets = w.resets_at.map_or_else(String::new, |r| {
+                format!(", resets {}", reset_time(r, now, zone))
+            });
+            let used = format!("{:.0}% used", w.used_percent);
+            match Level::of(w.used_percent) {
+                Level::Fine => format!(
+                    "every limit has room: the tightest is {who}'s {}, {used}{resets}",
+                    w.label()
+                ),
+                Level::Amber | Level::Red => {
+                    format!("{who} is near its {} limit: {used}{resets}", w.label())
+                }
+            }
+        }
+        None => "no limit read yet".to_owned(),
+    };
+    let mut rows = Table::default();
+    for r in readings {
+        for (i, w) in r.windows.iter().enumerate() {
+            let used = format!("{:.0}%", w.used_percent);
+            let mark = |c: Cell| match tone(w.used_percent) {
+                Some(t) => c.tone(t),
+                None => c,
+            };
+            let old = now.saturating_sub(w.at);
+            rows.row(vec![
+                Cell::new(if i == 0 {
+                    r.provider.to_string()
+                } else {
+                    String::new()
+                }),
+                Cell::new(w.label()),
+                mark(Cell::new(used).right()),
+                mark(Cell::new(bar(w.used_percent))),
+                Cell::new(w.resets_at.map_or_else(String::new, |at| {
+                    format!("resets {}", reset_time(at, now, zone))
+                }))
+                .tone(Tone::Dim),
+                Cell::new(if old >= STALE_SECS {
+                    format!("read {}", age(old))
+                } else {
+                    String::new()
+                })
+                .tone(Tone::Dim),
+            ]);
+        }
+    }
+    let mut text = format!("{summary}\n\n");
+    for line in rows.lines(look, 2) {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
 }
 
 #[cfg(test)]
@@ -1517,6 +1598,48 @@ mod tests {
         );
         assert_eq!(Reading::current(Provider::Codex, Vec::new(), NOW), None);
         assert!(plain(&fitted(&[], NOW, UTC, 100)).is_empty());
+    }
+
+    #[test]
+    fn bars_fill_with_the_share_used() {
+        assert_eq!(bar(0.0), "▯▯▯▯▯▯▯▯▯");
+        assert_eq!(bar(50.0), "▮▮▮▮▮▯▯▯▯");
+        assert_eq!(bar(96.0), "▮▮▮▮▮▮▮▮▮");
+        assert_eq!(bar(140.0), "▮▮▮▮▮▮▮▮▮");
+        assert_eq!(bar(-3.0), "▯▯▯▯▯▯▯▯▯");
+    }
+
+    #[test]
+    fn the_terminal_table_names_the_tightest_limit_first() {
+        let look = crate::human::Look::plain("2027-01-01T00:00:00Z", "/h");
+        let readings = [
+            Reading {
+                provider: Provider::Claude,
+                windows: vec![
+                    w(300, 87.0, NOW + 3_600, NOW),
+                    w(10_080, 62.0, NOW + 2 * 86_400, NOW),
+                ],
+            },
+            Reading {
+                provider: Provider::Codex,
+                windows: vec![w(10_080, 96.0, NOW + 2 * 86_400, NOW - 3 * 3_600)],
+            },
+        ];
+        assert_eq!(
+            table(&look, &readings, NOW, UTC),
+            "codex is near its wk limit: 96% used, resets Fri 04:26\n\
+             \n\
+             \x20 claude  5h  87%  ▮▮▮▮▮▮▮▮▯  resets 05:26\n\
+             \x20         wk  62%  ▮▮▮▮▮▮▯▯▯  resets Fri 04:26\n\
+             \x20 codex   wk  96%  ▮▮▮▮▮▮▮▮▮  resets Fri 04:26  read 3h ago\n"
+        );
+        let calm = [Reading {
+            provider: Provider::Claude,
+            windows: vec![w(300, 12.0, NOW + 3_600, NOW)],
+        }];
+        assert!(table(&look, &calm, NOW, UTC).starts_with(
+            "every limit has room: the tightest is claude's 5h, 12% used, resets 05:26\n"
+        ));
     }
 
     #[test]

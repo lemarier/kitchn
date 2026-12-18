@@ -253,9 +253,9 @@ fn disk_check(home: &Home) {
         .map(|kb| kb / 1_048_576);
     let min = Config::load(home).map_or(30, |c| c.min_free_gb);
     if let Some(gb) = free_gb.filter(|gb| *gb < min) {
-        eprintln!(
-            "kitchn: only {gb}G free on the disk; each Rust cook can build several GB. Free space with: kitchn clean"
-        );
+        crate::human::warn(&format!(
+            "only {gb}G free on the disk; each Rust cook can build several GB (kitchn clean frees space)"
+        ));
     }
 }
 
@@ -477,10 +477,10 @@ fn reserve(home: &Home, rex: &impl Rex, plan: &Plan<'_>) -> Result<TaskMeta> {
     let id = TaskId::fresh(&format!("{}-{key}", repo.name))?;
     let branch = format!("{}{suffix}", plan.branch_stem);
     if !suffix.is_empty() {
-        eprintln!(
-            "kitchn: {}-{base_key} was cooked before; cooking this as {id} on branch {branch}",
+        crate::human::warn(&format!(
+            "{}-{base_key} was cooked before; cooking this as {id} on branch {branch}",
             repo.name
-        );
+        ));
     }
     let mut extra = BTreeMap::new();
     extra.insert("base".into(), plan.base.clone().into());
@@ -626,10 +626,42 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         ),
     );
     let wt = meta.worktree.as_deref().unwrap_or(&repo.root);
-    println!("{}\t{}\t{}", meta.id, pane.block, wt.display());
+    let look = crate::human::Look::stdout();
+    if look.terminal {
+        print!("{}", started(&look, &meta, wt));
+    } else {
+        // Scripts read this line.
+        println!("{}\t{}\t{}", meta.id, pane.block, wt.display());
+    }
 
     after_start(&repo, args, agent, plan.stack.as_ref());
     Ok(())
+}
+
+/// What `kitchn cook` prints on a terminal once the cook started.
+fn started(look: &crate::human::Look, meta: &TaskMeta, wt: &Path) -> String {
+    use crate::human::Glyph;
+    let what = crate::human::named(meta);
+    let mut facts = vec![("task", meta.id.to_string())];
+    if let Some(branch) = &meta.branch {
+        facts.push((
+            "branch",
+            meta.extra_str("base")
+                .map_or_else(|| branch.clone(), |b| format!("{branch} from {b}")),
+        ));
+    }
+    facts.push(("worktree", look.path(wt)));
+    facts.push((
+        "tab",
+        format!("open in Rex (kitchn peek {} to look in)", meta.id),
+    ));
+    crate::human::report(
+        look,
+        Glyph::Done,
+        &format!("cooking {what}, with {}", meta.agent),
+        &facts,
+        "it pings at each milestone; kitchn board follows it",
+    )
 }
 
 #[cfg(test)]
@@ -898,5 +930,31 @@ mod tests {
             (0, "Rename the export settings page", true)
         );
         assert!(i.body.contains("Keep the old URL working."));
+    }
+
+    #[test]
+    fn a_terminal_sees_what_started_and_where() {
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "shop-i45", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "claude", "issue": 45, "branch": "dana/retry-failed-webhooks",
+            "base": "main",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/Users/dana");
+        assert_eq!(
+            started(
+                &look,
+                &meta,
+                Path::new("/Users/dana/.kitchn-rex/worktrees/shop/i45")
+            ),
+            "cooking #45 retry failed webhooks, with claude\n\
+             \n\
+             \x20 task      shop-i45\n\
+             \x20 branch    dana/retry-failed-webhooks from main\n\
+             \x20 worktree  ~/.kitchn-rex/worktrees/shop/i45\n\
+             \x20 tab       open in Rex (kitchn peek shop-i45 to look in)\n\
+             \n\
+             next: it pings at each milestone; kitchn board follows it\n"
+        );
     }
 }

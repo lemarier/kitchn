@@ -1,0 +1,6 @@
+1 needs you
+
+NEEDS YOU
+  shop-show-the-cart-total  show the cart total  claude  blocked:question  <age>
+
+next: kitchn board to answer or settle it (kitchn peek <task> to look first)

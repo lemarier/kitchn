@@ -9,6 +9,7 @@ mod context;
 mod cook_to_done;
 mod fix_race;
 mod github;
+mod human_output;
 mod memory;
 mod new_project;
 mod questions;

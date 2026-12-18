@@ -1115,39 +1115,50 @@ mod tests {
     }
 
     #[test]
-    fn every_template_carries_context_then_memory_ahead_of_its_task() {
+    fn every_template_places_context_then_memory_between_its_own_sections() {
         let notes = Notes {
             context: "Made from main at abc.\n\n# Shop overview".into(),
             memory: "From all.md:\n\n- a note".into(),
         };
+        // The `##` section before the notes and the one after (None: the
+        // notes open the sections, or close the brief).
+        let expected: &[(&str, Option<&str>, Option<&str>)] = &[
+            ("cook.md", Some("## Standards"), Some("## This repository")),
+            ("fix.md", None, Some("## The original brief")),
+            ("inspect.md", Some("## Standards"), Some("## Rules")),
+            ("expedite.md", Some("## Standards"), Some("## Rules")),
+            ("research.md", Some("## Standards"), Some("## Rules")),
+            ("context.md", Some("## Standards"), Some("## Rules")),
+            ("plan.md", Some("## Standards"), Some("## Authority")),
+            ("issue-draft.md", Some("## Rules"), None),
+            ("sous.md", Some("## Standards"), None),
+        ];
         let briefs = every_brief_with(&notes);
-        assert_eq!(
-            briefs.len(),
-            TEMPLATES
-                .iter()
-                .filter(|(n, _)| !n.starts_with("parts/"))
-                .count()
-        );
-        let at = |t: &str, s: &str| t.find(s).unwrap_or(usize::MAX);
+        assert_eq!(briefs.len(), expected.len());
         for (name, text) in briefs {
+            let Some((_, before, after)) = expected.iter().find(|(n, _, _)| *n == name) else {
+                unreachable!("no expected order for {name}")
+            };
+            let headings: Vec<&str> = text.lines().filter(|l| l.starts_with("## ")).collect();
+            let at = headings
+                .iter()
+                .position(|h| *h == "## Project context")
+                .unwrap_or_else(|| unreachable!("{name}: no context section"));
+            let around = (
+                at.checked_sub(1).and_then(|i| headings.get(i)).copied(),
+                headings.get(at + 1).copied(),
+                headings.get(at + 2).copied(),
+            );
+            assert_eq!(
+                around,
+                (*before, Some("## Project memory"), *after),
+                "{name}: {headings:?}"
+            );
             assert_eq!(text.matches("## Project context").count(), 1, "{name}");
-            assert!(
-                at(&text, MEMORY_START) < at(&text, "## Project context"),
-                "{name}"
-            );
-            assert!(
-                at(&text, "# Shop overview") < at(&text, "## Project memory"),
-                "{name}"
-            );
-            assert!(
-                at(&text, "## Project memory") < at(&text, MEMORY_END),
-                "{name}"
-            );
-            for task in ["## Question\n", "## Goal", "## Intent", "## Task (written"] {
-                if let Some(u) = text.find(task) {
-                    assert!(at(&text, MEMORY_END) < u, "{name}: notes before {task}");
-                }
-            }
+            // The notes stay inside their markers.
+            let pos = |s: &str| text.find(s).unwrap_or(usize::MAX);
+            assert!(pos(MEMORY_START) < pos("## Project context"), "{name}");
+            assert!(pos("- a note") < pos(MEMORY_END), "{name}");
         }
     }
 

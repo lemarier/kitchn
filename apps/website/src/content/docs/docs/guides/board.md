@@ -42,7 +42,10 @@ The list has three groups, each with its count:
 | --- | --- |
 | Needs you | A sous-chef's question to you, a failed cook, a cook blocked on you, finished work waiting to be pushed or opened as a pull request. Each decision shows once: a task a question is about shows as that question. |
 | Working | Cooks cooking, being inspected or fixed, cooks asking their sous-chef, reviews. |
-| Settled | Sound work, pull requests in review, finished tasks. |
+| Settled | Sound work, pull requests in review, finished tasks, and any task marked done (`kitchn done`) or whose pane tidy closed, whatever its last inspection said. |
+
+The Tasks count in the header is the open tasks: settled ones are left
+out. `kitchn status` groups tasks by the same rule.
 
 Each line is a state glyph, the issue or pull request number, the title (a
 written task shows its title) and when it was last heard from. `f` cycles

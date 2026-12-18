@@ -133,10 +133,24 @@ pub fn record(home: &Home, id: &TaskId, entry: &Activity) -> Result<()> {
 /// The task's last `limit` entries, oldest first. Unreadable lines are skipped.
 #[must_use]
 pub fn recent(home: &Home, id: &TaskId, limit: usize) -> Vec<Activity> {
+    recent_matching(home, id, limit, |_| true)
+}
+
+/// The task's last `limit` entries that `keep` accepts, oldest first:
+/// entries it refuses take no place in the `limit`. Unreadable lines are
+/// skipped.
+#[must_use]
+pub fn recent_matching(
+    home: &Home,
+    id: &TaskId,
+    limit: usize,
+    keep: impl Fn(&Activity) -> bool,
+) -> Vec<Activity> {
     let all: Vec<Activity> = fs::read_to_string(path(home, id))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|a| keep(a))
         .collect();
     let skip = all.len().saturating_sub(limit);
     all.into_iter().skip(skip).collect()
@@ -203,6 +217,27 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(recent(&home, &id, 5).len(), 1);
+    }
+
+    #[test]
+    fn refused_entries_take_no_place_in_the_limit() {
+        let (_tmp, home, id) = setup();
+        let not_guard = |a: &Activity| a.kind != Kind::Guard;
+        assert!(recent_matching(&home, &id, 5, not_guard).is_empty());
+        record(&home, &id, &Activity::new("t1", Kind::Ping, "news"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for _ in 0..60 {
+            record(&home, &id, &Activity::new("t2", Kind::Guard, "idle"))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let kept = recent_matching(&home, &id, 50, not_guard);
+        assert_eq!(
+            kept.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(),
+            ["news"]
+        );
+        // A plain window of the same size sees only guards.
+        assert!(recent(&home, &id, 50).iter().all(|a| a.kind == Kind::Guard));
+        assert!(recent_matching(&home, &id, 0, not_guard).is_empty());
     }
 
     #[test]

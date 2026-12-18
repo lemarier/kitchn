@@ -152,12 +152,17 @@ fn inspection_keeps(home: &Home, rex: &impl Rex, cook: &TaskMeta) -> Option<Stri
     None
 }
 
+/// Whether a feed entry is not a guard's own note: guards are filtered out
+/// before the last entries are taken, so many of them hide nothing.
+fn not_guard(a: &kitchn_core::Activity) -> bool {
+    a.kind != kitchn_core::ActivityKind::Guard
+}
+
 /// When the cook's feed last heard from it or about it: a ping, an event,
 /// a question, its latest message; the guards' own notes do not count.
 fn last_heard(home: &Home, id: &kitchn_core::TaskId) -> Option<u64> {
-    kitchn_core::recent_activity(home, id, 50)
+    kitchn_core::recent_activity_matching(home, id, 50, not_guard)
         .iter()
-        .filter(|a| a.kind != kitchn_core::ActivityKind::Guard)
         .filter_map(|a| crate::util::unix_from_utc(&a.at))
         .max()
 }
@@ -306,9 +311,8 @@ fn after_done(
     if report {
         return Some("its report was written");
     }
-    let feed = kitchn_core::recent_activity(home, &meta.id, 50)
+    let feed = kitchn_core::recent_activity_matching(home, &meta.id, 50, not_guard)
         .iter()
-        .filter(|a| a.kind != kitchn_core::ActivityKind::Guard)
         .filter(|a| {
             !(a.kind == kitchn_core::ActivityKind::Event && a.text.starts_with(crate::done::NOTE))
         })
@@ -1309,6 +1313,40 @@ mod tests {
         ping_at(&home, &cook, &at_millis(now, 499));
         ping_at(&home, &cook, &kitchn_core::utc_from_unix(now - 1));
         assert!(closes(cook_verdict(&home, &Gone, &cook, no_work())));
+    }
+
+    /// `n` guard notes in `cook`'s feed, at `at`.
+    fn guards(home: &Home, cook: &TaskMeta, at: &str, n: usize) {
+        for _ in 0..n {
+            kitchn_core::record_activity(
+                home,
+                &cook.id,
+                &kitchn_core::Activity::new(at, kitchn_core::ActivityKind::Guard, "idle"),
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+    }
+
+    #[test]
+    fn fifty_guard_notes_do_not_hide_a_ping_after_the_mark() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = now_secs();
+        let (home, cook) = done_cook(tmp.path(), now);
+        ping_at(&home, &cook, &at_millis(now, 600));
+        guards(&home, &cook, &at_millis(now, 700), 60);
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "its feed has news after it was marked done");
+    }
+
+    #[test]
+    fn fifty_guard_notes_do_not_hide_a_recent_ping() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = closable_cook(tmp.path());
+        let minute_ago = kitchn_core::utc_from_unix(now_secs().saturating_sub(60));
+        ping_at(&home, &cook, &minute_ago);
+        guards(&home, &cook, &now_utc(), 60);
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert!(why.contains("active 6"), "{why}");
     }
 
     #[test]

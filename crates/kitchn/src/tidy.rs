@@ -966,6 +966,38 @@ mod tests {
     }
 
     #[test]
+    fn a_question_past_four_thousand_characters_keeps_the_cook_open() {
+        // The stop hook keeps a long message's end, where the question is.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = closable_cook(tmp.path());
+        let turn_said = |message: &str| {
+            // Ended an hour ago, with the text the stop hook keeps.
+            let turn = crate::hook::Turn {
+                at: kitchn_core::utc_from_unix(now_secs().saturating_sub(3_600)),
+                message: crate::hook::Turn::ended(message).message,
+            };
+            fs::write(
+                home.task_dir(&cook.id).join("turn.json"),
+                serde_json::to_string(&turn).unwrap_or_else(|e| unreachable!("{e}")),
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        let checks = "All checks pass. ".repeat(300);
+        assert!(checks.chars().count() > 4000);
+        turn_said(&format!("{checks}\nShould I push the branch?"));
+        assert_eq!(
+            kept(judge(&home, &Gone, &cook, no_work())),
+            "it asked in its terminal and has commits GitHub does not"
+        );
+        // A statement of the same length closes.
+        turn_said(&checks);
+        assert!(matches!(
+            judge(&home, &Gone, &cook, no_work()),
+            Ok(Verdict::Close("finished and quiet"))
+        ));
+    }
+
+    #[test]
     fn a_cook_reopened_and_told_within_seconds_survives_a_tidy_pass() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, mut cook) = closable_cook(tmp.path());

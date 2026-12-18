@@ -7,7 +7,8 @@
 //! last without reading its screen.
 //!
 //! stop is also the ask guard: when a turn ends by asking something in the
-//! terminal and no `kitchn ask` ran in it, the hook sends the agent back once
+//! terminal and no `kitchn ask` put a question on the board during it, the
+//! hook sends the agent back once
 //! with the line its role needs (see [`Asker::ask_rule`]), unless the
 //! settings' `askGuard` is off. Claude Code and Codex both take a Stop hook's
 //! `{"decision":"block","reason":…}` and pass `stop_hook_active` on the
@@ -48,27 +49,28 @@ struct HookInput {
 pub struct Turn {
     /// When it ended.
     pub at: String,
-    /// Its last message, cut to 4000 characters; empty when unknown.
+    /// Its last message, at most its last 4000 characters (where a
+    /// question is); empty when unknown.
     #[serde(default)]
     pub message: String,
 }
 
 impl Turn {
     /// A turn ending now, to the millisecond (tidy orders it against a
-    /// done mark, the ask guard against the commands it launched), with
-    /// `message` whole: the ask guard reads all of it.
-    fn ending_now(message: String) -> Self {
+    /// done mark, the ask guard against the questions asked in it), with
+    /// `message` cut to its last [`Self::KEPT`] characters: the text the
+    /// ask guard reads is the one `turn.json` keeps and tidy reads later.
+    #[must_use]
+    pub fn ended(message: &str) -> Self {
+        let skip = message.chars().count().saturating_sub(Self::KEPT);
         Self {
             at: kitchn_core::now_utc_millis(),
-            message,
+            message: message.chars().skip(skip).collect(),
         }
     }
 
-    /// The turn as `turn.json` keeps it: its message cut to 4000 characters.
-    fn saved(mut self) -> Self {
-        self.message = self.message.chars().take(4000).collect();
-        self
-    }
+    /// How many characters of a turn's last message are kept.
+    const KEPT: usize = 4000;
 
     /// Whether the message ends by asking something: one of its last three
     /// prose lines ends with `?`, or its last one asks with a phrase such as
@@ -181,180 +183,47 @@ impl Asker {
     }
 }
 
-/// A shell command line split into simple commands, each as its argv:
-/// quotes (`'…'`, `"…"`) and backslashes are resolved, and `;`, `&`, `|`,
-/// parentheses, backticks and new lines end a command. `#` at the start of a
-/// word starts a comment. Enough of the POSIX shell to find a program and
-/// its first argument; expansions are left as written.
-fn shell_commands(line: &str) -> Vec<Vec<String>> {
-    let mut commands = Vec::new();
-    let mut argv: Vec<String> = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                in_word = true;
-                word.extend(chars.by_ref().take_while(|&q| q != '\''));
-            }
-            '"' => {
-                in_word = true;
-                while let Some(q) = chars.next() {
-                    match q {
-                        '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        other => word.push(other),
-                    }
-                }
-            }
-            '\\' => {
-                in_word = true;
-                word.extend(chars.next());
-            }
-            '#' if !in_word => {
-                chars.by_ref().find(|&n| n == '\n');
-                if !argv.is_empty() {
-                    commands.push(std::mem::take(&mut argv));
-                }
-            }
-            ';' | '&' | '|' | '(' | ')' | '`' | '\n' => {
-                if in_word {
-                    argv.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-                if !argv.is_empty() {
-                    commands.push(std::mem::take(&mut argv));
-                }
-            }
-            w if w.is_whitespace() => {
-                if in_word {
-                    argv.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-            }
-            other => {
-                in_word = true;
-                word.push(other);
-            }
-        }
-    }
-    if in_word {
-        argv.push(word);
-    }
-    if !argv.is_empty() {
-        commands.push(argv);
-    }
-    commands
-}
-
-/// Whether `argv` runs `kitchn ask`: its program is `kitchn` (bare or by
-/// path) and its first argument `ask`. Leading `NAME=value` assignments and
-/// the wrappers `env`, `exec`, `command` and `nohup` (with their flags) are
-/// skipped; a shell (`bash`, `sh`, `zsh`) run with `-c` is followed into its
-/// script.
-fn argv_runs_kitchn_ask(argv: &[String]) -> bool {
-    let name = |w: &str| w.rsplit('/').next().unwrap_or_default().to_owned();
-    let assignment = |w: &str| {
-        w.split_once('=').is_some_and(|(k, _)| {
-            k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
-    let mut rest = argv;
-    loop {
-        let Some((program, program_args)) = rest.split_first() else {
-            return false;
-        };
-        let program_name = name(program);
-        match program_name.as_str() {
-            _ if assignment(program) => rest = program_args,
-            "env" | "exec" | "command" | "nohup" => {
-                let skip = program_args
-                    .iter()
-                    .take_while(|a| a.starts_with('-') || assignment(a))
-                    .count();
-                rest = program_args.get(skip..).unwrap_or_default();
-            }
-            "bash" | "sh" | "zsh" => {
-                let script = program_args
-                    .iter()
-                    .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-                    .and_then(|i| program_args.get(i + 1));
-                return script.is_some_and(|s| runs_kitchn_ask(s));
-            }
-            "kitchn" => return program_args.first().is_some_and(|a| a == "ask"),
-            _ => return false,
-        }
-    }
-}
-
-/// Whether a logged command line runs `kitchn ask` in any of its simple
-/// commands ([`shell_commands`], [`argv_runs_kitchn_ask`]). `rg 'kitchn ask'`
-/// runs `rg`.
-fn runs_kitchn_ask(line: &str) -> bool {
-    shell_commands(line)
-        .iter()
-        .any(|argv| argv_runs_kitchn_ask(argv))
-}
-
-/// Whether a logged run ran `kitchn ask`, from its argv when the agent gave
-/// one, else from its command line.
-fn run_asks(run: &RunStart) -> bool {
-    if run.argv.is_empty() {
-        runs_kitchn_ask(&run.command)
-    } else {
-        argv_runs_kitchn_ask(&run.argv)
-    }
-}
-
-/// The commands this turn launched. With the hook's turn id (`turn_id`,
-/// Codex), the runs logged with that id. Otherwise the runs started after
-/// the previous turn ended (`previous`; none: the whole log), always
-/// strictly after.
-fn turn_runs(log: &str, previous: Option<&Turn>, turn_id: Option<&str>) -> Vec<RunStart> {
-    run_starts(log)
-        .into_iter()
-        .filter(|r| match (turn_id, r.turn_id.as_deref()) {
-            (Some(now), Some(then)) => now == then,
-            _ => previous.is_none_or(|p| started_after(&r.at, &p.at)),
-        })
-        .collect()
-}
-
-/// Whether a run that started at `started` began strictly after a turn that
-/// ended at `ended`. Both to the millisecond (or finer): compared at that
-/// precision. Either to the second only (records from before kitchn kept
-/// milliseconds): compared in whole seconds. Unreadable: compared as text.
-fn started_after(started: &str, ended: &str) -> bool {
+/// Whether `at` is strictly after `than`. Both to the millisecond (or
+/// finer): compared at that precision. Either to the second only (a
+/// question's time, records from before kitchn kept milliseconds): compared
+/// in whole seconds. Unreadable: compared as text.
+fn later_than(at: &str, than: &str) -> bool {
     const NANOS: u128 = 1_000_000_000;
     match (
-        kitchn_core::unix_nanos_from_utc(started),
-        kitchn_core::unix_nanos_from_utc(ended),
+        kitchn_core::unix_nanos_from_utc(at),
+        kitchn_core::unix_nanos_from_utc(than),
     ) {
-        (Some(s), Some(e)) if started.contains('.') && ended.contains('.') => s > e,
-        (Some(s), Some(e)) => s / NANOS > e / NANOS,
-        _ => started > ended,
+        (Some(a), Some(t)) if at.contains('.') && than.contains('.') => a > t,
+        (Some(a), Some(t)) => a / NANOS > t / NANOS,
+        _ => at > than,
     }
+}
+
+/// Whether `kitchn ask` recorded a question for this task during the turn
+/// now ending: after the previous turn ended (`previous`; none: any
+/// question). The record is the evidence that an ask ran and succeeded; a
+/// command line that only names `kitchn ask`, or an ask that was skipped,
+/// failed or refused, records nothing.
+fn asked_this_turn(questions: &[kitchn_core::Question], previous: Option<&Turn>) -> bool {
+    questions
+        .iter()
+        .any(|q| previous.is_none_or(|p| later_than(&q.asked_at, &p.at)))
 }
 
 /// Why a stop is sent back, or `None` to let it stop. A turn is sent back
-/// when the guard is on and covers `asker`, the turn ends by asking, none
-/// of the turn's commands (`runs`, from [`turn_runs`]) ran `kitchn ask`, and
-/// the agent is not already continuing because of this hook (`continuing`),
-/// so a turn is sent back at most once.
+/// when the guard is on and covers `asker`, the turn ends by asking, no
+/// question went on the board during it (`on_board`, from
+/// [`asked_this_turn`]),
+/// and the agent is not already continuing because of this hook
+/// (`continuing`), so a turn is sent back at most once.
 fn ask_guard(
     turn: &Turn,
     continuing: bool,
-    runs: &[RunStart],
+    on_board: bool,
     asker: Asker,
     enabled: bool,
 ) -> Option<&'static str> {
-    if !enabled || continuing || !turn.asks() {
-        return None;
-    }
-    let used_kitchn_ask = runs.iter().any(run_asks);
-    if used_kitchn_ask {
+    if !enabled || continuing || on_board || !turn.asks() {
         return None;
     }
     asker.ask_rule()
@@ -611,16 +480,14 @@ pub fn run_hook(phase: &str) {
             .filter(|m| !m.trim().is_empty())
             .or_else(|| last_message_in(&tail_of(input.transcript_path.as_deref()?)))
             .unwrap_or_default();
-        let log = task_log(&home, &id);
-        let turn = Turn::ending_now(message);
+        let turn = Turn::ended(&message);
         let reason = Asker::of(&home, &id).and_then(|asker| {
             ask_guard(
                 &turn,
                 input.stop_hook_active,
-                &turn_runs(
-                    &log,
+                asked_this_turn(
+                    &kitchn_core::questions(&home, &id),
                     last_turn(&home, &id).as_ref(),
-                    input.turn_id.as_deref(),
                 ),
                 asker,
                 kitchn_core::Config::load(&home).is_ok_and(|c| c.ask_guard),
@@ -635,14 +502,12 @@ pub fn run_hook(phase: &str) {
             );
             return;
         }
-        // Read whole for the guard, saved cut.
-        if let Ok(json) = serde_json::to_string(&turn.saved()) {
+        if let Ok(json) = serde_json::to_string(&turn) {
             let _ = fs::write(home.task_dir(&id).join("turn.json"), json);
         }
         return;
     }
-    // To the millisecond: tidy orders a command against a done mark, the
-    // ask guard against the turn's end.
+    // To the millisecond: tidy orders a command against a done mark.
     let Some(ev) = event(phase, &input, &kitchn_core::now_utc_millis()) else {
         return;
     };
@@ -661,7 +526,7 @@ mod tests {
 
     #[test]
     fn a_turn_ends_to_the_millisecond_with_its_message_cut() {
-        let turn = Turn::ending_now("x".repeat(5000)).saved();
+        let turn = Turn::ended(&format!("{}\nShould I push?", "x".repeat(5000)));
         let frac = turn
             .at
             .strip_suffix('Z')
@@ -670,7 +535,40 @@ mod tests {
         assert_eq!(frac, Some(3), "{}", turn.at);
         assert!(kitchn_core::unix_nanos_from_utc(&turn.at).is_some());
         assert_eq!(turn.message.chars().count(), 4000);
-        assert_eq!(Turn::ending_now(String::new()).saved().message, "");
+        // Its end is kept, where a question is.
+        assert!(turn.message.ends_with("\nShould I push?"));
+        assert!(turn.asks());
+        assert_eq!(Turn::ended("é?").message, "é?");
+        assert_eq!(Turn::ended("").message, "");
+    }
+
+    #[test]
+    fn records_from_before_one_time_format_still_read() {
+        // Whole-second `at` with a separate `ms`, as the ask guard first
+        // wrote them: read, `ms` ignored, compared in whole seconds.
+        let start = r#"{"event":"start","id":"t1","at":"2026-12-18T10:00:01Z","command":"kitchn ask x","ms":1766052001501}"#;
+        let starts = run_starts(start);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].at, "2026-12-18T10:00:01Z");
+        let turn: Turn = serde_json::from_str(
+            r#"{"at":"2026-12-18T10:00:01Z","message":"Done.","ms":1766052001500}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(turn.at, "2026-12-18T10:00:01Z");
+        assert!(!later_than(&starts[0].at, &turn.at));
+        assert!(later_than("2026-12-18T10:00:02.000Z", &turn.at));
+        // New records write `at` alone, to the millisecond.
+        let written =
+            serde_json::to_value(Turn::ended("Done.")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(written.get("ms").is_none());
+        assert_eq!(
+            written["at"]
+                .as_str()
+                .and_then(|a| a.strip_suffix('Z'))
+                .and_then(|a| a.split_once('.'))
+                .map(|(_, f)| f.len()),
+            Some(3)
+        );
     }
 
     #[test]
@@ -746,24 +644,21 @@ mod tests {
         }
     }
 
-    fn run(command: &str) -> RunStart {
-        RunStart {
-            at: "2026-12-18T10:01:00Z".into(),
-            command: command.into(),
-            background: false,
-            argv: Vec::new(),
-            turn_id: None,
-        }
+    /// A question `kitchn ask` recorded at `at`.
+    fn question(at: &str) -> kitchn_core::Question {
+        serde_json::from_value(serde_json::json!({
+            "n": 1, "task": "acme-1", "asked_at": at, "text": "Push?"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
     }
 
     #[test]
     fn a_question_without_kitchn_ask_is_sent_back_with_its_roles_line() {
-        let runs = [run("cargo test -p kitchn")];
-        let guard = |asker| ask_guard(&asking(), false, &runs, asker, true);
+        let guard = |asker| ask_guard(&asking(), false, false, asker, true);
         assert_eq!(guard(Asker::SousChef), Some(SOUS_ASK_RULE));
         assert_eq!(guard(Asker::Worker(Role::Cook)), Some(WORKER_ASK_RULE));
         assert_eq!(
-            ask_guard(&asking(), false, &[], Asker::Worker(Role::Cook), true),
+            ask_guard(&asking(), false, false, Asker::Worker(Role::Cook), true),
             Some(WORKER_ASK_RULE)
         );
         assert!(SOUS_ASK_RULE.contains("on the board with kitchn ask"));
@@ -779,193 +674,101 @@ mod tests {
             Asker::Worker(Role::Inspector),
         ] {
             assert_eq!(asker.ask_rule(), None);
-            assert_eq!(ask_guard(&asking(), false, &[], asker, true), None);
+            assert_eq!(ask_guard(&asking(), false, false, asker, true), None);
         }
     }
 
     #[test]
     fn a_turn_that_ran_kitchn_ask_is_not_sent_back() {
         let cook = Asker::Worker(Role::Cook);
-        for command in [
-            "kitchn ask \"Push?\" --option yes",
-            "/Users/dana/.cargo/bin/kitchn ask \"Push?\"",
-            "'/k it/kitchn' ask Push?",
-            "cd /w && KR_TASK=acme-1 /opt/kitchn ask 'Push? (a; b)'",
-            "bash -lc 'kitchn ask \"Push?\"'",
-            "env -i HOME=/h kitchn ask x",
-        ] {
-            assert_eq!(
-                ask_guard(&asking(), false, &[run(command)], cook, true),
-                None,
-                "{command}"
-            );
-        }
-        // Codex's argv, kept as a list.
-        let mut codex = run("bash -lc kitchn ask \"Push? a b\"");
-        codex.argv = vec![
-            "bash".into(),
-            "-lc".into(),
-            "kitchn ask \"Push? a b\"".into(),
-        ];
-        assert_eq!(ask_guard(&asking(), false, &[codex], cook, true), None);
-    }
-
-    #[test]
-    fn mentioning_kitchn_ask_is_not_running_it() {
-        for command in [
-            "rg 'kitchn ask' README.md",
-            "rg kitchn ask",
-            "echo kitchn ask",
-            "kitchn ping ask later && git ask",
-            "kitchn tell acme-1 'kitchn ask is how'",
-            "bash -lc 'grep \"kitchn ask\" f'",
-            "# kitchn ask",
-        ] {
-            assert!(!runs_kitchn_ask(command), "{command}");
-        }
-        let mut codex = run("rg kitchn ask");
-        codex.argv = vec!["rg".into(), "kitchn ask".into()];
-        assert!(!run_asks(&codex));
-        assert!(!argv_runs_kitchn_ask(&[]));
-        assert!(!argv_runs_kitchn_ask(&["bash".into(), "-lc".into()]));
-    }
-
-    #[test]
-    fn a_shell_line_splits_into_argvs() {
+        assert_eq!(ask_guard(&asking(), false, true, cook, true), None);
         assert_eq!(
-            shell_commands("A=1 'a b' \"c\\\"d\" e\\ f; g|h && (i) # j\nk"),
-            [
-                vec!["A=1", "a b", "c\"d", "e f"],
-                vec!["g"],
-                vec!["h"],
-                vec!["i"],
-                vec!["k"]
-            ]
+            ask_guard(&asking(), false, true, Asker::SousChef, true),
+            None
         );
-        assert!(shell_commands("").is_empty());
-        assert_eq!(shell_commands("'unclosed"), [vec!["unclosed"]]);
-        assert_eq!(shell_commands("''"), [vec![""]]);
     }
 
     #[test]
-    fn a_runs_turn_comes_from_its_id_else_its_time() {
-        let log = |runs: &[(&str, Option<&str>)]| {
-            runs.iter()
-                .map(|(at, turn)| {
-                    serde_json::json!({"event": "start", "id": at, "at": at, "command": "kitchn ask x", "turn_id": turn}).to_string()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+    fn only_a_question_recorded_since_the_previous_turn_counts_as_asked() {
         let ended = |at: &str| Turn {
             at: at.into(),
             message: String::new(),
         };
-        let ats = |runs: Vec<RunStart>| runs.into_iter().map(|r| r.at).collect::<Vec<_>>();
-        // Same second as the previous turn's end: milliseconds decide, strictly after.
-        let same_second = log(&[
-            ("2026-12-18T10:00:01.000Z", None),
-            ("2026-12-18T10:00:01.500Z", None),
-            ("2026-12-18T10:00:01.501Z", None),
-        ]);
-        assert_eq!(
-            ats(turn_runs(
-                &same_second,
-                Some(&ended("2026-12-18T10:00:01.500Z")),
-                None
-            )),
-            ["2026-12-18T10:00:01.501Z"]
-        );
-        // Either side to the second only: whole seconds, strictly after.
-        let seconds = log(&[
-            ("2026-12-18T10:00:01Z", None),
-            ("2026-12-18T10:00:02Z", None),
-        ]);
-        assert_eq!(
-            ats(turn_runs(
-                &seconds,
-                Some(&ended("2026-12-18T10:00:01.500Z")),
-                None
-            )),
-            ["2026-12-18T10:00:02Z"]
-        );
-        assert_eq!(
-            ats(turn_runs(
-                &same_second,
-                Some(&ended("2026-12-18T10:00:00Z")),
-                None
-            ))
-            .len(),
-            3
-        );
-        assert_eq!(ats(turn_runs(&seconds, None, None)).len(), 2);
-        // The hook's turn id wins over time.
-        let codex = log(&[
-            ("2026-12-18T10:00:09.000Z", Some("t1")),
-            ("2026-12-18T09:00:00.001Z", Some("t2")),
-        ]);
-        assert_eq!(
-            ats(turn_runs(
-                &codex,
-                Some(&ended("2026-12-18T10:00:05.000Z")),
-                Some("t2")
-            )),
-            ["2026-12-18T09:00:00.001Z"]
-        );
-        assert!(turn_runs("", None, Some("t2")).is_empty());
+        let previous = ended("2026-12-18T10:00:01.500Z");
+        // Recorded after the previous turn: asked in this one.
+        assert!(asked_this_turn(
+            &[question("2026-12-18T10:00:02Z")],
+            Some(&previous)
+        ));
+        // Before it, or in its own second (a question's time is whole
+        // seconds): not this turn's.
+        assert!(!asked_this_turn(
+            &[question("2026-12-18T09:59:00Z")],
+            Some(&previous)
+        ));
+        assert!(!asked_this_turn(
+            &[question("2026-12-18T10:00:01Z")],
+            Some(&previous)
+        ));
+        // No question recorded (an ask skipped, failed or refused records
+        // none): not asked, whatever the turn's commands said.
+        assert!(!asked_this_turn(&[], Some(&previous)));
+        assert!(!asked_this_turn(&[], None));
+        // No previous turn: any question is this turn's.
+        assert!(asked_this_turn(&[question("2026-12-18T09:00:00Z")], None));
     }
 
     #[test]
-    fn a_runs_start_compares_at_the_coarser_precision() {
-        assert!(started_after(
+    fn a_later_time_compares_at_the_coarser_precision() {
+        assert!(later_than(
             "2026-12-18T10:00:01.501Z",
             "2026-12-18T10:00:01.500Z"
         ));
-        assert!(!started_after(
+        assert!(!later_than(
             "2026-12-18T10:00:01.500Z",
             "2026-12-18T10:00:01.500Z"
         ));
-        assert!(!started_after(
+        assert!(!later_than(
             "2026-12-18T10:00:01Z",
             "2026-12-18T10:00:01.500Z"
         ));
-        assert!(!started_after(
+        assert!(!later_than(
             "2026-12-18T10:00:01.900Z",
             "2026-12-18T10:00:01Z"
         ));
-        assert!(started_after(
+        assert!(later_than(
             "2026-12-18T10:00:02Z",
             "2026-12-18T10:00:01.999Z"
         ));
         // Unreadable times fall back to text order.
-        assert!(started_after("b", "a"));
-        assert!(!started_after("a", "a"));
+        assert!(later_than("b", "a"));
+        assert!(!later_than("a", "a"));
     }
 
     #[test]
     fn a_turn_is_sent_back_at_most_once() {
         let cook = Asker::Worker(Role::Cook);
         assert_eq!(
-            ask_guard(&asking(), false, &[], cook, true),
+            ask_guard(&asking(), false, false, cook, true),
             Some(WORKER_ASK_RULE)
         );
         // The stop after the hook sent it back: let it stop.
-        assert_eq!(ask_guard(&asking(), true, &[], cook, true), None);
+        assert_eq!(ask_guard(&asking(), true, false, cook, true), None);
     }
 
     #[test]
     fn the_guard_off_or_a_statement_never_sends_back() {
         let cook = Asker::Worker(Role::Cook);
-        assert_eq!(ask_guard(&asking(), false, &[], cook, false), None);
+        assert_eq!(ask_guard(&asking(), false, false, cook, false), None);
         assert_eq!(
-            ask_guard(&asking(), false, &[], Asker::SousChef, false),
+            ask_guard(&asking(), false, false, Asker::SousChef, false),
             None
         );
         let statement = Turn {
             at: "t".into(),
             message: "Committed a1b2c3; `x?` now returns early.".into(),
         };
-        assert_eq!(ask_guard(&statement, false, &[], cook, true), None);
+        assert_eq!(ask_guard(&statement, false, false, cook, true), None);
     }
 
     #[test]

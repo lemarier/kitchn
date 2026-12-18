@@ -85,22 +85,52 @@ fn a_cooks_question_is_sent_back_once_then_let_through() {
     assert!(turn_saved(home.path(), &id));
 }
 
+/// Writes `line` as the task's only `file` record.
+fn record(home: &Path, task: &str, file: &str, line: &serde_json::Value) {
+    fs::write(
+        home.join("tasks").join(task).join(file),
+        format!("{line}\n"),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
 #[test]
 fn a_turn_that_ran_kitchn_ask_stops() {
+    // What `kitchn ask` leaves: the question on the board.
+    let (home, id) = home_with("cook");
+    let asked = serde_json::json!({
+        "n": 1, "task": id, "asked_at": "2026-12-18T10:01:00Z", "text": "Push?"
+    });
+    record(home.path(), &id, "questions.jsonl", &asked);
+    assert_eq!(stop(home.path(), &id, &input(QUESTION, false)), "");
+    assert!(turn_saved(home.path(), &id));
+}
+
+#[test]
+fn a_skipped_or_failed_ask_is_still_sent_back() {
+    // The hook saw a command naming kitchn ask, but nothing went on the
+    // board: the ask was skipped (`false && …`) or failed.
     let (home, id) = home_with("cook");
     let run = serde_json::json!({
         "event": "start",
         "id": "t1",
-        "at": "2026-12-18T10:01:00Z",
-        "command": "/opt/bin/kitchn ask \"Push?\" --option yes"
+        "at": "2026-12-18T10:01:00.000Z",
+        "command": "false && kitchn ask 'Proceed?'"
     });
-    fs::write(
-        home.path().join("tasks").join(&id).join("runs.jsonl"),
-        format!("{run}\n"),
-    )
-    .unwrap_or_else(|e| unreachable!("{e}"));
-    assert_eq!(stop(home.path(), &id, &input(QUESTION, false)), "");
-    assert!(turn_saved(home.path(), &id));
+    record(home.path(), &id, "runs.jsonl", &run);
+    assert!(stop(home.path(), &id, &input(QUESTION, false)).contains("\"decision\":\"block\""));
+}
+
+#[test]
+fn a_question_from_an_earlier_turn_does_not_count() {
+    let (home, id) = home_with("cook");
+    let asked = serde_json::json!({
+        "n": 1, "task": id, "asked_at": "2026-12-18T10:01:00Z", "text": "Push?"
+    });
+    record(home.path(), &id, "questions.jsonl", &asked);
+    let ended = serde_json::json!({"at": "2026-12-18T10:02:00.250Z", "message": "Done."});
+    record(home.path(), &id, "turn.json", &ended);
+    assert!(stop(home.path(), &id, &input(QUESTION, false)).contains("\"decision\":\"block\""));
 }
 
 #[test]
@@ -144,6 +174,12 @@ fn a_question_past_the_saved_length_is_still_seen() {
     assert_eq!(
         turn["message"].as_str().map(|m| m.chars().count()),
         Some(4000)
+    );
+    // Its end, where the question is: tidy reads the same text.
+    assert!(
+        turn["message"]
+            .as_str()
+            .is_some_and(|m| m.ends_with("\nShould I proceed?"))
     );
 }
 

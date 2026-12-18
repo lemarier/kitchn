@@ -25,6 +25,14 @@ use crate::board_questions::{Action as InboxAction, Click, Inbox, QuestionRow};
 use crate::board_status::BoardStatus;
 use ratatui::{DefaultTerminal, Frame};
 
+mod demo;
+mod look;
+mod pass;
+pub(crate) mod preview;
+mod rail;
+#[cfg(test)]
+mod snapshots;
+
 const REFRESH: Duration = Duration::from_secs(5);
 /// The board's title when it shows every project.
 const ALL_PROJECTS: &str = "all projects";
@@ -615,6 +623,8 @@ struct App {
     hits: std::cell::RefCell<Vec<(ratatui::layout::Rect, Hit)>>,
     /// The status last reported to Rex.
     reported: Option<BoardStatus>,
+    /// The time zone usage resets show in.
+    zone: crate::usage::Zone,
 }
 
 /// A clickable thing on the board (the Questions tab keeps its own).
@@ -686,6 +696,7 @@ impl App {
             detail: None,
             hits: std::cell::RefCell::default(),
             reported: None,
+            zone: crate::usage::Zone::local(),
         }
     }
 
@@ -841,7 +852,7 @@ impl App {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(spans.into_iter().chain(sous).collect::<Vec<_>>()),
-                crate::usage::line(&snap.usage, head.width, crate::usage::Zone::local()),
+                crate::usage::line(&snap.usage, head.width, self.zone),
                 tabs,
             ]),
             head,
@@ -1314,6 +1325,117 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     .hosted_on(project.and_then(|p| not_github(&home, p)))
     .under(&global.stations)
     .embedded()
+}
+
+/// What the board's audit and previews draw: the same tabs and states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    /// The Tasks tab, Cooking filter.
+    Cooking,
+    /// The Tasks tab, Needs you filter.
+    NeedsYou,
+    /// The Tasks tab, All filter.
+    All,
+    /// A project with no tasks.
+    Empty,
+    /// One task's detail.
+    Detail,
+    Issues,
+    Questions,
+    Memory,
+    Setup,
+    /// The board of every project.
+    AllProjects,
+}
+
+impl Screen {
+    const EVERY: [Self; 10] = [
+        Self::Cooking,
+        Self::NeedsYou,
+        Self::All,
+        Self::Empty,
+        Self::Detail,
+        Self::Issues,
+        Self::Questions,
+        Self::Memory,
+        Self::Setup,
+        Self::AllProjects,
+    ];
+
+    /// Its snapshot's name.
+    #[cfg(test)]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Cooking => "tasks-cooking",
+            Self::NeedsYou => "tasks-needs-you",
+            Self::All => "tasks-all",
+            Self::Empty => "tasks-empty",
+            Self::Detail => "task-detail",
+            Self::Issues => "issues",
+            Self::Questions => "questions",
+            Self::Memory => "memory",
+            Self::Setup => "setup",
+            Self::AllProjects => "all-projects",
+        }
+    }
+}
+
+/// The task the demo's detail screens open.
+const DEMO_DETAIL: &str = "acme-i37";
+
+impl App {
+    /// Today's board over the demo house, showing `screen`: nothing is read
+    /// from kitchn's home and nothing is started.
+    fn demo(demo: &demo::Demo, screen: Screen) -> Self {
+        let all = screen == Screen::AllProjects;
+        let mut app = Self::blank((!all).then_some(demo::PROJECT));
+        app.zone = crate::usage::Zone::utc();
+        let mut snap = if all {
+            demo.all.clone()
+        } else {
+            demo.snap.clone()
+        };
+        if screen == Screen::Empty {
+            snap.tasks.clear();
+        }
+        app.take(snap);
+        app.issues.take(demo.issues.clone());
+        app.memory = demo.memory_tab();
+        app.setup = Some(demo.setup_form());
+        app.view = match screen {
+            Screen::Issues => View::Issues,
+            Screen::Questions => View::Questions,
+            Screen::Memory => View::Memory,
+            Screen::Setup => View::Setup,
+            Screen::Cooking
+            | Screen::NeedsYou
+            | Screen::All
+            | Screen::Empty
+            | Screen::Detail
+            | Screen::AllProjects => View::Tasks,
+        };
+        app.filter = match screen {
+            Screen::NeedsYou => Filter::NeedsYou,
+            Screen::All | Screen::AllProjects => Filter::All,
+            Screen::Cooking
+            | Screen::Empty
+            | Screen::Detail
+            | Screen::Issues
+            | Screen::Questions
+            | Screen::Memory
+            | Screen::Setup => Filter::Cooking,
+        };
+        if screen == Screen::Detail {
+            app.detail = demo
+                .detail(DEMO_DETAIL)
+                .map(|d| DetailPane::Ready(Box::new(d)));
+        }
+        if screen == Screen::Questions {
+            // As seen live: the outcome of an answer shares the key bar.
+            app.message = "answered the sous-chef".into();
+        }
+        app
+    }
 }
 
 impl App {

@@ -1,0 +1,50 @@
+ kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup                 ● acme   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free · read 0s ago
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                │
+ NEEDS YOU                                                    3 │ ● #37  fix the flaky login redirect test                                                                 acme · claude · heard 2m ago
+  ? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
+  ✗ #39   dark mode for the settings page                    2h │
+  ↑ #35   paginate the audit log endpoint                   25m │ said      fixing finding 2: the redirect waits on the session cookie now  9m
+                                                                │ next      rerun the e2e suite three times
+ WORKING                                                      6 │ running   Rerun the e2e suite three times  2m
+  ? #44   export invoices as csv                            12m │
+  ● rename the export settings page                         38m │ report    done at c0ffee12 · 41 lines
+ ▌● #37   fix the flaky login redirect test                  2m │           The redirect test waited on a fixed sleep; it now waits on the cookie.
+  ● #41   add rate limiter to the api gateway                1m │ inspected revise (2)
+  ● #42   move billing webhooks onto the job queue           6m │ branch    dana/fix-the-flaky-login-redirect-test  +64 −41 in 4 files
+  ● PR #118 review                                           3m │ commits   c0ffee1 fix(auth): wait for the session cookie
+                                                                │           b4d2e91 test(auth): drop the fixed sleep
+ SETTLED  f shows                                             1 │ answered  Q1 Keep the old redirect helper for the admin app? → no, remove it
+                                                                │
+                                                                │ activity    2m › Running pnpm e2e --repeat 3
+                                                                │             9m ● fixing finding 2: the redirect waits on the session cookie now
+                                                                │            38m ◆ fix round 2 started
+                                                                │            40m ◆ inspection: revise · 2 findings
+                                                                │             1h ? Q1 answered by owner: no, remove it
+                                                                │             1h ? Q1: Keep the old redirect helper for the admin app?
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+
+ o its terminal   j/k move   n new cook   f filter   / search   ⇥ views   q quit

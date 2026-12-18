@@ -1,0 +1,36 @@
+kitchn · acme  4 working  3 done  1 failed  1 blocked   disk 182Gi free   0s ago   sous-chef ● acme
+claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00
+ Tasks (9)   Issues (3)   Questions (2)   Memory (2)   Setup
+╭ Ready 3 · Waiting 4 ─────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                      │
+│ ready to cook                                                                                                        │
+│ ▌ #45    Retry failed webhook deliveries from the dashboard                                      ready · part of #40 │
+│   #48    Show the API key's rate limit in the response headers                                                 ready │
+│   #50    Document the export formats for finance                                                               ready │
+│                                                                                                                      │
+│ waiting                                                                                                              │
+│   #46    Alert when the webhook queue backs up                                                        blocked by #45 │
+│   #49    Audit log: filter by actor                                                                   blocked by #35 │
+│   #43    Remove the legacy session store                                                                PR #121 open │
+│   #40    Billing reliability                                                                tracking issue: 0/3 done │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+⏎ cook · ↑↓ select · r refresh · ⇥ views · q quit

@@ -142,9 +142,7 @@ impl Reading {
 
 /// Seconds since 1970.
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    crate::util::now_secs()
 }
 
 // ---------------------------------------------------------------- Claude
@@ -780,6 +778,13 @@ impl Zone {
     #[must_use]
     pub fn local() -> Self {
         Self(local_offset)
+    }
+
+    /// UTC everywhere: the board's demo and its snapshots, which must draw
+    /// the same on every machine.
+    #[must_use]
+    pub const fn utc() -> Self {
+        Self(|_| Some(0))
     }
 }
 

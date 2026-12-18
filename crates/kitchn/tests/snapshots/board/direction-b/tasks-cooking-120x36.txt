@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ NEEDS YOU                                    3 │ Q3  sous-chef · acme                                    asked 24m ago
+ ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
+  ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
+  ↑ #35   paginate the audit log endpoint   25m │ commits) and open its pull request?
+                                                │
+ WORKING                                      6 │ a yes sends
+  ? #44   export invoices as csv            12m │ dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
+  ● rename the export settings page         38m │   9c1e2a4 test(audit): cover cursor edges
+  ● #37   fix the flaky login redirect t…    2m │   51ab0f3 feat(audit): paginate with a cursor
+  ● #41   add rate limiter to the api ga…    1m │   e07d6c2 refactor(audit): split the query
+  ● #42   move billing webhooks onto the…    6m │     +84  −31 src/audit/query.rs
+  ● PR #118 review                           3m │     +22   −6 src/audit/routes.rs
+                                                │    +140   −0 tests/audit_pages.rs
+ SETTLED  f shows                             1 │
+                                                │   1 push and open the PR  recommended
+                                                │   2 not yet
+                                                │   3 type your own answer
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit

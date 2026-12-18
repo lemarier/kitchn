@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ TO REVIEW                                    2 │ Proposed fact
+ ▌+ pnpm e2e --repeat 3 catches the redi…   30m │
+  + The gateway's burst tests need GATEW…   15m │ pnpm e2e --repeat 3 catches the redirect flake before CI does.
+                                                │
+ FACTS                                       12 │ goes in   cook.md
+    all.md                           9 ·  617 B │ from      acme-i37 (cook)
+    cook.md                          3 ·  197 B │ proposed  30m ago
+    inspector.md                     0 ·    0 B │
+    expediter.md                     0 ·    0 B │
+    commis.md                        0 ·    0 B │
+    gardener.md                      0 ·    0 B │
+    sous.md                          0 ·    0 B │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ ⏎ accept   d reject   e edit file   ⇥ views   q quit

@@ -1,0 +1,50 @@
+ kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup                 ● acme   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free · read 0s ago
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                │
+ NEEDS YOU                                                    3 │ Q3  sous-chef · acme                                                                                                    asked 24m ago
+ ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │
+  ✗ #39   dark mode for the settings page                    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its pull request?
+  ↑ #35   paginate the audit log endpoint                   25m │
+                                                                │ a yes sends
+ WORKING                                                      6 │ dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
+  ? #44   export invoices as csv                            12m │   9c1e2a4 test(audit): cover cursor edges
+  ● rename the export settings page                         38m │   51ab0f3 feat(audit): paginate with a cursor
+  ● #37   fix the flaky login redirect test                  2m │   e07d6c2 refactor(audit): split the query
+  ● #41   add rate limiter to the api gateway                1m │     +84  −31 src/audit/query.rs
+  ● #42   move billing webhooks onto the job queue           6m │     +22   −6 src/audit/routes.rs
+  ● PR #118 review                                           3m │    +140   −0 tests/audit_pages.rs
+                                                                │
+ SETTLED                                                      1 │   1 push and open the PR  recommended
+  ◎ #33   upgrade tokio to 1 48                              4h │   2 not yet
+                                                                │   3 type your own answer
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+
+ ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit

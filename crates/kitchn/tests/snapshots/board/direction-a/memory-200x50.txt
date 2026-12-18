@@ -1,0 +1,50 @@
+                   │
+ kitchn            │  TO REVIEW  2
+ acme              │  ▌cook.md     pnpm e2e --repeat 3 catches the redirect flake before CI does.                                                                                         acme-i37  30m
+                   │   all.md      The gateway's burst tests need GATEWAY_FAKE_CLOCK=1.                                                                                                   acme-i41  15m
+  1 Pass         3 │
+  2 Issues       3 │  FACTS  12
+  3 Questions    2 │   all.md      9 facts                                                                                                                                                 617 / 4096 B
+▌ 4 Memory    12+2 │     Run just check before anything is pushed.                                                                                                                   2026-12-02 · owner
+  5 Setup          │     Conventional Commits; no AI attribution.                                                                                                                    2026-12-02 · owner
+                   │     The gateway crate owns rate limits; never the routes.                                                                                                   2026-12-03 · sous-chef
+ sous-chef         │     Billing tests need STRIPE_MOCK=1.                                                                                                                       2026-12-04 · sous-chef
+  ● acme           │     Use acme and demo in fixtures, never real customers.                                                                                                        2026-12-06 · owner
+                   │     Migrations go in their own commit.                                                                                                                      2026-12-08 · sous-chef
+                   │     The e2e suite is flaky under load: run it alone.                                                                                                        2026-12-10 · sous-chef
+                   │     Ask before touching the payments schema.                                                                                                                    2026-12-12 · owner
+                   │     Release notes live in CHANGELOG.md, newest first.                                                                                                       2026-12-15 · sous-chef
+                   │   cook.md     3 facts                                                                                                                                                 197 / 4096 B
+                   │     Ping at each milestone with --next.                                                                                                                     2026-12-05 · sous-chef
+                   │     Write the report before asking for an inspection.                                                                                                       2026-12-09 · sous-chef
+                   │     pnpm, never npm, in the web app.                                                                                                                        2026-12-14 · sous-chef
+                   │    empty: inspector.md · expediter.md · commis.md · gardener.md · sous.md
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00                                                                                         disk 182Gi free · read 0s ago
+
+ ⏎ accept   d reject   e edit file   1-5 sections   q quit

@@ -1,0 +1,50 @@
+                   │
+ kitchn            │  Nothing needs you and nothing is cooking.
+ acme              │
+                   │  n  cook an issue or a written task
+▌ 1 Pass         0 │  2  Issues: 3 ready to cook
+  2 Issues       3 │
+  3 Questions    2 │
+  4 Memory    12+2 │
+  5 Setup          │
+                   │
+ sous-chef         │
+  ● acme           │
+                   │
+ f active          │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00                                                                                         disk 182Gi free · read 0s ago
+
+ n new cook   f filter   / search   1-5 sections   q quit

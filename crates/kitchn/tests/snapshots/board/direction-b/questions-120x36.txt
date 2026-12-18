@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 3  Issues 3  Questions 2  Memory 12+2  Setup    ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ WAITING                                      2 │ Q3  sous-chef · acme                                    asked 24m ago
+ ▌? Q3 sous-chef · acme              → you  24m │
+     cook #35 is sound. Push dana/paginate-the… │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
+  ? Q1 cook #44                     → sous  12m │ commits) and open its pull request?
+     Which format does the invoice export need… │
+                                                │ a yes sends
+ ANSWERED  ⌃a shows                           2 │ dana/paginate-the-audit-log-endpoint  3 commits · 3 files · +246 −37
+                                                │   9c1e2a4 test(audit): cover cursor edges
+                                                │   51ab0f3 feat(audit): paginate with a cursor
+                                                │   e07d6c2 refactor(audit): split the query
+                                                │     +84  −31 src/audit/query.rs
+                                                │     +22   −6 src/audit/routes.rs
+                                                │    +140   −0 tests/audit_pages.rs
+                                                │
+                                                │   1 push and open the PR  recommended
+                                                │   2 not yet
+                                                │   3 type your own answer
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+ ✓ answered the sous-chef
+ ⏎ send   ↑↓ option   ←→ question   o its terminal   ⌃a answered   ⇥ views   q quit

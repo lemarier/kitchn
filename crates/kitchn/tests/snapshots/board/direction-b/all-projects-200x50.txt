@@ -1,0 +1,50 @@
+ kitchn all projects    Tasks 4  Issues 3  Questions 3  Memory 12+2  Setup                                    ● acme ● demo   claude 87% 5h · 62% wk   codex 41% 5h · 96% wk   182Gi free · read 0s ago
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                │
+ NEEDS YOU                                                    4 │ Q1  sous-chef · demo                                                                                                    asked 48m ago
+ ▌? Q1  The onboarding plan has 6 issues. Start cooks on…   48m │
+  ? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │ The onboarding plan has 6 issues. Start cooks on the 2 that are ready now?
+  ✗ acme #39   dark mode for the settings page               2h │
+  ↑ acme #35   paginate the audit log endpoint              25m │   1 type your own answer
+                                                                │
+ WORKING                                                      7 │
+  ? acme #44   export invoices as csv                       12m │
+  ● acme rename the export settings page                    38m │
+  ● acme #37   fix the flaky login redirect test             2m │
+  ● acme #41   add rate limiter to the api gateway           1m │
+  ● acme #42   move billing webhooks onto the job queue      6m │
+  ◌ demo #7    onboarding checklist copy                        │
+  ● acme PR #118 review                                      3m │
+                                                                │
+ SETTLED                                                      2 │
+  ◎ acme #33   upgrade tokio to 1 48                         4h │
+  ✓ demo split the onboarding epic into issues               1h │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+
+ ⏎ answer   j/k move   n new cook   f filter   / search   ⇥ views   q quit

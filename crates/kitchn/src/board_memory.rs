@@ -164,7 +164,6 @@ impl MemoryTab {
     }
 
     /// A tab over `memory`, read now.
-    #[cfg(test)]
     pub fn over(memory: Memory) -> Self {
         let mut tab = Self {
             memory: Some(memory),

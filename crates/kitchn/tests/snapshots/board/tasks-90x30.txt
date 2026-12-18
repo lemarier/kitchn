@@ -1,8 +1,9 @@
  kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
 ──────────────────────────────────────────────────────────────────────────────────────────
- NEEDS YOU                                                                              2
+ NEEDS YOU                                                                              3
  ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) a…   24m
   ✗ #39   dark mode for the settings page                                              2h
+  ↑ #35   paginate the audit log endpoint                                             25m
 
  WORKING                                                                                6
   ? #44   export invoices as csv                                                      12m
@@ -12,7 +13,6 @@
   ● #42   move billing webhooks onto the job queue                                     6m
   ● PR #118 review                                                                     3m
 
- SETTLED  f shows                                                                       2
 ──────────────────────────────────────────────────────────────────────────────────────────
  Q3  sous-chef · acme                                              to you · asked 24m ago
 

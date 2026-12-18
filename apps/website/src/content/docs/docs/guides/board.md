@@ -54,7 +54,6 @@ numbered answers: a digit picks one (the digit after them types your own on
 the Questions view) and Enter opens the [confirm box](#the-confirm-box). When
 the pane is too short for all it would push, the branch and its counts stay
 above the answers and Shift-↓ / Shift-↑ (or PgDn / PgUp) scroll the rest. A
-click on an answer only chooses it; Enter goes on. A
 task shows its pipeline, what it said last and does next, what it runs, its
 report, inspection, pull request, branch and commits, and its activity.
 
@@ -74,8 +73,10 @@ report, inspection, pull request, branch and commits, and its activity.
 An opened task takes its keys: `o`, `g`, `r` refreshes it and Esc goes back
 to the list. On a narrow pane it takes the whole view.
 
-A click selects what it lands on and does nothing more; a click on an answer
-opens the confirm box. The wheel moves through the list.
+A click selects what it lands on and does nothing more: a click on an answer
+chooses it, and Enter opens the confirm box. While you type a new cook or a
+search, or while the confirm box is open, clicks never reach the list. The
+wheel moves through the list.
 
 ## Issues
 
@@ -121,7 +122,7 @@ workers proposed.
 
 | Key | Does |
 | --- | --- |
-| Enter | Accept the selected proposal or context draft. |
+| Enter | Accept the selected proposal or context draft. A proposal its row cuts opens whole first; Enter there accepts it, any other key goes back. |
 | `d` | Delete the selected entry, or reject a proposal or the context draft. `y` confirms; a context draft asks for the reason first. |
 | `e` | Open the selected memory file in your editor. |
 | `r` | Refresh. |

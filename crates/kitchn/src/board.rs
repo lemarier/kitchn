@@ -304,7 +304,7 @@ fn push_preview(q: &QuestionRow, open: &[TaskMeta]) -> Option<crate::push::PushP
         return None;
     }
     let mine = asked_in(q, open);
-    let cook = crate::push::subject(&q.task, q.about.as_deref(), &mine)?;
+    let cook = crate::push::subject(q.about.as_deref(), &mine)?;
     crate::push::preview(cook, what(cook))
 }
 
@@ -542,39 +542,21 @@ impl Snapshot {
         self.questions.iter().filter(|q| q.to_owner)
     }
 
-    /// The lane task `r` goes in: its own state decides. The one exception
-    /// is a sound cook waiting on a push or a pull request that an open
-    /// question to the owner asks about: the question is that decision, in
-    /// Needs you, so the cook waits with the settled work. A failed or
-    /// blocked cook, or an answered question, never moves a task.
-    fn lane_of(&self, r: &TaskRow) -> Lane {
-        let lane = look::place(r).lane;
-        let awaits_yes = lane == Lane::NeedsYou
-            && r.waiting.is_some()
-            && !matches!(r.state, TaskState::Failed | TaskState::Blocked(_));
-        let asked = self
-            .owner_questions()
-            .any(|q| q.about.as_deref() == Some(r.id.as_str()));
-        if awaits_yes && asked {
-            Lane::Settled
-        } else {
-            lane
-        }
-    }
-
     /// Takes the questions `inbox` answered off the open ones.
     fn hide_sent(&mut self, inbox: &Inbox) {
         inbox.hide_sent(&mut self.questions);
     }
 
-    /// The tasks in `lane`.
+    /// The tasks in `lane`: each task's own state decides; no question,
+    /// open or answered, moves or hides a task.
     fn in_lane(&self, lane: Lane) -> impl Iterator<Item = &TaskRow> {
-        self.tasks.iter().filter(move |r| self.lane_of(r) == lane)
+        self.tasks
+            .iter()
+            .filter(move |r| look::place(r).lane == lane)
     }
 
-    /// How many decisions wait on the owner, whatever the list shows: each
-    /// question to the owner, and each task needing the owner that no
-    /// question stands for.
+    /// How many items wait on the owner, whatever the list shows: each
+    /// question to the owner and each task needing the owner.
     #[cfg(test)]
     fn needs_you(&self) -> usize {
         self.owner_questions().count() + self.in_lane(Lane::NeedsYou).count()
@@ -1519,15 +1501,20 @@ impl App {
                             .as_deref()
                             .map_or_else(|| global.clone(), |p| global.for_project(p));
                         let chosen = form.result(&shown).map_err(anyhow::Error::msg)?;
-                        crate::setup::save_choice(
+                        let said = crate::setup::save_choice(
                             &home,
                             &mut global,
                             self.project.as_deref(),
                             chosen.0,
-                        )
+                        )?;
+                        Ok((said, global))
                     });
                 match saved {
-                    Ok(said) => self.message = said,
+                    Ok((said, global)) => {
+                        // The next save compares against what is saved now.
+                        form.saved(&global);
+                        self.message = said;
+                    }
                     Err(e) => form.set_error(e.to_string()),
                 }
             }
@@ -2228,45 +2215,44 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_counts_each_owner_decision_once() {
+    fn needs_you_lists_each_question_and_each_task_waiting_on_the_owner() {
         let house = demo::house();
         let acme = &house.snap;
-        // Q3 asks about the push of acme-i35: the question stands for it.
-        assert_eq!(acme.needs_you(), 2);
+        // Q3 asks about acme-i35's push; the push itself waits too.
         assert_eq!(
             ids(&acme.items(Show::NeedsYou, "")),
-            ["Q3", "acme-i39"],
-            "the sous-chef's question and the failed cook, each once"
+            ["Q3", "acme-i39", "acme-i35"]
         );
-        assert!(
-            acme.tasks
-                .iter()
-                .any(|r| r.id == "acme-i35" && look::place(r).lane == Lane::NeedsYou),
-            "acme-i35 waits on the owner, through Q3"
-        );
+        assert_eq!(acme.needs_you(), 3);
         // A cook's question to its sous-chef is not the owner's to answer.
         assert!(!ids(&acme.items(Show::NeedsYou, "")).contains(&"Q1".to_owned()));
-        assert_eq!(house.all.needs_you(), 3);
         assert_eq!(acme.status(), BoardStatus::NeedsOwner);
         // Nothing open: nothing needs the owner.
         assert_eq!(Snapshot::default().needs_you(), 0);
     }
 
     #[test]
-    fn a_task_keeps_its_own_lane_unless_an_open_question_is_its_decision() {
+    fn a_task_keeps_its_own_lane_whatever_a_question_says() {
         let mut waiting = row("eu-i5", TaskState::Done, true);
         waiting.waiting = Some(Waiting::Push(2));
         waiting.step = Some(crate::board_detail::Stage::Ready);
+        let mut push = to_owner(4, Some("eu-i5"));
+        push.action = Some(kitchn_core::AskAction::Push);
         let asked = Snapshot {
             tasks: vec![waiting.clone()],
-            questions: vec![to_owner(4, Some("eu-i5"))],
+            questions: vec![push],
             ..Snapshot::default()
         };
-        // The open question is the push decision: one item, not two.
-        assert_eq!(asked.needs_you(), 1);
-        assert_eq!(ids(&asked.items(Show::NeedsYou, "")), ["Q4"]);
-        // The cook still shows, with the settled work.
-        assert_eq!(ids(&asked.items(Show::Everything, "")), ["Q4", "eu-i5"]);
+        // The pending push stays under Needs you beside the question.
+        assert_eq!(ids(&asked.items(Show::NeedsYou, "")), ["Q4", "eu-i5"]);
+        // So it does whatever other question names the cook.
+        let mut notes = to_owner(6, Some("eu-i5"));
+        notes.action = Some(kitchn_core::AskAction::Decision);
+        let other = Snapshot {
+            questions: vec![notes],
+            ..asked.clone()
+        };
+        assert_eq!(ids(&other.items(Show::NeedsYou, "")), ["Q6", "eu-i5"]);
         // A failure shows under Needs you whatever was asked about it.
         let mut failed = waiting.clone();
         failed.state = TaskState::Failed;
@@ -2285,7 +2271,7 @@ mod tests {
             ..snap_of(vec![waiting], 0)
         };
         assert_eq!(ids(&read.items(Show::NeedsYou, "")), ["eu-i5"]);
-        // Answered on the (demo) board: the cook is back under Needs you
+        // Answered on the (demo) board: the question goes, the cook stays
         // until its sous-chef acts on the answer.
         let (_house, mut app) = demo_board(false);
         app.take(asked.clone());
@@ -2570,9 +2556,14 @@ mod tests {
         assert!(lines[at("1. push and open the PR")].ends_with("recommended"));
         assert!(lines[at("3. type your own answer")].contains('3'));
         // The counts stand in their own right-aligned columns.
+        // Within the detail pane (the list's row differs in its bytes).
+        let detail = |l: &str| {
+            l.split_once('│')
+                .map_or(String::new(), |(_, d)| d.to_owned())
+        };
         let (a, b) = (
-            &lines[at("src/audit/query.rs")],
-            &lines[at("tests/audit_pages.rs")],
+            detail(&lines[at("src/audit/query.rs")]),
+            detail(&lines[at("tests/audit_pages.rs")]),
         );
         assert_eq!(a.find("−31"), b.find("  −0").map(|i| i + 1), "{a}\n{b}");
         crate::util::freeze_clock(None);
@@ -2759,8 +2750,12 @@ mod tests {
             app.receive();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // Read (here: not a repository), it is never asked again by a visit.
+        // Read (here: not a repository), it fails, and says so.
         assert!(!app.issues.loading());
+        assert!(app.issues.failed());
+        let head = screen(&app, 120, 36).swap_remove(0);
+        assert!(head.contains("Issues ! "), "{head}");
+        // It is never asked again by a visit.
         app.switch(View::Issues);
         assert!(!app.issues.loading());
         // A board with no checkout says so rather than showing nothing.

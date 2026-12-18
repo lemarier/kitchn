@@ -1,10 +1,11 @@
  kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
 ──────────────────────────────────────────────────────────────────────────────────────────
- NEEDS YOU                                                                              2
+ NEEDS YOU                                                                              3
  ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) a…   24m
   ✗ #39   dark mode for the settings page                                              2h
+  ↑ #35   paginate the audit log endpoint                                             25m
 
- SETTLED  f shows                                                                       2
+ SETTLED  f shows                                                                       1
 ──────────────────────────────────────────────────────────────────────────────────────────
  Q3  sous-chef · acme                                              to you · asked 24m ago
 
@@ -25,6 +26,5 @@
  ❯ 1. push and open the PR  recommended
    2. not yet
    3. type your own answer
-
 
  ⏎ answer   1-3 choose   n new cook   / search   f filter   ↑↓ move   ⇥ views   q quit

@@ -128,6 +128,36 @@ struct Opened {
     own: Stations,
 }
 
+impl Opened {
+    /// What a form for `project` (or the global one) shows of `current`.
+    fn of(current: &Config, accounts: &[GhAccount], project: Option<&str>) -> Self {
+        let gh = current
+            .gh_user
+            .as_ref()
+            .and_then(|u| accounts.iter().position(|a| &a.login == u))
+            .map_or(0, |i| i + 1);
+        // A project's form sets what the project stores, even where it
+        // equals the global value; the global form, the global stations.
+        let own = project.map_or_else(
+            || current.stations.clone(),
+            |p| {
+                current
+                    .projects
+                    .get(p)
+                    .map(|c| c.stations.clone())
+                    .unwrap_or_default()
+            },
+        );
+        Self {
+            owner: current.owner.clone(),
+            prefix: current.branch_prefix.clone(),
+            min_free: current.min_free_gb.to_string(),
+            gh,
+            own,
+        }
+    }
+}
+
 /// `fresh`, with each station field that `now` changed from `opened`.
 fn apply_changes(fresh: &Stations, opened: &Stations, now: &Stations) -> Stations {
     let mut out = fresh.clone();
@@ -195,31 +225,10 @@ impl Form {
         accounts: &[GhAccount],
         project: Option<&str>,
     ) -> Self {
-        let gh = current
-            .gh_user
-            .as_ref()
-            .and_then(|u| accounts.iter().position(|a| &a.login == u))
-            .map_or(0, |i| i + 1);
-        // A project's form sets what the project stores, even where it
-        // equals the global value; the global form, the global stations.
-        let own = project.map_or_else(
-            || current.stations.clone(),
-            |p| {
-                current
-                    .projects
-                    .get(p)
-                    .map(|c| c.stations.clone())
-                    .unwrap_or_default()
-            },
-        );
+        let opened = Opened::of(current, accounts, project);
+        let (gh, own) = (opened.gh, opened.own.clone());
         Self {
-            opened: Opened {
-                owner: current.owner.clone(),
-                prefix: current.branch_prefix.clone(),
-                min_free: current.min_free_gb.to_string(),
-                gh,
-                own: own.clone(),
-            },
+            opened,
             fields: if project.is_some() {
                 &Field::PROJECT
             } else {
@@ -275,13 +284,31 @@ impl Form {
     /// so each row says where its value comes from.
     #[must_use]
     pub fn against(mut self, global: &Config) -> Self {
-        if let Some(p) = self.project.as_ref().and_then(|p| global.projects.get(p)) {
-            self.sets = ProjectSets {
+        self.follow(global);
+        self
+    }
+
+    /// Which of the project's settings `global` holds for it.
+    fn follow(&mut self, global: &Config) {
+        self.sets = self
+            .project
+            .as_ref()
+            .and_then(|p| global.projects.get(p))
+            .map_or_else(ProjectSets::default, |p| ProjectSets {
                 gh: p.gh_user.is_some(),
                 prefix: p.branch_prefix.is_some(),
-            };
-        }
-        self
+            });
+    }
+
+    /// After a save: `global` is what is on disk now. Later saves compare
+    /// against it, and each row's origin follows it.
+    pub fn saved(&mut self, global: &Config) {
+        let current = self
+            .project
+            .as_deref()
+            .map_or_else(|| global.clone(), |p| global.for_project(p));
+        self.opened = Opened::of(&current, &self.accounts, self.project.as_deref());
+        self.follow(global);
     }
 
     /// For the board's Setup tab: no palette field; Esc discards edits.
@@ -1690,6 +1717,41 @@ mod tests {
             lines.iter().any(|l| l.contains("can't hold spaces")),
             "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn a_second_save_compares_against_the_first() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = kitchn_core::Home::new(tmp.path());
+        let mut global = global_with_eu();
+        let inherited = global.branch_prefix.clone();
+        let mut form = project_form(&global).against(&global).embedded();
+        let save = |form: &Form, global: &mut Config| {
+            let (chosen, _) = form
+                .result(&global.for_project("eu"))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            crate::setup::save_choice(&home, global, Some("eu"), chosen)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        // GitHub account, then the prefix.
+        press(&mut form, KeyCode::Down);
+        typed(&mut form, "x");
+        save(&form, &mut global);
+        form.saved(&global);
+        let eu = |g: &Config| g.projects.get("eu").and_then(|p| p.branch_prefix.clone());
+        assert_eq!(eu(&global), Some(format!("{inherited}x")));
+        assert_eq!(form.origin(Field::Prefix), "eu");
+        // Back to the global value: the override goes.
+        press(&mut form, KeyCode::Backspace);
+        save(&form, &mut global);
+        form.saved(&global);
+        let read = Config::read(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(eu(&read), None);
+        assert_eq!(read.for_project("eu").branch_prefix, inherited);
+        assert_eq!(form.origin(Field::Prefix), "global");
+        // Nothing changed since: a third save keeps it so.
+        save(&form, &mut global);
+        assert_eq!(eu(&global), None);
     }
 
     #[test]

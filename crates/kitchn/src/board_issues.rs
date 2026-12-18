@@ -171,6 +171,13 @@ impl Issues {
             .then(|| self.rows.iter().filter(|r| r.ready).count())
     }
 
+    /// Whether the last read failed, in whole or for one repository of a
+    /// workspace: its count is then not the whole story.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
     /// How many issues are listed.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -540,7 +547,18 @@ pub mod tests {
             .collect();
         assert_eq!(text, ["can't read issues: gh: not logged in"]);
         assert_eq!(tab.enter(), None);
-        assert_eq!(tab.ready(), Some(0));
+        assert!(tab.failed());
+        // A partial read of a workspace fails too: one repository is missing.
+        let mut partial = Issues::default();
+        partial.take(vec![
+            (Some("api".into()), Ok(fixture())),
+            (Some("web".into()), Err("gh: not logged in".into())),
+        ]);
+        assert!(partial.failed());
+        let mut fine = Issues::default();
+        fine.take(vec![(None, Ok(fixture()))]);
+        assert!(!fine.failed());
+        assert!(!Issues::default().failed());
     }
 
     #[test]

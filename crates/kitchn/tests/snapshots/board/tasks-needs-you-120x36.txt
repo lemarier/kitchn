@@ -1,11 +1,11 @@
  kitchn acme    Tasks 9  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- NEEDS YOU                                    2 │ Q3  sous-chef · acme                           to you · asked 24m ago
+ NEEDS YOU                                    3 │ Q3  sous-chef · acme                           to you · asked 24m ago
  ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
   ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
-                                                │ commits) and open its pull request?
- SETTLED  f shows                             2 │
-                                                │ ── what a yes sends
+  ↑ #35   paginate the audit log endpoint   25m │ commits) and open its pull request?
+                                                │
+ SETTLED  f shows                             1 │ ── what a yes sends
                                                 │ cook #35 · dana/paginate-the-audit-log-endpoint
                                                 │ 3 commits on a branch never pushed  ·  3 files +246 −37
                                                 │   9c1e2a4 test(audit): cover cursor edges

@@ -98,15 +98,14 @@ pub fn conventional(subject: &str) -> bool {
             .is_some_and(|c| !c.is_uppercase() && !c.is_whitespace())
 }
 
-/// The cook a question is about: its own (a cook asked), else the one its
-/// asker named with `--about`. Never guessed from a number in the text: two
+/// The cook a question is about: exactly the one its asker named with
+/// `--about`, never the asker itself and never a guess from its text: two
 /// projects can each have a #35. `open` holds the asker's project's tasks.
 #[must_use]
-pub fn subject<'a>(asker: &str, about: Option<&str>, open: &'a [TaskMeta]) -> Option<&'a TaskMeta> {
-    let named = about.unwrap_or(asker);
+pub fn subject<'a>(about: Option<&str>, open: &'a [TaskMeta]) -> Option<&'a TaskMeta> {
+    let about = about?;
     open.iter()
-        .filter(|m| m.role == Role::Cook)
-        .find(|m| m.id.as_str() == asker || m.id.as_str() == named)
+        .find(|m| m.role == Role::Cook && m.id.as_str() == about)
 }
 
 /// What pushing `cook`'s branch would send now: the commits on the branch
@@ -474,20 +473,23 @@ mod tests {
     }
 
     #[test]
-    fn a_question_finds_its_cook_only_by_name() {
+    fn a_question_finds_its_cook_only_by_its_about_id() {
         let open = [cook("eu-i100", 100, Some(115)), cook("eu-i102", 102, None)];
         let id = |m: Option<&TaskMeta>| m.map(|m| m.id.to_string());
         assert_eq!(
-            id(subject("eu-i102", None, &open)).as_deref(),
-            Some("eu-i102")
-        );
-        assert_eq!(
-            id(subject("eu-sous", Some("eu-i100"), &open)).as_deref(),
+            id(subject(Some("eu-i100"), &open)).as_deref(),
             Some("eu-i100")
         );
-        // A number in the text names nothing: it could be another project's.
-        assert_eq!(id(subject("eu-sous", None, &open)), None);
-        assert_eq!(id(subject("eu-sous", Some("eu-i75"), &open)), None);
-        assert_eq!(id(subject("eu-sous", Some("eu-i100"), &[])), None);
+        // In either order, the named cook, never the other.
+        let swapped = [open[1].clone(), open[0].clone()];
+        assert_eq!(
+            id(subject(Some("eu-i100"), &swapped)).as_deref(),
+            Some("eu-i100")
+        );
+        // Without --about, or naming no cook here: nothing.
+        assert_eq!(id(subject(None, &open)), None);
+        assert_eq!(id(subject(Some("eu-i75"), &open)), None);
+        assert_eq!(id(subject(Some("eu-i10"), &open)), None);
+        assert_eq!(id(subject(Some("eu-i100"), &[])), None);
     }
 }

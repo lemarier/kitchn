@@ -1,9 +1,10 @@
  kitchn all projects    Tasks 11  Issues  Questions 3  Memory  Setup    sous ●●     182Gi
 ──────────────────────────────────────────────────────────────────────────────────────────
- NEEDS YOU                                                                              3
+ NEEDS YOU                                                                              4
  ▌? demo Q1  The onboarding plan has 6 issues. Start cooks on the 2 that are ready…   48m
   ? acme Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commi…   24m
   ✗ acme #39   dark mode for the settings page                                         2h
+  ↑ acme #35   paginate the audit log endpoint                                        25m
 
  WORKING                                                                                7
   ? acme #44   export invoices as csv                                                 12m
@@ -12,7 +13,6 @@
   ● acme #41   add rate limiter to the api gateway                                     1m
   ● acme #42   move billing webhooks onto the job queue                                6m
   ◌ demo #7    onboarding checklist copy
-  ● acme PR #118 review                                                                3m
 ──────────────────────────────────────────────────────────────────────────────────────────
  Q1  sous-chef · demo                                              to you · asked 48m ago
 

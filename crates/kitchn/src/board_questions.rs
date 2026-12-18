@@ -882,7 +882,17 @@ impl Inbox {
         .areas(area);
         frame.render_widget(Paragraph::new(head), head_area);
         let options = q.options.clone();
-        let answer = hang_all(self.answer_lines(q, &options, now), room);
+        // Each wrapped row keeps the option it belongs to: a click acts on
+        // that option, never on digits read back from the text.
+        let (answer, owners): (Vec<Line<'static>>, Vec<Option<usize>>) = self
+            .answer_lines(q, &options, now)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(k, line)| {
+                let owner = k.checked_sub(2);
+                hang(line, room).into_iter().map(move |row| (row, owner))
+            })
+            .unzip();
         let answer_h = u16::try_from(answer.len())
             .unwrap_or(u16::MAX)
             .min(inner.height.saturating_sub(2));
@@ -918,18 +928,17 @@ impl Inbox {
         // cursor map directly. Picker rows start after the blank and heading.
         if q.answer.is_none() {
             let mut hits = self.hits.borrow_mut();
-            let mut pick = 0usize;
-            for (i, line) in answer.iter().enumerate().skip(2) {
+            for (i, owner) in owners.iter().enumerate() {
                 let y = u16::try_from(i).unwrap_or(u16::MAX);
                 if y >= bottom.height {
                     break;
                 }
-                // A wrapped option's next rows belong to it.
-                pick = picker_row(line).unwrap_or(pick);
-                hits.push((
-                    Rect::new(bottom.x, bottom.y + y, bottom.width, 1),
-                    Click::Pick(pick),
-                ));
+                if let Some(pick) = owner {
+                    hits.push((
+                        Rect::new(bottom.x, bottom.y + y, bottom.width, 1),
+                        Click::Pick(*pick),
+                    ));
+                }
             }
         }
         frame.render_widget(Paragraph::new(answer.clone()), bottom);
@@ -1263,17 +1272,6 @@ fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) -> bool {
     fits
 }
 
-/// The option number a picker row starts with (`❯ 2. …` → 1), if it starts one.
-fn picker_row(line: &Line<'_>) -> Option<usize> {
-    let text = line.to_string();
-    let n: String = text
-        .trim_start_matches(['❯', ' '])
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    n.parse::<usize>().ok()?.checked_sub(1)
-}
-
 /// Wraps each line to `width`, see [`hang`].
 fn hang_all(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
     lines.into_iter().flat_map(|l| hang(l, width)).collect()
@@ -1300,12 +1298,13 @@ fn indent_of(text: &str) -> usize {
 /// its text (see [`indent_of`]), each word keeping its style and the spacing
 /// between words kept.
 fn hang(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthStr;
     if line.width() <= width || width < 8 {
         return vec![line];
     }
     let text = line.to_string();
     let indent = indent_of(&text).min(width / 2);
-    let pad = text.chars().count() - text.trim_start_matches(' ').chars().count();
+    let pad = text.len() - text.trim_start_matches(' ').len();
     // Words with their style; None is one space.
     let mut tokens: Vec<Option<(String, Style)>> = Vec::new();
     for span in &line.spans {
@@ -1330,22 +1329,49 @@ fn hang(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
             spaces += 1;
             continue;
         };
-        let w = word.chars().count();
-        if has_word && used + spaces + w > width {
-            rows.push(Line::from(std::mem::take(&mut row)));
-            row.push(Span::from(" ".repeat(indent)));
-            used = indent;
-        } else if spaces > 0 {
-            row.push(Span::from(" ".repeat(spaces)));
-            used += spaces;
+        let mut word = word;
+        loop {
+            let w = word.width();
+            if has_word && used + spaces + w > width {
+                rows.push(Line::from(std::mem::take(&mut row)));
+                row.push(Span::from(" ".repeat(indent)));
+                used = indent;
+            } else if spaces > 0 {
+                row.push(Span::from(" ".repeat(spaces)));
+                used += spaces;
+            }
+            spaces = 0;
+            // A word longer than the row is broken by cells, never clipped.
+            let (head, rest) = split_cells(&word, width.saturating_sub(used));
+            if rest.is_empty() || head.is_empty() {
+                row.push(Span::styled(word, style));
+                used += w;
+                has_word = true;
+                break;
+            }
+            used += head.width();
+            row.push(Span::styled(head, style));
+            has_word = true;
+            word = rest;
         }
-        spaces = 0;
-        row.push(Span::styled(word, style));
-        used += w;
-        has_word = true;
     }
     rows.push(Line::from(row));
     rows
+}
+
+/// `word` split after its first `cells` terminal cells: a wide character
+/// never straddles the cut.
+fn split_cells(word: &str, cells: usize) -> (String, String) {
+    use unicode_width::UnicodeWidthChar;
+    let mut used = 0;
+    let at = word
+        .char_indices()
+        .find(|(_, c)| {
+            used += c.width().unwrap_or(0);
+            used > cells
+        })
+        .map_or(word.len(), |(i, _)| i);
+    (word[..at].to_owned(), word[at..].to_owned())
 }
 
 /// A section heading inside the card: "── what a yes sends".
@@ -1637,6 +1663,62 @@ mod tests {
     }
 
     #[test]
+    fn a_word_longer_than_the_row_is_broken_never_clipped() {
+        let long = format!("{}END", "x".repeat(117));
+        let rows = hang(Line::from(format!("see {long} now")), 40);
+        let text: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        assert!(rows.iter().all(|r| r.width() <= 40), "{text:#?}");
+        assert_eq!(text.concat().matches('x').count(), 117);
+        assert!(text.iter().any(|r| r.contains("END")), "{text:#?}");
+        assert!(!text.concat().contains('…'), "nothing is cut: {text:#?}");
+        // Wide characters count two cells and never straddle the edge.
+        let wide = hang(Line::from("界".repeat(30)), 21);
+        assert!(wide.iter().all(|r| r.width() <= 21));
+        assert_eq!(
+            wide.iter()
+                .map(ToString::to_string)
+                .collect::<String>()
+                .matches('界')
+                .count(),
+            30
+        );
+        assert_eq!(split_cells("ab界c", 3), ("ab".into(), "界c".into()));
+        assert_eq!(split_cells("abc", 5), ("abc".into(), String::new()));
+        assert_eq!(split_cells("", 5), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_click_on_a_wrapped_option_picks_that_option() {
+        let mut row = q33();
+        // Option 1 wraps onto a row that starts with a number.
+        row.options = vec![
+            "wait for the release train, it leaves in 2 days and takes the fix".into(),
+            "push now".into(),
+        ];
+        let qs = [row];
+        let inbox = Inbox::default();
+        drawn(&inbox, &qs, 50, 30);
+        let mut picks: Vec<usize> = inbox
+            .hits
+            .borrow()
+            .iter()
+            .filter_map(|(_, c)| match c {
+                Click::Pick(i) => Some(*i),
+                Click::Question(_) => None,
+            })
+            .collect();
+        picks.dedup();
+        assert_eq!(picks, [0, 1, 2]);
+        let rows = inbox
+            .hits
+            .borrow()
+            .iter()
+            .filter(|(_, c)| *c == Click::Pick(0))
+            .count();
+        assert!(rows >= 2, "option 1 wraps: {rows} rows");
+    }
+
+    #[test]
     fn a_wide_answer_is_measured_in_cells_and_shown_whole_or_refused() {
         let wide = "界".repeat(60);
         let mut row = q33();
@@ -1897,13 +1979,6 @@ mod tests {
             text(hang(Line::from("+1 −1  a/b.html c"), 16)),
             ["+1 −1  a/b.html", "c"]
         );
-    }
-
-    #[test]
-    fn picker_rows_are_numbered_from_zero() {
-        assert_eq!(picker_row(&Line::from("❯ 2. push")), Some(1));
-        assert_eq!(picker_row(&Line::from("  10. other")), Some(9));
-        assert_eq!(picker_row(&Line::from("     and wait")), None);
     }
 
     #[test]

@@ -95,6 +95,8 @@ fn views(app: &App, y: u16, x: u16) -> Vec<Span<'static>> {
             )),
             // Not read yet is not zero.
             View::Issues if app.issues.loading() => label.push(Span::from("… ").dim()),
+            // A failed or partial read is never a count.
+            View::Issues if app.issues.failed() => label.push(Span::from("! ").fg(BAD).bold()),
             View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
             View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
             View::Memory if app.memory.over_cap() => {

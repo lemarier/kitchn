@@ -404,9 +404,15 @@ impl MemoryTab {
         }
         self.rewrap();
         if let Some((confirm, row)) = self.confirm.take() {
-            return match code {
-                KeyCode::Char('y') => self.confirmed(confirm, row),
-                _ => Action::Say("kept".into()),
+            return match (confirm, code) {
+                (Confirming::Accept, KeyCode::Enter)
+                | (Confirming::Delete | Confirming::Reject, KeyCode::Char('y')) => {
+                    self.confirmed(confirm, row)
+                }
+                (Confirming::Accept, _) => Action::Say("not kept yet".into()),
+                (Confirming::Delete | Confirming::Reject | Confirming::Reason, _) => {
+                    Action::Say("kept".into())
+                }
             };
         }
         let Some(memory) = self.memory.clone() else {
@@ -435,14 +441,14 @@ impl MemoryTab {
                 Action::None
             }
             KeyCode::Enter => match self.current() {
+                // Cut on screen: shown whole first; Enter there keeps it.
+                Some(row @ Row::Proposal(p)) if proposal_clipped(p, self.drawn_width.get()) => {
+                    self.confirm = Some((Confirming::Accept, row.clone()));
+                    Action::Say("the whole proposal: ⏎ keeps it, any other key goes back".into())
+                }
                 Some(Row::Proposal(p)) => {
-                    let said =
-                        match memory.accept(&p.id, None, self.approver, &crate::util::now_utc()) {
-                            Ok(_) => format!("kept in {}: {}", p.role.file_name(), p.text.as_str()),
-                            Err(e) => format!("not kept: {e}"),
-                        };
-                    self.reload();
-                    Action::Say(said)
+                    let p = p.clone();
+                    self.accept(&memory, &p)
                 }
                 Some(Row::ContextDraft(d)) if !self.was_drawn(d.as_ref()) => {
                     Action::Say(NOT_DRAWN.into())
@@ -493,6 +499,16 @@ impl MemoryTab {
         }
     }
 
+    /// Keeps proposal `p`, by its id, and reads the tab again.
+    fn accept(&mut self, memory: &Memory, p: &Proposal) -> Action {
+        let said = match memory.accept(&p.id, None, self.approver, &crate::util::now_utc()) {
+            Ok(_) => format!("kept in {}: {}", p.role.file_name(), p.text.as_str()),
+            Err(e) => format!("not kept: {e}"),
+        };
+        self.reload();
+        Action::Say(said)
+    }
+
     /// Splits the diff again when the tab was drawn at another width
     /// since, from what was read: only `r` or a refresh reads anew.
     fn rewrap(&mut self) {
@@ -502,11 +518,17 @@ impl MemoryTab {
         }
         self.rows_width = drawn;
         let Some(shown) = &self.shown else { return };
+        // The selection follows what it is, not where it was: the rows
+        // above it may now take more or fewer lines.
+        let was = self.current().cloned();
         let context = shown.rows(drawn);
         let rest = self.rows.split_off(self.context_len.min(self.rows.len()));
         self.context_len = context.len();
         self.rows = context;
         self.rows.extend(rest);
+        if let Some(at) = was.and_then(|w| self.rows.iter().position(|r| *r == w)) {
+            self.selected = at;
+        }
         self.clamp();
     }
 
@@ -605,11 +627,13 @@ impl MemoryTab {
                 Ok(_) => format!("rejected {}", p.id),
                 Err(e) => format!("not rejected: {e}"),
             },
+            (Confirming::Accept, Row::Proposal(p)) => return self.accept(&memory, &p),
             // Only the draft that was on screen, by its key: a newer one is
             // not rejected unseen.
-            (Confirming::Delete | Confirming::Reject | Confirming::Reason, _) => {
-                "the selection changed: nothing done".into()
-            }
+            (
+                Confirming::Delete | Confirming::Reject | Confirming::Reason | Confirming::Accept,
+                _,
+            ) => "the selection changed: nothing done".into(),
         };
         self.reload();
         Action::Say(said)
@@ -674,6 +698,13 @@ impl MemoryTab {
             }
             line.spans.insert(0, look::marker(selected));
             lines.push(line);
+            if let (true, Some((Confirming::Accept, Row::Proposal(p)))) = (on, &self.confirm) {
+                let (_, rest) = proposal_text(p);
+                for piece in wrap(&rest, width.saturating_sub(4), "") {
+                    lines.push(Line::from(format!("    {piece}")).fg(look::ASK));
+                }
+                lines.push(Line::from("    ⏎ keeps it · any other key goes back").dim());
+            }
             if on {
                 selected_end = lines.len();
             }
@@ -694,6 +725,20 @@ impl MemoryTab {
             area,
         );
     }
+}
+
+/// A proposal's row: its id, then where it goes and what it says.
+fn proposal_text(p: &Proposal) -> (String, String) {
+    (
+        format!("  {} ", p.id),
+        format!("{} → {}: {}", p.task, p.role.file_name(), p.text.as_str()),
+    )
+}
+
+/// Whether a proposal's row at `width` columns cuts its text.
+fn proposal_clipped(p: &Proposal, width: usize) -> bool {
+    let (id, rest) = proposal_text(p);
+    look::width(&id) + look::width(&rest) > width
 }
 
 /// One row of the tab as a line at most `width` columns wide; `cap` is a
@@ -743,8 +788,7 @@ fn row_line(row: &Row, cap: u64, width: usize) -> Line<'static> {
             DiffLine::Added(_) => Line::from(text.clone()).fg(crate::palette::GOOD),
         },
         Row::Proposal(p) => {
-            let id = format!("  {} ", p.id);
-            let rest = format!("{} → {}: {}", p.task, p.role.file_name(), p.text.as_str());
+            let (id, rest) = proposal_text(p);
             let room = width.saturating_sub(look::width(&id));
             Line::from(vec![
                 Span::from(id).dim(),
@@ -754,20 +798,28 @@ fn row_line(row: &Row, cap: u64, width: usize) -> Line<'static> {
     }
 }
 
-/// `text` cut into pieces of at most `width` characters, the pieces after
-/// the first starting with `indent`.
+/// `text` cut into pieces of at most `width` terminal cells, the pieces
+/// after the first starting with `indent`. A wide character never
+/// straddles a cut.
 fn wrap(text: &str, width: usize, indent: &str) -> Vec<String> {
-    let room = width.saturating_sub(indent.chars().count()).max(1);
-    let chars: Vec<char> = text.chars().collect();
-    let first = chars.len().min(width.max(1));
-    let mut out = vec![chars.iter().take(first).collect::<String>()];
-    out.extend(
-        chars
-            .get(first..)
-            .unwrap_or_default()
-            .chunks(room)
-            .map(|c| format!("{indent}{}", c.iter().collect::<String>())),
-    );
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let width = width.max(1);
+    let room = width.saturating_sub(indent.width()).max(1);
+    let mut out = vec![String::new()];
+    let mut used = 0;
+    let mut limit = width;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > limit && used > 0 {
+            out.push(indent.to_owned());
+            used = 0;
+            limit = room;
+        }
+        if let Some(last) = out.last_mut() {
+            last.push(c);
+        }
+        used += w;
+    }
     out
 }
 
@@ -1090,6 +1142,127 @@ mod tests {
         );
     }
 
+    /// Proposes `text` for the cook's file, as task `task`.
+    fn propose(m: &Memory, task: &str, text: &str) {
+        m.propose(
+            task,
+            "cook",
+            MemoryFile::Cook,
+            &kitchn_core::Fact::new(text).unwrap_or_else(|e| unreachable!("{e}")),
+            NOW,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// The texts of the proposals still listed.
+    fn pending_texts(t: &MemoryTab) -> Vec<String> {
+        t.rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Proposal(p) => Some(p.text.as_str().to_owned()),
+                Row::File { .. }
+                | Row::Entry { .. }
+                | Row::Proposals(_)
+                | Row::Context { .. }
+                | Row::ContextDraft(_)
+                | Row::Diff { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_resize_keeps_the_selected_proposal_by_what_it_is() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        propose(&m, "kitchen-i8", "ci runs on main");
+        draft_context(&m, "kitchen-context-1", "c1", "shown");
+        let mut t = MemoryTab::over(m.clone());
+        let _ = screen(&t, 120, 80);
+        select(&mut t, MemorySel::Proposal);
+        t.step(false);
+        let chosen = match t.current() {
+            Some(Row::Proposal(p)) => p.text.as_str().to_owned(),
+            other => unreachable!("{other:?}"),
+        };
+        let other = if chosen == "ci runs on main" {
+            "tests need KR_HOME"
+        } else {
+            "ci runs on main"
+        };
+        // Narrower: the diff above takes more rows; the index moves.
+        let before = t.selected;
+        let _ = screen(&t, 40, 80);
+        // Cut at this width: Enter shows it whole (the same proposal), then
+        // keeps it.
+        let _ = t.key(KeyCode::Enter);
+        assert_ne!(t.selected, before, "the rows above did grow");
+        let shown = screen(&t, 40, 80).replace(['\n', ' '], "");
+        assert!(shown.contains(&chosen.replace(' ', "")), "{shown}");
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(said.contains(&chosen), "{said}");
+        assert_eq!(pending_texts(&t), [other]);
+    }
+
+    #[test]
+    fn a_proposal_cut_on_screen_is_shown_whole_before_it_is_kept() {
+        let (_tmp, t) = tab(4096);
+        let m = mem(&t);
+        let long = "the api tests need GATEWAY_FAKE_CLOCK=1 set before they start";
+        propose(&m, "kitchen-i8", long);
+        let mut t = MemoryTab::over(m);
+        let _ = screen(&t, 60, 40);
+        select(&mut t, MemorySel::Proposal);
+        if !matches!(t.current(), Some(Row::Proposal(p)) if p.text.as_str() == long) {
+            t.step(false);
+        }
+        let narrow = screen(&t, 60, 40);
+        assert!(
+            !narrow.contains("CLOCK=1 set before they start"),
+            "{narrow}"
+        );
+        // Enter shows it whole and keeps nothing yet.
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(said.starts_with("the whole proposal"), "{said}");
+        assert_eq!(pending_texts(&t).len(), 2);
+        let whole = screen(&t, 60, 40);
+        assert!(
+            whole
+                .replace(['\n', ' '], "")
+                .contains("GATEWAY_FAKE_CLOCK=1setbeforetheystart"),
+            "{whole}"
+        );
+        assert!(matches!(
+            t.mode(),
+            Mode::Memory {
+                confirming: Some(Confirming::Accept),
+                ..
+            }
+        ));
+        // Another key goes back; Enter on the whole one keeps it.
+        assert_eq!(
+            t.key(KeyCode::Char('x')),
+            Action::Say("not kept yet".into())
+        );
+        assert_eq!(pending_texts(&t).len(), 2);
+        let _ = t.key(KeyCode::Enter);
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(said.contains("CLOCK=1 set before they start"), "{said}");
+        assert_eq!(pending_texts(&t), ["tests need KR_HOME"]);
+        // A row that fits is kept at once.
+        select(&mut t, MemorySel::Proposal);
+        let _ = screen(&t, 160, 40);
+        let Action::Say(said) = t.key(KeyCode::Enter) else {
+            unreachable!("it says")
+        };
+        assert!(said.starts_with("kept in"), "{said}");
+    }
+
     /// What `t` draws on a `w` by `h` screen.
     fn screen(t: &MemoryTab, w: u16, h: u16) -> String {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))
@@ -1263,6 +1436,7 @@ mod tests {
     fn enter_accepts_the_selected_proposal() {
         let (_tmp, mut t) = tab(4096);
         select(&mut t, MemorySel::Proposal);
+        let _ = screen(&t, 120, 40);
         assert!(matches!(
             t.mode(),
             Mode::Memory {
@@ -1300,6 +1474,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         let mut t = MemoryTab::over(small);
         select(&mut t, MemorySel::Proposal);
+        let _ = screen(&t, 120, 40);
         let Action::Say(said) = t.key(KeyCode::Enter) else {
             unreachable!("it says why")
         };
@@ -1458,6 +1633,7 @@ mod tests {
         let (_tmp, mut t) = tab(4096);
         t.approver = "sous-chef";
         select(&mut t, MemorySel::Proposal);
+        let _ = screen(&t, 120, 40);
         t.key(KeyCode::Enter);
         assert!(
             mem(&t)

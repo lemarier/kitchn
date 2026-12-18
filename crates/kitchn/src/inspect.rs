@@ -69,6 +69,22 @@ fn inspectable(subject: &TaskMeta, artifact_path: &Path) -> Result<String> {
     Ok(artifact)
 }
 
+/// Saves the inspection's first record under the house lock, which
+/// `dishwash --confirm` holds for its whole pass: once saved, dishwash sees
+/// the inspection uses the worktree; if dishwash removed it first, this
+/// refuses.
+fn save_in_worktree(home: &Home, meta: &TaskMeta, wt: &Path, subject_id: &TaskId) -> Result<()> {
+    let _lock = home.lock()?;
+    if !wt.is_dir() {
+        bail!("its worktree is gone: {}", wt.display());
+    }
+    if !home.load(subject_id)?.is_open() {
+        bail!("{subject_id} was released");
+    }
+    home.save(meta)?;
+    Ok(())
+}
+
 /// `kitchn inspect`.
 pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
@@ -140,7 +156,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         done: None,
         extra,
     };
-    home.save(&meta)?;
+    save_in_worktree(&home, &meta, &wt, &subject_id)?;
 
     let place = place_for(&rex, &subject)?;
     let out = output_path(&home, &meta);
@@ -158,7 +174,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     .open(&rex, &home)?;
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
-    home.save(&meta)?;
+    crate::launch::save_launched_locked(&home, &meta)?;
     crate::activity::note(
         &home,
         &subject,

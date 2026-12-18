@@ -38,7 +38,7 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
                     return Err(Exit(10).into());
                 }
                 TaskState::Failed => failed = true,
-                TaskState::Working => working = true,
+                TaskState::Working | TaskState::Starting => working = true,
                 TaskState::Done => {}
             }
         }
@@ -251,7 +251,7 @@ pub fn clean(confirm: bool) -> Result<()> {
         let task = owner.get(&wt);
         let busy = match task {
             Some(m) if m.is_open() => match state_of(&home, m, &rex)? {
-                s @ (TaskState::Working | TaskState::Blocked(_)) => {
+                s @ (TaskState::Working | TaskState::Blocked(_) | TaskState::Starting) => {
                     Some(format!("{} is {s}", m.id))
                 }
                 TaskState::Done | TaskState::Failed => m
@@ -300,9 +300,18 @@ pub fn protect(off: bool, ids: &[String]) -> Result<()> {
 }
 
 fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
+    // Under the house lock: a dishwash pass sees the protection or finishes
+    // before it, never half of each.
+    let _lock = home.lock()?;
     for raw in ids {
         let id = TaskId::new(raw)?;
         let mut m = home.load(&id)?;
+        if !off
+            && let Some(at) = &m.released_at
+            && !m.worktree.as_ref().is_some_and(|w| w.exists())
+        {
+            bail!("{id} was released at {at} and its worktree is gone; nothing to protect");
+        }
         if off {
             m.extra.remove("protected_at");
             println!("unprotected {id}");
@@ -394,5 +403,48 @@ mod tests {
                 .is_none()
         );
         assert!(protect_in(&home, false, &["nope".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn protect_refuses_a_released_task_whose_worktree_is_gone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-i2").unwrap_or_else(|e| unreachable!("{e}"));
+        let wt = tmp.path().join("wt");
+        let mut meta = home.load(&id).unwrap_or_else(|_| released_meta(&id, &wt));
+        meta.released_at = Some("2026-12-18T00:00:00Z".into());
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let ids = vec!["r-i2".to_owned()];
+        assert!(protect_in(&home, false, &ids).is_err());
+        // While its worktree still exists, it can be protected from removal.
+        fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        protect_in(&home, false, &ids).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            home.load(&id)
+                .ok()
+                .and_then(|m| m.extra_str("protected_at"))
+                .is_some()
+        );
+    }
+
+    fn released_meta(id: &TaskId, wt: &Path) -> kitchn_core::TaskMeta {
+        kitchn_core::TaskMeta {
+            id: id.clone(),
+            role: Role::Cook,
+            repo: "acme/app".into(),
+            root: PathBuf::from("/r"),
+            worktree: Some(wt.to_path_buf()),
+            agent: kitchn_core::Agent::Claude,
+            window: None,
+            block: None,
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: BTreeMap::new(),
+        }
     }
 }

@@ -25,6 +25,9 @@ pub enum TaskState {
     Failed,
     /// Waiting on someone: `permission`, `trust`, `owner`, …
     Blocked(String),
+    /// Saved, but its pane is not open yet: a launch in progress, or one that
+    /// stopped before the pane opened (`kitchn done` settles that).
+    Starting,
 }
 
 impl TaskState {
@@ -42,6 +45,7 @@ impl fmt::Display for TaskState {
             Self::Done => f.pad("done"),
             Self::Failed => f.pad("failed"),
             Self::Blocked(kind) => f.pad(&format!("blocked:{kind}")),
+            Self::Starting => f.pad("starting"),
         }
     }
 }
@@ -123,48 +127,184 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 /// # Errors
 /// When a file cannot be copied or the record cannot be saved.
 pub fn collect(home: &Home, meta: &TaskMeta) -> Result<TaskMeta> {
-    let dir = home.task_dir(&meta.id);
-    let mut meta = meta.clone();
-    if let Ok(used) = fs::read_to_string(dir.join("agent.used"))
-        && let Ok(agent) = used.parse::<Agent>()
-        && agent != meta.agent
-    {
-        meta.extra
-            .insert("fallback_from".into(), meta.agent.as_str().into());
-        meta.agent = agent;
-        home.save(&meta)?;
-    }
+    stage(home, meta)?.install(home, meta)
+}
+
+/// What [`collect`] would copy, already copied into a private folder of the
+/// task's folder: [`Staged::install`] moves it into place with renames, so
+/// the slow copy can happen before a final check. Dropped uninstalled, the
+/// copy is removed.
+#[derive(Debug)]
+#[must_use = "a staged copy does nothing until installed"]
+pub struct Staged {
+    /// The private folder.
+    dir: PathBuf,
+}
+
+/// Copies what [`collect`] would collect into a [`Staged`] folder.
+///
+/// # Errors
+/// When a file cannot be copied.
+pub fn stage(home: &Home, meta: &TaskMeta) -> Result<Staged> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let staged = Staged {
+        dir: home
+            .task_dir(&meta.id)
+            .join(format!(".collect-{}-{nanos}", std::process::id())),
+    };
+    fs::create_dir_all(&staged.dir).map_err(|source| Error::Write {
+        path: staged.dir.clone(),
+        source,
+    })?;
     if let Some(wt) = &meta.worktree {
         match meta.role {
             Role::Cook => {
                 let report = wt.join(COOK_REPORT);
                 if non_empty(&report) {
-                    let dst = dir.join("report.md");
+                    let dst = staged.dir.join("report.md");
                     fs::copy(&report, &dst).map_err(|source| Error::Write { path: dst, source })?;
                 }
             }
             Role::Gardener => {
                 let plan = wt.join(PLAN_DIR);
                 if plan.is_dir() {
-                    copy_dir(&plan, &dir.join("plan"))?;
+                    copy_dir(&plan, &staged.dir.join("plan"))?;
                 }
             }
             Role::Expediter | Role::Commis | Role::Inspector => {}
         }
     }
-    Ok(meta)
+    Ok(staged)
 }
 
-/// The worker's state, by the same rules as bash `kr status`.
+impl Staged {
+    /// Moves the staged files into the task's folder (replacing files of the
+    /// same name, keeping others) and records a Codex task that ran with
+    /// Claude. Returns the record as it is now.
+    ///
+    /// # Errors
+    /// When a file cannot be moved or the record cannot be saved.
+    pub fn install(self, home: &Home, meta: &TaskMeta) -> Result<TaskMeta> {
+        let dir = home.task_dir(&meta.id);
+        move_into(&self.dir, &dir)?;
+        let mut meta = meta.clone();
+        if let Ok(used) = fs::read_to_string(dir.join("agent.used"))
+            && let Ok(agent) = used.parse::<Agent>()
+            && agent != meta.agent
+        {
+            meta.extra
+                .insert("fallback_from".into(), meta.agent.as_str().into());
+            meta.agent = agent;
+            home.save(&meta)?;
+        }
+        Ok(meta)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Empty once installed; a leftover copy is only a cache.
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A link where collected files land: refused, so collecting never writes
+/// outside the task folder.
+fn link_in_the_way(path: &Path) -> Error {
+    Error::Write {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "is a link; collected files are never written through links",
+        ),
+    }
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Renames every file under `from` to the same place under `to`, refusing
+/// a link at `to` or anywhere a file would land.
+fn move_into(from: &Path, to: &Path) -> Result<()> {
+    if is_link(to) {
+        return Err(link_in_the_way(to));
+    }
+    let entries = fs::read_dir(from).map_err(|source| Error::Read {
+        path: from.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Read {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if is_link(&dst) {
+            return Err(link_in_the_way(&dst));
+        }
+        if src.is_dir() {
+            fs::create_dir_all(&dst).map_err(|source| Error::Write {
+                path: dst.clone(),
+                source,
+            })?;
+            move_into(&src, &dst)?;
+        } else {
+            fs::rename(&src, &dst).map_err(|source| Error::Write { path: dst, source })?;
+        }
+    }
+    Ok(())
+}
+
+/// The worker's state, by the same rules as bash `kr status`, after
+/// collecting its files.
 ///
 /// # Errors
 /// When its files cannot be collected or Rex answers something unexpected.
 pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
-    let meta = collect(home, meta)?;
+    observe(home, &collect(home, meta)?, rex)
+}
+
+/// The file [`collect`] would leave in the task folder, read where it is
+/// now: a cook's report in its worktree when non-empty (collect copies only
+/// then); a planner's file in its worktree's plan folder whenever it exists
+/// there, even empty (collect copies the whole folder).
+fn in_place(meta: &TaskMeta, file: &str, collected: PathBuf) -> PathBuf {
+    let Some(wt) = meta.worktree.as_ref() else {
+        return collected;
+    };
+    match meta.role {
+        Role::Cook => Some(wt.join(COOK_REPORT)).filter(|p| non_empty(p)),
+        Role::Gardener => Some(wt.join(PLAN_DIR))
+            .filter(|d| d.is_dir())
+            .map(|d| d.join(file))
+            .filter(|p| p.exists()),
+        Role::Expediter | Role::Commis | Role::Inspector => None,
+    }
+    .unwrap_or(collected)
+}
+
+/// The worker's state, like [`state_of`], reading its files where they are:
+/// it writes nothing.
+///
+/// # Errors
+/// When Rex refuses or answers something unexpected.
+pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
     let dir = home.task_dir(&meta.id);
-    let out = output_path(home, &meta);
+    let collected = output_path(home, meta);
+    let out = match meta.role {
+        Role::Cook => in_place(meta, COOK_REPORT, collected),
+        Role::Gardener => in_place(meta, "plan.md", collected),
+        Role::Expediter | Role::Commis | Role::Inspector => collected,
+    };
     let Some(block) = &meta.block else {
-        return Ok(TaskState::Failed);
+        return Ok(if meta.done.is_some() {
+            TaskState::Done
+        } else {
+            TaskState::Starting
+        });
     };
 
     if meta.role.is_headless() {
@@ -183,17 +323,18 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
         });
     }
 
-    // Marked done by hand (`kitchn done`): the sous-chef judged it finished.
-    if meta.done.is_some() {
-        return Ok(TaskState::Done);
-    }
+    // Marked done by hand (`kitchn done`): the sous-chef judged it finished,
+    // but only while its pane is idle or gone: a worker told something new
+    // is working again.
+    let marked = meta.done.is_some();
     // Interactive: settled when its final file exists and it stopped working.
     let final_file = if meta.role == Role::Gardener {
-        dir.join("plan/outcome.md")
+        in_place(meta, "outcome.md", dir.join("plan/outcome.md"))
     } else {
         out.clone()
     };
-    let finished = non_empty(&final_file) && !(meta.role == Role::Cook && is_draft(&final_file));
+    let finished =
+        marked || (non_empty(&final_file) && !(meta.role == Role::Cook && is_draft(&final_file)));
     let Some(status) = rex.program_status(block)? else {
         return Ok(if finished {
             TaskState::Done
@@ -456,5 +597,194 @@ mod tests {
         );
         assert!(TaskState::Failed.is_settled());
         assert!(!TaskState::Working.is_settled());
+    }
+
+    #[test]
+    fn a_task_saved_before_its_pane_opens_is_starting_not_failed() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.block = None;
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Starting)
+        );
+        assert!(!TaskState::Starting.is_settled());
+        assert_eq!(TaskState::Starting.to_string(), "starting");
+        // A launch that never opened its pane is settled by `kitchn done`.
+        m.done = Some(crate::task::MarkedDone {
+            at: "2026-12-18T00:00:00Z".into(),
+            why: "launch failed".into(),
+        });
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn a_done_marker_counts_only_while_the_pane_is_idle_or_gone() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.done = Some(crate::task::MarkedDone {
+            at: "2026-12-18T00:00:00Z".into(),
+            why: "finished".into(),
+        });
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        let gone = FakeRex {
+            status: None,
+            screen: "",
+        };
+        assert_eq!(observe(&home, &m, &gone).ok(), Some(TaskState::Done));
+        // Told something new: working again, whatever the marker says.
+        assert_eq!(
+            observe(&home, &m, &agent("working")).ok(),
+            Some(TaskState::Working)
+        );
+        assert_eq!(
+            observe(&home, &m, &agent("blocked")).ok(),
+            Some(TaskState::Blocked("permission".into()))
+        );
+    }
+
+    #[test]
+    fn a_staged_collection_lands_only_when_installed() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        let dir = home.task_dir(&m.id);
+        fs::write(dir.join("report.md"), "old\n").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        // Dropped: nothing changes and no copy is left.
+        drop(stage(&home, &m).unwrap_or_else(|e| unreachable!("{e}")));
+        assert_eq!(
+            fs::read_to_string(dir.join("report.md")).ok().as_deref(),
+            Some("old\n")
+        );
+        let staged = stage(&home, &m).unwrap_or_else(|e| unreachable!("{e}"));
+        // The worktree changes after staging: the staged copy is what lands.
+        fs::write(wt.join(COOK_REPORT), "Outcome: later\n").unwrap_or_else(|e| unreachable!("{e}"));
+        staged
+            .install(&home, &m)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            fs::read_to_string(dir.join("report.md")).ok().as_deref(),
+            Some("Outcome: done\n")
+        );
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".collect-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn collecting_never_writes_through_a_link_in_the_task_folder() {
+        let (t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Gardener;
+        fs::create_dir_all(wt.join(PLAN_DIR)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join(PLAN_DIR).join("plan.md"), "plan\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let outside = t.path().join("outside");
+        fs::create_dir_all(&outside).unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&m.id);
+        std::os::unix::fs::symlink(&outside, dir.join("plan"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(collect(&home, &m), Err(Error::Write { .. })));
+        assert!(!outside.join("plan.md").exists(), "nothing written outside");
+        // A linked file where a collected file lands is refused too.
+        fs::remove_file(dir.join("plan")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(dir.join("plan")).unwrap_or_else(|e| unreachable!("{e}"));
+        let secret = t.path().join("secret");
+        fs::write(&secret, "s").unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&secret, dir.join("plan/plan.md"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(collect(&home, &m).is_err());
+        assert_eq!(fs::read_to_string(&secret).ok().as_deref(), Some("s"));
+        // Without links it lands.
+        fs::remove_file(dir.join("plan/plan.md")).unwrap_or_else(|e| unreachable!("{e}"));
+        collect(&home, &m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            fs::read_to_string(dir.join("plan/plan.md")).ok().as_deref(),
+            Some("plan\n")
+        );
+    }
+
+    #[test]
+    fn staging_without_a_worktree_or_into_an_unwritable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.worktree = None;
+        let back = stage(&home, &m)
+            .and_then(|s| s.install(&home, &m))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.id, m.id);
+        let dir = home.task_dir(&m.id);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let refused = stage(&home, &m);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(refused, Err(Error::Write { .. })), "{refused:?}");
+    }
+
+    #[test]
+    fn observe_reads_the_worktree_report_and_writes_nothing() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let collected = home.task_dir(&m.id).join("report.md");
+        fs::write(&collected, "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        assert_eq!(
+            fs::read_to_string(&collected).ok().as_deref(),
+            Some("Outcome: draft\n"),
+            "observe does not collect"
+        );
+    }
+
+    #[test]
+    fn observe_falls_back_to_the_collected_report() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        fs::write(home.task_dir(&m.id).join("report.md"), "Outcome: done\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        fs::write(wt.join(COOK_REPORT), "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working),
+            "the worktree's newer draft wins, as collect would copy it"
+        );
+    }
+
+    #[test]
+    fn observe_agrees_with_state_of_on_an_emptied_planner_outcome() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Gardener;
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        // An old collected outcome; the planner's current one is empty.
+        let dir = home.task_dir(&m.id);
+        fs::create_dir_all(dir.join("plan")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join("plan/outcome.md"), "approved\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(wt.join(PLAN_DIR)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join(PLAN_DIR).join("plan.md"), "the plan\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join(PLAN_DIR).join("outcome.md"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        let seen = observe(&home, &m, &agent("idle")).ok();
+        assert_eq!(seen, Some(TaskState::Blocked("owner".into())));
+        assert_eq!(state_of(&home, &m, &agent("idle")).ok(), seen);
     }
 }

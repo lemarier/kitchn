@@ -28,6 +28,14 @@ pub enum Error {
     /// No task record with this id.
     #[error("no task {0}")]
     NoTask(String),
+    /// A task folder holding another task's record.
+    #[error("task record {path} names task {found}, not its folder's")]
+    WrongId {
+        /// The record's path.
+        path: PathBuf,
+        /// The id written in it.
+        found: String,
+    },
     /// Reading a file or directory failed.
     #[error("reading {path}: {source}")]
     Read {

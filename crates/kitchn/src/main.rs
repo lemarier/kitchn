@@ -14,6 +14,7 @@ mod ci;
 mod code_host;
 mod codex_session;
 mod cook;
+mod dishwash;
 mod done;
 mod expedite;
 mod fix;
@@ -36,6 +37,8 @@ mod setup;
 mod setup_tui;
 mod sous;
 mod status;
+#[cfg(test)]
+mod test_rex;
 mod tidy;
 mod util;
 mod verdict;
@@ -193,6 +196,22 @@ enum Command {
         off: bool,
         /// The tasks.
         #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Release finished tasks and move their worktrees to the trash, only
+    /// with proof nothing in them would be lost (the work is pushed, or on
+    /// another branch without origin). HEAD is pinned at
+    /// refs/kitchn/kept/<task>-<time> first. `--restore <task>` brings a
+    /// trashed worktree back. Nothing here deletes a checkout or a pin.
+    Dishwash {
+        /// Do it; without this, only show what would be kept or released.
+        #[arg(long)]
+        confirm: bool,
+        /// Move this task's latest trashed worktree back and open the task
+        /// again (protected), so `kitchn reopen` works.
+        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "confirm"])]
+        restore: Option<String>,
+        /// The tasks (default: every open one).
         ids: Vec<String>,
     },
     /// Bring a closed cook's conversation back in a new tab.
@@ -634,6 +653,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
+        Command::Dishwash {
+            restore: Some(task),
+            ..
+        } => dishwash::restore(&task),
+        Command::Dishwash { confirm, ids, .. } => dishwash::run(confirm, &ids),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }
 }

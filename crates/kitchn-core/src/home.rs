@@ -12,6 +12,16 @@ pub struct Home {
     root: PathBuf,
 }
 
+/// The `protected_at` field of a task record.
+const PROTECTED_AT: &str = "protected_at";
+
+/// The held house lock ([`Home::lock`]); dropping it releases it.
+#[derive(Debug)]
+#[must_use = "the lock is released when this is dropped"]
+pub struct HouseLock {
+    _file: fs::File,
+}
+
 impl Home {
     /// `KR_HOME`, else `$HOME/.kitchn-rex`.
     ///
@@ -57,11 +67,24 @@ impl Home {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(source) => return Err(Error::Read { path: dir, source }),
         };
-        let mut ids: Vec<TaskId> = entries
-            .filter_map(std::result::Result::ok)
-            .filter(|e| e.path().join("meta.json").is_file())
-            .filter_map(|e| e.file_name().to_str().and_then(|n| TaskId::new(n).ok()))
-            .collect();
+        // A folder whose record cannot be checked is listed: loading it then
+        // fails and reports why, instead of the task silently disappearing.
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| Error::Read {
+                path: dir.clone(),
+                source,
+            })?;
+            let has_record = entry.path().join("meta.json").try_exists().unwrap_or(true);
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| TaskId::new(n).ok())
+                .filter(|_| has_record)
+            {
+                ids.push(id);
+            }
+        }
         // The order bash `kr` listed them in: folder names with their trailing
         // slash, so `x-i1-inspect-1` comes before `x-i1`.
         ids.sort_by_cached_key(|id| format!("{id}/"));
@@ -72,7 +95,8 @@ impl Home {
     ///
     /// # Errors
     /// [`Error::NoTask`] without a record, [`Error::Read`] or [`Error::Record`]
-    /// when it cannot be read or parsed.
+    /// when it cannot be read or parsed, [`Error::WrongId`] when it names
+    /// another task than its folder.
     pub fn load(&self, id: &TaskId) -> Result<TaskMeta> {
         let path = self.task_dir(id).join("meta.json");
         let text = match fs::read_to_string(&path) {
@@ -82,7 +106,17 @@ impl Home {
             }
             Err(source) => return Err(Error::Read { path, source }),
         };
-        serde_json::from_str(&text).map_err(|source| Error::Record { path, source })
+        let meta: TaskMeta = serde_json::from_str(&text).map_err(|source| Error::Record {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.id != *id {
+            return Err(Error::WrongId {
+                path,
+                found: meta.id.to_string(),
+            });
+        }
+        Ok(meta)
     }
 
     /// Writes a task's record through a temporary file, so a reader never sees
@@ -107,6 +141,56 @@ impl Home {
             source,
         })?;
         fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
+    }
+
+    /// Saves a record its launcher loaded or built before opening the pane,
+    /// keeping `released_at` and `protected_at` as stored now: someone may
+    /// have released or (un)protected the task meanwhile.
+    ///
+    /// # Errors
+    /// When the stored record cannot be read (except when there is none) or
+    /// the record cannot be written.
+    pub fn save_launched(&self, meta: &TaskMeta) -> Result<()> {
+        let stored = match self.load(&meta.id) {
+            Ok(stored) => stored,
+            Err(Error::NoTask(_)) => return self.save(meta),
+            Err(e) => return Err(e),
+        };
+        let mut meta = meta.clone();
+        meta.released_at = stored.released_at;
+        match stored.extra.get(PROTECTED_AT) {
+            Some(at) => meta.extra.insert(PROTECTED_AT.into(), at.clone()),
+            None => meta.extra.remove(PROTECTED_AT),
+        };
+        self.save(&meta)
+    }
+
+    /// Takes kitchn's house-wide lock, waiting for it. `dishwash --confirm`
+    /// holds it for its whole pass; every command that launches a worker or
+    /// changes protection holds it around its record save, so no record
+    /// changes under a dishwash. The operating system releases it when the
+    /// guard is dropped or the process ends.
+    ///
+    /// # Errors
+    /// When the lock file cannot be created or locked.
+    pub fn lock(&self) -> Result<HouseLock> {
+        fs::create_dir_all(&self.root).map_err(|source| Error::Write {
+            path: self.root.clone(),
+            source,
+        })?;
+        let path = self.root.join("house.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|source| Error::Write {
+                path: path.clone(),
+                source,
+            })?;
+        file.lock()
+            .map_err(|source| Error::Write { path, source })?;
+        Ok(HouseLock { _file: file })
     }
 
     /// Every task that has not been released. Unreadable records are skipped
@@ -196,5 +280,135 @@ mod tests {
             ["r-i2"]
         );
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn save_launched_keeps_a_release_and_protection_made_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let launcher = meta("r-i1");
+        home.save(&launcher).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut other = launcher.clone();
+        other.released_at = Some("2026-12-18T00:00:00Z".into());
+        other
+            .extra
+            .insert("protected_at".into(), "2026-12-18T00:00:01Z".into());
+        home.save(&other).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut opened = launcher;
+        opened.window = Some("window:1".into());
+        home.save_launched(&opened)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home
+            .load(&opened.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.window.as_deref(), Some("window:1"));
+        assert_eq!(back.released_at.as_deref(), Some("2026-12-18T00:00:00Z"));
+        assert_eq!(
+            back.extra_str("protected_at").as_deref(),
+            Some("2026-12-18T00:00:01Z")
+        );
+    }
+
+    #[test]
+    fn save_launched_drops_a_protection_lifted_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut launcher = meta("r-i1");
+        launcher
+            .extra
+            .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        home.save(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save_launched(&launcher)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home
+            .load(&launcher.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(back.extra_str("protected_at").is_none());
+    }
+
+    #[test]
+    fn save_launched_saves_a_new_record_and_refuses_a_broken_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        home.save_launched(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(home.load(&meta("r-i1").id).is_ok());
+        let bad = tmp.path().join("tasks/r-i2");
+        fs::create_dir_all(&bad).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(bad.join("meta.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            home.save_launched(&meta("r-i2")),
+            Err(Error::Record { .. })
+        ));
+    }
+
+    #[test]
+    fn the_house_lock_excludes_a_second_holder_until_dropped() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let probe = fs::OpenOptions::new()
+            .write(true)
+            .open(tmp.path().join("house.lock"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(probe.try_lock().is_err(), "held by the first guard");
+        drop(held);
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
+        let _again = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_task_folder_whose_record_cannot_be_read_is_reported_not_hidden() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        home.save(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&meta("r-i1").id);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let found = home.open_tasks();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let (open, bad) = found.unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(open.is_empty());
+        assert_eq!(bad.len(), 1, "the unreadable task is an error, not absent");
+    }
+
+    #[test]
+    fn a_lock_in_an_unwritable_home_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let file = tmp.path().join("not-a-dir");
+        fs::write(&file, "").unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(&file);
+        assert!(matches!(home.lock(), Err(Error::Write { .. })));
+    }
+
+    #[test]
+    fn a_record_naming_another_task_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let a = TaskId::new("r-a").unwrap_or_else(|e| unreachable!("{e}"));
+        let b = TaskId::new("r-b").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut m = meta("r-b");
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(home.load(&b).map(|l| l.id).ok(), Some(b.clone()));
+        // b's record copied into a's folder.
+        let dir = home.task_dir(&a);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::copy(home.task_dir(&b).join("meta.json"), dir.join("meta.json"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(home.load(&a), Err(Error::WrongId { found, .. }) if found == "r-b"));
+        let (open, bad) = home.open_tasks().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            open.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["r-b"]
+        );
+        assert_eq!(bad.len(), 1);
+        m.id = a.clone();
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(home.load(&a).is_ok());
     }
 }

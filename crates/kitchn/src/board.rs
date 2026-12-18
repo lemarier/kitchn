@@ -417,7 +417,7 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
             TaskState::Blocked(_) => 0,
             TaskState::Failed => 1,
             TaskState::Done => 2,
-            TaskState::Working => 3,
+            TaskState::Working | TaskState::Starting => 3,
         };
         (!r.is_cook, rank, r.repo.clone(), r.what.clone())
     });
@@ -426,7 +426,7 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
 
 fn state_style(s: &TaskState) -> Style {
     match s {
-        TaskState::Working => Style::new().fg(Color::Yellow),
+        TaskState::Working | TaskState::Starting => Style::new().fg(Color::Yellow),
         TaskState::Done => Style::new().fg(Color::Green),
         TaskState::Failed => Style::new().fg(Color::Red),
         TaskState::Blocked(_) => Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),

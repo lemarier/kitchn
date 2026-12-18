@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
-use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli};
+use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli, TaskMeta};
 
 /// The agent's program: `KR_CLAUDE_BIN` / `KR_CODEX_BIN`, else the first on
 /// `PATH`. Tabs start from Rex's login environment, whose `PATH` can find
@@ -337,6 +337,19 @@ impl Headless<'_> {
 }
 
 /// Starts a program in the background and forgets it (refreshes, follow-ups).
+/// Saves a new task's record under the house lock ([`Home::lock`]), as every
+/// launcher does.
+pub fn save_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
+    let _lock = home.lock()?;
+    Ok(home.save(meta)?)
+}
+
+/// [`Home::save_launched`] under the house lock.
+pub fn save_launched_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
+    let _lock = home.lock()?;
+    Ok(home.save_launched(meta)?)
+}
+
 pub fn spawn_detached(program: &Path, args: &[&str]) {
     // Best effort: a refresh that does not start only makes a list older.
     let _ = Command::new(program)

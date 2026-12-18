@@ -438,7 +438,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
             serde_json::json!({ "issue": s.issue, "branch": s.branch }),
         );
     }
-    home.save(&TaskMeta {
+    let meta = TaskMeta {
         id: id.clone(),
         role: Role::Cook,
         repo: repo.slug.clone(),
@@ -458,21 +458,20 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         released_at: None,
         done: None,
         extra,
-    })?;
-    if let Ok(m) = home.load(&id) {
-        crate::activity::note(
-            &home,
-            &m,
-            kitchn_core::ActivityKind::Event,
-            &format!(
-                "started with {agent}{} on {}",
-                model
-                    .as_deref()
-                    .map_or_else(String::new, |m| format!(" ({m})")),
-                m.branch.as_deref().unwrap_or("?")
-            ),
-        );
-    }
+    };
+    crate::launch::save_locked(&home, &meta)?;
+    crate::activity::note(
+        &home,
+        &meta,
+        kitchn_core::ActivityKind::Event,
+        &format!(
+            "started with {agent}{} on {}",
+            model
+                .as_deref()
+                .map_or_else(String::new, |m| format!(" ({m})")),
+            meta.branch.as_deref().unwrap_or("?")
+        ),
+    );
     println!("{id}\t{}\t{}", pane.block, wt.display());
 
     after_start(&repo, args, agent, stack.as_ref());

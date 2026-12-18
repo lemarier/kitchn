@@ -59,7 +59,7 @@ fn check_rerun(id: &TaskId, earlier: Option<&TaskState>, again: bool, out: &Path
             "an expediter already ran at this head ({id}, {state}): {}; pass --again to rerun",
             out.display()
         ),
-        Some(state @ (TaskState::Working | TaskState::Blocked(_))) => {
+        Some(state @ (TaskState::Starting | TaskState::Working | TaskState::Blocked(_))) => {
             bail!("the review {id} is still {state}; wait for it before --again")
         }
         Some(TaskState::Done | TaskState::Failed) | None => Ok(()),

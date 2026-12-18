@@ -5,6 +5,7 @@ description: Every kitchn command and its options.
 
 The sous-chef and cooks run `kitchn` for you, so you rarely need most of these.
 `kitchn --help` lists every command and `kitchn <command> --help` its options.
+`kitchn --version` prints the version.
 
 Commands that act on a repository take `-C <dir>`, a folder inside it
 (default: the current one). Commands that a worker runs from its own tab,
@@ -103,12 +104,12 @@ Start a cook for an issue or a written task: a worktree on a new branch, and
 the agent in a tab with its brief.
 
 ```sh
-kitchn cook [options] <what>
+kitchn cook [options] [<what>]
 ```
 
 | Option | Does |
 | --- | --- |
-| `<what>` | An issue number, or the task in words: `"rename the export settings page"`. |
+| `<what>` | An issue number, or the task in words: `"rename the export settings page"`. Leave it out with `--from`. |
 | `-C <dir>` | A folder inside the repository, or a workspace folder. |
 | `--repo <repo>` | In a workspace: the repository to work in. Otherwise write `"<repo>: <task>"`. |
 | `--agent <claude\|codex>` | The agent. Default: the cook station in your settings. |

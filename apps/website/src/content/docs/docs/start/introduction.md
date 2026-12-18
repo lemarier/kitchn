@@ -35,9 +35,10 @@ board, with cooks in whichever repository a task names. See
 
 - **Nothing happens because you installed it.** Installing kitchn starts no
   agent. `kitchn new` starts the sous-chef, and it asks before every launch.
-- **Every outward action needs your yes.** Push, pull request, comment, label,
-  merge or cleanup: the sous-chef names the exact action and asks. A yes
-  covers that one action, never the next.
+- **Every outward action needs your yes.** Push, pull request, comment, label
+  or cleanup: the sous-chef names the exact action and asks. A yes covers that
+  one action, never the next. The sous-chef never merges: that stays with
+  you.
 - **Approvals cover one commit.** When a pull request's head moves, earlier
   reviews no longer count.
 - **One writer per branch.** A cook never shares a branch with another.

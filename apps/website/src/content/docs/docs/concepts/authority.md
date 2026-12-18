@@ -9,8 +9,9 @@ Installing kitchn, starting it in a repository or opening a station grants nothi
 ## One yes, one action
 
 Every outward action needs the owner's yes: push, pull or merge request,
-comment, label, issue, merge, and cleanup that removes work. The sous-chef
-names the exact action and asks. A yes covers that one action, never the next
+comment, label, issue, and cleanup that removes work. The sous-chef names the
+exact action and asks. Merging is not on that list: no station merges, even
+with a yes. You merge. A yes covers that one action, never the next
 one and never a kind of action.
 
 The sous-chef asks on the board with `kitchn ask`, and says what a yes would do

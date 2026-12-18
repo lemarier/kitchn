@@ -19,9 +19,9 @@ or `just install` in a source checkout). Then:
 - The sous-chef passes on what applies to its active cooks with
   `kitchn tell`, in a line or two.
 
-Notes count as delivered only once the sous-chef is seen working on them. If
-it was restarted before that, it gets them again; otherwise it never gets
-the same notes twice.
+Notes typed into an open sous-chef count as delivered once the line is sent.
+Notes in an opening message count only once the sous-chef is seen starting
+its first turn; if it was restarted before that, it gets them again.
 
 ## Read the notes yourself
 

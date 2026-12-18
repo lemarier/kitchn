@@ -10,8 +10,8 @@ release binaries or a source build; there is no crates.io or Linux release.
 
 ## Working today
 
-- **Install and setup.** `install.sh` for both Mac architectures, or a source
-  build; `kitchn setup` for your settings, a check of the tools, the
+- **Install and setup.** A source build, and `install.sh` for both Mac
+  architectures once the first release is published; `kitchn setup` for your settings, a check of the tools, the
   standards and the Rex palette, after you agree.
 - **Projects.** `kitchn new` starts a sous-chef and live board per repository,
   or one for a folder of repositories run as a workspace.

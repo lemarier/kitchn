@@ -31,12 +31,18 @@ only with proof (see [Tidy and dishwash](/docs/guides/tidy-and-dishwash/)).
 
 The `stations` setting picks the agent (`claude` or `codex`) and model for
 each station, globally or per project. `kitchn setup` asks for them, and
-`kitchn config` shows who works each post. Commands that start a station take
-`--agent` and `--model` to override it for one task. See
+`kitchn config` shows who works each post.
+`kitchn cook`, `inspect`, `expedite`, `research`, `plan` and `context` take
+`--agent` and `--model` to override a station for one task; `kitchn fix`
+takes `--agent` only. `kitchn new` takes neither: the sous-chef always comes
+from the `sousChef` station. See
 [Settings](/docs/reference/settings/#stations).
 
-The inspector is the other agent on purpose: Codex checks Claude's work and
-Claude checks Codex's, so the author never grades itself.
+By default the inspector is the other agent: Codex checks Claude's work and
+Claude checks Codex's. That is a default, not a guarantee. The `inspector`
+station or `--agent` can pick the same agent as the author, and when Codex
+is out of credits a Codex run falls back to Claude; the run then leaves an
+`agent.used` file beside its result saying so.
 
 ## Role cards
 

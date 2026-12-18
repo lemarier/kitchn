@@ -6,8 +6,9 @@ description: The fields of ~/.kitchn-rex/config.json, their defaults, and per-pr
 kitchn's settings live in `~/.kitchn-rex/config.json`. `kitchn setup` writes
 them; `kitchn config` shows them, and `kitchn config edit` opens them in
 `$VISUAL`, `$EDITOR`, VS Code or the system's editor. Without the file, kitchn
-takes your first name and branch prefix from git's `user.name`. A missing
-key keeps its default. The board's Setup view edits the same file.
+takes your first name and branch prefix from git's `user.name`, and so does a
+file that leaves `owner` or `branchPrefix` out. Any other missing key keeps
+its default. The board's Setup view edits the same file.
 
 ```json
 {
@@ -37,7 +38,7 @@ key keeps its default. The board's Setup view edits the same file.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `owner` | your first name from git | The owner's name, as briefs and messages use it ("ask Dana"). |
+| `owner` | your first name from git's `user.name` | The owner's name, as briefs and messages use it ("ask Dana"). |
 | `branchPrefix` | `<first name>/`, else `kitchn/` | New branches start with this. |
 | `stations` | see below | Which agent and model work each station (below). |
 | `ghUser` | `gh`'s active account | The GitHub account kitchn and its agents use. |
@@ -74,9 +75,11 @@ An unset field falls back: the project's station, then the global one, then
 kitchn's default. A `model` must look like a model name (`opus`,
 `claude-opus-5-5`, `gpt-5.5`); kitchn refuses settings with anything else.
 
-Commands that start a station take `--agent` and `--model` to override it
-for one task. `kitchn fix` takes `--agent` only, and uses the cook station's
-model when its agent is the station's.
+`kitchn cook`, `inspect`, `expedite`, `research`, `plan` and `context` take
+`--agent` and `--model` to override a station for one task; `kitchn fix`
+takes `--agent` only. `kitchn new` takes neither: the sous-chef always comes
+from the `sousChef` station.
+`kitchn fix` uses the cook station's model when its agent is the station's.
 
 ## Projects
 

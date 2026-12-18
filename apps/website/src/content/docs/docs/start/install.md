@@ -26,6 +26,22 @@ release.
 
 ## Install the binary
 
+:::note[Before the first release]
+No release is published yet, so `install.sh` has nothing to download. Until
+then, build from source from the current branch (you need rustup and
+[just](https://just.systems)):
+
+```sh
+git clone https://github.com/lemarier/kitchn && cd kitchn
+git checkout david/kitchn-rex-house
+just install
+```
+
+`cargo install --path crates/kitchn --locked` works in place of
+`just install`. Then [link the skill](#link-the-skill) from this clone, and
+run `kitchn setup` and `kitchn new` as below.
+:::
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh
 ```
@@ -64,8 +80,8 @@ pinned in the repository's `rust-toolchain.toml`.
 
 ## Link the skill
 
-kitchn's agents read the `kitchn-rex` skill, and Rex's kitchn palette loads
-from it. From a clone of the repository:
+kitchn's agents read the `kitchn-rex` skill. From a clone of the
+repository:
 
 ```sh
 mkdir -p ~/.claude/skills
@@ -81,8 +97,10 @@ kitchn setup
 ```
 
 It writes your settings to `~/.kitchn-rex/config.json`, checks the tools
-above, installs the engineering standards briefs refer to, and asks before
-adding its palette to Rex. Its Stations section picks which agent and model
+above, and installs the engineering standards briefs refer to. It writes
+kitchn's Rex palette to `~/.kitchn-rex/rex/kitchn.lua` and asks before adding
+a line that loads it to Rex's `init.lua` (keeping the old one as
+`init.lua.before-kitchn`). Its Stations section picks which agent and model
 work each station. [Settings](/docs/reference/settings/) lists every field.
 
 ## Start kitchn in a project

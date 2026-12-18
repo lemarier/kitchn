@@ -8,7 +8,7 @@ them up in two separate steps, and both can be undone.
 
 | | Removes | Can be undone with |
 | --- | --- | --- |
-| `kitchn tidy` | Finished panes and tabs. The worktree stays. | `kitchn reopen <task>` |
+| `kitchn tidy` | Finished panes and tabs. The worktree stays. | `kitchn reopen <task>`, for a cook |
 | `kitchn dishwash` | Finished tasks' worktrees, moved to the trash. | `kitchn dishwash --restore <task>` |
 | `kitchn clean` | `target/` in idle worktrees. Build output only. | Building again. |
 
@@ -30,7 +30,10 @@ inspection not yet delivered, or a process it left running. Before closing a
 cook's tab, tidy saves its last screen.
 
 The watcher runs tidy for you. `kitchn reopen <task>` brings a closed cook's
-conversation back in a new tab; `--say` gives it a first message.
+conversation back in a new tab; `--say` gives it a first message. Only cooks
+reopen. A closed inspection keeps its result in its `inspection.md`
+(`kitchn status --json <task>` gives the path); to check the work again,
+run a new `kitchn inspect`.
 
 `kitchn done <task> "<why>"` marks a cook finished by hand, when its work is
 settled but it sits idle, so tidy can close it.

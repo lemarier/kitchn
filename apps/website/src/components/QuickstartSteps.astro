@@ -46,7 +46,7 @@ const commandsOf = (block: Block) =>
             <figcaption class="qs-bar">
               <span>{b.label}</span>
               {"planned" in b && b.planned && <span class="qs-tag">Intended output</span>}
-              {b.kind === "term" && (
+              {b.kind === "term" && commandsOf(b) !== "" && (
                 <button type="button" class="qs-copy" data-copy={commandsOf(b)}>
                   Copy
                 </button>

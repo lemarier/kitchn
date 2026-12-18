@@ -45,14 +45,19 @@ way, the answer is recorded first, then typed into the asking tab.
 
 An answer is recorded before it is typed, and a question that already has an
 answer refuses a second one: `kitchn answer` fails and types nothing. So when
-you answer on the board while the sous-chef answers the same question, the
-cook gets one answer, not two. `--q <n>` answers one question when a task has
+you answer on the board while the sous-chef answers the same question, only
+the first answer counts. `--q <n>` answers one question when a task has
 several open; without it, `kitchn answer` answers all of them.
 
+Recording is once; typing is retried until it is delivered. If the asking tab
+can't take the answer yet, kitchn tries again later. If kitchn stops after
+the line reached the tab but before it noted the delivery, a retry can type
+the same answer a second time. It is the same answer, never a different one.
+
 Lines kitchn types into a sous-chef itself (update notes, a stale context,
-a memory proposal) work the same way: each is queued under a key and typed at
-most once, when the sous-chef's tab is open and ready. A line that can't be
-delivered yet waits and is tried again; one that no longer matters is dropped.
+a memory proposal) are queued under a key and retried the same way until
+delivered, when the sous-chef's tab is open and ready. One that no longer
+matters is dropped.
 
 ## The ask guard
 

@@ -1,5 +1,8 @@
 // The two-minute setup at /docs/start/quickstart/, one entry per step.
 //
+// Each terminal block holds at most one command, so its Copy button never
+// starts two things at once; conversation blocks have no Copy button.
+//
 // Blocks show the commands to run and, in dim lines, what each one does, as
 // the README and `kitchn <command> --help` describe it. They are not captured
 // output: add real output only from a real run, with paths shortened and
@@ -55,9 +58,22 @@ export const steps: Step[] = [
         lines: [
           cmd("curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh"),
           dim("Picks your Mac's build and checks it against the release's SHA256SUMS."),
-          cmd("kitchn --version"),
-          ok("kitchn 0.2.0"),
         ],
+      },
+      {
+        kind: "term",
+        label: "Before the first release: build from source",
+        lines: [
+          cmd(
+            "git clone --branch david/kitchn-rex-house https://github.com/lemarier/kitchn && cd kitchn && just install",
+          ),
+          dim("Builds kitchn into ~/.cargo/bin. Needs rustup and just."),
+        ],
+      },
+      {
+        kind: "term",
+        label: "Check it",
+        lines: [cmd("kitchn --version"), ok("kitchn 0.2.0")],
       },
     ],
     worked: [
@@ -68,15 +84,15 @@ export const steps: Step[] = [
   {
     id: "skill",
     title: "Link the skill",
-    lede: "kitchn's agents read the `kitchn-rex` skill, and Rex's kitchn palette loads from it. Link it into Claude Code's skills from a clone of the repository.",
+    lede: "kitchn's agents read the `kitchn-rex` skill. Link it into Claude Code's skills from a clone of the repository (the one you built from, if you did).",
     blocks: [
       {
         kind: "term",
         label: "In a clone of lemarier/kitchn",
         lines: [
-          cmd("git clone https://github.com/lemarier/kitchn && cd kitchn"),
-          cmd("mkdir -p ~/.claude/skills"),
-          cmd('ln -s "$PWD/skills/kitchn-rex" ~/.claude/skills/kitchn-rex'),
+          cmd(
+            'mkdir -p ~/.claude/skills && ln -s "$PWD/skills/kitchn-rex" ~/.claude/skills/kitchn-rex',
+          ),
         ],
       },
     ],
@@ -96,13 +112,11 @@ export const steps: Step[] = [
           dim("saved to ~/.kitchn-rex/config.json."),
           dim("A check of claude, codex, git and your code host's CLI."),
           dim("Rex's palette is changed only if you say yes."),
-          cmd("kitchn config"),
-          dim("Shows the settings; `kitchn config edit` opens them in your editor."),
         ],
       },
     ],
     worked: [
-      "`kitchn config` shows your settings and where they are stored.",
+      "`kitchn config` shows your settings and where they are stored; `kitchn config edit` opens them in your editor.",
       "`kitchn setup --yes` keeps the current settings and answers yes, for scripts.",
     ],
   },
@@ -113,9 +127,8 @@ export const steps: Step[] = [
     blocks: [
       {
         kind: "term",
-        label: "In your repository",
+        label: "In your repository, such as ~/dev/acme-web",
         lines: [
-          cmd("cd ~/dev/acme-web"),
           cmd("kitchn new"),
           dim("Says where it is hosted: GitHub through gh, GitLab through glab,"),
           dim("Azure DevOps through az, or git only."),
@@ -124,7 +137,7 @@ export const steps: Step[] = [
       },
     ],
     worked: [
-      "A Rex tab shows the board on top and the sous-chef (Claude Code) below it.",
+      "A Rex tab shows the board on top and the sous-chef below it.",
       "The sous-chef tells you in a few lines what is running, what needs you, and what it suggests next.",
       "Run `kitchn new` again any time to reopen them.",
     ],
@@ -146,14 +159,23 @@ export const steps: Step[] = [
       {
         kind: "term",
         label: "Or from a shell",
-        lines: [cmd("kitchn cook 42"), cmd('kitchn cook "fix the footer"'), cmd("kitchn status")],
+        lines: [cmd("kitchn cook 42"), dim('Or the task in words: kitchn cook "fix the footer".')],
       },
     ],
     worked: [
       "A new tab runs the cook in a fresh worktree on a new branch, briefed with the issue or your words.",
       "The board lists the task, and `kitchn status` shows its state.",
       "When the cook finishes, the other agent inspects it read only before anything is pushed.",
-      "Pushing and opening the pull request wait for your yes on the board's Questions tab or in the sous-chef's tab.",
+      "Pushing and opening the pull request wait for your yes on the board's Questions view or in the sous-chef's tab.",
     ],
   },
 ];
+
+// A block with more than one command would copy two launches at once.
+for (const step of steps) {
+  for (const block of step.blocks) {
+    if (block.kind === "term" && block.lines.filter((l) => l.tone === "cmd").length > 1) {
+      throw new Error(`quickstart step "${step.id}": "${block.label}" holds more than one command`);
+    }
+  }
+}

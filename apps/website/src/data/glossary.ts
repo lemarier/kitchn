@@ -10,7 +10,7 @@ export const glossary: Term[] = [
   {
     term: "Owner",
     meaning:
-      "You. You decide what gets cooked, answer the questions only you can, and say yes or no to every push, pull request, comment, label, merge and cleanup.",
+      "You. You decide what gets cooked, answer the questions only you can, and say yes or no to every push, pull request, comment, label and cleanup. Merging stays with you.",
     landing: true,
   },
   {

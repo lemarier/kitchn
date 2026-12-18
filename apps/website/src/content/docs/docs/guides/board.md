@@ -27,8 +27,9 @@ Tab (⇥) moves through the views in this order:
 | Memory | The project context, its memory files and the facts workers proposed. |
 | Setup | Your settings, as a form. |
 
-Starting a cook, cooking an issue and changing memory need a single
-project's board; the board of every project shows them read only.
+The Issues and Memory views belong to one project. On the board of every
+project they point you to `kitchn board <project>`; starting a cook needs a
+single project's board too.
 
 ## Tasks
 

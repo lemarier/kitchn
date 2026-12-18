@@ -8,6 +8,10 @@ use kitchn_core::{ActivityKind, Home, TaskId};
 
 use crate::util::now_utc;
 
+/// How done's own note in the task's feed starts; tidy does not count it
+/// as the cook's activity.
+pub const NOTE: &str = "marked done: ";
+
 /// Marks `task` done, saying why; refuses an empty reason.
 pub fn run_done(task: &str, why: &str) -> Result<()> {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -30,12 +34,7 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
         println!("{task} was already marked done: {earlier}");
         return Ok(());
     }
-    crate::activity::note(
-        &home,
-        &meta,
-        ActivityKind::Event,
-        &format!("marked done: {why}"),
-    );
+    crate::activity::note(&home, &meta, ActivityKind::Event, &format!("{NOTE}{why}"));
     println!("{task} marked done; kitchn tidy closes its tab");
     Ok(())
 }

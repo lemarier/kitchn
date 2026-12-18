@@ -153,11 +153,15 @@ fn inspection_keeps(home: &Home, rex: &impl Rex, cook: &TaskMeta) -> Option<Stri
 }
 
 /// When the cook's feed last heard from it or about it: a ping, an event,
-/// a question, its latest message; the guards' own notes do not count.
+/// a question, its latest message; the guards' own notes and `kitchn
+/// done`'s do not count.
 fn last_heard(home: &Home, id: &kitchn_core::TaskId) -> Option<u64> {
     kitchn_core::recent_activity(home, id, 50)
         .iter()
         .filter(|a| a.kind != kitchn_core::ActivityKind::Guard)
+        .filter(|a| {
+            !(a.kind == kitchn_core::ActivityKind::Event && a.text.starts_with(crate::done::NOTE))
+        })
         .filter_map(|a| crate::util::unix_from_utc(&a.at))
         .max()
 }
@@ -165,10 +169,16 @@ fn last_heard(home: &Home, id: &kitchn_core::TaskId) -> Option<u64> {
 /// Why new work keeps a cook's tab: it was reopened or told something less
 /// than ten minutes ago; its report, its feed or its pane's commands and
 /// turns were active less than ten minutes ago; or its pane ran a command
-/// or a turn since it last wrote its report.
+/// or a turn since it last wrote its report. For a cook marked done, only
+/// what came after the mark counts: the owner settled what came before.
 fn new_work_keeps(home: &Home, meta: &TaskMeta, report_written: Option<u64>) -> Option<String> {
     let now = crate::util::unix_from_utc(&now_utc()).unwrap_or(0);
-    if let Some(at) = kitchn_core::new_work_at(meta)
+    let done_at = meta
+        .done
+        .as_ref()
+        .and_then(|d| crate::util::unix_from_utc(&d.at));
+    let since_done = |at: &u64| done_at.is_none_or(|done| *at > done);
+    if let Some(at) = kitchn_core::new_work_at(meta).filter(since_done)
         && now.saturating_sub(at) < kitchn_core::RESUME_GRACE_SECS
     {
         return Some("reopened or told something less than 10 minutes ago".into());
@@ -180,11 +190,17 @@ fn new_work_keeps(home: &Home, meta: &TaskMeta, report_written: Option<u64>) -> 
     .into_iter()
     .flatten()
     .filter_map(|at| crate::util::unix_from_utc(&at))
+    .filter(since_done)
     .max();
-    let latest = [report_written, last_heard(home, &meta.id), active]
-        .into_iter()
-        .flatten()
-        .max();
+    let report_written = report_written.filter(since_done);
+    let latest = [
+        report_written,
+        last_heard(home, &meta.id).filter(since_done),
+        active,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
     if let Some(latest) = latest
         && now.saturating_sub(latest) < COOK_QUIET.as_secs()
     {
@@ -853,6 +869,66 @@ mod tests {
             Ok(Verdict::Keep(why)) => why,
             other => unreachable!("expected to keep, got {other:?}"),
         }
+    }
+
+    /// A cook reported five minutes ago, then marked done `done_ago` seconds
+    /// ago with done's own note in its feed.
+    fn marked_done(tmp: &Path, done_ago: u64) -> (Home, TaskMeta) {
+        let (home, mut cook) = closable_cook(tmp);
+        let five_minutes_ago = SystemTime::now() - Duration::from_secs(300);
+        fs::File::options()
+            .write(true)
+            .open(output_path(&home, &cook))
+            .and_then(|f| f.set_modified(five_minutes_ago))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let now = crate::util::unix_from_utc(&now_utc()).unwrap_or(0);
+        cook.done = Some(kitchn_core::MarkedDone {
+            at: kitchn_core::utc_from_unix(now.saturating_sub(done_ago)),
+            why: "settled".into(),
+        });
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        crate::activity::note(
+            &home,
+            &cook,
+            kitchn_core::ActivityKind::Event,
+            &format!("{}settled", crate::done::NOTE),
+        );
+        (home, cook)
+    }
+
+    #[test]
+    fn a_cook_marked_done_closes_though_its_report_and_done_note_are_recent() {
+        // Scenario cook_to_done: kitchn done, then kitchn tidy --confirm.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = marked_done(tmp.path(), 0);
+        assert!(matches!(
+            cook_verdict(&home, &Gone, &cook, no_work()),
+            Ok(Verdict::Close("marked done"))
+        ));
+    }
+
+    #[test]
+    fn a_cook_that_pings_after_its_done_mark_is_kept() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = marked_done(tmp.path(), 60);
+        crate::activity::note(
+            &home,
+            &cook,
+            kitchn_core::ActivityKind::Ping,
+            "one more thing",
+        );
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert!(why.starts_with("active 0 s ago"), "{why}");
+    }
+
+    #[test]
+    fn a_cook_told_something_after_its_done_mark_is_kept() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut cook) = marked_done(tmp.path(), 60);
+        cook.extra
+            .insert(kitchn_core::ORDER_AT.into(), now_utc().into());
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert_eq!(why, "reopened or told something less than 10 minutes ago");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use kitchn_core::{Agent, Config};
+use kitchn_core::{Agent, Config, Post, Stations};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,43 +23,59 @@ const DIM: Color = Color::Rgb(120, 120, 135);
 enum Field {
     Owner,
     Prefix,
-    Agent,
     GhUser,
     MinFree,
     Palette,
+    /// A post's agent (←/→) and model (typed).
+    Station(Post),
+}
+
+/// The Stations section's rows, one per post.
+const STATIONS: [Field; 6] = [
+    Field::Station(Post::SousChef),
+    Field::Station(Post::Cook),
+    Field::Station(Post::Inspector),
+    Field::Station(Post::Expediter),
+    Field::Station(Post::Commis),
+    Field::Station(Post::Gardener),
+];
+
+/// `head` followed by the Stations section.
+const fn with_stations<const N: usize, const M: usize>(head: [Field; N]) -> [Field; M] {
+    let mut out = [Field::Prefix; M];
+    let mut i = 0;
+    while i < M {
+        out[i] = if i < N { head[i] } else { STATIONS[i - N] };
+        i += 1;
+    }
+    out
 }
 
 impl Field {
     /// The global settings.
-    const GLOBAL: [Self; 6] = [
+    const GLOBAL: [Self; 11] = with_stations([
         Self::Owner,
         Self::GhUser,
         Self::Prefix,
-        Self::Agent,
         Self::MinFree,
         Self::Palette,
-    ];
+    ]);
     /// The global settings, inside the board.
-    const GLOBAL_NO_PALETTE: [Self; 5] = [
-        Self::Owner,
-        Self::GhUser,
-        Self::Prefix,
-        Self::Agent,
-        Self::MinFree,
-    ];
+    const GLOBAL_NO_PALETTE: [Self; 10] =
+        with_stations([Self::Owner, Self::GhUser, Self::Prefix, Self::MinFree]);
     /// One project's overrides.
-    const PROJECT: [Self; 3] = [Self::GhUser, Self::Prefix, Self::Agent];
+    const PROJECT: [Self; 8] = with_stations([Self::GhUser, Self::Prefix]);
     /// One project's overrides when it is not on GitHub: no gh account.
-    const PROJECT_NOT_GITHUB: [Self; 2] = [Self::Prefix, Self::Agent];
+    const PROJECT_NOT_GITHUB: [Self; 7] = with_stations([Self::Prefix]);
 
     const fn label(self) -> &'static str {
         match self {
             Self::Owner => "Your name",
             Self::Prefix => "Branch prefix",
-            Self::Agent => "Default agent",
             Self::GhUser => "GitHub account",
             Self::MinFree => "Warn below (GB free)",
             Self::Palette => "kitchn palette in Rex",
+            Self::Station(p) => p.label(),
         }
     }
 
@@ -67,7 +83,6 @@ impl Field {
         match self {
             Self::Owner => "How briefs and the sous-chef address you: \"ask Dana\".",
             Self::Prefix => "New branches start with this, e.g. dana/fix-login.",
-            Self::Agent => "Who cooks unless you pick another. ←/→ to switch.",
             Self::GhUser => {
                 "The gh login kitchn and its agents use (gh auth login adds one). ←/→ to pick."
             }
@@ -75,6 +90,7 @@ impl Field {
             Self::Palette => {
                 "Adds a marked block to ~/.config/rex/init.lua (backed up). Space to toggle."
             }
+            Self::Station(p) => p.what(),
         }
     }
 
@@ -111,7 +127,11 @@ pub struct Form {
     prefix: String,
     /// The prefix was typed by hand: stop deriving it from the name.
     prefix_edited: bool,
-    agent: Agent,
+    /// The stations this form sets: the global ones, or a project's overrides.
+    own: Stations,
+    /// What an unset station falls back to: nothing (kitchn's defaults) for
+    /// the global form, the global stations for a project's.
+    base: Stations,
     min_free: String,
     palette: Palette,
     focus: usize,
@@ -159,7 +179,8 @@ impl Form {
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
-            agent: current.cook_agent(),
+            own: current.stations.clone(),
+            base: Stations::default(),
             min_free: current.min_free_gb.to_string(),
             palette: if palette_already {
                 Palette::Loaded
@@ -182,6 +203,18 @@ impl Form {
             self.focus = 0;
         }
         self.host_note = note;
+        self
+    }
+
+    /// For a project's form: `global` are the global stations, which its
+    /// unset stations fall back to; the form then sets only the project's
+    /// own (the values of `current` that differ from them).
+    #[must_use]
+    pub fn under(mut self, global: &Stations) -> Self {
+        if self.project.is_some() {
+            self.own = self.own.beyond(global);
+            self.base = global.clone();
+        }
         self
     }
 
@@ -212,16 +245,20 @@ impl Form {
             Field::Owner => Some(&mut self.owner),
             Field::Prefix => Some(&mut self.prefix),
             Field::MinFree => Some(&mut self.min_free),
-            Field::Agent | Field::Palette | Field::GhUser => None,
+            Field::Station(p) => Some(self.own.get_mut(p).model.get_or_insert_with(String::new)),
+            Field::Palette | Field::GhUser => None,
         }
     }
 
     fn toggle(&mut self, forward: bool) {
         match self.field() {
-            Field::Agent => {
-                self.agent = match self.agent {
-                    Agent::Claude => Agent::Codex,
-                    Agent::Codex => Agent::Claude,
+            Field::Station(p) => {
+                let agent = &mut self.own.get_mut(p).agent;
+                // Unset (inherit), claude, codex, around.
+                *agent = match (*agent, forward) {
+                    (None, true) | (Some(Agent::Codex), false) => Some(Agent::Claude),
+                    (Some(Agent::Claude), true) | (None, false) => Some(Agent::Codex),
+                    (Some(Agent::Codex), true) | (Some(Agent::Claude), false) => None,
                 };
             }
             Field::Palette => {
@@ -249,7 +286,13 @@ impl Form {
                 self.prefix = Config::for_name(&self.owner).branch_prefix;
             }
             Field::Prefix => self.prefix_edited = true,
-            Field::Owner | Field::Agent | Field::MinFree | Field::Palette | Field::GhUser => {}
+            Field::Station(p) => {
+                let model = &mut self.own.get_mut(p).model;
+                if model.as_deref() == Some("") {
+                    *model = None;
+                }
+            }
+            Field::Owner | Field::MinFree | Field::Palette | Field::GhUser => {}
         }
     }
 
@@ -282,15 +325,14 @@ impl Form {
         let mut c = base.clone();
         owner.clone_into(&mut c.owner);
         prefix.clone_into(&mut c.branch_prefix);
-        if self.agent != base.cook_agent() {
-            c.stations.cook.agent = Some(self.agent);
-        }
+        c.stations = self.base.overridden_by(&self.own);
         c.gh_user = self
             .gh
             .checked_sub(1)
             .and_then(|i| self.accounts.get(i))
             .map(|a| a.login.clone());
         c.min_free_gb = min_free_gb;
+        c.validate().map_err(|e| e.to_string())?;
         Ok((c, self.palette == Palette::Load))
     }
 
@@ -375,10 +417,7 @@ impl Form {
                     Span::styled("›", Style::new().fg(DIM)),
                 ])
             }
-            Field::Agent => Line::from(vec![
-                chip(self.agent == Agent::Claude, "claude"),
-                chip(self.agent == Agent::Codex, "codex"),
-            ]),
+            Field::Station(p) => self.station_value(p),
             Field::Palette if self.palette == Palette::Loaded => Line::from(Span::styled(
                 "✓ already loaded",
                 Style::new().fg(Color::Green),
@@ -390,6 +429,57 @@ impl Form {
         }
     }
 
+    /// A station's row: its agent as a chip, then its model; dim where it
+    /// falls back (to the global stations, or to kitchn's default).
+    fn station_value(&self, post: Post) -> Line<'_> {
+        let own = self.own.get(post);
+        let base = self.base.get(post);
+        let dim = Style::new().fg(DIM);
+        let agent = match own.agent {
+            Some(a) => Span::styled(
+                format!(" {a} "),
+                Style::new().fg(Color::Black).bg(ACCENT).bold(),
+            ),
+            None => Span::styled(
+                format!(
+                    " {} ",
+                    base.agent
+                        .or(post.default_agent())
+                        .map_or("other", Agent::as_str)
+                ),
+                dim,
+            ),
+        };
+        let model = match &own.model {
+            Some(m) => Span::raw(m.as_str()),
+            None => Span::styled(base.model.as_deref().unwrap_or("default model"), dim),
+        };
+        let mut spans = vec![
+            Span::styled("‹", dim),
+            agent,
+            Span::styled("› ", dim),
+            model,
+        ];
+        if self.project.is_some() && (own.agent.is_some() || own.model.is_some()) {
+            spans.push(Span::styled("  overrides global", Style::new().fg(ACCENT)));
+        }
+        Line::from(spans)
+    }
+
+    /// The help line for the focused field.
+    fn help(&self) -> String {
+        let f = self.field();
+        let Field::Station(p) = f else {
+            return f.help().to_owned();
+        };
+        let unset = match (&self.project, p == Post::Inspector) {
+            (Some(_), _) => "Dim: the global setting.",
+            (None, true) => "Unset: the agent that did not write it.",
+            (None, false) => "Dim: kitchn's default.",
+        };
+        format!("{} ←/→ agent, type a model (--model). {unset}", f.help())
+    }
+
     /// The form as a whole screen.
     fn draw(&self, frame: &mut Frame) {
         self.draw_in(frame, frame.area());
@@ -397,9 +487,9 @@ impl Form {
 
     /// The form as a card centered in `full` (the board's Setup tab).
     pub fn draw_in(&self, frame: &mut Frame, full: Rect) {
-        // A card, not the whole terminal: centered, at most 104 x 24.
+        // A card, not the whole terminal: centered, at most 104 x 29.
         let w = full.width.min(104);
-        let h = full.height.min(24);
+        let h = full.height.min(29);
         let area = Rect::new(
             full.x + (full.width - w) / 2,
             full.y + (full.height - h) / 2,
@@ -464,7 +554,8 @@ impl Form {
             .border_style(Style::new().fg(DIM));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let mut lines = Vec::with_capacity(self.fields.len() * 2);
+        let mut lines = Vec::with_capacity(self.fields.len() * 2 + 1);
+        let mut focus_line = 0;
         for (i, f) in self.fields.iter().copied().enumerate() {
             let on = i == self.focus;
             let marker = if on {
@@ -478,23 +569,57 @@ impl Form {
                 Style::new()
             };
             let mut value = self.value(f);
-            if on && f.is_text() {
+            let cursor = match f {
+                _ if !on => None,
+                Field::Station(p) => Some(if self.own.get(p).model.is_some() {
+                    5
+                } else {
+                    4
+                }),
+                _ if f.is_text() => Some(1),
+                _ => None,
+            };
+            if let Some(at) = cursor {
                 value.spans.insert(
-                    1.min(value.spans.len()),
+                    at.min(value.spans.len()),
                     Span::styled("▏", Style::new().fg(ACCENT)),
                 );
             }
-            let mut row = vec![marker, Span::styled(format!("{:<22}", f.label()), label)];
+            let station = matches!(f, Field::Station(_));
+            if station
+                && i.checked_sub(1)
+                    .and_then(|j| self.fields.get(j))
+                    .is_none_or(|g| !matches!(g, Field::Station(_)))
+            {
+                lines.push(Line::from(vec![
+                    Span::styled("  Stations", Style::new().fg(DIM).bold()),
+                    Span::styled("  agent · model", Style::new().fg(DIM)),
+                ]));
+            }
+            if on {
+                focus_line = lines.len();
+            }
+            let width = if station { 12 } else { 22 };
+            let mut row = vec![
+                marker,
+                Span::styled(format!("{:<width$}", f.label()), label),
+            ];
             row.extend(value.spans);
             lines.push(Line::from(row));
-            lines.push(Line::raw(""));
+            if !station {
+                lines.push(Line::raw(""));
+            }
         }
         let [fields, help] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)])
             .areas(inner.inner(ratatui::layout::Margin::new(1, 1)));
-        frame.render_widget(Paragraph::new(lines), fields);
+        // Too short for every row: scroll so the focused one shows.
+        let scroll =
+            u16::try_from(focus_line.saturating_sub(usize::from(fields.height).saturating_sub(1)))
+                .unwrap_or(u16::MAX);
+        frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), fields);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                self.field().help(),
+                self.help(),
                 Style::new().fg(DIM).italic(),
             )))
             .wrap(ratatui::widgets::Wrap { trim: true }),
@@ -785,22 +910,204 @@ mod tests {
     #[test]
     fn toggles_and_save_on_the_last_field() {
         let mut f = form();
-        press(&mut f, KeyCode::Down);
-        press(&mut f, KeyCode::Down);
-        press(&mut f, KeyCode::Down);
-        press(&mut f, KeyCode::Right);
-        press(&mut f, KeyCode::Down);
+        for _ in 0..3 {
+            press(&mut f, KeyCode::Down);
+        }
         typed(&mut f, "x5");
         press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Char(' '));
+        // Sous-chef: claude.
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Right);
+        // Cook: claude, then a model.
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Right);
+        typed(&mut f, "claude-fable-5-2");
+        for _ in 0..4 {
+            assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Continue);
+        }
+        assert_eq!(f.field(), Field::Station(Post::Gardener));
         assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Save);
         let (c, palette) = f
             .result(&Config::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((c.min_free_gb, palette), (305, false));
+        assert_eq!(c.stations.sous_chef.agent, Some(Agent::Claude));
         assert_eq!(
-            (c.cook_agent(), c.min_free_gb, palette),
-            (Agent::Codex, 305, false)
+            (c.stations.cook.agent, c.stations.cook.model.as_deref()),
+            (Some(Agent::Claude), Some("claude-fable-5-2"))
         );
+        assert!(
+            c.stations.inspector.agent.is_none() && c.stations.gardener.model.is_none(),
+            "untouched stations stay unset"
+        );
+    }
+
+    /// The global form, focused on `post`'s row.
+    fn at_station(post: Post) -> Form {
+        let mut f = form();
+        while f.field() != Field::Station(post) {
+            press(&mut f, KeyCode::Down);
+        }
+        f
+    }
+
+    #[test]
+    fn a_station_agent_cycles_through_unset() {
+        let mut f = at_station(Post::Inspector);
+        let agent = |f: &Form| f.own.inspector.agent;
+        assert_eq!(agent(&f), None);
+        press(&mut f, KeyCode::Right);
+        assert_eq!(agent(&f), Some(Agent::Claude));
+        press(&mut f, KeyCode::Char(' '));
+        assert_eq!(agent(&f), Some(Agent::Codex));
+        press(&mut f, KeyCode::Right);
+        assert_eq!(agent(&f), None, "wraps back to unset");
+        press(&mut f, KeyCode::Left);
+        assert_eq!(agent(&f), Some(Agent::Codex));
+    }
+
+    #[test]
+    fn an_erased_model_is_unset_and_a_bad_one_refused() {
+        let mut f = at_station(Post::Commis);
+        typed(&mut f, "luna");
+        for _ in 0..4 {
+            press(&mut f, KeyCode::Backspace);
+        }
+        assert_eq!(f.own.commis.model, None, "empty means the agent's default");
+        press(&mut f, KeyCode::Backspace);
+        assert_eq!(f.own.commis.model, None);
+        typed(&mut f, "a;b");
+        assert!(
+            f.result(&Config::default())
+                .is_err_and(|e| e.contains("not a model name")),
+        );
+    }
+
+    /// A project form for `eu` over `global`, as `kitchn setup eu` builds it.
+    fn project_form(global: &Config) -> Form {
+        Form::new(
+            &global.for_project("eu"),
+            &[],
+            Path::new("/h"),
+            true,
+            &accounts(),
+            Some("eu"),
+        )
+        .under(&global.stations)
+    }
+
+    fn global_with_eu() -> Config {
+        let mut global = Config::for_name("Dana");
+        global.stations.cook.model = Some("claude-opus-5-5".into());
+        global.stations.expediter.agent = Some(Agent::Claude);
+        let mut eu = kitchn_core::ProjectConfig::default();
+        eu.stations.cook.model = Some("luna".into());
+        eu.stations.cook.agent = Some(Agent::Codex);
+        global.projects.insert("eu".into(), eu);
+        global
+    }
+
+    #[test]
+    fn a_project_form_edits_only_its_overrides() {
+        let global = global_with_eu();
+        let mut f = project_form(&global);
+        assert_eq!(
+            (f.own.cook.agent, f.own.cook.model.as_deref()),
+            (Some(Agent::Codex), Some("luna"))
+        );
+        assert!(
+            f.own.expediter.agent.is_none(),
+            "the global value is not copied"
+        );
+        // Clear the cook's model: it falls back to the global one.
+        while f.field() != Field::Station(Post::Cook) {
+            press(&mut f, KeyCode::Down);
+        }
+        for _ in 0..4 {
+            press(&mut f, KeyCode::Backspace);
+        }
+        let (chosen, _) = f
+            .result(&global.for_project("eu"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            chosen.station(Post::Cook),
+            (Some(Agent::Codex), Some("claude-opus-5-5".into()))
+        );
+        assert_eq!(chosen.station(Post::Expediter).0, Some(Agent::Claude));
+        let home = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut saved = global.clone();
+        crate::setup::save_choice(
+            &kitchn_core::Home::new(home.path()),
+            &mut saved,
+            Some("eu"),
+            chosen,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let eu = saved.projects.get("eu").map(|p| p.stations.clone());
+        assert_eq!(
+            eu.map(|s| (s.cook.agent, s.cook.model, s.expediter.agent)),
+            Some((Some(Agent::Codex), None, None))
+        );
+    }
+
+    /// The form drawn on a `w` x `h` screen, as text.
+    fn screen(f: &Form, w: u16, h: u16) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        t.draw(|frame| f.draw(frame))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = t.backend().buffer();
+        buf.content()
+            .chunks(usize::from(w))
+            .map(|row| {
+                row.iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_screen_shows_stations_and_marks_project_overrides() {
+        let global = global_with_eu();
+        let text = screen(&project_form(&global), 104, 28);
+        assert!(text.contains("Stations"), "{text}");
+        let row = |name: &str| {
+            text.lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(
+            row("Cook").contains("codex") && row("Cook").contains("luna"),
+            "{text}"
+        );
+        assert!(row("Cook").contains("overrides global"), "{text}");
+        assert!(
+            row("Expediter").contains("claude") && !row("Expediter").contains("overrides"),
+            "inherited from global, not an override: {text}"
+        );
+        let global_form = screen(&form(), 104, 28);
+        assert!(!global_form.contains("overrides global"), "{global_form}");
+        assert!(
+            global_form
+                .lines()
+                .any(|l| l.contains("Inspector") && l.contains("other")),
+            "{global_form}"
+        );
+    }
+
+    #[test]
+    fn a_short_screen_scrolls_to_the_focused_station() {
+        let mut f = at_station(Post::Gardener);
+        typed(&mut f, "zz-model");
+        let text = screen(&f, 104, 14);
+        assert!(text.contains("zz-model"), "{text}");
+        assert!(!text.contains("Your name"), "scrolled past the top: {text}");
+        let top = screen(&form(), 104, 14);
+        assert!(top.contains("Your name"), "{top}");
     }
 
     #[test]

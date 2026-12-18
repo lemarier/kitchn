@@ -1133,6 +1133,7 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
         project,
     )
     .hosted_on(project.and_then(|p| not_github(&home, p)))
+    .under(&global.stations)
     .embedded()
 }
 

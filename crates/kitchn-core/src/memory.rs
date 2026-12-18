@@ -813,7 +813,12 @@ impl Memory {
             }
         };
         let present = self.read(acc.role)?.lines().any(|l| l == acc.line);
-        if let (false, Err(e)) = (present, self.append_locked(acc.role, &acc.line)) {
+        let appended = if present {
+            Ok(())
+        } else {
+            self.append_locked(acc.role, &acc.line)
+        };
+        if let Err(e) = appended {
             if fresh {
                 // Nothing was written: the proposal stays as it was.
                 let _ = fs::remove_file(&record);

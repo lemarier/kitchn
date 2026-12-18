@@ -18,8 +18,9 @@ use crate::util::now_utc;
 /// How many activity entries peek shows.
 const FEED: usize = 12;
 
-/// `kitchn peek ID [--lines N]`. The state and activity print even when
-/// the screen cannot be captured; that failure is then the error.
+/// `kitchn peek ID [--lines N]`. The state and activity print before the
+/// screen is captured, even when it cannot be; that failure is then the
+/// error.
 pub fn run_peek(id: &str, lines: usize) -> Result<()> {
     let home = Home::from_env()?;
     let (head, screen) = peek(
@@ -55,7 +56,10 @@ fn peek(
     now: impl Fn() -> String,
 ) -> Result<(String, Result<String>)> {
     let meta = home.load(id)?;
-    let state = state_of(home, &meta, rex)?;
+    // Reading a Codex cook's state captures its screen too: a refusal there
+    // still leaves the activity to read.
+    let state = state_of(home, &meta, rex)
+        .map_or_else(|e| format!("state unavailable ({e:#})"), |s| s.to_string());
     let mut out = String::new();
     writeln!(
         out,
@@ -158,6 +162,10 @@ mod tests {
     }
 
     fn cook(home: &Home, block: Option<&str>) -> TaskId {
+        cook_with(home, block, Agent::Claude)
+    }
+
+    fn cook_with(home: &Home, block: Option<&str>, agent: Agent) -> TaskId {
         let id = TaskId::new("shop-i3").unwrap_or_else(|e| unreachable!("{e}"));
         let meta = TaskMeta {
             id: id.clone(),
@@ -165,7 +173,7 @@ mod tests {
             repo: "o/shop".into(),
             root: "/src/shop".into(),
             worktree: None,
-            agent: Agent::Claude,
+            agent,
             window: None,
             block: block.map(|b| BlockId::new(b).unwrap_or_else(|e| unreachable!("{e}"))),
             issue: Some(3),
@@ -280,6 +288,30 @@ mod tests {
         );
         let err = screen.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("refused"), "{err}");
+    }
+
+    #[test]
+    fn a_codex_cook_whose_capture_is_refused_still_shows_its_activity() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        // Reading a working Codex cook's state reads its screen: refused.
+        let id = cook_with(&home, Some("block:refused"), Agent::Codex);
+        let note = Activity::new("2026-12-18T10:00:10Z", ActivityKind::Ping, "tests green");
+        record_activity(&home, &id, &note).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = panes();
+        let (head, screen) =
+            peek(&home, &rex, &id, 5, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            head.starts_with("shop-i3 · cook · state unavailable ("),
+            "{head}"
+        );
+        assert!(
+            head.ends_with("2026-12-18T10:00:10Z  ping      tests green\n"),
+            "{head}"
+        );
+        assert!(screen.is_err());
+        // The state's capture came first, then the screen's.
+        assert_eq!(rex.captures.borrow().len(), 2);
     }
 
     #[test]

@@ -49,7 +49,9 @@ answer with `{{ kitchn }} answer <task> "<answer>"`. Otherwise leave it: it is
 already on the board's Questions tab, {{ owner }} answers there, and you get
 "kitchn: {{ owner }} answered …" to note in your journal. Never decide for
 {{ owner }} product choices, anything outward, or anything against the journal.
-Never ask {{ owner }} again what a worker already asked.
+Never ask {{ owner }} again what a worker already asked. A question is
+answered once: when `answer` says it is already answered, it was, and nothing
+was sent; do not send it another way.
 
 When {{ owner }} answers a board question here in your tab, record it at once
 so the board closes it: `{{ kitchn }} answer --by owner --relayed --q <n> <task>

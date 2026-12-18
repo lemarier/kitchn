@@ -1,11 +1,12 @@
 -- kitchn-rex palette actions. Load from ~/.config/rex/init.lua with:
 --   dofile(os.getenv("HOME") .. "/.claude/skills/kitchn-rex/rex/kitchn.lua")
--- Each action works on the repository of the focused pane and calls bin/kr.
+-- Each action works on the repository of the focused pane and calls kitchn.
 -- Picking an item is the owner's go-ahead for that one launch or release;
 -- nothing here pushes, posts or merges.
 
 local HOME = os.getenv("HOME")
-local KR = HOME .. "/.claude/skills/kitchn-rex/bin/kr"
+-- The kitchn binary: KITCHN_BIN, else where cargo install puts it.
+local KITCHN = os.getenv("KITCHN_BIN") or (HOME .. "/.cargo/bin/kitchn")
 local LOG = HOME .. "/.kitchn-rex/palette.log"
 -- The server's PATH can find an older codex first (Volta); put the user's tools
 -- in front and keep the rest, which includes rex itself.
@@ -41,7 +42,7 @@ local function ensure_watch(ctx)
     local r = rex.exec({ "kill", "-0", pid }, { timeout = 2 })
     if r and r.ok then return end
   end
-  rex.exec.start({ KR, "watch", "--tab" }, { env = env({ KR_SESSION = ctx.session_id }), detach = true,
+  rex.exec.start({ KITCHN, "watch", "--tab" }, { env = env({ KR_SESSION = ctx.session_id }), detach = true,
     stdout = false, stderr = false })
 end
 
@@ -54,11 +55,10 @@ local function kitchn_action(spec)
   return rex.action(spec)
 end
 
--- Run kr in the background so a slow fetch can't hit the action's time limit,
--- and report the outcome as a notification.
--- Runs kr detached. Notifies at once (so the click has visible feedback), then
--- again with kr's one-line summary (KR_SAY) or the error when it finishes.
-local function kr_background(title, args, cwd, session, starting)
+-- Runs kitchn detached, so a slow fetch can't hit the action's time limit.
+-- Notifies at once (so the click has visible feedback), then again with
+-- kitchn's one-line summary (KR_SAY) or the error when it finishes.
+local function kitchn_background(title, args, cwd, session, starting)
   notify(title, starting or "starting…")
   local script = [[
     KR_SAY=$(mktemp); export KR_SAY
@@ -67,13 +67,13 @@ local function kr_background(title, args, cwd, session, starting)
     if [ $code = 0 ]; then
       t="$KR_TITLE"; msg=$(cat "$KR_SAY"); [ -n "$msg" ] || msg="done"
     else
-      t="$KR_TITLE failed"; msg=$(printf '%s\n' "$out" | grep '^kr: ' | tail -n 1 | cut -c5-)
+      t="$KR_TITLE failed"; msg=$(printf '%s\n' "$out" | grep '^kitchn: ' | tail -n 1 | cut -c9-)
       [ -n "$msg" ] || msg=$(printf '%s\n' "$out" | tail -n 1)
     fi
     rm -f "$KR_SAY"
     osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$t" "$msg"
   ]]
-  local argv = { "/bin/bash", "-c", script, "kr", KR }
+  local argv = { "/bin/bash", "-c", script, "kitchn", KITCHN }
   for _, a in ipairs(args) do argv[#argv + 1] = a end
   local h, err = rex.exec.start(argv, {
     cwd = cwd, detach = true, stdout = false, stderr = false,
@@ -231,16 +231,17 @@ local function choose(ctx, kind)
   end
 end
 
--- "kr next": every open issue with what can be done about it now.
+-- "kitchn next": every open issue with what can be done about it now.
 local NEXT_ICON = { ready = "document", stack = "branch", overlap = "link", blocked = "clock",
   cooking = "terminal", cooked = "package", pr = "globe", tracking = "folder" }
 -- Right-hand label: empty for a plain ready issue, so only exceptions stand out.
 local NEXT_WORD = { ready = "", stack = "stacks", overlap = "shared", blocked = "blocked",
   cooking = "cooking", cooked = "cooked", pr = "PR", tracking = "plan" }
 
--- kr next takes a few seconds and the palette has no loading state, so kr
--- saves each result and the palette shows the saved list at once, refreshing
--- it in the background. kr cook checks again before it starts anything.
+-- kitchn next takes a few seconds and the palette has no loading state, so
+-- kitchn saves each result and the palette shows the saved list at once,
+-- refreshing it in the background. kitchn cook checks again before it starts
+-- anything.
 local function next_cache(root)
   return HOME .. "/.kitchn-rex/next/" .. root:gsub("/", "_") .. ".json"
 end
@@ -249,7 +250,7 @@ local refreshing = {}
 local function next_refresh(root)
   if root and (refreshing[root] or 0) < os.time() - 10 then
     refreshing[root] = os.time()
-    rex.exec.start({ KR, "next", "-C", root, "--json" }, { cwd = root, detach = true, stdout = false, stderr = false, env = env() })
+    rex.exec.start({ KITCHN, "next", "-C", root, "--json" }, { cwd = root, detach = true, stdout = false, stderr = false, env = env() })
   end
 end
 
@@ -262,13 +263,13 @@ local function next_list(root)
       return saved.items or {}, os.time() - saved.at
     end
   end
-  local out, err = run({ KR, "next", "-C", root, "--json" }, root)
+  local out, err = run({ KITCHN, "next", "-C", root, "--json" }, root)
   if not out then notify("kitchn: could not list issues", err) return nil end
   return rex.json.decode(out) or {}, 0
 end
 
--- Mark an issue in the saved list at once, before kr has started, so the next
--- look at the list is right; kr refreshes it properly afterwards.
+-- Mark an issue in the saved list at once, before kitchn has started, so the
+-- next look at the list is right; kitchn refreshes it properly afterwards.
 local function next_mark(root, number, state, why)
   local path = next_cache(root)
   local f = io.open(path, "r"); if not f then return end
@@ -296,7 +297,7 @@ local function ago(sec)
 end
 
 local function focus_task(id)
-  local out = run({ KR, "status", "--json" })
+  local out = run({ KITCHN, "status", "--json" })
   for _, t in ipairs(out and rex.json.decode(out) or {}) do
     if t.id == id and t.block then
       local _, ferr = run({ "rex", "focus", "-s", t.block, t.block })
@@ -308,7 +309,7 @@ local function focus_task(id)
 end
 
 -- Issue list for one repository, optionally only one plan's sub-issues.
--- The suggested issue comes first (★), then plans, then the rest in kr next's
+-- The suggested issue comes first (★), then plans, then the rest in kitchn next's
 -- order: ready, stackable, shared files, blocked, cooking, cooked, PR.
 local function next_items(list, parent)
   local n, per, best = { ready = 0, stack = 0 }, {}, nil
@@ -364,7 +365,7 @@ kitchn_action{
   title = "kitchn: Cook issue…",
   description = "What to cook next: a suggested issue, plans, then ready, stackable and shared-files issues.",
   category = "kitchn",
-  keywords = "next issue what to do ready worker claude codex kr next",
+  keywords = "next issue what to do ready worker claude codex kitchn next",
   run = function(ctx)
     local root, list, parent, jump, age = nil, nil, nil, nil, 0
     -- Warm the lists while the repository is being picked.
@@ -401,7 +402,7 @@ kitchn_action{
           if not agent then return end
           if agent ~= BACK then
             next_mark(root, n, "cooking", agent .. " cooking (starting)")
-            kr_background("kitchn: cook #" .. n, { "cook", "-C", root, "--agent", agent, n }, root, ctx.session_id,
+            kitchn_background("kitchn: cook #" .. n, { "cook", "-C", root, "--agent", agent, n }, root, ctx.session_id,
               "Setting up a worktree and a " .. agent .. " tab…")
             return
           end
@@ -424,11 +425,11 @@ kitchn_action{
           if not act then return end
           if act == "focus" then focus_task(t.task) return end
           if act == "inspect" then
-            kr_background("kitchn: inspect", { "inspect", t.task }, root, ctx.session_id, "Opening an inspection pane for " .. t.task .. "…")
+            kitchn_background("kitchn: inspect", { "inspect", t.task }, root, ctx.session_id, "Opening an inspection pane for " .. t.task .. "…")
             return
           end
           if act == "fix" then
-            kr_background("kitchn: fix", { "fix", t.task }, root, ctx.session_id, "Starting a fresh agent on #" .. n .. "'s branch…")
+            kitchn_background("kitchn: fix", { "fix", t.task }, root, ctx.session_id, "Starting a fresh agent on #" .. n .. "'s branch…")
             return
           end
         elseif t.state == "pr" then
@@ -437,7 +438,7 @@ kitchn_action{
             { id = "review", title = "Review PR #" .. tostring(pr) .. " with Codex", icon = "code" } }) }
           if not act then return end
           if act == "review" then
-            kr_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--agent", "codex", pr }, root, ctx.session_id,
+            kitchn_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--agent", "codex", pr }, root, ctx.session_id,
               "Checking out the PR head for codex…")
             return
           end
@@ -454,7 +455,7 @@ kitchn_action{
   keywords = "expedite pull request codex claude",
   run = function(ctx)
     local root, pr, agent = choose(ctx, "pr"); if not root then return end
-    kr_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--agent", agent, pr }, root, ctx.session_id,
+    kitchn_background("kitchn: review #" .. pr, { "expedite", "-C", root, "--agent", agent, pr }, root, ctx.session_id,
       "Checking out the PR head for " .. agent .. "…")
   end,
 }
@@ -464,7 +465,7 @@ kitchn_action{
   title = "kitchn: Plan…",
   description = "Describe what to build; Claude and Codex research it, a gardener plans it, issues only after you approve.",
   category = "kitchn",
-  keywords = "kr plan research gardener build design context",
+  keywords = "kitchn plan research gardener build design context",
   run = function(ctx)
     -- Context first: what to build, why, links, constraints. One line field,
     -- so "Add more context" appends further paragraphs before starting.
@@ -487,7 +488,7 @@ kitchn_action{
         local args = { "plan", "-C", root }
         if how == "skip" then args[#args + 1] = "--research"; args[#args + 1] = "none" end
         args[#args + 1] = context
-        kr_background("kitchn: plan", args, root, ctx.session_id, "Opening the plan tab…")
+        kitchn_background("kitchn: plan", args, root, ctx.session_id, "Opening the plan tab…")
         return
       end
     end
@@ -509,10 +510,10 @@ kitchn_action{
     }) }
     if not how or how == BACK then return end
     if how == "draft" then
-      kr_background("kitchn: issue draft", { "issue", "draft", "-C", root, title }, root, ctx.session_id, "Opening a Claude tab to draft it…")
+      kitchn_background("kitchn: issue draft", { "issue", "draft", "-C", root, title }, root, ctx.session_id, "Opening a Claude tab to draft it…")
       return
     end
-    local out, err = run({ KR, "issue", "new", "-C", root, "--title", title }, root)
+    local out, err = run({ KITCHN, "issue", "new", "-C", root, "--title", title }, root)
     if not out then notify("kitchn: issue not created", err) return end
     local number, url = out:match("^(%d+)\t(%S+)")
     notify("kitchn: issue #" .. tostring(number) .. " created", url or out)
@@ -522,7 +523,7 @@ kitchn_action{
       { id = "no", title = "Not now" },
     } }
     if next == "claude" or next == "codex" then
-      kr_background("kitchn: cook #" .. number, { "cook", "-C", root, "--agent", next, number }, root, ctx.session_id,
+      kitchn_background("kitchn: cook #" .. number, { "cook", "-C", root, "--agent", next, number }, root, ctx.session_id,
         "Setting up a worktree and a " .. next .. " tab…")
     end
   end,
@@ -547,9 +548,9 @@ kitchn_action{
   title = "kitchn: Plan → issues…",
   description = "Pick a finished plan, choose its issues, and create them with a tracking issue.",
   category = "kitchn",
-  keywords = "kr plan issues create approve gardener tracking",
+  keywords = "kitchn plan issues create approve gardener tracking",
   run = function(ctx)
-    local out, err = run({ KR, "status", "--json" })
+    local out, err = run({ KITCHN, "status", "--json" })
     if not out then notify("kitchn: status failed", err) return end
     local plans = {}
     for _, t in ipairs(rex.json.decode(out) or {}) do
@@ -562,14 +563,14 @@ kitchn_action{
     while true do
       local id = pick{ title = "Which plan?", items = plans }
       if not id then return end
-      local list, why = run({ KR, "plan", "issues", id, "--list" })
+      local list, why = run({ KITCHN, "plan", "issues", id, "--list" })
       if not list then
         -- No issues.json yet (older plans, or the gardener has not written it).
         local go = pick{ title = "This plan has no issue list yet", items = with_back({
           { id = "extract", title = "Extract the issues from plan.md", subtitle = "Claude writes the list in a pane of the plan tab (1–3 min); you get a notification", icon = "star" },
         }) }
         if go == "extract" then
-          kr_background("kitchn: issues from plan", { "plan", "issues", id, "--extract" }, nil, ctx.session_id, "Opening a pane in the plan tab…")
+          kitchn_background("kitchn: issues from plan", { "plan", "issues", id, "--extract" }, nil, ctx.session_id, "Opening a pane in the plan tab…")
           return
         end
         if go ~= BACK then return end
@@ -584,7 +585,7 @@ kitchn_action{
             { id = "yes", title = "Create " .. #keys .. " issues + tracking issue", subtitle = "as sub-issues of the tracking issue, with blocked-by links; the plan tab will not create them again", icon = "plus" },
           }) }
           if ok == "yes" then
-            kr_background("kitchn: create issues", { "plan", "issues", id, "--create", "--only", table.concat(keys, ",") }, nil, ctx.session_id,
+            kitchn_background("kitchn: create issues", { "plan", "issues", id, "--create", "--only", table.concat(keys, ",") }, nil, ctx.session_id,
               "Creating " .. #keys .. " issues and the tracking issue on GitHub…")
             return
           end
@@ -606,7 +607,7 @@ kitchn_action{
       items = { { id = "yes", title = "Remove it", subtitle = "running cooks keep theirs; no code or worktree is removed", icon = "package" },
                 { id = "no", title = "Cancel", icon = "gear" } } }
     if ok ~= "yes" then return end
-    kr_background("kitchn: clean", { "clean", "--confirm" }, HOME, ctx.session_id, "Removing build output…")
+    kitchn_background("kitchn: clean", { "clean", "--confirm" }, HOME, ctx.session_id, "Removing build output…")
   end,
 }
 
@@ -616,7 +617,7 @@ kitchn_action{
   category = "kitchn",
   keywords = "status cook expediter dishwash",
   run = function(ctx)
-    local out, err = run({ KR, "status", "--json" })
+    local out, err = run({ KITCHN, "status", "--json" })
     if not out then notify("kitchn", err) return end
     local tasks = rex.json.decode(out)
     if #tasks == 0 then notify("kitchn", "no open tasks") return end
@@ -651,13 +652,13 @@ kitchn_action{
           "less", "-R", t.output })
         return
       elseif act == "inspect" then
-        kr_background("kitchn: inspect", { "inspect", t.id }, t.root or HOME, ctx.session_id, "Opening an inspection pane for " .. t.id .. "…")
+        kitchn_background("kitchn: inspect", { "inspect", t.id }, t.root or HOME, ctx.session_id, "Opening an inspection pane for " .. t.id .. "…")
         return
       elseif act == "fix" then
-        kr_background("kitchn: fix", { "fix", t.id }, t.root or HOME, ctx.session_id, "Starting a fresh agent on " .. t.id .. "'s branch…")
+        kitchn_background("kitchn: fix", { "fix", t.id }, t.root or HOME, ctx.session_id, "Starting a fresh agent on " .. t.id .. "'s branch…")
         return
       elseif act == "release" then
-        kr_background("kitchn: release", { "dishwash", "--confirm", t.id }, HOME, ctx.session_id, "Releasing " .. t.id .. "…")
+        kitchn_background("kitchn: release", { "dishwash", "--confirm", t.id }, HOME, ctx.session_id, "Releasing " .. t.id .. "…")
         return
       end
     end

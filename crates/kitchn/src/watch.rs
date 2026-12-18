@@ -91,7 +91,9 @@ pub fn run(tab: bool) -> Result<()> {
     let script = install_script(&home)?;
     fs::write(pidfile(&home), std::process::id().to_string()).context("writing watch.pid")?;
     // exec: the watcher keeps this process id, so watch.pid stays right.
+    // KITCHN_BIN: the script calls this binary, not whatever is on PATH.
     let err = Command::new(RexCli::from_env().bin())
+        .env("KITCHN_BIN", kitchn_exe())
         .arg("do")
         .arg(&script)
         .arg("--all")

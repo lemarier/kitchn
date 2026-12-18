@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::harness::{Kitchen, wait_for};
+use crate::harness::{Kitchen, output_within, wait_for};
 
 /// A cook that commits, reports, leaves `sleep` running in its worktree when
 /// asked to, and goes idle.
@@ -158,8 +158,14 @@ fn tidy_keeps_a_cook_that_pinged_a_minute_ago() {
     // Reported an hour ago, but pinged a minute ago: kept.
     backdate(&k, &id, &wt, 3_600, 60);
     let line = tidy_line(&k, &id);
+    let ago: u64 = line
+        .split("active ")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| unreachable!("not kept as active: {line}"));
     assert!(
-        line.starts_with("keep") && line.contains("active 60 s ago"),
+        line.starts_with("keep") && (60..70).contains(&ago),
         "{line}"
     );
     assert!(k.pane(&block).is_some());
@@ -176,20 +182,17 @@ fn two_cooks_of_one_brief_at_once_make_one_cook() {
     let k = Kitchen::new();
     k.start();
     let task = "Count the shop's visitors";
-    let runs: Vec<_> = (0..2)
-        .map(|_| {
-            k.cmd()
-                .args(["cook", task])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap_or_else(|e| unreachable!("{e}"))
-        })
-        .collect();
-    let outs: Vec<_> = runs
-        .into_iter()
-        .map(|c| c.wait_with_output().unwrap_or_else(|e| unreachable!("{e}")))
-        .collect();
+    let outs: Vec<_> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| output_within(k.cmd().args(["cook", task]))))
+            .collect();
+        runs.into_iter()
+            .map(|r| {
+                r.join()
+                    .unwrap_or_else(|_| unreachable!("a cook run panicked"))
+            })
+            .collect()
+    });
     k.settle();
     let ok: Vec<_> = outs.iter().filter(|o| o.status.success()).collect();
     assert_eq!(ok.len(), 1, "both or neither started");

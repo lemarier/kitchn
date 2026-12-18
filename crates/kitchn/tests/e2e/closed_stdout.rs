@@ -1,5 +1,5 @@
 //! `kitchn status --json | head -c1` in a kitchen with a cook: kitchn ends
-//! quietly when its reader goes away.
+//! quietly when its reader goes away, before or while it writes.
 
 use crate::harness::Kitchen;
 
@@ -23,4 +23,23 @@ fn status_into_head_exits_quietly() {
         assert!(matches!(code.trim(), "0" | "141"), "kitchn exited {code}");
         assert_eq!(std::fs::read_to_string(&err).unwrap_or_default(), "");
     }
+}
+
+#[test]
+fn status_into_a_pipe_already_closed_ends_with_sigpipe_and_no_message() {
+    let k = Kitchen::new();
+    k.start();
+    k.cook("Show the shop's opening hours");
+    // The reader is gone before kitchn writes: every run meets the broken
+    // pipe, so this fails if kitchn stops handling it.
+    let (reader, writer) = std::io::pipe().unwrap_or_else(|e| unreachable!("{e}"));
+    drop(reader);
+    let out = k
+        .cmd()
+        .args(["status", "--json"])
+        .stdout(writer)
+        .output()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(141));
 }

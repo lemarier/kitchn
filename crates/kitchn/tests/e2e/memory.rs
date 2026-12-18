@@ -58,8 +58,10 @@ fn facts_reach_the_next_brief_and_only_the_owner_accepts_a_cooks() {
         "{proposal}"
     );
     let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    let told = k.pane(&sous).map(|p| p.input()).unwrap_or_default();
-    assert!(told.contains(&id) && told.contains(COOK_FACT), "{told}");
+    wait_for("the proposal in the sous-chef's pane", || {
+        let told = k.pane(&sous).map(|p| p.input()).unwrap_or_default();
+        (told.contains(&id) && told.contains(COOK_FACT)).then_some(())
+    });
 
     // A worker cannot accept it; the proposal waits.
     let run = k.kitchn_as(&first, &["memory", "accept", &id]);

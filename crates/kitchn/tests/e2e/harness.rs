@@ -229,13 +229,7 @@ impl Kitchen {
     fn base_env(&self) -> Vec<(String, String)> {
         let root = self.root();
         let fakes = self.fakes();
-        let git = which("git");
-        let git_dir = git.parent().unwrap_or_else(|| Path::new("/usr/bin"));
-        let path = format!(
-            "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
-            fakes.display(),
-            git_dir.display()
-        );
+        let path = path_with(&which("git"), &[&fakes]);
         let at = |p: PathBuf| p.display().to_string();
         vec![
             ("PATH".into(), path),
@@ -266,41 +260,26 @@ impl Kitchen {
 
     /// Runs `kitchn args` as the owner.
     pub fn kitchn(&self, args: &[&str]) -> Run {
-        Run::from(
-            &self
-                .cmd()
-                .args(args)
-                .output()
-                .unwrap_or_else(|e| unreachable!("{e}")),
-        )
+        Run::from(&output_within(self.cmd().args(args)))
     }
 
     /// Runs `script` with bash, in the kitchen's environment, from the main
     /// checkout.
     pub fn shell(&self, script: &str) -> Run {
-        Run::from(
-            &Command::new("bash")
+        Run::from(&output_within(
+            Command::new("bash")
                 .args(["-c", script])
                 .env_clear()
                 .envs(self.base_env())
                 .env("KR_HOME", self.kr_home())
                 .current_dir(&self.repo)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap_or_else(|e| unreachable!("{e}")),
-        )
+                .stdin(Stdio::null()),
+        ))
     }
 
     /// Runs `kitchn args` as the worker `task` would from its tab.
     pub fn kitchn_as(&self, task: &str, args: &[&str]) -> Run {
-        Run::from(
-            &self
-                .cmd()
-                .env("KR_TASK", task)
-                .args(args)
-                .output()
-                .unwrap_or_else(|e| unreachable!("{e}")),
-        )
+        Run::from(&output_within(self.cmd().env("KR_TASK", task).args(args)))
     }
 
     /// What the fake agents do: rules matched against their briefs.
@@ -321,10 +300,9 @@ impl Kitchen {
     /// Closes a pane as its owner would in Rex: through the fake, so its
     /// process stops and kitchn finds it gone.
     pub fn close_pane(&self, block: &str) {
-        let out = Command::new(self.fakes().join("rex"))
-            .args(["block", "close", "-s", block, block])
-            .output()
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let out = output_within(
+            Command::new(self.fakes().join("rex")).args(["block", "close", "-s", block, block]),
+        );
         assert!(out.status.success(), "closing {block}");
     }
 
@@ -453,13 +431,7 @@ impl Kitchen {
 
     /// `git args` in `dir`, with the kitchen's settings.
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.root().join("gitconfig"))
-            .output()
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let out = output_within(git_command(&self.root(), dir).args(args));
         assert!(
             out.status.success(),
             "git {args:?} in {}: {}",
@@ -522,11 +494,19 @@ impl Kitchen {
 
 impl Drop for Kitchen {
     fn drop(&mut self) {
-        // Panes opened from now on fail, so a background kitchn still
-        // running opens nothing; then every pane's process group stops.
+        // Under the fake Rex's lock, which every open holds from its refusal
+        // check to saving its pane: from then on opens are refused (a kitchn
+        // still running in the background opens nothing), and every pane
+        // opened so far is in the state read. Then each pane's process
+        // group stops.
         let fakes = self.fakes();
+        let lock = fs::File::create(fakes.join("state.lock"));
+        if let Ok(l) = &lock {
+            let _ = l.lock();
+        }
         let _ = fs::write(fakes.join("refuse"), "new\nwindow new\nsplit\n");
         let state = self.rex_state();
+        drop(lock);
         for b in state["blocks"].as_array().into_iter().flatten() {
             if let Some(pid) = b["pid"].as_i64().filter(|p| *p > 0) {
                 let _ = Command::new("kill")
@@ -535,6 +515,74 @@ impl Drop for Kitchen {
                     .status();
             }
         }
+    }
+}
+
+/// `git` in `dir` with nothing from this process's environment (such as a
+/// `GIT_DIR` or `GIT_INDEX_FILE` that would point it elsewhere): the
+/// kitchen's `HOME` and git settings only.
+fn git_command(root: &Path, dir: &Path) -> Command {
+    let git = which("git");
+    let mut c = Command::new(&git);
+    c.env_clear()
+        .env("PATH", path_with(&git, &[]))
+        .env("HOME", root.join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    c
+}
+
+/// A `PATH` of `first`, then `git`'s folder and the system's.
+fn path_with(git: &Path, first: &[&Path]) -> String {
+    let git_dir = git.parent().unwrap_or_else(|| Path::new("/usr/bin"));
+    first
+        .iter()
+        .copied()
+        .chain([git_dir])
+        .map(|d| d.display().to_string())
+        .chain(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(String::from))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Runs `cmd` to its end, failing the test past [`PATIENCE`] (the command
+/// is killed first): a stuck command must not hang the suite.
+#[track_caller]
+pub fn output_within(cmd: &mut Command) -> Output {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| unreachable!("starting {cmd:?}: {e}"));
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap_or_else(|e| unreachable!("{e}")) {
+            break status;
+        }
+        if start.elapsed() > PATIENCE {
+            let _ = child.kill();
+            let _ = child.wait();
+            unreachable!("{cmd:?} ran past {PATIENCE:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
     }
 }
 
@@ -568,13 +616,7 @@ fn make_repo(root: &Path, github: bool) -> PathBuf {
     let repo = root.join("src").join(PROJECT);
     fs::create_dir_all(&bare).unwrap_or_else(|e| unreachable!("{e}"));
     let git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
-            .output()
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let out = output_within(git_command(root, dir).args(args));
         assert!(
             out.status.success(),
             "git {args:?}: {}",

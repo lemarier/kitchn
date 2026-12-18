@@ -223,11 +223,7 @@ fn rex_init() -> PathBuf {
 /// Writes the palette script and, when `load`, kitchn's block in Rex's
 /// init.lua (backing up the old file). Returns what happened, for the user.
 fn install_palette(home: &Home, load: bool) -> Result<String> {
-    let palette = home.root().join("rex").join("kitchn.lua");
-    if let Some(dir) = palette.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    fs::write(&palette, PALETTE_LUA).with_context(|| format!("writing {}", palette.display()))?;
+    let palette = write_palette(home, &crate::launch::kitchn_exe())?;
     let init_path = rex_init();
     let init = fs::read_to_string(&init_path).unwrap_or_default();
     let updated = with_palette_block(&init, &palette);
@@ -249,6 +245,17 @@ fn install_palette(home: &Home, load: bool) -> Result<String> {
         "added to {} (reload Rex's config to see it)",
         init_path.display()
     ))
+}
+
+/// Writes the palette script under `home`, set to call `exe`.
+fn write_palette(home: &Home, exe: &str) -> Result<PathBuf> {
+    let palette = home.root().join("rex").join("kitchn.lua");
+    if let Some(dir) = palette.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&palette, crate::launch::with_kitchn_self(PALETTE_LUA, exe))
+        .with_context(|| format!("writing {}", palette.display()))?;
+    Ok(palette)
 }
 
 /// Whether Rex's init.lua already loads this palette.
@@ -559,6 +566,30 @@ mod tests {
         let out = with_palette_block(init, Path::new("/k.lua"));
         assert!(out.contains("-- (replaced by kitchn setup) dofile("));
         assert!(out.ends_with("dofile(\"/k.lua\")\n-- <<< kitchn\n"));
+    }
+
+    #[test]
+    fn palette_calls_the_binary_that_wrote_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kitchn-rex"));
+        let exe = tmp.path().join(".local/bin/kitchn").display().to_string();
+        let path = write_palette(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
+        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(written.starts_with(&format!("local KITCHN_SELF = \"{exe}\"\n")));
+        assert!(written.ends_with(PALETTE_LUA));
+        assert!(!written.contains(".cargo/bin"));
+    }
+
+    #[test]
+    fn palette_is_rewritten_for_a_new_binary() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        write_palette(&home, "/old/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+        let path =
+            write_palette(&home, "/h/.local/bin/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(written.starts_with("local KITCHN_SELF = \"/h/.local/bin/kitchn\"\n"));
+        assert!(!written.contains("/old/kitchn"));
     }
 
     #[test]

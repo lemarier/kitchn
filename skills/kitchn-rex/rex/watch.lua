@@ -7,12 +7,15 @@
 -- (kitchn souschef tell), refresh kitchn next, watch the disk.
 
 local HOME = os.getenv("HOME")
--- The kitchn binary: KITCHN_BIN (kitchn watch sets it to itself), else where
--- cargo install puts it.
-local KITCHN = os.getenv("KITCHN_BIN") or (HOME .. "/.cargo/bin/kitchn")
--- Whether the binary is there; the first miss is logged, once.
+-- The kitchn binary: KITCHN_BIN (kitchn watch sets it to itself), else the
+-- one that wrote this file (KITCHN_SELF, on the first line), else kitchn on
+-- PATH.
+local KITCHN = os.getenv("KITCHN_BIN") or KITCHN_SELF or "kitchn"
+-- Whether the binary is there; the first miss is logged, once. A bare name
+-- is left to PATH.
 local missing_logged = false
 local function installed(path)
+  if not path:find("/", 1, true) then return true end
   local ok, f = pcall(function() return io.open(path, "r") end)
   if ok and f then f:close() return true end
   if not missing_logged then

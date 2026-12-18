@@ -32,6 +32,37 @@ pub fn kitchn_exe() -> String {
     std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string())
 }
 
+/// `script` with a first line setting `KITCHN_SELF` to `exe`. kitchn's Lua
+/// scripts call `KITCHN_BIN` when set, else `KITCHN_SELF`, else `kitchn` on
+/// `PATH`, so they run the binary that wrote them wherever it is installed.
+pub fn with_kitchn_self(script: &str, exe: &str) -> String {
+    format!("local KITCHN_SELF = {}\n{script}", lua_string(exe))
+}
+
+/// `s` as a double-quoted Lua string literal. Bytes outside printable ASCII
+/// become decimal escapes, so any path survives byte for byte.
+fn lua_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(char::from(b));
+            }
+            0x20..=0x7e => out.push(char::from(b)),
+            0..=0x1f | 0x7f..=0xff => {
+                out.push('\\');
+                for digit in [b / 100, b / 10 % 10, b % 10] {
+                    out.push(char::from(b'0' + digit));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Environment every worker tab gets.
 /// PATH for tabs: this one, after the project's gh wrapper when it has one.
 fn kr_path() -> String {
@@ -449,6 +480,31 @@ pub fn spawn_detached(program: &Path, args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lua_string_keeps_a_plain_path() {
+        assert_eq!(
+            lua_string("/Users/dana/.local/bin/kitchn"),
+            "\"/Users/dana/.local/bin/kitchn\""
+        );
+    }
+
+    #[test]
+    fn lua_string_escapes_quotes_backslashes_and_other_bytes() {
+        assert_eq!(lua_string(r#"/a "b"\c"#), r#""/a \"b\"\\c""#);
+        assert_eq!(lua_string("/tab\there\n"), r#""/tab\009here\010""#);
+        assert_eq!(lua_string("/é"), r#""/\195\169""#);
+        assert_eq!(lua_string(""), "\"\"");
+    }
+
+    #[test]
+    fn kitchn_self_line_comes_first_and_the_script_is_unchanged() {
+        let out = with_kitchn_self("local KITCHN = KITCHN_SELF\n", "/h/.local/bin/kitchn");
+        assert_eq!(
+            out,
+            "local KITCHN_SELF = \"/h/.local/bin/kitchn\"\nlocal KITCHN = KITCHN_SELF\n"
+        );
+    }
 
     fn record(wt: Option<PathBuf>) -> TaskMeta {
         TaskMeta {

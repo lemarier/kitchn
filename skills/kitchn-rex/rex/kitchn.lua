@@ -5,8 +5,9 @@
 -- nothing here pushes, posts or merges.
 
 local HOME = os.getenv("HOME")
--- The kitchn binary: KITCHN_BIN, else where cargo install puts it.
-local KITCHN = os.getenv("KITCHN_BIN") or (HOME .. "/.cargo/bin/kitchn")
+-- The kitchn binary: KITCHN_BIN, else the one that wrote this file (kitchn
+-- setup puts KITCHN_SELF on the first line), else kitchn on PATH.
+local KITCHN = os.getenv("KITCHN_BIN") or KITCHN_SELF or "kitchn"
 -- kitchn's home: KR_HOME, else ~/.kitchn-rex, as the kitchn binary reads it.
 -- Every file here and every kitchn call use this one.
 local KR_HOME = os.getenv("KR_HOME") or (HOME .. "/.kitchn-rex")

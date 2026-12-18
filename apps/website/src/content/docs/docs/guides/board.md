@@ -12,7 +12,7 @@ of the tab it takes (80% by default).
 one, by its checkout's folder name, such as `acme-web`. Quitting the board
 leaves the agents running.
 
-The top line names the project, the views with their counts (every task,
+The top line names the project, the views with their counts (open tasks,
 ready issues, open questions, pending memory), the sous-chefs, usage and
 free disk. Below it the view; then a status line with
 the last action's outcome; then the key bar, which lists the keys that work
@@ -42,7 +42,7 @@ The list has three groups, each with its count:
 | --- | --- |
 | Needs you | A sous-chef's question to you, a failed cook, a cook blocked on you, finished work waiting to be pushed or opened as a pull request. Each decision shows once: a task a question is about shows as that question. |
 | Working | Cooks cooking, being inspected or fixed, cooks asking their sous-chef, reviews. |
-| Settled | Sound work, pull requests in review, finished tasks, and any task marked done (`kitchn done`) or whose pane tidy closed, whatever its last inspection said. |
+| Settled | Sound work, pull requests in review, finished tasks, and any task marked done (`kitchn done`) or whose pane tidy closed, whatever its last inspection said. Tasks dishwash released leave the board and `kitchn status`. |
 
 The Tasks count in the header is the open tasks: settled ones are left
 out. `kitchn status` groups tasks by the same rule.

@@ -514,6 +514,7 @@ pub fn ensure_by(
     if !admit(&home, &sous, now, force, trigger)? {
         return Ok(Ensured::Capped);
     }
+    close_old_board(&rex, &mut meta)?;
     if !sous.journal().is_file() {
         fs::write(sous.journal(), format!("# Sous-chef journal: {slug}\n\n"))
             .context("starting the journal")?;
@@ -608,6 +609,16 @@ fn keep_open(
     }
     note_started(home, sous.name(), trigger, Ensured::BoardAdded);
     Ok(Ensured::BoardAdded)
+}
+
+/// Closes the board recorded with a sous-chef whose own pane is gone: when
+/// only its pane closed, the board is left alone in that tab, and the new
+/// tab brings its own.
+fn close_old_board(rex: &RexCli, meta: &mut SousMeta) -> Result<()> {
+    if let Some(board) = meta.board_block.take() {
+        rex.close_block(&board)?;
+    }
+    Ok(())
 }
 
 /// Records a start at `now`, or for keep-alive past the cap raises the
@@ -1173,6 +1184,36 @@ mod tests {
             "the answer forces one start"
         );
         assert!(!sous.capped(1_330));
+    }
+
+    #[test]
+    fn a_reopen_closes_the_board_left_alone_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  'block close'*) exit 0 ;;");
+        let mut meta = SousMeta {
+            block: BlockId::new("block:1").ok(),
+            board_block: BlockId::new("block:2").ok(),
+            ..SousMeta::default()
+        };
+        assert!(close_old_board(&rex, &mut meta).is_ok());
+        assert_eq!(meta.board_block, None);
+        assert_eq!(
+            crate::test_rex::calls(tmp.path()),
+            "block close -s block:2 block:2\n"
+        );
+        assert!(close_old_board(&rex, &mut meta).is_ok());
+        assert_eq!(
+            crate::test_rex::calls(tmp.path()).lines().count(),
+            1,
+            "no board recorded: no call"
+        );
+        let refused = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let down = crate::test_rex::script(refused.path(), "  *) exit 4 ;;");
+        let mut meta = SousMeta {
+            board_block: BlockId::new("block:2").ok(),
+            ..SousMeta::default()
+        };
+        assert!(close_old_board(&down, &mut meta).is_err());
     }
 
     #[test]

@@ -14,6 +14,7 @@ network would.
 import fcntl
 import json
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +51,29 @@ def fail(message):
     return 1
 
 
+# The fixtures' repository: a write anywhere else is refused.
+REPO = "acme/shop"
+
+
+def destination(argv):
+    """The owner/name a write goes to: -R/--repo, an api path's
+    repos/OWNER/NAME, or else the cwd's origin, as gh infers it."""
+    repo = value(argv, "-R", "--repo")
+    if repo is None and argv[:1] == ["api"]:
+        path = next((a for a in argv[1:] if not a.startswith("-")), "")
+        parts = path.lstrip("/").split("/")
+        if parts[:1] == ["repos"] and len(parts) >= 3:
+            return "/".join(parts[1:3])
+    if repo is None:
+        origin = subprocess.run(
+            ["git", "remote", "get-url", "origin"], capture_output=True, text=True
+        ).stdout.strip()
+        repo = origin.split(":", 1)[-1] if origin.startswith("git@") else origin
+    for prefix in ("https://", "http://", "github.com/"):
+        repo = repo.removeprefix(prefix)
+    return repo.removesuffix(".git")
+
+
 def view(items, argv, what):
     number = int(argv[2])
     item = next((i for i in items if i.get("number") == number), None)
@@ -72,7 +96,10 @@ def main():
     if (argv[1:2] and argv[1] in WRITES and argv[0] in ("issue", "pr")) or (
         argv[:1] == ["api"] and method != "GET"
     ):
-        append("gh-writes.jsonl", {"argv": argv})
+        repo = destination(argv)
+        if repo != REPO:
+            return fail(f"a write to {repo or 'no repository'}, not {REPO}")
+        append("gh-writes.jsonl", {"argv": argv, "repo": repo})
         if argv[:2] == ["issue", "create"]:
             number = 1000 + sum(1 for _ in open(os.path.join(HERE, "gh-writes.jsonl")))
             print(f"https://github.com/acme/shop/issues/{number}")

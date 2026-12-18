@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -120,20 +120,6 @@ pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-/// Waits for the clock to reach the next whole second. kitchn's feed keeps
-/// whole seconds and `kitchn done` counts what shares its mark's second, so
-/// a scenario that marks a cook done just after its last activity waits
-/// first, as an owner would.
-pub fn next_second() {
-    let secs = || {
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    };
-    let start = secs();
-    wait_for("the next second", || (secs() > start).then_some(()));
 }
 
 /// The first `program` on this process's `PATH`.
@@ -561,42 +547,76 @@ fn path_with(git: &Path, first: &[&Path]) -> String {
         .join(":")
 }
 
-/// Runs `cmd` to its end, failing the test past [`PATIENCE`] (the command
-/// is killed first): a stuck command must not hang the suite.
+/// Runs `cmd` to its end, its output captured, within [`PATIENCE`]: see
+/// [`run_within`].
 #[track_caller]
 pub fn output_within(cmd: &mut Command) -> Output {
+    run_within(cmd, None)
+}
+
+/// Runs `cmd` in a process group of its own, with `stdout` (`None`:
+/// captured), and fails the test unless it ends and its pipes close within
+/// [`PATIENCE`]: past it, the group is killed and its pipes are no longer
+/// read, so a stuck command or a child holding a pipe never hangs the suite.
+#[track_caller]
+pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>) -> Output {
+    use std::os::unix::process::CommandExt;
+    let start = Instant::now();
     let mut child = cmd
-        .stdout(Stdio::piped())
+        .stdout(stdout.unwrap_or_else(Stdio::piped))
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .unwrap_or_else(|e| unreachable!("starting {cmd:?}: {e}"));
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+    let group = format!("-{}", child.id());
+    let kill_group = || {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .stderr(Stdio::null())
+            .status();
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pipes: [Option<Box<dyn std::io::Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as _),
+        child.stderr.take().map(|p| Box::new(p) as _),
+    ];
+    for (n, pipe) in pipes.into_iter().enumerate() {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut p) = pipe {
                 let _ = p.read_to_end(&mut buf);
             }
-            buf
-        })
-    };
-    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
-    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
-    let start = Instant::now();
+            let _ = tx.send((n, buf));
+        });
+    }
     let status = loop {
         if let Some(status) = child.try_wait().unwrap_or_else(|e| unreachable!("{e}")) {
             break status;
         }
         if start.elapsed() > PATIENCE {
-            let _ = child.kill();
+            kill_group();
             let _ = child.wait();
             unreachable!("{cmd:?} ran past {PATIENCE:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    let mut out = [Vec::new(), Vec::new()];
+    for _ in 0..2 {
+        let left = PATIENCE.saturating_sub(start.elapsed());
+        let Ok((n, buf)) = rx.recv_timeout(left) else {
+            kill_group();
+            unreachable!("{cmd:?} ended, but something it started kept its output open");
+        };
+        if let Some(slot) = out.get_mut(n) {
+            *slot = buf;
+        }
+    }
+    let [stdout, stderr] = out;
     Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout,
+        stderr,
     }
 }
 

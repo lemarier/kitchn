@@ -77,6 +77,7 @@ fn issues_come_from_and_go_to_the_code_host() {
         .ok("kitchn issue new");
     let writes = k.gh_writes();
     assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0]["repo"], "acme/shop", "{writes:?}");
     let argv = writes[0]["argv"].to_string();
     assert!(
         argv.contains("--title=Show totals in euros") && argv.contains("--body=Euros everywhere."),
@@ -88,4 +89,22 @@ fn issues_come_from_and_go_to_the_code_host() {
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn the_fake_gh_refuses_a_write_to_another_repository() {
+    // Guards the scenario above: a write to the wrong repository fails
+    // there instead of passing unseen.
+    let k = Kitchen::on_github();
+    let out = k.shell("gh issue create --repo acme/other --title t --body b");
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("a write to acme/other, not acme/shop"),
+        "{}",
+        out.stderr
+    );
+    assert!(k.gh_writes().is_empty());
+    k.shell("gh issue create -R github.com/acme/shop --title t --body b")
+        .ok("a write to the fixture's repository");
+    assert_eq!(k.gh_writes().len(), 1);
 }

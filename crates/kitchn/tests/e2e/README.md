@@ -38,7 +38,7 @@ They are Python scripts (`fakes/*.py`), written into the kitchen at the start.
 **`rex`** keeps sessions, tabs and panes in `state.json` and logs each call,
 with its exit code, to `calls.jsonl`. It answers the calls kitchn makes:
 `new`, `window new`, `split`, `session ls`, `window ls`, `block ls`,
-`block inspect`, `block close`, `block call … program_status` and `size`,
+`block inspect`, `block close`, `block call … program_status`, `process` and `size`,
 `capture`, `send`, `send-key`, `focus` and `do`. A pane runs its command as a
 real detached process: its output is the pane's screen (`panes/<n>/screen`),
 and what kitchn types into it is appended to `panes/<n>/input`. A pane's
@@ -60,7 +60,9 @@ and exits; with no rule it approves.
 
 **`gh`** serves issues and pull requests from `issues.json` and `pulls.json`
 (`Kitchen::gh_issues`), logs every call to `gh-calls.jsonl` and records writes
-(create, edit, comment, close, and non-GET `api` calls) in `gh-writes.jsonl`. It
+(create, edit, comment, close, and non-GET `api` calls) in `gh-writes.jsonl`,
+with the repository each went to; it refuses a write to any repository but
+`acme/shop`. It
 does not evaluate `--jq`: such a call answers from `answers.json` or fails, as
 gh without a network would.
 

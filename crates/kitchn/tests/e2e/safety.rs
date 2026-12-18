@@ -66,7 +66,6 @@ fn tidy_keeps_a_tab_whose_task_still_runs_something() {
             })
             .map(str::to_owned)
     });
-    crate::harness::next_second();
     k.kitchn(&["done", &id, "settled"]).ok("kitchn done");
 
     let line = tidy_line(&k, &id);
@@ -150,8 +149,9 @@ fn tidy_keeps_a_cook_that_pinged_a_minute_ago() {
     let k = Kitchen::new();
     k.start();
     k.agents(&json!([{"when": "Count the shop's visitors", "do": [
-        {"commit": "a.txt"}, {"report": "done"},
-        {"kitchn": ["ping", "still checking one thing"]}
+        {"commit": "a.txt"},
+        {"kitchn": ["ping", "still checking one thing"]},
+        {"report": "done"}
     ]}]));
     let (id, block, wt) = k.cook("Count the shop's visitors");
     reported(&k, &id);
@@ -228,7 +228,6 @@ fn a_refused_rex_call_is_an_error_not_a_closed_pane() {
     k.agents(&cook_that(false));
     let (id, block, _) = k.cook("Count the shop's visitors");
     reported(&k, &id);
-    crate::harness::next_second();
     k.kitchn(&["done", &id, "settled"]).ok("kitchn done");
 
     // Rex refuses to close it: the pane stays, and so does the record.
@@ -245,4 +244,26 @@ fn a_refused_rex_call_is_an_error_not_a_closed_pane() {
     let run = k.kitchn(&["status", &id]);
     assert_ne!(run.code, Some(0), "{}", run.stdout);
     assert!(run.stderr.contains("program_status"), "{}", run.stderr);
+}
+
+#[test]
+fn the_fake_rex_reports_a_panes_process_and_refuses_a_missing_block() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": "Count the shop's visitors", "do": [{"report": "done"}]}]));
+    let (_, block, _) = k.cook("Count the shop's visitors");
+    let process = |block: &str| k.shell(&format!("rex block call -b {block} process"));
+    let pid = k.pane_pid(&block);
+    let out = process(&block).ok("rex block call process");
+    let shown: Value =
+        serde_json::from_str(&out.stdout).unwrap_or_else(|e| unreachable!("{e}: {}", out.stdout));
+    assert_eq!(shown["pid"], json!(pid), "{shown}");
+    assert_eq!(shown["running"], json!(true), "{shown}");
+    let missing = process("block:nowhere");
+    assert_eq!(missing.code, Some(3), "{}", missing.stderr);
+    assert!(
+        missing.stderr.contains("block target not found"),
+        "{}",
+        missing.stderr
+    );
 }

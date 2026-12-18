@@ -117,6 +117,23 @@ def block(state, target):
     raise Exit(3, err=f"block target not found: {target}")
 
 
+def alive(pid):
+    """Whether the pane's process runs (a reaped or zombie one does not)."""
+    if not pid:
+        return False
+    try:
+        if os.waitpid(pid, os.WNOHANG) != (0, 0):
+            return False
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return not state.stdout.strip().startswith("Z")
+
+
 def pane_env():
     with open(os.path.join(HERE, "pane-env.json")) as f:
         return json.load(f)
@@ -289,6 +306,8 @@ def run(state, argv):
         b = block(state, target)
         if args[:1] == ["program_status"]:
             return {"records": records(b)}
+        if args[:1] == ["process"]:
+            return {"pid": b["pid"], "running": alive(b["pid"])}
         if args[:1] == ["size"]:
             rows = b.get("rows", 40)
             return {"rows": rows, "cols": 120, "desired": [{"rows": rows}]}

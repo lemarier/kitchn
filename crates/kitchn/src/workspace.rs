@@ -51,20 +51,37 @@ pub fn holding(home: &Home, root: &Path) -> Option<String> {
     (meta.repo.starts_with(PREFIX) && meta.root == parent).then(|| name.to_owned())
 }
 
-/// The main checkout of a linked worktree (its `.git` is a file naming a
-/// gitdir under the main checkout's common git dir); `root` itself
-/// otherwise. Read from the files, so it costs no git process.
+/// The main checkout of a linked worktree: the parent of its common git
+/// dir, when that is the `.git` folder of a repository that is not bare.
+/// `root` itself otherwise: a main checkout, a submodule (its common git
+/// dir is under its parent's `.git/modules`), a worktree of a bare
+/// repository, or a folder git does not know.
 #[must_use]
 pub fn main_checkout(root: &Path) -> PathBuf {
     let linked = || -> Option<PathBuf> {
-        let text = fs::read_to_string(root.join(".git")).ok()?;
-        let gitdir = root.join(text.strip_prefix("gitdir:")?.trim());
-        let common = match fs::read_to_string(gitdir.join("commondir")) {
-            Ok(c) => gitdir.join(c.trim()),
-            Err(_) => gitdir.parent()?.parent()?.to_path_buf(),
-        };
-        let common = fs::canonicalize(common).ok()?;
-        (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+        let common = crate::repo::probe(
+            "git",
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            Some(root),
+        )?;
+        let common = PathBuf::from(common.trim());
+        if common.file_name()? != ".git" || !common.is_dir() {
+            return None;
+        }
+        let git_dir = format!("--git-dir={}", common.display());
+        let bare = crate::repo::probe(
+            "git",
+            &[&git_dir, "rev-parse", "--is-bare-repository"],
+            None,
+        )?;
+        if bare.trim() != "false" {
+            return None;
+        }
+        let main = common.parent()?.to_path_buf();
+        // A main checkout keeps the path it was given.
+        let same =
+            fs::canonicalize(root).is_ok_and(|r| fs::canonicalize(&main).is_ok_and(|m| m == r));
+        (!same).then_some(main)
     };
     linked().unwrap_or_else(|| root.to_path_buf())
 }
@@ -138,24 +155,88 @@ fn names(members: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
+    /// Runs git in `dir`, failing the test when it fails.
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "git {args:?} in {}", dir.display());
+    }
+
+    /// A repository with one commit at `dir`.
+    fn repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap_or_else(|e| unreachable!("{e}"));
+        git(dir, &["init", "-q"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    }
+
     #[test]
-    fn a_folder_that_is_no_linked_worktree_is_its_own_main_checkout() {
+    fn a_linked_worktree_resolves_to_its_main_checkout() {
         let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let plain = t.path().join("plain");
-        fs::create_dir_all(plain.join(".git")).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(main_checkout(&plain), plain, "a main checkout");
-        let none = t.path().join("none");
-        assert_eq!(main_checkout(&none), none, "not a checkout");
-        let odd = t.path().join("odd");
-        fs::create_dir_all(&odd).unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(odd.join(".git"), "fatal: not a git repository\n")
+        let base = t
+            .path()
+            .canonicalize()
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(main_checkout(&odd), odd, "a .git file naming no gitdir");
-        let gone = t.path().join("gone");
-        fs::create_dir_all(&gone).unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(gone.join(".git"), "gitdir: /nowhere/.git/worktrees/x\n")
+        let main = base.join("shop");
+        repo(&main);
+        let wt = base.join("wt");
+        let path = wt.display().to_string();
+        git(&main, &["worktree", "add", "-q", "-b", "fix", &path]);
+        assert_eq!(main_checkout(&wt), main);
+        assert_eq!(main_checkout(&main), main, "a main checkout is itself");
+    }
+
+    #[test]
+    fn a_submodule_resolves_to_itself_not_its_parent() {
+        let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let base = t
+            .path()
+            .canonicalize()
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(main_checkout(&gone), gone, "a gitdir that is gone");
+        let lib = base.join("lib");
+        repo(&lib);
+        let parent = base.join("parent");
+        repo(&parent);
+        let url = lib.display().to_string();
+        git(&parent, &["submodule", "add", "-q", &url, "lib"]);
+        let sub = parent.join("lib");
+        assert!(sub.join(".git").is_file(), "git made a submodule");
+        assert_eq!(main_checkout(&sub), sub);
+    }
+
+    #[test]
+    fn a_bare_repositorys_worktree_and_a_plain_folder_resolve_to_themselves() {
+        let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let base = t
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let src = base.join("src");
+        repo(&src);
+        let shop_git = base.join("shop.git");
+        let (from, to) = (src.display().to_string(), shop_git.display().to_string());
+        git(&base, &["clone", "-q", "--bare", &from, &to]);
+        let wt = base.join("wt");
+        let path = wt.display().to_string();
+        git(&shop_git, &["worktree", "add", "-q", "-b", "fix", &path]);
+        assert_eq!(main_checkout(&wt), wt);
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(main_checkout(&plain), plain);
+        let gone = base.join("gone");
+        assert_eq!(main_checkout(&gone), gone);
     }
 
     fn tree() -> (tempfile::TempDir, PathBuf) {

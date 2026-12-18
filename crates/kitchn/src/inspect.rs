@@ -69,6 +69,34 @@ fn inspectable(subject: &TaskMeta, artifact_path: &Path) -> Result<String> {
     Ok(artifact)
 }
 
+/// The commit an inspection of a cook reviews: its branch's current head
+/// (full SHA), and the commit its report names when that is another one.
+/// A report written before the newer commits must not send the inspector
+/// back to findings those commits fixed.
+fn cook_heads(wt: &Path, branch: Option<&str>, report: &str) -> Result<(String, String)> {
+    let rev = branch.map_or_else(|| "HEAD".to_owned(), |b| format!("refs/heads/{b}"));
+    let head = crate::repo::run(
+        "git",
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+        Some(wt),
+    )
+    .with_context(|| format!("reading the head of {rev} in {}", wt.display()))?
+    .trim()
+    .to_owned();
+    if head.len() != 40 {
+        bail!("{rev} in {} has no commit to inspect", wt.display());
+    }
+    let named = crate::tidy::report_head(report)
+        .filter(|h| !(h.len() >= 7 && head.starts_with(h)))
+        .unwrap_or_default();
+    Ok((head, named.to_owned()))
+}
+
 /// Saves the inspection's first record under the house lock, which
 /// `dishwash --confirm` holds for its whole pass: once saved, dishwash sees
 /// the inspection uses the worktree; if dishwash removed it first, this
@@ -102,6 +130,37 @@ fn not_opened(home: &Home, meta: &mut TaskMeta, e: anyhow::Error) -> anyhow::Err
     }
 }
 
+/// The inspection's brief for `subject`, its result `artifact` and its
+/// checkout `wt`.
+fn render_brief(home: &Home, subject: &TaskMeta, wt: &Path, artifact: String) -> Result<String> {
+    let (head, report_head) = if subject.role == Role::Cook {
+        cook_heads(wt, subject.branch.as_deref(), &artifact)?
+    } else {
+        (subject.extra_str("head").unwrap_or_default(), String::new())
+    };
+    let standards_dir = install_standards(home.root())?;
+    let brief = Briefs::new()?.render(
+        "inspect.md",
+        &InspectBrief {
+            subject: subject.id.to_string(),
+            subject_role: subject.role.to_string(),
+            subject_agent: subject.agent.to_string(),
+            worktree: wt.display().to_string(),
+            base: subject.extra_str("base").unwrap_or_default(),
+            head,
+            report_head,
+            role_card: role_card(Card::Inspector),
+            standards_dir: standards_dir.display().to_string(),
+            standards: standards_for(Reader::Reviewer, wt)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            artifact,
+        },
+    )?;
+    Ok(brief)
+}
+
 /// `kitchn inspect`.
 pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
@@ -126,28 +185,11 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         bail!("its worktree is gone: {}", wt.display());
     }
 
+    // Before anything is written: a branch with no head refuses here.
+    let brief = render_brief(&home, &subject, &wt, artifact)?;
     let id = next_id(&home, &subject_id)?;
     let tdir = home.task_dir(&id);
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
-    let standards_dir = install_standards(home.root())?;
-    let brief = Briefs::new()?.render(
-        "inspect.md",
-        &InspectBrief {
-            subject: subject_id.to_string(),
-            subject_role: subject.role.to_string(),
-            subject_agent: subject.agent.to_string(),
-            worktree: wt.display().to_string(),
-            base: subject.extra_str("base").unwrap_or_default(),
-            head: subject.extra_str("head").unwrap_or_default(),
-            role_card: role_card(Card::Inspector),
-            standards_dir: standards_dir.display().to_string(),
-            standards: standards_for(Reader::Reviewer, &wt)
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            artifact,
-        },
-    )?;
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     let mut extra = BTreeMap::new();
@@ -262,6 +304,47 @@ mod tests {
         assert!(format!("{e:#}").contains("check session app"));
         let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(!saved.launch_failed() && saved.is_open());
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        crate::repo::run(
+            "git",
+            &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat(),
+            Some(dir),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"))
+        .trim()
+        .to_owned()
+    }
+
+    #[test]
+    fn a_cook_is_inspected_at_its_branch_head_over_a_stale_report() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let wt = tmp.path();
+        git(wt, &["init", "-q", "-b", "feat"]);
+        git(wt, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let reported = git(wt, &["rev-parse", "HEAD"]);
+        git(
+            wt,
+            &["commit", "-q", "--allow-empty", "-m", "fix the findings"],
+        );
+        let head = git(wt, &["rev-parse", "HEAD"]);
+        let report = format!("Outcome: done\nHead: {}\n", &reported[..8]);
+        let (h, named) =
+            cook_heads(wt, Some("feat"), &report).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (h.as_str(), named.as_str()),
+            (head.as_str(), &reported[..8])
+        );
+        // A report naming the head, or none, names nothing extra.
+        let current = format!("Head: {head}\n");
+        let (_, named) =
+            cook_heads(wt, Some("feat"), &current).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(named, "");
+        let (h, named) = cook_heads(wt, None, "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!((h.as_str(), named.as_str()), (head.as_str(), ""));
+        // A branch that is not there is refused, not inspected at HEAD.
+        assert!(cook_heads(wt, Some("gone"), &report).is_err());
     }
 
     #[test]

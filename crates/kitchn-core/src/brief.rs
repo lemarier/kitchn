@@ -138,8 +138,12 @@ pub struct InspectBrief {
     pub worktree: String,
     /// A cook's base, for its diff.
     pub base: String,
-    /// A review's head commit.
+    /// The commit to inspect: a review's head, or a cook branch's current
+    /// head (full SHA).
     pub head: String,
+    /// The commit a cook's report names when it is not `head`; empty
+    /// otherwise.
+    pub report_head: String,
     /// The inspector role card.
     pub role_card: String,
     /// Where the standards are.
@@ -434,6 +438,7 @@ mod tests {
             worktree: "/w".into(),
             base: "origin/main".into(),
             head: "abc".into(),
+            report_head: String::new(),
             role_card: "# Inspector".into(),
             standards_dir: "/s".into(),
             standards: vec!["review.md".into()],
@@ -448,8 +453,19 @@ mod tests {
             .render("inspect.md", &inspect("cook"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
-            cook.contains("git diff origin/main..HEAD")
+            cook.contains("git diff origin/main..abc")
+                && cook.contains("the branch's head, abc")
+                && !cook.contains("The report names")
                 && cook.ends_with("Outcome: draft {{ x }}\n")
+        );
+        let mut stale = inspect("cook");
+        stale.report_head = "0ld".into();
+        let stale = b
+            .render("inspect.md", &stale)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            stale.contains("The report names 0ld, not the branch's head: inspect abc"),
+            "{stale}"
         );
         let plan = b
             .render("inspect.md", &inspect("gardener"))

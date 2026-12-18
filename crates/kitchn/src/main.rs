@@ -32,6 +32,7 @@ mod memory;
 mod next;
 mod ops;
 mod peek;
+mod pipe;
 mod plan;
 mod plan_issues;
 mod procs;
@@ -946,27 +947,33 @@ fn run_cook(cmd: Command) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    // An agent's hook and status line always succeed: an error would only
-    // get in the agent's way.
-    if let Command::Hook { phase } = &cli.command {
-        hook::run_hook(phase);
-        return ExitCode::SUCCESS;
-    }
-    if matches!(cli.command, Command::Statusline) {
-        usage::run_status_line();
-        return ExitCode::SUCCESS;
-    }
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            if let Some(util::Exit(code)) = e.downcast_ref::<util::Exit>() {
-                return ExitCode::from(*code);
-            }
-            eprintln!("kitchn: {e:#}");
-            ExitCode::from(2)
+    pipe::quiet_when_closed(|| {
+        let cli = Cli::parse();
+        // An agent's hook and status line always succeed: an error would only
+        // get in the agent's way.
+        if let Command::Hook { phase } = &cli.command {
+            hook::run_hook(phase);
+            return ExitCode::SUCCESS;
         }
-    }
+        if matches!(cli.command, Command::Statusline) {
+            usage::run_status_line();
+            return ExitCode::SUCCESS;
+        }
+        match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                if let Some(util::Exit(code)) = e.downcast_ref::<util::Exit>() {
+                    return ExitCode::from(*code);
+                }
+                // Its reader went away (`kitchn status --json | head -1`).
+                if pipe::is_broken_pipe(&e) {
+                    return ExitCode::from(pipe::CLOSED);
+                }
+                eprintln!("kitchn: {e:#}");
+                ExitCode::from(2)
+            }
+        }
+    })
 }
 
 #[cfg(test)]

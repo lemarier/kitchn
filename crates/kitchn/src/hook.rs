@@ -220,10 +220,45 @@ pub fn open_runs(text: &str) -> Vec<OpenRun> {
         .collect()
 }
 
+/// A command the agent launched, ended or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStart {
+    /// When (UTC, RFC 3339).
+    pub at: String,
+    pub command: String,
+    pub background: bool,
+}
+
+/// Every command the agent launched, ended or not, in the log's order.
+#[must_use]
+pub fn run_starts(text: &str) -> Vec<RunStart> {
+    text.lines()
+        .filter_map(|l| match serde_json::from_str(l).ok()? {
+            RunEvent::Start {
+                at,
+                command,
+                background,
+                ..
+            } => Some(RunStart {
+                at,
+                command,
+                background,
+            }),
+            RunEvent::End { .. } => None,
+        })
+        .collect()
+}
+
+/// A task's run log (`runs.jsonl`); empty when it has none.
+#[must_use]
+pub fn task_log(home: &Home, id: &TaskId) -> String {
+    fs::read_to_string(home.task_dir(id).join("runs.jsonl")).unwrap_or_default()
+}
+
 /// A task's open runs.
 #[must_use]
 pub fn task_runs(home: &Home, id: &TaskId) -> Vec<OpenRun> {
-    open_runs(&fs::read_to_string(home.task_dir(id).join("runs.jsonl")).unwrap_or_default())
+    open_runs(&task_log(home, id))
 }
 
 /// `kitchn hook pre|post`, from Claude Code. Always succeeds.
@@ -332,6 +367,33 @@ mod tests {
             open.iter().map(|r| r.command.as_str()).collect::<Vec<_>>(),
             ["cargo test --workspace"]
         );
+    }
+
+    #[test]
+    fn every_start_is_listed_ended_or_not() {
+        let all: Vec<RunEvent> = [
+            event("pre", &input("Bash", "t1", "ls", false), "10:00"),
+            event("post", &input("Bash", "t1", "", false), "10:01"),
+            event("pre", &input("Bash", "b1", "serve", true), "10:02"),
+            event("pre", &input("Bash", "t2", "sed -n 1p f", false), "10:03"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let starts = run_starts(&log(&all));
+        assert_eq!(
+            starts
+                .iter()
+                .map(|r| (r.at.as_str(), r.command.as_str(), r.background))
+                .collect::<Vec<_>>(),
+            [
+                ("10:00", "ls", false),
+                ("10:02", "serve", true),
+                ("10:03", "sed -n 1p f", false)
+            ]
+        );
+        assert!(run_starts("").is_empty());
+        assert!(run_starts("garbage\n{\"event\":\"end\",\"id\":\"t1\",\"at\":\"x\"}\n").is_empty());
     }
 
     #[test]

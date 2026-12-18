@@ -475,6 +475,68 @@ mod tests {
     }
 
     #[test]
+    fn reading_the_state_writes_nothing() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        let dir = home.task_dir(&m.id);
+        fs::write(dir.join("agent.used"), "codex").unwrap_or_else(|e| unreachable!("{e}"));
+        let record = fs::read(dir.join("meta.json")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        assert!(!dir.join("report.md").exists());
+        assert_eq!(fs::read(dir.join("meta.json")).ok(), Some(record));
+    }
+
+    #[test]
+    fn a_planners_outcome_in_its_worktree_settles_it_without_collecting() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Gardener;
+        let plan = wt.join(PLAN_DIR);
+        fs::create_dir_all(&plan).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        fs::write(plan.join("plan.md"), "plan").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Blocked("owner".into()))
+        );
+        fs::write(plan.join("outcome.md"), "declined").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        assert!(!home.task_dir(&m.id).join("plan").exists());
+    }
+
+    #[test]
+    fn a_draft_report_in_the_worktree_still_reads_as_working() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        fs::write(wt.join(COOK_REPORT), "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        // Without a pane yet, a task with no final result is starting.
+        let mut gone = m.clone();
+        gone.block = None;
+        assert_eq!(
+            observe(&home, &gone, &agent("idle")).ok(),
+            Some(TaskState::Starting)
+        );
+    }
+
+    #[test]
     fn cook_without_report_is_working_and_with_report_is_done() {
         let (_t, home, wt) = setup();
         let m = cook(&home, &wt);

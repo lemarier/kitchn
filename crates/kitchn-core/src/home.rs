@@ -12,6 +12,16 @@ pub struct Home {
     root: PathBuf,
 }
 
+/// The `protected_at` field of a task record.
+const PROTECTED_AT: &str = "protected_at";
+
+/// A held worktree lock ([`Home::lock_worktree`]); dropping it releases it.
+#[derive(Debug)]
+#[must_use = "the lock is released when this is dropped"]
+pub struct WorktreeLock {
+    _file: fs::File,
+}
+
 impl Home {
     /// `KR_HOME`, else `$HOME/.kitchn-rex`.
     ///
@@ -109,6 +119,61 @@ impl Home {
         fs::rename(&tmp, &path).map_err(|source| Error::Write { path, source })
     }
 
+    /// Saves a record its launcher loaded or built before opening the pane,
+    /// keeping `released_at` and `protected_at` as stored now: someone may
+    /// have released or (un)protected the task meanwhile.
+    ///
+    /// # Errors
+    /// When the stored record cannot be read (except when there is none) or
+    /// the record cannot be written.
+    pub fn save_launched(&self, meta: &TaskMeta) -> Result<()> {
+        let stored = match self.load(&meta.id) {
+            Ok(stored) => stored,
+            Err(Error::NoTask(_)) => return self.save(meta),
+            Err(e) => return Err(e),
+        };
+        let mut meta = meta.clone();
+        meta.released_at = stored.released_at;
+        match stored.extra.get(PROTECTED_AT) {
+            Some(at) => meta.extra.insert(PROTECTED_AT.into(), at.clone()),
+            None => meta.extra.remove(PROTECTED_AT),
+        };
+        self.save(&meta)
+    }
+
+    /// Takes the lock on a worktree, waiting for it: whoever starts a worker
+    /// in a worktree or removes one holds it, so neither happens under the
+    /// other. The operating system releases it when the lock is dropped or the
+    /// process ends.
+    ///
+    /// # Errors
+    /// When the lock file cannot be created or locked.
+    pub fn lock_worktree(&self, worktree: &Path) -> Result<WorktreeLock> {
+        let dir = self.root.join("locks");
+        fs::create_dir_all(&dir).map_err(|source| Error::Write {
+            path: dir.clone(),
+            source,
+        })?;
+        let name: String = worktree
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let path = dir.join(format!("worktree{name}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|source| Error::Write {
+                path: path.clone(),
+                source,
+            })?;
+        file.lock()
+            .map_err(|source| Error::Write { path, source })?;
+        Ok(WorktreeLock { _file: file })
+    }
+
     /// Every task that has not been released. Unreadable records are skipped
     /// and returned separately, so one bad file does not hide the rest.
     ///
@@ -196,5 +261,104 @@ mod tests {
             ["r-i2"]
         );
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn save_launched_keeps_a_release_and_protection_made_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let launcher = meta("r-i1");
+        home.save(&launcher).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut other = launcher.clone();
+        other.released_at = Some("2026-12-18T00:00:00Z".into());
+        other
+            .extra
+            .insert("protected_at".into(), "2026-12-18T00:00:01Z".into());
+        home.save(&other).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut opened = launcher;
+        opened.window = Some("window:1".into());
+        home.save_launched(&opened)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home
+            .load(&opened.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.window.as_deref(), Some("window:1"));
+        assert_eq!(back.released_at.as_deref(), Some("2026-12-18T00:00:00Z"));
+        assert_eq!(
+            back.extra_str("protected_at").as_deref(),
+            Some("2026-12-18T00:00:01Z")
+        );
+    }
+
+    #[test]
+    fn save_launched_drops_a_protection_lifted_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut launcher = meta("r-i1");
+        launcher
+            .extra
+            .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        home.save(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save_launched(&launcher)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home
+            .load(&launcher.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(back.extra_str("protected_at").is_none());
+    }
+
+    #[test]
+    fn save_launched_saves_a_new_record_and_refuses_a_broken_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        home.save_launched(&meta("r-i1"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(home.load(&meta("r-i1").id).is_ok());
+        let bad = tmp.path().join("tasks/r-i2");
+        fs::create_dir_all(&bad).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(bad.join("meta.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            home.save_launched(&meta("r-i2")),
+            Err(Error::Record { .. })
+        ));
+    }
+
+    #[test]
+    fn a_worktree_lock_excludes_a_second_holder_until_dropped() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let wt = Path::new("/w/acme/app");
+        let held = home
+            .lock_worktree(wt)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let path = tmp.path().join("locks/worktree-w-acme-app.lock");
+        let probe = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(probe.try_lock().is_err(), "held by the first lock");
+        drop(held);
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
+        // Another worktree's lock is independent.
+        let _a = home
+            .lock_worktree(wt)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _b = home
+            .lock_worktree(Path::new("/w/acme/other"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_lock_in_an_unwritable_home_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let file = tmp.path().join("not-a-dir");
+        fs::write(&file, "").unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(&file);
+        assert!(matches!(
+            home.lock_worktree(Path::new("/w")),
+            Err(Error::Write { .. })
+        ));
     }
 }

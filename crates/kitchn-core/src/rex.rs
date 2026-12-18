@@ -43,6 +43,9 @@ impl ProgramStatus {
     }
 }
 
+/// The exit code `rex` gives when the block it was asked about does not exist.
+const PANE_NOT_FOUND: i32 = 3;
+
 /// What kitchn needs to read from Rex.
 pub trait Rex {
     /// The pane's program status, or `None` when the pane is gone.
@@ -112,6 +115,12 @@ impl RexCli {
         }
     }
 
+    /// The `rex` program at `bin`.
+    #[must_use]
+    pub fn with_bin(bin: impl Into<PathBuf>) -> Self {
+        Self { bin: bin.into() }
+    }
+
     /// `REX_BIN`, else `rex` on `PATH`, else the copy inside Rex.app.
     #[must_use]
     pub fn from_env() -> Self {
@@ -155,6 +164,30 @@ impl RexCli {
         Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
+    /// Runs `rex <args>` on a pane: `Ok(None)` only when Rex confirms the
+    /// pane is not there (exit 3, "block target not found"); any other
+    /// failure, such as no server or a refused call, is an error.
+    fn on_pane(&self, what: &str, args: &[&str]) -> Result<Option<String>> {
+        let out = Command::new(&self.bin)
+            .args(args)
+            .output()
+            .map_err(|source| Error::Spawn {
+                program: self.bin.display().to_string(),
+                source,
+            })?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+            Some(PANE_NOT_FOUND) => Ok(None),
+            code => Err(Error::Rex {
+                command: what.into(),
+                message: format!(
+                    "exit {code:?}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            }),
+        }
+    }
+
     /// Like [`RexCli::run`], but a failure is an error naming the command.
     fn must<S: AsRef<std::ffi::OsStr>>(&self, what: &str, args: &[S]) -> Result<String> {
         self.run(args)?.ok_or_else(|| Error::Rex {
@@ -174,13 +207,15 @@ impl RexCli {
         Ok(())
     }
 
-    /// Closes a pane; `false` when it was already gone.
+    /// Closes a pane; `false` when Rex confirms it was already gone.
     ///
     /// # Errors
-    /// When `rex` cannot be run.
+    /// When `rex` cannot be run, or refuses or fails for another reason.
     pub fn close_block(&self, block: &BlockId) -> Result<bool> {
         let b = block.as_str();
-        Ok(self.run(&["block", "close", "-s", b, b])?.is_some())
+        Ok(self
+            .on_pane("block close", &["block", "close", "-s", b, b])?
+            .is_some())
     }
 
     /// Whether the Rex server answers at all: without it, a pane that does not
@@ -406,7 +441,11 @@ pub struct Launch {
 impl Rex for RexCli {
     fn program_status(&self, block: &BlockId) -> Result<Option<ProgramStatus>> {
         let b = block.as_str();
-        let Some(text) = self.run(&["block", "call", "-s", b, "-b", b, "program_status"])? else {
+        let Some(text) = self.on_pane(
+            "block call program_status",
+            &["block", "call", "-s", b, "-b", b, "program_status"],
+        )?
+        else {
             return Ok(None);
         };
         serde_json::from_str(&text)
@@ -463,5 +502,70 @@ mod tests {
     #[test]
     fn refuses_a_record_without_state() {
         assert!(serde_json::from_str::<ProgramStatus>(r#"{"records":[{"id":"x"}]}"#).is_err());
+    }
+
+    /// A `rex` that answers `program_status` and `block close` with `exit`,
+    /// printing `out` on success.
+    fn fake_rex(dir: &std::path::Path, exit: i32, out: &str) -> RexCli {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("rex");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s' '{out}'\necho 'refused' >&2\nexit {exit}\n"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        RexCli::with_bin(bin)
+    }
+
+    fn block() -> BlockId {
+        BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn a_live_pane_reports_its_status_and_closes() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = fake_rex(tmp.path(), 0, r#"{"records":[{"state":"idle"}]}"#);
+        let status = rex
+            .program_status(&block())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            status.and_then(|s| s.agent_record().map(|r| r.state.clone())),
+            Some("idle".into())
+        );
+        assert!(
+            rex.close_block(&block())
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        );
+    }
+
+    #[test]
+    fn a_pane_rex_does_not_find_is_gone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = fake_rex(tmp.path(), 3, "");
+        assert!(matches!(rex.program_status(&block()), Ok(None)));
+        assert!(matches!(rex.close_block(&block()), Ok(false)));
+    }
+
+    #[test]
+    fn a_refusal_or_missing_server_is_an_error_not_a_gone_pane() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        for code in [1, 2, 4] {
+            let rex = fake_rex(tmp.path(), code, "");
+            assert!(
+                matches!(rex.program_status(&block()), Err(Error::Rex { .. })),
+                "status, exit {code}"
+            );
+            assert!(
+                matches!(rex.close_block(&block()), Err(Error::Rex { .. })),
+                "close, exit {code}"
+            );
+        }
+        let missing = RexCli::with_bin(tmp.path().join("no-such-rex"));
+        assert!(matches!(
+            missing.program_status(&block()),
+            Err(Error::Spawn { .. })
+        ));
     }
 }

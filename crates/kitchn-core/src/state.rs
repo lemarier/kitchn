@@ -25,6 +25,9 @@ pub enum TaskState {
     Failed,
     /// Waiting on someone: `permission`, `trust`, `owner`, …
     Blocked(String),
+    /// Saved, but its pane is not open yet: a launch in progress, or one that
+    /// stopped before the pane opened (`kitchn done` settles that).
+    Starting,
 }
 
 impl TaskState {
@@ -42,6 +45,7 @@ impl fmt::Display for TaskState {
             Self::Done => f.pad("done"),
             Self::Failed => f.pad("failed"),
             Self::Blocked(kind) => f.pad(&format!("blocked:{kind}")),
+            Self::Starting => f.pad("starting"),
         }
     }
 }
@@ -128,16 +132,44 @@ pub fn collect(home: &Home, meta: &TaskMeta) -> Result<TaskMeta> {
     Ok(meta)
 }
 
-/// The worker's state, by the same rules as bash `kr status`.
+/// The worker's state, by the same rules as bash `kr status`, after
+/// collecting its files.
 ///
 /// # Errors
 /// When its files cannot be collected or Rex answers something unexpected.
 pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
-    let meta = collect(home, meta)?;
+    observe(home, &collect(home, meta)?, rex)
+}
+
+/// `file` in the worker's worktree when it wrote it there (what [`collect`]
+/// would copy), else `collected` in its task folder.
+fn in_place(meta: &TaskMeta, file: &str, collected: PathBuf) -> PathBuf {
+    meta.worktree
+        .as_ref()
+        .map(|wt| wt.join(file))
+        .filter(|p| non_empty(p))
+        .unwrap_or(collected)
+}
+
+/// The worker's state, like [`state_of`], reading its files where they are:
+/// it writes nothing.
+///
+/// # Errors
+/// When Rex refuses or answers something unexpected.
+pub fn observe(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
     let dir = home.task_dir(&meta.id);
-    let out = output_path(home, &meta);
+    let collected = output_path(home, meta);
+    let out = match meta.role {
+        Role::Cook => in_place(meta, COOK_REPORT, collected),
+        Role::Gardener => in_place(meta, &format!("{PLAN_DIR}/plan.md"), collected),
+        Role::Expediter | Role::Commis | Role::Inspector => collected,
+    };
     let Some(block) = &meta.block else {
-        return Ok(TaskState::Failed);
+        return Ok(if meta.done.is_some() {
+            TaskState::Done
+        } else {
+            TaskState::Starting
+        });
     };
 
     if meta.role.is_headless() {
@@ -162,7 +194,11 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
     }
     // Interactive: settled when its final file exists and it stopped working.
     let final_file = if meta.role == Role::Gardener {
-        dir.join("plan/outcome.md")
+        in_place(
+            meta,
+            &format!("{PLAN_DIR}/outcome.md"),
+            dir.join("plan/outcome.md"),
+        )
     } else {
         out.clone()
     };
@@ -392,5 +428,63 @@ mod tests {
         );
         assert!(TaskState::Failed.is_settled());
         assert!(!TaskState::Working.is_settled());
+    }
+
+    #[test]
+    fn a_task_saved_before_its_pane_opens_is_starting_not_failed() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.block = None;
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Starting)
+        );
+        assert!(!TaskState::Starting.is_settled());
+        assert_eq!(TaskState::Starting.to_string(), "starting");
+        // A launch that never opened its pane is settled by `kitchn done`.
+        m.done = Some(crate::task::MarkedDone {
+            at: "2026-12-18T00:00:00Z".into(),
+            why: "launch failed".into(),
+        });
+        assert_eq!(
+            state_of(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn observe_reads_the_worktree_report_and_writes_nothing() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let collected = home.task_dir(&m.id).join("report.md");
+        fs::write(&collected, "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        assert_eq!(
+            fs::read_to_string(&collected).ok().as_deref(),
+            Some("Outcome: draft\n"),
+            "observe does not collect"
+        );
+    }
+
+    #[test]
+    fn observe_falls_back_to_the_collected_report() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        fs::write(home.task_dir(&m.id).join("report.md"), "Outcome: done\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        fs::write(wt.join(COOK_REPORT), "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working),
+            "the worktree's newer draft wins, as collect would copy it"
+        );
     }
 }

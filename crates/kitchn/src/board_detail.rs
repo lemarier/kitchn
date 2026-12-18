@@ -170,7 +170,7 @@ pub fn stage(state: &TaskState, inspection: &str, fix_round: u32, pr: Option<u64
         // Working again after an inspection: on its findings, in its own tab.
         TaskState::Working if verdict == "working" => Stage::Inspecting,
         TaskState::Working if !verdict.is_empty() => Stage::Fixing,
-        TaskState::Working | TaskState::Blocked(_) => Stage::Cooking,
+        TaskState::Working | TaskState::Blocked(_) | TaskState::Starting => Stage::Cooking,
         TaskState::Done if pr.is_some() => Stage::InReview,
         TaskState::Done => match verdict {
             "" => Stage::ToInspect,

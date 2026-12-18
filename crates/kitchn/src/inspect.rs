@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
@@ -45,6 +46,21 @@ fn place_for(rex: &RexCli, subject: &TaskMeta) -> Result<Place> {
         });
     }
     repo_place(rex, &crate::workspace::project_of_root(&subject.root))
+}
+
+/// Saves the inspection's first record under the worktree's lock, which
+/// dishwash holds while it removes one: once saved, dishwash sees the
+/// inspection uses the worktree; if dishwash removed it first, this refuses.
+fn save_in_worktree(home: &Home, meta: &TaskMeta, wt: &Path, subject_id: &TaskId) -> Result<()> {
+    let _lock = home.lock_worktree(wt)?;
+    if !wt.is_dir() {
+        bail!("its worktree is gone: {}", wt.display());
+    }
+    if !home.load(subject_id)?.is_open() {
+        bail!("{subject_id} was released");
+    }
+    home.save(meta)?;
+    Ok(())
 }
 
 /// `kitchn inspect`.
@@ -124,7 +140,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         done: None,
         extra,
     };
-    home.save(&meta)?;
+    save_in_worktree(&home, &meta, &wt, &subject_id)?;
 
     let place = place_for(&rex, &subject)?;
     let out = output_path(&home, &meta);
@@ -142,7 +158,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     .open(&rex, &home)?;
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
-    home.save(&meta)?;
+    home.save_launched(&meta)?;
     crate::activity::note(
         &home,
         &subject,

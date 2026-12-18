@@ -38,7 +38,7 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
                     return Err(Exit(10).into());
                 }
                 TaskState::Failed => failed = true,
-                TaskState::Working => working = true,
+                TaskState::Working | TaskState::Starting => working = true,
                 TaskState::Done => {}
             }
         }
@@ -251,7 +251,7 @@ pub fn clean(confirm: bool) -> Result<()> {
         let task = owner.get(&wt);
         let busy = match task {
             Some(m) if m.is_open() => match state_of(&home, m, &rex)? {
-                s @ (TaskState::Working | TaskState::Blocked(_)) => {
+                s @ (TaskState::Working | TaskState::Blocked(_) | TaskState::Starting) => {
                     Some(format!("{} is {s}", m.id))
                 }
                 TaskState::Done | TaskState::Failed => m

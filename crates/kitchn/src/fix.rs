@@ -214,7 +214,7 @@ fn relaunch(
     meta.extra
         .insert("fix_round".into(), round.to_string().into());
     meta.extra.remove("closed_at");
-    home.save(&meta)?;
+    home.save_launched(&meta)?;
     Ok(meta)
 }
 

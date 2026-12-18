@@ -106,7 +106,7 @@ pub struct Inventory {
 pub fn judge(meta: &TaskMeta, state: &TaskState, inventory: &Inventory) -> Plan {
     match state {
         TaskState::Done | TaskState::Failed => {}
-        TaskState::Working | TaskState::Blocked(_) => {
+        TaskState::Working | TaskState::Blocked(_) | TaskState::Starting => {
             return Plan::Keep(Keep::Worker(state.clone()));
         }
     }

@@ -71,4 +71,4 @@ install:
     else
         echo "recording commit $commit"
     fi
-    KITCHEN_COMMIT="$commit" cargo install --path crates/kitchen-cli --locked --force
+    KITCHEN_COMMIT="$commit" cargo install --path crates/kitchn --locked --force

@@ -359,9 +359,30 @@ fn not_its_checkout(meta: &TaskMeta, now: &Checkout) -> Option<Keep> {
     if !Path::new(&now.git_dir).starts_with(&common) {
         return changed;
     }
-    match &meta.branch {
-        Some(b) if now.branch.as_deref() != Some(format!("refs/heads/{b}").as_str()) => changed,
-        Some(_) | None => None,
+    if let Some(b) = &meta.branch {
+        return (now.branch.as_deref() != Some(format!("refs/heads/{b}").as_str()))
+            .then_some(Keep::Changed("the checkout at its worktree path"));
+    }
+    // A cook or an inspector: nothing more to check.
+    let key = detached_commit_key(meta.role)?;
+    match meta.extra_str(key) {
+        // A branch there, or another commit, is a replacement.
+        Some(commit) if now.branch.is_none() && now.head == commit => None,
+        Some(_) => changed,
+        None => Some(Keep::Unknown(format!(
+            "its record does not say which commit it checked out ({key})"
+        ))),
+    }
+}
+
+/// Where a role that works in a detached checkout records its commit:
+/// research and plans their `base`, a review its `head`. `None` for a cook
+/// (on its branch) and an inspector (in its subject's checkout).
+fn detached_commit_key(role: Role) -> Option<&'static str> {
+    match role {
+        Role::Commis | Role::Gardener => Some("base"),
+        Role::Expediter => Some("head"),
+        Role::Cook | Role::Inspector => None,
     }
 }
 
@@ -2079,6 +2100,52 @@ mod tests {
             judge(&m, &TaskState::Done, &none()),
             Plan::Keep(Keep::Protected)
         );
+    }
+
+    #[test]
+    fn a_detached_task_s_checkout_is_its_recorded_commit_detached() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (root, wt) = repo_with_worktree(tmp.path());
+        let at = head(&wt);
+        sh(&wt, &["checkout", "-q", "--detach"]);
+        let now = checkout_of(&wt).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let mut commis = meta("r-x1", Role::Commis, &root, Some(&wt));
+        commis.extra.insert("base".into(), at.clone().into());
+        assert_eq!(not_its_checkout(&commis, &now), None);
+        let mut review = meta("r-pr1", Role::Expediter, &root, Some(&wt));
+        review.extra.insert("head".into(), at.into());
+        assert_eq!(not_its_checkout(&review, &now), None);
+    }
+
+    #[test]
+    fn a_branch_or_another_commit_at_a_detached_task_s_path_is_kept() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (root, wt) = repo_with_worktree(tmp.path());
+        let changed = Some(Keep::Changed("the checkout at its worktree path"));
+        let mut commis = meta("r-x1", Role::Commis, &root, Some(&wt));
+        commis.extra.insert("base".into(), head(&wt).into());
+        // The same commit, but on a branch: another task's checkout.
+        let on_branch = checkout_of(&wt).unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(not_its_checkout(&commis, &on_branch), changed);
+        // Detached, at another commit.
+        sh(&wt, &["checkout", "-q", "--detach"]);
+        let mut other = commis.clone();
+        other.extra.insert("base".into(), "0".repeat(40).into());
+        let detached = checkout_of(&wt).unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(not_its_checkout(&other, &detached), changed);
+    }
+
+    #[test]
+    fn a_detached_task_with_no_recorded_commit_is_kept() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (root, wt) = repo_with_worktree(tmp.path());
+        sh(&wt, &["checkout", "-q", "--detach"]);
+        let now = checkout_of(&wt).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let plan = meta("r-plan", Role::Gardener, &root, Some(&wt));
+        assert!(matches!(
+            not_its_checkout(&plan, &now),
+            Some(Keep::Unknown(why)) if why.contains("base")
+        ));
     }
 
     #[test]

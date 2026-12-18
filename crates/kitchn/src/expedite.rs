@@ -67,16 +67,17 @@ fn check_rerun(id: &TaskId, earlier: Option<&TaskState>, again: bool, out: &Path
 }
 
 /// The reviewing agent and model: the flags, else the Expediter station's,
-/// else Codex (kr's default) and the agent's own model.
+/// else Codex (kr's default) and the agent's own model. The station's model
+/// goes only with the station's agent: a Claude model means nothing to Codex.
 fn pick_agent(
     flag_agent: Option<Agent>,
     flag_model: Option<String>,
     (station_agent, station_model): (Option<Agent>, Option<String>),
 ) -> (Agent, Option<String>) {
-    (
-        flag_agent.or(station_agent).unwrap_or(Agent::Codex),
-        flag_model.or(station_model),
-    )
+    let chosen = flag_agent.or(station_agent).unwrap_or(Agent::Codex);
+    let model =
+        flag_model.or_else(|| station_model.filter(|_| station_agent.is_none_or(|s| s == chosen)));
+    (chosen, model)
 }
 
 /// The commit `origin` serves now at the change's head ref; empty when none.
@@ -478,9 +479,14 @@ mod tests {
             pick_agent(Some(Agent::Codex), Some("m2".into()), station.clone()),
             (Agent::Codex, Some("m2".to_owned()))
         );
+        // Another agent drops the station's model; the same agent keeps it.
         assert_eq!(
-            pick_agent(Some(Agent::Codex), None, station),
-            (Agent::Codex, Some("opus".to_owned()))
+            pick_agent(Some(Agent::Codex), None, station.clone()),
+            (Agent::Codex, None)
+        );
+        assert_eq!(
+            pick_agent(Some(Agent::Claude), None, station),
+            (Agent::Claude, Some("opus".to_owned()))
         );
     }
 

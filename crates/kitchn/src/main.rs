@@ -116,9 +116,8 @@ enum Command {
     /// Release finished tasks and move their worktrees to the trash, only
     /// with proof nothing in them would be lost (the work is pushed, or on
     /// another branch without origin). HEAD is pinned at
-    /// refs/kitchn/kept/<task> first. To restore a worktree:
-    /// `git -C <repo> worktree move <trash_path> <worktree>` (both in the
-    /// task's record).
+    /// refs/kitchn/kept/<task>-<time> first. `--restore <task>` brings a
+    /// trashed worktree back.
     Dishwash {
         /// Do it; without this, only show what would be kept or released.
         #[arg(long)]
@@ -131,6 +130,10 @@ enum Command {
         /// days ago.
         #[arg(long, requires = "empty_trash", value_name = "DAYS")]
         older_than: Option<u64>,
+        /// Move this task's latest trashed worktree back and open the task
+        /// again (protected), so `kitchn reopen` works.
+        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "empty_trash", "confirm"])]
+        restore: Option<String>,
         /// The tasks (default: every open one).
         ids: Vec<String>,
     },
@@ -507,6 +510,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
+        Command::Dishwash {
+            restore: Some(task),
+            ..
+        } => dishwash::restore(&task),
         Command::Dishwash {
             confirm,
             empty_trash: true,

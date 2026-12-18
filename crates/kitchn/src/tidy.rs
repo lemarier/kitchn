@@ -305,7 +305,7 @@ fn reopened(mut meta: TaskMeta, window: String, block: kitchn_core::BlockId) -> 
 
 /// What reopening starts from, read under the house lock.
 #[derive(Debug)]
-enum Reopen {
+pub(crate) enum Reopen {
     /// Its pane is open again (another reopen won): bring it forward.
     Focus(kitchn_core::BlockId),
     /// The record to reopen from.
@@ -314,7 +314,7 @@ enum Reopen {
 
 /// The task's record now, or the pane it already has; an error when it was
 /// released.
-fn base(home: &Home, rex: &RexCli, id: &kitchn_core::TaskId) -> Result<Reopen> {
+pub(crate) fn base(home: &Home, rex: &RexCli, id: &kitchn_core::TaskId) -> Result<Reopen> {
     let fresh = home.load(id)?;
     if !fresh.is_open() {
         anyhow::bail!("{id} was released");

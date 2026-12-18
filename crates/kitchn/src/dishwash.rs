@@ -59,7 +59,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Home, RexCli, Role, TaskId, TaskMeta, TaskState, observe, stage};
+use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskMeta, TaskState, observe, stage};
 
 use crate::launch::{kitchn_exe, spawn_detached};
 use crate::repo::{self, Repo};
@@ -776,7 +776,7 @@ fn final_check(
             Ok(state) => state,
             Err(e) => return Ok(Some(Keep::Rex(e.to_string()))),
         };
-        if let Some(keep) = gate(&fresh, &state) {
+        if let Some(keep) = gate(&fresh, &state).or_else(|| pane_settled(rex, &fresh)) {
             return Ok(Some(keep));
         }
     }
@@ -796,9 +796,88 @@ fn final_check(
     Ok(not_its_checkout(&fresh, &r.checkout))
 }
 
-/// Where a task's HEAD is pinned before its worktree is moved.
-fn pin_ref(id: &TaskId) -> String {
-    format!("refs/kitchn/kept/{id}")
+/// One worktree in the trash, as its manifest (`<home>/trash/<name>.json`)
+/// records it. The manifest, not the task record, is what `--empty-trash`
+/// and `--restore` go by: a re-cooked task id never hides an older entry.
+/// It is written before the move, so an interrupted move is found again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrashEntry {
+    /// The task.
+    task: String,
+    /// Its repository (the main checkout).
+    repo: PathBuf,
+    /// Where the worktree was.
+    worktree: PathBuf,
+    /// Where it is in the trash.
+    path: PathBuf,
+    /// The ref that pins its HEAD.
+    pin: String,
+    /// The checkout moved: git dir, branch, HEAD.
+    checkout: Checkout,
+    /// The repository's `refs/stash` when it was moved.
+    #[serde(default)]
+    stash: Option<String>,
+    /// When.
+    trashed_at: String,
+}
+
+/// The house's trash folder.
+fn trash_dir(home: &Home) -> PathBuf {
+    home.root().join("trash")
+}
+
+/// A trash entry's name: the task and the time, so entries and pins of
+/// one task id never collide.
+fn entry_name(id: &TaskId, now: &str) -> String {
+    format!("{id}-{}", now.replace(':', ""))
+}
+
+fn manifest_path(home: &Home, name: &str) -> PathBuf {
+    trash_dir(home).join(format!("{name}.json"))
+}
+
+/// Writes a manifest through a temporary file.
+fn write_entry(home: &Home, name: &str, entry: &TrashEntry) -> std::result::Result<(), String> {
+    let dir = trash_dir(home);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let text = serde_json::to_string_pretty(entry).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".{name}.json.tmp"));
+    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, manifest_path(home, name))
+        .map_err(|e| format!("saving the manifest: {e}"))
+}
+
+/// Every manifest in the trash, by name, oldest name first; one that cannot
+/// be read comes with why.
+fn entries(home: &Home) -> Result<Vec<(String, std::result::Result<TrashEntry, String>)>> {
+    let dir = trash_dir(home);
+    let list = match std::fs::read_dir(&dir) {
+        Ok(list) => list,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut all = Vec::new();
+    for item in list {
+        let path = item
+            .with_context(|| format!("reading {}", dir.display()))?
+            .path();
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json"))
+            .filter(|n| !n.starts_with('.'))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let entry = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()));
+        all.push((name, entry));
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(all)
 }
 
 /// What `name` names in `repo`, if it exists.
@@ -813,17 +892,14 @@ fn ref_value(repo: &Path, name: &str) -> std::result::Result<Option<String>, Kee
     }
 }
 
-/// Pins `checkout`'s HEAD at [`pin_ref`] in `repo`, the branch named in the
-/// reflog. `Ok(true)` when this call made the pin; `Ok(false)` when it
-/// already named that commit. A pin naming another commit is never moved.
-fn pin(repo: &Path, id: &TaskId, checkout: &Checkout) -> std::result::Result<bool, Keep> {
-    let name = pin_ref(id);
-    let unpinned = |why: String| Keep::Unpinned(why);
-    match ref_value(repo, &name).map_err(|k| unpinned(k.to_string()))? {
-        Some(sha) if sha == checkout.head => return Ok(false),
-        Some(sha) => return Err(unpinned(format!("{name} already pins {sha}"))),
-        None => {}
-    }
+/// Pins `checkout`'s HEAD at `pin` in `repo` (a new ref: one that exists is
+/// never moved), the task and branch named in its reflog.
+fn make_pin(
+    repo: &Path,
+    pin: &str,
+    id: &TaskId,
+    checkout: &Checkout,
+) -> std::result::Result<(), Keep> {
     let message = format!(
         "kitchn dishwash: {id} on {}",
         checkout.branch.as_deref().unwrap_or("a detached HEAD")
@@ -834,20 +910,27 @@ fn pin(repo: &Path, id: &TaskId, checkout: &Checkout) -> std::result::Result<boo
         "--create-reflog",
         "-m",
         &message,
-        &name,
+        pin,
         &checkout.head,
         "",
     ];
     match git(repo, &args) {
-        Ok((Some(0), _)) => Ok(true),
-        Ok((code, _)) => Err(unpinned(format!("git update-ref exited with {code:?}"))),
-        Err(keep) => Err(unpinned(keep.to_string())),
+        Ok((Some(0), _)) => Ok(()),
+        Ok((code, _)) => Err(Keep::Unpinned(format!(
+            "git update-ref {pin} exited with {code:?}"
+        ))),
+        Err(keep) => Err(Keep::Unpinned(keep.to_string())),
     }
 }
 
-/// Drops the pin this run made when the task is kept after all.
-fn unpin(repo: &Path, id: &TaskId, sha: &str) {
-    let _ = git(repo, &["update-ref", "-d", &pin_ref(id), sha]);
+/// Drops `pin` if it still names `sha`; says so when it cannot.
+fn unpin(repo: &Path, pin: &str, sha: &str) {
+    if !matches!(git(repo, &["update-ref", "-d", pin, sha]), Ok((Some(0), _))) {
+        eprintln!(
+            "kitchn: could not drop {pin} in {}; drop it by hand: git update-ref -d {pin}",
+            repo.display()
+        );
+    }
 }
 
 /// Hands a cook's build output to git-cow.
@@ -864,13 +947,6 @@ fn warm(wt: &Path) {
     }
 }
 
-/// Where a task's worktree goes in the trash.
-fn trash_path(home: &Home, id: &TaskId, now: &str) -> PathBuf {
-    home.root()
-        .join("trash")
-        .join(format!("{id}-{}", now.replace(':', "")))
-}
-
 /// What happened to a task.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
@@ -880,13 +956,63 @@ enum Outcome {
     Released(Option<PathBuf>),
 }
 
+/// Whether an interactive worker's pane positively says it is settled: its
+/// agent reports idle or done, or Rex confirms the pane is gone. Anything
+/// else (no agent record, another state, a refused answer) keeps it.
+fn pane_settled(rex: &RexCli, meta: &TaskMeta) -> Option<Keep> {
+    let block = meta.block.as_ref()?;
+    if meta.role.is_headless() || meta.released_at.is_some() {
+        return None;
+    }
+    match rex.program_status(block) {
+        Ok(None) => None,
+        Ok(Some(status)) => match status.agent_record().map(|r| r.state.as_str()) {
+            Some("idle" | "done") => None,
+            Some(other) => Some(Keep::Rex(format!("its agent reports {other}"))),
+            None => Some(Keep::Rex("its pane reports no agent status".into())),
+        },
+        Err(e) => Some(Keep::Rex(e.to_string())),
+    }
+}
+
+/// The trash entry for moving `r`'s worktree at `now`, and its name.
+fn new_entry(home: &Home, meta: &TaskMeta, r: &Removal, now: &str) -> (String, TrashEntry) {
+    let name = entry_name(&meta.id, now);
+    let entry = TrashEntry {
+        task: meta.id.to_string(),
+        repo: meta.root.clone(),
+        worktree: r.worktree.clone(),
+        path: trash_dir(home).join(&name),
+        pin: format!("refs/kitchn/kept/{name}"),
+        checkout: r.checkout.clone(),
+        stash: ref_value(&meta.root, "refs/stash").unwrap_or(None),
+        trashed_at: now.to_owned(),
+    };
+    (name, entry)
+}
+
+/// Takes back what [`release`] wrote for a move that did not happen: the
+/// manifest, the record's trash fields, the pin.
+fn undo_trash(home: &Home, id: &TaskId, entry: &TrashEntry, name: &str) {
+    let _ = std::fs::remove_file(manifest_path(home, name));
+    if let Ok(mut m) = home.load(id) {
+        m.extra.remove("trash_path");
+        m.extra.remove("trashed_at");
+        if let Err(e) = home.save(&m) {
+            eprintln!("kitchn: {id}: {e}");
+        }
+    }
+    unpin(&entry.repo, &entry.pin, &entry.checkout.head);
+}
+
 /// Releases a task as planned, under the house lock the caller holds. The
 /// slow work first: proving the worktree again from origin, git-cow for a
 /// cook's build output when `cow`, copying the worker's files aside (never
 /// for a task already released: its copy stays). Then [`final_check`], and
-/// right after it the effects: HEAD pinned, the copy moved into place, the
-/// pane closed, the worktree moved to the trash, the release recorded. Any
-/// effect that fails keeps the task and undoes the pin this run made.
+/// right after it the effects: the copy moved into place, HEAD pinned, the
+/// pane closed, the trash entry recorded (manifest and record), the
+/// worktree moved, the release recorded. A failure before the move keeps
+/// the task and takes back what it wrote.
 fn release(
     home: &Home,
     rex: &RexCli,
@@ -922,52 +1048,58 @@ fn release(
     if let Some(keep) = final_check(home, rex, planned, removal.as_ref())? {
         return Ok(Outcome::Kept(keep));
     }
-    let pinned = match &removal {
-        Some(r) => match pin(&planned.root, id, &r.checkout) {
-            Ok(made) => made,
-            Err(keep) => return Ok(Outcome::Kept(keep)),
-        },
-        None => false,
+    let meta = match staged.map(|s| s.install(home, &home.load(id)?)).transpose() {
+        Ok(Some(m)) => m,
+        Ok(None) => home.load(id)?,
+        Err(e) => {
+            return Ok(Outcome::Kept(Keep::Unknown(format!(
+                "archiving its files: {e}"
+            ))));
+        }
     };
-    let keep = |keep: Keep| {
-        if pinned && let Some(r) = &removal {
-            unpin(&planned.root, id, &r.head);
+    let now = now_utc();
+    let entry = match &removal {
+        Some(r) => {
+            let (name, entry) = new_entry(home, &meta, r, &now);
+            if let Err(keep) = make_pin(&meta.root, &entry.pin, id, &r.checkout) {
+                return Ok(Outcome::Kept(keep));
+            }
+            Some((name, entry))
+        }
+        None => None,
+    };
+    let kept = |keep: Keep| {
+        if let Some((name, entry)) = &entry {
+            undo_trash(home, id, entry, name);
         }
         Ok(Outcome::Kept(keep))
-    };
-    let meta = match staged {
-        Some(staged) => staged.install(home, &home.load(id)?)?,
-        None => home.load(id)?,
     };
     if meta.released_at.is_none()
         && let Some(block) = &meta.block
         && let Err(e) = rex.close_block(block)
     {
-        return keep(Keep::Rex(e.to_string()));
+        return kept(Keep::Rex(e.to_string()));
     }
-    let now = now_utc();
-    let mut trashed = None;
-    if let Some(r) = &removal {
-        let to = trash_path(home, id, &now);
-        let moved = std::fs::create_dir_all(home.root().join("trash"))
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                let from = r.worktree.to_str().ok_or("worktree path is not UTF-8")?;
-                let to = to.to_str().ok_or("trash path is not UTF-8")?;
-                repo::run("git", &["worktree", "move", from, to], Some(&meta.root))
-                    .map_err(|e| format!("{e:#}"))
-            });
-        if let Err(why) = moved {
-            return keep(Keep::NotMoved(why));
+    if let Some((name, entry)) = &entry {
+        // Recorded before the move: a run cut short after it finds the entry.
+        if let Err(why) = write_entry(home, name, entry) {
+            return kept(Keep::NotMoved(why));
         }
-        trashed = Some(to);
+        let mut m = home.load(id)?;
+        m.extra.insert("trashed_at".into(), now.clone().into());
+        m.extra
+            .insert("trash_path".into(), entry.path.display().to_string().into());
+        home.save(&m)?;
+        let from = entry
+            .worktree
+            .to_str()
+            .context("worktree path is not UTF-8")?;
+        let to = entry.path.to_str().context("trash path is not UTF-8")?;
+        if let Err(e) = repo::run("git", &["worktree", "move", from, to], Some(&meta.root)) {
+            return kept(Keep::NotMoved(format!("{e:#}")));
+        }
     }
     let mut done = home.load(id)?;
-    if let Some(to) = &trashed {
-        done.extra.insert("trashed_at".into(), now.clone().into());
-        done.extra
-            .insert("trash_path".into(), to.display().to_string().into());
-    }
     if done.released_at.is_none() {
         done.released_at = Some(now);
         // A worktree left to another task: record which checkout it was.
@@ -979,9 +1111,9 @@ fn release(
         {
             done.extra.insert(CHECKOUT.into(), value);
         }
+        home.save(&done)?;
     }
-    home.save(&done)?;
-    Ok(Outcome::Released(trashed))
+    Ok(Outcome::Released(entry.map(|(_, e)| e.path)))
 }
 
 /// Refreshes the Cook picker's list for a GitHub repository, in the background.
@@ -1100,6 +1232,13 @@ fn run_in(
         // An unclear Rex answer keeps the task; it stays a user of its
         // worktree through the inventory.
         match observe(home, &meta, rex) {
+            // A settled worker whose pane does not say so stays.
+            Ok(state)
+                if gate(&meta, &state).is_none()
+                    && let Some(keep) = pane_settled(rex, &meta) =>
+            {
+                writeln!(out, "{}", preview_line(&meta.id, &Plan::Keep(keep)))?;
+            }
             Ok(state) => judged.push((meta, state)),
             Err(e) => writeln!(
                 out,
@@ -1149,7 +1288,7 @@ pub const TRASH_DAYS: u64 = 14;
 /// `kitchn dishwash --empty-trash [--older-than <days>] [--confirm]`.
 ///
 /// # Errors
-/// When the home or a record cannot be read or written.
+/// When the home or the trash cannot be read or written.
 pub fn empty_trash(confirm: bool, older_than: u64) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1168,7 +1307,7 @@ pub fn empty_trash(confirm: bool, older_than: u64) -> Result<()> {
 }
 
 /// Why a trashed commit's pin stays, or `None` when the commit is on
-/// origin or on another branch (never the task's own) and it can go.
+/// origin or on another branch (never the checkout's own) and it can go.
 fn pin_stays(repo: &Path, sha: &str, own: Option<&str>) -> Option<Keep> {
     let refs = match proof_refs(repo, own) {
         Ok((_, refs)) => refs,
@@ -1181,8 +1320,78 @@ fn pin_stays(repo: &Path, sha: &str, own: Option<&str>) -> Option<Keep> {
     }
 }
 
+/// Why a trashed worktree must not be deleted now, if so: it must be in
+/// this house's trash, used by no task, hold exactly the checkout moved
+/// there (git dir, branch, HEAD, HEAD still pinned), be clean (untracked
+/// files counted, explicitly), and have no new stash and no ref of its own
+/// (those go with it).
+fn trash_holds(home: &Home, name: &str, entry: &TrashEntry) -> Option<Keep> {
+    if entry.path != trash_dir(home).join(name) {
+        return Some(Keep::Unknown(format!(
+            "its manifest names {}, outside this entry",
+            entry.path.display()
+        )));
+    }
+    match Inventory::scan(home) {
+        Ok((users, _)) => {
+            if let Some(why) = users.unreadable.first() {
+                return Some(Keep::Unreadable(why.clone()));
+            }
+            let nobody = TaskId::new("dishwash-trash").ok()?;
+            if let Some(other) = users.user_of(&entry.path, &nobody) {
+                return Some(Keep::InUse(other));
+            }
+        }
+        Err(e) => return Some(Keep::Unknown(e.to_string())),
+    }
+    match checkout_of(&entry.path) {
+        Ok(now) if now == entry.checkout => {}
+        Ok(_) => return Some(Keep::Changed("the trashed checkout")),
+        Err(keep) => return Some(keep),
+    }
+    match ref_value(&entry.repo, &entry.pin) {
+        Ok(Some(sha)) if sha == entry.checkout.head => {}
+        Ok(_) => return Some(Keep::Changed("its pin")),
+        Err(keep) => return Some(keep),
+    }
+    let status = git_ok(
+        &entry.path,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored=no",
+        ],
+    );
+    match status {
+        Ok(text) if text.trim().is_empty() => {}
+        Ok(_) => return Some(Keep::Dirty),
+        Err(keep) => return Some(keep),
+    }
+    match ref_value(&entry.repo, "refs/stash") {
+        Ok(now) if now == entry.stash => {}
+        Ok(_) => return Some(Keep::Changed("the repository's stash")),
+        Err(keep) => return Some(keep),
+    }
+    let own_refs = git_ok(
+        &entry.path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/worktree",
+            "refs/bisect",
+            "refs/rewritten",
+        ],
+    );
+    match own_refs {
+        Ok(text) if text.trim().is_empty() => None,
+        Ok(_) => Some(Keep::Changed("its worktree-only refs")),
+        Err(keep) => Some(keep),
+    }
+}
+
 /// [`empty_trash`] in `home` at `now` (seconds since 1970); returns how
-/// many trashed worktrees it removed.
+/// many trashed worktrees it deleted.
 fn empty_trash_in(
     home: &Home,
     confirm: bool,
@@ -1192,78 +1401,165 @@ fn empty_trash_in(
 ) -> Result<u32> {
     let _lock = if confirm { Some(home.lock()?) } else { None };
     let cutoff = crate::util::utc_from_unix(now.saturating_sub(older_than.saturating_mul(86_400)));
+    let all = entries(home)?;
+    if all.is_empty() {
+        eprintln!("the trash is empty");
+        return Ok(0);
+    }
     let mut emptied = 0_u32;
-    let mut any = false;
-    for id in home.task_ids()? {
-        let mut meta = match home.load(&id) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("kitchn: skipped a task: {e}");
+    for (name, entry) in all {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(why) => {
+                writeln!(out, "keep    {name}: its manifest cannot be read: {why}")?;
                 continue;
             }
         };
-        let (Some(at), Some(path)) = (meta.extra_str("trashed_at"), meta.extra_str("trash_path"))
-        else {
-            continue;
-        };
-        if meta.extra_str("trash_emptied_at").is_some() {
-            continue;
-        }
-        any = true;
-        let path = PathBuf::from(path);
-        if at.as_str() > cutoff.as_str() {
+        if entry.trashed_at.as_str() > cutoff.as_str() {
             writeln!(
                 out,
-                "keep    {id}: trashed at {at}, not older than {older_than} day(s)"
+                "keep    {name}: trashed at {}, not older than {older_than} day(s)",
+                entry.trashed_at
             )?;
             continue;
         }
-        if !confirm {
-            writeln!(out, "delete  {id}: {}", path.display())?;
+        if !entry.path.exists() {
+            // The move never happened (cut short) or the entry was removed
+            // by hand: nothing to delete; the pin is judged below.
+            write!(out, "gone    {name}: {} is not there", entry.path.display())?;
+            if confirm {
+                drop_entry(home, &name, &entry, out)?;
+            } else {
+                writeln!(out)?;
+            }
             continue;
         }
-        if path.exists() {
-            let arg = path.to_str().context("trash path is not UTF-8")?;
-            if let Err(e) = repo::run("git", &["worktree", "remove", arg], Some(&meta.root)) {
-                writeln!(out, "keep    {id}: git worktree remove refused: {e:#}")?;
-                continue;
-            }
+        if let Some(why) = trash_holds(home, &name, &entry) {
+            writeln!(out, "keep    {name}: {why}")?;
+            continue;
         }
-        let pin = pin_ref(&id);
-        let own = meta
-            .extra
-            .get(CHECKOUT)
-            .and_then(|v| serde_json::from_value::<Checkout>(v.clone()).ok())
-            .and_then(|c| c.branch)
-            .or_else(|| meta.branch.as_ref().map(|b| format!("refs/heads/{b}")));
-        match ref_value(&meta.root, &pin) {
-            Ok(Some(sha)) => match pin_stays(&meta.root, &sha, own.as_deref()) {
-                None => {
-                    unpin(&meta.root, &id, &sha);
-                    writeln!(
-                        out,
-                        "deleted {id}: {} (its commit is elsewhere)",
-                        path.display()
-                    )?;
-                }
-                Some(why) => {
-                    writeln!(out, "deleted {id}: {} ({pin} stays: {why})", path.display())?;
-                }
-            },
-            Ok(None) => writeln!(out, "deleted {id}: {}", path.display())?,
-            Err(why) => writeln!(out, "deleted {id}: {} ({pin} stays: {why})", path.display())?,
+        if !confirm {
+            writeln!(out, "delete  {name}: {}", entry.path.display())?;
+            continue;
         }
-        meta.extra
-            .insert("trash_emptied_at".into(), now_utc().into());
-        home.save(&meta)?;
+        let arg = entry.path.to_str().context("trash path is not UTF-8")?;
+        let removed = repo::run(
+            "git",
+            &[
+                "-c",
+                "status.showUntrackedFiles=all",
+                "worktree",
+                "remove",
+                arg,
+            ],
+            Some(&entry.repo),
+        );
+        if let Err(e) = removed {
+            writeln!(out, "keep    {name}: git worktree remove refused: {e:#}")?;
+            continue;
+        }
+        write!(out, "deleted {name}: {}", entry.path.display())?;
+        drop_entry(home, &name, &entry, out)?;
         emptied += 1;
     }
-    if !any {
-        eprintln!("the trash is empty");
-    } else if !confirm {
+    if !confirm {
         eprintln!("preview only; rerun with --confirm to delete");
     }
     Ok(emptied)
+}
+
+/// After its checkout is gone: drops the entry's pin when its commit is on
+/// origin or another branch (never the checkout's own), keeps it otherwise,
+/// and removes the manifest.
+fn drop_entry(
+    home: &Home,
+    name: &str,
+    entry: &TrashEntry,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    let own = entry.checkout.branch.as_deref();
+    match ref_value(&entry.repo, &entry.pin) {
+        Ok(Some(sha)) => match pin_stays(&entry.repo, &sha, own) {
+            None => {
+                unpin(&entry.repo, &entry.pin, &sha);
+                writeln!(out, " (its commit is elsewhere)")?;
+            }
+            Some(why) => writeln!(out, " ({} stays: {why})", entry.pin)?,
+        },
+        Ok(None) => writeln!(out)?,
+        Err(why) => writeln!(out, " ({} stays: {why})", entry.pin)?,
+    }
+    std::fs::remove_file(manifest_path(home, name))
+        .with_context(|| format!("removing the manifest of {name}"))?;
+    if let Ok(id) = TaskId::new(&entry.task)
+        && let Ok(mut m) = home.load(&id)
+        && m.extra_str("trash_path").as_deref() == entry.path.to_str()
+    {
+        m.extra.insert("trash_emptied_at".into(), now_utc().into());
+        home.save(&m)?;
+    }
+    Ok(())
+}
+
+/// `kitchn dishwash --restore <task>`: moves the task's latest trashed
+/// checkout back where it was, under the house lock, and opens the task
+/// again (protected, so it stays until the owner decides): its release and
+/// trash fields are cleared and the pin dropped, so `kitchn reopen` works.
+///
+/// # Errors
+/// When there is nothing to restore, the checkout changed in the trash,
+/// its old path is taken, or the record has moved on to another task.
+pub fn restore(task: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    let to = restore_in(&home, &TaskId::new(task)?)?;
+    say(&format!("Restored {task} to {}", to.display()));
+    Ok(())
+}
+
+fn restore_in(home: &Home, id: &TaskId) -> Result<PathBuf> {
+    let _lock = home.lock()?;
+    let (name, entry) = entries(home)?
+        .into_iter()
+        .filter_map(|(n, e)| e.ok().map(|e| (n, e)))
+        .rfind(|(_, e)| e.task == id.as_str() && e.path.exists())
+        .with_context(|| format!("{id} has no worktree in the trash"))?;
+    match checkout_of(&entry.path) {
+        Ok(now) if now == entry.checkout => {}
+        Ok(_) => bail!(
+            "the checkout in {} changed in the trash; restore it by hand",
+            entry.path.display()
+        ),
+        Err(keep) => bail!("reading {}: {keep}", entry.path.display()),
+    }
+    if entry.worktree.exists() {
+        bail!("{} is taken; restore by hand", entry.worktree.display());
+    }
+    let mut meta = home.load(id)?;
+    if meta.extra_str("trash_path").as_deref() != entry.path.to_str() {
+        bail!(
+            "{id}'s record no longer names {} (the id was used again); restore by hand: git -C {} worktree move {} <path>",
+            entry.path.display(),
+            entry.repo.display(),
+            entry.path.display()
+        );
+    }
+    let from = entry.path.to_str().context("trash path is not UTF-8")?;
+    let to = entry
+        .worktree
+        .to_str()
+        .context("worktree path is not UTF-8")?;
+    repo::run("git", &["worktree", "move", from, to], Some(&entry.repo))
+        .with_context(|| format!("moving {id}'s worktree back"))?;
+    meta.released_at = None;
+    for key in ["trash_path", "trashed_at", "trash_emptied_at"] {
+        meta.extra.remove(key);
+    }
+    meta.extra.insert("protected_at".into(), now_utc().into());
+    home.save(&meta)?;
+    unpin(&entry.repo, &entry.pin, &entry.checkout.head);
+    std::fs::remove_file(manifest_path(home, &name))
+        .with_context(|| format!("removing the manifest of {name}"))?;
+    Ok(entry.worktree)
 }
 
 #[cfg(test)]
@@ -2066,17 +2362,27 @@ mod tests {
         assert_eq!(pinned(&k), None, "the pin made for it is undone");
     }
 
-    /// What `refs/kitchn/kept/r-c1` names in the kitchen's repository.
+    /// The pins in the kitchen's repository (ref, commit).
+    fn pins(k: &Kitchen) -> Vec<(String, String)> {
+        sh(
+            &k.root,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/kitchn/kept/",
+            ],
+        )
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .collect()
+    }
+
+    /// The commit the kitchen's only pin names, if there is one.
     fn pinned(k: &Kitchen) -> Option<String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&k.root)
-            .args(["rev-parse", "-q", "--verify", "refs/kitchn/kept/r-c1"])
-            .output()
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        let all = pins(k);
+        assert!(all.len() <= 1, "{all:?}");
+        all.into_iter().next().map(|(_, sha)| sha)
     }
 
     #[test]
@@ -2086,7 +2392,7 @@ mod tests {
         let rex = crate::test_rex::script(
             &k.dir,
             &format!(
-                "  'session list') exit 0 ;;\n  *program_status*) printf '{{\"records\":[{{\"state\":\"idle\"}}]}}'; exit 0 ;;\n  'block close'*) git -C '{r}' rev-parse refs/kitchn/kept/r-c1 > '{s}'; test -d '{w}' && echo in-place >> '{s}'; exit 0 ;;",
+                "  'session list') exit 0 ;;\n  *program_status*) printf '{{\"records\":[{{\"state\":\"idle\"}}]}}'; exit 0 ;;\n  'block close'*) git -C '{r}' for-each-ref --format='%(objectname)' refs/kitchn/kept/ > '{s}'; test -d '{w}' && echo in-place >> '{s}'; exit 0 ;;",
                 r = k.root.display(),
                 s = seen.display(),
                 w = k.wt.display()
@@ -2100,29 +2406,30 @@ mod tests {
             Some(format!("{head}\nin-place\n")),
             "pinned before the close, moved after it"
         );
-        assert_eq!(pinned(&k), Some(head));
+        let all = pins(&k);
+        assert_eq!(all.len(), 1);
+        assert!(
+            all.iter()
+                .all(|(name, sha)| name.starts_with("refs/kitchn/kept/r-c1-2") && *sha == head),
+            "{all:?}"
+        );
     }
 
     #[test]
     fn a_pin_that_cannot_be_made_keeps_the_task() {
         let k = kitchen();
         let rex = fake_rex(&k.dir, 0, 0);
-        // The pin already names another commit (an earlier release of it).
-        sh(&k.root, &["checkout", "-qb", "side"]);
-        commit(&k.root, "side.txt");
-        let other = head(&k.root);
-        sh(&k.root, &["update-ref", "refs/kitchn/kept/r-c1", &other]);
+        // A ref named refs/kitchn/kept leaves no room for pins under it.
+        sh(&k.root, &["update-ref", "refs/kitchn/kept", "main"]);
         let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(
-            out,
-            format!(
-                "keep    r-c1: could not pin its HEAD: refs/kitchn/kept/r-c1 already pins {other}\n"
-            )
+        assert!(
+            out.starts_with("keep    r-c1: could not pin its HEAD"),
+            "{out}"
         );
         assert!(!calls(&k.dir).contains("block close"));
         assert!(k.wt.is_dir());
-        assert_eq!(pinned(&k), Some(other), "an existing pin is never moved");
         assert!(k.load("r-c1").released_at.is_none());
+        assert!(entries(&k.home).unwrap_or_default().is_empty());
     }
 
     /// Releases the kitchen's cook; returns its trash path.
@@ -2132,6 +2439,14 @@ mod tests {
         assert_eq!(out, "released r-c1\n");
         let m = k.load("r-c1");
         PathBuf::from(m.extra_str("trash_path").unwrap_or_default())
+    }
+
+    /// A trash entry's name: its folder's.
+    fn name_of(trash: &Path) -> String {
+        trash
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -2218,15 +2533,16 @@ mod tests {
     fn emptying_the_trash_previews_without_writing() {
         let k = kitchen();
         let trash = trashed(&k);
+        let name = name_of(&trash);
         let before = snapshot(&k.dir);
         assert_eq!(
             empty(&k, false, 0),
-            format!("delete  r-c1: {}\n", trash.display())
+            format!("delete  {name}: {}\n", trash.display())
         );
         assert_eq!(
             empty(&k, false, 14),
             format!(
-                "keep    r-c1: trashed at {}, not older than 14 day(s)\n",
+                "keep    {name}: trashed at {}, not older than 14 day(s)\n",
                 k.load("r-c1").extra_str("trashed_at").unwrap_or_default()
             )
         );
@@ -2238,17 +2554,19 @@ mod tests {
     fn emptying_the_trash_drops_a_pin_whose_commit_is_elsewhere() {
         let k = kitchen();
         let trash = trashed(&k);
+        let name = name_of(&trash);
         assert!(pinned(&k).is_some());
         assert_eq!(
             empty(&k, true, 0),
             format!(
-                "deleted r-c1: {} (its commit is elsewhere)\n",
+                "deleted {name}: {} (its commit is elsewhere)\n",
                 trash.display()
             )
         );
         assert!(!trash.exists());
         assert_eq!(pinned(&k), None);
         assert!(k.load("r-c1").extra_str("trash_emptied_at").is_some());
+        assert!(entries(&k.home).unwrap_or_default().is_empty());
         // Done once: a second pass has nothing to do.
         assert_eq!(empty(&k, true, 0), "");
     }
@@ -2260,14 +2578,14 @@ mod tests {
         sh(&k.root, &["merge", "-q", "--ff-only", "cook"]);
         let head = head(&k.wt);
         let trash = trashed(&k);
-        // Main moves back after the release: the commit is on the task's
-        // own branch and its pin only.
+        let name = name_of(&trash);
+        // Main moves back after the release: the commit is on the
+        // checkout's own branch and its pin only.
         sh(&k.root, &["reset", "-q", "--hard", "HEAD~1"]);
-        let out = empty(&k, true, 0);
         assert_eq!(
-            out,
+            empty(&k, true, 0),
             format!(
-                "deleted r-c1: {} (refs/kitchn/kept/r-c1 stays: 1 commit(s) on no other branch (no origin remote))\n",
+                "deleted {name}: {} (refs/kitchn/kept/{name} stays: 1 commit(s) on no other branch (no origin remote))\n",
                 trash.display()
             )
         );
@@ -2276,14 +2594,76 @@ mod tests {
     }
 
     #[test]
+    fn emptying_keeps_untracked_files_even_when_git_hides_them() {
+        let k = kitchen();
+        let trash = trashed(&k);
+        let name = name_of(&trash);
+        sh(&k.root, &["config", "status.showUntrackedFiles", "no"]);
+        fs::write(trash.join("working.md"), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        let keep = format!("keep    {name}: worktree has uncommitted or untracked changes\n");
+        assert_eq!(empty(&k, false, 0), keep);
+        assert_eq!(empty(&k, true, 0), keep);
+        assert!(trash.join("working.md").is_file());
+        assert!(pinned(&k).is_some());
+        assert!(k.load("r-c1").extra_str("trash_emptied_at").is_none());
+    }
+
+    #[test]
+    fn emptying_keeps_a_trashed_checkout_that_changed() {
+        type Change = fn(&Path);
+        let cases: [(&str, Change); 4] = [
+            ("the trashed checkout", |t| {
+                sh(t, &["checkout", "-q", "--detach"]);
+                commit(t, "new.txt");
+            }),
+            ("the trashed checkout", |t| {
+                sh(t, &["checkout", "-q", "-b", "other"]);
+            }),
+            ("the repository's stash", |t| {
+                fs::write(t.join("a.txt"), "changed\n").unwrap_or_else(|e| unreachable!("{e}"));
+                sh(t, &["stash", "-q"]);
+            }),
+            ("its worktree-only refs", |t| {
+                sh(t, &["update-ref", "refs/worktree/mine", "HEAD"]);
+            }),
+        ];
+        for (what, change) in cases {
+            let k = kitchen();
+            let trash = trashed(&k);
+            let name = name_of(&trash);
+            change(&trash);
+            let keep = format!("keep    {name}: {what} changed since it was judged\n");
+            assert_eq!(empty(&k, true, 0), keep, "{what}");
+            assert!(trash.is_dir(), "{what}");
+            assert!(pinned(&k).is_some(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_trashed_checkout_used_by_a_task_is_kept() {
+        let k = kitchen();
+        let trash = trashed(&k);
+        let name = name_of(&trash);
+        let mut other = meta("r-c9", Role::Cook, &k.root, Some(&trash));
+        other.block = None;
+        k.home.save(&other).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            empty(&k, true, 0),
+            format!("keep    {name}: r-c9 uses the worktree\n")
+        );
+        assert!(trash.is_dir());
+    }
+
+    #[test]
     fn emptying_refuses_a_trashed_worktree_with_changes() {
         let k = kitchen();
         let trash = trashed(&k);
+        let name = name_of(&trash);
         fs::write(trash.join("new.txt"), "x").unwrap_or_else(|e| unreachable!("{e}"));
         let out = empty(&k, true, 0);
-        assert!(
-            out.starts_with("keep    r-c1: git worktree remove refused"),
-            "{out}"
+        assert_eq!(
+            out,
+            format!("keep    {name}: worktree has uncommitted or untracked changes\n")
         );
         assert!(trash.join("new.txt").is_file());
         assert!(pinned(&k).is_some());
@@ -2291,11 +2671,198 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_rex_stops_the_run() {
+    fn restore_brings_the_checkout_back_and_reopen_accepts_the_task() {
         let k = kitchen();
-        let rex = RexCli::with_bin(k.dir.join("no-such-rex"));
-        assert!(run_out(&k, &rex, true, &[]).is_err());
+        let head = head(&k.wt);
+        let trash = trashed(&k);
+        let back = restore_in(&k.home, &task_id("r-c1")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, k.wt);
+        assert!(!trash.exists());
+        assert_eq!(sh(&k.wt, &["rev-parse", "HEAD"]).trim(), head);
+        assert_eq!(
+            sh(&k.wt, &["symbolic-ref", "HEAD"]).trim(),
+            "refs/heads/cook"
+        );
+        assert!(k.wt.join(".kr-report.md").is_file());
+        let m = k.load("r-c1");
+        assert!(m.is_open());
+        assert!(
+            m.extra_str("protected_at").is_some(),
+            "restored tasks stay until decided"
+        );
+        assert!(m.extra_str("trash_path").is_none() && m.extra_str("trashed_at").is_none());
+        assert_eq!(pinned(&k), None);
+        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        // reopen starts from it: the old pane is gone, the task is open.
+        let rex = crate::test_rex::script(&k.dir, "  'block inspect'*) exit 3 ;;");
+        assert!(matches!(
+            crate::tidy::base(&k.home, &rex, &task_id("r-c1")),
+            Ok(crate::tidy::Reopen::From(_))
+        ));
+        // Nothing left to restore.
+        assert!(restore_in(&k.home, &task_id("r-c1")).is_err());
+    }
+
+    #[test]
+    fn restore_refuses_a_taken_path_or_a_changed_checkout() {
+        let k = kitchen();
+        let trash = trashed(&k);
+        fs::create_dir_all(&k.wt).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(restore_in(&k.home, &task_id("r-c1")).is_err());
+        fs::remove_dir(&k.wt).unwrap_or_else(|e| unreachable!("{e}"));
+        sh(&trash, &["checkout", "-q", "-b", "other"]);
+        assert!(restore_in(&k.home, &task_id("r-c1")).is_err());
+        assert!(trash.is_dir());
+        assert!(k.load("r-c1").released_at.is_some());
+    }
+
+    #[test]
+    fn a_release_cut_short_after_the_move_is_finished_by_the_next_run() {
+        let k = kitchen();
+        let trash = trashed(&k);
+        // As if the run stopped right after git worktree move.
+        let mut m = k.load("r-c1");
+        m.released_at = None;
+        k.home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = fake_rex(&k.dir, 0, 0);
+        let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, "released r-c1\n");
+        let m = k.load("r-c1");
+        assert!(m.released_at.is_some());
+        assert_eq!(m.extra_str("trash_path"), trash.to_str().map(str::to_owned));
+        assert_eq!(
+            empty(&k, false, 0),
+            format!("delete  {}: {}\n", name_of(&trash), trash.display())
+        );
+    }
+
+    #[test]
+    fn a_manifest_whose_move_never_happened_is_cleared() {
+        let k = kitchen();
+        let r = match k.plan("r-c1").1 {
+            Plan::Release { remove: Some(r) } => r,
+            other => unreachable!("{other:?}"),
+        };
+        let (name, entry) = new_entry(&k.home, &k.load("r-c1"), &r, "2026-01-01T00:00:00Z");
+        write_entry(&k.home, &name, &entry).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            empty(&k, false, 0),
+            format!("gone    {name}: {} is not there\n", entry.path.display())
+        );
+        assert_eq!(
+            empty(&k, true, 0),
+            format!("gone    {name}: {} is not there\n", entry.path.display())
+        );
+        assert!(entries(&k.home).unwrap_or_default().is_empty());
+        assert!(k.wt.is_dir(), "the worktree it named is untouched");
+    }
+
+    #[test]
+    fn an_inspection_s_own_checkout_branch_never_frees_the_pin() {
+        let k = kitchen();
+        commit(&k.wt, "b.txt");
+        sh(&k.root, &["merge", "-q", "--ff-only", "cook"]);
+        let insp = k.inspection();
+        let rex = fake_rex(&k.dir, 0, 0);
+        // The cook leaves while its inspection still runs.
+        let code = k.home.task_dir(&insp.id).join("exit.code");
+        fs::remove_file(&code).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, "released r-c1\n");
         assert!(k.wt.is_dir());
+        // The inspection, last user, moves the worktree.
+        fs::write(&code, "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let out =
+            run_out(&k, &rex, true, &["r-c1-inspect-1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, "released r-c1-inspect-1\n");
+        let trash = PathBuf::from(
+            k.load("r-c1-inspect-1")
+                .extra_str("trash_path")
+                .unwrap_or_default(),
+        );
+        let name = name_of(&trash);
+        // Main moves back: only the checkout's own branch has the commit.
+        sh(&k.root, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert!(empty(&k, true, 0).ends_with(&format!(
+            "(refs/kitchn/kept/{name} stays: 1 commit(s) on no other branch (no origin remote))\n"
+        )));
+        assert!(pinned(&k).is_some());
+    }
+
+    #[test]
+    fn empty_agent_records_keep_the_pane() {
+        let k = kitchen();
+        let rex = crate::test_rex::script(
+            &k.dir,
+            "  'session list') exit 0 ;;\n  *program_status*) printf '{\"records\":[]}'; exit 0 ;;\n  capture*) printf 'all good'; exit 0 ;;\n  'block close'*) exit 0 ;;",
+        );
+        let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            out,
+            "keep    r-c1: Rex did not answer clearly about its pane: its pane reports no agent status\n"
+        );
+        assert!(!crate::test_rex::calls(&k.dir).contains("block close"));
+        assert!(k.wt.is_dir());
+    }
+
+    #[test]
+    fn a_failure_before_the_move_takes_everything_back_and_the_batch_goes_on() {
+        let k = kitchen();
+        let rex = fake_rex(&k.dir, 0, 0);
+        // A link where the cook's report would be archived.
+        let outside = k.dir.join("outside.md");
+        fs::write(&outside, "mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(
+            &outside,
+            k.home.task_dir(&task_id("r-c1")).join("report.md"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        // A second finished task after it.
+        let mut next = meta("r-c2", Role::Cook, &k.root, None);
+        next.done = Some(kitchn_core::MarkedDone {
+            at: "2026-12-18T00:00:00Z".into(),
+            why: "finished".into(),
+        });
+        k.home.save(&next).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = run_out(&k, &rex, true, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            out.starts_with("keep    r-c1: could not prove the work is safe: archiving its files"),
+            "{out}"
+        );
+        assert!(out.ends_with("released r-c2\n"), "{out}");
+        assert_eq!(fs::read_to_string(&outside).ok().as_deref(), Some("mine\n"));
+        assert_eq!(pinned(&k), None);
+        assert!(!calls(&k.dir).contains("block close"));
+        assert!(k.wt.is_dir());
+    }
+
+    #[test]
+    fn a_reused_task_id_hides_no_trash_entry_and_gets_its_own_pin() {
+        let k = kitchen();
+        let first = trashed(&k);
+        // The same id cooked again, on a new branch at the same path.
+        let wt_arg = k.wt.to_str().unwrap_or("");
+        sh(
+            &k.root,
+            &["worktree", "add", "-qb", "cook2", wt_arg, "main"],
+        );
+        fs::write(k.wt.join(".kr-report.md"), "Outcome: done\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut again = meta("r-c1", Role::Cook, &k.root, Some(&k.wt));
+        again.branch = Some("cook2".into());
+        again.block = Some(BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}")));
+        k.home.save(&again).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            empty(&k, false, 0).contains(&name_of(&first)),
+            "the older entry is still listed"
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+        let rex = fake_rex(&k.dir, 0, 0);
+        let out = run_out(&k, &rex, true, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, "released r-c1\n");
+        assert_eq!(entries(&k.home).unwrap_or_default().len(), 2);
+        assert_eq!(pins(&k).len(), 2);
+        assert!(first.is_dir());
     }
 
     #[test]

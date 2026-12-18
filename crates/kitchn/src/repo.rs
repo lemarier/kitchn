@@ -91,13 +91,15 @@ impl Repo {
         self.git(args).is_ok()
     }
 
-    /// `origin/HEAD`'s branch, else `origin/main`.
+    /// Whether the checkout has an `origin` remote to fetch from.
+    pub fn has_origin(&self) -> bool {
+        has_origin(&self.root)
+    }
+
+    /// `origin/HEAD`'s branch, else `origin/main`; without `origin`, the
+    /// checkout's current branch.
     pub fn default_base(&self) -> String {
-        self.git(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
-            .map(|s| s.trim().to_owned())
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "origin/main".into())
+        default_base(&self.root)
     }
 
     /// Open issues this issue waits on: GitHub's "blocked by" links, else
@@ -250,6 +252,24 @@ pub fn cook_worktree(repo: &Repo, path: &Path, branch: &str, base: &str) -> Resu
         .map(drop)
 }
 
+fn has_origin(root: &Path) -> bool {
+    run("git", &["remote", "get-url", "origin"], Some(root)).is_ok()
+}
+
+fn default_base(root: &Path) -> String {
+    let short = |r: &str| {
+        run("git", &["symbolic-ref", "-q", "--short", r], Some(root))
+            .map(|s| s.trim().to_owned())
+            .ok()
+            .filter(|s| !s.is_empty())
+    };
+    if has_origin(root) {
+        short("refs/remotes/origin/HEAD").unwrap_or_else(|| "origin/main".into())
+    } else {
+        short("HEAD").unwrap_or_else(|| "HEAD".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +305,41 @@ mod tests {
         exclude_add(tmp.path(), "/.kr-report.md").unwrap_or_else(|e| unreachable!("{e}"));
         let text = fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap_or_default();
         assert_eq!(text.matches("/.kr-report.md").count(), 1);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        run("git", args, Some(dir)).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn default_base_without_origin_is_the_current_branch() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        git_in(tmp.path(), &["init", "-q", "-b", "trunk"]);
+        assert!(!has_origin(tmp.path()));
+        assert_eq!(default_base(tmp.path()), "trunk");
+    }
+
+    #[test]
+    fn default_base_with_origin_falls_back_to_origin_main() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        git_in(tmp.path(), &["init", "-q", "-b", "trunk"]);
+        git_in(
+            tmp.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.org/team/app.git",
+            ],
+        );
+        assert!(has_origin(tmp.path()));
+        assert_eq!(default_base(tmp.path()), "origin/main");
+    }
+
+    #[test]
+    fn has_origin_is_false_outside_git() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!has_origin(tmp.path()));
+        assert_eq!(default_base(tmp.path()), "HEAD");
     }
 }

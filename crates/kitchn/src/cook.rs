@@ -384,7 +384,9 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let model = args.model.clone().or(station_model);
     let prefix = config.branch_prefix.clone();
     let branch = format!("{prefix}{}", slugify(&issue.title, 32));
-    repo.git(&["fetch", "-q", "origin"])?;
+    if repo.has_origin() {
+        repo.git(&["fetch", "-q", "origin"])?;
+    }
     let (base, stack) = args
         .order
         .base(&repo, &home, &issue.body, args.base.clone())?;

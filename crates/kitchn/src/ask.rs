@@ -248,6 +248,27 @@ fn echo_to_sous(asker: &str, by: AnswerBy, caller: Option<&str>) -> bool {
     }
 }
 
+/// Refuses an owner-only answer unless the owner gives it: the caller is
+/// read from `KR_TASK` ([`crate::memory::Caller::of`]), not from `--by`, so
+/// a worker cannot answer as the owner. The owner answers from a terminal
+/// or the board; the project's own sous-chef may relay the owner's words
+/// from its tab (`--relayed`), as it does for every owner answer.
+fn owner_answers(home: &Home, sous: &str, caller: Option<&str>, by: AnswerBy) -> Result<()> {
+    use crate::memory::Caller;
+    let allowed = match (Caller::of(home, caller)?, by) {
+        (Caller::Owner, AnswerBy::Owner | AnswerBy::OwnerInChat) => true,
+        (Caller::SousChef { project }, AnswerBy::OwnerInChat) => project == sous,
+        (Caller::Owner | Caller::SousChef { .. }, AnswerBy::SousChef | AnswerBy::Owner)
+        | (Caller::Worker(_), AnswerBy::SousChef | AnswerBy::Owner | AnswerBy::OwnerInChat) => {
+            false
+        }
+    };
+    if !allowed {
+        bail!("kitchn answer --by owner, from the owner's terminal or the board");
+    }
+    Ok(())
+}
+
 /// `kitchn answer`.
 pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
     let home = Home::from_env()?;
@@ -265,11 +286,9 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
     if let Some(sous) = crate::sous::of_task(&home, id) {
         // The keeps-closing notice: the owner's answer reopens it or turns it off.
         if let Some(n) = crate::keepalive::notice_answered(&home, &sous.name, only) {
-            if by == AnswerBy::SousChef {
-                bail!(
-                    "only the owner answers Q{n}, the keeps-closing notice (kitchn answer --by owner)"
-                );
-            }
+            owner_answers(&home, &sous.name, caller.as_deref(), by).with_context(|| {
+                format!("only the owner answers Q{n}, the keeps-closing notice")
+            })?;
             return crate::keepalive::answer_notice(
                 &home,
                 &sous.name,
@@ -341,6 +360,36 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_owner_or_its_relaying_sous_chef_answers_an_owner_only_choice() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        crate::sous::Sous::new(&home, "eu")
+            .save(&crate::sous::SousMeta {
+                name: "eu".into(),
+                root: "/r/eu".into(),
+                ..crate::sous::SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let worker = marked_cook(&home);
+        let worker = Some(worker.id.as_str());
+        let ok = |caller, by| owner_answers(&home, "eu", caller, by).is_ok();
+        // A worker, whatever --by it passes.
+        assert!(!ok(worker, AnswerBy::Owner), "a worker passing --by owner");
+        assert!(!ok(worker, AnswerBy::OwnerInChat));
+        assert!(!ok(worker, AnswerBy::SousChef));
+        // The owner's terminal or board.
+        assert!(ok(None, AnswerBy::Owner));
+        assert!(ok(Some("eu-board"), AnswerBy::Owner));
+        assert!(!ok(None, AnswerBy::SousChef));
+        // The sous-chef relays the owner's words; it never answers as owner.
+        assert!(ok(Some("eu-sous"), AnswerBy::OwnerInChat));
+        assert!(!ok(Some("eu-sous"), AnswerBy::Owner));
+        assert!(!ok(Some("eu-sous"), AnswerBy::SousChef));
+        // A KR_TASK kitchn does not know is no one's authority.
+        assert!(!ok(Some("nobody-i1"), AnswerBy::Owner));
+    }
 
     fn marked_cook(home: &Home) -> TaskMeta {
         let meta: TaskMeta = serde_json::from_value(serde_json::json!({

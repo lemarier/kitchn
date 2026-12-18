@@ -160,9 +160,18 @@ pub fn collect(home: &Home, meta: &TaskMeta) -> Result<TaskMeta> {
 /// # Errors
 /// When its files cannot be collected or Rex answers something unexpected.
 pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
-    let meta = collect(home, meta)?;
+    read_state(home, &collect(home, meta)?, rex)
+}
+
+/// The worker's state by the rules of [`state_of`], without collecting its
+/// files first: it writes nothing. A cook's report is read in its worktree,
+/// or as last collected; other results as last collected.
+///
+/// # Errors
+/// When Rex answers something unexpected.
+pub fn read_state(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskState> {
     let dir = home.task_dir(&meta.id);
-    let out = output_path(home, &meta);
+    let out = output_path(home, meta);
     let Some(block) = &meta.block else {
         return Ok(TaskState::Failed);
     };
@@ -188,10 +197,15 @@ pub fn state_of(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<TaskStat
         return Ok(TaskState::Done);
     }
     // Interactive: settled when its final file exists and it stopped working.
+    let in_worktree = meta
+        .worktree
+        .as_deref()
+        .map(|wt| wt.join(COOK_REPORT))
+        .filter(|r| meta.role == Role::Cook && non_empty(r));
     let final_file = if meta.role == Role::Gardener {
         dir.join("plan/outcome.md")
     } else {
-        out.clone()
+        in_worktree.unwrap_or_else(|| out.clone())
     };
     let finished = non_empty(&final_file) && !(meta.role == Role::Cook && is_draft(&final_file));
     let Some(status) = rex.program_status(block)? else {
@@ -331,6 +345,44 @@ mod tests {
         let wt = tmp.path().join("wt");
         fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
         (tmp, home, wt)
+    }
+
+    #[test]
+    fn reading_the_state_writes_nothing() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        let dir = home.task_dir(&m.id);
+        fs::write(dir.join("agent.used"), "codex").unwrap_or_else(|e| unreachable!("{e}"));
+        let record = fs::read(dir.join("meta.json")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read_state(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read_state(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        assert!(!dir.join("report.md").exists());
+        assert_eq!(fs::read(dir.join("meta.json")).ok(), Some(record));
+    }
+
+    #[test]
+    fn a_draft_report_in_the_worktree_still_reads_as_working() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        fs::write(wt.join(COOK_REPORT), "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read_state(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Working)
+        );
+        // Without a pane, a task with no final result has failed.
+        let mut gone = m.clone();
+        gone.block = None;
+        assert_eq!(
+            read_state(&home, &gone, &agent("idle")).ok(),
+            Some(TaskState::Failed)
+        );
     }
 
     #[test]

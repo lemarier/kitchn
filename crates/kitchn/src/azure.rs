@@ -70,7 +70,8 @@ impl AzureRepo {
         format!("https://dev.azure.com/{}", self.org)
     }
 
-    fn project_url(&self) -> String {
+    /// The project's page, `https://dev.azure.com/<org>/<project>`.
+    pub(crate) fn project_url(&self) -> String {
         format!("{}/{}", self.org_url(), self.project.replace(' ', "%20"))
     }
 
@@ -203,6 +204,14 @@ impl AzureRepo {
             &self.project_url(),
             checked_at,
         ))
+    }
+
+    /// A pull request as `az repos pr show` gives it.
+    ///
+    /// # Errors
+    /// When `az` fails.
+    pub fn pr_json(&self, number: u64) -> Result<serde_json::Value> {
+        self.az(&["repos", "pr", "show", "--id", &number.to_string()])
     }
 
     /// A pull request's active review threads, as Markdown.

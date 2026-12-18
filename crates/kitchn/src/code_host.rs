@@ -525,6 +525,44 @@ impl CodeHost {
         }
     }
 
+    /// A change request's text, state and exact head, for a review.
+    ///
+    /// # Errors
+    /// When there is no code host, it does not answer, or its answer does not read.
+    pub fn change_head(&self, number: u64) -> Result<crate::change_head::ChangeHead> {
+        match self {
+            Self::GitHub { slug, .. } => crate::change_head::from_github(&self.gh(&[
+                "pr",
+                "view",
+                &number.to_string(),
+                "-R",
+                slug,
+                "--json",
+                crate::change_head::GITHUB_FIELDS,
+            ])?),
+            Self::GitLab { .. } => {
+                crate::change_head::from_gitlab(&self.gitlab(&format!("merge_requests/{number}"))?)
+            }
+            Self::Azure(az) => crate::change_head::from_azure(&az.pr_json(number)?, az),
+            Self::Local { .. } => bail!("this repository has no code host, so no pull requests"),
+        }
+    }
+
+    /// What `git fetch origin <ref>` names to get a change request's head:
+    /// GitHub's and GitLab's own refs (which forks reach too); on Azure DevOps,
+    /// which keeps none, its source branch.
+    ///
+    /// # Errors
+    /// When there is no code host.
+    pub fn change_ref(&self, change: &crate::change_head::ChangeHead) -> Result<String> {
+        match self {
+            Self::GitHub { .. } => Ok(format!("refs/pull/{}/head", change.number)),
+            Self::GitLab { .. } => Ok(format!("refs/merge-requests/{}/head", change.number)),
+            Self::Azure(_) => Ok(format!("refs/heads/{}", change.head_branch)),
+            Self::Local { .. } => bail!("this repository has no code host, so no pull requests"),
+        }
+    }
+
     /// Runs `gh` with `args` (GitHub only), for queries kept beside their parser.
     ///
     /// # Errors

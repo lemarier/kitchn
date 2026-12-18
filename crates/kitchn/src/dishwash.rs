@@ -1998,14 +1998,15 @@ mod tests {
         let started = Instant::now();
         let input = "x".repeat(4 << 20);
         let r = run_bounded(
-            Command::new("sleep").arg("5"),
+            Command::new("sleep").arg("30"),
             &input,
             Duration::from_millis(300),
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(r, None);
+        // Far below the child's 30 s, with room for a loaded machine.
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(10),
             "{:?}",
             started.elapsed()
         );
@@ -2014,8 +2015,13 @@ mod tests {
     #[test]
     fn a_helper_holding_the_output_open_is_killed_with_its_group() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let marker = tmp.path().join("marker");
-        let script = format!("(sleep 1; touch '{}') & echo hi", marker.display());
+        let pid_file = tmp.path().join("helper.pid");
+        // The helper records itself before the direct child prints and exits.
+        let script = format!(
+            "sh -c 'echo $$ > {p}; exec sleep 30' & \
+             while [ ! -s {p} ]; do sleep 0.01; done; echo hi",
+            p = pid_file.display()
+        );
         let started = Instant::now();
         let r = run_bounded(
             Command::new("sh").args(["-c", &script]),
@@ -2024,9 +2030,23 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(r, None, "the direct child exited, its helper kept stdout");
-        assert!(started.elapsed() < Duration::from_secs(1));
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(!marker.exists(), "the helper was killed with the group");
+        // Not held until the helper's 30 s end, with room for a loaded machine.
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let pid = fs::read_to_string(&pid_file).unwrap_or_default();
+        let pid = pid.trim();
+        assert!(!pid.is_empty());
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let waiting = Instant::now();
+        while alive() && waiting.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "the helper {pid} was killed with the group");
     }
 
     #[test]
@@ -2046,7 +2066,7 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(stalled, None);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert!(
             run_bounded(
                 &mut Command::new("/no/such/program"),

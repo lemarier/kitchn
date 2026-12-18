@@ -1204,8 +1204,9 @@ mod tests {
         // A command that never reads a payload larger than a pipe holds.
         let big = vec![b'x'; 4 * 1024 * 1024];
         assert!(run_user_line("sleep 30", &big, LIMIT).is_empty());
+        // Far below one child's 30 s, with room for a loaded machine.
         assert!(
-            began.elapsed() < Duration::from_secs(3),
+            began.elapsed() < Duration::from_secs(10),
             "{:?}",
             began.elapsed()
         );
@@ -1232,7 +1233,7 @@ mod tests {
                 .is_ok_and(|s| s.success())
         };
         let began = Instant::now();
-        while alive() && began.elapsed() < Duration::from_secs(3) {
+        while alive() && began.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!alive(), "sleep {pid} outlived the timeout");
@@ -1248,10 +1249,11 @@ mod tests {
     #[test]
     fn a_child_left_holding_the_output_does_not_hold_the_line() {
         let began = Instant::now();
-        let out = run_user_line("(sleep 30 &); echo mine", b"{}", Duration::from_secs(5));
+        // A limit past the child's 30 s, so only not waiting for it is quick.
+        let out = run_user_line("(sleep 30 &); echo mine", b"{}", Duration::from_mins(1));
         assert_eq!(out, b"mine\n");
         assert!(
-            began.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(10),
             "{:?}",
             began.elapsed()
         );
@@ -1287,29 +1289,29 @@ mod tests {
     #[test]
     fn codex_falls_back_to_an_older_log_when_the_newest_has_no_limits() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let day = dir.path().join("2026/12/18");
-        fs::create_dir_all(&day).unwrap_or_else(|e| unreachable!("{e}"));
-        let older = dir.path().join("2026/12/17");
-        fs::create_dir_all(&older).unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(older.join("rollout-a.jsonl"), ROLLOUT).unwrap_or_else(|e| unreachable!("{e}"));
-        std::thread::sleep(Duration::from_millis(20));
-        fs::write(
-            day.join("rollout-b.jsonl"),
+        rollout(dir.path(), "2026/12/17", "rollout-a.jsonl", ROLLOUT, 60);
+        // Changed after the older one, without limits.
+        rollout(
+            dir.path(),
+            "2026/12/18",
+            "rollout-b.jsonl",
             "{\"type\":\"session_meta\",\"payload\":{\"type\":\"x\"}}\n",
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
+            0,
+        );
         let got = read_codex(dir.path());
         assert_eq!(got.len(), 2);
         assert!(read_codex(&dir.path().join("missing")).is_empty());
     }
 
-    /// Writes a session log under `sessions/<day>` changed `age` seconds ago.
+    /// Writes a session log under `sessions/<day>` changed `age` seconds
+    /// before [`NOW`]: a fixed time, so the logs' order never depends on
+    /// when the test runs.
     fn rollout(sessions: &Path, day: &str, name: &str, text: &str, age: u64) {
         let dir = sessions.join(day);
         fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
         let path = dir.join(name);
         fs::write(&path, text).unwrap_or_else(|e| unreachable!("{e}"));
-        let when = SystemTime::now() - Duration::from_secs(age);
+        let when = UNIX_EPOCH + Duration::from_secs(NOW - age);
         File::options()
             .write(true)
             .open(&path)

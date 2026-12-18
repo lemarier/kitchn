@@ -66,6 +66,7 @@ fn tidy_keeps_a_tab_whose_task_still_runs_something() {
             })
             .map(str::to_owned)
     });
+    crate::harness::next_second();
     k.kitchn(&["done", &id, "settled"]).ok("kitchn done");
 
     let line = tidy_line(&k, &id);
@@ -227,6 +228,7 @@ fn a_refused_rex_call_is_an_error_not_a_closed_pane() {
     k.agents(&cook_that(false));
     let (id, block, _) = k.cook("Count the shop's visitors");
     reported(&k, &id);
+    crate::harness::next_second();
     k.kitchn(&["done", &id, "settled"]).ok("kitchn done");
 
     // Rex refuses to close it: the pane stays, and so does the record.

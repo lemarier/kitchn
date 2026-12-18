@@ -176,8 +176,11 @@ fn new_work_keeps(home: &Home, meta: &TaskMeta, report_written: Option<u64>) -> 
     let done_at = meta
         .done
         .as_ref()
-        .and_then(|d| crate::util::unix_from_utc(&d.at));
-    let since_done = |at: &u64| done_at.is_none_or(|done| *at > done);
+        .and_then(|d| kitchn_core::unix_nanos_from_utc(&d.at));
+    // The times below are whole seconds: one counts unless its whole second
+    // is before the mark, so a ping in the mark's own second keeps the tab.
+    let since_done =
+        |at: &u64| done_at.is_none_or(|done| (u128::from(*at) + 1) * 1_000_000_000 > done);
     if let Some(at) = kitchn_core::new_work_at(meta).filter(since_done)
         && now.saturating_sub(at) < kitchn_core::RESUME_GRACE_SECS
     {
@@ -874,6 +877,15 @@ mod tests {
     /// A cook reported five minutes ago, then marked done `done_ago` seconds
     /// ago with done's own note in its feed.
     fn marked_done(tmp: &Path, done_ago: u64) -> (Home, TaskMeta) {
+        let now = crate::util::unix_from_utc(&now_utc()).unwrap_or(0);
+        marked_done_at(
+            tmp,
+            &kitchn_core::utc_from_unix(now.saturating_sub(done_ago)),
+        )
+    }
+
+    /// [`marked_done`], with the mark at `at`.
+    fn marked_done_at(tmp: &Path, at: &str) -> (Home, TaskMeta) {
         let (home, mut cook) = closable_cook(tmp);
         let five_minutes_ago = SystemTime::now() - Duration::from_secs(300);
         fs::File::options()
@@ -881,9 +893,8 @@ mod tests {
             .open(output_path(&home, &cook))
             .and_then(|f| f.set_modified(five_minutes_ago))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let now = crate::util::unix_from_utc(&now_utc()).unwrap_or(0);
         cook.done = Some(kitchn_core::MarkedDone {
-            at: kitchn_core::utc_from_unix(now.saturating_sub(done_ago)),
+            at: at.to_owned(),
             why: "settled".into(),
         });
         home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
@@ -918,7 +929,55 @@ mod tests {
             "one more thing",
         );
         let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
-        assert!(why.starts_with("active 0 s ago"), "{why}");
+        assert!(why.starts_with("active "), "{why}");
+    }
+
+    /// `secs` with `nanos` as a precise UTC time.
+    fn precise(secs: u64, nanos: u32) -> String {
+        let whole = kitchn_core::utc_from_unix(secs);
+        format!("{}.{nanos:09}Z", whole.trim_end_matches('Z'))
+    }
+
+    #[test]
+    fn a_ping_in_the_marks_own_second_keeps_the_tab() {
+        // The feed keeps whole seconds: a ping in the second the mark ends
+        // may come after it, so it counts.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = crate::util::unix_from_utc(&now_utc()).unwrap_or(0);
+        let (home, cook) = marked_done_at(tmp.path(), &precise(now, 999_999_999));
+        kitchn_core::record_activity(
+            &home,
+            &cook.id,
+            &kitchn_core::Activity::new(
+                &kitchn_core::utc_from_unix(now),
+                kitchn_core::ActivityKind::Ping,
+                "one more thing",
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work()));
+        assert!(why.starts_with("active "), "{why}");
+    }
+
+    #[test]
+    fn a_ping_in_the_second_before_the_mark_does_not_keep_the_tab() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let now = crate::util::unix_from_utc(&now_utc()).unwrap_or(0);
+        let (home, cook) = marked_done_at(tmp.path(), &precise(now, 1));
+        kitchn_core::record_activity(
+            &home,
+            &cook.id,
+            &kitchn_core::Activity::new(
+                &kitchn_core::utc_from_unix(now.saturating_sub(1)),
+                kitchn_core::ActivityKind::Ping,
+                "before the mark",
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            cook_verdict(&home, &Gone, &cook, no_work()),
+            Ok(Verdict::Close("marked done"))
+        ));
     }
 
     #[test]

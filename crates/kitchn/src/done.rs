@@ -6,8 +6,6 @@
 use anyhow::{Result, bail};
 use kitchn_core::{ActivityKind, Home, TaskId};
 
-use crate::util::now_utc;
-
 /// How done's own note in the task's feed starts; tidy does not count it
 /// as the cook's activity.
 pub const NOTE: &str = "marked done: ";
@@ -25,7 +23,9 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
             return Some(done.why.clone());
         }
         meta.done = Some(kitchn_core::MarkedDone {
-            at: now_utc(),
+            // To the nanosecond: tidy tells a ping just after the mark
+            // from one just before it.
+            at: kitchn_core::now_utc_precise(),
             why: why.clone(),
         });
         None

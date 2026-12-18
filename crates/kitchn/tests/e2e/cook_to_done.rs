@@ -166,6 +166,7 @@ fn fix_round(k: &Kitchen, cook: &Cook, inspection: &str) -> String {
 /// Done by hand, then tidy closes its pane at once.
 fn done_and_tidy(k: &Kitchen, cook: &Cook, block: &str) {
     let id = &cook.id;
+    crate::harness::next_second();
     k.kitchn(&["done", id, "fixed", "and", "inspected"])
         .ok("kitchn done");
     assert_eq!(k.task(id)["done"]["why"], "fixed and inspected");

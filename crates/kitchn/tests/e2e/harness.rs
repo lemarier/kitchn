@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -120,6 +120,20 @@ pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Waits for the clock to reach the next whole second. kitchn's feed keeps
+/// whole seconds and `kitchn done` counts what shares its mark's second, so
+/// a scenario that marks a cook done just after its last activity waits
+/// first, as an owner would.
+pub fn next_second() {
+    let secs = || {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let start = secs();
+    wait_for("the next second", || (secs() > start).then_some(()));
 }
 
 /// The first `program` on this process's `PATH`.

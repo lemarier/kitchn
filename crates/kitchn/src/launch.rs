@@ -1,6 +1,6 @@
 //! Starting agents in Rex tabs and panes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
@@ -260,20 +260,59 @@ pub struct Headless<'a> {
     pub place: Place,
 }
 
+/// A previous run's files, moved to `<file>.prev` while a new run starts:
+/// put back when it does not start, removed when it does.
+#[derive(Debug)]
+struct SetAside(Vec<(PathBuf, PathBuf)>);
+
+impl SetAside {
+    /// Moves the files that exist; on a failure, puts back those moved.
+    fn new(files: &[&Path]) -> Result<Self> {
+        let mut moved = Self(Vec::with_capacity(files.len()));
+        for file in files.iter().filter(|f| f.exists()) {
+            let mut prev = file.as_os_str().to_owned();
+            prev.push(".prev");
+            let prev = PathBuf::from(prev);
+            if let Err(e) = std::fs::rename(file, &prev) {
+                moved.restore();
+                return Err(e).with_context(|| format!("setting aside {}", file.display()));
+            }
+            moved.0.push((file.to_path_buf(), prev));
+        }
+        Ok(moved)
+    }
+
+    /// Puts the files back (best effort: each one that can be).
+    fn restore(self) {
+        for (file, prev) in self.0 {
+            let _ = std::fs::rename(prev, file);
+        }
+    }
+
+    /// Removes the set-aside copies (best effort: a leftover is overwritten next time).
+    fn discard(self) {
+        for (_, prev) in self.0 {
+            let _ = std::fs::remove_file(prev);
+        }
+    }
+}
+
 impl Headless<'_> {
-    /// Starts it, after removing a previous run's result.
+    /// Starts it. A previous run's result, exit code and `agent.used` would
+    /// read as this run's, so they go; but only once the pane has opened, so a
+    /// run that does not start keeps the last result.
     pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
         let exit_file = self.task_dir.join("exit.code");
-        // A previous run's files would read as this run's result.
-        let _ = std::fs::remove_file(&exit_file);
-        let _ = std::fs::remove_file(self.out);
+        let bin = agent_bin(self.agent)?;
+        let used = self.task_dir.join("agent.used");
+        let previous = SetAside::new(&[&exit_file, self.out, &used])?;
         let run = crate::headless::Run {
             agent: self.agent,
             worktree: self.cwd.to_path_buf(),
             out: self.out.to_path_buf(),
             prompt: self.prompt,
             exit_file,
-            bin: agent_bin(self.agent)?,
+            bin,
             label: self.title.clone(),
             extra: self.args,
         };
@@ -284,7 +323,16 @@ impl Headless<'_> {
             cwd: self.cwd.to_path_buf(),
             place: self.place,
         };
-        Ok(rex.open(&spec)?)
+        match rex.open(&spec) {
+            Ok(pane) => {
+                previous.discard();
+                Ok(pane)
+            }
+            Err(e) => {
+                previous.restore();
+                Err(e.into())
+            }
+        }
     }
 }
 
@@ -302,6 +350,67 @@ pub fn spawn_detached(program: &Path, args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_that_does_not_start_keeps_the_last_result() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (out, code, used) = (
+            tmp.path().join("review.md"),
+            tmp.path().join("exit.code"),
+            tmp.path().join("agent.used"),
+        );
+        std::fs::write(&out, "Verdict: approve\n").unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&code, "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let aside = SetAside::new(&[&code, &out, &used]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!out.exists() && !code.exists(), "set aside while starting");
+        aside.restore();
+        assert_eq!(
+            std::fs::read_to_string(&out).ok().as_deref(),
+            Some("Verdict: approve\n")
+        );
+        assert!(code.exists() && !used.exists());
+    }
+
+    #[test]
+    fn a_run_that_starts_drops_the_previous_files() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (out, used) = (tmp.path().join("review.md"), tmp.path().join("agent.used"));
+        std::fs::write(&out, "old").unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&used, "claude\n").unwrap_or_else(|e| unreachable!("{e}"));
+        SetAside::new(&[&out, &used])
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .discard();
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .map(|d| d.filter_map(std::result::Result::ok).collect())
+            .unwrap_or_default();
+        assert!(
+            left.is_empty(),
+            "an earlier fallback must not label this run"
+        );
+    }
+
+    #[test]
+    fn a_failed_set_aside_puts_back_what_it_moved() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (code, out) = (tmp.path().join("exit.code"), tmp.path().join("review.md"));
+        std::fs::write(&code, "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&out, "old").unwrap_or_else(|e| unreachable!("{e}"));
+        // A non-empty folder in the way: the second move fails.
+        let blocker = tmp.path().join("review.md.prev");
+        std::fs::create_dir_all(blocker.join("x")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(SetAside::new(&[&code, &out]).is_err());
+        assert!(code.is_file() && out.is_file(), "both stay where they were");
+    }
+
+    #[test]
+    fn nothing_to_set_aside_is_fine() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let missing = tmp.path().join("review.md");
+        let aside = SetAside::new(&[&missing]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(aside.0.is_empty());
+        aside.restore();
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn tab_command_restores_path_and_keeps_arguments() {

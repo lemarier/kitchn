@@ -6,7 +6,8 @@ description: The fields of ~/.kitchn-rex/config.json, their defaults, and per-pr
 kitchn's settings live in `~/.kitchn-rex/config.json`. `kitchn setup` writes
 them; `kitchn config` shows them, and `kitchn config edit` opens them in
 `$VISUAL`, `$EDITOR`, VS Code or the system's editor. Without the file, kitchn
-takes your first name and branch prefix from git's `user.name`.
+takes your first name and branch prefix from git's `user.name`. A missing
+key keeps its default. The board's Setup view edits the same file.
 
 ```json
 {
@@ -18,6 +19,11 @@ takes your first name and branch prefix from git's `user.name`.
   "minFreeGb": 30,
   "processAlertMinutes": 30,
   "quietMinutes": 30,
+  "askGuard": true,
+  "memoryMaxBytes": 4096,
+  "contextRefresh": true,
+  "contextRefreshCommits": 50,
+  "contextRefreshDays": 14,
   "projects": {
     "acme-web": {
       "branchPrefix": "acme/",
@@ -43,6 +49,11 @@ takes your first name and branch prefix from git's `user.name`.
 | `testThreads` | `0` | Parallel tests per test binary (`RUST_TEST_THREADS`). `0`: a quarter of the cores. |
 | `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef, once. Nothing is stopped automatically. `0`: never. |
 | `quietMinutes` | `30` | A working cook with no ping, screen change or question for this long is asked for a status; still quiet after as long again, its sous-chef is told. `0`: never. |
+| `askGuard` | `true` | When the sous-chef or a cook ends a turn by asking in its terminal without `kitchn ask`, its stop hook sends it back once to ask through kitchn. `false`: never sent back. See [Questions](/docs/guides/questions/#the-ask-guard). |
+| `memoryMaxBytes` | `4096` | The size cap of each project memory file and of the project context, in bytes. Past it, accepting an entry is refused and briefs include only this much. Must be above `0`. |
+| `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale. It fetches nothing and starts nothing. `false`: no notice. |
+| `contextRefreshCommits` | `50` | The context is stale this many commits behind its branch (the local `origin/<default branch>`). At least `1`. |
+| `contextRefreshDays` | `14` | Or this many days old with any new commit on its branch. At least `1`. |
 | `projects` | none | Per-project overrides, keyed by the checkout's folder name (below). |
 
 ## Stations
@@ -52,23 +63,25 @@ passed to the agent as `--model` as written.
 
 | Station | Works | Default agent |
 | --- | --- | --- |
-| `sousChef` | The project's coordinator. Claude only: it resumes by session id. | Claude |
-| `cook` | Cooks and their fix rounds. | Claude |
-| `inspector` | Inspections. | The agent that did not write the result |
-| `expediter` | Pull request reviews. | kitchn's default |
-| `commis` | Research. | kitchn's default |
-| `gardener` | Planning and issue upkeep. | kitchn's default |
+| `sousChef` | The project's coordinator. A Claude sous-chef resumes its session by id; a Codex one reopens the session kitchn found in `~/.codex/sessions`, else starts again from its brief and journal. | Claude |
+| `cook` | Cooks and their fix rounds (`kitchn cook`, `kitchn fix`). | Claude |
+| `inspector` | Inspections (`kitchn inspect`). | The agent that did not write the result |
+| `expediter` | Pull request reviews (`kitchn expedite`). | Codex |
+| `commis` | Research and project context drafts (`kitchn research`, `kitchn context`). | Claude |
+| `gardener` | Plans and issues (`kitchn plan`). | Claude |
 
-The `expediter`, `commis` and `gardener` stations are read by commands that
-are still being ported to Rex.
+An unset field falls back: the project's station, then the global one, then
+kitchn's default. A `model` must look like a model name (`opus`,
+`claude-opus-5-5`, `gpt-5.5`); kitchn refuses settings with anything else.
 
-`kitchn cook`, `kitchn inspect` and `kitchn fix` take `--agent` (and `cook` and
-`inspect` take `--model`) to override a station for one task.
+Commands that start a station take `--agent` and `--model` to override it
+for one task. `kitchn fix` takes `--agent` only, and uses the cook station's
+model when its agent is the station's.
 
 ## Projects
 
 `projects` overrides settings for one project, keyed by its checkout's folder
-name, the name the board shows. A project can set `ghUser`, `branchPrefix`,
+name the name the board shows. A project can set `ghUser`, `branchPrefix`,
 `stations` and `skills`; anything it leaves out keeps the global value.
 `kitchn setup <project>` sets a project's GitHub account, branch prefix and
 agent for you.

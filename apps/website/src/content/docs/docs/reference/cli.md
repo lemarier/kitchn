@@ -10,8 +10,11 @@ Commands that act on a repository take `-C <dir>`, a folder inside it
 (default: the current one). Commands that a worker runs from its own tab,
 such as `ask` and `ping`, default to that tab's task through `KR_TASK`.
 
-`tidy`, `clean`, `heartbeat` and `watchdog` only say what they would do until
-you pass `--confirm`.
+`tidy`, `dishwash`, `clean`, `heartbeat` and `watchdog` only say what they
+would do until you pass `--confirm`.
+
+This page follows `kitchn --help` and each command's `--help` for kitchn
+0.2.0.
 
 ## Set up
 
@@ -40,7 +43,7 @@ kitchn config [edit]
 
 ## Start a project
 
-### `kitchn boot`
+### `kitchn new`
 
 Start kitchn on this repository, or on a folder of repositories as a
 [workspace](/docs/guides/code-hosts/#workspaces): say where it is hosted, start
@@ -48,7 +51,7 @@ the watcher, and open its sous-chef with the board in Rex. Run it again to
 reopen them.
 
 ```sh
-kitchn boot [-C <dir>]
+kitchn new [-C <dir>]
 ```
 
 ### `kitchn souschef`
@@ -57,11 +60,15 @@ The project's sous-chef: start or reopen it (the default), say something to
 it, turn it on or off, or list every project's.
 
 ```sh
-kitchn souschef [ensure] [-C <dir>] [--force]
+kitchn souschef [-C <dir>] [--force]
+kitchn souschef ensure [-C <dir>] [--force] [--all [--closed <pane>]]
 kitchn souschef tell <text> [-C <dir>] [--force]
-kitchn souschef on | off [-C <dir>]
+kitchn souschef on [-C <dir>]
+kitchn souschef off [-C <dir>]
 kitchn souschef list
 ```
+
+`kitchn sous` is a short name for `kitchn souschef`.
 
 | Subcommand | Does |
 | --- | --- |
@@ -71,12 +78,15 @@ kitchn souschef list
 | `off` | Turn it off and close its tab. |
 | `list` | Every project's sous-chef, as JSON. |
 
-`--force` starts it even after 3 starts in 10 minutes.
+`--force` starts it even after 3 starts in 10 minutes. `ensure --all` starts
+every project's sous-chef that is on and closed (the keep-alive), touching no
+pane when all are open; `--closed <pane>` limits that to the sous-chef the
+closed pane belonged to.
 
 ### `kitchn watch`
 
 Run kitchn's Rex watcher: it follows events, hands finished inspections back
-to their cooks, tidies finished panes, and watches disk space. `kitchn boot`
+to their cooks, tidies finished panes, and watches disk space. `kitchn new`
 starts it.
 
 ```sh
@@ -162,8 +172,8 @@ kitchn attach <task> <pr>
 
 ### `kitchn protect`
 
-Keep tasks' worktrees from cleanup until you decide on them. New cooks start
-protected.
+Keep tasks' worktrees from `dishwash` and `clean` until you decide on them.
+New cooks start protected.
 
 ```sh
 kitchn protect [--off] <task>...
@@ -171,7 +181,167 @@ kitchn protect [--off] <task>...
 
 `--off` lifts the protection.
 
-<!-- ported commands go here -->
+### `kitchn hold`
+
+Hold a cook's finished inspections for the sous-chef instead of typing them
+into its tab.
+
+```sh
+kitchn hold [--off] <task>
+```
+
+`--off` lifts the hold and delivers what waits.
+
+## Review, research and plans
+
+These run read only, in a detached worktree.
+
+### `kitchn expedite`
+
+Review a pull or merge request at its exact head. Once per head without
+`--again`.
+
+```sh
+kitchn expedite [options] <number>
+```
+
+| Option | Does |
+| --- | --- |
+| `-C <dir>` | A folder inside the repository. |
+| `--agent <claude\|codex>` | Default: the expediter station's, else Codex. |
+| `--model <model>` | Default: the expediter station's. |
+| `--again` | Review again at a head already reviewed. |
+| `--repo <owner/name>` | The repository the request was picked from, as the code host names it. Refused when origin resolves to another. |
+
+### `kitchn verdict`
+
+Print the settled review at a pull or merge request's live head. Reviews at
+older heads are noted as stale. Exits 1 when there is none.
+
+```sh
+kitchn verdict [-C <dir>] <number>
+```
+
+### `kitchn research`
+
+A read-only commis answers a question about the repository in a detached
+worktree and writes `research.md`.
+
+```sh
+kitchn research [options] <question>...
+```
+
+| Option | Does |
+| --- | --- |
+| `-C <dir>` | A folder inside the repository. |
+| `--agent <claude\|codex>` | Default: the commis station's. |
+| `--model <model>` | Default: the commis station's. |
+| `--base <ref>` | Read this commit instead of the default branch. |
+
+### `kitchn plan`
+
+Plan a goal: Claude and Codex research it, then a gardener writes the plan,
+has it inspected, and creates issues only after you approve.
+
+```sh
+kitchn plan [options] <goal>...
+kitchn plan issues [--list | --extract | --create [--only <keys>]] <task>
+```
+
+| Option | Does |
+| --- | --- |
+| `-C <dir>` | A folder inside the repository. |
+| `--agent <claude\|codex>` | The gardener's agent. Default: the gardener station's. |
+| `--model <model>` | The gardener's model. Default: the gardener station's. |
+| `--research <who>` | Who researches first: `claude,codex` (the default), one of them, or `none`. |
+| `--base <ref>` | Read this commit instead of the default branch. |
+
+`kitchn plan issues <task>` works on a plan's issues:
+
+| Option | Does |
+| --- | --- |
+| `--list` | Print each issue's key and title (the default). |
+| `--extract` | Write `issues.json` from `plan.md` with a read-only Claude run, in a pane of the plan's tab. |
+| `--create` | Create the issues in dependency order, then a tracking issue. |
+| `--only <keys>` | With `--create`: only these keys, comma separated. |
+
+### `kitchn issue`
+
+Create an issue on the repository's code host, or draft one with an agent
+first.
+
+```sh
+kitchn issue new [-C <dir>] --title <title> [--body-file <file>] [--label <label>]... [--repo <repo>]
+kitchn issue draft [-C <dir>] <title>...
+```
+
+`issue new` creates one issue (a work item on Azure DevOps) and prints
+`<number>` and `<url>`, separated by a tab. Run it only once the owner
+approved it. `--body-file -` reads the body from standard input. `--repo` is
+the repository it was approved for (`owner/name`, `host/group/name` or
+`dev.azure.com/org/project/repo`): refused when origin no longer resolves to
+it.
+
+`issue draft` opens a Claude tab that drafts the issue with you and creates it
+once you approve it.
+
+## Memory and context
+
+See [Memory and context](/docs/guides/memory-and-context/).
+
+### `kitchn remember`
+
+Remember a fact about this project for later briefs. From your terminal or the
+sous-chef it is kept at once; from another worker it is proposed to the
+sous-chef.
+
+```sh
+kitchn remember [--role <role>] [-C <dir>] <text>
+```
+
+`--role` is `all` (the default), `cook`, `inspector`, `expediter`, `commis`,
+`gardener` or `sous`. `-C` works from your terminal only; workers use their
+own project.
+
+### `kitchn memory`
+
+The project's memory: list it, or accept or reject a proposed fact. Accepting
+and rejecting are for the sous-chef or you.
+
+```sh
+kitchn memory list [--role <role>] [--proposals]
+kitchn memory accept [--edit <text>] <id>
+kitchn memory reject [--why <text>] <id>
+```
+
+| Subcommand | Does |
+| --- | --- |
+| `list` | Every file's entries and the pending proposals. `--role` shows one file; `--proposals` only the proposals. |
+| `accept <id>` | Keep a proposed fact; `--edit` keeps your wording instead. |
+| `reject <id>` | Drop a proposed fact; `--why` is noted in the proposer's feed. |
+
+Each takes `-C <dir>` from your terminal.
+
+### `kitchn context`
+
+The project overview every brief carries once accepted. Alone, it starts a
+read-only commis that drafts one from the default branch. Starting, accepting
+and rejecting are for the sous-chef or you.
+
+```sh
+kitchn context [-C <dir>] [--agent <claude|codex>] [--model <model>]
+kitchn context show [-C <dir>]
+kitchn context accept [-C <dir>] <task>@<hash>
+kitchn context reject [-C <dir>] --why <text> <task>@<hash>
+```
+
+| Subcommand | Does |
+| --- | --- |
+| `show` | The accepted context, and the draft as a diff against it. |
+| `accept <draft>` | Put the draft into every brief from now on. |
+| `reject <draft>` | Drop the draft; the accepted context stays. `--why` is required and kept with the decision. |
+
+`--agent` and `--model` default to the commis station's.
 
 ## Questions and orders
 
@@ -236,7 +406,10 @@ Open tasks and their state.
 kitchn status [--json] [<task>...]
 ```
 
-`--json` prints each record with its state and output path.
+`--json` prints each record with its state and output path. `--record`, only
+with `--json`, keeps each state and what decided it and notes its changes in
+the task's feed; a done task reads failed only on a second look. The watcher
+runs it this way.
 
 ### `kitchn board`
 
@@ -318,11 +491,30 @@ The watcher runs most of these for you.
 ### `kitchn tidy`
 
 Close finished panes: inspections with a saved result, and cooks that
-finished, went quiet and asked nothing.
+finished, went quiet and asked nothing. See
+[Tidy and dishwash](/docs/guides/tidy-and-dishwash/).
 
 ```sh
 kitchn tidy [--confirm]
 ```
+
+### `kitchn dishwash`
+
+Release finished tasks and move their worktrees to the trash, only with proof
+nothing in them would be lost: the work is pushed, or, without an origin, on
+another branch. HEAD is pinned at `refs/kitchn/kept/<task>-<time>` first.
+Nothing here deletes a checkout or a pin.
+
+```sh
+kitchn dishwash [--confirm] [<task>...]
+kitchn dishwash --restore <task>
+```
+
+| Option | Does |
+| --- | --- |
+| `<task>...` | The tasks. Default: every open one. |
+| `--confirm` | Do it. Without it, only show what would be kept or released. |
+| `--restore <task>` | Move this task's latest trashed worktree back and open the task again, protected, so `kitchn reopen` works. |
 
 ### `kitchn deliver`
 
@@ -370,3 +562,27 @@ Remove `target/` from worktrees whose worker is not running.
 ```sh
 kitchn clean [--confirm]
 ```
+
+## About kitchn
+
+### `kitchn changes`
+
+What's new in kitchn, by version, newest first. See
+[Updates](/docs/guides/updates/).
+
+```sh
+kitchn changes [--since <version>]
+```
+
+`--since` shows only what came after that version.
+
+### `kitchn usage`
+
+Claude's and Codex's remaining usage: each window's used share and when the
+tightest resets.
+
+```sh
+kitchn usage [--json]
+```
+
+`--json` prints the readings as JSON.

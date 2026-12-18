@@ -557,6 +557,7 @@ pub fn ensure_by(
     let mut meta = sous.meta().unwrap_or_default();
     if present(&rex, meta.block.as_ref())? {
         let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
+        ensure_watcher(&home, &rex, &meta)?;
         crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
         return Ok(ensured);
     }
@@ -569,6 +570,7 @@ pub fn ensure_by(
             meta.block = Some(pane.block);
             sous.save(&meta)?;
             let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
+            ensure_watcher(&home, &rex, &meta)?;
             crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
             return Ok(ensured);
         }
@@ -734,10 +736,7 @@ impl Start<'_> {
         sous.save(&meta)?;
         note_started(home, &name, self.trigger, ensured);
         ensure_board(self.rex, home, sous, &mut meta)?;
-        // The watcher carries its events: start it in this session if it is not running.
-        if let Some(b) = &meta.block {
-            crate::watch::start_tab(home, b.as_str())?;
-        }
+        ensure_watcher(home, self.rex, &meta)?;
         meta.starting = None;
         sous.save(&meta)?;
         say(&format!("Started the {name} sous-chef"));
@@ -773,6 +772,17 @@ impl Start<'_> {
             ));
         }
         Ok(text)
+    }
+}
+
+/// The watcher carries the sous-chef's events: starts it in the sous-chef's
+/// session when it is not running, whether the sous-chef was just started or
+/// was already open.
+fn ensure_watcher(home: &Home, rex: &RexCli, meta: &SousMeta) -> Result<()> {
+    match &meta.block {
+        Some(b) => crate::watch::start_tab(home, rex, b.as_str())
+            .context("starting the watcher in the sous-chef's session"),
+        None => Ok(()),
     }
 }
 
@@ -1578,6 +1588,75 @@ mod tests {
             "  'session ls'*) echo '{\"sessions\":[{\"label\":\"eu\",\"session_id\":\"s1\"}]}'; exit 0 ;;",
         );
         assert!(pending(&unlisted, &unfinished(600), sweep).is_err());
+    }
+
+    /// A home whose watch.pid holds `pid`, and a fake `rex` that opens tabs.
+    fn watch_fixture(dir: &Path, pid: &str) -> (Home, RexCli) {
+        let home = Home::new(dir.join("home"));
+        fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(home.root().join("watch.pid"), pid).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(
+            dir,
+            "  'block ls'*) echo '{\"blocks\":[]}'; exit 0 ;;\n  'window new'*) echo '{\"window_id\":\"window:9\",\"block_ids\":[\"block:9\"]}'; exit 0 ;;",
+        );
+        (home, rex)
+    }
+
+    fn open_sous() -> SousMeta {
+        SousMeta {
+            name: "eu".into(),
+            block: BlockId::new("block:1").ok(),
+            ..SousMeta::default()
+        }
+    }
+
+    #[test]
+    fn an_open_sous_chef_starts_a_watcher_whose_pid_is_dead() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = watch_fixture(tmp.path(), "999999999");
+        assert!(ensure_watcher(&home, &rex, &open_sous()).is_ok());
+        let calls = crate::test_rex::calls(tmp.path());
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with("window new kitchn watch -s block:1 ")),
+            "{calls}"
+        );
+    }
+
+    #[test]
+    fn a_running_watcher_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = watch_fixture(tmp.path(), &std::process::id().to_string());
+        assert!(ensure_watcher(&home, &rex, &open_sous()).is_ok());
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+    }
+
+    #[test]
+    fn without_a_pane_no_watcher_is_started() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = watch_fixture(tmp.path(), "999999999");
+        let meta = SousMeta {
+            block: None,
+            ..open_sous()
+        };
+        assert!(ensure_watcher(&home, &rex, &meta).is_ok());
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+    }
+
+    #[test]
+    fn a_watcher_rex_cannot_open_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _) = watch_fixture(tmp.path(), "999999999");
+        let down = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
+        let err = ensure_watcher(&home, &down, &open_sous())
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.starts_with("starting the watcher")),
+            "{err:?}"
+        );
     }
 
     #[test]

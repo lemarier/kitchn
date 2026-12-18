@@ -47,12 +47,13 @@ fn install_script(home: &Home) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Starts the watcher in its own tab of `session` unless one is running.
-pub fn start_tab(home: &Home, session: &str) -> Result<()> {
+/// Starts the watcher in its own tab of `session` unless one is running: no
+/// watch.pid, or one naming a dead process, starts it.
+pub fn start_tab(home: &Home, rex: &RexCli, session: &str) -> Result<()> {
     if watcher_pid(home).is_some() {
         return Ok(());
     }
-    RexCli::from_env().open(&kitchn_core::Launch {
+    rex.open(&kitchn_core::Launch {
         title: "kitchn watch".into(),
         cwd: home.root().to_path_buf(),
         env: vec![("KR_HOME".into(), home.root().display().to_string())],
@@ -75,7 +76,7 @@ pub fn ensure_running(home: &Home) -> Result<()> {
         .or_else(|| std::env::var("KR_SESSION").ok())
         .filter(|s| !s.is_empty())
         .context("run kitchn inside a Rex pane or set KR_SESSION to start the watcher")?;
-    start_tab(home, &session)
+    start_tab(home, &RexCli::from_env(), &session)
 }
 
 /// `kitchn watch [--tab]`.

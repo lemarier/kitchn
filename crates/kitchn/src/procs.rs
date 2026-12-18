@@ -404,8 +404,10 @@ fn names_mcp(name: &str) -> bool {
 
 /// One of an agent's own helpers, decided by the program itself (its name,
 /// or the harness git watcher's settings), never by words in its
-/// arguments: `python train.py /data/mcp` is work. Only the agent's own
-/// children are read this way ([`kind_of`]), except the git watcher.
+/// arguments: `python train.py /data/mcp` is work. Only the agent's direct
+/// children are read this way ([`kind_of`]), except the git watcher; what runs
+/// under a helper (a launcher's node) is a helper too, and what runs under a
+/// shell the agent started (`mcp-sync.py` from its Bash tool) is work.
 fn is_agent_helper(p: &Proc) -> bool {
     AGENT_TOOLS.contains(&p.program())
         || is_harness_git(p)
@@ -1231,6 +1233,30 @@ mod tests {
         assert_eq!(pids, [300, 301, 302]);
         assert!(names_mcp("github-mcp-server") && names_mcp("mcp"));
         assert!(!names_mcp("train.py") && !names_mcp("mcpx"));
+    }
+
+    #[test]
+    fn a_user_script_named_like_a_tool_server_from_a_shell_is_work() {
+        let m = machine(&[
+            proc(300, 200, 9_000, "/bin/zsh -c python3 mcp-sync.py"),
+            proc(301, 300, 9_000, "python3 mcp-sync.py"),
+            proc(302, 200, 9_000, "/bin/bash -c ./mcp-sync.py --all"),
+            proc(303, 302, 9_000, "/w/t1/mcp-sync.py --all"),
+        ]);
+        let mine = owned(&m.procs, &m.cwds, Path::new(WT));
+        let kinds: Vec<(u32, ProcKind)> = mine.iter().map(|p| (p.pid, kind_of(p, &mine))).collect();
+        assert_eq!(
+            kinds,
+            [
+                (100, ProcKind::Agent),
+                (200, ProcKind::Agent),
+                (250, ProcKind::Helper),
+                (300, ProcKind::Work),
+                (301, ProcKind::Work),
+                (302, ProcKind::Work),
+                (303, ProcKind::Work),
+            ]
+        );
     }
 
     #[test]

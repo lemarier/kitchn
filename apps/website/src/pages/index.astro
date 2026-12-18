@@ -17,6 +17,11 @@ import { roles } from "../lib/roles";
 const repository = "https://github.com/lemarier/kitchn";
 const installs = [
   {
+    id: "script",
+    label: "Install script",
+    command: "curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh",
+  },
+  {
     id: "source",
     label: "From source",
     command: "git clone https://github.com/lemarier/kitchn && cd kitchn && just install",
@@ -106,7 +111,7 @@ const steps = [
 const rules = [
   {
     title: "Installing starts nothing",
-    body: "No agent runs until `kitchn boot`, and the sous-chef asks before every launch.",
+    body: "No agent runs until `kitchn new`, and the sous-chef asks before every launch.",
   },
   {
     title: "One yes, one action",
@@ -186,7 +191,7 @@ const guests = [
   },
   {
     title: "Your code lives in several places",
-    body: "GitHub, a self-hosted GitLab, Azure DevOps, or a plain git repository. A folder of repositories boots as one workspace with one board.",
+    body: "GitHub, a self-hosted GitLab, Azure DevOps, or a plain git repository. A folder of repositories starts as one workspace with one board.",
   },
   {
     title: "You want to stay the one who ships",
@@ -341,8 +346,8 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
           }
         </div>
         <p class="setup-note">
-          macOS with Rex today; no prebuilt release yet. Then link the skill, run{" "}
-          <code>kitchn setup</code> and <code>kitchn boot</code>:{" "}
+          macOS with Rex, Apple Silicon or Intel. Then link the skill, run{" "}
+          <code>kitchn setup</code> and <code>kitchn new</code>:{" "}
           <a href="/docs/start/quickstart/">the two-minute setup</a>.
         </p>
       </section>
@@ -475,7 +480,7 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
       <section class="explorer wrap" aria-labelledby="explorer-title">
         <h2 id="explorer-title">Talk to the sous-chef</h2>
         <p class="section-lede center">
-          Run <code>kitchn boot</code> in a repository. A sous-chef opens in its own Rex tab with a live
+          Run <code>kitchn new</code> in a repository. A sous-chef opens in its own Rex tab with a live
           board above it. Tell it what you want in plain words; it asks before it starts anything.
         </p>
         <div class="term" data-term>
@@ -593,7 +598,7 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
         <div class="feature-copy">
           <h2 id="feature-hosts-title">Wherever your code lives</h2>
           <p>
-            <code>kitchn boot</code> reads the remote and says where the repository is hosted. Agents
+            <code>kitchn new</code> reads the remote and says where the repository is hosted. Agents
             reach it through its own CLI, and their briefs use its words: merge requests on GitLab, work
             items on Azure DevOps.
           </p>
@@ -616,7 +621,7 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
 <span class="p">{"}"}</span></code></pre>
           </div>
           <div class="card">
-            <p class="card-title">kitchn boot</p>
+            <p class="card-title">kitchn new</p>
             <p class="card-sub">Where each repository lives</p>
             <ul class="checks">
               {
@@ -636,7 +641,7 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
         <div class="feature-copy">
           <h2 id="feature-workspace-title">One board for many repositories</h2>
           <p>
-            Boot a folder of checkouts and it runs as one workspace: one sous-chef, one board, and cooks
+            Start a folder of checkouts and it runs as one workspace: one sous-chef, one board, and cooks
             in whichever repository a task names.
           </p>
           <p>
@@ -651,7 +656,7 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
 <span class="k">acme-web/</span>    <span class="s">GitHub</span>
 <span class="k">acme-docs/</span>   <span class="s">git.example.org/team/docs</span>
 
-<span class="p">$</span> cd ~/dev/acme && kitchn boot</code></pre>
+<span class="p">$</span> cd ~/dev/acme && kitchn new</code></pre>
           </div>
           <div class="card">
             <p class="card-title">Board · n</p>
@@ -796,8 +801,8 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
         <p class="final-kicker">Always dreamed of running a kitchen?</p>
         <h2 id="final-title">Now you're the owner.</h2>
         <p class="section-lede">
-          Build kitchn, link its skill, run <code>kitchn setup</code> in a Rex tab, then{" "}
-          <code>kitchn boot</code> in a repository. About two minutes.
+          Install kitchn, link its skill, run <code>kitchn setup</code> in a Rex tab, then{" "}
+          <code>kitchn new</code> in a repository. About two minutes.
         </p>
         <div class="installer" data-installer data-second>
           <div class="installer-tabs" role="tablist" aria-label="Install method">

@@ -47,14 +47,14 @@ export const steps: Step[] = [
   {
     id: "install",
     title: "Install kitchn",
-    lede: "Build the `kitchn` binary from source. It goes into `~/.cargo/bin` and starts nothing on its own.",
+    lede: "Install the `kitchn` binary for your Mac, Apple Silicon or Intel. It goes into `~/.local/bin` and starts nothing on its own.",
     blocks: [
       {
         kind: "term",
-        label: "From source",
+        label: "In any terminal",
         lines: [
-          cmd("git clone https://github.com/lemarier/kitchn && cd kitchn"),
-          cmd("just install"),
+          cmd("curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh"),
+          dim("Picks your Mac's build and checks it against the release's SHA256SUMS."),
           cmd("kitchn --version"),
           ok("kitchn 0.2.0"),
         ],
@@ -62,18 +62,19 @@ export const steps: Step[] = [
     ],
     worked: [
       "`kitchn --version` prints a version.",
-      "`kitchn --help` lists `boot`, `cook` and `setup`.",
+      "`kitchn --help` lists `new`, `cook` and `setup`.",
     ],
   },
   {
     id: "skill",
     title: "Link the skill",
-    lede: "kitchn's agents and some of its commands use the `kitchn-rex` skill. Link it into Claude Code's skills from the kitchn checkout.",
+    lede: "kitchn's agents read the `kitchn-rex` skill, and Rex's kitchn palette loads from it. Link it into Claude Code's skills from a clone of the repository.",
     blocks: [
       {
         kind: "term",
-        label: "In the kitchn checkout",
+        label: "In a clone of lemarier/kitchn",
         lines: [
+          cmd("git clone https://github.com/lemarier/kitchn && cd kitchn"),
           cmd("mkdir -p ~/.claude/skills"),
           cmd('ln -s "$PWD/skills/kitchn-rex" ~/.claude/skills/kitchn-rex'),
         ],
@@ -106,16 +107,16 @@ export const steps: Step[] = [
     ],
   },
   {
-    id: "boot",
-    title: "Boot a repository",
-    lede: "From inside a repository, `kitchn boot` says where it is hosted, starts the watcher, and opens the sous-chef with its board in Rex.",
+    id: "new",
+    title: "Start a project",
+    lede: "From inside a repository, `kitchn new` says where it is hosted, starts the watcher, and opens the sous-chef with its board in Rex.",
     blocks: [
       {
         kind: "term",
         label: "In your repository",
         lines: [
-          cmd("cd ~/dev/acme/app"),
-          cmd("kitchn boot"),
+          cmd("cd ~/dev/acme-web"),
+          cmd("kitchn new"),
           dim("Says where it is hosted: GitHub through gh, GitLab through glab,"),
           dim("Azure DevOps through az, or git only."),
           dim("Opens the sous-chef's tab, with the board above it."),
@@ -125,7 +126,7 @@ export const steps: Step[] = [
     worked: [
       "A Rex tab shows the board on top and the sous-chef (Claude Code) below it.",
       "The sous-chef tells you in a few lines what is running, what needs you, and what it suggests next.",
-      "Run `kitchn boot` again any time to reopen them.",
+      "Run `kitchn new` again any time to reopen them.",
     ],
   },
   {

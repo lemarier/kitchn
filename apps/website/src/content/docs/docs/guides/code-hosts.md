@@ -1,11 +1,11 @@
 ---
 title: Code hosts and workspaces
-description: GitHub, GitLab, Azure DevOps or plain git, and booting a folder of repositories as one project.
+description: GitHub, GitLab, Azure DevOps or plain git, and starting a folder of repositories as one project.
 ---
 
 ## Where your code lives
 
-`kitchn boot` reads the repository's remote and says where it is hosted. Each
+`kitchn new` reads the repository's remote and says where it is hosted. Each
 host is reached through its own CLI, which must be installed and logged in:
 
 | Host | CLI | Notes |
@@ -21,7 +21,7 @@ waits for your yes.
 
 If your remote points at a GitLab that `glab` is not logged in to, kitchn
 treats the repository as git only and tells you how to log in:
-`glab auth login --hostname <host>`. Run `kitchn boot` again afterwards.
+`glab auth login --hostname <host>`. Run `kitchn new` again afterwards.
 
 ### GitHub accounts
 
@@ -33,12 +33,12 @@ and agent. Without it, kitchn uses `gh`'s active account.
 ## Workspaces
 
 A folder that is not itself a git checkout but holds several (say
-`~/dev/acme/` with `acme-api/`, `acme-web/` and `acme-docs/`) boots as one
+`~/dev/acme/` with `acme-api/`, `acme-web/` and `acme-docs/`) starts as one
 **workspace**:
 
 ```sh
 cd ~/dev/acme
-kitchn boot
+kitchn new
 ```
 
 A workspace has one sous-chef and one board for all its repositories, which

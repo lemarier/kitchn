@@ -13,26 +13,28 @@ DevOps, and with plain git repositories that have no code host.
 
 ## How it works
 
-Each repository you boot gets a **sous-chef**: a Claude Code session in its
-own Rex tab, with a live **board** above it. You tell the sous-chef what you
-want, or press `n` on the board. It starts a **cook** per task: a fresh
+Each repository you start with `kitchn new` gets a **sous-chef**: an agent
+(Claude Code unless you choose Codex) in its own Rex tab, with a live
+**board** above it. You tell the sous-chef what you want, or press `n` on
+the board. It starts a **cook** per task: a fresh
 worktree on a new branch and an agent in its own tab, briefed with the issue
 or your words.
 
-When a cook has a question, it asks the sous-chef. What the sous-chef can't
-answer lands on the board's Questions tab for you. Finished work is inspected
-by the other agent, read only, before anything is pushed. The watcher keeps
+When a cook has a question, it asks the sous-chef with `kitchn ask`. What
+the sous-chef can't answer lands on the board's Questions view for you.
+Finished work is inspected by the other agent, read only, before anything is
+pushed. The watcher keeps
 the board current, delivers inspections to their cooks, and closes tabs that
 are done.
 
-A folder of several checkouts boots as one **workspace**: one sous-chef and
+A folder of several checkouts starts as one **workspace**: one sous-chef and
 board, with cooks in whichever repository a task names. See
 [Code hosts and workspaces](/docs/guides/code-hosts/).
 
 ## What stays true
 
 - **Nothing happens because you installed it.** Installing kitchn starts no
-  agent. `kitchn boot` starts the sous-chef, and it asks before every launch.
+  agent. `kitchn new` starts the sous-chef, and it asks before every launch.
 - **Every outward action needs your yes.** Push, pull request, comment, label,
   merge or cleanup: the sous-chef names the exact action and asks. A yes
   covers that one action, never the next.
@@ -49,12 +51,13 @@ board, with cooks in whichever repository a task names. See
 ## Where things live
 
 kitchn keeps its state in `~/.kitchn-rex/`: your settings in `config.json`,
-each task's brief and result, and the cooks' worktrees. Nothing is written
-into your repository's main checkout; cooks work in their own worktrees and
-commit on their own branches.
+each task's brief and result, the project's memory and context, and the
+cooks' worktrees. Nothing is written into your repository's main checkout;
+cooks work in their own worktrees and commit on their own branches.
 
 ## Next
 
 - [Install](/docs/start/install/) kitchn and what it needs.
-- [Two-minute setup](/docs/start/quickstart/): set up, boot a repository and
-  start your first cook.
+- [Two-minute setup](/docs/start/quickstart/): set up, start kitchn in a
+  repository and start your first cook.
+- [The brigade](/docs/concepts/roles/): who does what.

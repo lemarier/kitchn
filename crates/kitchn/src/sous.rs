@@ -997,6 +997,53 @@ pub fn tell(dir: &Path, text: &str) -> Result<()> {
     }
 }
 
+/// Puts `text` under `key` in the outbox of `dir`'s sous-chef without
+/// typing it; [`deliver_queued`] types it. False when the sous-chef is off:
+/// nothing was queued.
+///
+/// # Errors
+/// When the project or the outbox cannot be read or written.
+pub fn queue(dir: &Path, key: &crate::outbox::Key, text: &str) -> Result<bool> {
+    let home = Home::from_env()?;
+    let (_, name, _) = project(&home, dir)?;
+    let sous = Sous::new(&home, &name);
+    if sous.is_off() {
+        return Ok(false);
+    }
+    crate::outbox::queue(&home, &sous, key, text)?;
+    Ok(true)
+}
+
+/// Delivers what waits in the outbox of `dir`'s sous-chef: now when it is
+/// open, else it is reopened, with no opening line of ours, and the next
+/// drain types what waits.
+///
+/// # Errors
+/// As [`tell`].
+pub fn deliver_queued(dir: &Path) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let (_, name, _) = project(&home, dir)?;
+    let sous = Sous::new(&home, &name);
+    let open = match sous.meta().and_then(|m| m.block) {
+        Some(b) => present(&rex, Some(&b))?,
+        None => false,
+    };
+    if open {
+        return crate::outbox::drain(&home, &rex, &sous).map(drop);
+    }
+    match ensure_by(dir, None, false, Trigger::Auto(Cause::PaneGone))? {
+        Ensured::Off | Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(()),
+        Ensured::Open | Ensured::BoardAdded => crate::outbox::drain(&home, &rex, &sous).map(drop),
+        Ensured::Capped => {
+            bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
+        }
+        Ensured::Busy | Ensured::Waiting => {
+            bail!("another kitchn is starting the {name} sous-chef")
+        }
+    }
+}
+
 /// Says when a line waits in the outbox rather than being typed now.
 fn told(name: &str, told: crate::outbox::Told) {
     if !told.reached() {

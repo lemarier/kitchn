@@ -19,7 +19,7 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use kitchn_core::{BlockId, Home, ProposalId, RexCli};
+use kitchn_core::{BlockId, Home, ProposalId, RexCli, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::changes::{Receipt, Version};
@@ -57,6 +57,16 @@ pub enum Key {
     /// A one-off line (`kitchn souschef tell` and kitchn's own notices),
     /// unique to its call.
     Line(String),
+    /// Checks failed on a task's pull request at a head: said once, and
+    /// only while the task still names that pull request and head.
+    CiFailed {
+        /// The cook.
+        task: TaskId,
+        /// Its pull request.
+        pr: u64,
+        /// The commit the checks ran on.
+        head: String,
+    },
 }
 
 impl Key {
@@ -78,6 +88,22 @@ impl Key {
             .map_or(0, |d| d.as_nanos());
         let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self::Line(format!("{nanos}-{}-{n}", std::process::id()))
+    }
+
+    /// A CI-failure key for `task`'s pull request `pr` at `head`.
+    ///
+    /// # Errors
+    /// When the head is not a safe file name part.
+    pub fn ci_failed(task: &TaskId, pr: u64, head: &str) -> Result<Self> {
+        let head = checked(head)?;
+        if head.contains('@') {
+            bail!("{head:?} cannot name a sous-chef message");
+        }
+        Ok(Self::CiFailed {
+            task: task.clone(),
+            pr,
+            head,
+        })
     }
 
     /// A draft-ready key for a draft's `<task>@<hash>`.
@@ -111,6 +137,7 @@ impl fmt::Display for Key {
             Self::ContextStale(c) => write!(f, "context-stale.{c}"),
             Self::ContextDraft(d) => write!(f, "context-draft.{d}"),
             Self::Line(id) => write!(f, "line.{id}"),
+            Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
         }
     }
 }
@@ -127,6 +154,15 @@ impl FromStr for Key {
             "context-stale" => Ok(Self::ContextStale(checked(value)?)),
             "context-draft" => Ok(Self::ContextDraft(checked(value)?)),
             "line" => Ok(Self::Line(checked(value)?)),
+            "ci-failed" => {
+                let mut parts = value.splitn(3, '@');
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some(task), Some(pr), Some(head)) => {
+                        Self::ci_failed(&TaskId::new(task)?, pr.parse()?, head)
+                    }
+                    _ => bail!("{s:?} is not a sous-chef message key"),
+                }
+            }
             _ => bail!("{s:?} is not a sous-chef message key"),
         }
     }
@@ -431,7 +467,7 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
             crate::memory::mark_told_ids(home, sous.name(), std::slice::from_ref(id))
         }
         // The heartbeat records these when it finds the key delivered.
-        Key::ContextStale(_) | Key::ContextDraft(_) | Key::Line(_) => Ok(()),
+        Key::ContextStale(_) | Key::ContextDraft(_) | Key::Line(_) | Key::CiFailed { .. } => Ok(()),
     }
 }
 
@@ -455,6 +491,13 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
         }
         // Said once, whenever it can be.
         Key::Line(_) => Ok(false),
+        // Superseded once the task names another pull request or head, or
+        // is gone.
+        Key::CiFailed { task, pr, head } => Ok(home.load(task).map_or(true, |m| {
+            !m.is_open()
+                || m.pr != Some(*pr)
+                || m.extra_str("ci_head").as_deref() != Some(head.as_str())
+        })),
         Key::ContextDraft(name) => {
             let memory = crate::memory::open(home, sous.name())?;
             Ok(memory
@@ -550,6 +593,11 @@ mod tests {
             ok(Key::context_stale("abc123")),
             ok(Key::context_draft(&"shop-context-1@0123456789abcdef")),
             Key::line(),
+            ok(Key::ci_failed(
+                &ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)),
+                42,
+                "d4349a69aa",
+            )),
         ] {
             assert_eq!(ok(key.to_string().parse::<Key>()), key);
         }
@@ -560,12 +608,68 @@ mod tests {
             "proposal.zz",
             "context-stale.a/b",
             "context-stale..x",
+            "ci-failed.shop-i7@42",
+            "ci-failed.shop-i7@x@d4349a69aa",
+            "ci-failed.shop/i7@42@d4349a69aa",
+            "ci-failed.shop-i7@42@a@b",
         ] {
             assert!(bad.parse::<Key>().is_err(), "{bad:?} parsed");
         }
         assert!(Key::context_stale("../up").is_err());
         assert!(Key::context_draft(&"").is_err());
         assert_ne!(Key::line(), Key::line(), "unique per call");
+    }
+
+    #[test]
+    fn a_ci_failure_is_typed_only_while_its_task_names_that_pr_and_head() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let task: kitchn_core::TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "claude", "pr": 42, "extra": {"ci_head": "aaaa"}
+        }))
+        .map_err(anyhow::Error::from));
+        ok(home.save(&task).map_err(anyhow::Error::from));
+        let key = |pr, head| ok(Key::ci_failed(&task.id, pr, head));
+
+        // Queued for #42 at aaaa; the task moved to #43 before delivery.
+        ok(queue(&home, &shop, &key(42, "aaaa"), "CI failed on PR #42"));
+        ok(home
+            .update(&task.id, |m| m.pr = Some(43))
+            .map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert!(!calls(tmp.path()).contains("CI failed"));
+        assert!(
+            !shop
+                .dir()
+                .join("outbox/ci-failed.shop-i7@42@aaaa.json")
+                .exists()
+        );
+
+        // A head the task no longer has is dropped too; the current one goes.
+        ok(home
+            .update(&task.id, |m| {
+                m.extra.insert("ci_head".into(), "bbbb".into());
+            })
+            .map_err(anyhow::Error::from));
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &shop, &key(43, "aaaa"), "old head")),
+            Told::Already
+        );
+        assert_eq!(
+            ok(tell_sous(
+                &home,
+                &rex,
+                &shop,
+                &key(43, "bbbb"),
+                "CI failed on PR #43"
+            )),
+            Told::Delivered
+        );
+        let sent = calls(tmp.path());
+        assert!(!sent.contains("old head"), "{sent}");
+        assert!(sent.contains("CI failed on PR #43"), "{sent}");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use kitchn_core::{ActivityKind, Home, Role, TaskMeta};
 use serde::Deserialize;
 
 use crate::activity::note;
+use crate::outbox::Key;
 use crate::util::now_utc;
 
 /// What one `gh pr view` asks for: the checks, and what the board shows.
@@ -280,7 +281,21 @@ fn record_answer(
     at: &str,
     also: impl FnOnce(&mut TaskMeta),
 ) -> kitchn_core::Result<bool> {
-    let (_, recorded) = home.update(id, |m| {
+    let held = home.lock()?;
+    record_answer_held(home, &held, id, pr, c, at, also)
+}
+
+/// [`record_answer`] for a caller that holds the house lock.
+fn record_answer_held(
+    home: &Home,
+    held: &kitchn_core::HouseLock,
+    id: &kitchn_core::TaskId,
+    pr: u64,
+    c: &PrInfo,
+    at: &str,
+    also: impl FnOnce(&mut TaskMeta),
+) -> kitchn_core::Result<bool> {
+    let (_, recorded) = home.update_held(held, id, |m| {
         if m.pr != Some(pr) {
             return false;
         }
@@ -416,28 +431,131 @@ pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
         open,
         confirm,
         |meta, pr| fetch(home, meta, pr),
-        |meta, text| crate::sous::tell(&meta.root, text),
+        &mut LiveSous,
     );
 }
 
+/// How the CI watch reaches the sous-chef.
+trait SousLine {
+    /// Keeps a line in its outbox, under the house lock: false when it is
+    /// off and nothing was kept.
+    fn queue(&mut self, meta: &TaskMeta, key: &Key, text: &str) -> anyhow::Result<bool>;
+    /// Types what waits in its outbox, after the lock.
+    fn deliver(&mut self, meta: &TaskMeta) -> anyhow::Result<()>;
+}
+
+/// The task's project's sous-chef.
+struct LiveSous;
+
+impl SousLine for LiveSous {
+    fn queue(&mut self, meta: &TaskMeta, key: &Key, text: &str) -> anyhow::Result<bool> {
+        crate::sous::queue(&meta.root, key, text)
+    }
+
+    fn deliver(&mut self, meta: &TaskMeta) -> anyhow::Result<()> {
+        crate::sous::deliver_queued(&meta.root)
+    }
+}
+
+/// A CI failure to tell, computed before the house lock.
+struct Alert {
+    key: Key,
+    text: String,
+    names: String,
+}
+
+/// What one heartbeat did with one answer, under the house lock.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// Recorded; true when a line waits in the outbox.
+    Recorded { queued: bool },
+    /// The task names another pull request, or another answer was saved
+    /// since it was read: nothing written, no one told.
+    Superseded,
+}
+
+/// Under the house lock: re-reads the task and, only while it still names
+/// `pr` and the CI head it had when read (`read_head`), records the answer,
+/// writes its feed entry and queues `alert` in the sous-chef's outbox.
+fn settle(
+    home: &Home,
+    meta: &TaskMeta,
+    pr: u64,
+    c: &PrInfo,
+    read_head: Option<&str>,
+    alert: Option<&Alert>,
+    sous: &mut impl SousLine,
+) -> anyhow::Result<Settled> {
+    let held = home.lock()?;
+    let now = home.load(&meta.id)?;
+    if !now.is_open() || now.pr != Some(pr) || now.extra_str("ci_head").as_deref() != read_head {
+        return Ok(Settled::Superseded);
+    }
+    let was = now.extra_str("ci_state");
+    let v = verdict_of(c);
+    let mut told_now = false;
+    let mut queued = false;
+    match (&v, alert) {
+        (Verdict::Red(_), Some(alert)) => {
+            note(
+                home,
+                &now,
+                ActivityKind::Guard,
+                &format!("CI failed on PR #{pr}: {}", alert.names),
+            );
+            match sous.queue(&now, &alert.key, &alert.text) {
+                Ok(q) => {
+                    told_now = true;
+                    queued = q;
+                }
+                Err(e) => eprintln!(
+                    "kitchn heartbeat: {}: the sous-chef did not get the CI failure: {e}",
+                    meta.id
+                ),
+            }
+        }
+        (Verdict::Green, _) if was.as_deref() == Some("red") => {
+            note(
+                home,
+                &now,
+                ActivityKind::Event,
+                &format!("CI green again on PR #{pr}"),
+            );
+        }
+        (Verdict::Red(_) | Verdict::Green | Verdict::Running | Verdict::Closed, _) => {}
+    }
+    // Only the CI fields, over the record as it is now.
+    let recorded = record_answer_held(home, &held, &meta.id, pr, c, &now_utc(), |m| {
+        if told_now {
+            m.extra.insert("ci_told".into(), c.head.clone().into());
+        }
+    })?;
+    Ok(if recorded {
+        Settled::Recorded { queued }
+    } else {
+        Settled::Superseded
+    })
+}
+
 /// [`watch`], asking the code host through `fetch` and telling the
-/// sous-chef through `tell`.
+/// sous-chef through `sous`.
 fn watch_with(
     home: &Home,
     open: &[TaskMeta],
     confirm: bool,
     mut fetch: impl FnMut(&TaskMeta, u64) -> Option<PrInfo>,
-    mut tell: impl FnMut(&TaskMeta, &str) -> anyhow::Result<()>,
+    sous: &mut impl SousLine,
 ) {
     for meta in open.iter().filter(|m| m.role == Role::Cook) {
         let Some(pr) = meta.pr else { continue };
         let local = meta.worktree.as_deref().and_then(local_head);
+        let read_head = meta.extra_str("ci_head");
         let age = meta
             .extra_str("ci_checked_at")
             .and_then(|at| crate::board_questions::minutes_between(&at, &now_utc()));
         if !worth_asking(
             meta.extra_str("ci_state").as_deref(),
-            meta.extra_str("ci_head").as_deref(),
+            read_head.as_deref(),
             local.as_deref(),
             age,
         ) {
@@ -448,7 +566,6 @@ fn watch_with(
         };
         let (head, v) = (c.head.clone(), verdict_of(&c));
         let told = meta.extra_str("ci_told").is_some_and(|t| t == head);
-        let was = meta.extra_str("ci_state");
         if !confirm {
             println!(
                 "{}: PR #{pr} at {}: {}",
@@ -464,44 +581,46 @@ fn watch_with(
             }
             continue;
         }
-        let mut told_now = false;
-        match &v {
-            Verdict::Red(failed) if !told => {
-                let names: Vec<&str> = failed.iter().map(|(n, _)| n.as_str()).collect();
-                note(
-                    home,
-                    meta,
-                    ActivityKind::Guard,
-                    &format!("CI failed on PR #{pr}: {}", names.join(", ")),
-                );
-                match tell(meta, &failure_message(meta, pr, &head, failed)) {
-                    Ok(()) => told_now = true,
-                    Err(e) => eprintln!(
-                        "kitchn heartbeat: {}: the sous-chef did not get the CI failure: {e}",
+        // The alert is computed first; whether it still applies is decided
+        // under the lock, from the record as it is then.
+        let alert = match &v {
+            Verdict::Red(failed) if !told => match Key::ci_failed(&meta.id, pr, &head) {
+                Ok(key) => Some(Alert {
+                    key,
+                    text: failure_message(meta, pr, &head, failed),
+                    names: failed
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                }),
+                Err(e) => {
+                    eprintln!("kitchn heartbeat: {}: PR #{pr}: {e}", meta.id);
+                    None
+                }
+            },
+            Verdict::Red(_) | Verdict::Green | Verdict::Running | Verdict::Closed => None,
+        };
+        match settle(
+            home,
+            meta,
+            pr,
+            &c,
+            read_head.as_deref(),
+            alert.as_ref(),
+            sous,
+        ) {
+            Ok(Settled::Recorded { queued: true }) => {
+                if let Err(e) = sous.deliver(meta) {
+                    eprintln!(
+                        "kitchn heartbeat: {}: the CI failure waits in the outbox: {e}",
                         meta.id
-                    ),
+                    );
                 }
             }
-            Verdict::Green if was.as_deref() == Some("red") => {
-                note(
-                    home,
-                    meta,
-                    ActivityKind::Event,
-                    &format!("CI green again on PR #{pr}"),
-                );
-            }
-            _ => {}
-        }
-        // Only the CI fields, over the record as it is now.
-        let saved = record_answer(home, &meta.id, pr, &c, &now_utc(), |m| {
-            if told_now {
-                m.extra.insert("ci_told".into(), head.clone().into());
-            }
-        });
-        match saved {
-            Ok(true) => {}
-            Ok(false) => eprintln!(
-                "kitchn heartbeat: {}: another pull request was attached while #{pr} was read",
+            Ok(Settled::Recorded { queued: false }) => {}
+            Ok(Settled::Superseded) => eprintln!(
+                "kitchn heartbeat: {}: its pull request or checks changed while #{pr} was read",
                 meta.id
             ),
             Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
@@ -621,13 +740,46 @@ mod tests {
         assert_eq!(back.extra_str("ci_state").as_deref(), Some("green"));
     }
 
+    /// A sous-chef that keeps what it is told, or refuses it with `refuse`.
+    #[derive(Default)]
+    struct Told {
+        refuse: Option<&'static str>,
+        queued: Vec<(String, String)>,
+        delivered: usize,
+    }
+
+    impl SousLine for Told {
+        fn queue(&mut self, _: &TaskMeta, key: &Key, text: &str) -> anyhow::Result<bool> {
+            if let Some(why) = self.refuse {
+                anyhow::bail!(why);
+            }
+            self.queued.push((key.to_string(), text.to_owned()));
+            Ok(true)
+        }
+
+        fn deliver(&mut self, _: &TaskMeta) -> anyhow::Result<()> {
+            self.delivered += 1;
+            Ok(())
+        }
+    }
+
+    fn red() -> PrInfo {
+        from_github(&pr("OPEN", FAIL), "x").unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn feed(home: &Home, id: &kitchn_core::TaskId) -> Vec<String> {
+        kitchn_core::recent_activity(home, id, 50)
+            .into_iter()
+            .map(|a| a.text)
+            .collect()
+    }
+
     #[test]
     fn the_heartbeats_ci_save_keeps_a_protection_and_records_a_told_failure() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let stale = cook(&home);
-        let red = from_github(&pr("OPEN", FAIL), "x").unwrap_or_else(|e| unreachable!("{e}"));
-        let mut told = Vec::new();
+        let mut told = Told::default();
         watch_with(
             &home,
             std::slice::from_ref(&stale),
@@ -638,34 +790,125 @@ mod tests {
                         .insert("protected_at".into(), "2026-12-18T00:00:01Z".into());
                 })
                 .unwrap_or_else(|e| unreachable!("{e}"));
-                Some(red.clone())
+                Some(red())
             },
-            |_, text| {
-                told.push(text.to_owned());
-                Ok(())
-            },
+            &mut told,
         );
         let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(told.len(), 1);
+        let queued = &told.queued;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued.first().map(|(k, _)| k.as_str()),
+            Some("ci-failed.r-i1@5@d4349a69aa")
+        );
+        assert!(queued.iter().all(|(_, t)| t.contains("CI failed on PR #5")));
+        assert_eq!(told.delivered, 1);
         assert_eq!(back.extra_str("ci_state").as_deref(), Some("red"));
         assert_eq!(back.extra_str("ci_told").as_deref(), Some("d4349a69aa"));
         assert!(back.extra_str("protected_at").is_some());
+        assert_eq!(feed(&home, &stale.id), ["CI failed on PR #5: tests"]);
         // A failure the sous-chef did not get stays untold.
-        home.update(&stale.id, |m| {
-            m.extra.remove("ci_told");
-            m.extra.remove("ci_state");
-        })
-        .unwrap_or_else(|e| unreachable!("{e}"));
+        let (fresh, ()) = home
+            .update(&stale.id, |m| {
+                m.extra.remove("ci_told");
+                m.extra.remove("ci_state");
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut refused = Told {
+            refuse: Some("no sous-chef"),
+            ..Told::default()
+        };
         watch_with(
             &home,
-            std::slice::from_ref(&stale),
+            std::slice::from_ref(&fresh),
             true,
-            |_, _| Some(red.clone()),
-            |_, _| Err(anyhow::anyhow!("no sous-chef")),
+            |_, _| Some(red()),
+            &mut refused,
         );
         let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(back.extra_str("ci_state").as_deref(), Some("red"));
         assert!(back.extra_str("ci_told").is_none());
+        assert_eq!(refused.delivered, 0);
+    }
+
+    #[test]
+    fn a_red_pr_swapped_out_during_the_fetch_tells_no_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let stale = cook(&home);
+        let mut told = Told::default();
+        // PR #5 is read red while the task is re-attached to PR #9.
+        watch_with(
+            &home,
+            std::slice::from_ref(&stale),
+            true,
+            |m, _| {
+                home.update(&m.id, |m| m.pr = Some(9))
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+                Some(red())
+            },
+            &mut told,
+        );
+        let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(told.queued.is_empty());
+        assert_eq!(told.delivered, 0);
+        assert!(feed(&home, &stale.id).is_empty());
+        assert_eq!(back.pr, Some(9));
+        assert_eq!(back.extra_str("ci_state"), None);
+        assert_eq!(back.extra_str("ci_told"), None);
+        assert!(!saved_path(&home, &stale.id).exists());
+    }
+
+    #[test]
+    fn checks_saved_meanwhile_on_the_same_pr_win_over_the_older_read() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let stale = cook(&home);
+        let mut told = Told::default();
+        // Detached and attached again to #5 (ci fields cleared), then a
+        // refresh saved a newer head before this read is settled.
+        watch_with(
+            &home,
+            std::slice::from_ref(&stale),
+            true,
+            |m, _| {
+                home.update(&m.id, |m| {
+                    m.extra.insert("ci_head".into(), "newer".into());
+                    m.extra.insert("ci_state".into(), "green".into());
+                })
+                .unwrap_or_else(|e| unreachable!("{e}"));
+                Some(red())
+            },
+            &mut told,
+        );
+        let back = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(told.queued.is_empty());
+        assert!(feed(&home, &stale.id).is_empty());
+        assert_eq!(back.extra_str("ci_head").as_deref(), Some("newer"));
+        assert_eq!(back.extra_str("ci_state").as_deref(), Some("green"));
+    }
+
+    #[test]
+    fn a_released_task_gets_no_ci_alert() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let stale = cook(&home);
+        let mut told = Told::default();
+        watch_with(
+            &home,
+            std::slice::from_ref(&stale),
+            true,
+            |m, _| {
+                home.update(&m.id, |m| {
+                    m.released_at = Some("2026-12-18T00:00:02Z".into());
+                })
+                .unwrap_or_else(|e| unreachable!("{e}"));
+                Some(red())
+            },
+            &mut told,
+        );
+        assert!(told.queued.is_empty());
+        assert!(feed(&home, &stale.id).is_empty());
     }
 
     #[test]

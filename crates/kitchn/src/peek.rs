@@ -18,19 +18,19 @@ use crate::util::now_utc;
 /// How many activity entries peek shows.
 const FEED: usize = 12;
 
-/// `kitchn peek ID [--lines N]`.
+/// `kitchn peek ID [--lines N]`. The state and activity print even when
+/// the screen cannot be captured; that failure is then the error.
 pub fn run_peek(id: &str, lines: usize) -> Result<()> {
     let home = Home::from_env()?;
-    print!(
-        "{}",
-        peek(
-            &home,
-            &RexCli::from_env(),
-            &TaskId::new(id)?,
-            lines,
-            now_utc
-        )?
-    );
+    let (head, screen) = peek(
+        &home,
+        &RexCli::from_env(),
+        &TaskId::new(id)?,
+        lines,
+        now_utc,
+    )?;
+    print!("{head}");
+    print!("{}", screen?);
     Ok(())
 }
 
@@ -44,15 +44,16 @@ fn label(kind: ActivityKind) -> String {
     }
 }
 
-/// Peek's text for task `id`: its state, activity and the last `lines` of
-/// its pane, captured now (`now` gives the capture time).
+/// Peek's text for task `id`: its state and activity, then the last
+/// `lines` of its pane, captured now (`now` gives the capture time), or why
+/// they could not be.
 fn peek(
     home: &Home,
     rex: &impl Rex,
     id: &TaskId,
     lines: usize,
     now: impl Fn() -> String,
-) -> Result<String> {
+) -> Result<(String, Result<String>)> {
     let meta = home.load(id)?;
     let state = state_of(home, &meta, rex)?;
     let mut out = String::new();
@@ -73,8 +74,19 @@ fn peek(
         });
         writeln!(out, "{}  {:<8}{head}  {}", a.at, label(a.kind), a.text)?;
     }
-    // The pane the record names now: a reopen or a fix round may have
-    // moved the task to a new one since it was first read.
+    Ok((out, screen(home, rex, id, lines, &now)))
+}
+
+/// The screen section: the pane the record names now (a reopen or a fix
+/// round may have moved the task to a new one since it was first read).
+fn screen(
+    home: &Home,
+    rex: &impl Rex,
+    id: &TaskId,
+    lines: usize,
+    now: &impl Fn() -> String,
+) -> Result<String> {
+    let mut out = String::new();
     match home.load(id)?.block {
         Some(b) => {
             let tail = rex.screen_tail(&b, lines)?;
@@ -127,6 +139,12 @@ mod tests {
         }
         fn screen_tail(&self, b: &BlockId, _: usize) -> kitchn_core::Result<Option<String>> {
             self.captures.borrow_mut().push(b.to_string());
+            if b.as_str() == "block:refused" {
+                return Err(kitchn_core::Error::Rex {
+                    command: "capture".into(),
+                    message: "refused".into(),
+                });
+            }
             Ok((b.as_str() != "block:gone")
                 .then(|| format!("screen {}\n\n", b.as_str().trim_start_matches("block:"))))
         }
@@ -165,13 +183,19 @@ mod tests {
 
     const AT: &str = "2026-12-18T10:34:52Z";
 
+    /// Peek's whole text, as `run_peek` prints it.
+    fn whole(home: &Home, rex: &impl Rex, id: &TaskId, lines: usize) -> Result<String> {
+        let (head, screen) = peek(home, rex, id, lines, || AT.into())?;
+        Ok(head + &screen?)
+    }
+
     #[test]
     fn the_screen_is_captured_now_from_the_records_pane() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let id = cook(&home, Some("block:2"));
         let rex = panes();
-        let text = peek(&home, &rex, &id, 40, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = whole(&home, &rex, &id, 40).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.ends_with(
                 "\n── screen of block:2, captured 2026-12-18T10:34:52Z (last 40 lines)\nscreen 2\n"
@@ -179,7 +203,7 @@ mod tests {
             "{text}"
         );
         // Each peek captures again.
-        let _ = peek(&home, &rex, &id, 40, || AT.into());
+        let _ = whole(&home, &rex, &id, 40);
         assert_eq!(*rex.captures.borrow(), ["block:2", "block:2"]);
     }
 
@@ -192,7 +216,7 @@ mod tests {
             reopen: Some(tmp.path().to_path_buf()),
             ..panes()
         };
-        let text = peek(&home, &rex, &id, 40, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = whole(&home, &rex, &id, 40).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.ends_with(
                 "── screen of block:3, captured 2026-12-18T10:34:52Z (last 40 lines)\nscreen 3\n"
@@ -209,8 +233,7 @@ mod tests {
         let id = cook(&home, Some("block:2"));
         let note = Activity::new("2026-12-18T10:00:10Z", ActivityKind::Screen, "Labels fixed");
         record_activity(&home, &id, &note).unwrap_or_else(|e| unreachable!("{e}"));
-        let text =
-            peek(&home, &panes(), &id, 40, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = whole(&home, &panes(), &id, 40).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.contains("\n2026-12-18T10:00:10Z  said      Labels fixed\n"),
             "{text}"
@@ -231,16 +254,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let id = cook(&home, Some("block:gone"));
-        let text =
-            peek(&home, &panes(), &id, 5, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = whole(&home, &panes(), &id, 5).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.ends_with("captured 2026-12-18T10:34:52Z (last 5 lines)\n(its tab is closed)\n"),
             "{text}"
         );
         let id = cook(&home, None);
-        let text =
-            peek(&home, &panes(), &id, 5, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = whole(&home, &panes(), &id, 5).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.ends_with("\n── screen\n(no tab)\n"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_capture_keeps_the_state_and_activity() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = cook(&home, Some("block:refused"));
+        let note = Activity::new("2026-12-18T10:00:10Z", ActivityKind::Ping, "tests green");
+        record_activity(&home, &id, &note).unwrap_or_else(|e| unreachable!("{e}"));
+        let (head, screen) =
+            peek(&home, &panes(), &id, 5, || AT.into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(head.starts_with("shop-i3 · cook · "), "{head}");
+        assert!(
+            head.ends_with("2026-12-18T10:00:10Z  ping      tests green\n"),
+            "{head}"
+        );
+        let err = screen.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("refused"), "{err}");
     }
 
     #[test]
@@ -248,6 +287,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let id = TaskId::new("shop-none").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(peek(&home, &panes(), &id, 5, || AT.into()).is_err());
+        assert!(whole(&home, &panes(), &id, 5).is_err());
     }
 }

@@ -234,6 +234,8 @@ pub struct IssueDraftBrief {
     pub root: String,
     /// The main checkout, quoted for a shell command.
     pub root_arg: String,
+    /// `slug`, quoted for a shell command.
+    pub slug_arg: String,
     /// The working title.
     pub title: String,
     /// The `kitchn` program, by absolute path, quoted for a shell command.
@@ -536,6 +538,7 @@ mod tests {
                         slug: "acme/app".into(),
                         root: "/r/app".into(),
                         root_arg: "/r/app".into(),
+                        slug_arg: "acme/app".into(),
                         title: "Export {{ csv }}".into(),
                         kitchn: "/bin/kitchn".into(),
                         host: host.into(),
@@ -552,7 +555,7 @@ mod tests {
             "# Draft an issue for acme/app",
             "Working title: Export {{ csv }}",
             "Hosted on GitHub",
-            "/bin/kitchn issue new -C /r/app --title \"...\" --body-file -",
+            "/bin/kitchn issue new -C /r/app --repo acme/app --title \"...\" --body-file -",
             "/bin/kitchn cook -C /r/app <number>",
             "Silence or an\n   unclear answer is not approval.",
             "No AI attribution",

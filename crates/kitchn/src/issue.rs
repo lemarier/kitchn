@@ -72,6 +72,9 @@ pub struct NewArgs<'a> {
     pub body: BodySource,
     /// Its labels.
     pub labels: &'a [String],
+    /// The repository the owner approved it for (`owner/name`,
+    /// `host/group/name`, …): refused when `origin` no longer resolves to it.
+    pub repo: Option<&'a str>,
 }
 
 /// The title trimmed; refused when empty or on several lines.
@@ -125,6 +128,26 @@ fn palette_record(home: &Home, task: Option<&str>) -> Result<Option<PathBuf>> {
     Ok(found.then_some(path))
 }
 
+/// Creates the issue on `host`, after checking it is the repository the
+/// owner approved it for: the remote may have changed while a draft waited.
+fn post(
+    host: &CodeHost,
+    approved: Option<&str>,
+    title: &str,
+    body: &str,
+    labels: &[String],
+) -> Result<(u64, String)> {
+    if let Some(want) = approved {
+        let have = host.repo();
+        if have != want {
+            bail!(
+                "origin now resolves to {have}, not {want}: nothing created; check the remote first"
+            );
+        }
+    }
+    host.create_issue(title, body, labels)
+}
+
 /// `kitchn issue new`. Outward-facing: run it only once the owner approved
 /// the issue.
 pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
@@ -139,7 +162,7 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
     }
     let body = args.body.read(std::io::stdin().lock())?;
     let repo = Repo::resolve(args.dir)?;
-    let (number, url) = repo.host.create_issue(title, &body, args.labels)?;
+    let (number, url) = post(&repo.host, args.repo, title, &body, args.labels)?;
     println!("{number}\t{url}");
     say(&format!("Created #{number} in {}: {title}", repo.name));
     Ok(())
@@ -185,6 +208,7 @@ fn render_draft(home: &Home, repo: &Repo, title: &str) -> Result<String> {
             slug: repo.slug.clone(),
             root: repo.root.display().to_string(),
             root_arg: shell_word(&repo.root.display().to_string()),
+            slug_arg: shell_word(&repo.slug),
             title: title.to_owned(),
             kitchn: shell_word(&kitchn_exe()),
             host: repo.host.kind().to_owned(),
@@ -319,6 +343,62 @@ mod tests {
         }
     }
 
+    /// A fake `gh` that leaves a mark when run and prints a new issue's URL.
+    #[cfg(unix)]
+    fn fake_gh(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let mark = dir.join("gh-ran");
+        let gh = dir.join("gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho https://github.com/acme/app/issues/5\n",
+                mark.display()
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        (gh, mark)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_issue_for_another_repository_is_refused_before_the_host_runs() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (gh, mark) = fake_gh(tmp.path());
+        let host = CodeHost::GitHub {
+            slug: "acme/replacement".into(),
+            gh,
+        };
+        let err = post(&host, Some("acme/app"), "t", "b", &[])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("origin now resolves to acme/replacement, not acme/app"),
+            "{err}"
+        );
+        assert!(!mark.exists(), "gh ran despite the mismatch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_approved_repository_or_none_reaches_the_host() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (gh, mark) = fake_gh(tmp.path());
+        let host = CodeHost::GitHub {
+            slug: "acme/app".into(),
+            gh,
+        };
+        let want = Some((5, "https://github.com/acme/app/issues/5".to_owned()));
+        assert_eq!(post(&host, Some("acme/app"), "t", "b", &[]).ok(), want);
+        assert!(mark.exists());
+        fs::remove_file(&mark).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(post(&host, None, "t", "b", &[]).ok(), want);
+        assert!(mark.exists());
+    }
+
     #[test]
     fn shell_words_are_quoted_only_when_needed() {
         assert_eq!(shell_word("/r/app-1.2_x"), "/r/app-1.2_x");
@@ -373,7 +453,7 @@ mod tests {
         let brief =
             render_draft(&home, &spaced, "Export as CSV").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
-            brief.contains("issue new -C '/work/My App' --title"),
+            brief.contains("issue new -C '/work/My App' --repo git.example.org/team/app --title"),
             "{brief}"
         );
         assert!(brief.contains("cook -C '/work/My App' <number>"));

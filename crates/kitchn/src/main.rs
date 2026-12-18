@@ -402,6 +402,11 @@ enum IssueAction {
         /// A label (repeat it).
         #[arg(long = "label")]
         labels: Vec<String>,
+        /// The repository it was approved for (`owner/name`,
+        /// `host/group/name`, `dev.azure.com/org/project/repo`): refused when
+        /// origin no longer resolves to it.
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// Open a Claude tab that drafts the issue with you and creates it once
     /// you approve it.
@@ -560,11 +565,13 @@ fn run_issue(action: IssueAction) -> Result<()> {
             title,
             body_file,
             labels,
+            repo,
         } => issue::run_new(&issue::NewArgs {
             dir: &dir,
             title: &title,
             body: issue::BodySource::from_cli(body_file),
             labels: &labels,
+            repo: repo.as_deref(),
         }),
         IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
     }

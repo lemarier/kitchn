@@ -93,20 +93,25 @@ fn tidy_keeps_a_tab_whose_task_still_runs_something() {
     assert!(k.pane(&block).is_none());
 }
 
+/// Seconds since 1970 on the real clock, which the kitchn binary reads.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Moves the cook's report and feed back in time: its report and start
-/// `quiet_for` ago, its latest ping `pinged` ago.
-fn backdate(k: &Kitchen, id: &str, wt: &std::path::Path, quiet_for: u64, pinged: u64) {
-    let now = SystemTime::now();
+/// `quiet_for` ago, its latest ping `pinged` ago. Returns the second it
+/// counted back from.
+fn backdate(k: &Kitchen, id: &str, wt: &std::path::Path, quiet_for: u64, pinged: u64) -> u64 {
+    let base = unix_now();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(base);
     fs::File::options()
         .write(true)
         .open(wt.join(".kr-report.md"))
         .and_then(|f| f.set_modified(now - Duration::from_secs(quiet_for)))
         .unwrap_or_else(|e| unreachable!("{e}"));
-    let secs = |ago: u64| {
-        now.duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-            .saturating_sub(ago)
-    };
+    let secs = |ago: u64| base.saturating_sub(ago);
     let feed = k.kr_home().join("tasks").join(id).join("activity.jsonl");
     let lines: Vec<String> = fs::read_to_string(&feed)
         .unwrap_or_default()
@@ -123,6 +128,7 @@ fn backdate(k: &Kitchen, id: &str, wt: &std::path::Path, quiet_for: u64, pinged:
         })
         .collect();
     fs::write(&feed, lines.join("\n") + "\n").unwrap_or_else(|e| unreachable!("{e}"));
+    base
 }
 
 /// `secs` since 1970 as kitchn writes times (`date -u` does the calendar).
@@ -157,8 +163,11 @@ fn tidy_keeps_a_cook_that_pinged_a_minute_ago() {
     reported(&k, &id);
 
     // Reported an hour ago, but pinged a minute ago: kept.
-    backdate(&k, &id, &wt, 3_600, 60);
+    let base = backdate(&k, &id, &wt, 3_600, 60);
     let line = tidy_line(&k, &id);
+    // tidy read the clock after `base` and before now: the ping's age is
+    // 60 s plus however long that took, on a slow machine too.
+    let waited = unix_now().saturating_sub(base);
     let ago: u64 = line
         .split("active ")
         .nth(1)
@@ -166,7 +175,7 @@ fn tidy_keeps_a_cook_that_pinged_a_minute_ago() {
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| unreachable!("not kept as active: {line}"));
     assert!(
-        line.starts_with("keep") && (60..70).contains(&ago),
+        line.starts_with("keep") && (60..=60 + waited).contains(&ago),
         "{line}"
     );
     assert!(k.pane(&block).is_some());

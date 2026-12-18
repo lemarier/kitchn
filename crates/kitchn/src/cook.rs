@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, Briefs, COOK_REPORT, Card, Config, CookBrief, Home, Reader, RexCli, Role, StackInfo,
-    TaskId, TaskMeta, install_standards, role_card, standards_for, state_of,
+    Agent, Briefs, COOK_REPORT, Card, Config, CookBrief, Home, Reader, Rex, RexCli, Role,
+    StackInfo, TaskId, TaskMeta, install_standards, role_card, standards_for, state_of,
 };
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
@@ -178,7 +178,7 @@ fn written_issue(text: &str) -> IssueView {
 }
 
 /// Refuses when the task id is open already: one live task per id.
-pub fn refuse_open(home: &Home, rex: &RexCli, id: &TaskId) -> Result<()> {
+pub fn refuse_open(home: &Home, rex: &impl Rex, id: &TaskId) -> Result<()> {
     if let Ok(m) = home.load(id)
         && m.is_open()
     {
@@ -188,6 +188,49 @@ pub fn refuse_open(home: &Home, rex: &RexCli, id: &TaskId) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The most suffixes tried after a settled task's key (`-2` to `-99`).
+const MAX_SUFFIX: u32 = 99;
+
+/// A new cook's key: `key` when no task holds it; else, while the tasks
+/// holding it are settled (done, failed or released), the first suffix
+/// (`-2`, `-3`, …) that no task holds and `in_use` does not refuse (its
+/// worktree or branch is there). A task still working, blocked or starting
+/// refuses the key, as before. Returns the suffix: empty for `key` itself.
+fn fresh_suffix(
+    home: &Home,
+    rex: &impl Rex,
+    name: &str,
+    key: &str,
+    in_use: impl Fn(&str) -> bool,
+) -> Result<String> {
+    let id = TaskId::new(&format!("{name}-{key}"))?;
+    let Ok(held) = home.load(&id) else {
+        return Ok(String::new());
+    };
+    refuse_live(home, rex, &held)?;
+    for n in 2..=MAX_SUFFIX {
+        let suffix = format!("-{n}");
+        match home.load(&TaskId::new(&format!("{name}-{key}{suffix}"))?) {
+            Ok(m) => refuse_live(home, rex, &m)?,
+            Err(_) if !in_use(&suffix) => return Ok(suffix),
+            Err(_) => {}
+        }
+    }
+    bail!("task {id} and its suffixes up to -{MAX_SUFFIX} are taken; dishwash some first")
+}
+
+/// Refuses a task that is not settled: one live task per brief.
+fn refuse_live(home: &Home, rex: &impl Rex, m: &TaskMeta) -> Result<()> {
+    if !m.is_open() {
+        return Ok(());
+    }
+    let state = state_of(home, m, rex)?;
+    if state.is_settled() {
+        return Ok(());
+    }
+    bail!("task {} is already open ({state}); dishwash it first", m.id)
 }
 
 /// Warns before a new worktree when the disk is nearly full.
@@ -383,22 +426,52 @@ fn after_start(repo: &Repo, args: &CookArgs<'_>, agent: Agent, stack: Option<&St
     ));
 }
 
+/// The key, id and branch of a new cook for `order`: its own, or the next
+/// free suffix's when settled tasks hold it (see [`fresh_suffix`]).
+fn new_task(
+    home: &Home,
+    rex: &impl Rex,
+    repo: &Repo,
+    order: &Order,
+    config: &Config,
+    title: &str,
+) -> Result<(String, TaskId, String)> {
+    let branch_of =
+        |suffix: &str| format!("{}{}{suffix}", config.branch_prefix, slugify(title, 32));
+    let base_key = order.key();
+    let worktrees = home.root().join("worktrees").join(&repo.name);
+    let suffix = fresh_suffix(home, rex, &repo.name, &base_key, |suffix| {
+        worktrees.join(format!("{base_key}{suffix}")).exists()
+            || repo.git_ok(&[
+                "show-ref",
+                "-q",
+                "--verify",
+                &format!("refs/heads/{}", branch_of(suffix)),
+            ])
+    })?;
+    let key = format!("{base_key}{suffix}");
+    let id = TaskId::new(&format!("{}-{key}", repo.name))?;
+    let branch = branch_of(&suffix);
+    if !suffix.is_empty() {
+        eprintln!(
+            "kitchn: {}-{base_key} is settled; cooking this as {id} on branch {branch}",
+            repo.name
+        );
+    }
+    Ok((key, id, branch))
+}
+
 /// `kitchn cook`.
 pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
     let issue = args.order.issue(&repo)?;
-    let key = args.order.key();
-    let id = TaskId::new(&format!("{}-{key}", repo.name))?;
-    refuse_open(&home, &rex, &id)?;
-
     let config = Config::load(&home)?.for_project(&repo.project);
     let (station_agent, station_model) = config.station(kitchn_core::Post::Cook);
     let agent = args.agent.or(station_agent).unwrap_or(Agent::Claude);
     let model = args.model.clone().or(station_model);
-    let prefix = config.branch_prefix.clone();
-    let branch = format!("{prefix}{}", slugify(&issue.title, 32));
+    let (key, id, branch) = new_task(&home, &rex, &repo, &args.order, &config, &issue.title)?;
     if repo.has_origin() {
         repo.git(&["fetch", "-q", "origin"])?;
     }
@@ -543,6 +616,118 @@ mod tests {
         let (dir, _) = Order::in_dir(tmp.path(), None, Some("tools: #3".into()), None)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new("api-tools")));
+    }
+
+    /// Every pane idle: a task marked done reads done, any other working.
+    struct Idle;
+    impl Rex for Idle {
+        fn program_status(
+            &self,
+            _: &kitchn_core::BlockId,
+        ) -> kitchn_core::Result<Option<kitchn_core::ProgramStatus>> {
+            Ok(Some(kitchn_core::ProgramStatus {
+                records: vec![kitchn_core::StatusRecord {
+                    id: None,
+                    state: "idle".into(),
+                    kind: None,
+                    msg: None,
+                }],
+            }))
+        }
+        fn screen_tail(
+            &self,
+            _: &kitchn_core::BlockId,
+            _: usize,
+        ) -> kitchn_core::Result<Option<String>> {
+            Ok(Some(String::new()))
+        }
+    }
+
+    /// Saves a cook `shop-<key>`: marked done, released, or neither.
+    fn save(home: &Home, key: &str, done: bool, released: bool) {
+        let m = TaskMeta {
+            id: TaskId::new(&format!("shop-{key}")).unwrap_or_else(|e| unreachable!("{e}")),
+            role: Role::Cook,
+            repo: "o/shop".into(),
+            root: "/src/shop".into(),
+            worktree: None,
+            agent: Agent::Claude,
+            window: None,
+            block: Some(
+                kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}")),
+            ),
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: released.then(|| "2026-12-18T10:00:00Z".to_owned()),
+            done: done.then(|| kitchn_core::MarkedDone {
+                at: "2026-12-18T10:00:00Z".into(),
+                why: "merged".into(),
+            }),
+            extra: BTreeMap::new(),
+        };
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    fn suffix(home: &Home, in_use: impl Fn(&str) -> bool) -> std::result::Result<String, String> {
+        fresh_suffix(home, &Idle, "shop", "fix-login", in_use).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_free_key_is_kept() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        assert_eq!(suffix(&home, |_| false), Ok(String::new()));
+    }
+
+    #[test]
+    fn a_settled_key_gets_the_next_free_suffix() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        save(&home, "fix-login", true, false);
+        assert_eq!(suffix(&home, |_| false), Ok("-2".into()));
+        // -2 released, -3's branch or worktree still there: -4.
+        save(&home, "fix-login-2", false, true);
+        assert_eq!(suffix(&home, |s| s == "-3"), Ok("-4".into()));
+        // A released task under the key itself counts as settled too.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        save(&home, "fix-login", false, true);
+        assert_eq!(suffix(&home, |_| false), Ok("-2".into()));
+    }
+
+    #[test]
+    fn a_working_task_still_refuses_its_key() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        save(&home, "fix-login", false, false);
+        assert_eq!(
+            suffix(&home, |_| false),
+            Err("task shop-fix-login is already open (working); dishwash it first".into())
+        );
+        // Settled itself, but its -2 still working: refused on -2.
+        save(&home, "fix-login", true, false);
+        save(&home, "fix-login-2", false, false);
+        assert_eq!(
+            suffix(&home, |_| false),
+            Err("task shop-fix-login-2 is already open (working); dishwash it first".into())
+        );
+    }
+
+    #[test]
+    fn the_suffixes_run_out() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        save(&home, "fix-login", true, false);
+        assert_eq!(
+            suffix(&home, |_| true),
+            Err(
+                "task shop-fix-login and its suffixes up to -99 are taken; dishwash some first"
+                    .into()
+            )
+        );
     }
 
     #[test]

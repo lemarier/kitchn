@@ -44,6 +44,10 @@ pub struct Question {
     /// The task it is about, when not the asker (a sous-chef asking about a cook).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
+    /// Its answer is recorded but not yet known to be delivered: a retry
+    /// delivers it again. Records from before this mark were delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivering: bool,
 }
 
 /// What a question asks permission for.
@@ -129,10 +133,17 @@ impl<'a> Asking<'a> {
 }
 
 impl Question {
-    /// Whether it still waits for an answer.
+    /// Whether it still waits for an answer: none recorded, or one recorded
+    /// whose delivery was not confirmed.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.answered_at.is_none()
+        self.answered_at.is_none() || self.delivering
+    }
+
+    /// Its answer, once delivered.
+    #[must_use]
+    pub fn delivered(&self) -> Option<&str> {
+        self.answer.as_deref().filter(|_| !self.is_open())
     }
 }
 
@@ -196,7 +207,27 @@ pub fn ask(home: &Home, meta: &mut TaskMeta, asking: Asking<'_>, now: &str) -> R
 /// # Errors
 /// When the questions cannot be written.
 pub fn record(home: &Home, id: &TaskId, asking: Asking<'_>, now: &str) -> Result<Question> {
+    let held = home.lock()?;
+    edit(home, &held, id, |all| Ok(push(all, id, asking, now)))
+}
+
+/// The one way the questions file changes: read, change and write it
+/// while the house lock is held, so no writer saves a copy it read before
+/// another writer's change. Nothing is written when `change` fails.
+fn edit<T>(
+    home: &Home,
+    _held: &HouseLock,
+    id: &TaskId,
+    change: impl FnOnce(&mut Vec<Question>) -> Result<T>,
+) -> Result<T> {
     let mut all = questions(home, id);
+    let out = change(&mut all)?;
+    write_all(home, id, &all)?;
+    Ok(out)
+}
+
+/// Adds a new question to `all`, numbered after the last.
+fn push(all: &mut Vec<Question>, id: &TaskId, asking: Asking<'_>, now: &str) -> Question {
     let n = all.iter().map(|q| q.n).max().unwrap_or(0).saturating_add(1);
     let q = Question {
         n,
@@ -215,10 +246,10 @@ pub fn record(home: &Home, id: &TaskId, asking: Asking<'_>, now: &str) -> Result
         recommended: asking.recommended,
         action: asking.action,
         about: asking.about.map(str::to_owned),
+        delivering: false,
     };
     all.push(q.clone());
-    write_all(home, id, &all)?;
-    Ok(q)
+    q
 }
 
 /// Which questions an answer is for.
@@ -234,25 +265,28 @@ pub enum Pick {
     },
 }
 
-/// Answers the task's questions (see [`answer_open`]) and, once none is left
-/// open, clears `question_at`, all under one hold of the house lock.
+/// Claims the task's questions for an answer (see [`claim`]) and, once
+/// none is left waiting, clears `question_at`. The caller holds the house
+/// lock, delivers the answer, then marks it [`delivered`].
 ///
 /// # Errors
-/// As [`answer_open`]; also when the task record cannot be written.
+/// As [`claim`]; also when the task record cannot be written.
 pub fn answer(
     home: &Home,
+    held: &HouseLock,
     meta: &mut TaskMeta,
     pick: Pick,
     text: &str,
     by: &str,
     now: &str,
 ) -> Result<Vec<u32>> {
-    let held = home.lock()?;
-    let answered = answer_held(home, &held, &meta.id, pick, text, by, now)?;
-    let open = questions(home, &meta.id).iter().any(Question::is_open);
+    let answered = claim(home, held, &meta.id, pick, text, by, now)?;
+    let waiting = questions(home, &meta.id)
+        .iter()
+        .any(|q| q.answered_at.is_none());
     *meta = home
-        .update_held(&held, &meta.id, |m| {
-            if !open {
+        .update_held(held, &meta.id, |m| {
+            if !waiting {
                 m.extra.remove("question_at");
             }
         })?
@@ -261,15 +295,83 @@ pub fn answer(
 }
 
 /// Records `text` as the answer to the questions `pick` names under `id`
-/// (see [`record`]), under the house lock: of two answers to one question,
-/// exactly one is recorded, so a caller delivers the answer only after this
-/// succeeds. Returns the numbers answered.
+/// (see [`record`]), marked as being delivered. A question whose answer
+/// was delivered is refused; one still being delivered (a delivery that
+/// failed or stopped) is claimed again, so a retry delivers it. Under the
+/// held house lock: hold it until [`delivered`], and of two answers to one
+/// question exactly one is delivered. Returns the numbers claimed.
 ///
 /// # Errors
-/// [`Error::AlreadyAnswered`] for a question that has its answer,
+/// [`Error::AlreadyAnswered`] for a question whose answer was delivered,
 /// [`Error::NoQuestion`] for a number never asked, [`Error::NothingOpen`]
-/// when no question is open for [`Pick::Open`]; otherwise when the lock
-/// cannot be taken or the questions cannot be written.
+/// when no question is open for [`Pick::Open`]; otherwise when the
+/// questions cannot be written.
+pub fn claim(
+    home: &Home,
+    held: &HouseLock,
+    id: &TaskId,
+    pick: Pick,
+    text: &str,
+    by: &str,
+    now: &str,
+) -> Result<Vec<u32>> {
+    edit(home, held, id, |all| {
+        let picked: Vec<u32> = match pick {
+            Pick::One(n) => {
+                let q = all
+                    .iter()
+                    .find(|q| q.n == n)
+                    .ok_or_else(|| Error::NoQuestion {
+                        task: id.to_string(),
+                        n,
+                    })?;
+                if let Some(given) = q.delivered() {
+                    return Err(Error::AlreadyAnswered {
+                        n,
+                        answer: given.to_owned(),
+                    });
+                }
+                vec![n]
+            }
+            Pick::Open { except } => all
+                .iter()
+                .filter(|q| q.is_open() && except != Some(q.n))
+                .map(|q| q.n)
+                .collect(),
+        };
+        if picked.is_empty() {
+            return Err(Error::NothingOpen {
+                task: id.to_string(),
+            });
+        }
+        for q in all.iter_mut().filter(|q| picked.contains(&q.n)) {
+            q.answered_at = Some(now.to_owned());
+            q.answer = Some(text.trim().to_owned());
+            q.answered_by = Some(by.to_owned());
+            q.delivering = true;
+        }
+        Ok(picked)
+    })
+}
+
+/// Marks the answers to questions `ns` under `id` delivered (see [`claim`]).
+///
+/// # Errors
+/// When the questions cannot be written.
+pub fn delivered(home: &Home, held: &HouseLock, id: &TaskId, ns: &[u32]) -> Result<()> {
+    edit(home, held, id, |all| {
+        for q in all.iter_mut().filter(|q| ns.contains(&q.n)) {
+            q.delivering = false;
+        }
+        Ok(())
+    })
+}
+
+/// Records an answer that needs no delivery (the asker knows it already):
+/// [`claim`] and [`delivered`] in one hold of the house lock.
+///
+/// # Errors
+/// As [`claim`].
 pub fn answer_open(
     home: &Home,
     id: &TaskId,
@@ -279,103 +381,28 @@ pub fn answer_open(
     now: &str,
 ) -> Result<Vec<u32>> {
     let held = home.lock()?;
-    answer_held(home, &held, id, pick, text, by, now)
+    let answered = claim(home, &held, id, pick, text, by, now)?;
+    delivered(home, &held, id, &answered)?;
+    Ok(answered)
 }
 
-fn answer_held(
-    home: &Home,
-    _held: &HouseLock,
-    id: &TaskId,
-    pick: Pick,
-    text: &str,
-    by: &str,
-    now: &str,
-) -> Result<Vec<u32>> {
-    let mut all = questions(home, id);
-    let picked: Vec<u32> = match pick {
-        Pick::One(n) => {
-            let q = all
-                .iter()
-                .find(|q| q.n == n)
-                .ok_or_else(|| Error::NoQuestion {
-                    task: id.to_string(),
-                    n,
-                })?;
-            if !q.is_open() {
-                return Err(Error::AlreadyAnswered {
-                    n,
-                    answer: q.answer.clone().unwrap_or_default(),
-                });
-            }
-            vec![n]
-        }
-        Pick::Open { except } => all
-            .iter()
-            .filter(|q| q.is_open() && except != Some(q.n))
-            .map(|q| q.n)
-            .collect(),
-    };
-    if picked.is_empty() {
-        return Err(Error::NothingOpen {
-            task: id.to_string(),
-        });
-    }
-    for q in all.iter_mut().filter(|q| picked.contains(&q.n)) {
-        q.answered_at = Some(now.to_owned());
-        q.answer = Some(text.trim().to_owned());
-        q.answered_by = Some(by.to_owned());
-    }
-    write_all(home, id, &all)?;
-    Ok(picked)
-}
-
-/// Takes back an answer that was recorded but could not be delivered: the
-/// questions `ns` under `id` open again, but only those still holding this
-/// very answer (`text` by `by` at `at`), so a later answer is never undone.
-/// A task waiting again gets its `question_at` back. Returns the numbers
-/// reopened.
+/// Refuses an answer to question `n` under `id` when it has a delivered
+/// answer: checked before anything else, so the refusal says so whatever
+/// else stands in the way. [`claim`] checks again under the lock.
 ///
 /// # Errors
-/// When the lock cannot be taken or the records cannot be written.
-pub fn withdraw(
-    home: &Home,
-    id: &TaskId,
-    ns: &[u32],
-    text: &str,
-    by: &str,
-    at: &str,
-) -> Result<Vec<u32>> {
-    let held = home.lock()?;
-    let mut all = questions(home, id);
-    let ours = |q: &Question| {
-        ns.contains(&q.n)
-            && q.answered_at.as_deref() == Some(at)
-            && q.answer.as_deref() == Some(text.trim())
-            && q.answered_by.as_deref() == Some(by)
-    };
-    let reopened: Vec<u32> = all.iter().filter(|q| ours(q)).map(|q| q.n).collect();
-    if reopened.is_empty() {
-        return Ok(reopened);
-    }
-    for q in all.iter_mut().filter(|q| ours(q)) {
-        q.answered_at = None;
-        q.answer = None;
-        q.answered_by = None;
-    }
-    write_all(home, id, &all)?;
-    let waiting = all
+/// [`Error::AlreadyAnswered`] with the answer it has.
+pub fn not_answered(home: &Home, id: &TaskId, n: u32) -> Result<()> {
+    match questions(home, id)
         .iter()
-        .filter(|q| q.is_open())
-        .map(|q| q.asked_at.clone())
-        .max();
-    match home.update_held(&held, id, |m| {
-        if let Some(asked) = waiting {
-            m.extra.insert("question_at".into(), asked.into());
-        }
-    }) {
-        // A sous-chef's questions have no task record to mark.
-        Ok(_) | Err(Error::NoTask(_)) => Ok(reopened),
-        Err(e) => Err(e),
+        .find(|q| q.n == n)
+        .and_then(Question::delivered)
+    {
+        Some(given) => Err(Error::AlreadyAnswered {
+            n,
+            answer: given.to_owned(),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -436,7 +463,7 @@ mod tests {
             Some("t1")
         );
         assert_eq!(open_questions(&home, std::slice::from_ref(&m)).len(), 1);
-        let done = answer(
+        let done = answer_now(
             &home,
             &mut m,
             Pick::Open { except: None },
@@ -469,11 +496,11 @@ mod tests {
         let mut m = task(&home);
         let open = Pick::Open { except: None };
         assert!(matches!(
-            answer(&home, &mut m, open, "x", "owner", "t"),
+            answer_now(&home, &mut m, open, "x", "owner", "t"),
             Err(Error::NothingOpen { task }) if task == "r-i1"
         ));
         assert!(matches!(
-            answer(&home, &mut m, Pick::One(4), "x", "owner", "t"),
+            answer_now(&home, &mut m, Pick::One(4), "x", "owner", "t"),
             Err(Error::NoQuestion { n: 4, .. })
         ));
         assert!(questions(&home, &m.id).is_empty());
@@ -485,16 +512,16 @@ mod tests {
         let home = Home::new(tmp.path());
         let mut m = task(&home);
         ask(&home, &mut m, Asking::text("Switch?"), "t1").unwrap_or_else(|e| unreachable!("{e}"));
-        let first = answer(&home, &mut m, Pick::One(1), "yes, after", "owner", "t2");
+        let first = answer_now(&home, &mut m, Pick::One(1), "yes, after", "owner", "t2");
         assert_eq!(first.ok(), Some(vec![1]));
-        let again = answer(&home, &mut m, Pick::One(1), "yes, after", "owner", "t3");
+        let again = answer_now(&home, &mut m, Pick::One(1), "yes, after", "owner", "t3");
         let Err(e) = again else {
             unreachable!("answered twice: {again:?}")
         };
         assert_eq!(e.to_string(), "Q1 is already answered: yes, after");
         // Without a number, nothing is open to take it either.
         assert!(matches!(
-            answer(
+            answer_now(
                 &home,
                 &mut m,
                 Pick::Open { except: None },
@@ -512,13 +539,29 @@ mod tests {
         );
     }
 
+    /// [`answer`] and [`delivered`] in one hold of the lock, as a caller
+    /// whose delivery worked.
+    fn answer_now(
+        home: &Home,
+        m: &mut TaskMeta,
+        pick: Pick,
+        text: &str,
+        by: &str,
+        now: &str,
+    ) -> Result<Vec<u32>> {
+        let held = home.lock()?;
+        let ns = answer(home, &held, m, pick, text, by, now)?;
+        delivered(home, &held, &m.id, &ns)?;
+        Ok(ns)
+    }
+
     #[test]
     fn of_concurrent_answers_to_one_question_exactly_one_is_recorded() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
-        record(&Home::new(tmp.path()), &id, Asking::text("Q?"), "t1")
-            .unwrap_or_else(|e| unreachable!("{e}"));
         for pick in [Pick::One(1), Pick::Open { except: None }] {
+            let q = record(&Home::new(tmp.path()), &id, Asking::text("Q?"), "t1")
+                .unwrap_or_else(|e| unreachable!("{e}"));
             let wins: Vec<String> = std::thread::scope(|s| {
                 let runs: Vec<_> = (0..8)
                     .map(|i| {
@@ -536,47 +579,73 @@ mod tests {
             assert_eq!(wins.len(), 1, "{pick:?}: {wins:?}");
             let stored = questions(&Home::new(tmp.path()), &id);
             assert_eq!(
-                stored.first().and_then(|q| q.answer.clone()),
+                stored
+                    .iter()
+                    .find(|s| s.n == q.n)
+                    .and_then(|q| q.answer.clone()),
                 wins.first().cloned()
             );
-            withdraw(&Home::new(tmp.path()), &id, &[1], &wins[0], "owner", "t2")
-                .unwrap_or_else(|e| unreachable!("{e}"));
         }
     }
 
     #[test]
-    fn a_withdrawn_answer_reopens_only_its_own_questions() {
+    fn concurrent_asks_and_answers_lose_no_change() {
+        // An ask that read the file before an answer was saved used to write
+        // its old copy back, opening the answered question again.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        for _ in 0..10 {
+            record(&Home::new(tmp.path()), &id, Asking::text("first"), "t1")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        std::thread::scope(|s| {
+            for n in 1..=10u32 {
+                let (home, to) = (Home::new(tmp.path()), id.clone());
+                s.spawn(move || answer_open(&home, &to, Pick::One(n), "yes", "owner", "t2"));
+                let (home, to) = (Home::new(tmp.path()), id.clone());
+                s.spawn(move || record(&home, &to, Asking::text("later"), "t3"));
+            }
+        });
+        let all = questions(&Home::new(tmp.path()), &id);
+        assert_eq!(all.len(), 20, "every ask kept");
+        let answered: Vec<u32> = all.iter().filter(|q| !q.is_open()).map(|q| q.n).collect();
+        assert_eq!(answered, (1..=10).collect::<Vec<_>>(), "every answer kept");
+        let mut ns: Vec<u32> = all.iter().map(|q| q.n).collect();
+        ns.dedup();
+        assert_eq!(ns.len(), 20, "numbers unique");
+    }
+
+    #[test]
+    fn an_answer_still_being_delivered_is_claimed_again_and_then_refused() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let mut m = task(&home);
         ask(&home, &mut m, Asking::text("one?"), "t1").unwrap_or_else(|e| unreachable!("{e}"));
-        ask(&home, &mut m, Asking::text("two?"), "t2").unwrap_or_else(|e| unreachable!("{e}"));
-        answer(&home, &mut m, Pick::One(1), "yes", "owner", "t3")
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        answer(&home, &mut m, Pick::One(2), "no", "owner", "t4")
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(m.extra_str("question_at").is_none());
-        // Another answer's record is not ours to undo.
-        let none = withdraw(&home, &m.id, &[1, 2], "no", "owner", "t3");
-        assert_eq!(none.ok(), Some(vec![]));
-        let back = withdraw(&home, &m.id, &[2], "no", "owner", "t4");
-        assert_eq!(back.ok(), Some(vec![2]));
-        let open: Vec<u32> = questions(&home, &m.id)
-            .iter()
-            .filter(|q| q.is_open())
-            .map(|q| q.n)
-            .collect();
-        assert_eq!(open, [2]);
-        assert_eq!(
-            home.load(&m.id)
-                .ok()
-                .and_then(|m| m.extra_str("question_at"))
-                .as_deref(),
-            Some("t2")
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        // Claimed, then the delivery failed: never marked delivered.
+        let first = answer(&home, &held, &mut m, Pick::One(1), "yes", "owner", "t2");
+        assert_eq!(first.ok(), Some(vec![1]));
+        assert!(
+            questions(&home, &m.id)
+                .first()
+                .is_some_and(Question::is_open)
         );
-        // And it can be answered once more.
-        let again = answer(&home, &mut m, Pick::One(2), "later", "owner", "t5");
-        assert_eq!(again.ok(), Some(vec![2]));
+        assert!(not_answered(&home, &m.id, 1).is_ok());
+        // A retry claims it again; once delivered, it is refused.
+        let retry = answer(&home, &held, &mut m, Pick::One(1), "yes", "owner", "t3");
+        assert_eq!(retry.ok(), Some(vec![1]));
+        delivered(&home, &held, &m.id, &[1]).unwrap_or_else(|e| unreachable!("{e}"));
+        let again = claim(&home, &held, &m.id, Pick::One(1), "yes", "owner", "t4");
+        assert!(matches!(again, Err(Error::AlreadyAnswered { n: 1, .. })));
+        assert!(matches!(
+            not_answered(&home, &m.id, 1),
+            Err(Error::AlreadyAnswered { n: 1, answer }) if answer == "yes"
+        ));
+        let q = questions(&home, &m.id);
+        assert_eq!(
+            q.first().map(|q| (q.answered_at.as_deref(), q.delivering)),
+            Some((Some("t3"), false))
+        );
     }
 
     #[test]

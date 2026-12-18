@@ -470,6 +470,9 @@ pub struct Inbox {
     /// Questions answered from here that a refresh may still list as open:
     /// they stay off the list until the records say they are answered.
     sent: HashSet<(String, u32)>,
+    /// Whether the last frame showed the confirm box's answer whole; Enter
+    /// sends only then.
+    fits: std::cell::Cell<bool>,
 }
 
 impl Inbox {
@@ -495,13 +498,22 @@ impl Inbox {
         self.confirm.as_ref()
     }
 
-    /// Takes the questions answered from here off `open`, a fresh list of
-    /// the open ones; one the list no longer holds is answered on record
-    /// and is forgotten.
-    pub fn drop_sent(&mut self, open: &mut Vec<QuestionRow>) {
+    /// Forgets the questions answered from here that a fresh read lists as
+    /// answered: from then on the records keep them off the open list.
+    pub fn settle(&mut self, answered: &[QuestionRow]) {
         self.sent
-            .retain(|(task, n)| open.iter().any(|q| q.task == *task && q.n == *n));
+            .retain(|(task, n)| !answered.iter().any(|q| q.task == *task && q.n == *n));
+    }
+
+    /// Takes the questions answered from here off `open`, however old the
+    /// read that listed them.
+    pub fn hide_sent(&self, open: &mut Vec<QuestionRow>) {
         open.retain(|q| !self.sent.contains(&(q.task.clone(), q.n)));
+    }
+
+    /// Closes the confirm box without sending.
+    pub fn cancel(&mut self) {
+        self.confirm = None;
     }
 
     /// Lists question `n` of `task` again, after its answer was not sent.
@@ -614,6 +626,7 @@ impl Inbox {
                     |o| o.trim_start_matches("★ ").to_owned(),
                 );
                 if !text.is_empty() {
+                    self.fits.set(false);
                     self.confirm = Some(Pending {
                         ask: first_line(&q.text),
                         task: q.task,
@@ -659,6 +672,8 @@ impl Inbox {
                 self.confirm = None;
                 Action::None
             }
+            // Not shown whole, not sent: the box says the window is too small.
+            KeyCode::Enter if !self.fits.get() => Action::None,
             KeyCode::Enter => {
                 let Some(p) = self.confirm.take() else {
                     return Action::None;
@@ -685,7 +700,7 @@ impl Inbox {
         if let Some(p) = &self.confirm {
             // Nothing under the box takes a click while it is open.
             self.hits.borrow_mut().clear();
-            draw_confirm(frame, area, p);
+            self.fits.set(draw_confirm(frame, area, p));
         }
     }
 
@@ -993,40 +1008,109 @@ fn first_line(text: &str) -> String {
         .to_owned()
 }
 
+/// `text` wrapped at words to `width` characters, a word longer than a row
+/// cut by character, so all of it shows.
+fn wrap_chars(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = String::new();
+    for word in text.split_whitespace() {
+        let w = word.chars().count();
+        let used = row.chars().count();
+        if used > 0 && used + 1 + w <= width {
+            row.push(' ');
+            row.push_str(word);
+            continue;
+        }
+        if used > 0 {
+            rows.push(std::mem::take(&mut row));
+        }
+        let chars: Vec<char> = word.chars().collect();
+        let mut pieces = chars.chunks(width).map(|c| c.iter().collect::<String>());
+        let last = pieces.next_back();
+        rows.extend(pieces);
+        row = last.unwrap_or_default();
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 /// The confirm box over the tab: the question's number and first line, and
-/// the full answer Enter sends.
-fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) {
+/// the whole answer Enter sends. True when the answer shows whole; when it
+/// cannot, the box says the window is too small instead.
+fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) -> bool {
     let width = area.width.saturating_sub(4).min(90);
     let room = usize::from(width.saturating_sub(4));
-    let mut lines = hang_all(vec![Line::from(p.ask.clone()).dim()], room);
-    lines.push(Line::raw(""));
-    lines.extend(hang_all(
-        vec![Line::from(vec![
-            Span::from(format!("Answer Q{} with: ", p.n)).bold(),
-            Span::from(p.text.clone()).fg(Color::Cyan).bold(),
-        ])],
-        room,
-    ));
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
+    let prefix = format!("Answer Q{} with: ", p.n);
+    let answer = wrap_chars(&format!("{prefix}{}", p.text), room);
+    let keys = Line::from(vec![
         Span::from("Enter").bold(),
         Span::from(" send · ").dim(),
         Span::from("Esc").bold(),
         Span::from(" back").dim(),
-    ]));
-    let height = u16::try_from(lines.len())
+    ]);
+    // Borders, the blank before the keys, the keys.
+    let fixed = answer.len().saturating_add(4);
+    let height = usize::from(area.height);
+    let fits = room >= 10 && fixed <= height;
+    let lines = if fits {
+        // The ask takes what is left, cut with … when short of room.
+        let budget = height.saturating_sub(fixed + 1);
+        let mut ask = wrap_chars(&p.ask, room);
+        if ask.len() > budget {
+            ask.truncate(budget);
+            if let Some(last) = ask.last_mut() {
+                let mut cut: String = last.chars().take(room.saturating_sub(1)).collect();
+                cut.push('…');
+                *last = cut;
+            }
+        }
+        let mut lines: Vec<Line<'static>> = ask.into_iter().map(|l| Line::from(l).dim()).collect();
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        let cut = prefix.chars().count();
+        for (i, row) in answer.into_iter().enumerate() {
+            let at = row.char_indices().nth(cut).map_or(row.len(), |(b, _)| b);
+            lines.push(if i == 0 {
+                let (head, rest) = row.split_at(at);
+                Line::from(vec![
+                    Span::from(head.to_owned()).bold(),
+                    Span::from(rest.to_owned()).fg(Color::Cyan).bold(),
+                ])
+            } else {
+                Line::from(row).fg(Color::Cyan).bold()
+            });
+        }
+        lines.push(Line::raw(""));
+        lines.push(keys);
+        lines
+    } else {
+        let mut lines: Vec<Line<'static>> = wrap_chars(
+            "The window is too small to show this answer whole: make it larger, or Esc to go back.",
+            room.max(1),
+        )
+        .into_iter()
+        .map(Line::from)
+        .collect();
+        lines.insert(0, Line::from("Too small").bold().fg(Color::Yellow));
+        lines
+    };
+    let rows = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2)
         .min(area.height);
     let [_, row, _] = Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(height),
+        Constraint::Length(rows),
         Constraint::Fill(1),
     ])
     .areas(area);
     let [_, at, _] = Layout::horizontal([
         Constraint::Fill(1),
-        Constraint::Length(width),
+        Constraint::Length(width.max(area.width.min(12))),
         Constraint::Fill(1),
     ])
     .areas(row);
@@ -1041,6 +1125,7 @@ fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) {
         ),
         at,
     );
+    fits
 }
 
 /// Rows `lines` take wrapped at `width`.
@@ -1268,12 +1353,35 @@ mod tests {
         )
     }
 
-    /// Enter on the picker opens the confirm box (sending nothing); Enter
-    /// in the box sends.
+    /// Enter on the picker opens the confirm box (sending nothing); once it
+    /// is drawn, Enter in the box sends.
     fn confirm(inbox: &mut Inbox, qs: &[QuestionRow]) -> Action {
         assert_eq!(press(inbox, qs, KeyCode::Enter), Action::None);
         assert!(inbox.confirming().is_some(), "Enter opened the box");
+        drawn(inbox, qs, 120, 30);
         press(inbox, qs, KeyCode::Enter)
+    }
+
+    /// The tab drawn at `width` × `height`, row by row.
+    fn drawn(inbox: &Inbox, qs: &[QuestionRow], width: u16, height: u16) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        term.draw(|f| inbox.draw(f, f.area(), qs, "2026-12-17T10:05:00Z"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// The text inside the confirm box, its rows joined without their borders.
+    fn box_text(rows: &[String]) -> String {
+        rows.iter()
+            .filter_map(|r| {
+                let inner = r.split('│').nth(2)?;
+                Some(inner.trim().to_owned())
+            })
+            .collect()
     }
 
     /// Q33 as the board showed it: three options, the first recommended.
@@ -1307,15 +1415,7 @@ mod tests {
             })
         );
         // On a small screen the box still says exactly what Enter sends.
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        term.draw(|f| inbox.draw(f, f.area(), &qs, "2026-12-17T10:05:00Z"))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        let buf = term.backend().buffer();
-        let rows: Vec<String> = (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
-            .collect();
-        let text = rows.join("\n");
+        let text = drawn(&inbox, &qs, 60, 16).join("\n");
         for want in [
             "Answer Q33?",
             "Make the announcements part of kitchn, for every",
@@ -1374,36 +1474,91 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_question_leaves_the_list_and_a_stale_refresh_keeps_it_off() {
-        let mut open = vec![q33(), q(34, "Other? (yes / no)")];
+    fn a_sent_question_stays_off_the_list_until_a_refresh_lists_it_answered() {
+        let fresh = || vec![q33(), q(34, "Other? (yes / no)")];
+        let mut open = fresh();
         let mut inbox = Inbox::default();
         assert!(matches!(
             confirm(&mut inbox, &open),
             Action::Send { n: 33, .. }
         ));
-        inbox.drop_sent(&mut open);
+        inbox.hide_sent(&mut open);
         assert_eq!(open.iter().map(|q| q.n).collect::<Vec<_>>(), [34]);
-        // A refresh read before the answer was recorded still lists Q33.
-        let mut stale = vec![q33(), q(34, "Other? (yes / no)")];
-        inbox.drop_sent(&mut stale);
-        assert_eq!(stale.iter().map(|q| q.n).collect::<Vec<_>>(), [34]);
-        // Enter now opens the box for Q34, never Q33 again.
-        press(&mut inbox, &stale, KeyCode::Enter);
-        assert_eq!(inbox.confirming().map(|p| p.n), Some(34));
-        press(&mut inbox, &stale, KeyCode::Esc);
-        // Once the records say Q33 is answered, it is forgotten here.
-        let mut fresh = vec![q(34, "Other? (yes / no)")];
-        inbox.drop_sent(&mut fresh);
-        assert!(inbox.sent.is_empty());
-        // An answer that was not taken lists its question again.
+        // Q34 too, before a refresh: hiding the shown list forgets nothing.
         assert!(matches!(
-            confirm(&mut inbox, &fresh),
+            confirm(&mut inbox, &open),
             Action::Send { n: 34, .. }
         ));
+        inbox.hide_sent(&mut open);
+        assert!(open.is_empty());
+        // A slow refresh read before either answer was recorded.
+        let mut stale = fresh();
+        inbox.settle(&[]);
+        inbox.hide_sent(&mut stale);
+        assert!(stale.is_empty(), "neither comes back");
+        // A refresh that lists Q33 answered lets the records keep it off.
+        let mut done = q33();
+        done.answer = Some(Answer {
+            text: "yes, after the switch-over".into(),
+            by: "owner".into(),
+            at: "2026-12-17T10:06:00Z".into(),
+        });
+        inbox.settle(&[done]);
+        assert_eq!(
+            inbox.sent.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+            [34],
+            "Q34 is kept until it is listed answered"
+        );
+        // An answer that was not taken lists its question again.
         inbox.unsent("eu-sous", 34);
         let mut back = vec![q(34, "Other? (yes / no)")];
-        inbox.drop_sent(&mut back);
+        inbox.hide_sent(&mut back);
         assert_eq!(back.len(), 1);
+    }
+
+    #[test]
+    fn a_long_answer_wraps_by_character_and_shows_whole() {
+        let tail_a = "x".repeat(100) + "-first";
+        let tail_b = "x".repeat(100) + "-other";
+        let mut row = q33();
+        row.options = vec![tail_a.clone(), tail_b.clone()];
+        let qs = [row];
+        for (down, want) in [(false, &tail_a), (true, &tail_b)] {
+            let mut inbox = Inbox::default();
+            if down {
+                press(&mut inbox, &qs, KeyCode::Down);
+            }
+            press(&mut inbox, &qs, KeyCode::Enter);
+            // Rows joined: the spaces where they wrap are not compared.
+            let text = box_text(&drawn(&inbox, &qs, 60, 20)).replace(' ', "");
+            assert!(
+                text.contains(&format!("AnswerQ33with:{want}")),
+                "{want} not whole in {text}"
+            );
+            assert!(matches!(
+                press(&mut inbox, &qs, KeyCode::Enter),
+                Action::Send { text, .. } if text == *want
+            ));
+        }
+        assert_eq!(wrap_chars("abcdefgh ij", 3), ["abc", "def", "gh", "ij"]);
+        assert_eq!(wrap_chars("", 5), [""]);
+    }
+
+    #[test]
+    fn a_box_too_small_for_its_answer_says_so_and_sends_nothing() {
+        let qs = [q33()];
+        let mut inbox = Inbox::default();
+        press(&mut inbox, &qs, KeyCode::Enter);
+        let text = drawn(&inbox, &qs, 30, 5).join("\n");
+        assert!(text.contains("Too small"), "{text}");
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        assert!(inbox.confirming().is_some(), "still open");
+        // Larger again: it shows whole and Enter sends.
+        drawn(&inbox, &qs, 60, 16);
+        assert!(matches!(
+            press(&mut inbox, &qs, KeyCode::Enter),
+            Action::Send { n: 33, .. }
+        ));
     }
 
     #[test]

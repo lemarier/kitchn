@@ -282,10 +282,12 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
     )
 }
 
-/// [`run_answer`] in `home`, for `caller` (`KR_TASK`). The answer is
-/// recorded under the house lock before it is typed anywhere: a question
-/// answered already is refused with its answer and nothing is typed, so of
-/// two answers to one question exactly one is delivered.
+/// [`run_answer`] in `home`, for `caller` (`KR_TASK`). A question whose
+/// answer was delivered is refused first, with its answer, and nothing is
+/// typed. Otherwise the answer is claimed (marked as being delivered),
+/// typed, and marked delivered, all in one hold of the house lock: of two
+/// answers to one question exactly one is delivered, and a delivery that
+/// failed is delivered by the next try.
 fn answer_in(
     home: &Home,
     rex: &RexCli,
@@ -298,6 +300,10 @@ fn answer_in(
     let text = one_line(text);
     if text.is_empty() {
         bail!("the answer is empty");
+    }
+    let task = TaskId::new(id)?;
+    if let Some(n) = only {
+        kitchn_core::not_answered(home, &task, n)?;
     }
     let who = match by {
         AnswerBy::Owner => owner(home),
@@ -328,42 +334,51 @@ fn answer_in(
         } else {
             None
         };
-        let answered = crate::keepalive::answer_others(
-            home,
-            &sous.name,
-            &TaskId::new(id)?,
-            only,
-            &text,
-            by.recorded(),
-            &now_utc(),
-        )?;
+        let held = home.lock()?;
+        let pick = crate::keepalive::pick_others(home, &sous.name, only);
+        let answered =
+            kitchn_core::claim_answer(home, &held, &task, pick, &text, by.recorded(), &now_utc())?;
         let qs = numbered(&answered);
         if let Some(block) = echo {
             rex.send_line(&block, &format!("Answer from {who} ({qs}): {text}"))
                 .with_context(|| undelivered(&qs, "the sous-chef's tab"))?;
         }
+        kitchn_core::answer_delivered(home, &held, &task, &answered)?;
         println!("answered the sous-chef {qs}");
         return Ok(());
     }
-    let mut meta = home.load(&TaskId::new(id)?)?;
+    let mut meta = home.load(&task)?;
     let block = meta.block.clone().context("the task has no tab")?;
     if !rex.pane_exists(&block)? {
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
     }
+    let held = home.lock()?;
     let pick = only.map_or(Pick::Open { except: None }, Pick::One);
-    let answered = answer(home, &mut meta, pick, &text, by.recorded(), &now_utc())?;
+    let answered = answer(
+        home,
+        &held,
+        &mut meta,
+        pick,
+        &text,
+        by.recorded(),
+        &now_utc(),
+    )?;
     let qs = numbered(&answered);
     rex.send_line(&block, &format!("Answer from {who} ({qs}): {text}"))
         .with_context(|| undelivered(&qs, &format!("{id}'s tab")))?;
+    kitchn_core::answer_delivered(home, &held, &task, &answered)?;
+    drop(held);
     crate::activity::note(
         home,
         &meta,
         kitchn_core::ActivityKind::Question,
         &format!("{who} answered {qs}: {text}"),
     );
-    // Relayed answers come from the sous-chef's tab: it knows already.
+    println!("answered {id} {qs}");
+    // Relayed answers come from the sous-chef's tab: it knows already. The
+    // answer is delivered either way: a sous-chef not told is a warning.
     if by == AnswerBy::Owner {
-        tell_sous(
+        let told = tell_sous(
             &meta,
             &format!(
                 "kitchn: {} answered {} ({}) {qs}: {text}",
@@ -371,9 +386,11 @@ fn answer_in(
                 label(&meta),
                 meta.id,
             ),
-        )?;
+        );
+        if let Err(e) = told {
+            eprintln!("warning: {e:#}");
+        }
     }
-    println!("answered {id} {qs}");
     Ok(())
 }
 
@@ -385,13 +402,10 @@ fn numbered(ns: &[u32]) -> String {
         .join(", ")
 }
 
-/// Why an answer recorded but not typed stays answered: the typing may have
-/// landed, and reopening it could deliver it twice.
+/// An answer claimed but not typed: it stays open, and the next try
+/// delivers it.
 fn undelivered(qs: &str, tab: &str) -> String {
-    format!(
-        "{qs} is recorded as answered, but typing it into {tab} failed: \
-         look at the tab, and kitchn tell the answer if it is not there"
-    )
+    format!("{qs} was not delivered: typing it into {tab} failed; answer again to retry")
 }
 
 #[cfg(test)]
@@ -629,6 +643,77 @@ mod tests {
             Err("r-c1 has no Q7".to_owned())
         );
         assert_eq!(typed(tmp.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_delivery_is_retried_and_then_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _, id) = sous_with_questions(tmp.path());
+        let failing = crate::test_rex::script(tmp.path(), "  send\\ *) exit 1 ;;\n  *) exit 0 ;;");
+        std::fs::create_dir_all(tmp.path().join("ok")).unwrap_or_else(|e| unreachable!("{e}"));
+        let ok = crate::test_rex::script(&tmp.path().join("ok"), "  *) exit 0 ;;");
+        let send = |rex: &RexCli| {
+            answer_in(&home, rex, "eu-sous", Some(1), "yes", AnswerBy::Owner, None)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let failed = send(&failing);
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|e| e.contains("Q1 was not delivered")),
+            "{failed:?}"
+        );
+        assert!(
+            kitchn_core::questions(&home, &id)
+                .first()
+                .is_some_and(|q| q.is_open() && q.delivering),
+            "claimed, still open"
+        );
+        assert!(send(&ok).is_ok(), "the retry delivers it");
+        assert_eq!(
+            send(&ok),
+            Err("Q1 is already answered: yes".to_owned()),
+            "then it is refused"
+        );
+        let typed_ok = crate::test_rex::calls(&tmp.path().join("ok"));
+        assert_eq!(
+            typed_ok.lines().filter(|l| l.starts_with("send ")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_answered_question_is_refused_even_with_its_tab_closed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, _) = sous_with_questions(tmp.path());
+        assert!(
+            answer_in(
+                &home,
+                &rex,
+                "eu-sous",
+                Some(1),
+                "yes",
+                AnswerBy::Owner,
+                None
+            )
+            .is_ok()
+        );
+        let dir = tmp.path().join("closed");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let closed = crate::test_rex::script(&dir, "  'block inspect'*) exit 3 ;;");
+        let again = answer_in(
+            &home,
+            &closed,
+            "eu-sous",
+            Some(1),
+            "yes",
+            AnswerBy::Owner,
+            None,
+        );
+        assert_eq!(
+            again.map_err(|e| e.to_string()),
+            Err("Q1 is already answered: yes".to_owned())
+        );
     }
 
     #[test]

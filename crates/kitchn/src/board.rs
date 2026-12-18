@@ -1212,13 +1212,7 @@ fn event_loop(terminal: &mut DefaultTerminal, project: Option<String>) -> Result
             _ => continue,
         };
         app.message.clear();
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            let view = if key.code == KeyCode::Tab {
-                app.view.next()
-            } else {
-                app.view.previous()
-            };
-            app.switch(view);
+        if app.tab_key(key.code) {
             continue;
         }
         if app.view == View::Setup {
@@ -1416,7 +1410,8 @@ impl App {
 
     /// A fresh snapshot, keeping the selections in range.
     fn take(&mut self, mut snap: Snapshot) {
-        self.inbox.drop_sent(&mut snap.questions);
+        self.inbox.settle(&snap.answered);
+        self.inbox.hide_sent(&mut snap.questions);
         if self.table.selected().is_none() && !snap.tasks.is_empty() {
             self.table.select(Some(0));
         }
@@ -1591,11 +1586,25 @@ impl App {
     }
 
     /// Shows `view`, starting to read the settings if it is Setup.
+    /// Tab and Shift-Tab change views, except while the confirm box is
+    /// open: it takes every key. True when the key changed the view.
+    fn tab_key(&mut self, code: KeyCode) -> bool {
+        let view = match code {
+            _ if self.view == View::Questions && self.inbox.confirming().is_some() => return false,
+            KeyCode::Tab => self.view.next(),
+            KeyCode::BackTab => self.view.previous(),
+            _ => return false,
+        };
+        self.switch(view);
+        true
+    }
+
     fn switch(&mut self, view: View) {
         // A line being typed belongs to the Tasks tab: leaving closes it,
         // so Enter elsewhere never acts on it unseen.
         self.searching = false;
         self.new_cook = None;
+        self.inbox.cancel();
         self.view = view;
         if view == View::Setup && self.setup.is_none() && self.setup_rx.is_none() {
             self.setup_rx = Some(load_setup(self.project.clone()));
@@ -1612,6 +1621,11 @@ impl App {
     fn mouse(&mut self, m: event::MouseEvent) -> Option<event::KeyEvent> {
         use event::{KeyModifiers, MouseButton, MouseEventKind};
         let key = |code| Some(event::KeyEvent::new(code, KeyModifiers::NONE));
+        // The confirm box answers keys only: no click, wheel or tab click
+        // does anything while it is open.
+        if self.view == View::Questions && self.inbox.confirming().is_some() {
+            return None;
+        }
         match m.kind {
             MouseEventKind::ScrollDown => key(KeyCode::Down),
             MouseEventKind::ScrollUp => key(KeyCode::Up),
@@ -1632,10 +1646,6 @@ impl App {
                     Some(Hit::Task(i)) if self.table.selected() == Some(i) => key(KeyCode::Enter),
                     Some(Hit::Task(i)) => {
                         self.table.select(Some(i));
-                        None
-                    }
-                    // The confirm box answers keys only: a click never sends.
-                    None if self.view == View::Questions && self.inbox.confirming().is_some() => {
                         None
                     }
                     None if self.view == View::Questions => {
@@ -1697,7 +1707,7 @@ impl App {
             InboxAction::Send { task, n, text } => {
                 // Off the list now; back only if the answer was not taken.
                 if let Some(snap) = self.snap.as_mut() {
-                    self.inbox.drop_sent(&mut snap.questions);
+                    self.inbox.hide_sent(&mut snap.questions);
                     let shown = self.inbox.shown(&snap.questions, &snap.answered);
                     let (len, at) = (shown.len(), self.inbox.selected);
                     self.inbox.select(at.min(len.saturating_sub(1)), shown);
@@ -1737,26 +1747,49 @@ fn failure<'a>(stderr: &'a str, otherwise: &'a str) -> &'a str {
         .trim_start_matches("Error: ")
 }
 
-/// Runs `kitchn answer --by owner --q N`, and says how it went: `Err` when
-/// it was not taken, the question is then still open on record.
+/// Runs `kitchn answer --by owner --q N`, and says how it went: `Ok` only
+/// when it printed its success line (a warning it gave is said too);
+/// `Err` when it did not, and the question is then not delivered.
 fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, String> {
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
-    match Command::new(exe)
-        .args(["answer", "--by", "owner", "--q", &n.to_string(), task, text])
-        .output()
-    {
-        Ok(out) if out.status.success() && task.ends_with("-sous") => {
-            Ok(format!("answered the sous-chef Q{n}"))
-        }
-        Ok(out) if out.status.success() => Ok(format!("answered {task}; its sous-chef was told")),
-        Ok(out) => Err(format!(
-            "not sent: {}",
-            failure(
-                &String::from_utf8_lossy(&out.stderr),
-                "kitchn answer failed"
-            )
-        )),
+    match Command::new(exe).args(answer_args(task, n, text)).output() {
+        Ok(out) => answer_outcome(
+            out.status.success(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
         Err(e) => Err(format!("not sent: {e}")),
+    }
+}
+
+/// `kitchn answer`'s arguments: the task and the answer after `--`, so an
+/// answer such as `--help` is an answer, not an option.
+fn answer_args(task: &str, n: u32, text: &str) -> Vec<String> {
+    let n = n.to_string();
+    ["answer", "--by", "owner", "--q", &n, "--", task, text]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// What the board says once `kitchn answer` ends; see [`send_answer`].
+fn answer_outcome(ok: bool, stdout: &str, stderr: &str) -> std::result::Result<String, String> {
+    let said = stdout.lines().find(|l| l.starts_with("answered "));
+    match (ok, said) {
+        (true, Some(line)) => {
+            let warning = stderr
+                .lines()
+                .rev()
+                .find_map(|l| l.trim().strip_prefix("warning: "));
+            Ok(warning.map_or_else(
+                || format!("sent: {line}"),
+                |w| format!("sent: {line} (but {w})"),
+            ))
+        }
+        (true, None) => Err("not sent: kitchn answer did not say it answered".to_owned()),
+        (false, _) => Err(format!(
+            "not sent: {}",
+            failure(stderr, "kitchn answer failed")
+        )),
     }
 }
 
@@ -2571,6 +2604,7 @@ mod tests {
             app.inbox.key(enter, &shown),
             crate::board_questions::Action::None
         );
+        screen(&mut app, 60);
         assert!(matches!(
             app.inbox.key(enter, &shown),
             crate::board_questions::Action::Send { n: 33, .. }
@@ -2582,6 +2616,99 @@ mod tests {
         assert!(text.contains("No open questions"), "{text}");
         assert_eq!(app.mouse(click(x, y)), None);
         assert!(app.inbox.confirming().is_none());
+    }
+
+    #[test]
+    fn while_the_box_is_open_tabs_clicks_and_right_clicks_do_nothing() {
+        let mut app = board_with_q33();
+        let (refresh, _) = mpsc::channel();
+        screen(&mut app, 60);
+        let (x, y) = option_at(&app, 0).unwrap_or_else(|| unreachable!("option 1 drawn"));
+        let enter = app
+            .mouse(click(x, y))
+            .unwrap_or_else(|| unreachable!("a click"));
+        app.questions_key(enter, &refresh);
+        assert!(app.inbox.confirming().is_some());
+        screen(&mut app, 60);
+        // The Tasks tab's label, on the tab row.
+        let tasks_tab = (2..12).find_map(|cx| {
+            app.hits
+                .borrow()
+                .iter()
+                .any(|(r, h)| *h == Hit::View(View::Tasks) && r.contains((cx, 2).into()))
+                .then_some((cx, 2))
+        });
+        let right = event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Right),
+            ..click(x, y)
+        };
+        let wheel = event::MouseEvent {
+            kind: event::MouseEventKind::ScrollDown,
+            ..click(x, y)
+        };
+        for m in [right, wheel]
+            .into_iter()
+            .chain(tasks_tab.map(|(cx, cy)| click(cx, cy)))
+        {
+            assert_eq!(app.mouse(m), None, "{m:?}");
+        }
+        assert_eq!(app.view, View::Questions);
+        // Tab reaches the box, which ignores it.
+        assert!(!app.tab_key(KeyCode::Tab));
+        assert!(!app.tab_key(KeyCode::BackTab));
+        let tab = event::KeyEvent::new(KeyCode::Tab, event::KeyModifiers::NONE);
+        assert!(!app.questions_key(tab, &refresh));
+        assert!(app.inbox.confirming().is_some());
+        // Switching views by any other way closes it.
+        app.switch(View::Tasks);
+        app.switch(View::Questions);
+        assert!(app.inbox.confirming().is_none());
+    }
+
+    #[test]
+    fn the_board_passes_an_answer_after_a_double_dash() {
+        use clap::Parser as _;
+        let args = answer_args("eu-sous", 33, "--help");
+        let parsed = crate::Cli::try_parse_from(std::iter::once("kitchn".to_owned()).chain(args));
+        let Ok(crate::Cli {
+            command: crate::Command::Answer {
+                question, id, text, ..
+            },
+        }) = parsed
+        else {
+            unreachable!("not an answer: {parsed:?}")
+        };
+        assert_eq!(
+            (question, id.as_str(), text.as_str()),
+            (Some(33), "eu-sous", "--help")
+        );
+    }
+
+    #[test]
+    fn only_the_success_line_counts_as_sent() {
+        assert_eq!(
+            answer_outcome(true, "answered the sous-chef Q33\n", ""),
+            Ok("sent: answered the sous-chef Q33".to_owned())
+        );
+        assert_eq!(
+            answer_outcome(
+                true,
+                "answered eu-i3 Q1\n",
+                "warning: the sous-chef did not get it: its tab is closed\n"
+            ),
+            Ok(
+                "sent: answered eu-i3 Q1 (but the sous-chef did not get it: its tab is closed)"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            answer_outcome(true, "Usage: kitchn answer [OPTIONS] <ID> <TEXT>\n", ""),
+            Err("not sent: kitchn answer did not say it answered".to_owned())
+        );
+        assert_eq!(
+            answer_outcome(false, "", "kitchn: Q33 is already answered: yes\n"),
+            Err("not sent: Q33 is already answered: yes".to_owned())
+        );
     }
 
     #[test]

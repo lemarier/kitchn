@@ -141,6 +141,8 @@ fn branch_title(branch: &str) -> String {
 struct SousRow {
     name: String,
     alive: bool,
+    /// It last started fresh: its session could not be resumed.
+    fresh: bool,
 }
 
 /// Everything on screen, read in one pass.
@@ -229,7 +231,8 @@ fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
                 .and_then(|b| kitchn_core::BlockId::new(b).ok())
                 .is_some_and(|b| rex.program_status(&b).ok().flatten().is_some());
             let off = d.path().join("off").exists();
-            (!off && project.is_none_or(|p| p == name)).then_some(SousRow { name, alive })
+            let fresh = v.get("fresh_start").is_some_and(|f| !f.is_null());
+            (!off && project.is_none_or(|p| p == name)).then_some(SousRow { name, alive, fresh })
         })
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -239,12 +242,7 @@ fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
 /// The sous-chefs' own open questions to the owner.
 fn sous_questions(home: &Home, sous: &[SousRow]) -> Vec<QuestionRow> {
     sous.iter()
-        .filter_map(|s| {
-            Some((
-                s,
-                kitchn_core::TaskId::new(&format!("{}-sous", s.name)).ok()?,
-            ))
-        })
+        .filter_map(|s| Some((s, crate::sous::task_id(&s.name).ok()?)))
         .flat_map(|(s, id)| {
             kitchn_core::questions(home, &id)
                 .into_iter()
@@ -278,7 +276,7 @@ fn answered_questions(home: &Home, open: &[TaskMeta], sous: &[SousRow]) -> Vec<Q
         .map(|m| (m.id.clone(), what(m)))
         .chain(sous.iter().filter_map(|s| {
             Some((
-                kitchn_core::TaskId::new(&format!("{}-sous", s.name)).ok()?,
+                crate::sous::task_id(&s.name).ok()?,
                 format!("sous-chef · {}", s.name),
             ))
         }));
@@ -716,8 +714,10 @@ impl App {
         }
         let sous: Vec<Span> = std::iter::once(Span::from("   sous-chef ").dim())
             .chain(snap.sous.iter().map(|s| {
+                // A fresh start after a session that could not be resumed.
+                let fresh = if s.fresh { " (started fresh)" } else { "" };
                 if s.alive {
-                    Span::from(format!("● {}  ", s.name)).green()
+                    Span::from(format!("● {}{fresh}  ", s.name)).green()
                 } else {
                     Span::from(format!("○ {}  ", s.name)).dim()
                 }

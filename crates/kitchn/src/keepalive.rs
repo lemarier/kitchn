@@ -195,7 +195,7 @@ pub fn present(rex: &RexCli, block: Option<&BlockId>) -> Result<bool> {
 
 /// The task id the sous-chef's questions and activity live under.
 pub fn task_id(name: &str) -> Result<TaskId> {
-    Ok(TaskId::new(&format!("{name}-sous"))?)
+    crate::sous::task_id(name)
 }
 
 /// The decision for one recorded sous-chef, asking Rex only when it is on.
@@ -220,34 +220,55 @@ pub fn look(home: &Home, rex: &RexCli, sous: &Sous<'_>, meta: &SousMeta, now: u6
     Ok(decide(true, panes, cap))
 }
 
-/// The recorded sous-chefs, by name, sorted.
-fn recorded(home: &Home) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(home.root().join("sous"))
-        .map(|dirs| {
-            dirs.filter_map(std::result::Result::ok)
-                .filter(|d| d.path().join("meta.json").is_file())
-                .filter_map(|d| d.file_name().to_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+/// The recorded sous-chefs, by name, sorted: none when kitchn never started
+/// one; an error when their folder cannot be read.
+fn recorded(home: &Home) -> Result<Vec<String>> {
+    let dir = home.root().join("sous");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(anyhow!("reading {}: {e}", dir.display())),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        if entry.path().join("meta.json").is_file() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).with_context(|| {
+                format!("a sous-chef folder that is not UTF-8: {}", path.display())
+            })?;
+            names.push(name.to_owned());
+        }
+    }
     names.sort();
-    names
+    Ok(names)
 }
+
+/// A sous-chef's record, read strictly: unlike [`Sous::meta`], an unreadable
+/// or malformed one is an error, not "never started".
+fn record(sous: &Sous<'_>) -> Result<SousMeta> {
+    let path = sous.dir().join("meta.json");
+    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))
+}
+
+/// One sous-chef [`scan`] looked at: its name, and its checkout and what to
+/// do, or why it could not tell.
+pub type Found = (String, Result<(PathBuf, Keep)>);
 
 /// Each recorded sous-chef keep-alive has to act on, with its checkout:
 /// all of them, or with `closed` only the one that pane belonged to.
-/// Errors are per sous-chef and do not stop the others.
-pub fn scan(
-    home: &Home,
-    rex: &RexCli,
-    closed: Option<&BlockId>,
-    now: u64,
-) -> Vec<(String, Result<(PathBuf, Keep)>)> {
-    recorded(home)
+/// Errors are per sous-chef and do not stop the others; an unreadable
+/// record is an error even with `closed`, since it may be that pane's.
+pub fn scan(home: &Home, rex: &RexCli, closed: Option<&BlockId>, now: u64) -> Result<Vec<Found>> {
+    Ok(recorded(home)?
         .into_iter()
         .filter_map(|name| {
             let sous = Sous::new(home, &name);
-            let meta = sous.meta()?;
+            let meta = match record(&sous) {
+                Ok(meta) => meta,
+                Err(e) => return Some((name, Err(e))),
+            };
             if let Some(b) = closed
                 && meta.block.as_ref() != Some(b)
                 && meta.board_block.as_ref() != Some(b)
@@ -257,7 +278,7 @@ pub fn scan(
             let keep = look(home, rex, &sous, &meta, now).map(|k| (meta.root.clone(), k));
             Some((name, keep))
         })
-        .collect()
+        .collect())
 }
 
 /// `kitchn souschef ensure --all [--closed BLOCK]`: reopens every sous-chef
@@ -278,7 +299,7 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
         Cause::Sweep => "sweep",
     };
     let mut failed = Vec::new();
-    for (name, keep) in scan(&home, &rex, closed.as_ref(), crate::sous::unix_now()) {
+    for (name, keep) in scan(&home, &rex, closed.as_ref(), crate::sous::unix_now())? {
         let root = match keep {
             Ok((root, k)) if k.acts() => root,
             Ok(_) => continue,
@@ -324,22 +345,44 @@ pub fn note(home: &Home, name: &str, kind: ActivityKind, text: &str) {
 const REOPEN: &str = "reopen it";
 const LEAVE: &str = "leave it closed";
 
-fn notice_file(home: &Home, name: &str) -> PathBuf {
-    Sous::new(home, name).dir().join("notice")
+/// The notice's first words, which with its two answers and its action
+/// make it known in the question record itself.
+fn notice_start(name: &str) -> String {
+    format!("sous-chef for {name} keeps closing;")
 }
 
-/// The keeps-closing notice still waiting for the owner, by its number.
+/// Whether `q` is the keeps-closing notice about `name`.
+fn is_notice(q: &kitchn_core::Question, name: &str) -> bool {
+    q.action == Some(AskAction::Restart)
+        && q.options.iter().map(String::as_str).eq([REOPEN, LEAVE])
+        && q.text.starts_with(&notice_start(name))
+}
+
+/// The keeps-closing notice still waiting for the owner, by its number
+/// (the latest, should there be more than one).
 pub fn open_notice(home: &Home, name: &str) -> Option<u32> {
-    let n: u32 = fs::read_to_string(notice_file(home, name))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
     let id = task_id(name).ok()?;
     kitchn_core::questions(home, &id)
         .iter()
-        .any(|q| q.n == n && q.is_open())
-        .then_some(n)
+        .filter(|q| q.is_open() && is_notice(q, name))
+        .map(|q| q.n)
+        .max()
+}
+
+/// The notice an answer is for: question `only` when that is the open
+/// notice, or with no number the open notice when it is the only open
+/// question (with others open, an unnumbered answer is not the notice's).
+pub fn notice_answered(home: &Home, name: &str, only: Option<u32>) -> Option<u32> {
+    let n = open_notice(home, name)?;
+    if let Some(o) = only {
+        return (o == n).then_some(n);
+    }
+    let id = task_id(name).ok()?;
+    let open = kitchn_core::questions(home, &id)
+        .iter()
+        .filter(|q| q.is_open())
+        .count();
+    (open == 1).then_some(n)
 }
 
 /// Asks the owner, once while it stays open, what to do with a sous-chef
@@ -349,8 +392,9 @@ pub fn raise_notice(home: &Home, name: &str) -> Result<Option<u32>> {
         return Ok(None);
     }
     let text = format!(
-        "sous-chef for {name} keeps closing; reopen with kitchn souschef ensure --force \
+        "{} reopen with kitchn souschef ensure --force \
          (it started {} times in 10 minutes, so kitchn stopped reopening it)",
+        notice_start(name),
         crate::sous::MAX_STARTS
     );
     let options = [REOPEN.to_owned(), LEAVE.to_owned()];
@@ -366,7 +410,6 @@ pub fn raise_notice(home: &Home, name: &str) -> Result<Option<u32>> {
         },
         &now_utc(),
     )?;
-    fs::write(notice_file(home, name), q.n.to_string()).context("recording the notice")?;
     note(
         home,
         name,
@@ -499,6 +542,10 @@ mod tests {
         home
     }
 
+    fn scanned(home: &Home, rex: &RexCli, closed: Option<&BlockId>) -> Vec<Found> {
+        scan(home, rex, closed, 10_000).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
     fn opening_calls(calls: &str) -> Vec<&str> {
         calls
             .lines()
@@ -511,7 +558,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = recorded_home(tmp.path());
         let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 0 ;;");
-        let found = scan(&home, &rex, None, 10_000);
+        let found = scanned(&home, &rex, None);
         assert!(matches!(found.as_slice(), [(n, Ok((_, Keep::Open)))] if n == "eu"));
         let calls = crate::test_rex::calls(tmp.path());
         assert_eq!(calls.lines().count(), 2, "agent and board: {calls}");
@@ -523,13 +570,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = recorded_home(tmp.path());
         let gone = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
-        let found = scan(&home, &gone, None, 10_000);
+        let found = scanned(&home, &gone, None);
         assert!(
             matches!(found.as_slice(), [(_, Ok((r, Keep::Reopen)))] if r == Path::new("/r/eu"))
         );
         let board_gone =
             crate::test_rex::script(tmp.path(), "  *block:1) exit 0 ;;\n  *block:2) exit 3 ;;");
-        let found = scan(&home, &board_gone, None, 10_000);
+        let found = scanned(&home, &board_gone, None);
         assert!(matches!(found.as_slice(), [(_, Ok((_, Keep::Board)))]));
     }
 
@@ -538,7 +585,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = recorded_home(tmp.path());
         let down = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
-        let found = scan(&home, &down, None, 10_000);
+        let found = scanned(&home, &down, None);
         assert!(matches!(found.as_slice(), [(_, Err(_))]));
     }
 
@@ -550,7 +597,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         let rex = crate::test_rex::script(tmp.path(), "  *) exit 3 ;;");
         for _ in 0..3 {
-            let found = scan(&home, &rex, None, 10_000);
+            let found = scanned(&home, &rex, None);
             assert!(matches!(found.as_slice(), [(_, Ok((_, Keep::Off)))]));
         }
         assert_eq!(crate::test_rex::calls(tmp.path()), "");
@@ -562,11 +609,11 @@ mod tests {
         let home = recorded_home(tmp.path());
         let rex = crate::test_rex::script(tmp.path(), "  *) exit 3 ;;");
         let other = BlockId::new("block:9").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(scan(&home, &rex, Some(&other), 10_000).is_empty());
+        assert!(scanned(&home, &rex, Some(&other)).is_empty());
         assert_eq!(crate::test_rex::calls(tmp.path()), "");
         let board = BlockId::new("block:2").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(
-            scan(&home, &rex, Some(&board), 10_000).as_slice(),
+            scanned(&home, &rex, Some(&board)).as_slice(),
             [(_, Ok((_, Keep::Reopen)))]
         ));
     }
@@ -581,7 +628,12 @@ mod tests {
             sous.note_start(t, false)
                 .unwrap_or_else(|e| unreachable!("{e}"));
         }
-        let keep = |now| scan(&home, &rex, None, now).pop().and_then(|(_, k)| k.ok());
+        let keep = |now| {
+            scan(&home, &rex, None, now)
+                .ok()
+                .and_then(|mut f| f.pop())
+                .and_then(|(_, k)| k.ok())
+        };
         assert_eq!(keep(1_300).map(|(_, k)| k), Some(Keep::Notice));
         let first = raise_notice(&home, "eu").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(first.is_some());
@@ -621,6 +673,68 @@ mod tests {
         assert_eq!(open_notice(&home, "eu"), None);
         let again = raise_notice(&home, "eu").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(again, Some(n + 1));
+    }
+
+    #[test]
+    fn an_unnumbered_answer_is_the_notices_only_when_nothing_else_is_open() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        assert_eq!(notice_answered(&home, "eu", None), None, "no notice");
+        let n = raise_notice(&home, "eu")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!("raised"));
+        assert_eq!(notice_answered(&home, "eu", None), Some(n));
+        assert_eq!(notice_answered(&home, "eu", Some(n)), Some(n));
+        assert_eq!(notice_answered(&home, "eu", Some(n + 7)), None);
+        let id = task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::record_question(&home, &id, Asking::text("which issue next?"), "t")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(notice_answered(&home, "eu", None), None, "ambiguous");
+        assert_eq!(notice_answered(&home, "eu", Some(n)), Some(n));
+    }
+
+    #[test]
+    fn a_question_that_only_looks_like_the_notice_is_not_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let id = task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
+        let options = [REOPEN.to_owned(), LEAVE.to_owned()];
+        kitchn_core::record_question(
+            &home,
+            &id,
+            Asking {
+                text: "restart the cook?",
+                options: &options,
+                recommended: None,
+                action: Some(AskAction::Restart),
+                about: None,
+            },
+            "t",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(open_notice(&home, "eu"), None);
+    }
+
+    #[test]
+    fn an_unreadable_house_or_record_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let empty = Home::new(tmp.path().join("never"));
+        assert!(
+            scan(&empty, &rex, None, 1).is_ok_and(|f| f.is_empty()),
+            "no house yet"
+        );
+        fs::create_dir_all(tmp.path().join("h")).unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("h"));
+        fs::write(home.root().join("sous"), "not a folder").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(scan(&home, &rex, None, 1).is_err(), "sous is a file");
+        let home = recorded_home(&tmp.path().join("bad"));
+        fs::write(Sous::new(&home, "eu").dir().join("meta.json"), "{")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            scan(&home, &rex, None, 1).ok().as_deref(),
+            Some([(_, Err(_))])
+        ));
     }
 
     #[test]

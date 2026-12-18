@@ -25,6 +25,7 @@ mod peek;
 mod procs;
 mod push;
 mod repo;
+mod research;
 mod setup;
 mod setup_tui;
 mod sous;
@@ -80,6 +81,25 @@ enum Command {
         /// An issue number, or the task in words: "rename the export settings page".
         #[arg(required_unless_present = "from")]
         what: Option<String>,
+    },
+    /// A read-only commis answers a question about the repository in a
+    /// detached worktree and writes research.md.
+    Research {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// claude or codex (default: the commis station in kitchn's settings).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the commis station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Read this commit instead of the default branch.
+        #[arg(long)]
+        base: Option<String>,
+        /// The question.
+        #[arg(required = true)]
+        question: Vec<String>,
     },
     /// Have the other agent check a finished result, read only, in a pane
     /// under the subject's tab.
@@ -479,6 +499,7 @@ fn run(cli: Cli) -> Result<()> {
         }),
         Command::Boot { dir } => boot::run_boot(&dir),
         cmd @ Command::Cook { .. } => run_cook(cmd),
+        cmd @ Command::Research { .. } => run_research(cmd),
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
@@ -511,6 +532,27 @@ fn run_headless(cmd: Command) -> Result<()> {
         bin,
         label,
         extra,
+    })
+}
+
+/// `kitchn research`.
+fn run_research(cmd: Command) -> Result<()> {
+    let Command::Research {
+        dir,
+        agent,
+        model,
+        base,
+        question,
+    } = cmd
+    else {
+        anyhow::bail!("not a research command");
+    };
+    research::run(research::ResearchArgs {
+        dir: &dir,
+        agent,
+        model,
+        base,
+        question: question.join(" "),
     })
 }
 

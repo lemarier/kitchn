@@ -367,7 +367,7 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     let mut meta = record(&id, &repo, &change, &base, wt.clone(), agent);
-    home.save(&meta)?;
+    crate::launch::save_locked(&home, &meta)?;
     let out = output_path(&home, &meta);
     let opened = Headless {
         title: format!("expedite #{}", change.number),
@@ -386,14 +386,14 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
         Err(e) => {
             // Headless kept the last result; keep the record that goes with it.
             if let Some((prev, _)) = &earlier {
-                home.save(prev)?;
+                crate::launch::save_locked(&home, prev)?;
             }
             return Err(e);
         }
     };
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
-    home.save(&meta)?;
+    crate::launch::save_locked(&home, &meta)?;
     println!("{id}\t{}\t{}", pane.block, out.display());
     say(&format!(
         "Review of #{} started with {agent} in {}",

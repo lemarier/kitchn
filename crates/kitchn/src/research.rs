@@ -215,7 +215,7 @@ pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
         done: None,
         extra,
     };
-    home.save(&meta)?;
+    crate::launch::save_locked(home, &meta)?;
     let out = output_path(home, &meta);
     Ok(Prepared {
         meta,
@@ -235,7 +235,7 @@ pub fn release_unlaunched(home: &Home, meta: &mut TaskMeta) {
     meta.extra
         .insert(LAUNCH_FAILED.into(), serde_json::Value::Bool(true));
     // Best effort: the launch error is what the caller reports.
-    let _ = home.save(meta);
+    let _ = crate::launch::save_locked(home, meta);
 }
 
 /// Opens a prepared run's pane at `place`.
@@ -267,7 +267,7 @@ pub fn open(home: &Home, rex: &RexCli, mut p: Prepared, place: Place) -> Result<
     };
     p.meta.window = Some(pane.window.clone());
     p.meta.block = Some(pane.block.clone());
-    if let Err(e) = home.save(&p.meta) {
+    if let Err(e) = crate::launch::save_locked(home, &p.meta) {
         // The researcher runs: its record must never be released as unopened.
         return Err(anyhow::Error::new(OpenedUnsaved {
             id: p.meta.id.clone(),

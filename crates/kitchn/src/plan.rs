@@ -282,11 +282,11 @@ fn open_tab(
     let pane = ops.open_gardener(place)?;
     meta.window = Some(pane.window.clone());
     meta.block = Some(pane.block.clone());
-    if let Err(e) = home.save(meta) {
+    if let Err(e) = crate::launch::save_locked(home, meta) {
         // Its agent has not started (no go file): close it rather than leave
         // a pane no record names.
         ops.close(&pane.block);
-        return Err(e.into());
+        return Err(e);
     }
     let rest = first.as_ref().map_or(Ok(()), |a| {
         research.try_for_each(|p| {
@@ -540,7 +540,7 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
         let brief = render_brief(&home, &repo, (&id, &wt, &pdir, &base_sha), &research, goal)?;
         fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
         let mut meta = gardener_meta(&repo, &id, &wt, agent, (goal, &base_sha, &research));
-        home.save(&meta)?;
+        crate::launch::save_locked(&home, &meta)?;
         let go = tdir.join(GO_FILE);
         let ops = RexTab {
             home: &home,

@@ -75,6 +75,19 @@ pub enum Error {
     /// A brief template failed to parse or render.
     #[error("brief template: {0}")]
     Template(String),
+    /// Rex ran an open but its answer named no pane, and no new pane with the
+    /// launch's title could be found in its session: the pane may be running.
+    #[error(
+        "rex {command}: {message}; the pane may have opened: check session {session} before retrying"
+    )]
+    RexUnconfirmed {
+        /// The subcommand, such as `split`.
+        command: String,
+        /// What its answer lacked.
+        message: String,
+        /// The session it opened in.
+        session: String,
+    },
     /// A `rex` command failed or answered something unexpected.
     #[error("rex {command}: {message}")]
     Rex {

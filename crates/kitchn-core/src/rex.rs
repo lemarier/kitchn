@@ -1,6 +1,7 @@
 //! The Rex operations kitchn reads, behind a trait so state rules can be tested
 //! without a Rex server.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -267,8 +268,25 @@ impl RexCli {
     /// Opens a program in Rex and returns its tab and pane.
     ///
     /// # Errors
-    /// [`Error::Rex`] when Rex refuses or answers without a pane.
+    /// [`Error::Rex`] when Rex refuses; [`Error::RexUnconfirmed`] when it ran
+    /// the open but its answer named no pane and no new pane with the
+    /// launch's title is found in the session: the pane may be running.
     pub fn open(&self, spec: &Launch) -> Result<Pane> {
+        let session = match &spec.place {
+            Place::Split { anchor, .. } => anchor.as_str().to_owned(),
+            Place::Tab { session } => session.clone(),
+            Place::NewSession { name } => name.clone(),
+        };
+        // The panes there before, to tell the new one from older panes with
+        // its title should Rex's answer not name it. A new session has none.
+        let before = match &spec.place {
+            Place::NewSession { .. } => Some(BTreeSet::new()),
+            Place::Split { .. } | Place::Tab { .. } => self.block_ids(&session)?,
+        };
+        let opened = Opened {
+            session: &session,
+            before: before.as_ref(),
+        };
         let mut args: Vec<String> = Vec::new();
         let what;
         match &spec.place {
@@ -298,7 +316,7 @@ impl RexCli {
                     spec.title.clone(),
                 ]);
                 args.push("--focus=false".into());
-                return self.finish_open(what, args, spec, |v| {
+                return self.finish_open(what, args, spec, &opened, |v| {
                     Some(Pane {
                         window: window.clone(),
                         block: first_block(v)?,
@@ -326,7 +344,7 @@ impl RexCli {
                 );
             }
         }
-        self.finish_open(what, args, spec, |v| {
+        self.finish_open(what, args, spec, &opened, |v| {
             let w = v.get("initial_windows").and_then(|a| a.get(0)).unwrap_or(v);
             Some(Pane {
                 window: w.get("window_id")?.as_str()?.to_owned(),
@@ -340,6 +358,7 @@ impl RexCli {
         what: &str,
         mut args: Vec<String>,
         spec: &Launch,
+        opened: &Opened<'_>,
         pick: impl Fn(&serde_json::Value) -> Option<Pane>,
     ) -> Result<Pane> {
         args.extend(["-c".into(), spec.cwd.display().to_string()]);
@@ -349,15 +368,112 @@ impl RexCli {
         args.extend(["--keep-open".into(), "--json".into(), "--".into()]);
         args.extend(spec.command.iter().cloned());
         let text = self.must(what, &args)?;
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Rex {
+        let picked = serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| e.to_string())
+            .and_then(|v| pick(&v).ok_or_else(|| format!("no pane in {text}")));
+        let message = match picked {
+            Ok(pane) => return Ok(pane),
+            Err(message) => message,
+        };
+        // Rex ran it: the pane may exist though its answer does not say.
+        let found = match opened.before {
+            Some(before) => self.find_opened(opened.session, before, &spec.title)?,
+            None => None,
+        };
+        found.ok_or_else(|| Error::RexUnconfirmed {
             command: what.into(),
-            message: e.to_string(),
-        })?;
-        pick(&v).ok_or_else(|| Error::Rex {
-            command: what.into(),
-            message: format!("no pane in {text}"),
+            message,
+            session: opened.session.to_owned(),
         })
     }
+
+    /// The ids of the panes in `session`; `None` when Rex cannot list them.
+    fn block_ids(&self, session: &str) -> Result<Option<BTreeSet<String>>> {
+        let Some(text) = self.run(&["block", "ls", "-s", session, "--json", "--short=false"])?
+        else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<Listed<BlockRow>>(&text)
+            .ok()
+            .map(|l| l.blocks.into_iter().map(|b| b.block_id).collect()))
+    }
+
+    /// The one pane in `session` that was not there `before` and carries
+    /// `title`, as its own label (a split) or its tab's (a new tab); `None`
+    /// when there is none, more than one, or Rex cannot list them.
+    fn find_opened(
+        &self,
+        session: &str,
+        before: &BTreeSet<String>,
+        title: &str,
+    ) -> Result<Option<Pane>> {
+        let blocks = self.run(&["block", "ls", "-s", session, "--json", "--short=false"])?;
+        let windows = self.run(&["window", "ls", "-s", session, "--json", "--short=false"])?;
+        let (Some(blocks), Some(windows)) = (blocks, windows) else {
+            return Ok(None);
+        };
+        let (Ok(blocks), Ok(windows)) = (
+            serde_json::from_str::<Listed<BlockRow>>(&blocks),
+            serde_json::from_str::<WindowList>(&windows),
+        ) else {
+            return Ok(None);
+        };
+        let titled: BTreeSet<&str> = windows
+            .windows
+            .iter()
+            .filter(|w| w.label == title)
+            .map(|w| w.window_id.as_str())
+            .collect();
+        let mut new = blocks.blocks.into_iter().filter(|b| {
+            !before.contains(&b.block_id)
+                && (b.label == title || titled.contains(b.window_id.as_str()))
+        });
+        let (Some(only), None) = (new.next(), new.next()) else {
+            return Ok(None);
+        };
+        Ok(BlockId::new(&only.block_id).ok().map(|block| Pane {
+            window: only.window_id,
+            block,
+        }))
+    }
+}
+
+/// Where an open happens, for finding its pane when Rex's answer omits it.
+struct Opened<'a> {
+    /// The session (or a pane in it) the pane opens in.
+    session: &'a str,
+    /// The panes there before the open; `None` when they could not be listed.
+    before: Option<&'a BTreeSet<String>>,
+}
+
+/// `rex block ls --json`.
+#[derive(Deserialize)]
+struct Listed<T> {
+    blocks: Vec<T>,
+}
+
+/// One pane in `rex block ls --json`.
+#[derive(Deserialize)]
+struct BlockRow {
+    block_id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    window_id: String,
+}
+
+/// `rex window ls --json`.
+#[derive(Deserialize)]
+struct WindowList {
+    windows: Vec<WindowRow>,
+}
+
+/// One tab in `rex window ls --json`.
+#[derive(Deserialize)]
+struct WindowRow {
+    window_id: String,
+    #[serde(default)]
+    label: String,
 }
 
 fn first_block(v: &serde_json::Value) -> Option<BlockId> {
@@ -591,5 +707,112 @@ mod tests {
             refused.screen_tail(&block(), 2),
             Err(Error::Rex { .. })
         ));
+    }
+
+    /// A `rex` whose open (`window new`) exits `open_exit` printing `answer`,
+    /// and whose `block ls` lists `before` first, then `after`.
+    fn opening_rex(
+        dir: &std::path::Path,
+        open_exit: i32,
+        answer: &str,
+        before: &str,
+        after: &str,
+    ) -> RexCli {
+        use std::os::unix::fs::PermissionsExt;
+        let row = |b: &str| {
+            let (id, label, window) = {
+                let mut p = b.split('|');
+                (
+                    p.next().unwrap_or(""),
+                    p.next().unwrap_or(""),
+                    p.next().unwrap_or(""),
+                )
+            };
+            format!(r#"{{"block_id":"{id}","label":"{label}","window_id":"{window}"}}"#)
+        };
+        let list = |rows: &str| {
+            let rows: Vec<String> = rows.split(';').filter(|r| !r.is_empty()).map(row).collect();
+            format!(r#"{{"blocks":[{}]}}"#, rows.join(","))
+        };
+        let seen = dir.join("listed");
+        let bin = dir.join("rex");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             'block ls'*) if [ -e '{seen}' ]; then printf '%s' '{after}'; else : > '{seen}'; printf '%s' '{before}'; fi; exit 0;;\n\
+             'window ls'*) printf '%s' '{{\"windows\":[{{\"window_id\":\"window:t\",\"label\":\"research (codex)\"}}]}}'; exit 0;;\n\
+             'window new'*) printf '%s' '{answer}'; exit {open_exit};;\n\
+             esac\nexit 1\n",
+            seen = seen.display(),
+            before = list(before),
+            after = list(after),
+        );
+        std::fs::write(&bin, script).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        RexCli::with_bin(bin)
+    }
+
+    fn tab_launch() -> Launch {
+        Launch {
+            title: "research (codex)".into(),
+            cwd: "/w".into(),
+            env: Vec::new(),
+            command: vec!["true".into()],
+            place: Place::Tab {
+                session: "session:s".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_open_whose_answer_names_its_pane_returns_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let answer = r#"{"window_id":"window:t","block_ids":["block:new"]}"#;
+        let rex = opening_rex(tmp.path(), 0, answer, "", "");
+        let pane = rex
+            .open(&tab_launch())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(pane.block.as_str(), "block:new");
+    }
+
+    #[test]
+    fn an_unreadable_answer_finds_the_one_new_pane_with_its_title() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        // An older pane in a tab with the same title is not the new one.
+        let rex = opening_rex(
+            tmp.path(),
+            0,
+            "{}",
+            "block:old|shell|window:t",
+            "block:old|shell|window:t;block:new|shell|window:t;block:else|other|window:o",
+        );
+        let pane = rex
+            .open(&tab_launch())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(pane.block.as_str(), "block:new");
+        assert_eq!(pane.window, "window:t");
+    }
+
+    #[test]
+    fn an_unreadable_answer_without_one_new_titled_pane_is_unconfirmed() {
+        for after in [
+            "block:old|shell|window:t",
+            "block:old|shell|window:t;block:a|shell|window:t;block:b|shell|window:t",
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let rex = opening_rex(tmp.path(), 0, "not json", "block:old|shell|window:t", after);
+            let err = rex.open(&tab_launch());
+            assert!(
+                matches!(&err, Err(Error::RexUnconfirmed { session, .. }) if session == "session:s"),
+                "{after}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_open_is_a_refusal_not_unconfirmed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = opening_rex(tmp.path(), 1, "", "", "block:new|shell|window:t");
+        assert!(matches!(rex.open(&tab_launch()), Err(Error::Rex { .. })));
     }
 }

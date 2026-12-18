@@ -138,6 +138,26 @@ fn names(members: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_folder_that_is_no_linked_worktree_is_its_own_main_checkout() {
+        let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let plain = t.path().join("plain");
+        fs::create_dir_all(plain.join(".git")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(main_checkout(&plain), plain, "a main checkout");
+        let none = t.path().join("none");
+        assert_eq!(main_checkout(&none), none, "not a checkout");
+        let odd = t.path().join("odd");
+        fs::create_dir_all(&odd).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(odd.join(".git"), "fatal: not a git repository\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(main_checkout(&odd), odd, "a .git file naming no gitdir");
+        let gone = t.path().join("gone");
+        fs::create_dir_all(&gone).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(gone.join(".git"), "gitdir: /nowhere/.git/worktrees/x\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(main_checkout(&gone), gone, "a gitdir that is gone");
+    }
+
     fn tree() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let ws = t.path().join("acme");

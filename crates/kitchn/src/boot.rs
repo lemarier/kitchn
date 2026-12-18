@@ -10,7 +10,7 @@ use kitchn_core::Home;
 
 use crate::code_host::{CodeHost, parse_remote};
 use crate::repo::{Repo, probe};
-use crate::trust::{TrustFiles, main_checkout, station_agents, untrusted_lines};
+use crate::trust::{TrustFiles, station_agents, untrusted_lines};
 
 /// Prints a line for each agent of `project`'s stations that does not trust
 /// the main checkout of the repository at `root` yet (`root` may be a
@@ -23,9 +23,7 @@ fn print_trust(home: &Home, project: &str, root: &Path) {
     let config = kitchn_core::Config::load(home)
         .unwrap_or_default()
         .for_project(project);
-    let main = probe("git", &["worktree", "list", "--porcelain"], Some(root))
-        .and_then(|list| main_checkout(&list))
-        .unwrap_or_else(|| root.to_path_buf());
+    let main = crate::workspace::main_checkout(root);
     for line in untrusted_lines(&files, &station_agents(&config), &main) {
         println!("  {line}");
     }

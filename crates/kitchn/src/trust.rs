@@ -61,18 +61,6 @@ impl TrustFiles {
     }
 }
 
-/// The main checkout in `git worktree list --porcelain`'s output: the
-/// first worktree it lists.
-#[must_use]
-pub fn main_checkout(porcelain: &str) -> Option<PathBuf> {
-    porcelain
-        .lines()
-        .next()?
-        .strip_prefix("worktree ")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-}
-
 /// The agents a project's stations use: each post's, and for an inspector
 /// left unset the agent other than the cook's (it checks the cook's work).
 #[must_use]
@@ -176,15 +164,6 @@ mod tests {
         );
         assert!(untrusted_lines(&f, &[Agent::Claude], root).is_empty());
         assert!(untrusted_lines(&f, &[], root).is_empty());
-    }
-
-    #[test]
-    fn the_main_checkout_is_the_first_worktree_listed() {
-        let list = "worktree /src/shop\nHEAD 1a2b\nbranch refs/heads/main\n\nworktree /h/worktrees/shop/i3\nHEAD 3c4d\nbranch refs/heads/d/fix\n";
-        assert_eq!(main_checkout(list), Some(PathBuf::from("/src/shop")));
-        assert_eq!(main_checkout(""), None);
-        assert_eq!(main_checkout("worktree \n"), None);
-        assert_eq!(main_checkout("fatal: not a git repository\n"), None);
     }
 
     #[test]

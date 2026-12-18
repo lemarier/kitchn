@@ -1,0 +1,729 @@
+//! `kitchn plan issues`: a plan's issues, from its `issues.json` (written by
+//! the gardener, or extracted from `plan.md` with `--extract`), listed or
+//! created in dependency order with a tracking issue. The owner's
+//! confirmation in the palette or the plan's tab is the approval.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{
+    Agent, Home, Launch, PLAN_DIR, Place, RexCli, Role, SplitDirection, TaskId, TaskMeta, collect,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::code_host::CodeHost;
+use crate::launch::{kitchn_exe, repo_place, tab_command, tab_env};
+use crate::util::say;
+
+/// What `kitchn plan issues` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Print each issue's key and title.
+    List,
+    /// Write `issues.json` from `plan.md` with a read-only Claude run.
+    Extract {
+        /// Run here, in this terminal, instead of in a pane of the plan's tab.
+        here: bool,
+    },
+    /// Create the issues and a tracking issue.
+    Create,
+}
+
+/// One issue a plan proposes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Planned {
+    /// Its key in the plan (`"1"`).
+    pub key: String,
+    /// Its title.
+    pub title: String,
+    /// Its text, in Markdown.
+    #[serde(default)]
+    pub body: String,
+    /// Labels to give it.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Keys of earlier issues it waits on.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// An issue created from a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Created {
+    /// Its key in the plan.
+    pub key: String,
+    /// Its title.
+    pub title: String,
+    /// Its number on the code host.
+    pub number: u64,
+    /// Its page.
+    pub url: String,
+    /// Keys of the plan issues it waits on.
+    pub depends_on: Vec<String>,
+}
+
+/// `issues-created.json`: what was created, kept as soon as each issue is,
+/// so a run that stops part way is never repeated into duplicates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The issues, in creation order.
+    pub issues: Vec<Created>,
+    /// The tracking issue's page, once created.
+    #[serde(default)]
+    pub tracking: Option<String>,
+}
+
+/// A plan's issue list, checked: at least one issue, keys and titles not
+/// empty, keys unique, and each dependency naming an earlier key.
+///
+/// # Errors
+/// When the text is not such a list.
+pub fn parse_issues(text: &str) -> Result<Vec<Planned>> {
+    let items: Vec<Planned> =
+        serde_json::from_str(text).context("issues.json is not a list of issues")?;
+    if items.is_empty() {
+        bail!("the issue list is empty");
+    }
+    let mut seen = BTreeSet::new();
+    for item in &items {
+        if item.key.trim().is_empty() || item.title.trim().is_empty() {
+            bail!("every issue needs a key and a title");
+        }
+        if let Some(d) = item.depends_on.iter().find(|d| !seen.contains(d.as_str())) {
+            bail!(
+                "issue {} depends on {d}, which is not an earlier issue in the list",
+                item.key
+            );
+        }
+        if !seen.insert(item.key.as_str()) {
+            bail!("key {} is used twice", item.key);
+        }
+    }
+    Ok(items)
+}
+
+/// The issue list in a model's answer: without Markdown code fences.
+///
+/// # Errors
+/// As [`parse_issues`].
+pub fn parse_answer(raw: &str) -> Result<Vec<Planned>> {
+    let text: String = raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    parse_issues(&text)
+}
+
+/// The issues `--only` picks (all without it), in plan order.
+///
+/// # Errors
+/// When it names a key the plan does not have, or picks nothing.
+pub fn select<'a>(
+    items: &'a [Planned],
+    only: Option<&BTreeSet<String>>,
+) -> Result<Vec<&'a Planned>> {
+    let Some(only) = only else {
+        return Ok(items.iter().collect());
+    };
+    if let Some(k) = only.iter().find(|k| !items.iter().any(|i| &i.key == *k)) {
+        bail!("the plan has no issue {k}");
+    }
+    let picked: Vec<&Planned> = items.iter().filter(|i| only.contains(&i.key)).collect();
+    if picked.is_empty() {
+        bail!("nothing selected");
+    }
+    Ok(picked)
+}
+
+/// `--only 1,3` as keys.
+///
+/// # Errors
+/// When it holds no key.
+pub fn parse_only(text: &str) -> Result<BTreeSet<String>> {
+    let keys: BTreeSet<String> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if keys.is_empty() {
+        bail!("--only needs issue keys, comma separated");
+    }
+    Ok(keys)
+}
+
+/// Each dependency as the issue it became (`#12`), else as the plan item
+/// that was not created.
+fn after(depends_on: &[String], created: &[Created]) -> Vec<String> {
+    depends_on
+        .iter()
+        .map(|d| {
+            created.iter().find(|c| &c.key == d).map_or_else(
+                || format!("plan item {d} (not created)"),
+                |c| format!("#{}", c.number),
+            )
+        })
+        .collect()
+}
+
+/// An issue's text: the plan's body, then its "Depends on" line.
+#[must_use]
+pub fn issue_body(item: &Planned, created: &[Created]) -> String {
+    let deps = after(&item.depends_on, created);
+    let body = item.body.trim_end();
+    match (body.is_empty(), deps.is_empty()) {
+        (_, true) => body.to_owned(),
+        (true, false) => format!("Depends on: {}\n", deps.join(", ")),
+        (false, false) => format!("{body}\n\nDepends on: {}\n", deps.join(", ")),
+    }
+}
+
+/// The tracking issue's title: the goal's first line, without links, cut to 70.
+#[must_use]
+pub fn tracking_title(goal: &str) -> String {
+    let first = goal.lines().next().unwrap_or_default();
+    let words: Vec<&str> = first
+        .split_whitespace()
+        .filter(|w| !w.contains("://"))
+        .collect();
+    format!(
+        "Plan: {}",
+        words.join(" ").chars().take(70).collect::<String>()
+    )
+}
+
+/// The tracking issue's text: the goal and a checklist of the issues.
+#[must_use]
+pub fn tracking_body(goal: &str, created: &[Created]) -> String {
+    let lines = created
+        .iter()
+        .map(|c| {
+            let deps = after(&c.depends_on, created);
+            let after = if deps.is_empty() {
+                String::new()
+            } else {
+                format!(" (after {})", deps.join(", "))
+            };
+            format!("- [ ] #{} {}{after}\n", c.number, c.title)
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    format!("{}\n\n## Issues\n\n{lines}", goal.trim_end())
+}
+
+/// `outcome.md` after the issues are created.
+#[must_use]
+pub fn outcome(record: &Record) -> String {
+    let issues = record
+        .issues
+        .iter()
+        .map(|c| format!("- #{} {}\n", c.number, c.title))
+        .collect::<Vec<_>>()
+        .concat();
+    let tracking = record
+        .tracking
+        .as_ref()
+        .map_or_else(String::new, |t| format!("- Tracking: {t}\n"));
+    format!("Outcome: approved; issues created by kitchn plan issues.\n\n{issues}{tracking}")
+}
+
+/// A plan task, its folder, and its plan folder in the worktree.
+struct Plan {
+    meta: TaskMeta,
+    tdir: PathBuf,
+    pdir: PathBuf,
+}
+
+impl Plan {
+    fn load(home: &Home, id: &str) -> Result<Self> {
+        let id = TaskId::new(id)?;
+        let meta = home.load(&id)?;
+        if meta.role != Role::Gardener {
+            bail!("{id} is not a plan");
+        }
+        let wt = meta.worktree.clone().context("the plan has no worktree")?;
+        let meta = collect(home, &meta)?;
+        Ok(Self {
+            tdir: home.task_dir(&id),
+            pdir: wt.join(PLAN_DIR),
+            meta,
+        })
+    }
+
+    /// The collected `issues.json`.
+    fn issues(&self) -> Result<Vec<Planned>> {
+        let path = self.tdir.join("plan/issues.json");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        if text.trim().is_empty() {
+            bail!(
+                "no issues.json for {} yet (run with --extract)",
+                self.meta.id
+            );
+        }
+        parse_issues(&text).with_context(|| format!("reading {}", path.display()))
+    }
+}
+
+/// `kitchn plan issues`.
+pub fn run(id: &str, mode: Mode, only: Option<&str>) -> Result<()> {
+    let home = Home::from_env()?;
+    let plan = Plan::load(&home, id)?;
+    match mode {
+        Mode::List => {
+            for i in plan.issues()? {
+                println!("{}\t{}", i.key, i.title);
+            }
+            Ok(())
+        }
+        Mode::Extract { here: false } => extract_in_pane(&home, &plan),
+        Mode::Extract { here: true } => extract_here(&home, &plan),
+        Mode::Create => {
+            let only = only.map(parse_only).transpose()?;
+            create(&home, &plan, only.as_ref())
+        }
+    }
+}
+
+/// Opens the extraction beside the plan, where the owner can watch it.
+fn extract_in_pane(home: &Home, plan: &Plan) -> Result<()> {
+    if fs::read_to_string(plan.tdir.join("plan/plan.md"))
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        bail!("{} has no plan.md yet", plan.meta.id);
+    }
+    let rex = RexCli::from_env();
+    let wt = plan
+        .meta
+        .worktree
+        .clone()
+        .context("the plan has no worktree")?;
+    let place = match (&plan.meta.block, &plan.meta.window) {
+        (Some(block), Some(window)) if rex.pane_exists(block)? => Place::Split {
+            anchor: block.clone(),
+            window: window.clone(),
+            direction: SplitDirection::Below,
+            ratio: 40,
+        },
+        _ => repo_place(&rex, &crate::workspace::project_of_root(&plan.meta.root))?,
+    };
+    let args: Vec<String> = [
+        "plan",
+        "issues",
+        plan.meta.id.as_str(),
+        "--extract",
+        "--here",
+    ]
+    .map(String::from)
+    .to_vec();
+    rex.open(&Launch {
+        title: "issues from plan".into(),
+        cwd: wt.clone(),
+        env: tab_env(home, plan.meta.id.as_str(), &wt),
+        command: tab_command(&kitchn_exe(), &args),
+        place,
+    })?;
+    say(
+        "Extracting the issues in a pane of the plan's tab; a notification follows when they are ready",
+    );
+    Ok(())
+}
+
+/// The prompt that turns a plan into an issue list.
+fn extract_prompt(plan_md: &str) -> String {
+    format!(
+        "Turn the plan below into a JSON array of issues, in dependency order.\n\
+         Each element: {{\"key\": \"1\", \"title\": \"...\", \"body\": \"<markdown: problem, scope\n\
+         and out of scope, acceptance criteria, verification, files involved>\",\n\
+         \"labels\": [], \"depends_on\": [\"<keys of earlier issues>\"]}}.\n\
+         Use only issues the plan lists; do not invent or merge any. Output only the JSON.\n\n\
+         <plan>\n{plan_md}\n</plan>\n"
+    )
+}
+
+/// Runs the extraction in this terminal and writes `issues.json`.
+fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
+    let plan_md = fs::read_to_string(plan.tdir.join("plan/plan.md")).unwrap_or_default();
+    if plan_md.trim().is_empty() {
+        bail!("{} has no plan.md yet", plan.meta.id);
+    }
+    let wt = plan
+        .meta
+        .worktree
+        .clone()
+        .context("the plan has no worktree")?;
+    let dir = plan.tdir.join("extract");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let out = dir.join("issues.txt");
+    let _ = fs::remove_file(&out);
+    let run = crate::headless::Run {
+        agent: Agent::Claude,
+        worktree: wt,
+        out: out.clone(),
+        prompt: extract_prompt(&plan_md),
+        exit_file: dir.join("exit.code"),
+        bin: crate::launch::agent_bin(Agent::Claude)?,
+        label: "issues from plan".into(),
+        extra: crate::launch::model_args(Some("sonnet".into())),
+    };
+    crate::headless::main(&run)?;
+    let items = match parse_answer(&fs::read_to_string(&out).unwrap_or_default()) {
+        Ok(items) => items,
+        Err(e) => {
+            crate::headless::status("error", "issues from plan: no valid list");
+            return Err(e.context("the extraction did not return a valid issue list"));
+        }
+    };
+    fs::create_dir_all(&plan.pdir).with_context(|| format!("creating {}", plan.pdir.display()))?;
+    let json = serde_json::to_string_pretty(&items)?;
+    fs::write(plan.pdir.join("issues.json"), format!("{json}\n")).context("writing issues.json")?;
+    collect(home, &plan.meta)?;
+    let n = items.len();
+    crate::headless::status("done", &format!("issues from plan: {n} ready"));
+    println!(
+        "\n\x1b[32m✓ {n} issues ready.\x1b[0m Run kitchn: Plan → issues to choose and create them.\n"
+    );
+    for i in &items {
+        println!("  {}. {}", i.key, i.title);
+    }
+    notify(
+        &format!("kitchn: {n} issues ready"),
+        "Run kitchn: Plan → issues to create them",
+    );
+    Ok(())
+}
+
+/// A macOS notification; best effort (the pane says the same).
+fn notify(title: &str, body: &str) {
+    let _ = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            title,
+            body,
+        ])
+        .output();
+}
+
+fn save_record(path: &Path, record: &Record) -> Result<()> {
+    let json = serde_json::to_string_pretty(record)?;
+    fs::write(path, format!("{json}\n")).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Creates the selected issues, then the tracking issue, then (on GitHub)
+/// the sub-issue and blocked-by links.
+fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<()> {
+    let record_path = plan.tdir.join("issues-created.json");
+    if let Ok(text) = fs::read_to_string(&record_path) {
+        let done: Record = serde_json::from_str(&text).unwrap_or_default();
+        let list: Vec<String> = done
+            .issues
+            .iter()
+            .map(|c| format!("#{}", c.number))
+            .collect();
+        bail!(
+            "issues for {} were already created: {}",
+            plan.meta.id,
+            list.join(" ")
+        );
+    }
+    let outcome_path = plan.pdir.join("outcome.md");
+    if outcome_path.exists() {
+        bail!(
+            "the plan already has an outcome: {}",
+            outcome_path.display()
+        );
+    }
+    let items = plan.issues()?;
+    let picked = select(&items, only)?;
+    crate::account::use_root(home, &plan.meta.root)?;
+    let host = CodeHost::from_repo(&plan.meta.repo, crate::account::gh_program());
+    if let CodeHost::Local { .. } = host {
+        bail!(
+            "{} has no code host: there is nowhere to create issues",
+            plan.meta.repo
+        );
+    }
+
+    let mut record = Record::default();
+    for item in picked {
+        let body = issue_body(item, &record.issues);
+        let (number, url) = host
+            .create_issue(&item.title, &body, &item.labels)
+            .with_context(|| {
+                let so_far: Vec<String> = record
+                    .issues
+                    .iter()
+                    .map(|c| format!("#{}", c.number))
+                    .collect();
+                format!(
+                    "stopped at plan item {} (kept in {}); created so far: {}",
+                    item.key,
+                    record_path.display(),
+                    if so_far.is_empty() {
+                        "none".into()
+                    } else {
+                        so_far.join(" ")
+                    }
+                )
+            })?;
+        println!("{number}\t{url}\t{}", item.title);
+        record.issues.push(Created {
+            key: item.key.clone(),
+            title: item.title.clone(),
+            number,
+            url,
+            depends_on: item.depends_on.clone(),
+        });
+        save_record(&record_path, &record)?;
+    }
+
+    let goal = plan.meta.extra_str("goal").unwrap_or_default();
+    let title = tracking_title(&goal);
+    let (tracking, tracking_url) = host
+        .create_issue(&title, &tracking_body(&goal, &record.issues), &[])
+        .context("the issues were created, the tracking issue was not")?;
+    println!("{tracking}\t{tracking_url}\t{title}");
+    record.tracking = Some(tracking_url);
+    save_record(&record_path, &record)?;
+
+    if let CodeHost::GitHub { slug, .. } = &host {
+        link_github(&host, slug, tracking, &record.issues);
+        crate::launch::spawn_detached(
+            Path::new(&kitchn_exe()),
+            &[
+                "next",
+                "-C",
+                &plan.meta.root.display().to_string(),
+                "--json",
+            ],
+        );
+    }
+    fs::create_dir_all(&plan.pdir).with_context(|| format!("creating {}", plan.pdir.display()))?;
+    fs::write(&outcome_path, outcome(&record)).context("writing outcome.md")?;
+    collect(home, &plan.meta)?;
+    say(&format!(
+        "Created {} issues and tracking issue #{tracking}",
+        record.issues.len()
+    ));
+    Ok(())
+}
+
+/// GitHub's REST id of an issue, which the link APIs take.
+fn github_id(host: &CodeHost, slug: &str, number: u64) -> Option<String> {
+    host.gh_run(&[
+        "api",
+        &format!("repos/{slug}/issues/{number}"),
+        "--jq",
+        ".id",
+    ])
+    .ok()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty())
+}
+
+/// Best effort: makes each issue a sub-issue of the tracking issue and
+/// records "blocked by" between them. The bodies keep "Depends on" either way.
+fn link_github(host: &CodeHost, slug: &str, parent: u64, created: &[Created]) {
+    for c in created {
+        let Some(id) = github_id(host, slug, c.number) else {
+            eprintln!(
+                "kitchn: could not read #{}; its links are skipped",
+                c.number
+            );
+            continue;
+        };
+        let sub = format!("sub_issue_id={id}");
+        if host
+            .gh_run(&[
+                "api",
+                "-X",
+                "POST",
+                &format!("repos/{slug}/issues/{parent}/sub_issues"),
+                "-F",
+                &sub,
+            ])
+            .is_err()
+        {
+            eprintln!(
+                "kitchn: could not add #{} as a sub-issue of #{parent}",
+                c.number
+            );
+        }
+        for d in &c.depends_on {
+            let Some(dep) = created.iter().find(|x| &x.key == d) else {
+                continue;
+            };
+            let linked = github_id(host, slug, dep.number).is_some_and(|dep_id| {
+                host.gh_run(&[
+                    "api",
+                    "-X",
+                    "POST",
+                    &format!("repos/{slug}/issues/{}/dependencies/blocked_by", c.number),
+                    "-F",
+                    &format!("issue_id={dep_id}"),
+                ])
+                .is_ok()
+            });
+            if !linked {
+                eprintln!(
+                    "kitchn: could not mark #{} as blocked by #{}",
+                    c.number, dep.number
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN: &str = r#"[
+      {"key": "1", "title": "Add the export model", "body": "Scope: model.", "labels": ["export"]},
+      {"key": "2", "title": "Export page", "body": "Scope: page.\n", "depends_on": ["1"]},
+      {"key": "3", "title": "Docs", "depends_on": ["1", "2"]}
+    ]"#;
+
+    fn plan() -> Vec<Planned> {
+        parse_issues(PLAN).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn made(key: &str, number: u64, deps: &[&str]) -> Created {
+        Created {
+            key: key.into(),
+            title: format!("item {key}"),
+            number,
+            url: format!("https://github.com/acme/app/issues/{number}"),
+            depends_on: deps.iter().map(|d| (*d).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_plan_list_reads_with_defaults() {
+        let items = plan();
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items.first().map(|i| i.labels.clone()),
+            Some(vec!["export".to_owned()])
+        );
+        assert_eq!(items.get(2).map(|i| i.body.as_str()), Some(""));
+    }
+
+    #[test]
+    fn bad_plan_lists_are_refused() {
+        for (text, why) in [
+            ("[]", "empty"),
+            ("{}", "not a list"),
+            (r#"[{"key": 1, "title": "t"}]"#, "not a list"),
+            (r#"[{"key": "1", "title": " "}]"#, "key and a title"),
+            (
+                r#"[{"key": "1", "title": "a"}, {"key": "1", "title": "b"}]"#,
+                "twice",
+            ),
+            (
+                r#"[{"key": "1", "title": "a", "depends_on": ["2"]}, {"key": "2", "title": "b"}]"#,
+                "not an earlier",
+            ),
+            (
+                r#"[{"key": "1", "title": "a", "depends_on": ["1"]}]"#,
+                "not an earlier",
+            ),
+        ] {
+            let err = parse_issues(text)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+            assert!(err.contains(why), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_fenced_model_answer_reads() {
+        let raw = format!("```json\n{PLAN}\n```\n");
+        assert_eq!(parse_answer(&raw).ok(), Some(plan()));
+        assert!(parse_answer("Here are the issues: none").is_err());
+    }
+
+    #[test]
+    fn only_picks_in_plan_order_and_refuses_unknown_keys() {
+        let items = plan();
+        let only = parse_only("3, 1").unwrap_or_else(|e| unreachable!("{e}"));
+        let keys: Vec<&str> = select(&items, Some(&only))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .iter()
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(keys, ["1", "3"]);
+        assert_eq!(select(&items, None).map(|v| v.len()).ok(), Some(3));
+        let unknown = parse_only("1,9").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(select(&items, Some(&unknown)).is_err());
+        assert!(parse_only(" , ").is_err());
+    }
+
+    #[test]
+    fn bodies_name_created_dependencies_and_missing_ones() {
+        let items = plan();
+        let first = items.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(issue_body(first, &[]), "Scope: model.");
+        let second = items.get(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            issue_body(second, &[made("1", 41, &[])]),
+            "Scope: page.\n\nDepends on: #41\n"
+        );
+        let third = items.get(2).unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            issue_body(third, &[made("1", 41, &[])]),
+            "Depends on: #41, plan item 2 (not created)\n"
+        );
+    }
+
+    #[test]
+    fn the_tracking_issue_lists_a_checklist() {
+        let created = [made("1", 41, &[]), made("2", 42, &["1"])];
+        assert_eq!(
+            tracking_body("Export to CSV\n", &created),
+            "Export to CSV\n\n## Issues\n\n- [ ] #41 item 1\n- [ ] #42 item 2 (after #41)\n"
+        );
+        assert_eq!(
+            tracking_title("Export to CSV https://acme.example/spec  now\nmore"),
+            "Plan: Export to CSV now"
+        );
+        assert_eq!(tracking_title(&"x".repeat(100)).chars().count(), 76);
+        assert_eq!(tracking_title(""), "Plan: ");
+    }
+
+    #[test]
+    fn the_record_round_trips_and_the_outcome_lists_it() {
+        let record = Record {
+            issues: vec![made("1", 41, &[])],
+            tracking: Some("https://github.com/acme/app/issues/43".into()),
+        };
+        let json = serde_json::to_string(&record).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<Record>(&json).ok(),
+            Some(record.clone())
+        );
+        assert_eq!(
+            outcome(&record),
+            "Outcome: approved; issues created by kitchn plan issues.\n\n- #41 item 1\n- Tracking: https://github.com/acme/app/issues/43\n"
+        );
+        let partial: Record = serde_json::from_str(r#"{"issues": []}"#).unwrap_or_default();
+        assert_eq!(partial.tracking, None);
+    }
+
+    #[test]
+    fn the_extract_prompt_holds_the_plan() {
+        let p = extract_prompt("# Plan\n1. Export");
+        assert!(p.contains("<plan>\n# Plan\n1. Export\n</plan>"));
+        assert!(p.contains("Output only the JSON."));
+    }
+}

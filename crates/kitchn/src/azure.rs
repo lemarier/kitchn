@@ -172,6 +172,43 @@ impl AzureRepo {
         .as_u64()
     }
 
+    /// Creates an Issue work item (labels become tags) and returns its id and page.
+    ///
+    /// # Errors
+    /// When `az` fails (a process without the Issue type refuses it) or the
+    /// answer has no id.
+    pub fn create_issue(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<(u64, String)> {
+        let description = html_text(body);
+        let mut args = vec![
+            "boards",
+            "work-item",
+            "create",
+            "--type",
+            "Issue",
+            "--project",
+            &self.project,
+            "--title",
+            title,
+            "--description",
+            &description,
+        ];
+        let tags = format!("System.Tags={}", labels.join("; "));
+        if !labels.is_empty() {
+            args.extend(["--fields", &tags]);
+        }
+        let v = self.az(&args)?;
+        let issue = work_item(&v, &self.project_url());
+        if issue.number == 0 {
+            anyhow::bail!("Azure DevOps did not return the new work item's id");
+        }
+        Ok((issue.number, issue.url))
+    }
+
     /// A pull request now, with its policies.
     ///
     /// # Errors
@@ -221,6 +258,14 @@ fn text(v: &serde_json::Value, key: &str) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Plain text as work item HTML: escaped, its line breaks kept.
+fn html_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>")
 }
 
 /// A work item's JSON as an [`Issue`].
@@ -468,6 +513,27 @@ mod tests {
         assert_eq!(AzureRepo::from_remote("github.com", "o/r"), None);
         assert_eq!(AzureRepo::from_remote("dev.azure.com", "acme/Shop"), None);
         assert_eq!(AzureRepo::from_remote("gitlab.com", "g/_git/r"), None);
+    }
+
+    #[test]
+    fn issue_text_becomes_escaped_work_item_html() {
+        assert_eq!(
+            html_text("Scope:\n- a <b> & c\n"),
+            "Scope:<br>- a &lt;b&gt; &amp; c<br>"
+        );
+        assert_eq!(html_text(""), "");
+    }
+
+    #[test]
+    fn a_created_work_item_reads_its_id_and_page() {
+        let created =
+            json!({"id": 314, "fields": {"System.Title": "Export page", "System.State": "New"}});
+        let i = work_item(&created, "https://dev.azure.com/acme/Shop");
+        assert_eq!(
+            (i.number, i.url.as_str()),
+            (314, "https://dev.azure.com/acme/Shop/_workitems/edit/314")
+        );
+        assert_eq!(work_item(&json!({"message": "denied"}), "u").number, 0);
     }
 
     #[test]

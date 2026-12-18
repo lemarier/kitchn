@@ -476,6 +476,59 @@ impl CodeHost {
         }
     }
 
+    /// Creates an issue (GitLab: an issue; Azure DevOps: an Issue work item,
+    /// labels as tags) and returns its number and page.
+    ///
+    /// # Errors
+    /// When there is no code host, it refuses, or its answer has no number.
+    pub fn create_issue(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<(u64, String)> {
+        match self {
+            Self::GitHub { slug, .. } => {
+                let mut args = vec![
+                    "issue", "create", "-R", slug, "--title", title, "--body", body,
+                ];
+                for l in labels {
+                    args.extend(["--label", l.as_str()]);
+                }
+                github_created(&self.gh(&args)?)
+            }
+            Self::GitLab { host, path } => {
+                let url = format!("{}/issues", project(path));
+                let title = format!("title={title}");
+                let description = format!("description={body}");
+                let labels = format!("labels={}", labels.join(","));
+                let text = output(
+                    Path::new("glab"),
+                    &[
+                        "api",
+                        "--hostname",
+                        host,
+                        "-X",
+                        "POST",
+                        &url,
+                        "-f",
+                        &title,
+                        "-f",
+                        &description,
+                        "-f",
+                        &labels,
+                    ],
+                    None,
+                )?;
+                gitlab_created(&serde_json::from_str(&text).context("reading GitLab's new issue")?)
+            }
+            Self::Azure(az) => az.create_issue(title, body, labels),
+            Self::Local { .. } => {
+                bail!("this repository has no code host: there is nowhere to create issues")
+            }
+        }
+    }
+
     /// Runs `gh` with `args` (GitHub only), for queries kept beside their parser.
     ///
     /// # Errors
@@ -498,6 +551,29 @@ fn text(v: &serde_json::Value, key: &str) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// The number and page of an issue `gh issue create` made: it prints the page.
+fn github_created(out: &str) -> Result<(u64, String)> {
+    let url = out
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or_default();
+    let number = url
+        .rsplit_once("/issues/")
+        .and_then(|(_, n)| n.parse().ok())
+        .with_context(|| format!("gh did not print the new issue's page: {out:?}"))?;
+    Ok((number, url.to_owned()))
+}
+
+/// The iid and page of an issue GitLab created.
+fn gitlab_created(v: &serde_json::Value) -> Result<(u64, String)> {
+    let number = v
+        .get("iid")
+        .and_then(serde_json::Value::as_u64)
+        .context("GitLab's new issue has no iid")?;
+    Ok((number, text(v, "web_url")))
 }
 
 /// A GitLab merge request, its pipeline's jobs and its approvals as a [`Change`].
@@ -685,6 +761,41 @@ mod tests {
         let local = CodeHost::from_repo("local/notes", gh);
         assert_eq!(local.repo(), "local/notes");
         assert!(local.issue(1).is_err());
+    }
+
+    #[test]
+    fn a_created_github_issue_is_read_from_its_page() {
+        let out = "Creating issue in acme/app\n\nhttps://github.com/acme/app/issues/42\n";
+        let (n, url) = github_created(out).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (n, url.as_str()),
+            (42, "https://github.com/acme/app/issues/42")
+        );
+        assert!(github_created("").is_err());
+        assert!(github_created("https://github.com/acme/app/pull/3").is_err());
+    }
+
+    #[test]
+    fn a_created_gitlab_issue_is_read_from_its_json() {
+        let v =
+            json!({"id": 9001, "iid": 7, "web_url": "https://git.example.org/team/app/-/issues/7"});
+        let (n, url) = gitlab_created(&v).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (n, url.as_str()),
+            (7, "https://git.example.org/team/app/-/issues/7")
+        );
+        assert!(gitlab_created(&json!({"message": "403 Forbidden"})).is_err());
+    }
+
+    #[test]
+    fn a_local_repository_refuses_to_create_issues() {
+        let local = CodeHost::from_repo("local/notes", PathBuf::from("gh"));
+        let err = local
+            .create_issue("t", "b", &[])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("no code host"), "{err}");
     }
 
     #[test]

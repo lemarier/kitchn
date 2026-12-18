@@ -7,8 +7,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, Briefs, COOK_REPORT, Finding, FixBrief, Home, RexCli, Role, TaskId, TaskMeta, TaskState,
-    collect, demote_headings, output_path, state_of,
+    Agent, BlockId, Briefs, COOK_REPORT, Finding, FixBrief, Home, HouseLock, RexCli, Role, TaskId,
+    TaskMeta, TaskState, collect, demote_headings, output_path, state_of,
 };
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
@@ -194,16 +194,64 @@ fn gather(
 struct Round {
     n: u32,
     again: bool,
+    agent: Agent,
 }
 
-/// Closes the cook's last pane and opens the fixing agent in a new tab.
+/// What a `kitchn fix` read of the cook it relaunches: another round or
+/// pane saved since means another `kitchn fix` got there first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    round: Option<String>,
+    block: Option<BlockId>,
+}
+
+impl Seen {
+    fn of(meta: &TaskMeta) -> Self {
+        Self {
+            round: meta.extra_str("fix_round"),
+            block: meta.block.clone(),
+        }
+    }
+}
+
+/// Takes the house lock and runs `start` under it, only while the cook is
+/// open and its round and pane are still those `seen`: one writer per
+/// branch, however many `kitchn fix` run at once.
+fn under_claim<T>(
+    home: &Home,
+    id: &TaskId,
+    seen: &Seen,
+    start: impl FnOnce(&HouseLock) -> Result<T>,
+) -> Result<T> {
+    let lock = home.lock()?;
+    let now = home.load(id)?;
+    if !now.is_open() {
+        bail!("{id} was released");
+    }
+    let current = Seen::of(&now);
+    let round = current.round.as_deref().unwrap_or("0");
+    if current.round != seen.round {
+        bail!("kitchn fix {id} is already running (round {round})");
+    }
+    if current.block != seen.block {
+        bail!("{id} got another pane meanwhile (round {round}): look at it before fixing");
+    }
+    start(&lock)
+}
+
+/// Closes the cook's last pane and opens the fixing agent in a new tab,
+/// only while the cook's round and pane are still those `seen`.
 fn relaunch(
     home: &Home,
     rex: &RexCli,
     meta: &TaskMeta,
+    seen: &Seen,
     wt: &Path,
-    agent: Agent,
-    Round { n: round, again }: Round,
+    Round {
+        n: round,
+        again,
+        agent,
+    }: Round,
     brief: String,
 ) -> Result<TaskMeta> {
     let (station_agent, station_model) =
@@ -211,49 +259,48 @@ fn relaunch(
     // The station's model fits only the station's agent.
     let model = station_model.filter(|_| station_agent.is_none_or(|a| a == agent));
     // The house lock from closing the old tab to saving the new one, so a
-    // dishwash never judges the old pane while the new agent starts.
-    let lock = home.lock()?;
-    if !home.load(&meta.id)?.is_open() {
-        bail!("{} was released", meta.id);
-    }
-    if !wt.is_dir() {
-        bail!("its worktree is gone: {}", wt.display());
-    }
-    // Retire the previous agent's tab: its turn is over and one writer is allowed.
-    if let Some(b) = &meta.block {
-        rex.close_block(b)?;
-    }
-    let name = crate::workspace::project_of_root(&meta.root);
-    let issue = meta.issue.unwrap_or_default();
-    let pane = Interactive {
-        title: format!("fix #{issue} (round {round})"),
-        cwd: wt,
-        task_id: meta.id.as_str(),
-        agent,
-        args: crate::launch::model_args(model),
-        prompt: brief,
-        place: repo_place(rex, &name)?,
-    }
-    .open(rex, home)?;
-    // The watcher's settled state was the last round's.
-    let _ = fs::remove_file(home.task_dir(&meta.id).join(crate::status::OBSERVED));
-    // Only the round's fields, over the record as it is now.
-    let (meta, ()) = home.update_held(&lock, &meta.id, |meta| {
-        meta.window = Some(pane.window);
-        meta.block = Some(pane.block.clone());
-        meta.agent = agent;
-        meta.extra
-            .insert("fix_round".into(), round.to_string().into());
-        meta.extra.remove("closed_at");
-        meta.extra.insert(ROUND_STARTED_AT.into(), now_utc().into());
-        if again {
-            meta.extra
-                .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
+    // dishwash never judges the old pane while the new agent starts, and a
+    // second `kitchn fix` of the same round finds this one's pane.
+    under_claim(home, &meta.id, seen, |lock| {
+        if !wt.is_dir() {
+            bail!("its worktree is gone: {}", wt.display());
         }
-        // A new round is not done until it says so again.
-        meta.done = None;
-    })?;
-    Ok(meta)
+        // Retire the previous agent's tab: its turn is over and one writer is allowed.
+        if let Some(b) = &meta.block {
+            rex.close_block(b)?;
+        }
+        let name = crate::workspace::project_of_root(&meta.root);
+        let issue = meta.issue.unwrap_or_default();
+        let pane = Interactive {
+            title: format!("fix #{issue} (round {round})"),
+            cwd: wt,
+            task_id: meta.id.as_str(),
+            agent,
+            args: crate::launch::model_args(model),
+            prompt: brief,
+            place: repo_place(rex, &name)?,
+        }
+        .open(rex, home)?;
+        // The watcher's settled state was the last round's.
+        let _ = fs::remove_file(home.task_dir(&meta.id).join(crate::status::OBSERVED));
+        // Only the round's fields, over the record as it is now.
+        let (meta, ()) = home.update_held(lock, &meta.id, |meta| {
+            meta.window = Some(pane.window);
+            meta.block = Some(pane.block.clone());
+            meta.agent = agent;
+            meta.extra
+                .insert("fix_round".into(), round.to_string().into());
+            meta.extra.remove("closed_at");
+            meta.extra.insert(ROUND_STARTED_AT.into(), now_utc().into());
+            if again {
+                meta.extra
+                    .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
+            }
+            // A new round is not done until it says so again.
+            meta.done = None;
+        })?;
+        Ok(meta)
+    })
 }
 
 /// The findings each source task saved.
@@ -287,6 +334,9 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
     let rex = RexCli::from_env();
     let id = TaskId::new(&args.id)?;
     let meta = home.load(&id)?;
+    // The round and pane this call starts from: the relaunch proceeds only
+    // while they are still the cook's.
+    let seen = Seen::of(&meta);
     crate::account::use_root(&home, &meta.root)?;
     if meta.role != Role::Cook {
         bail!("{id} is not a cook");
@@ -354,20 +404,23 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
         &crate::memory::for_brief(&home, &meta.root, kitchn_core::MemoryFile::Cook),
     )?;
     let brief_path = tdir.join(format!("fix-round{round}.md"));
-    fs::write(&brief_path, &brief).context("writing the fix brief")?;
 
     let meta = relaunch(
         &home,
         &rex,
         &meta,
+        &seen,
         &wt,
-        agent,
         Round {
             n: round,
             again: args.again,
+            agent,
         },
-        brief,
+        brief.clone(),
     )?;
+    // Written once the round is this call's: a refused one leaves the
+    // winner's brief alone.
+    fs::write(&brief_path, &brief).context("writing the fix brief")?;
     let issue = meta.issue.unwrap_or_default();
     spawn_detached(
         Path::new(&kitchn_exe()),
@@ -391,6 +444,120 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
+
+    fn ok<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> T {
+        r.unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// A finished cook whose pane is `block:1`, at round `round`.
+    fn finished_cook(home: &Home, round: Option<&str>) -> TaskMeta {
+        let mut m: TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "claude", "block": "block:1"
+        })));
+        if let Some(r) = round {
+            m.extra.insert("fix_round".into(), r.into());
+        }
+        ok(home.save(&m));
+        m
+    }
+
+    /// Opens a round as the relaunch does: a new pane, saved under the lock.
+    fn open_round(home: &Home, lock: &HouseLock, id: &TaskId, pane: usize) -> Result<TaskMeta> {
+        let (m, ()) = home.update_held(lock, id, |m| {
+            m.block = BlockId::new(&format!("block:{pane}")).ok();
+            m.extra.insert("fix_round".into(), "1".into());
+        })?;
+        Ok(m)
+    }
+
+    #[test]
+    fn two_fixes_of_one_round_start_one_writer() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let cook = finished_cook(&home, None);
+        let seen = Seen::of(&cook);
+        let panes = AtomicUsize::new(0);
+        let errors = Mutex::new(Vec::new());
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    let done = under_claim(&home, &cook.id, &seen, |lock| {
+                        // Slow, like Rex opening a tab.
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let pane = panes.fetch_add(1, Ordering::SeqCst) + 2;
+                        open_round(&home, lock, &cook.id, pane)
+                    });
+                    if let Err(e) = done {
+                        errors
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(e.to_string());
+                    }
+                });
+            }
+        });
+        assert_eq!(panes.load(Ordering::SeqCst), 1, "one pane opened");
+        let errors = errors
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(errors, ["kitchn fix shop-i7 is already running (round 1)"]);
+        let back = ok(home.load(&cook.id));
+        assert_eq!(back.block.as_ref().map(BlockId::as_str), Some("block:2"));
+        assert_eq!(back.extra_str("fix_round").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_fix_proceeds_when_nothing_changed_since_its_read() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let cook = finished_cook(&home, Some("1"));
+        let out = ok(under_claim(&home, &cook.id, &Seen::of(&cook), |_| Ok(7)));
+        assert_eq!(out, 7);
+    }
+
+    #[test]
+    fn a_fix_refuses_a_cook_relaunched_or_released_since_its_read() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let cook = finished_cook(&home, Some("1"));
+        let seen = Seen::of(&cook);
+        let never = |_: &HouseLock| -> Result<()> { unreachable!("started") };
+
+        // Another pane at the same round: reopened meanwhile.
+        ok(home.update(&cook.id, |m| m.block = BlockId::new("block:9").ok()));
+        let e = under_claim(&home, &cook.id, &seen, never)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            e.as_deref(),
+            Some("shop-i7 got another pane meanwhile (round 1): look at it before fixing")
+        );
+
+        ok(home.update(&cook.id, |m| {
+            m.block = BlockId::new("block:1").ok();
+            m.extra.insert("fix_round".into(), "2".into());
+        }));
+        let e = under_claim(&home, &cook.id, &seen, never)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            e.as_deref(),
+            Some("kitchn fix shop-i7 is already running (round 2)")
+        );
+
+        ok(home.update(&cook.id, |m| {
+            m.released_at = Some("2026-12-18T00:00:00Z".into());
+        }));
+        let e = under_claim(&home, &cook.id, &Seen::of(&cook), never)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(e.as_deref(), Some("shop-i7 was released"));
+    }
 
     fn thread(resolved: bool, line: Option<u64>) -> Thread {
         Thread {

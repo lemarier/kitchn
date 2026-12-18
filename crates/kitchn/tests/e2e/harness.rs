@@ -1,0 +1,630 @@
+//! The kitchen every scenario runs in: a scratch home, a git repository with
+//! a local bare origin, and fake `rex`, `claude`, `codex` and `gh` (see
+//! README.md). Nothing here reads or writes the owner's files.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const REX: &str = include_str!("fakes/rex.py");
+const AGENT: &str = include_str!("fakes/agent.py");
+const GH: &str = include_str!("fakes/gh.py");
+
+/// The project every scenario works on (the checkout's folder name).
+pub const PROJECT: &str = "shop";
+
+/// How long a wait for a fake agent or a background kitchn may take.
+pub const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A scratch kitchen; dropping it closes every pane it opened.
+pub struct Kitchen {
+    dir: tempfile::TempDir,
+    /// The repository's main checkout.
+    pub repo: PathBuf,
+    /// The owner's own pane, which `kitchn` commands are run from.
+    pub owner_block: String,
+}
+
+/// What a `kitchn` run printed and how it ended.
+pub struct Run {
+    /// Its standard output.
+    pub stdout: String,
+    /// Its standard error.
+    pub stderr: String,
+    /// Its exit code (`None` when a signal ended it).
+    pub code: Option<i32>,
+}
+
+impl Run {
+    fn from(out: &Output) -> Self {
+        Self {
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            code: out.status.code(),
+        }
+    }
+
+    /// Refuses a run that did not succeed, naming `what`.
+    #[track_caller]
+    pub fn ok(self, what: &str) -> Self {
+        assert_eq!(
+            self.code,
+            Some(0),
+            "{what} failed\nstdout: {}\nstderr: {}",
+            self.stdout,
+            self.stderr
+        );
+        self
+    }
+}
+
+/// One pane the fake Rex holds.
+#[derive(Debug, Clone)]
+pub struct Pane {
+    /// Its block id.
+    pub block: String,
+    /// Its own label (a split's), else its tab's.
+    pub label: String,
+    /// Its folder: `screen`, `input`, `command.json`.
+    pub dir: PathBuf,
+}
+
+impl Pane {
+    /// What was typed into it.
+    pub fn input(&self) -> String {
+        fs::read_to_string(self.dir.join("input")).unwrap_or_default()
+    }
+
+    /// The command it runs, as Rex was given it.
+    pub fn command(&self) -> Vec<String> {
+        read_json(&self.dir.join("command.json"))["command"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// A JSON file's value; `Null` when it is missing or unreadable.
+pub fn read_json(path: &Path) -> Value {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Each line of a JSON-lines file.
+fn read_lines(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// Waits up to [`PATIENCE`] for `check` to give a value, polling.
+#[track_caller]
+pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = check() {
+            return v;
+        }
+        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The first `program` on this process's `PATH`.
+fn which(program: &str) -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(program))
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| unreachable!("{program} is needed on PATH for the e2e tests"))
+}
+
+fn write_exe(path: &Path, text: &str) {
+    fs::write(path, text).unwrap_or_else(|e| unreachable!("writing {}: {e}", path.display()));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    fs::write(path, text).unwrap_or_else(|e| unreachable!("writing {}: {e}", path.display()));
+}
+
+impl Kitchen {
+    /// A fresh kitchen: an empty kitchn home and a repository `shop` with
+    /// one commit on `main`, pushed to its bare origin (a local path, so
+    /// kitchn treats it as git only).
+    pub fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// [`Kitchen::new`], with origin named `git@github.com:acme/shop.git`:
+    /// kitchn sees a GitHub repository and asks the fake `gh`, while git
+    /// reaches the local bare repository through a fake `ssh`
+    /// (`core.sshCommand`), with no network.
+    pub fn on_github() -> Self {
+        Self::build(true)
+    }
+
+    fn build(github: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        // Resolved: macOS's /var is a link, and kitchn compares real paths.
+        let root = fs::canonicalize(dir.path()).unwrap_or_else(|e| unreachable!("{e}"));
+        for d in ["home", "kr", "fakes", "src"] {
+            fs::create_dir_all(root.join(d)).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let fakes = root.join("fakes");
+        write_fakes(&fakes);
+        write(&root.join("gitconfig"), GITCONFIG);
+        let repo = make_repo(&root, github);
+        let kitchen = Self {
+            dir,
+            repo,
+            owner_block: "block:owner".into(),
+        };
+        write(
+            &fakes.join("pane-env.json"),
+            &Value::Object(
+                kitchen
+                    .base_env()
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect(),
+            )
+            .to_string(),
+        );
+        // The owner's terminal: a pane in a session of its own.
+        write(
+            &fakes.join("state.json"),
+            &json!({
+                "next": 1,
+                "sessions": [{"session_id": "session:owner", "label": "owner"}],
+                "windows": [{"window_id": "window:owner", "label": "owner", "session_id": "session:owner"}],
+                "blocks": [{
+                    "block_id": kitchen.owner_block, "session_id": "session:owner",
+                    "window_id": "window:owner", "label": "", "cwd": null, "pid": 0,
+                    "dir": fakes.join("panes").join("owner")
+                }]
+            })
+            .to_string(),
+        );
+        fs::create_dir_all(fakes.join("panes").join("owner"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        kitchen
+    }
+
+    /// The scratch folder everything lives in.
+    pub fn root(&self) -> PathBuf {
+        fs::canonicalize(self.dir.path()).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// kitchn's home (`KR_HOME`).
+    pub fn kr_home(&self) -> PathBuf {
+        self.root().join("kr")
+    }
+
+    /// The fakes' folder: their scripts, state and logs.
+    pub fn fakes(&self) -> PathBuf {
+        self.root().join("fakes")
+    }
+
+    /// The environment every process gets: the fakes first on `PATH`, a
+    /// scratch `HOME`, and git's settings from the kitchen only.
+    fn base_env(&self) -> Vec<(String, String)> {
+        let root = self.root();
+        let fakes = self.fakes();
+        let git = which("git");
+        let git_dir = git.parent().unwrap_or_else(|| Path::new("/usr/bin"));
+        let path = format!(
+            "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            fakes.display(),
+            git_dir.display()
+        );
+        let at = |p: PathBuf| p.display().to_string();
+        vec![
+            ("PATH".into(), path),
+            ("HOME".into(), at(root.join("home"))),
+            ("REX_BIN".into(), at(fakes.join("rex"))),
+            ("KR_CLAUDE_BIN".into(), at(fakes.join("claude"))),
+            ("KR_CODEX_BIN".into(), at(fakes.join("codex"))),
+            ("E2E_KITCHN".into(), env!("CARGO_BIN_EXE_kitchn").into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), at(root.join("gitconfig"))),
+            ("KR_NO_COW".into(), "1".into()),
+            ("LANG".into(), "C.UTF-8".into()),
+        ]
+    }
+
+    /// `kitchn` with the kitchen's environment, from the main checkout, as
+    /// the owner in their own pane.
+    pub fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_kitchn"));
+        c.env_clear()
+            .envs(self.base_env())
+            .env("KR_HOME", self.kr_home())
+            .env("REX_BLOCK", &self.owner_block)
+            .current_dir(&self.repo)
+            .stdin(Stdio::null());
+        c
+    }
+
+    /// Runs `kitchn args` as the owner.
+    pub fn kitchn(&self, args: &[&str]) -> Run {
+        Run::from(
+            &self
+                .cmd()
+                .args(args)
+                .output()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        )
+    }
+
+    /// Runs `script` with bash, in the kitchen's environment, from the main
+    /// checkout.
+    pub fn shell(&self, script: &str) -> Run {
+        Run::from(
+            &Command::new("bash")
+                .args(["-c", script])
+                .env_clear()
+                .envs(self.base_env())
+                .env("KR_HOME", self.kr_home())
+                .current_dir(&self.repo)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        )
+    }
+
+    /// Runs `kitchn args` as the worker `task` would from its tab.
+    pub fn kitchn_as(&self, task: &str, args: &[&str]) -> Run {
+        Run::from(
+            &self
+                .cmd()
+                .env("KR_TASK", task)
+                .args(args)
+                .output()
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        )
+    }
+
+    /// What the fake agents do: rules matched against their briefs.
+    pub fn agents(&self, rules: &Value) {
+        write(&self.fakes().join("agents.json"), &rules.to_string());
+    }
+
+    /// Every agent run so far, in order.
+    pub fn agent_runs(&self) -> Vec<Value> {
+        read_lines(&self.fakes().join("agents.jsonl"))
+    }
+
+    /// Makes the fake Rex refuse calls starting with `words` (exit 1).
+    pub fn refuse(&self, words: &str) {
+        write(&self.fakes().join("refuse"), &format!("{words}\n"));
+    }
+
+    /// Closes a pane as its owner would in Rex: through the fake, so its
+    /// process stops and kitchn finds it gone.
+    pub fn close_pane(&self, block: &str) {
+        let out = Command::new(self.fakes().join("rex"))
+            .args(["block", "close", "-s", block, block])
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(out.status.success(), "closing {block}");
+    }
+
+    /// A task's questions (`questions.jsonl`).
+    pub fn questions(&self, id: &str) -> Vec<Value> {
+        read_lines(
+            &self
+                .kr_home()
+                .join("tasks")
+                .join(id)
+                .join("questions.jsonl"),
+        )
+    }
+
+    /// The sous-chef's record.
+    pub fn sous(&self) -> Value {
+        read_json(&self.kr_home().join("sous").join(PROJECT).join("meta.json"))
+    }
+
+    /// Every call the fake Rex was given.
+    pub fn rex_calls(&self) -> Vec<Vec<String>> {
+        read_lines(&self.fakes().join("calls.jsonl"))
+            .iter()
+            .map(|c| {
+                c["argv"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The fake Rex's state.
+    fn rex_state(&self) -> Value {
+        read_json(&self.fakes().join("state.json"))
+    }
+
+    /// The panes open now, with their tab's label when they have none.
+    pub fn panes(&self) -> Vec<Pane> {
+        let state = self.rex_state();
+        let windows = state["windows"].as_array().cloned().unwrap_or_default();
+        state["blocks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|b| {
+                let own = b["label"].as_str().unwrap_or_default();
+                let label = if own.is_empty() {
+                    windows
+                        .iter()
+                        .find(|w| w["window_id"] == b["window_id"])
+                        .and_then(|w| w["label"].as_str())
+                        .unwrap_or_default()
+                } else {
+                    own
+                };
+                Pane {
+                    block: b["block_id"].as_str().unwrap_or_default().to_owned(),
+                    label: label.to_owned(),
+                    dir: PathBuf::from(b["dir"].as_str().unwrap_or_default()),
+                }
+            })
+            .collect()
+    }
+
+    /// The open pane with this block id.
+    pub fn pane(&self, block: &str) -> Option<Pane> {
+        self.panes().into_iter().find(|p| p.block == block)
+    }
+
+    /// The process id the fake Rex started a pane's command with (0: none).
+    pub fn pane_pid(&self, block: &str) -> i64 {
+        self.rex_state()["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["block_id"] == block)
+            .and_then(|b| b["pid"].as_i64())
+            .unwrap_or(0)
+    }
+
+    /// The open panes whose label starts with `prefix`.
+    pub fn panes_labelled(&self, prefix: &str) -> Vec<Pane> {
+        self.panes()
+            .into_iter()
+            .filter(|p| p.label.starts_with(prefix))
+            .collect()
+    }
+
+    /// A task's record.
+    pub fn task(&self, id: &str) -> Value {
+        read_json(&self.kr_home().join("tasks").join(id).join("meta.json"))
+    }
+
+    /// Every gh write recorded.
+    pub fn gh_writes(&self) -> Vec<Value> {
+        read_lines(&self.fakes().join("gh-writes.jsonl"))
+    }
+
+    /// Every call the fake gh was given.
+    pub fn gh_calls(&self) -> Vec<Vec<String>> {
+        read_lines(&self.fakes().join("gh-calls.jsonl"))
+            .iter()
+            .map(|c| {
+                c["argv"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Serves these issues from the fake gh.
+    pub fn gh_issues(&self, issues: &Value) {
+        write(&self.fakes().join("issues.json"), &issues.to_string());
+    }
+
+    /// `git args` in `dir`, with the kitchen's settings.
+    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", self.root().join("gitconfig"))
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Starts kitchn on the repository, refusing a failure.
+    pub fn start(&self) -> Run {
+        self.kitchn(&["new"]).ok("kitchn new")
+    }
+
+    /// Waits for the kitchn processes a command left in the background (such
+    /// as the `kitchn souschef` a cook starts) to end: the `kitchn` binary
+    /// running with this kitchen's paths, other than in a pane.
+    pub fn settle(&self) {
+        let exe = env!("CARGO_BIN_EXE_kitchn");
+        let root = self.root().display().to_string();
+        let panes: Vec<String> = self.rex_state()["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["pid"].as_i64())
+            .map(|p| p.to_string())
+            .collect();
+        wait_for("kitchn's background processes to end", || {
+            let ps = Command::new("ps")
+                .args(["-axo", "pid=,command="])
+                .output()
+                .unwrap_or_else(|e| unreachable!("ps: {e}"));
+            let busy = String::from_utf8_lossy(&ps.stdout).lines().any(|l| {
+                let (pid, command) = l.trim().split_once(' ').unwrap_or_default();
+                command.starts_with(exe)
+                    && command.contains(&root)
+                    && !panes.iter().any(|p| p == pid)
+            });
+            (!busy).then_some(())
+        });
+    }
+
+    /// `kitchn cook "<task>"`: the new task's id, its pane and worktree,
+    /// once what the cook started in the background has ended.
+    pub fn cook(&self, task: &str) -> (String, String, PathBuf) {
+        let run = self.kitchn(&["cook", task]).ok("kitchn cook");
+        let line = run
+            .stdout
+            .lines()
+            .find(|l| l.split('\t').count() == 3)
+            .unwrap_or_else(|| unreachable!("no task line in {}", run.stdout));
+        let mut parts = line.split('\t');
+        let id = parts.next().unwrap_or_default().to_owned();
+        let block = parts.next().unwrap_or_default().to_owned();
+        let wt = PathBuf::from(parts.next().unwrap_or_default());
+        self.settle();
+        (id, block, wt)
+    }
+}
+
+impl Drop for Kitchen {
+    fn drop(&mut self) {
+        // Panes opened from now on fail, so a background kitchn still
+        // running opens nothing; then every pane's process group stops.
+        let fakes = self.fakes();
+        let _ = fs::write(fakes.join("refuse"), "new\nwindow new\nsplit\n");
+        let state = self.rex_state();
+        for b in state["blocks"].as_array().into_iter().flatten() {
+            if let Some(pid) = b["pid"].as_i64().filter(|p| *p > 0) {
+                let _ = Command::new("kill")
+                    .args(["-TERM", "--", &format!("-{pid}")])
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
+/// Writes the fake `rex`, `claude`, `codex` and `gh` into `fakes`, run by
+/// the `python3` on this process's `PATH`.
+fn write_fakes(fakes: &Path) {
+    let python = which("python3");
+    let shebang = format!("#!{}\n", python.display());
+    let script = |text: &str| format!("{shebang}{}", text.trim_start_matches(|c| c != '\n'));
+    write_exe(&fakes.join("rex"), &script(REX));
+    write(&fakes.join("agent.py"), AGENT);
+    for agent in ["claude", "codex"] {
+        write_exe(
+            &fakes.join(agent),
+            &format!(
+                "#!/bin/sh\nFAKE_AGENT={agent} exec '{}' '{}' \"$@\"\n",
+                python.display(),
+                fakes.join("agent.py").display()
+            ),
+        );
+    }
+    write_exe(&fakes.join("gh"), &script(GH));
+}
+
+/// The repository `shop` under `root/src`, one commit on `main` pushed to
+/// its bare origin `root/remote/shop.git`; on GitHub, see
+/// [`Kitchen::on_github`].
+fn make_repo(root: &Path, github: bool) -> PathBuf {
+    let fakes = root.join("fakes");
+    let bare = root.join("remote").join("shop.git");
+    let repo = root.join("src").join(PROJECT);
+    fs::create_dir_all(&bare).unwrap_or_else(|e| unreachable!("{e}"));
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    fs::create_dir_all(&repo).unwrap_or_else(|e| unreachable!("{e}"));
+    git(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo.join("README.md"), "# shop\n");
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "chore: start"]);
+    let bare_url = bare.display().to_string();
+    git(&repo, &["remote", "add", "origin", &bare_url]);
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    git(&repo, &["remote", "set-head", "origin", "main"]);
+    if github {
+        let ssh = fakes.join("ssh");
+        write_exe(&ssh, &FAKE_SSH.replace("BARE", &bare_url));
+        git(
+            &repo,
+            &["config", "core.sshCommand", &ssh.display().to_string()],
+        );
+        git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:acme/shop.git",
+            ],
+        );
+        git(&repo, &["fetch", "-q", "origin"]);
+    }
+
+    repo
+}
+
+/// An `ssh` for git only: runs the upload or receive pack it is asked for
+/// on the local bare repository (`BARE`), whatever host was named.
+const FAKE_SSH: &str = r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+  git-upload-pack*) exec git upload-pack 'BARE' ;;
+  git-receive-pack*) exec git receive-pack 'BARE' ;;
+esac
+echo "fake ssh: only git, not: $last" >&2
+exit 1
+"#;
+
+/// git's settings in the kitchen: an identity for commits and no signing.
+const GITCONFIG: &str = "[user]\n\tname = E2E Cook\n\temail = cook@example.com\n\
+[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n";

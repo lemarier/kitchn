@@ -1,0 +1,26 @@
+//! `kitchn status --json | head -c1` in a kitchen with a cook: kitchn ends
+//! quietly when its reader goes away.
+
+use crate::harness::Kitchen;
+
+#[test]
+fn status_into_head_exits_quietly() {
+    let k = Kitchen::new();
+    k.start();
+    k.cook("Show the shop's opening hours");
+    let exe = env!("CARGO_BIN_EXE_kitchn");
+    let err = k.root().join("status.err");
+    // kitchn's own exit status, after the pipe: 0 when it wrote everything
+    // before head left, 141 (SIGPIPE) when head left first.
+    let script = format!(
+        "'{exe}' status --json 2>'{}' | head -c1; echo \" ${{PIPESTATUS[0]}}\"",
+        err.display()
+    );
+    for _ in 0..5 {
+        let run = k.shell(&script).ok("the pipeline");
+        let (head, code) = run.stdout.split_once(' ').unwrap_or_default();
+        assert_eq!(head, "[");
+        assert!(matches!(code.trim(), "0" | "141"), "kitchn exited {code}");
+        assert_eq!(std::fs::read_to_string(&err).unwrap_or_default(), "");
+    }
+}

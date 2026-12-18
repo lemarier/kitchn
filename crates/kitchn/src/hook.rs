@@ -187,7 +187,7 @@ impl Asker {
 /// finer): compared at that precision. Either to the second only (a
 /// question's time, records from before kitchn kept milliseconds): compared
 /// in whole seconds. Unreadable: compared as text.
-fn later_than(at: &str, than: &str) -> bool {
+pub(crate) fn later_than(at: &str, than: &str) -> bool {
     const NANOS: u128 = 1_000_000_000;
     match (
         kitchn_core::unix_nanos_from_utc(at),

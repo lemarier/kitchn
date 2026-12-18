@@ -8,6 +8,11 @@
 //! A sous-chef whose project memory is empty, and that has a journal or a
 //! handoff, is asked once, in its opening message, to import its project's
 //! durable facts (`sous/<name>/memory-import-asked`).
+//!
+//! Notes in an opening message count as received only once the agent is
+//! seen running its first turn (a hook event or Rex reporting it working):
+//! until then they wait in `sous/<name>/notes-given.json`, and a start that
+//! finds them unconfirmed gives them again.
 
 use std::fmt;
 use std::fs;
@@ -16,7 +21,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use kitchn_core::{Home, RexCli};
+use kitchn_core::{BlockId, Home, Rex, RexCli};
+use serde::{Deserialize, Serialize};
 
 use crate::keepalive::{SousLock, present};
 use crate::sous::Sous;
@@ -38,8 +44,16 @@ const ANNOUNCED: &str = "announced";
 /// The marker of a sous-chef asked to import its project's memory.
 const IMPORT_ASKED: &str = "memory-import-asked";
 
+/// Notes given in an opening message, not yet seen received.
+const GIVEN: &str = "notes-given.json";
+
+/// The marker of an update note being typed: present on the next try, the
+/// pane's input line may still hold it and is cleared first.
+const TYPING: &str = "announce-typing";
+
 /// A kitchn version, `major.minor.patch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Version {
     major: u32,
     minor: u32,
@@ -62,6 +76,20 @@ impl FromStr for Version {
             return Err(bad());
         }
         Ok(version)
+    }
+}
+
+impl TryFrom<String> for Version {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<Version> for String {
+    fn from(v: Version) -> Self {
+        v.to_string()
     }
 }
 
@@ -314,33 +342,157 @@ impl Notes {
             .with_context(|| format!("writing {}", path.display()))
     }
 
-    /// Records that every line was given (in an opening message, once its
-    /// pane opened), so none is given again.
+    /// Records the lines of an opening message as given, before its pane
+    /// opens: a version settled without a note at once, the note and the
+    /// memory import as waiting for the agent's first turn
+    /// ([`settle_given`]), so an agent that never runs is given them again.
     ///
     /// # Errors
     /// When a record cannot be written.
-    pub fn mark_given(&self, sous: &Sous<'_>) -> Result<()> {
+    pub fn record_given(&self, sous: &Sous<'_>) -> Result<()> {
         let dir = sous.dir();
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        self.mark_news(sous)?;
-        self.mark_import(sous)
+        if let (None, Some(v)) = (&self.news, self.settle) {
+            write_version(&dir.join(ANNOUNCED), v)?;
+        }
+        if self.news.is_none() && self.import.is_none() {
+            return Ok(());
+        }
+        let given = Given {
+            at: kitchn_core::now_utc_millis(),
+            news: self.news.as_ref().map(|(_, v)| *v),
+            import: self.import.is_some(),
+        };
+        let path = dir.join(GIVEN);
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_string(&given)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
     }
 
     /// Types the lines into an open sous-chef's pane, recording each right
     /// after Rex took it: a refused line is given again next time, a taken
-    /// one never.
+    /// one never. A note whose last try may have left text in the input
+    /// line (typed, then Enter refused) clears that line first.
     ///
     /// # Errors
     /// When Rex refuses a line or a record cannot be written.
-    pub fn send(&self, rex: &RexCli, sous: &Sous<'_>, block: &kitchn_core::BlockId) -> Result<()> {
+    pub fn send(&self, rex: &RexCli, sous: &Sous<'_>, block: &BlockId) -> Result<()> {
+        let typing = sous.dir().join(TYPING);
         if let Some((note, _)) = &self.news {
+            if typing.exists() {
+                rex.clear_input(block)?;
+            }
+            fs::write(&typing, "").with_context(|| format!("writing {}", typing.display()))?;
             rex.send_line(block, note)?;
         }
         self.mark_news(sous)?;
+        remove_if_there(&typing)?;
         if let Some(ask) = &self.import {
             rex.send_line(block, ask)?;
         }
         self.mark_import(sous)
+    }
+}
+
+/// Notes given in an opening message, waiting to be seen received.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Given {
+    /// When they were recorded, before the pane opened, to the millisecond.
+    at: String,
+    /// The version the update note brings the sous-chef to.
+    #[serde(default)]
+    news: Option<Version>,
+    /// Whether the memory import was asked.
+    #[serde(default)]
+    import: bool,
+}
+
+/// Where notes given in an opening message stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receipt {
+    /// None wait: nothing was given, or what was is recorded as received.
+    Clear,
+    /// Given, and the agent was not yet seen running its first turn.
+    Unconfirmed,
+}
+
+/// Records notes given in an opening message as received once the agent
+/// was seen running since: a hook event or turn end after they were given,
+/// or Rex reporting the agent in `block` working.
+///
+/// # Errors
+/// When a record cannot be written or removed.
+pub fn settle_given(
+    home: &Home,
+    rex: &impl Rex,
+    sous: &Sous<'_>,
+    block: Option<&BlockId>,
+) -> Result<Receipt> {
+    let path = sous.dir().join(GIVEN);
+    let given = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Given>(&text).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Receipt::Clear),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    // Unreadable: nothing to confirm; the next start gives them again.
+    let Some(given) = given else {
+        return Ok(Receipt::Unconfirmed);
+    };
+    if !seen_running(home, rex, sous, block, &given.at) {
+        return Ok(Receipt::Unconfirmed);
+    }
+    if let Some(v) = given.news
+        && read_version(&sous.dir().join(ANNOUNCED)).is_none_or(|told| told < v)
+    {
+        write_version(&sous.dir().join(ANNOUNCED), v)?;
+    }
+    if given.import {
+        let asked = sous.dir().join(IMPORT_ASKED);
+        fs::write(&asked, format!("{}\n", crate::util::now_utc()))
+            .with_context(|| format!("writing {}", asked.display()))?;
+    }
+    remove_if_there(&path)?;
+    Ok(Receipt::Clear)
+}
+
+/// Forgets notes given in an opening message that were never seen
+/// received, so the next start gives them again.
+///
+/// # Errors
+/// When the record cannot be removed.
+pub fn forget_given(sous: &Sous<'_>) -> Result<()> {
+    remove_if_there(&sous.dir().join(GIVEN))
+}
+
+/// Whether the sous-chef's agent ran after `at`: its hooks logged a command
+/// or a turn end since, or Rex reports it working in `block`.
+fn seen_running(
+    home: &Home,
+    rex: &impl Rex,
+    sous: &Sous<'_>,
+    block: Option<&BlockId>,
+    at: &str,
+) -> bool {
+    let hooked = crate::sous::task_id(sous.name()).is_ok_and(|id| {
+        crate::hook::last_run_at(home, &id).is_some_and(|t| crate::hook::later_than(&t, at))
+            || crate::hook::last_turn(home, &id).is_some_and(|t| crate::hook::later_than(&t.at, at))
+    });
+    hooked
+        || block.is_some_and(|b| {
+            rex.program_status(b)
+                .ok()
+                .flatten()
+                .is_some_and(|st| st.agent_record().is_some_and(|r| r.state == "working"))
+        })
+}
+
+/// Removes `path`; one already gone is fine.
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
 }
 
@@ -391,7 +543,11 @@ pub fn announce(
 ) -> (usize, Vec<String>) {
     let mut told = 0;
     let mut failed = Vec::new();
-    for name in sous_names(home, report_links) {
+    let names = match sous_names(home, report_links) {
+        Ok(names) => names,
+        Err(e) => return (0, vec![format!("{e:#}")]),
+    };
+    for name in names {
         let sous = Sous::new(home, &name);
         // Read without the lock first: a sweep costs one file read each.
         if read_version(&sous.dir().join(ANNOUNCED)).is_some_and(|v| v >= current) {
@@ -426,6 +582,11 @@ fn announce_to(
     if !present(rex, Some(&block))? {
         return Ok(false);
     }
+    // Its opening message's notes still unconfirmed: not typed over them.
+    match settle_given(home, rex, sous, Some(&block))? {
+        Receipt::Clear => {}
+        Receipt::Unconfirmed => return Ok(false),
+    }
     let notes = Notes::gather(home, sous, Moment::Open, changes, current);
     notes.send(rex, sous, &block)?;
     Ok(notes.news.is_some())
@@ -434,8 +595,35 @@ fn announce_to(
 /// The names of the house's sous-chefs, sorted: real folders of `sous/`
 /// only. A link is skipped, never followed out of the house; with
 /// `report_links` each is said.
-fn sous_names(home: &Home, report_links: bool) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(home.root().join("sous"))
+///
+/// # Errors
+/// When `sous/` itself is a link or resolves outside the house: another
+/// house's sous-chefs are never told.
+fn sous_names(home: &Home, report_links: bool) -> Result<Vec<String>> {
+    let sous = home.root().join("sous");
+    match fs::symlink_metadata(&sous) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("{} is a link: no sous-chef told what's new", sous.display())
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", sous.display())),
+    }
+    let house = home
+        .root()
+        .canonicalize()
+        .with_context(|| format!("resolving {}", home.root().display()))?;
+    let resolved = sous
+        .canonicalize()
+        .with_context(|| format!("resolving {}", sous.display()))?;
+    if !resolved.starts_with(&house) {
+        bail!(
+            "{} resolves outside the house ({}): no sous-chef told what's new",
+            sous.display(),
+            resolved.display()
+        );
+    }
+    let mut names: Vec<String> = fs::read_dir(&resolved)
         .map(|dirs| {
             dirs.filter_map(std::result::Result::ok)
                 .filter(|d| match d.file_type() {
@@ -456,7 +644,7 @@ fn sous_names(home: &Home, report_links: bool) -> Vec<String> {
         })
         .unwrap_or_default();
     names.sort();
-    names
+    Ok(names)
 }
 
 /// [`announce`] with this binary's notes: from the watcher as it starts
@@ -541,6 +729,29 @@ mod tests {
 
     fn told(sous: &Sous<'_>) -> Option<Version> {
         read_version(&sous.dir().join(ANNOUNCED))
+    }
+
+    /// The sous-chef's agent ends a turn now, as its stop hook records it.
+    fn turn_ends(home: &Home, sous: &Sous<'_>) {
+        std::thread::sleep(Duration::from_millis(5));
+        let id = crate::sous::task_id(sous.name()).unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let turn = serde_json::to_string(&crate::hook::Turn::ended("Started."))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join("turn.json"), turn).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// Gives `notes` in an opening message and sees the agent run them.
+    fn give_and_receive(home: &Home, rex: &RexCli, sous: &Sous<'_>, notes: &Notes) {
+        notes
+            .record_given(sous)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        turn_ends(home, sous);
+        assert_eq!(
+            settle_given(home, rex, sous, None).ok(),
+            Some(Receipt::Clear)
+        );
     }
 
     #[test]
@@ -734,7 +945,7 @@ mod tests {
         std::os::unix::fs::symlink(theirs.dir(), home.root().join("sous").join("theirs"))
             .unwrap_or_else(|e| unreachable!("{e}"));
 
-        assert_eq!(sous_names(&home, false), Vec::<String>::new());
+        assert_eq!(sous_names(&home, false).ok(), Some(Vec::<String>::new()));
         assert_eq!(
             announce(&home, &rex, &changes(THREE), v("0.4.0"), false),
             (0, Vec::new())
@@ -769,7 +980,7 @@ mod tests {
                     .iter()
                     .all(|l| l.starts_with("kitchn 0.4.0 is installed: New in 0.4.0:"))
             );
-            notes.mark_given(s).unwrap_or_else(|e| unreachable!("{e}"));
+            give_and_receive(&home, &rex, s, &notes);
             assert_eq!(
                 Notes::gather(&home, s, Moment::Start, &c, v("0.4.0")),
                 Notes::default()
@@ -784,10 +995,12 @@ mod tests {
         let new = Sous::new(&home, "new");
         let notes = Notes::gather(&home, &new, Moment::FirstStart, &changes(THREE), v("0.4.0"));
         assert_eq!(notes.lines(), Vec::<&str>::new());
+        // Nothing to receive: recorded at once.
         notes
-            .mark_given(&new)
+            .record_given(&new)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(told(&new), Some(v("0.4.0")));
+        assert!(!new.dir().join(GIVEN).exists());
     }
 
     #[test]
@@ -834,9 +1047,7 @@ mod tests {
             ask.contains("No secrets, credentials or one-off task state"),
             "{ask}"
         );
-        notes
-            .mark_given(&shop)
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        give_and_receive(&home, &rex, &shop, &notes);
         assert!(shop.dir().join(IMPORT_ASKED).exists());
         assert_eq!(
             Notes::gather(&home, &shop, Moment::Start, &c, v("0.4.0")),
@@ -886,5 +1097,151 @@ mod tests {
                 .is_some_and(|l| l.contains("read your journal and keep")),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_linked_sous_folder_is_refused_and_tells_no_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(tmp.path());
+        let other = Home::new(tmp.path().join("other"));
+        let theirs = sous_chef(&other, "theirs", Some("block:7"));
+        std::os::unix::fs::symlink(other.root().join("sous"), home.root().join("sous"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let (told_now, failed) = announce(&home, &rex, &changes(THREE), v("0.4.0"), false);
+        assert_eq!(told_now, 0);
+        assert!(
+            matches!(failed.as_slice(), [e] if e.contains("is a link")),
+            "{failed:?}"
+        );
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+        assert_eq!(told(&theirs), None);
+        assert!(!theirs.dir().join(TYPING).exists());
+    }
+
+    #[test]
+    fn a_house_reached_through_a_link_still_tells_its_own() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (real, rex) = house(tmp.path());
+        sous_chef(&real, "shop", Some("block:1"));
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(real.root(), &linked).unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(linked);
+
+        assert_eq!(sous_names(&home, false).ok(), Some(vec!["shop".to_owned()]));
+        assert_eq!(
+            announce(&home, &rex, &changes(THREE), v("0.4.0"), false),
+            (1, Vec::new())
+        );
+    }
+
+    #[test]
+    fn notes_of_an_agent_that_exits_at_once_are_given_again() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(tmp.path());
+        let c = changes(THREE);
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        write_version(&shop.dir().join(ANNOUNCED), v("0.3.0"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let notes = Notes::gather(&home, &shop, Moment::Start, &c, v("0.4.0"));
+        assert_eq!(notes.lines().len(), 1);
+        notes
+            .record_given(&shop)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        // Its agent exited before running: nothing seen, nothing recorded,
+        // and a sweep does not type the note over its opening message.
+        assert_eq!(
+            settle_given(&home, &rex, &shop, None).ok(),
+            Some(Receipt::Unconfirmed)
+        );
+        assert_eq!(told(&shop), Some(v("0.3.0")));
+        assert_eq!(
+            announce(&home, &rex, &c, v("0.4.0"), false),
+            (0, Vec::new())
+        );
+        assert_eq!(typed(tmp.path(), "block:1"), Vec::<String>::new());
+
+        // The next start forgets it and gives the same note again.
+        forget_given(&shop).unwrap_or_else(|e| unreachable!("{e}"));
+        let again = Notes::gather(&home, &shop, Moment::Start, &c, v("0.4.0"));
+        assert_eq!(again, notes);
+
+        // This agent runs its first turn: received, never given again.
+        give_and_receive(&home, &rex, &shop, &again);
+        assert_eq!(told(&shop), Some(v("0.4.0")));
+        assert!(!shop.dir().join(GIVEN).exists());
+        assert_eq!(
+            Notes::gather(&home, &shop, Moment::Start, &c, v("0.4.0")),
+            Notes::default()
+        );
+    }
+
+    #[test]
+    fn rex_reporting_the_agent_working_confirms_its_notes() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let idle = crate::test_rex::script(
+            tmp.path(),
+            "  *program_status*) printf '{\"records\":[{\"state\":\"idle\"}]}'; exit 0 ;;",
+        );
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let block = kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+        let notes = Notes::gather(&home, &shop, Moment::Start, &changes(THREE), v("0.4.0"));
+        notes
+            .record_given(&shop)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        assert_eq!(
+            settle_given(&home, &idle, &shop, Some(&block)).ok(),
+            Some(Receipt::Unconfirmed)
+        );
+        let working = crate::test_rex::script(
+            tmp.path(),
+            "  *program_status*) printf '{\"records\":[{\"state\":\"working\"}]}'; exit 0 ;;",
+        );
+        assert_eq!(
+            settle_given(&home, &working, &shop, Some(&block)).ok(),
+            Some(Receipt::Clear)
+        );
+        assert_eq!(told(&shop), Some(v("0.4.0")));
+    }
+
+    #[test]
+    fn a_note_whose_enter_was_refused_is_cleared_before_it_is_typed_again() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let no_enter = crate::test_rex::script(
+            tmp.path(),
+            "  'send-key -s block:1 -b block:1 enter') exit 1 ;;\n  'block inspect'*|send*) exit 0 ;;",
+        );
+        let c = changes(THREE);
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+
+        let (told_now, failed) = announce(&home, &no_enter, &c, v("0.4.0"), false);
+        assert_eq!((told_now, failed.len()), (0, 1), "{failed:?}");
+        assert_eq!(told(&shop), None);
+        let first = crate::test_rex::calls(tmp.path());
+        assert!(!first.contains("ctrl+u"), "{first}");
+
+        // Rex presses Enter again: the half-typed note is cleared, then
+        // typed once and recorded.
+        let (_, rex) = house(tmp.path());
+        assert_eq!(
+            announce(&home, &rex, &c, v("0.4.0"), false),
+            (1, Vec::new())
+        );
+        let retry = crate::test_rex::calls(tmp.path())
+            .strip_prefix(first.as_str())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let clear = retry.find("send-key -s block:1 -b block:1 ctrl+u");
+        let send = retry.find("send -s block:1 -b block:1 kitchn 0.4.0");
+        assert!(
+            matches!((clear, send), (Some(a), Some(b)) if a < b),
+            "{retry}"
+        );
+        assert_eq!(told(&shop), Some(v("0.4.0")));
+        assert!(!shop.dir().join(TYPING).exists());
     }
 }

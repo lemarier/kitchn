@@ -1,8 +1,11 @@
 //! What's new after an update: the watcher, started on a build newer than the
 //! sous-chef last received, tells it once; the same build never tells it
-//! again; a sous-chef that was off is told when it next starts.
+//! again; a sous-chef that was off is told when it next starts, and that
+//! note counts as received once its agent ran a turn.
 
 use std::fs;
+
+use serde_json::json;
 
 use crate::harness::{Kitchen, PROJECT, wait_for};
 
@@ -99,6 +102,7 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
     k.kitchn(&["souschef", "off"]).ok("kitchn souschef off");
     age(&k);
     restart_watcher(&k);
+    k.agents(&json!([{"when": note(), "do": [{"stop": "Told the cooks."}]}]));
     let starts = k.agent_runs().len();
     k.kitchn(&["souschef", "on"]).ok("kitchn souschef on");
     let first = wait_for("the sous-chef's start", || {
@@ -108,5 +112,15 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
             .and_then(|r| r["brief"].as_str().map(str::to_owned))
     });
     assert!(first.contains(&note()), "{first}");
+    // Received once its agent ended that turn: the watcher records it and
+    // types nothing.
+    wait_for("the sous-chef's turn end", || {
+        k.stops()
+            .iter()
+            .any(|s| s["task"] == format!("{PROJECT}-sous"))
+            .then_some(())
+    });
+    restart_watcher(&k);
     assert_eq!(announced(&k), BUILD);
+    assert!(!sous_input(&k).contains(&note()), "{}", sous_input(&k));
 }

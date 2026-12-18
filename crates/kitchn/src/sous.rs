@@ -563,7 +563,7 @@ pub fn ensure_by(
         let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
         ensure_watcher(&home, &rex, &meta)?;
         crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
-        send_notes(&rex, &sous, meta.block.as_ref(), &open_notes())?;
+        send_notes(&home, &rex, &sous, meta.block.as_ref(), open_notes)?;
         return Ok(ensured);
     }
     let now = unix_now();
@@ -577,7 +577,7 @@ pub fn ensure_by(
             let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
             ensure_watcher(&home, &rex, &meta)?;
             crate::memory::send_untold(&home, &name, &rex, meta.block.as_ref(), &untold)?;
-            send_notes(&rex, &sous, meta.block.as_ref(), &open_notes())?;
+            send_notes(&home, &rex, &sous, meta.block.as_ref(), open_notes)?;
             return Ok(ensured);
         }
     }
@@ -585,6 +585,12 @@ pub fn ensure_by(
         return Ok(Ensured::Capped);
     }
     close_old_board(&rex, &mut meta)?;
+    // Notes its last opening message gave, never seen received (its agent
+    // exited at once, say): given again in this one.
+    match crate::changes::settle_given(&home, &rex, &sous, None)? {
+        crate::changes::Receipt::Clear => {}
+        crate::changes::Receipt::Unconfirmed => crate::changes::forget_given(&sous)?,
+    }
     let moment = if first_start {
         Moment::FirstStart
     } else {
@@ -612,17 +618,25 @@ fn first_with_notes(first: Option<&str>, notes: &crate::changes::Notes) -> Optio
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// Types the notes into an open sous-chef, when there are any.
+/// Types the notes into an open sous-chef, when there are any and its
+/// opening message's notes were seen received.
 fn send_notes(
+    home: &Home,
     rex: &RexCli,
     sous: &Sous<'_>,
     block: Option<&BlockId>,
-    notes: &crate::changes::Notes,
+    notes: impl FnOnce() -> crate::changes::Notes,
 ) -> Result<()> {
-    match block {
-        Some(b) if !notes.lines().is_empty() => notes.send(rex, sous, b),
-        Some(_) | None => Ok(()),
+    let Some(b) = block else { return Ok(()) };
+    match crate::changes::settle_given(home, rex, sous, Some(b))? {
+        crate::changes::Receipt::Clear => {}
+        crate::changes::Receipt::Unconfirmed => return Ok(()),
     }
+    let notes = notes();
+    if notes.lines().is_empty() {
+        return Ok(());
+    }
+    notes.send(rex, sous, b)
 }
 
 /// How long keep-alive leaves a start that recorded no pane to finish:
@@ -690,8 +704,8 @@ struct Start<'a> {
     root: PathBuf,
     slug: String,
     trigger: Trigger,
-    /// The notes in its opening message, recorded as given once its pane
-    /// opened, before anything else can fail.
+    /// The notes in its opening message, recorded before its pane opens
+    /// and received once its agent is seen running.
     notes: &'a crate::changes::Notes,
 }
 
@@ -753,6 +767,8 @@ impl Start<'_> {
             ..meta
         };
         sous.save(&meta)?;
+        // Before the pane opens: the agent's first hook event comes after.
+        self.notes.record_given(sous)?;
         let mut args = open.args;
         args.extend(model_args(model));
         let pane = Interactive {
@@ -769,7 +785,6 @@ impl Start<'_> {
         meta.block = Some(pane.block);
         meta.started_at = Some(now_utc());
         sous.save(&meta)?;
-        self.notes.mark_given(sous)?;
         note_started(home, &name, self.trigger, ensured);
         ensure_board(self.rex, home, sous, &mut meta)?;
         ensure_watcher(home, self.rex, &meta)?;

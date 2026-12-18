@@ -1,0 +1,36 @@
+                   │
+ kitchn            │  NEEDS YOU  3
+ all projects      │  ▌? sous-chef · demo                  The onboarding plan has 6 issues. Start…   48m   ⏎ answer
+                   │   ? sous-chef · acme                  cook #35 is sound. Push dana/paginate-t…   24m   ⏎ answer
+▌ 1 Pass         3 │   ✗ acme #39  dark mode for the set…  failed: restart or close it                 2h   ⏎ open
+  2 Issues         │
+  3 Questions    3 │  WORKING  7
+  4 Memory         │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+  5 Setup          │  │ acme #44  export invoices as csv        12m │ │ acme rename the export settings page    38m │
+                   │  │ ? asked its sous-chef · claude        ●○○○○ │ │ ● done: inspection next · claude      ●●○○○ │
+ sous-chef         │  │ ↳ export endpoint drafted; asked which for… │ │ ↳ done: page renamed, old URL redirects     │
+  ● acme           │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+  ● demo fresh     │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ acme #37  fix the flaky login redirect…  2m │ │ acme #41  add rate limiter to the api …  1m │
+ f everything      │  │ ● fixing (round 2) · claude · revis…  ●●●○○ │ │ ● cooking · claude                    ●○○○○ │
+                   │  │ ↳ fixing finding 2: the redirect waits on … │ │ ↳ limiter middleware wired into the router… │
+                   │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+                   │  ╭─────────────────────────────────────────────╮ ╭─────────────────────────────────────────────╮
+                   │  │ acme #42  move billing webhooks onto t…  6m │ │ demo #7  onboarding checklist copy          │
+                   │  │ ● inspecting · codex                  ●●○○○ │ │ ◌ starting · claude                   ●○○○○ │
+                   │  │ ↳ done: webhooks enqueue, worker retries w… │ │ ↳ nothing heard yet                         │
+                   │  ╰─────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
+                   │  ╭─────────────────────────────────────────────╮
+                   │  │ acme PR #118  review                     3m │
+                   │  │ ● working · codex                           │
+                   │  │ ↳ reading the diff: 9 files, migrations fi… │
+                   │  ╰─────────────────────────────────────────────╯
+                   │
+                   │  SETTLED  2
+                   │   ◎ acme #33  upgrade tokio to 1 48   PR #120                                                   4h
+                   │   ✓ demo split the onboarding epic …  done                                                      1h
+                   │
+                   │
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00         disk 182Gi free · read 0s ago
+
+ ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit

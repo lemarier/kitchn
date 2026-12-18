@@ -21,12 +21,15 @@ pub type Loaded = Vec<(Option<String>, Result<Vec<Item>, String>)>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueRow {
     /// Its repository, in a workspace.
-    repo: Option<String>,
-    number: u64,
-    title: String,
-    ready: bool,
+    pub repo: Option<String>,
+    /// Its number.
+    pub number: u64,
+    /// Its title.
+    pub title: String,
+    /// Nothing stands in its way.
+    pub ready: bool,
     /// Why it stands where it does: "ready", "blocked by #4".
-    why: String,
+    pub why: String,
 }
 
 impl IssueRow {

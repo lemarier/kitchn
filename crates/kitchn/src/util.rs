@@ -14,7 +14,34 @@ impl fmt::Display for Exit {
 
 impl std::error::Error for Exit {}
 
-pub use kitchn_core::{now_utc, unix_from_utc, utc_from_unix};
+pub use kitchn_core::{unix_from_utc, utc_from_unix};
+
+thread_local! {
+    /// A fixed "now" for this thread: the board's demo and its snapshots
+    /// draw ages against it. Unset everywhere else.
+    static FROZEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fixes this thread's clock at `at` (seconds since 1970), or frees it.
+pub fn freeze_clock(at: Option<u64>) {
+    FROZEN.with(|f| f.set(at));
+}
+
+/// Now, in seconds since 1970: this thread's fixed clock when set.
+pub fn now_secs() -> u64 {
+    FROZEN.with(std::cell::Cell::get).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    })
+}
+
+/// Now, in UTC, as `2026-12-17T14:05:09Z`: this thread's fixed clock when set.
+pub fn now_utc() -> String {
+    FROZEN
+        .with(std::cell::Cell::get)
+        .map_or_else(kitchn_core::now_utc, utc_from_unix)
+}
 
 /// One line for the palette's notification (`KR_SAY` names the file).
 pub fn say(msg: &str) {
@@ -37,6 +64,15 @@ pub fn human_kb(kb: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frozen_clock_holds_until_freed() {
+        freeze_clock(Some(1_797_606_000));
+        assert_eq!(now_secs(), 1_797_606_000);
+        assert_eq!(now_utc(), utc_from_unix(1_797_606_000));
+        freeze_clock(None);
+        assert_ne!(now_secs(), 1_797_606_000);
+    }
 
     #[test]
     fn human_sizes() {

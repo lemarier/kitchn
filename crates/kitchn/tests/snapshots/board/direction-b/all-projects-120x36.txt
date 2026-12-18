@@ -1,0 +1,36 @@
+ kitchn all projects    Tasks 3  Issues   Questions 3  Memory   Setup     sous ●●   claude 87% 5h   codex 96% wk  182Gi
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                │
+ NEEDS YOU                                    3 │ Q1  sous-chef · demo                                    asked 48m ago
+ ▌? Q1  The onboarding plan has 6 issues…   48m │
+  ? Q3  cook #35 is sound. Push dana/pag…   24m │ The onboarding plan has 6 issues. Start cooks on the 2 that are ready
+  ✗ acme #39   dark mode for the setting…    2h │ now?
+                                                │
+ WORKING                                      7 │   1 type your own answer
+  ? acme #44   export invoices as csv       12m │
+  ● acme rename the export settings page    38m │
+  ● acme #37   fix the flaky login redir…    2m │
+  ● acme #41   add rate limiter to the a…    1m │
+  ● acme #42   move billing webhooks ont…    6m │
+  ◌ demo #7    onboarding checklist copy        │
+  ● acme PR #118 review                      3m │
+                                                │
+ SETTLED                                      2 │
+  ◎ acme #33   upgrade tokio to 1 48         4h │
+  ✓ demo split the onboarding epic into …    1h │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ ⏎ answer   ↑↓ move   n new cook   f filter   A acme   1-5 sections   q quit

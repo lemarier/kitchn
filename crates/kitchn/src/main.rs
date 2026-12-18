@@ -542,6 +542,12 @@ enum Command {
     Board {
         /// Only this project (its checkout's folder name, such as eu-fstp).
         project: Option<String>,
+        /// Draw a redesign direction over the demo house (needs --demo).
+        #[arg(long, hide = true, value_enum, requires = "demo")]
+        preview: Option<board::preview::Direction>,
+        /// Draw over a made-up demo house: nothing is read or started.
+        #[arg(long, hide = true, conflicts_with = "project")]
+        demo: bool,
     },
     /// Wait until the tasks stop working. Exits 10 when one is blocked, 11 when
     /// one failed, 124 when --for runs out.
@@ -736,7 +742,12 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, record, ids } => status::run(json, record, &ids),
-        Command::Board { project } => board::run(project),
+        Command::Board {
+            demo: true,
+            preview,
+            ..
+        } => board::preview::run(preview),
+        Command::Board { project, .. } => board::run(project),
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
         Command::Usage { json } => usage::run(json),

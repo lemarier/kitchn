@@ -1,0 +1,50 @@
+                   │
+ kitchn            │  YOU
+ acme              │    GitHub account  dana-acme                                                                                                                                                global
+                   │    Branch prefix   dana/                                                                                                                                                    global
+  1 Pass         2 │
+  2 Issues       3 │  STATIONS            agent     model
+  3 Questions    2 │    Sous-chef         claude    —                                                                                                                                    kitchn default
+  4 Memory    12+2 │    Cook              codex     gpt-6-sol                                                                                                              acme (global: claude sonnet)
+▌ 5 Setup          │    Inspector         codex     —                                                                                                                                            global
+                   │    Expediter         codex     —                                                                                                                                    kitchn default
+ sous-chef         │    Commis            claude    —                                                                                                                                    kitchn default
+  ● acme           │    Gardener          claude    —                                                                                                                                    kitchn default
+                   │    — the agent's own default model; the inspector takes the agent that did not write it
+                   │
+                   │  TOOLS  all found
+                   │    ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
+                   │
+                   │  GITHUB ACCOUNTS  2
+                   │    ● dana-acme  gh's active account
+                   │    ○ dana-personal
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+                   │
+ claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00                                                                                         disk 182Gi free · read 0s ago
+
+ ⏎ edit   ←→ agent   ⌃s save   esc discard   1-5 sections   q quit

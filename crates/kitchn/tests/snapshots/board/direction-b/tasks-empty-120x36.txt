@@ -1,0 +1,36 @@
+ kitchn acme    Tasks   Issues 3  Questions 2  Memory 12+2  Setup     ● acme   claude 87% 5h   codex 96% wk  182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Nothing needs you and nothing is cooking.
+
+  n  cook an issue or a written task
+  2  Issues: 3 ready to cook
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ n new cook   2 issues   A all projects   1-5 sections   q quit

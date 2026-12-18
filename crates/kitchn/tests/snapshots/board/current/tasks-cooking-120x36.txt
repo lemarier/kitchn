@@ -1,0 +1,36 @@
+kitchn · acme  4 working  3 done  1 failed  1 blocked   disk 182Gi free   0s ago   sous-chef ● acme
+claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00
+ Tasks (9)   Issues (3)   Questions (2)   Memory (2)   Setup
+╭ Cooking 5 · Needs you 4 · All 9 ───────────────────────────╮╭ cook #44 ──────────────────────────────────────────────╮
+│                                                            ││                                                        │
+│ ▌ cook #44  ● question                             12m ago ││  question  → inspect → fix → ready → PR                │
+│ ▌ export invoices as csv                                   ││                                                        │
+│ ▌ ↳ export endpoint drafted; asked which format the fin…   ││  export invoices as csv                                │
+│                                                            ││                                                        │
+│   cook #37  ● fixing (round 2)  inspection revise (2)2m ag ││  said        export endpoint drafted; asked which      │
+│   fix the flaky login redirect test                        ││  format the finance team needs                         │
+│   ↳ fixing finding 2: the redirect waits on the session…   ││  12m ago                                               │
+│                                                            ││  next        wait for the answer                       │
+│   cook #41  ● cooking                               1m ago ││                                                        │
+│   add rate limiter to the api gateway                      ││  branch      dana/export-invoices-as-csv               │
+│   ↳ limiter middleware wired into the router; writing t…   ││  agent       claude                                    │
+│                                                            ││                                                        │
+│   cook #42  ● inspecting  inspection working        6m ago ││  ⏎ full detail · o its terminal                        │
+│   move billing webhooks onto the job queue                 ││                                                        │
+│   ↳ done: webhooks enqueue, worker retries with backoff    ││                                                        │
+│                                                            ││                                                        │
+│   PR #118  ● working                                3m ago ││                                                        │
+│   ↳ reading the diff: 9 files, migrations first            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+│                                                            ││                                                        │
+╰────────────────────────────────────────────────────────────╯╰────────────────────────────────────────────────────────╯
+n new cook · / search · f filter · ⏎ open · ↑↓ select · ⇥ views · r refresh · q quit

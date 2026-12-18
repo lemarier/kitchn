@@ -183,8 +183,28 @@ impl Drop for Staged {
     }
 }
 
-/// Renames every file under `from` to the same place under `to`.
+/// A link where collected files land: refused, so collecting never writes
+/// outside the task folder.
+fn link_in_the_way(path: &Path) -> Error {
+    Error::Write {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "is a link; collected files are never written through links",
+        ),
+    }
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Renames every file under `from` to the same place under `to`, refusing
+/// a link at `to` or anywhere a file would land.
 fn move_into(from: &Path, to: &Path) -> Result<()> {
+    if is_link(to) {
+        return Err(link_in_the_way(to));
+    }
     let entries = fs::read_dir(from).map_err(|source| Error::Read {
         path: from.to_path_buf(),
         source,
@@ -195,6 +215,9 @@ fn move_into(from: &Path, to: &Path) -> Result<()> {
             source,
         })?;
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if is_link(&dst) {
+            return Err(link_in_the_way(&dst));
+        }
         if src.is_dir() {
             fs::create_dir_all(&dst).map_err(|source| Error::Write {
                 path: dst.clone(),
@@ -591,6 +614,39 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".collect-"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn collecting_never_writes_through_a_link_in_the_task_folder() {
+        let (t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Gardener;
+        fs::create_dir_all(wt.join(PLAN_DIR)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join(PLAN_DIR).join("plan.md"), "plan\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let outside = t.path().join("outside");
+        fs::create_dir_all(&outside).unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&m.id);
+        std::os::unix::fs::symlink(&outside, dir.join("plan"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(collect(&home, &m), Err(Error::Write { .. })));
+        assert!(!outside.join("plan.md").exists(), "nothing written outside");
+        // A linked file where a collected file lands is refused too.
+        fs::remove_file(dir.join("plan")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(dir.join("plan")).unwrap_or_else(|e| unreachable!("{e}"));
+        let secret = t.path().join("secret");
+        fs::write(&secret, "s").unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&secret, dir.join("plan/plan.md"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(collect(&home, &m).is_err());
+        assert_eq!(fs::read_to_string(&secret).ok().as_deref(), Some("s"));
+        // Without links it lands.
+        fs::remove_file(dir.join("plan/plan.md")).unwrap_or_else(|e| unreachable!("{e}"));
+        collect(&home, &m).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            fs::read_to_string(dir.join("plan/plan.md")).ok().as_deref(),
+            Some("plan\n")
+        );
     }
 
     #[test]

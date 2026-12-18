@@ -458,11 +458,14 @@ impl Rex for RexCli {
 
     fn screen_tail(&self, block: &BlockId, lines: usize) -> Result<Option<String>> {
         let b = block.as_str();
+        // Only a confirmed absent pane is `None`; a refused capture is an
+        // error, never an empty screen.
         Ok(self
-            .run(&["capture", "-s", b, "-b", b, "--trim"])?
+            .on_pane("capture", &["capture", "-s", b, "-b", b, "--trim"])?
             .map(|screen| {
                 let all: Vec<&str> = screen.lines().collect();
-                all[all.len().saturating_sub(lines)..].join("\n")
+                let skip = all.len().saturating_sub(lines);
+                all.into_iter().skip(skip).collect::<Vec<_>>().join("\n")
             }))
     }
 }
@@ -566,6 +569,27 @@ mod tests {
         assert!(matches!(
             missing.program_status(&block()),
             Err(Error::Spawn { .. })
+        ));
+    }
+
+    #[test]
+    fn a_screen_capture_is_its_last_lines_or_gone_or_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = fake_rex(tmp.path(), 0, "a\nb\nc");
+        assert_eq!(
+            rex.screen_tail(&block(), 2).ok().flatten().as_deref(),
+            Some("b\nc")
+        );
+        assert_eq!(
+            rex.screen_tail(&block(), 9).ok().flatten().as_deref(),
+            Some("a\nb\nc")
+        );
+        let gone = fake_rex(tmp.path(), PANE_NOT_FOUND, "");
+        assert!(matches!(gone.screen_tail(&block(), 2), Ok(None)));
+        let refused = fake_rex(tmp.path(), 1, "");
+        assert!(matches!(
+            refused.screen_tail(&block(), 2),
+            Err(Error::Rex { .. })
         ));
     }
 }

@@ -131,7 +131,9 @@ pub struct Interactive<'a> {
 ///   suggestions cost tokens;
 /// - hooks that log every command the agent launches and when it ends
 ///   (`kitchn hook`), so kitchn knows what a task runs, and one at the end
-///   of each turn, so kitchn knows it is idle and what it said last.
+///   of each turn, so kitchn knows it is idle and what it said last;
+/// - a status line (`kitchn statusline`) that saves Claude's rate limits for
+///   the board and prints the user's own status line.
 #[must_use]
 pub fn claude_settings(kitchn: &str) -> String {
     let hook = |phase: &str| {
@@ -151,6 +153,11 @@ pub fn claude_settings(kitchn: &str) -> String {
             "PreToolUse": hook("pre"),
             "PostToolUse": hook("post"),
             "Stop": hook("stop")
+        },
+        "statusLine": {
+            "type": "command",
+            "command": format!("'{}' statusline", kitchn.replace('\'', r"'\''")),
+            "padding": 0
         }
     })
     .to_string()
@@ -614,6 +621,10 @@ mod tests {
             .pointer("/hooks/PreToolUse/0/hooks/0/command")
             .and_then(|c| c.as_str());
         assert_eq!(pre, Some("'/k it/kitchn' hook pre"));
+        assert_eq!(
+            v.pointer("/statusLine/command").and_then(|c| c.as_str()),
+            Some("'/k it/kitchn' statusline")
+        );
         assert_eq!(
             v.get("promptSuggestionEnabled"),
             Some(&serde_json::Value::Bool(false))

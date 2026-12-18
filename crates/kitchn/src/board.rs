@@ -152,6 +152,8 @@ struct Snapshot {
     answered: Vec<QuestionRow>,
     sous: Vec<SousRow>,
     free: String,
+    /// Claude's and Codex's remaining usage.
+    usage: Vec<crate::usage::Reading>,
     errors: Vec<String>,
 }
 
@@ -326,6 +328,7 @@ fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &RexCli) ->
 fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
     let mut snap = Snapshot {
         free: free_disk(home),
+        usage: crate::usage::read(home),
         sous: sous(home, rex, project),
         ..Snapshot::default()
     };
@@ -699,7 +702,8 @@ impl App {
         self.draw_foot(frame, foot);
     }
 
-    /// The top: counts and sous-chefs on one line, a gap, then the tabs.
+    /// The top: counts and sous-chefs on one line, the agents' usage, then
+    /// the tabs.
     fn draw_head(&self, frame: &mut Frame, head: ratatui::layout::Rect, snap: &Snapshot) {
         let count = |f: fn(&TaskState) -> bool| snap.tasks.iter().filter(|r| f(&r.state)).count();
         let ago = self.at.map_or(0, |t| t.elapsed().as_secs());
@@ -779,7 +783,7 @@ impl App {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(spans.into_iter().chain(sous).collect::<Vec<_>>()),
-                Line::raw(""),
+                crate::usage::line(&snap.usage, head.width, crate::usage::Zone::local()),
                 tabs,
             ]),
             head,

@@ -43,6 +43,7 @@ mod status;
 mod test_rex;
 mod tidy;
 mod trust;
+mod usage;
 mod util;
 mod verdict;
 mod watch;
@@ -433,6 +434,18 @@ enum Command {
         #[arg(value_parser = ["pre", "post", "stop"])]
         phase: String,
     },
+    /// Claude Code status line in kitchn's sessions: saves the rate limits
+    /// and prints the user's own status line. Run by Claude, not by hand;
+    /// always succeeds.
+    #[command(hide = true)]
+    Statusline,
+    /// Claude's and Codex's remaining usage: each window's used share and
+    /// when the tightest resets.
+    Usage {
+        /// The readings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Runs one read-only worker in its pane (kitchn starts it; not by hand).
     #[command(hide = true)]
     Headless {
@@ -585,10 +598,9 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Status { json, record, ids } => status::run(json, record, &ids),
         Command::Board { project } => board::run(project),
-        Command::Hook { phase } => {
-            hook::run_hook(&phase);
-            Ok(())
-        }
+        // The agents' hook and status line: main runs them, outside the error path.
+        Command::Hook { .. } | Command::Statusline => Ok(()),
+        Command::Usage { json } => usage::run(json),
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),
         Command::Done { task, why } => done::run_done(&task, &why.join(" ")),
@@ -838,7 +850,18 @@ fn run_cook(cmd: Command) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    // An agent's hook and status line always succeed: an error would only
+    // get in the agent's way.
+    if let Command::Hook { phase } = &cli.command {
+        hook::run_hook(phase);
+        return ExitCode::SUCCESS;
+    }
+    if matches!(cli.command, Command::Statusline) {
+        usage::run_status_line();
+        return ExitCode::SUCCESS;
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if let Some(util::Exit(code)) = e.downcast_ref::<util::Exit>() {

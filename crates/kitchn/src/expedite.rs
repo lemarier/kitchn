@@ -334,6 +334,22 @@ fn earlier_review(
     }
 }
 
+/// Puts the records right after a review's pane did not open. Headless kept
+/// the last result, so the `earlier` record that goes with it is put back; a
+/// first review's record is marked launch failed, so it reads failed and
+/// `--again` may retry it.
+fn unopened(home: &Home, earlier: Option<&TaskMeta>, meta: &mut TaskMeta) -> Result<()> {
+    if let Some(prev) = earlier {
+        crate::launch::save_locked(home, prev)
+    } else {
+        meta.extra.insert(
+            kitchn_core::LAUNCH_FAILED.into(),
+            serde_json::Value::Bool(true),
+        );
+        crate::launch::save_launched_locked(home, meta)
+    }
+}
+
 /// `kitchn expedite`.
 pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
@@ -366,6 +382,8 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let brief = render_brief(&home, &repo, &change, &base, &wt)?;
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
+    // Placed before the record is replaced, so a refusal here leaves none.
+    let place = repo_place(&rex, &repo.project)?;
     let mut meta = record(&id, &repo, &change, &base, wt.clone(), agent);
     crate::launch::save_new_in_worktree(&home, &meta)?;
     let out = output_path(&home, &meta);
@@ -378,16 +396,13 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
         args: crate::launch::model_args(model),
         prompt: brief,
         out: &out,
-        place: repo_place(&rex, &repo.project)?,
+        place,
     }
     .open(&rex, &home);
     let pane = match opened {
         Ok(pane) => pane,
         Err(e) => {
-            // Headless kept the last result; keep the record that goes with it.
-            if let Some((prev, _)) = &earlier {
-                crate::launch::save_locked(&home, prev)?;
-            }
+            unopened(&home, earlier.as_ref().map(|(m, _)| m), &mut meta)?;
             return Err(e);
         }
     };
@@ -460,6 +475,82 @@ mod tests {
         let out = Path::new("/r.md");
         assert!(check_rerun(&id, Some(&TaskState::Working), true, out).is_err());
         assert!(check_rerun(&id, Some(&TaskState::Blocked("owner".into())), true, out).is_err());
+    }
+
+    #[test]
+    fn a_first_review_that_did_not_open_may_run_again() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut meta = TaskMeta {
+            id: id.clone(),
+            role: Role::Expediter,
+            repo: "o/app".into(),
+            root: "/r".into(),
+            worktree: Some(tmp.path().to_path_buf()),
+            agent: Agent::Codex,
+            window: None,
+            block: None,
+            issue: None,
+            pr: Some(12),
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: BTreeMap::new(),
+        };
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/r.md");
+        let state = |home: &Home| {
+            state_of(
+                home,
+                &home.load(&id).unwrap_or_else(|e| unreachable!("{e}")),
+                &rex,
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        // Saved, its pane not yet open: --again waits.
+        assert!(check_rerun(&id, Some(&state(&home)), true, out).is_err());
+        unopened(&home, None, &mut meta).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&home), TaskState::Failed);
+        assert!(check_rerun(&id, Some(&state(&home)), true, out).is_ok());
+    }
+
+    #[test]
+    fn a_rerun_that_did_not_open_puts_the_earlier_record_back() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut earlier = TaskMeta {
+            id,
+            role: Role::Expediter,
+            repo: "o/app".into(),
+            root: "/r".into(),
+            worktree: None,
+            agent: Agent::Codex,
+            window: None,
+            block: None,
+            issue: None,
+            pr: Some(12),
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: BTreeMap::new(),
+        };
+        earlier.extra.insert("head".into(), "abcdef0".into());
+        let mut fresh = earlier.clone();
+        fresh.extra.insert("head".into(), "new".into());
+        home.save(&fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        unopened(&home, Some(&earlier), &mut fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        let saved = home
+            .load(&earlier.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str("head").as_deref(), Some("abcdef0"));
+        assert!(!saved.launch_failed());
     }
 
     #[test]

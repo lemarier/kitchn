@@ -11,6 +11,7 @@ mod boot;
 mod briefs;
 mod ci;
 mod code_host;
+mod codex_session;
 mod cook;
 mod done;
 mod fix;

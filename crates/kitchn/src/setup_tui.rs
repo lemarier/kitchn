@@ -916,9 +916,9 @@ mod tests {
         typed(&mut f, "x5");
         press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Char(' '));
-        // Sous-chef: claude.
+        // Sous-chef: codex (←: unset, then codex going back).
         press(&mut f, KeyCode::Down);
-        press(&mut f, KeyCode::Right);
+        press(&mut f, KeyCode::Left);
         // Cook: claude, then a model.
         press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Right);
@@ -932,7 +932,7 @@ mod tests {
             .result(&Config::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!((c.min_free_gb, palette), (305, false));
-        assert_eq!(c.stations.sous_chef.agent, Some(Agent::Claude));
+        assert_eq!(c.stations.sous_chef.agent, Some(Agent::Codex));
         assert_eq!(
             (c.stations.cook.agent, c.stations.cook.model.as_deref()),
             (Some(Agent::Claude), Some("claude-fable-5-2"))

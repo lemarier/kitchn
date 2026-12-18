@@ -157,7 +157,8 @@ impl Post {
 #[serde(rename_all = "camelCase", default)]
 #[non_exhaustive]
 pub struct Stations {
-    /// The sous-chef (Claude only: it resumes by session id).
+    /// The sous-chef. Claude resumes it by the session id kitchn gives it;
+    /// Codex by the session kitchn finds in `~/.codex/sessions`.
     #[serde(skip_serializing_if = "Station::is_unset")]
     pub sous_chef: Station,
     /// Cooks and their fix rounds.
@@ -401,11 +402,6 @@ impl Config {
         let all =
             std::iter::once(&self.stations).chain(self.projects.values().map(|p| &p.stations));
         for st in all {
-            if st.sous_chef.agent == Some(Agent::Codex) {
-                return Err(Error::Invalid(
-                    "the sous-chef runs on claude for now (stations.sousChef.agent)".into(),
-                ));
-            }
             if let Some(m) = Post::ALL
                 .iter()
                 .filter_map(|p| st.get(*p).model.as_deref())
@@ -646,11 +642,10 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_sous_chef_and_odd_models_are_refused() {
+    fn a_codex_sous_chef_is_accepted_and_odd_models_are_refused() {
         let mut c = Config::for_name("Dana");
         c.stations.sous_chef.agent = Some(Agent::Codex);
-        assert!(c.validate().is_err());
-        c.stations.sous_chef.agent = None;
+        assert!(c.validate().is_ok());
         c.projects.insert("eu".into(), ProjectConfig::default());
         if let Some(p) = c.projects.get_mut("eu") {
             p.stations.gardener.model = Some("luna sol".into());

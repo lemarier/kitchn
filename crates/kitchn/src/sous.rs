@@ -1,6 +1,10 @@
-//! `kitchn souschef`: each repository's sous-chef, a Claude that coordinates
-//! kitchn's work there and is always present: started with the first cook,
-//! reopened when activity arrives, with the project's board under its pane.
+//! `kitchn souschef`: each repository's sous-chef, an agent (its station's:
+//! Claude unless set) that coordinates kitchn's work there and is always
+//! present: started with the first cook, reopened when activity arrives, with
+//! the project's board under its pane. A reopened sous-chef resumes its
+//! session: Claude's by the id kitchn gave it, Codex's by the id kitchn found
+//! (see [`crate::codex_session`]); without one it starts fresh from its brief
+//! and journal.
 //!
 //! It is not a task: its record lives in `<home>/sous/<name>/`.
 
@@ -11,12 +15,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    BlockId, Briefs, Card, Home, Launch, Place, Reader, RexCli, SousBrief, SplitDirection,
+    Agent, BlockId, Briefs, Card, Home, Launch, Place, Reader, RexCli, SousBrief, SplitDirection,
     install_standards, role_card, standards_for,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::launch::{Interactive, kitchn_exe, repo_place, tab_command, tab_env};
+use crate::launch::{Interactive, kitchn_exe, model_args, repo_place, tab_command, tab_env};
 use crate::repo::run;
 use crate::util::{now_utc, say};
 
@@ -34,8 +38,14 @@ pub struct SousMeta {
     pub root: PathBuf,
     /// `owner/name`.
     pub repo: String,
-    /// Its Claude session id, kept so a reopened sous-chef resumes.
+    /// Its Claude session id, kept so a reopened Claude sous-chef resumes.
     pub uuid: String,
+    /// The agent it runs on; none: Claude (records from before Codex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+    /// A Codex sous-chef's session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexSous>,
     /// Its tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
@@ -53,7 +63,103 @@ pub struct SousMeta {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-/// A project's sous-chef folder.
+/// A Codex sous-chef's session: Codex picks its id, so kitchn tags the first
+/// message and finds the session by the tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexSous {
+    /// The text in its first message that finds its rollout.
+    pub tag: String,
+    /// When it started, in seconds since 1970: older rollouts are not looked at.
+    pub since: u64,
+    /// Codex's session id, once found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl CodexSous {
+    /// Its session id: the recorded one, else the one found now.
+    fn session(&self, root: &Path) -> Option<String> {
+        self.id.clone().or_else(|| {
+            crate::codex_session::find(
+                &crate::codex_session::sessions_dir()?,
+                root,
+                &self.tag,
+                UNIX_EPOCH + std::time::Duration::from_secs(self.since),
+            )
+        })
+    }
+}
+
+/// How a sous-chef opens: its agent's arguments, and whether it resumes.
+#[derive(Debug, PartialEq, Eq)]
+struct Opening {
+    /// Arguments before the model and the first message.
+    args: Vec<String>,
+    /// It resumes its session; otherwise it gets its brief.
+    resumes: bool,
+}
+
+/// How the sous-chef in `meta` opens on `agent`, updating `meta`: a session
+/// of another agent is dropped, a new one gets an id (Claude) or a tag
+/// (Codex). `claude_ran` says whether a Claude session id has run;
+/// `codex_found` finds a Codex session.
+fn opening(
+    meta: &mut SousMeta,
+    agent: Agent,
+    label: &str,
+    now: u64,
+    claude_ran: impl Fn(&str) -> bool,
+    codex_found: impl Fn(&CodexSous) -> Option<String>,
+) -> Opening {
+    if meta.agent.unwrap_or(Agent::Claude) != agent {
+        meta.uuid.clear();
+        meta.codex = None;
+    }
+    meta.agent = Some(agent);
+    match agent {
+        Agent::Claude => {
+            if meta.uuid.is_empty() {
+                meta.uuid = uuid::Uuid::new_v4().to_string();
+            }
+            if claude_ran(&meta.uuid) {
+                return Opening {
+                    args: vec!["--resume".to_owned(), meta.uuid.clone()],
+                    resumes: true,
+                };
+            }
+            Opening {
+                args: vec![
+                    "--session-id".to_owned(),
+                    meta.uuid.clone(),
+                    "--name".to_owned(),
+                    label.to_owned(),
+                ],
+                resumes: false,
+            }
+        }
+        Agent::Codex => {
+            if let Some(c) = meta.codex.as_mut()
+                && let Some(id) = codex_found(c)
+            {
+                c.id = Some(id.clone());
+                return Opening {
+                    args: vec!["resume".to_owned(), id],
+                    resumes: true,
+                };
+            }
+            meta.codex = Some(CodexSous {
+                tag: format!("kitchn-sous {}", uuid::Uuid::new_v4()),
+                since: now,
+                id: None,
+            });
+            Opening {
+                args: Vec::new(),
+                resumes: false,
+            }
+        }
+    }
+}
+
 /// The sous-chef whose tab runs as task `id` (`<project>-sous`), if any.
 pub fn of_task(home: &Home, id: &str) -> Option<SousMeta> {
     let name = id.strip_suffix("-sous")?;
@@ -317,6 +423,7 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
     }
     let mut meta = sous.meta().unwrap_or_default();
     if alive(&rex, meta.block.as_ref()) {
+        record_codex_session(&sous, &mut meta)?;
         ensure_board(&rex, &home, &sous, &mut meta)?;
         return Ok(true);
     }
@@ -328,44 +435,46 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
         fs::write(sous.journal(), format!("# Sous-chef journal: {slug}\n\n"))
             .context("starting the journal")?;
     }
-    if meta.uuid.is_empty() {
-        meta.uuid = uuid::Uuid::new_v4().to_string();
-    }
     let label = format!("sous-chef · {name}");
-    let model = kitchn_core::Config::load(&home)?
+    let (agent, model) = kitchn_core::Config::load(&home)?
         .for_project(&name)
-        .station(kitchn_core::Post::SousChef)
-        .1;
-    let (mut args, prompt) = if session_exists(&meta.uuid) {
+        .station(kitchn_core::Post::SousChef);
+    let agent = agent.unwrap_or(Agent::Claude);
+    let had_codex = meta.codex.is_some() && meta.agent == Some(Agent::Codex);
+    let open = opening(&mut meta, agent, &label, now, session_exists, |c| {
+        c.session(&root)
+    });
+    let prompt = if open.resumes {
         let mut text =
             "You were reopened. Read your journal, run kitchn status, and carry on.".to_owned();
         if let Some(f) = first {
             text = format!("{text} {f}");
         }
-        (vec!["--resume".to_owned(), meta.uuid.clone()], text)
+        text
     } else {
         let mut text = brief(&home, &sous, &root, &slug)?;
         // Kept so `kitchn brief <project>` shows what it was told.
         fs::write(sous.dir().join("brief.md"), &text).context("writing the sous-chef brief")?;
+        if let Some(c) = &meta.codex {
+            text = format!("{text}\n\n(kitchn tags this session: {})", c.tag);
+        }
         if let Some(f) = first {
             text = format!("{text}\n\n{f}");
         }
-        (
-            vec![
-                "--session-id".to_owned(),
-                meta.uuid.clone(),
-                "--name".to_owned(),
-                label.clone(),
-            ],
-            text,
-        )
+        if had_codex {
+            say(&format!(
+                "No Codex session found for the {name} sous-chef: it starts fresh from its brief and journal"
+            ));
+        }
+        text
     };
-    args.extend(model.into_iter().flat_map(|m| ["--model".to_owned(), m]));
+    let mut args = open.args;
+    args.extend(model_args(model));
     let pane = Interactive {
         title: label,
         cwd: &root,
         task_id: &format!("{name}-sous"),
-        agent: kitchn_core::Agent::Claude,
+        agent,
         args,
         prompt,
         place: repo_place(&rex, &name)?,
@@ -389,6 +498,21 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
     }
     say(&format!("Started the {name} sous-chef"));
     Ok(true)
+}
+
+/// Records a running Codex sous-chef's session id once its rollout shows.
+fn record_codex_session(sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
+    if meta.agent != Some(Agent::Codex) {
+        return Ok(());
+    }
+    let Some(c) = meta.codex.as_mut().filter(|c| c.id.is_none()) else {
+        return Ok(());
+    };
+    let Some(id) = c.session(&meta.root) else {
+        return Ok(());
+    };
+    c.id = Some(id);
+    sous.save(meta)
 }
 
 /// Types a line into the sous-chef; a closed one is reopened with the line.
@@ -499,6 +623,112 @@ mod tests {
                 .unwrap_or_else(|e| unreachable!("{e}"));
         }
         assert!(sous.note_start(1_000 + START_WINDOW + 1, false).is_ok());
+    }
+
+    fn never(_: &str) -> bool {
+        false
+    }
+
+    fn not_found(_: &CodexSous) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn a_claude_sous_chef_resumes_the_session_it_was_given() {
+        let mut meta = SousMeta::default();
+        let fresh = opening(
+            &mut meta,
+            Agent::Claude,
+            "sous-chef · eu",
+            5,
+            never,
+            not_found,
+        );
+        assert!(!fresh.resumes);
+        assert_eq!(
+            fresh.args,
+            [
+                "--session-id",
+                meta.uuid.as_str(),
+                "--name",
+                "sous-chef · eu"
+            ]
+        );
+        let uuid = meta.uuid.clone();
+        let again = opening(&mut meta, Agent::Claude, "x", 9, |u| u == uuid, not_found);
+        assert_eq!(again.args, ["--resume", uuid.as_str()]);
+        assert!(again.resumes && meta.codex.is_none());
+    }
+
+    #[test]
+    fn a_codex_sous_chef_is_tagged_then_resumed_by_the_session_found() {
+        let mut meta = SousMeta::default();
+        let fresh = opening(&mut meta, Agent::Codex, "x", 100, never, not_found);
+        assert_eq!(
+            fresh,
+            Opening {
+                args: Vec::new(),
+                resumes: false
+            }
+        );
+        let tag = meta.codex.as_ref().map(|c| (c.tag.clone(), c.since));
+        assert!(
+            tag.as_ref()
+                .is_some_and(|(t, s)| t.starts_with("kitchn-sous ") && *s == 100)
+        );
+        assert_eq!(meta.agent, Some(Agent::Codex));
+        let id = "01a288c0-9a5f-7230-a261-ac4276efc766";
+        let wanted = tag.map(|(t, _)| t).unwrap_or_default();
+        let resumed = opening(&mut meta, Agent::Codex, "x", 200, never, |c| {
+            (c.tag == wanted).then(|| id.to_owned())
+        });
+        assert_eq!(resumed.args, ["resume", id]);
+        assert_eq!(meta.codex.as_ref().and_then(|c| c.id.as_deref()), Some(id));
+    }
+
+    #[test]
+    fn a_codex_session_not_found_starts_fresh_with_a_new_tag() {
+        let mut meta = SousMeta::default();
+        opening(&mut meta, Agent::Codex, "x", 100, never, not_found);
+        let first = meta.codex.clone();
+        let again = opening(&mut meta, Agent::Codex, "x", 300, never, not_found);
+        assert!(!again.resumes);
+        assert_ne!(meta.codex, first);
+        assert_eq!(meta.codex.as_ref().map(|c| c.since), Some(300));
+    }
+
+    #[test]
+    fn switching_agents_drops_the_other_session() {
+        let mut meta = SousMeta {
+            uuid: "c1".into(),
+            ..SousMeta::default()
+        };
+        let codex = opening(&mut meta, Agent::Codex, "x", 1, |_| true, not_found);
+        assert!(
+            !codex.resumes && meta.uuid.is_empty(),
+            "the Claude id is not resumed by Codex"
+        );
+        let claude = opening(
+            &mut meta,
+            Agent::Claude,
+            "x",
+            2,
+            |_| true,
+            |_| Some("01a288c0-9a5f-7230-a261-ac4276efc766".into()),
+        );
+        assert!(meta.codex.is_none());
+        assert_eq!(claude.args.first().map(String::as_str), Some("--resume"));
+        assert_ne!(meta.uuid, "c1");
+    }
+
+    #[test]
+    fn an_old_record_without_an_agent_is_claude() {
+        let m: SousMeta =
+            serde_json::from_str(r#"{"name":"eu","root":"/r","repo":"o/eu","uuid":"u"}"#)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut m = m;
+        let open = opening(&mut m, Agent::Claude, "x", 1, |u| u == "u", not_found);
+        assert_eq!(open.args, ["--resume", "u"]);
     }
 
     #[test]

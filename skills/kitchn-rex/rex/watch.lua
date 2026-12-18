@@ -46,7 +46,7 @@ local function worth_telling(state)
 end
 
 local function what(t)
-  if t.role == "cook" then return "cook #" .. tostring(t.issue) end
+  if t.role == "cook" then return t.issue and ("cook #" .. tostring(t.issue)) or ("cook: " .. t.id) end
   if t.role == "expediter" then return "review #" .. tostring(t.pr) end
   if t.role == "gardener" then return "plan " .. (t.goal or t.id) end
   if t.role == "commis" then return "research (" .. tostring(t.agent) .. ")" end

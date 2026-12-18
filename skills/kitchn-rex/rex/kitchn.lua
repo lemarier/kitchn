@@ -532,7 +532,9 @@ local ICON = { working = "clock", done = "star", failed = "gear" }
 
 -- One line naming what a task is.
 local function describe(t)
-  if t.role == "cook" then return "cook #" .. tostring(t.issue) .. " · " .. (t.branch or "") end
+  if t.role == "cook" then
+    return (t.issue and ("cook #" .. tostring(t.issue)) or ("cook: " .. t.id)) .. " · " .. (t.branch or "")
+  end
   if t.role == "expediter" then return "review #" .. tostring(t.pr) .. " @ " .. (t.head or ""):sub(1, 7) end
   if t.role == "gardener" then return "plan · " .. (t.goal or t.id) end
   if t.role == "commis" then return "research · " .. (t.question or t.id) end

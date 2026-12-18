@@ -39,6 +39,7 @@ use std::fmt::{self, Write as _};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, RexCli, Role, TaskId, TaskMeta, TaskState, collect, observe};
@@ -126,17 +127,35 @@ pub enum Plan {
     },
 }
 
-/// The open tasks.
+/// The users of worktrees: open tasks, and released tasks the owner
+/// protected (a protection keeps the worktree whatever its task's state).
 #[derive(Debug, Default, Clone)]
 pub struct Inventory {
-    /// The records that could be read.
+    /// The open and the protected records.
     pub open: Vec<TaskMeta>,
     /// Why the others could not.
     pub unreadable: Vec<String>,
 }
 
 impl Inventory {
-    /// An open task other than `except` that uses `wt`.
+    /// Every task record: the users, the other released records, and why
+    /// some could not be read.
+    fn scan(home: &Home) -> Result<(Self, Vec<TaskMeta>)> {
+        let mut inventory = Self::default();
+        let mut released = Vec::new();
+        for id in home.task_ids()? {
+            match home.load(&id) {
+                Ok(m) if m.is_open() || m.extra_str("protected_at").is_some() => {
+                    inventory.open.push(m);
+                }
+                Ok(m) => released.push(m),
+                Err(e) => inventory.unreadable.push(e.to_string()),
+            }
+        }
+        Ok((inventory, released))
+    }
+
+    /// A user other than `except` of `wt`.
     fn user_of(&self, wt: &Path, except: &TaskId) -> Option<TaskId> {
         self.open
             .iter()
@@ -155,6 +174,52 @@ impl Inventory {
                 .collect(),
             unreadable: self.unreadable.clone(),
         }
+    }
+}
+
+/// The checkout a released task left in a worktree another task still used,
+/// recorded in its record so a later run removes that checkout and no other.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Checkout {
+    /// `git rev-parse --absolute-git-dir`.
+    git_dir: String,
+    /// The full branch ref, `None` when detached.
+    branch: Option<String>,
+    /// Its HEAD.
+    head: String,
+}
+
+/// Where a released task's record keeps the [`Checkout`] it left.
+const CHECKOUT: &str = "worktree_checkout";
+
+/// The checkout in `wt` now.
+fn checkout_of(wt: &Path) -> std::result::Result<Checkout, Keep> {
+    Ok(Checkout {
+        git_dir: git_ok(wt, &["rev-parse", "--absolute-git-dir"])?
+            .trim()
+            .to_owned(),
+        branch: own_branch(wt)?,
+        head: head_of(wt)?,
+    })
+}
+
+/// For a released task: why the checkout at its worktree path is not the
+/// one it left, if it is not (or nothing records which one it left).
+fn foreign_checkout(meta: &TaskMeta, wt: &Path) -> Option<Keep> {
+    meta.released_at.as_ref()?;
+    let Some(left) = meta
+        .extra
+        .get(CHECKOUT)
+        .and_then(|v| serde_json::from_value::<Checkout>(v.clone()).ok())
+    else {
+        return Some(Keep::Unknown(
+            "its record does not say which checkout it left".into(),
+        ));
+    };
+    match checkout_of(wt) {
+        Ok(now) if now == left => None,
+        Ok(_) => Some(Keep::Changed("the checkout at its worktree path")),
+        Err(keep) => Some(keep),
     }
 }
 
@@ -206,6 +271,9 @@ pub fn judge(meta: &TaskMeta, state: &TaskState, inventory: &Inventory) -> Plan 
     }
     if let Some(why) = inventory.unreadable.first() {
         return Plan::Keep(Keep::Unreadable(why.clone()));
+    }
+    if let Some(keep) = foreign_checkout(meta, wt) {
+        return Plan::Keep(keep);
     }
     match prove(wt) {
         Ok(removal) => Plan::Release {
@@ -264,6 +332,64 @@ pub fn plan_batch(tasks: &[(TaskMeta, TaskState)], inventory: &Inventory) -> Vec
     plans.into_iter().map(|(_, m, p)| (m, p)).collect()
 }
 
+/// How long `git ls-remote` and `git fetch` may take: dishwash holds the
+/// house lock meanwhile, and a stalled remote must not hold it for ever.
+const NETWORK_LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs `cmd` with `input` on its stdin: its exit code and output, or `None`
+/// when it ran past `limit` (it is then killed and reaped).
+fn run_bounded(
+    cmd: &mut Command,
+    input: &str,
+    limit: Duration,
+) -> std::io::Result<Option<(Option<i32>, String)>> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes())?;
+    }
+    // Read on the side, so a full pipe cannot stall the child.
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut out, &mut text).map(|_| text)
+        })
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            child.kill()?;
+            child.wait()?;
+            // The reader ends when the pipe closes; it is not waited for, in
+            // case a grandchild keeps the pipe open.
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = match reader {
+        Some(r) => r
+            .join()
+            .map_err(|_| std::io::Error::other("the output reader panicked"))??,
+        None => String::new(),
+    };
+    Ok(Some((status.code(), text)))
+}
+
+fn git_cmd(wt: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(wt)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
 /// `git -C wt args`, with `input` on its stdin: its exit code and output,
 /// or `Keep::Unknown` when git cannot be run.
 fn git_in(
@@ -271,25 +397,32 @@ fn git_in(
     args: &[&str],
     input: &str,
 ) -> std::result::Result<(Option<i32>, String), Keep> {
-    let unknown = |e: std::io::Error| Keep::Unknown(format!("running git: {e}"));
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(wt)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+    let out = git_cmd(wt, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(unknown)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).map_err(unknown)?;
-    }
-    let out = child.wait_with_output().map_err(unknown)?;
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(input.as_bytes())?;
+            }
+            child.wait_with_output()
+        })
+        .map_err(|e| Keep::Unknown(format!("running git: {e}")))?;
     Ok((
         out.status.code(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     ))
+}
+
+/// A git command that talks to origin, within [`NETWORK_LIMIT`]: its
+/// output when it succeeds; `Keep::Unreachable` when it fails, cannot run
+/// or runs out of time.
+fn git_remote(wt: &Path, args: &[&str], input: &str) -> std::result::Result<String, Keep> {
+    match run_bounded(&mut git_cmd(wt, args), input, NETWORK_LIMIT) {
+        Ok(Some((Some(0), out))) => Ok(out),
+        Ok(_) | Err(_) => Err(Keep::Unreachable),
+    }
 }
 
 fn git(wt: &Path, args: &[&str]) -> std::result::Result<(Option<i32>, String), Keep> {
@@ -303,6 +436,19 @@ fn git_ok(wt: &Path, args: &[&str]) -> std::result::Result<String, Keep> {
         (code, _) => Err(Keep::Unknown(format!(
             "git {} exited with {code:?}",
             args.join(" ")
+        ))),
+    }
+}
+
+/// The worktree's branch as a full ref, `None` when HEAD is detached
+/// (`symbolic-ref -q` exits 1 only then). The full name: a tag named like
+/// the branch would make the short one `heads/<branch>`.
+fn own_branch(wt: &Path) -> std::result::Result<Option<String>, Keep> {
+    match git(wt, &["symbolic-ref", "-q", "HEAD"])? {
+        (Some(0), name) => Ok(Some(name.trim().to_owned())),
+        (Some(1), _) => Ok(None),
+        (code, _) => Err(Keep::Unknown(format!(
+            "git symbolic-ref exited with {code:?}"
         ))),
     }
 }
@@ -329,19 +475,35 @@ fn parse_ls_remote(text: &str) -> std::result::Result<Proof, Keep> {
         .collect()
 }
 
-/// The refs (name, object) in `git for-each-ref --format='%(objectname)
-/// %(refname)'` output, except `own` (a full ref name).
+/// What `for-each-ref` prints for [`other_refs`]: object, type, the commit
+/// a tag peels to and its type, name; tab-separated.
+const REF_FORMAT: &str =
+    "--format=%(objectname)\t%(objecttype)\t%(*objectname)\t%(*objecttype)\t%(refname)";
+
+/// The refs (name, commit) in [`REF_FORMAT`] output that are or peel to a
+/// commit, except `own` (a full ref name). A tag of a tree or blob proves
+/// nothing and is left out.
 fn other_refs(text: &str, own: Option<&str>) -> std::result::Result<Proof, Keep> {
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| match l.split_once(' ') {
-            Some((_, name)) if Some(name) == own => None,
-            Some((sha, name)) if is_object_name(sha) => Some(Ok((name.to_owned(), sha.to_owned()))),
-            _ => Some(Err(Keep::Unknown(format!(
-                "unexpected for-each-ref line {l:?}"
-            )))),
-        })
-        .collect()
+    let mut refs = Vec::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let fields: Vec<&str> = l.split('\t').collect();
+        let [sha, kind, peeled, peeled_kind, name] = fields.as_slice() else {
+            return Err(Keep::Unknown(format!("unexpected for-each-ref line {l:?}")));
+        };
+        if Some(*name) == own {
+            continue;
+        }
+        let commit = match (*kind, *peeled_kind) {
+            ("commit", _) => sha,
+            ("tag", "commit") => peeled,
+            _ => continue,
+        };
+        if !is_object_name(commit) {
+            return Err(Keep::Unknown(format!("unexpected for-each-ref line {l:?}")));
+        }
+        refs.push(((*name).to_owned(), (*commit).to_owned()));
+    }
+    Ok(refs)
 }
 
 /// Each of `items` on its own line, after `prefix`.
@@ -398,10 +560,7 @@ fn prove(wt: &Path) -> std::result::Result<Removal, Keep> {
     let with_origin = remotes.lines().any(|r| r.trim() == "origin");
     let refs = if with_origin {
         // Origin's branches now, not tracking refs an earlier fetch left.
-        let tips = match git(wt, &["ls-remote", "--heads", "origin"])? {
-            (Some(0), out) => parse_ls_remote(&out)?,
-            _ => return Err(Keep::Unreachable),
-        };
+        let tips = parse_ls_remote(&git_remote(wt, &["ls-remote", "--heads", "origin"], "")?)?;
         if !tips.is_empty() {
             // Their objects, to compare with; no tag and no ref is written.
             let input = lines("", tips.iter().map(|(_, sha)| sha.as_str()));
@@ -413,29 +572,16 @@ fn prove(wt: &Path) -> std::result::Result<Removal, Keep> {
                 "--stdin",
                 "origin",
             ];
-            if git_in(wt, &fetch, &input)?.0 != Some(0) {
-                return Err(Keep::Unreachable);
-            }
+            git_remote(wt, &fetch, &input)?;
         }
         tips
     } else {
-        // `symbolic-ref -q` exits 1 only when HEAD is detached. The full
-        // name: a tag named like the branch would make the short one
-        // `heads/<branch>`.
-        let own = match git(wt, &["symbolic-ref", "-q", "HEAD"])? {
-            (Some(0), name) => Some(name.trim().to_owned()),
-            (Some(1), _) => None,
-            (code, _) => {
-                return Err(Keep::Unknown(format!(
-                    "git symbolic-ref exited with {code:?}"
-                )));
-            }
-        };
+        let own = own_branch(wt)?;
         let text = git_ok(
             wt,
             &[
                 "for-each-ref",
-                "--format=%(objectname) %(refname)",
+                REF_FORMAT,
                 "refs/heads",
                 "refs/remotes",
                 "refs/tags",
@@ -487,9 +633,11 @@ fn reprove(removal: &Removal) -> Option<Keep> {
     }
 }
 
-/// Checks a planned task again just before an effect: same pane, not
-/// protected, no other open user of a worktree to remove, same proof.
-fn recheck(home: &Home, planned: &TaskMeta, plan: &Plan) -> Result<Option<Keep>> {
+/// Checks a planned task again just before an effect, from records reread
+/// now: same pane, a worker still settled there (observed again), not
+/// protected, no other user of a worktree to remove, the same checkout for
+/// a released task, the same proof.
+fn recheck(home: &Home, rex: &RexCli, planned: &TaskMeta, plan: &Plan) -> Result<Option<Keep>> {
     let fresh = home.load(&planned.id)?;
     if fresh.block != planned.block {
         return Ok(Some(Keep::Changed("its pane")));
@@ -497,19 +645,24 @@ fn recheck(home: &Home, planned: &TaskMeta, plan: &Plan) -> Result<Option<Keep>>
     if fresh.extra_str("protected_at").is_some() {
         return Ok(Some(Keep::Protected));
     }
+    if fresh.released_at.is_none() {
+        let state = observe(home, &fresh, rex)?;
+        if let Some(keep) = gate(&fresh, &state) {
+            return Ok(Some(keep));
+        }
+    }
     let Plan::Release { remove: Some(r) } = plan else {
         return Ok(None);
     };
-    let (open, bad) = home.open_tasks()?;
-    if let Some(e) = bad.first() {
-        return Ok(Some(Keep::Unreadable(e.to_string())));
+    let (now, _) = Inventory::scan(home)?;
+    if let Some(why) = now.unreadable.first() {
+        return Ok(Some(Keep::Unreadable(why.clone())));
     }
-    let now = Inventory {
-        open,
-        unreadable: Vec::new(),
-    };
     if let Some(other) = now.user_of(&r.worktree, &planned.id) {
         return Ok(Some(Keep::InUse(other)));
+    }
+    if let Some(keep) = foreign_checkout(&fresh, &r.worktree) {
+        return Ok(Some(keep));
     }
     Ok(reprove(r))
 }
@@ -527,7 +680,7 @@ fn release(
     cow: bool,
 ) -> Result<Option<Keep>> {
     let id = &planned.id;
-    if let Some(keep) = recheck(home, planned, plan)? {
+    if let Some(keep) = recheck(home, rex, planned, plan)? {
         return Ok(Some(keep));
     }
     let meta = collect(home, &home.load(id)?)?;
@@ -565,6 +718,15 @@ fn release(
     let mut done = home.load(id)?;
     if done.released_at.is_none() {
         done.released_at = Some(now_utc());
+        // A worktree left to another task: record which checkout it was.
+        if let Plan::ReleaseShared { .. } = plan
+            && let Some(wt) = done.worktree.as_deref()
+            && present(wt).unwrap_or(false)
+            && let Ok(left) = checkout_of(wt)
+            && let Ok(value) = serde_json::to_value(left)
+        {
+            done.extra.insert(CHECKOUT.into(), value);
+        }
         home.save(&done)?;
     }
     Ok(None)
@@ -582,17 +744,9 @@ fn refresh_next(root: &Path) {
 
 /// The tasks to judge and the open tasks. Without `ids`: every open task,
 /// and each worktree still on disk that only released tasks name (one task
-/// for it, the cook first). Unreadable records go into the inventory.
+/// for it: one that recorded the checkout it left, the cook first). Unreadable records go into the inventory.
 fn select(home: &Home, ids: &[String]) -> Result<(Vec<TaskMeta>, Inventory)> {
-    let mut inventory = Inventory::default();
-    let mut released = Vec::new();
-    for id in home.task_ids()? {
-        match home.load(&id) {
-            Ok(m) if m.is_open() => inventory.open.push(m),
-            Ok(m) => released.push(m),
-            Err(e) => inventory.unreadable.push(e.to_string()),
-        }
-    }
+    let (inventory, mut released) = Inventory::scan(home)?;
     let left_behind = |m: &TaskMeta| {
         m.worktree
             .as_deref()
@@ -608,9 +762,21 @@ fn select(home: &Home, ids: &[String]) -> Result<(Vec<TaskMeta>, Inventory)> {
             .collect::<Result<Vec<_>>>()?;
         return Ok((tasks, inventory));
     }
-    let mut tasks = inventory.open.clone();
+    let mut tasks: Vec<TaskMeta> = inventory
+        .open
+        .iter()
+        .filter(|m| m.is_open())
+        .cloned()
+        .collect();
     released.retain(left_behind);
-    released.sort_by_key(|m| (m.role != Role::Cook, m.id.as_str().to_owned()));
+    // The record that says which checkout it left first, then the cook.
+    released.sort_by_key(|m| {
+        (
+            !m.extra.contains_key(CHECKOUT),
+            m.role != Role::Cook,
+            m.id.as_str().to_owned(),
+        )
+    });
     let mut seen: Vec<PathBuf> = Vec::new();
     for m in released {
         if let Some(wt) = m.worktree.clone()
@@ -848,22 +1014,79 @@ mod tests {
     }
 
     #[test]
-    fn other_refs_leave_out_only_the_own_full_ref() {
-        let text =
-            format!("{SHA_A} refs/heads/cook\n{SHA_B} refs/heads/main\n{SHA_A} refs/tags/cook\n");
+    fn other_refs_leave_out_the_own_ref_and_tags_of_no_commit() {
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let text = format!(
+            "{SHA_A}\tcommit\t\t\trefs/heads/cook\n\
+             {SHA_B}\tcommit\t\t\trefs/heads/main\n\
+             {SHA_A}\tcommit\t\t\trefs/tags/cook\n\
+             {tree}\ttag\t{SHA_B}\tcommit\trefs/tags/v1\n\
+             {tree}\ttree\t\t\trefs/tags/a-tree\n\
+             {tree}\ttag\t{tree}\ttree\trefs/tags/tree-note\n"
+        );
         assert_eq!(
             other_refs(&text, Some("refs/heads/cook")),
             Ok(vec![
                 pair("refs/heads/main", SHA_B),
-                pair("refs/tags/cook", SHA_A)
+                pair("refs/tags/cook", SHA_A),
+                pair("refs/tags/v1", SHA_B),
             ])
         );
-        assert_eq!(other_refs(&text, None).map(|t| t.len()), Ok(3));
+        assert_eq!(other_refs(&text, None).map(|t| t.len()), Ok(4));
         assert_eq!(other_refs("", None), Ok(vec![]));
-        assert!(matches!(
-            other_refs("garbage\n", None),
-            Err(Keep::Unknown(_))
-        ));
+    }
+
+    #[test]
+    fn odd_for_each_ref_output_proves_nothing() {
+        for text in [
+            "garbage\n".to_owned(),
+            format!("{SHA_A} refs/heads/main\n"),
+            "abc\tcommit\t\t\trefs/heads/main\n".to_owned(),
+        ] {
+            assert!(
+                matches!(other_refs(&text, None), Err(Keep::Unknown(_))),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tag_of_a_tree_does_not_spoil_a_valid_proof() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (root, wt) = repo_with_worktree(tmp.path());
+        commit(&wt, "b.txt");
+        sh(&root, &["merge", "-q", "--ff-only", "cook"]);
+        sh(&root, &["tag", "a-tree", "main^{tree}"]);
+        let cook = meta("r-c1", Role::Cook, &root, Some(&wt));
+        assert_removes(&judge(&cook, &TaskState::Done, &none()), &wt);
+    }
+
+    #[test]
+    fn a_bounded_command_finishes_or_is_killed_at_its_limit() {
+        let done = run_bounded(
+            Command::new("sh").args(["-c", "cat; printf ' out'"]),
+            "in",
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(done, Some((Some(0), "in out".to_owned())));
+        let started = Instant::now();
+        let stalled = run_bounded(
+            Command::new("sleep").arg("30"),
+            "",
+            Duration::from_millis(200),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(stalled, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            run_bounded(
+                &mut Command::new("/no/such/program"),
+                "",
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1226,15 +1449,17 @@ mod tests {
     // ---- the command, through the production Rex adapter ----
 
     /// A fake `rex`: `session list` answers, `program_status` exits `status`
-    /// printing an idle agent, `block close` exits `close`. Every call is
-    /// appended to `calls`.
+    /// printing the agent state in `dir/state` (default idle), `block close`
+    /// exits `close`. Every call is appended to `calls`.
     fn fake_rex(dir: &Path, status: i32, close: i32) -> RexCli {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("rex");
         let calls = dir.join("calls");
+        let state = dir.join("state");
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  'session list') exit 0 ;;\n  *program_status*) printf '%s' '{{\"records\":[{{\"state\":\"idle\"}}]}}'; exit {status} ;;\n  'block close'*) exit {close} ;;\nesac\nexit 1\n",
-            calls.display()
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  'session list') exit 0 ;;\n  *program_status*) s=$(cat '{}' 2>/dev/null || echo idle); printf '{{\"records\":[{{\"state\":\"%s\"}}]}}' \"$s\"; exit {status} ;;\n  'block close'*) exit {close} ;;\nesac\nexit 1\n",
+            calls.display(),
+            state.display()
         );
         fs::write(&bin, script).unwrap_or_else(|e| unreachable!("{e}"));
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
@@ -1421,30 +1646,94 @@ mod tests {
         assert!(!k.wt.exists());
     }
 
+    /// The cook released by hand after dishwash released its inspection
+    /// and recorded the checkout it left: only released records name the
+    /// worktree now.
+    fn left_behind(k: &Kitchen, rex: &RexCli) {
+        k.inspection();
+        let out =
+            run_out(k, rex, true, &["r-c1-inspect-1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, "released r-c1-inspect-1\n");
+        let mut cook = k.load("r-c1");
+        cook.released_at = Some("2026-12-18T00:00:00Z".into());
+        k.home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
     #[test]
     fn a_worktree_only_released_tasks_name_is_judged_again() {
         let k = kitchen();
-        let insp = k.inspection();
-        for id in ["r-c1", insp.id.as_str()] {
-            let mut m = k.load(id);
-            m.released_at = Some("2026-12-18T00:00:00Z".into());
-            k.home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
-        }
         let rex = fake_rex(&k.dir, 0, 0);
+        left_behind(&k, &rex);
+        // The cook recorded no checkout it left: judged alone, it is kept.
+        let kept = judge(&k.load("r-c1"), &TaskState::Done, &none());
+        assert!(matches!(kept, Plan::Keep(Keep::Unknown(_))), "{kept:?}");
         let preview = run_out(&k, &rex, false, &[]).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(preview, format!("release r-c1: {}\n", k.wt.display()));
-        let out = run_out(&k, &rex, true, &[]).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(out, "released r-c1\n");
-        assert!(!k.wt.exists());
         assert_eq!(
-            k.load("r-c1").released_at.as_deref(),
-            Some("2026-12-18T00:00:00Z"),
-            "the first release time stays"
+            preview,
+            format!("release r-c1-inspect-1: {}\n", k.wt.display())
         );
-        assert!(
-            !calls(&k.dir).contains("block close"),
-            "its pane was closed before"
+        let out = run_out(&k, &rex, true, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, "released r-c1-inspect-1\n");
+        assert!(!k.wt.exists());
+    }
+
+    #[test]
+    fn a_different_checkout_at_a_released_task_s_path_is_never_removed() {
+        let k = kitchen();
+        let rex = fake_rex(&k.dir, 0, 0);
+        left_behind(&k, &rex);
+        // The path now holds another checkout, clean and on a preserved commit.
+        let wt_arg = k.wt.to_str().unwrap_or("");
+        sh(&k.root, &["worktree", "remove", "--force", wt_arg]);
+        sh(
+            &k.root,
+            &["worktree", "add", "-qb", "other", wt_arg, "main"],
         );
+        let out =
+            run_out(&k, &rex, true, &["r-c1-inspect-1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            out,
+            "keep    r-c1-inspect-1: the checkout at its worktree path changed since it was judged\n"
+        );
+        assert!(k.wt.is_dir());
+    }
+
+    #[test]
+    fn a_protected_released_task_keeps_its_worktree() {
+        for ids in [&[][..], &["r-c1"][..]] {
+            let k = kitchen();
+            let insp = k.inspection();
+            let rex = fake_rex(&k.dir, 0, 0);
+            // Released while the cook used the worktree, then protected.
+            let mut m = k.load(insp.id.as_str());
+            m.released_at = Some("2026-12-18T00:00:00Z".into());
+            m.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:01Z".into());
+            k.home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+            let out = run_out(&k, &rex, true, ids).unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(
+                out.contains("released r-c1\n") && !out.contains("r-c1-inspect-1\n"),
+                "{ids:?}: {out}"
+            );
+            assert!(
+                k.wt.is_dir(),
+                "{ids:?}: the protected task's worktree stays"
+            );
+        }
+    }
+
+    #[test]
+    fn release_keeps_a_worker_that_resumed_in_the_same_pane() {
+        let k = kitchen();
+        let (planned, plan) = k.plan("r-c1");
+        // `kitchn tell` woke it: same pane, working again.
+        fs::write(k.dir.join("state"), "working\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = fake_rex(&k.dir, 0, 0);
+        let kept =
+            release(&k.home, &rex, &planned, &plan, false).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(kept, Some(Keep::Worker(TaskState::Working)));
+        assert!(!calls(&k.dir).contains("block close"));
+        assert!(k.wt.is_dir());
     }
 
     #[test]

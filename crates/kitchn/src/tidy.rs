@@ -418,13 +418,14 @@ fn finished_verdict(
     Ok(Verdict::Close("finished and quiet"))
 }
 
-/// Whether a pane may close at `now`; `work` reads what a cook still runs.
+/// Whether a pane may close; `work` reads what a cook still runs and
+/// `clock` the time, read once Rex has been asked for the pane's state.
 pub fn judge(
     home: &Home,
     rex: &impl Rex,
     meta: &TaskMeta,
     work: WorkProbe<'_>,
-    now: SystemTime,
+    clock: &dyn Fn() -> SystemTime,
 ) -> Result<Verdict> {
     if !matches!(meta.role, Role::Inspector | Role::Cook) {
         return Ok(Verdict::Keep("not an inspection or a cook".into()));
@@ -437,7 +438,7 @@ pub fn judge(
         return Ok(Verdict::Keep(format!("it is {state}")));
     }
     if meta.role == Role::Cook {
-        return cook_verdict(home, rex, meta, work, now);
+        return cook_verdict(home, rex, meta, work, clock());
     }
     // An inspection shares its cook's worktree, so what runs there keeps its
     // pane too: it may be the inspection's own.
@@ -479,7 +480,7 @@ fn close_locked(
     };
     if fresh.extra_str("closed_at").is_some()
         || !matches!(
-            judge(home, rex, &fresh, &crate::procs::work_of, SystemTime::now())?,
+            judge(home, rex, &fresh, &crate::procs::work_of, &SystemTime::now)?,
             Verdict::Close(_)
         )
     {
@@ -508,7 +509,7 @@ pub fn run(confirm: bool) -> Result<()> {
         matches!(m.role, Role::Inspector | Role::Cook) && m.extra_str("closed_at").is_none()
     });
     for meta in live {
-        let verdict = judge(&home, &rex, meta, &crate::procs::work_of, SystemTime::now())?;
+        let verdict = judge(&home, &rex, meta, &crate::procs::work_of, &SystemTime::now)?;
         let Verdict::Close(why) = verdict else {
             if let Verdict::Keep(why) = verdict {
                 println!("keep   {}  ({why})", meta.id);
@@ -802,7 +803,7 @@ mod tests {
             .insert("delivered_at".into(), "2026-12-17T00:00:00Z".into());
         finished(&home, &m, "Verdict: sound\n");
         assert!(matches!(
-            judge(&home, &Gone, &m, no_work(), fixed_now()),
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
             Ok(Verdict::Close(_))
         ));
     }
@@ -825,10 +826,10 @@ mod tests {
                 command: "cargo test".into(),
             }])
         };
-        assert!(kept(judge(&home, &Gone, &m, child, fixed_now())).contains("pid 77"));
+        assert!(kept(judge(&home, &Gone, &m, child, &fixed_now)).contains("pid 77"));
         let unreadable: WorkProbe<'_> = &|_| anyhow::bail!("ps failed");
         assert!(
-            kept(judge(&home, &Gone, &m, unreadable, fixed_now())).contains("could not be read")
+            kept(judge(&home, &Gone, &m, unreadable, &fixed_now)).contains("could not be read")
         );
     }
 
@@ -839,7 +840,7 @@ mod tests {
         let m = meta("r-i1-inspect-1", Role::Inspector);
         finished(&home, &m, "Verdict: sound\n");
         assert!(matches!(
-            judge(&home, &Gone, &m, no_work(), fixed_now()),
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
             Ok(Verdict::Keep(_))
         ));
     }
@@ -852,7 +853,7 @@ mod tests {
         insp.extra.insert("requested_by".into(), "r-i1".into());
         finished(&home, &insp, "Verdict: revise\n");
         assert!(matches!(
-            judge(&home, &Gone, &insp, no_work(), fixed_now()),
+            judge(&home, &Gone, &insp, no_work(), &fixed_now),
             Ok(Verdict::Close(_))
         ));
     }
@@ -865,7 +866,7 @@ mod tests {
         insp.extra.insert("requested_by".into(), "r-i1".into());
         finished(&home, &insp, "  \n");
         assert!(matches!(
-            judge(&home, &Gone, &insp, no_work(), fixed_now()),
+            judge(&home, &Gone, &insp, no_work(), &fixed_now),
             Ok(Verdict::Keep(_))
         ));
     }
@@ -876,13 +877,13 @@ mod tests {
         let home = Home::new(tmp.path());
         let cook = meta("r-i1", Role::Cook);
         assert!(matches!(
-            judge(&home, &Gone, &cook, no_work(), fixed_now()),
+            judge(&home, &Gone, &cook, no_work(), &fixed_now),
             Ok(Verdict::Keep(_))
         ));
         let mut m = meta("r-i1-inspect-1", Role::Inspector);
         m.extra.insert("closed_at".into(), "x".into());
         assert!(matches!(
-            judge(&home, &Gone, &m, no_work(), fixed_now()),
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
             Ok(Verdict::Keep(_))
         ));
     }
@@ -977,7 +978,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, cook) = closable_cook(tmp.path());
         assert!(matches!(
-            judge(&home, &Gone, &cook, no_work(), fixed_now()),
+            judge(&home, &Gone, &cook, no_work(), &fixed_now),
             Ok(Verdict::Close("finished and quiet"))
         ));
     }
@@ -1003,13 +1004,13 @@ mod tests {
         assert!(checks.chars().count() > 4000);
         turn_said(&format!("{checks}\nShould I push the branch?"));
         assert_eq!(
-            kept(judge(&home, &Gone, &cook, no_work(), fixed_now())),
+            kept(judge(&home, &Gone, &cook, no_work(), &fixed_now)),
             "it asked in its terminal and has commits GitHub does not"
         );
         // A statement of the same length closes.
         turn_said(&checks);
         assert!(matches!(
-            judge(&home, &Gone, &cook, no_work(), fixed_now()),
+            judge(&home, &Gone, &cook, no_work(), &fixed_now),
             Ok(Verdict::Close("finished and quiet"))
         ));
     }
@@ -1023,6 +1024,17 @@ mod tests {
             &mut cook,
             "window:2".into(),
             kitchn_core::BlockId::new("block:2").unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        // reopened stamps the real clock; the judgment reads the fixed one,
+        // so the stamp, once checked, moves to seconds before it.
+        assert!(
+            cook.extra_str(kitchn_core::RESUMED_AT)
+                .is_some_and(|at| kitchn_core::unix_nanos_from_utc(&at).is_some()),
+            "reopen stamps a readable time"
+        );
+        cook.extra.insert(
+            kitchn_core::RESUMED_AT.into(),
+            crate::util::utc_from_unix(NOW_SECS - 5).into(),
         );
         home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
         let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
@@ -1195,12 +1207,16 @@ mod tests {
             why: "settled".into(),
         });
         home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
-        crate::activity::note(
+        kitchn_core::record_activity(
             &home,
-            &cook,
-            kitchn_core::ActivityKind::Event,
-            &format!("{}settled", crate::done::NOTE),
-        );
+            &cook.id,
+            &kitchn_core::Activity::new(
+                &at_millis(secs, 500),
+                kitchn_core::ActivityKind::Event,
+                &format!("{}settled", crate::done::NOTE),
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
         (home, cook)
     }
 

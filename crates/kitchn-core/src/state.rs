@@ -1401,24 +1401,26 @@ mod tests {
         let report = wt.join(COOK_REPORT);
         fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
         let order = 1_790_000_000;
+        let written = |secs: u64| {
+            fs::File::options()
+                .write(true)
+                .open(&report)
+                .and_then(|f| {
+                    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                })
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        };
         // Written an hour before the order: it answers the old work.
-        fs::File::options()
-            .write(true)
-            .open(&report)
-            .and_then(|f| {
-                f.set_modified(
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(order - 3_600),
-                )
-            })
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        written(order - 3_600);
         m.extra
             .insert(ORDER_AT.into(), crate::time::utc_from_unix(order).into());
         assert!(resumed(&m, &report, order));
-        assert!(resumed(&m, &report, order + RESUME_GRACE_SECS - 1));
-        assert!(!resumed(&m, &report, order + RESUME_GRACE_SECS));
-        // Written after the order: the new work is answered.
-        fs::write(&report, "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(!resumed(&m, &report, order));
+        // Ten minutes: the 599th second still counts, the 600th does not.
+        assert!(resumed(&m, &report, order + 599));
+        assert!(!resumed(&m, &report, order + 600));
+        // Written a second after the order: the new work is answered.
+        written(order + 1);
+        assert!(!resumed(&m, &report, order + 1));
     }
 
     #[test]

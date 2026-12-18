@@ -419,7 +419,8 @@ fn claude_dir() -> Option<PathBuf> {
 /// nothing, never ends, or leaves a child holding its output cannot hold the
 /// line past the limit; it runs in its own process group, and a timeout ends
 /// the whole group (every process of a pipeline, not only the shell).
-fn run_user_line(command: &str, payload: &[u8], limit: Duration) -> Vec<u8> {
+/// Once it exits, its output is read for at most `grace` more.
+fn run_user_line(command: &str, payload: &[u8], limit: Duration, grace: Duration) -> Vec<u8> {
     use std::os::unix::process::CommandExt as _;
     let Ok(mut child) = Command::new("/bin/sh")
         .args(["-c", command])
@@ -464,7 +465,7 @@ fn run_user_line(command: &str, payload: &[u8], limit: Duration) -> Vec<u8> {
         if ended.is_none() && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
             ended = Some(Instant::now());
         }
-        let until = ended.map_or(deadline, |e| (e + USER_LINE_GRACE).min(deadline));
+        let until = ended.map_or(deadline, |e| (e + grace).min(deadline));
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -518,7 +519,7 @@ pub fn run_status_line() {
     }
     let out = claude_dir()
         .and_then(|d| user_status_command(&d))
-        .map(|c| run_user_line(&c, &payload, USER_LINE_LIMIT))
+        .map(|c| run_user_line(&c, &payload, USER_LINE_LIMIT, USER_LINE_GRACE))
         .unwrap_or_default();
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(&out);
@@ -1002,6 +1003,9 @@ mod tests {
     /// A limit for a line that ends by itself: far past its run, so a
     /// loaded machine never cuts it.
     const ROOM: Duration = Duration::from_secs(10);
+    /// A grace for reading a line's output after it exits: seconds, so a
+    /// reader thread a loaded machine schedules late still gets it all.
+    const READ: Duration = Duration::from_secs(5);
 
     const UTC: Zone = Zone(|_| Some(0));
 
@@ -1180,7 +1184,7 @@ mod tests {
         // The user's line reads the payload, as a real one does.
         let claude = claude_with_line(dir.path(), "printf 'mine:'; head -c 13");
         let cmd = user_status_command(&claude).unwrap_or_default();
-        let out = run_user_line(&cmd, PAYLOAD.as_bytes(), ROOM);
+        let out = run_user_line(&cmd, PAYLOAD.as_bytes(), ROOM, READ);
         assert_eq!(String::from_utf8_lossy(&out), "mine:{\"session_id\"");
     }
 
@@ -1204,16 +1208,16 @@ mod tests {
 
     #[test]
     fn a_failing_or_hanging_user_line_prints_nothing_in_time() {
-        assert!(run_user_line("exit 3", b"{}", ROOM).is_empty());
+        assert!(run_user_line("exit 3", b"{}", ROOM, READ).is_empty());
         assert_eq!(
-            run_user_line("echo partial; exit 3", b"{}", ROOM),
+            run_user_line("echo partial; exit 3", b"{}", ROOM, READ),
             b"partial\n"
         );
         let began = Instant::now();
-        assert!(run_user_line("sleep 30", b"{}", LIMIT).is_empty());
+        assert!(run_user_line("sleep 30", b"{}", LIMIT, USER_LINE_GRACE).is_empty());
         // A command that never reads a payload larger than a pipe holds.
         let big = vec![b'x'; 4 * 1024 * 1024];
-        assert!(run_user_line("sleep 30", &big, LIMIT).is_empty());
+        assert!(run_user_line("sleep 30", &big, LIMIT, USER_LINE_GRACE).is_empty());
         // Far below one child's 30 s, with room for a loaded machine.
         assert!(
             began.elapsed() < Duration::from_secs(10),
@@ -1232,7 +1236,7 @@ mod tests {
             pid_file.display()
         );
         // Long enough for the pipeline to record its pid when loaded.
-        assert!(run_user_line(&cmd, b"{}", Duration::from_secs(3)).is_empty());
+        assert!(run_user_line(&cmd, b"{}", Duration::from_secs(5), USER_LINE_GRACE).is_empty());
         let pid = fs::read_to_string(&pid_file).unwrap_or_default();
         let pid = pid.trim();
         assert!(!pid.is_empty());
@@ -1252,16 +1256,22 @@ mod tests {
 
     #[test]
     fn the_users_line_is_cut_at_the_cap() {
-        let out = run_user_line("head -c 1000000 /dev/zero", b"{}", Duration::from_secs(5));
+        let out = run_user_line("head -c 1000000 /dev/zero", b"{}", ROOM, READ);
         assert_eq!(out.len(), USER_LINE_MAX);
-        assert_eq!(run_user_line("printf abc", b"{}", ROOM), b"abc");
+        assert_eq!(run_user_line("printf abc", b"{}", ROOM, READ), b"abc");
     }
 
     #[test]
     fn a_child_left_holding_the_output_does_not_hold_the_line() {
         let began = Instant::now();
-        // A limit past the child's 30 s, so only not waiting for it is quick.
-        let out = run_user_line("(sleep 30 &); echo mine", b"{}", Duration::from_mins(1));
+        // A limit past the child's 30 s, so only not waiting for it is
+        // quick; the grace, seconds, is all it waits for the held output.
+        let out = run_user_line(
+            "(sleep 30 &); echo mine",
+            b"{}",
+            Duration::from_mins(1),
+            Duration::from_secs(2),
+        );
         assert_eq!(out, b"mine\n");
         assert!(
             began.elapsed() < Duration::from_secs(10),

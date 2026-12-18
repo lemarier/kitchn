@@ -2036,6 +2036,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_branch_says_so_in_the_detail() {
+        let (_house, mut app) = demo_board(false);
+        // #33 is in review; its branch now cannot be read.
+        if let Some(r) = app
+            .snap
+            .as_mut()
+            .and_then(|s| s.tasks.iter_mut().find(|r| r.id == "acme-i33"))
+        {
+            r.waiting = Some(Waiting::Unreadable);
+        }
+        // In Needs you now, so the default list shows it.
+        focus_task(&mut app, "acme-i33");
+        let lines = screen(&app, 120, 36);
+        crate::util::freeze_clock(None);
+        assert!(
+            lines.iter().any(|l| l.contains("▌! #33   upgrade tokio")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("branch unreadable")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
     fn a_started_cook_names_its_task() {
         assert_eq!(
             cook_outcome(true, "en-i3\tblock:1\t/w\n", ""),

@@ -30,6 +30,9 @@ pub enum Stage {
     InReview,
     /// It failed.
     Failed,
+    /// Finished, and its record settles it: marked done, its pane closed
+    /// or released, whatever its last inspection said.
+    Done,
 }
 
 impl Stage {
@@ -47,6 +50,7 @@ impl Stage {
             Self::Ready => "ready for PR".into(),
             Self::InReview => pr.map_or_else(|| "in review".into(), |n| format!("PR #{n}")),
             Self::Failed => "failed".into(),
+            Self::Done => "done".into(),
         }
     }
 
@@ -58,7 +62,7 @@ impl Stage {
                 crate::palette::BUSY
             }
             Self::Question => crate::palette::ASK,
-            Self::Ready | Self::InReview => crate::palette::GOOD,
+            Self::Ready | Self::InReview | Self::Done => crate::palette::GOOD,
             Self::Failed => crate::palette::BAD,
         }
     }

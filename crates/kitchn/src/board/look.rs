@@ -113,6 +113,10 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         (TaskState::Starting, _, _) => it("◌", BUSY, "starting".into()),
         (TaskState::Working, _, _) => it("●", BUSY, r.stage.clone()),
         (TaskState::Done, _, _) if r.settled => it("✓", GOOD, "done".into()),
+        // Unknown is never settled: the owner looks at the branch.
+        (TaskState::Done, Some(Stage::Ready | Stage::InReview), Some(Waiting::Unreadable)) => {
+            it("!", BAD, "branch unreadable: look at its worktree".into())
+        }
         (TaskState::Done, Some(Stage::Ready), Some(Waiting::Push(n))) => it(
             "↑",
             GOOD,
@@ -122,6 +126,16 @@ pub(crate) fn place(r: &TaskRow) -> Place {
             it("↑", GOOD, "sound: open its PR".into())
         }
         (TaskState::Done, Some(Stage::Ready), None) => it("✓", GOOD, "sound".into()),
+        (
+            TaskState::Done,
+            Some(Stage::Cooking | Stage::Fixing | Stage::Question | Stage::Failed | Stage::Done)
+            | None,
+            Some(Waiting::Unreadable),
+        ) => it(
+            "!",
+            BAD,
+            "done; branch unreadable: look at its worktree".into(),
+        ),
         // Commits made after its pull request opened wait on a push.
         (TaskState::Done, Some(Stage::InReview), Some(Waiting::Push(n))) => it(
             "↑",
@@ -140,8 +154,9 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         (TaskState::Done, Some(Stage::Revise), _) => it("●", BUSY, "revise: fix round next".into()),
         (
             TaskState::Done,
-            Some(Stage::Cooking | Stage::Fixing | Stage::Question | Stage::Failed) | None,
-            _,
+            Some(Stage::Cooking | Stage::Fixing | Stage::Question | Stage::Failed | Stage::Done)
+            | None,
+            Some(Waiting::Push(_) | Waiting::Pr) | None,
         ) => it("✓", GOOD, "done".into()),
     }
 }
@@ -243,19 +258,22 @@ pub(crate) fn spread(
 
 /// The pipeline of a cook: done steps solid, the current one named.
 pub(crate) fn pipeline(step: Stage, label: &str) -> Line<'static> {
-    const STEPS: [(&str, &[Stage]); 5] = [
+    // A settled cook's five steps are behind it: only it shows `done`.
+    const STEPS: [(&str, &[Stage]); 6] = [
         ("cook", &[Stage::Cooking, Stage::Question, Stage::Failed]),
         ("inspect", &[Stage::ToInspect, Stage::Inspecting]),
         ("fix", &[Stage::Revise, Stage::Fixing]),
         ("ready", &[Stage::Ready]),
         ("PR", &[Stage::InReview]),
+        ("done", &[Stage::Done]),
     ];
     let at = STEPS
         .iter()
         .position(|(_, s)| s.contains(&step))
         .unwrap_or(0);
+    let shown = if step == Stage::Done { 6 } else { 5 };
     let mut spans = Vec::new();
-    for (i, (name, _)) in STEPS.iter().enumerate() {
+    for (i, (name, _)) in STEPS.iter().enumerate().take(shown) {
         if i > 0 {
             let line = if i <= at { " ━━ " } else { " ── " };
             spans.push(Span::styled(line, quiet()));
@@ -412,6 +430,43 @@ mod tests {
             waiting,
             settled: false,
         }
+    }
+
+    #[test]
+    fn a_settled_cooks_pipeline_ends_at_done() {
+        let text = |l: Line<'_>| {
+            l.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(
+            text(pipeline(Stage::Done, "done")),
+            "✓ cook ━━ ✓ inspect ━━ ✓ fix ━━ ✓ ready ━━ ✓ PR ━━ ◉ done"
+        );
+        assert_eq!(
+            text(pipeline(Stage::Revise, "revise")),
+            "✓ cook ━━ ✓ inspect ━━ ◉ revise ── ○ ready ── ○ PR"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_branch_shows_where_the_owner_looks() {
+        let mut lost = row(
+            TaskState::Done,
+            Some(Stage::InReview),
+            Some(Waiting::Unreadable),
+        );
+        lost.stage = "PR #7".into();
+        let at = place(&lost);
+        assert_eq!(
+            (at.lane, at.glyph, at.why.as_str()),
+            (
+                Lane::NeedsYou,
+                "!",
+                "branch unreadable: look at its worktree"
+            )
+        );
     }
 
     #[test]

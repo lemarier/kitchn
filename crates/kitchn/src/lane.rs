@@ -30,6 +30,9 @@ pub enum Waiting {
     Push(usize),
     /// Pushed or never pushed, with no pull request.
     Pr,
+    /// Git could not read its branch or its base: what waits is unknown,
+    /// so it is never taken for nothing.
+    Unreadable,
 }
 
 /// Whether the record itself settles a finished task: marked done
@@ -59,20 +62,16 @@ pub fn lane(
         TaskState::Blocked(_) | TaskState::Working | TaskState::Starting => Lane::Working,
         TaskState::Done if settled => Lane::Settled,
         TaskState::Done => match (step, waiting) {
-            (Some(Stage::Ready), Some(Waiting::Push(_) | Waiting::Pr))
-            | (Some(Stage::InReview), Some(Waiting::Push(_))) => Lane::NeedsYou,
             (Some(Stage::ToInspect | Stage::Inspecting | Stage::Revise), _) => Lane::Working,
-            (
-                Some(
-                    Stage::Ready
-                    | Stage::InReview
-                    | Stage::Cooking
-                    | Stage::Fixing
-                    | Stage::Question
-                    | Stage::Failed,
-                )
-                | None,
-                _,
+            (Some(Stage::Ready), Some(Waiting::Push(_) | Waiting::Pr))
+            | (Some(Stage::InReview), Some(Waiting::Push(_)))
+            | (_, Some(Waiting::Unreadable)) => Lane::NeedsYou,
+            (Some(Stage::Done), _)
+            | (Some(Stage::InReview), Some(Waiting::Pr) | None)
+            | (Some(Stage::Ready), None)
+            | (
+                Some(Stage::Cooking | Stage::Fixing | Stage::Question | Stage::Failed) | None,
+                Some(Waiting::Push(_) | Waiting::Pr) | None,
             ) => Lane::Settled,
         },
     }
@@ -103,10 +102,27 @@ pub fn cook_facts(
         .and_then(|r| r.parse().ok())
         .unwrap_or(0);
     CookFacts {
-        step: crate::board_detail::stage(state, &inspection, round, cook.pr),
+        step: step_of(record_settles(cook), state, &inspection, round, cook.pr),
         waiting: waiting_of(cook, state),
         inspection,
     }
+}
+
+/// A cook's stage: [`Stage::Done`] once finished and settled by its
+/// record, else what its state, last inspection, fix round and pull
+/// request say ([`crate::board_detail::stage`]).
+#[must_use]
+pub fn step_of(
+    settled: bool,
+    state: &TaskState,
+    inspection: &str,
+    fix_round: u32,
+    pr: Option<u64>,
+) -> Stage {
+    if settled && *state == TaskState::Done {
+        return Stage::Done;
+    }
+    crate::board_detail::stage(state, inspection, fix_round, pr)
 }
 
 /// The lane of `meta` in `state`, reading a cook's inspections and branch
@@ -127,15 +143,23 @@ pub fn of_task(
 }
 
 /// What waits on a finished cook the record does not settle: read from git
-/// locally.
+/// locally. A cook with no worktree or branch has nothing to read; one whose
+/// branch git cannot read is [`Waiting::Unreadable`], unless its repository
+/// only lacks a remote to count against.
 fn waiting_of(m: &TaskMeta, state: &TaskState) -> Option<Waiting> {
     if m.role != Role::Cook || *state != TaskState::Done || record_settles(m) {
         return None;
     }
-    match crate::push::preview(m, String::new()).map(|p| p.commits.len()) {
-        Some(n) if n > 0 => Some(Waiting::Push(n)),
-        _ if m.pr.is_none() => Some(Waiting::Pr),
-        _ => None,
+    let nothing_to_read = m.worktree.is_none() || m.branch.is_none();
+    let unpushed = match crate::push::preview(m, String::new()) {
+        Some(p) => p.commits.len(),
+        None if nothing_to_read || crate::push::remote_absent(m) => 0,
+        None => return Some(Waiting::Unreadable),
+    };
+    match unpushed {
+        0 if m.pr.is_none() => Some(Waiting::Pr),
+        0 => None,
+        n => Some(Waiting::Push(n)),
     }
 }
 
@@ -144,13 +168,26 @@ fn plain(text: &str) -> String {
     text.replace(['*', '`'], "")
 }
 
-/// A cook's inspections among `open`: the latest verdict and how many.
-fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &impl Rex) -> String {
+/// A cook's inspections among `open`: the latest by its round number
+/// (`<cook>-inspect-<n>`; folder order puts 10 before 9), and how many.
+fn latest_inspection<'a>(open: &'a [TaskMeta], cook: &TaskMeta) -> (Option<&'a TaskMeta>, usize) {
+    let prefix = format!("{}-inspect-", cook.id);
     let mine: Vec<&TaskMeta> = open
         .iter()
         .filter(|m| m.role == Role::Inspector && m.subject.as_ref() == Some(&cook.id))
         .collect();
-    let Some(last) = mine.last() else {
+    let round = |m: &TaskMeta| {
+        m.id.as_str()
+            .strip_prefix(&prefix)
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    (mine.iter().copied().max_by_key(|m| round(m)), mine.len())
+}
+
+/// A cook's inspections among `open`: the latest verdict and how many.
+fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &impl Rex) -> String {
+    let (Some(last), count) = latest_inspection(open, cook) else {
         return String::new();
     };
     let verdict = match state_of(home, last, rex) {
@@ -160,8 +197,8 @@ fn inspections(home: &Home, open: &[TaskMeta], cook: &TaskMeta, rex: &impl Rex) 
         Ok(s) => s.to_string(),
         Err(_) => "?".into(),
     };
-    if mine.len() > 1 {
-        format!("{verdict} ({})", mine.len())
+    if count > 1 {
+        format!("{verdict} ({count})")
     } else {
         verdict
     }
@@ -221,6 +258,70 @@ mod tests {
             done_lane(true, Stage::Ready, Some(Waiting::Push(3))),
             Lane::Settled
         );
+    }
+
+    #[test]
+    fn an_unreadable_branch_is_never_settled() {
+        for step in [Stage::Ready, Stage::InReview, Stage::Cooking] {
+            assert_eq!(
+                done_lane(false, step, Some(Waiting::Unreadable)),
+                Lane::NeedsYou,
+                "{step:?}"
+            );
+        }
+        assert_eq!(
+            lane(&TaskState::Done, false, None, Some(Waiting::Unreadable)),
+            Lane::NeedsYou
+        );
+        // Still inspected or fixed first; a settled record still wins.
+        assert_eq!(
+            done_lane(false, Stage::Revise, Some(Waiting::Unreadable)),
+            Lane::Working
+        );
+        assert_eq!(
+            done_lane(true, Stage::InReview, Some(Waiting::Unreadable)),
+            Lane::Settled
+        );
+    }
+
+    #[test]
+    fn a_settled_finished_cook_is_at_its_done_step() {
+        let done = TaskState::Done;
+        assert_eq!(step_of(true, &done, "revise (2)", 1, None), Stage::Done);
+        assert_eq!(step_of(false, &done, "revise (2)", 1, None), Stage::Revise);
+        // A marked cook told something new works again.
+        assert_eq!(
+            step_of(true, &TaskState::Working, "revise", 1, None),
+            Stage::Fixing
+        );
+        assert_eq!(done_lane(true, Stage::Done, None), Lane::Settled);
+    }
+
+    fn inspector(id: &str, of: &str) -> TaskMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "role": "inspector", "subject": of, "repo": "acme/shop",
+            "root": "/r", "agent": "codex",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn the_latest_inspection_is_the_highest_round_not_the_last_folder() {
+        let cook = inspector("acme-i1", "acme-i0");
+        let latest = |open: &[TaskMeta]| {
+            let (m, n) = latest_inspection(open, &cook);
+            (m.map(|m| m.id.to_string()), n)
+        };
+        // Folder order: `inspect-10/` sorts before `inspect-9/`.
+        let open = [
+            inspector("acme-i1-inspect-10", "acme-i1"),
+            inspector("acme-i1-inspect-9", "acme-i1"),
+            inspector("acme-i2-inspect-11", "acme-i2"),
+        ];
+        assert_eq!(latest(&open), (Some("acme-i1-inspect-10".into()), 2));
+        assert_eq!(latest(&open[1..]), (Some("acme-i1-inspect-9".into()), 1));
+        assert_eq!(latest(&[]), (None, 0));
+        assert_eq!(latest(&open[2..]), (None, 0));
     }
 
     #[test]
@@ -324,7 +425,7 @@ mod tests {
             &cook("acme-failed", "block:gone-5", serde_json::json!({})),
             None,
         );
-        // Released by dishwash.
+        // Released by dishwash: on purpose out of the board and status.
         save(
             home,
             &cook(
@@ -357,6 +458,20 @@ mod tests {
             report,
         );
         finished("acme-sound-inspect-1", "Verdict: sound\n");
+        // Sound with a pull request, its worktree no git repository: what
+        // waits is unknown, so it is not settled.
+        let lost = home.root().join("lost-worktree");
+        std::fs::create_dir_all(&lost).unwrap_or_else(|e| unreachable!("{e}"));
+        save(
+            home,
+            &cook(
+                "acme-lost",
+                "block:live-10",
+                serde_json::json!({"worktree": lost, "branch": "dana/lost", "pr": 7}),
+            ),
+            report,
+        );
+        finished("acme-lost-inspect-1", "Verdict: sound\n");
     }
 
     #[test]
@@ -381,6 +496,7 @@ mod tests {
             ("acme-closed", Lane::Settled),
             ("acme-failed", Lane::NeedsYou),
             ("acme-fresh", Lane::Working),
+            ("acme-lost", Lane::NeedsYou),
             ("acme-marked", Lane::Settled),
             ("acme-merged", Lane::Settled),
             ("acme-sound", Lane::NeedsYou),
@@ -394,12 +510,13 @@ mod tests {
                 ("acme-closed-inspect-1", Lane::Settled),
                 ("acme-marked-inspect-1", Lane::Working),
                 ("acme-merged-inspect-1", Lane::Settled),
+                ("acme-lost-inspect-1", Lane::Settled),
                 ("acme-sound-inspect-1", Lane::Settled),
             ]
             .map(|(id, lane)| (id.to_owned(), lane)),
         );
         assert_eq!(sorted(status), sorted(inspections));
-        // The Tasks count is the open ones: failed, fresh and sound.
-        assert_eq!(open, 3);
+        // The Tasks count is the open ones: failed, fresh, sound and lost.
+        assert_eq!(open, 4);
     }
 }

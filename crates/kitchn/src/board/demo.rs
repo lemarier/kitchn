@@ -129,8 +129,15 @@ impl Spec {
     fn row(&self) -> Option<TaskRow> {
         let m = self.meta()?;
         let cook = self.role == Role::Cook;
+        let settled = crate::lane::record_settles(&m);
         let step = cook.then(|| {
-            crate::board_detail::stage(&self.state, self.inspection, self.fix_round, self.pr)
+            crate::lane::step_of(
+                settled,
+                &self.state,
+                self.inspection,
+                self.fix_round,
+                self.pr,
+            )
         });
         let (stage, stage_color) = match step {
             Some(st) => (st.label(self.fix_round, self.pr), st.color()),
@@ -169,7 +176,7 @@ impl Spec {
             branch: self.branch.map(str::to_owned),
             pr: m.pr,
             waiting: self.waiting,
-            settled: crate::lane::record_settles(&m),
+            settled,
         })
     }
 }

@@ -749,6 +749,12 @@ fn branch_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'st
             Vec::new(),
             room,
         )),
+        Some(Waiting::Unreadable) => lines.push(row(
+            "",
+            vec![Span::from("branch unreadable").fg(BAD)],
+            Vec::new(),
+            room,
+        )),
         None => {}
     }
     let commits = read.map(|d| d.commits.as_slice()).unwrap_or_default();

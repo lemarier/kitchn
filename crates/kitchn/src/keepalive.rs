@@ -1,0 +1,666 @@
+//! Keeping each project's sous-chef open: `kitchn souschef ensure --all`
+//! finds the sous-chefs that are on and have lost their pane (or their
+//! board), and reopens each in its own `kitchn souschef ensure --cause`
+//! process, which holds the project's lock, checks again and acts. The
+//! watcher runs it every minute and when Rex reports a closed pane.
+//!
+//! Past [`crate::sous`]'s start cap it stops and asks the owner once, as a
+//! question under `<project>-sous`: answering "reopen it" forces one start,
+//! "leave it closed" turns the sous-chef off.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use kitchn_core::{
+    Activity, ActivityKind, AskAction, Asking, BlockId, Home, RexCli, TaskId, record_activity,
+};
+
+use crate::sous::{Ensured, Sous, SousMeta};
+use crate::util::now_utc;
+
+/// What found a sous-chef closed, for an automatic reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Cause {
+    /// News for it arrived (`kitchn souschef tell`) and its pane was gone.
+    PaneGone,
+    /// Rex reported one of its panes closed.
+    RexEvent,
+    /// The per-minute sweep found it closed.
+    Sweep,
+}
+
+/// Who asked for a start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// The owner, or a kitchn command run for them (`souschef`, `boot`, `on`).
+    Owner,
+    /// Keep-alive, for this cause: past the cap it raises the notice instead
+    /// of failing.
+    Auto(Cause),
+    /// The owner answered the notice "reopen it": one start past the cap.
+    Answer,
+}
+
+impl fmt::Display for Trigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Owner => "the owner",
+            Self::Auto(Cause::PaneGone) => "news for it while its pane was gone",
+            Self::Auto(Cause::RexEvent) => "Rex reporting its pane closed",
+            Self::Auto(Cause::Sweep) => "the keep-alive sweep",
+            Self::Answer => "the owner's answer to the keeps-closing notice",
+        })
+    }
+}
+
+impl Trigger {
+    /// How long it waits for another kitchn working on the same sous-chef:
+    /// keep-alive gives way at once (the next sweep looks again); a person,
+    /// or news that must be delivered, waits a little.
+    fn patience(self) -> Duration {
+        match self {
+            Self::Auto(Cause::RexEvent | Cause::Sweep) => Duration::ZERO,
+            Self::Owner | Self::Answer | Self::Auto(Cause::PaneGone) => Duration::from_secs(60),
+        }
+    }
+}
+
+/// One project's hold on its sous-chef (`sous/<name>/keep.lock`): an
+/// exclusive lock the operating system frees when the holder ends, so two
+/// kitchns never open the same sous-chef or board twice.
+#[must_use = "the lock is released when this is dropped"]
+pub struct SousLock {
+    _file: fs::File,
+}
+
+impl SousLock {
+    /// Takes the lock in `dir`, trying for up to `patience`; `None` when
+    /// another holder keeps it that long.
+    pub fn take(dir: &Path, patience: Duration) -> Result<Option<Self>> {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = dir.join("keep.lock");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let until = Instant::now() + patience;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(anyhow!("locking {}: {e}", path.display()));
+                }
+            }
+        }
+        file.set_len(0)
+            .and_then(|()| writeln!(file, "{}", std::process::id()))
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(Some(Self { _file: file }))
+    }
+
+    /// [`Self::take`] with the trigger's patience: keep-alive gets `None`
+    /// when another holds it; anyone who waited gets an error.
+    pub fn for_trigger(dir: &Path, trigger: Trigger) -> Result<Option<Self>> {
+        let patience = trigger.patience();
+        match Self::take(dir, patience)? {
+            Some(lock) => Ok(Some(lock)),
+            None if patience.is_zero() => Ok(None),
+            None => bail!(
+                "another kitchn is starting this sous-chef ({}); try again in a minute",
+                dir.display()
+            ),
+        }
+    }
+}
+
+/// What keep-alive does for one sous-chef.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Turned off: left closed.
+    Off,
+    /// Its pane and its board are there: nothing.
+    Open,
+    /// Its pane is there, its board is not: re-add the board.
+    Board,
+    /// Its pane is gone: reopen it.
+    Reopen,
+    /// Its pane is gone, but it started too often: ask the owner once.
+    Notice,
+    /// Gone and capped, and the owner was already asked: nothing.
+    Asked,
+}
+
+impl Keep {
+    /// Whether a `souschef ensure --cause` run has something to do.
+    pub fn acts(self) -> bool {
+        match self {
+            Self::Board | Self::Reopen | Self::Notice => true,
+            Self::Off | Self::Open | Self::Asked => false,
+        }
+    }
+}
+
+/// Which of a sous-chef's panes Rex still has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panes {
+    /// The agent and its board.
+    Both,
+    /// The agent, without its board.
+    AgentOnly,
+    /// Not the agent (its board alone does not count).
+    Gone,
+}
+
+/// Where its starts stand against the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cap {
+    /// Fewer than the cap in the window.
+    Under,
+    /// At the cap; `asked`: a notice is open.
+    Reached { asked: bool },
+}
+
+/// What to do for a sous-chef that is on (`on`), given its panes and cap.
+pub fn decide(on: bool, panes: Panes, cap: Cap) -> Keep {
+    if !on {
+        return Keep::Off;
+    }
+    match (panes, cap) {
+        (Panes::Both, _) => Keep::Open,
+        (Panes::AgentOnly, _) => Keep::Board,
+        (Panes::Gone, Cap::Under) => Keep::Reopen,
+        (Panes::Gone, Cap::Reached { asked: false }) => Keep::Notice,
+        (Panes::Gone, Cap::Reached { asked: true }) => Keep::Asked,
+    }
+}
+
+/// Whether `block` is there; a record without one counts as gone. Only a
+/// confirmed absence is gone: a Rex failure is an error, never a reopen.
+pub fn present(rex: &RexCli, block: Option<&BlockId>) -> Result<bool> {
+    match block {
+        Some(b) => Ok(rex.pane_confirmed(b)?),
+        None => Ok(false),
+    }
+}
+
+/// The task id the sous-chef's questions and activity live under.
+pub fn task_id(name: &str) -> Result<TaskId> {
+    Ok(TaskId::new(&format!("{name}-sous"))?)
+}
+
+/// The decision for one recorded sous-chef, asking Rex only when it is on.
+pub fn look(home: &Home, rex: &RexCli, sous: &Sous<'_>, meta: &SousMeta, now: u64) -> Result<Keep> {
+    if sous.is_off() {
+        return Ok(Keep::Off);
+    }
+    let panes = if !present(rex, meta.block.as_ref())? {
+        Panes::Gone
+    } else if present(rex, meta.board_block.as_ref())? {
+        Panes::Both
+    } else {
+        Panes::AgentOnly
+    };
+    let cap = if sous.capped(now) {
+        Cap::Reached {
+            asked: open_notice(home, sous.name()).is_some(),
+        }
+    } else {
+        Cap::Under
+    };
+    Ok(decide(true, panes, cap))
+}
+
+/// The recorded sous-chefs, by name, sorted.
+fn recorded(home: &Home) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(home.root().join("sous"))
+        .map(|dirs| {
+            dirs.filter_map(std::result::Result::ok)
+                .filter(|d| d.path().join("meta.json").is_file())
+                .filter_map(|d| d.file_name().to_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Each recorded sous-chef keep-alive has to act on, with its checkout:
+/// all of them, or with `closed` only the one that pane belonged to.
+/// Errors are per sous-chef and do not stop the others.
+pub fn scan(
+    home: &Home,
+    rex: &RexCli,
+    closed: Option<&BlockId>,
+    now: u64,
+) -> Vec<(String, Result<(PathBuf, Keep)>)> {
+    recorded(home)
+        .into_iter()
+        .filter_map(|name| {
+            let sous = Sous::new(home, &name);
+            let meta = sous.meta()?;
+            if let Some(b) = closed
+                && meta.block.as_ref() != Some(b)
+                && meta.board_block.as_ref() != Some(b)
+            {
+                return None;
+            }
+            let keep = look(home, rex, &sous, &meta, now).map(|k| (meta.root.clone(), k));
+            Some((name, keep))
+        })
+        .collect()
+}
+
+/// `kitchn souschef ensure --all [--closed BLOCK]`: reopens every sous-chef
+/// that is on and closed, and re-adds missing boards, each in its own
+/// `kitchn souschef ensure --cause` process. Touches no pane when all are open.
+pub fn ensure_all(closed: Option<&str>) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let closed = closed.map(BlockId::new).transpose()?;
+    let cause = if closed.is_some() {
+        Cause::RexEvent
+    } else {
+        Cause::Sweep
+    };
+    let cause_arg = match cause {
+        Cause::PaneGone => "pane-gone",
+        Cause::RexEvent => "rex-event",
+        Cause::Sweep => "sweep",
+    };
+    let mut failed = Vec::new();
+    for (name, keep) in scan(&home, &rex, closed.as_ref(), crate::sous::unix_now()) {
+        let root = match keep {
+            Ok((root, k)) if k.acts() => root,
+            Ok(_) => continue,
+            Err(e) => {
+                failed.push(format!("{name}: {e:#}"));
+                continue;
+            }
+        };
+        // Its own process: one project's account and lock each.
+        let run = std::process::Command::new(crate::launch::kitchn_exe())
+            .args(["souschef", "ensure", "--cause", cause_arg, "-C"])
+            .arg(&root)
+            .status();
+        match run {
+            Ok(s) if s.success() => {}
+            Ok(s) => failed.push(format!("{name}: kitchn souschef ensure exited {s}")),
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        bail!("keep-alive: {}", failed.join("; "))
+    }
+}
+
+/// Records `text` in the sous-chef's activity feed. Never fails the caller:
+/// the feed is a record, not a step.
+pub fn note(home: &Home, name: &str, kind: ActivityKind, text: &str) {
+    let done = task_id(name).and_then(|id| {
+        fs::create_dir_all(home.task_dir(&id))?;
+        Ok(record_activity(
+            home,
+            &id,
+            &Activity::new(&now_utc(), kind, text),
+        )?)
+    });
+    if let Err(e) = done {
+        eprintln!("kitchn: activity of the {name} sous-chef: {e:#}");
+    }
+}
+
+const REOPEN: &str = "reopen it";
+const LEAVE: &str = "leave it closed";
+
+fn notice_file(home: &Home, name: &str) -> PathBuf {
+    Sous::new(home, name).dir().join("notice")
+}
+
+/// The keeps-closing notice still waiting for the owner, by its number.
+pub fn open_notice(home: &Home, name: &str) -> Option<u32> {
+    let n: u32 = fs::read_to_string(notice_file(home, name))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let id = task_id(name).ok()?;
+    kitchn_core::questions(home, &id)
+        .iter()
+        .any(|q| q.n == n && q.is_open())
+        .then_some(n)
+}
+
+/// Asks the owner, once while it stays open, what to do with a sous-chef
+/// that keeps closing. `None` when one is already open.
+pub fn raise_notice(home: &Home, name: &str) -> Result<Option<u32>> {
+    if open_notice(home, name).is_some() {
+        return Ok(None);
+    }
+    let text = format!(
+        "sous-chef for {name} keeps closing; reopen with kitchn souschef ensure --force \
+         (it started {} times in 10 minutes, so kitchn stopped reopening it)",
+        crate::sous::MAX_STARTS
+    );
+    let options = [REOPEN.to_owned(), LEAVE.to_owned()];
+    let q = kitchn_core::record_question(
+        home,
+        &task_id(name)?,
+        Asking {
+            text: &text,
+            options: &options,
+            recommended: Some(1),
+            action: Some(AskAction::Restart),
+            about: None,
+        },
+        &now_utc(),
+    )?;
+    fs::write(notice_file(home, name), q.n.to_string()).context("recording the notice")?;
+    note(
+        home,
+        name,
+        ActivityKind::Guard,
+        &format!(
+            "keeps closing: not reopened past the cap; asked the owner (Q{})",
+            q.n
+        ),
+    );
+    Ok(Some(q.n))
+}
+
+/// The owner's choice on the notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// One forced start.
+    Reopen,
+    /// Turn it off.
+    Leave,
+}
+
+impl std::str::FromStr for Choice {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_lowercase().as_str() {
+            REOPEN => Ok(Self::Reopen),
+            LEAVE => Ok(Self::Leave),
+            other => bail!("answer \"{REOPEN}\" or \"{LEAVE}\", not \"{other}\""),
+        }
+    }
+}
+
+/// Acts on the owner's answer to notice `n` of the sous-chef in `root`,
+/// then records the answer.
+pub fn answer_notice(
+    home: &Home,
+    name: &str,
+    root: &Path,
+    n: u32,
+    text: &str,
+    by: &str,
+) -> Result<()> {
+    match text.parse::<Choice>()? {
+        Choice::Reopen => {
+            crate::sous::ensure_by(root, None, true, Trigger::Answer)?;
+        }
+        Choice::Leave => crate::sous::switch(root, false)?,
+    }
+    kitchn_core::answer_open_questions(home, &task_id(name)?, Some(n), text, by, &now_utc())?;
+    println!("answered the sous-chef Q{n}");
+    Ok(())
+}
+
+/// What a start did, for the activity feed.
+pub fn started_note(trigger: Trigger, ensured: Ensured) -> Option<String> {
+    let how = match ensured {
+        Ensured::Resumed => "reopened, resuming its session",
+        Ensured::Fresh => "started fresh with its brief",
+        Ensured::FreshNoSession => "started fresh with its brief: its session could not be resumed",
+        Ensured::BoardAdded => "its board was re-added",
+        Ensured::Off | Ensured::Open | Ensured::Busy | Ensured::Capped => return None,
+    };
+    Some(format!("{how} (by {trigger})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAPS: [Cap; 3] = [
+        Cap::Under,
+        Cap::Reached { asked: false },
+        Cap::Reached { asked: true },
+    ];
+
+    #[test]
+    fn off_stays_closed_whatever_else_holds() {
+        for panes in [Panes::Both, Panes::AgentOnly, Panes::Gone] {
+            for cap in CAPS {
+                assert_eq!(decide(false, panes, cap), Keep::Off);
+            }
+        }
+        assert!(!Keep::Off.acts());
+    }
+
+    #[test]
+    fn an_open_sous_chef_and_board_need_nothing() {
+        for cap in CAPS {
+            assert_eq!(decide(true, Panes::Both, cap), Keep::Open);
+        }
+        assert!(!Keep::Open.acts());
+    }
+
+    #[test]
+    fn a_missing_board_is_re_added_even_at_the_cap() {
+        for cap in CAPS {
+            assert_eq!(decide(true, Panes::AgentOnly, cap), Keep::Board);
+        }
+        assert!(Keep::Board.acts());
+    }
+
+    #[test]
+    fn a_gone_pane_reopens_until_the_cap_then_asks_once() {
+        assert_eq!(decide(true, Panes::Gone, Cap::Under), Keep::Reopen);
+        assert_eq!(
+            decide(true, Panes::Gone, Cap::Reached { asked: false }),
+            Keep::Notice
+        );
+        assert_eq!(
+            decide(true, Panes::Gone, Cap::Reached { asked: true }),
+            Keep::Asked
+        );
+        assert!(Keep::Reopen.acts() && Keep::Notice.acts() && !Keep::Asked.acts());
+    }
+
+    /// A home with the sous-chef `eu` recorded at panes `block:1` (agent)
+    /// and `block:2` (board).
+    fn recorded_home(tmp: &Path) -> Home {
+        let home = Home::new(tmp.join("home"));
+        let sous = Sous::new(&home, "eu");
+        sous.save(&SousMeta {
+            name: "eu".into(),
+            root: "/r/eu".into(),
+            block: BlockId::new("block:1").ok(),
+            board_block: BlockId::new("block:2").ok(),
+            ..SousMeta::default()
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home
+    }
+
+    fn opening_calls(calls: &str) -> Vec<&str> {
+        calls
+            .lines()
+            .filter(|l| !l.starts_with("block inspect"))
+            .collect()
+    }
+
+    #[test]
+    fn all_open_asks_rex_only_whether_panes_exist() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 0 ;;");
+        let found = scan(&home, &rex, None, 10_000);
+        assert!(matches!(found.as_slice(), [(n, Ok((_, Keep::Open)))] if n == "eu"));
+        let calls = crate::test_rex::calls(tmp.path());
+        assert_eq!(calls.lines().count(), 2, "agent and board: {calls}");
+        assert!(opening_calls(&calls).is_empty(), "{calls}");
+    }
+
+    #[test]
+    fn a_gone_pane_is_reopened_and_a_gone_board_re_added() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let gone = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
+        let found = scan(&home, &gone, None, 10_000);
+        assert!(
+            matches!(found.as_slice(), [(_, Ok((r, Keep::Reopen)))] if r == Path::new("/r/eu"))
+        );
+        let board_gone =
+            crate::test_rex::script(tmp.path(), "  *block:1) exit 0 ;;\n  *block:2) exit 3 ;;");
+        let found = scan(&home, &board_gone, None, 10_000);
+        assert!(matches!(found.as_slice(), [(_, Ok((_, Keep::Board)))]));
+    }
+
+    #[test]
+    fn a_rex_failure_is_an_error_not_a_reopen() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let down = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
+        let found = scan(&home, &down, None, 10_000);
+        assert!(matches!(found.as_slice(), [(_, Err(_))]));
+    }
+
+    #[test]
+    fn an_off_sous_chef_is_not_even_looked_at() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        fs::write(Sous::new(&home, "eu").dir().join("off"), "")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 3 ;;");
+        for _ in 0..3 {
+            let found = scan(&home, &rex, None, 10_000);
+            assert!(matches!(found.as_slice(), [(_, Ok((_, Keep::Off)))]));
+        }
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+    }
+
+    #[test]
+    fn a_closed_pane_that_is_no_sous_chefs_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 3 ;;");
+        let other = BlockId::new("block:9").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(scan(&home, &rex, Some(&other), 10_000).is_empty());
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+        let board = BlockId::new("block:2").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            scan(&home, &rex, Some(&board), 10_000).as_slice(),
+            [(_, Ok((_, Keep::Reopen)))]
+        ));
+    }
+
+    #[test]
+    fn the_cap_turns_a_reopen_into_one_notice() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let sous = Sous::new(&home, "eu");
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 3 ;;");
+        for t in [1_000, 1_100, 1_200] {
+            sous.note_start(t, false)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let keep = |now| scan(&home, &rex, None, now).pop().and_then(|(_, k)| k.ok());
+        assert_eq!(keep(1_300).map(|(_, k)| k), Some(Keep::Notice));
+        let first = raise_notice(&home, "eu").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(first.is_some());
+        assert_eq!(keep(1_300).map(|(_, k)| k), Some(Keep::Asked));
+        assert_eq!(
+            raise_notice(&home, "eu").unwrap_or_else(|e| unreachable!("{e}")),
+            None,
+            "one open notice per project"
+        );
+        let id = task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
+        let qs = kitchn_core::questions(&home, &id);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(
+            qs.first().map(|q| q.options.clone()),
+            Some(vec![REOPEN.to_owned(), LEAVE.to_owned()])
+        );
+        assert!(qs.first().is_some_and(|q| q.text.starts_with(
+            "sous-chef for eu keeps closing; reopen with kitchn souschef ensure --force"
+        )));
+        assert_eq!(
+            keep(1_200 + crate::sous::START_WINDOW).map(|(_, k)| k),
+            Some(Keep::Reopen),
+            "the window passed"
+        );
+    }
+
+    #[test]
+    fn an_answered_notice_lets_the_next_one_be_raised() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        let n = raise_notice(&home, "eu")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!("raised"));
+        let id = task_id("eu").unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::answer_open_questions(&home, &id, Some(n), LEAVE, "owner", "t")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(open_notice(&home, "eu"), None);
+        let again = raise_notice(&home, "eu").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(again, Some(n + 1));
+    }
+
+    #[test]
+    fn the_notice_takes_only_its_two_answers() {
+        assert_eq!(" Reopen it ".parse::<Choice>().ok(), Some(Choice::Reopen));
+        assert_eq!(
+            "leave it closed".parse::<Choice>().ok(),
+            Some(Choice::Leave)
+        );
+        assert!("maybe".parse::<Choice>().is_err());
+        assert!("".parse::<Choice>().is_err());
+    }
+
+    #[test]
+    fn a_held_lock_turns_keep_alive_away_and_frees_on_drop() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let held =
+            SousLock::take(tmp.path(), Duration::ZERO).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(held.is_some());
+        let second = SousLock::for_trigger(tmp.path(), Trigger::Auto(Cause::Sweep))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(second.is_none(), "the sweep gives way");
+        drop(held);
+        let third =
+            SousLock::take(tmp.path(), Duration::ZERO).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(third.is_some());
+    }
+
+    #[test]
+    fn each_start_is_noted_with_its_cause() {
+        assert_eq!(
+            started_note(Trigger::Auto(Cause::Sweep), Ensured::Resumed).as_deref(),
+            Some("reopened, resuming its session (by the keep-alive sweep)")
+        );
+        assert_eq!(
+            started_note(Trigger::Auto(Cause::RexEvent), Ensured::FreshNoSession).as_deref(),
+            Some(
+                "started fresh with its brief: its session could not be resumed (by Rex reporting its pane closed)"
+            )
+        );
+        assert_eq!(started_note(Trigger::Owner, Ensured::Open), None);
+    }
+}

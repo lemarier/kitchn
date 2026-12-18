@@ -257,6 +257,19 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
     };
     let caller = std::env::var("KR_TASK").ok();
     if let Some(sous) = crate::sous::of_task(&home, id) {
+        // The keeps-closing notice: the answer reopens it or turns it off.
+        if let Some(n) = crate::keepalive::open_notice(&home, &sous.name)
+            && only.is_none_or(|o| o == n)
+        {
+            return crate::keepalive::answer_notice(
+                &home,
+                &sous.name,
+                &sous.root,
+                n,
+                &text,
+                by.recorded(),
+            );
+        }
         if echo_to_sous(id, by, caller.as_deref()) {
             let block = sous.block.context("the sous-chef has no tab")?;
             if !rex.pane_exists(&block)? {

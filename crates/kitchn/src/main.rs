@@ -25,6 +25,7 @@ mod heartbeat;
 mod hook;
 mod inspect;
 mod issue;
+mod keepalive;
 mod launch;
 mod next;
 mod ops;
@@ -548,7 +549,18 @@ enum PlanAction {
 #[derive(Debug, Subcommand)]
 enum SousAction {
     /// Start or reopen it, with its board.
-    Ensure,
+    Ensure {
+        /// Every project's that is on and closed (keep-alive); touches no
+        /// pane when all are open.
+        #[arg(long, conflicts_with = "cause")]
+        all: bool,
+        /// With --all: only the sous-chef this closed pane belonged to.
+        #[arg(long, requires = "all")]
+        closed: Option<String>,
+        /// Keep-alive's own reopen, for this cause (kitchn runs it).
+        #[arg(long, value_enum, hide = true)]
+        cause: Option<keepalive::Cause>,
+    },
     /// Type a line into it (a closed one is reopened with the line).
     Tell {
         /// The line.
@@ -560,6 +572,27 @@ enum SousAction {
     Off,
     /// Every project's sous-chef, as JSON.
     List,
+}
+
+/// `kitchn souschef`.
+fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> Result<()> {
+    match action.unwrap_or(SousAction::Ensure {
+        all: false,
+        closed: None,
+        cause: None,
+    }) {
+        SousAction::Ensure {
+            all: true, closed, ..
+        } => keepalive::ensure_all(closed.as_deref()),
+        SousAction::Ensure {
+            cause: Some(cause), ..
+        } => sous::ensure_by(dir, None, force, keepalive::Trigger::Auto(cause)).map(drop),
+        SousAction::Ensure { .. } => sous::ensure(dir, None, force).map(drop),
+        SousAction::Tell { text } => sous::tell(dir, &text),
+        SousAction::On => sous::switch(dir, true),
+        SousAction::Off => sous::switch(dir, false),
+        SousAction::List => sous::list(),
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -600,13 +633,7 @@ fn run(cli: Cli) -> Result<()> {
         }),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Watch { tab } => watch::run(tab),
-        Command::Sous { action, dir, force } => match action.unwrap_or(SousAction::Ensure) {
-            SousAction::Ensure => sous::ensure(&dir, None, force).map(drop),
-            SousAction::Tell { text } => sous::tell(&dir, &text),
-            SousAction::On => sous::switch(&dir, true),
-            SousAction::Off => sous::switch(&dir, false),
-            SousAction::List => sous::list(),
-        },
+        Command::Sous { action, dir, force } => souschef(action, &dir, force),
         Command::Ask {
             task,
             text,

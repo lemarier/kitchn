@@ -2,10 +2,12 @@
 //! full with its quick answers, and an answer box that is always live.
 //!
 //! Typing goes straight into the selected question's answer (each question
-//! keeps its own draft). Enter once shows what will be sent; Enter again sends
-//! it. A digit in an empty box picks a quick answer.
+//! keeps its own draft). Enter, or a click on an option, opens a confirm box
+//! that names the question and the exact answer; Enter there sends it, Esc
+//! goes back. A digit in an empty box picks a quick answer. A sent question
+//! leaves the list at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -98,6 +100,22 @@ pub enum Click {
     Question(usize),
     /// A row of the answer picker: an option, or the typed answer.
     Pick(usize),
+}
+
+/// An answer waiting for its confirmation, fixed when the box opened: a
+/// refresh that reorders the list cannot change what Enter sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The task (or `<project>-sous`) that asked.
+    pub task: String,
+    /// The question's number.
+    pub n: u32,
+    /// What it asks, its first line.
+    pub ask: String,
+    /// The answer Enter sends.
+    pub text: String,
+    /// Whether it is the typed answer (its draft goes once it is sent).
+    typed: bool,
 }
 
 /// What a key asks the board to do.
@@ -447,6 +465,11 @@ pub struct Inbox {
     pub history: bool,
     /// Where the last frame put each clickable thing.
     hits: std::cell::RefCell<Vec<(Rect, Click)>>,
+    /// The answer the confirm box shows, while it is open.
+    confirm: Option<Pending>,
+    /// Questions answered from here that a refresh may still list as open:
+    /// they stay off the list until the records say they are answered.
+    sent: HashSet<(String, u32)>,
 }
 
 impl Inbox {
@@ -464,6 +487,26 @@ impl Inbox {
         answered: &'a [QuestionRow],
     ) -> &'a [QuestionRow] {
         if self.history { answered } else { open }
+    }
+
+    /// The answer waiting for confirmation, if the box is open.
+    #[must_use]
+    pub const fn confirming(&self) -> Option<&Pending> {
+        self.confirm.as_ref()
+    }
+
+    /// Takes the questions answered from here off `open`, a fresh list of
+    /// the open ones; one the list no longer holds is answered on record
+    /// and is forgotten.
+    pub fn drop_sent(&mut self, open: &mut Vec<QuestionRow>) {
+        self.sent
+            .retain(|(task, n)| open.iter().any(|q| q.task == *task && q.n == *n));
+        open.retain(|q| !self.sent.contains(&(q.task.clone(), q.n)));
+    }
+
+    /// Lists question `n` of `task` again, after its answer was not sent.
+    pub fn unsent(&mut self, task: &str, n: u32) {
+        self.sent.remove(&(task.to_owned(), n));
     }
 
     /// Keeps the selection on the list after it changed.
@@ -498,12 +541,9 @@ impl Inbox {
             .map(|(_, c)| *c)
     }
 
-    /// Puts the picker's cursor on row `i`; true when it was already there
-    /// (a second click sends).
-    pub fn choose(&mut self, i: usize) -> bool {
-        let again = self.cursor == i;
+    /// Puts the picker's cursor on row `i`.
+    pub const fn choose(&mut self, i: usize) {
         self.cursor = i;
-        again
     }
 
     /// Moves to another question; the cursor lands on its draft, if any.
@@ -515,10 +555,14 @@ impl Inbox {
             .map_or(0, |q| q.options.len());
     }
 
-    /// A key on the tab: ↑↓ pick a row, typing fills the last one, Enter sends
-    /// the highlighted row, ←→ change question.
+    /// A key on the tab: ↑↓ pick a row, typing fills the last one, Enter
+    /// opens the confirm box for the highlighted row, ←→ change question.
+    /// While the box is open only Enter (send) and Esc (back) count.
     pub fn key(&mut self, key: KeyEvent, questions: &[QuestionRow]) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.confirm.is_some() {
+            return self.confirm_key(key, ctrl);
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
             KeyCode::Char('o') if ctrl => return Action::Focus,
@@ -569,18 +613,15 @@ impl Inbox {
                     || self.draft(&q).trim().to_owned(),
                     |o| o.trim_start_matches("★ ").to_owned(),
                 );
-                if text.is_empty() {
-                    return Action::None;
+                if !text.is_empty() {
+                    self.confirm = Some(Pending {
+                        ask: first_line(&q.text),
+                        task: q.task,
+                        n: q.n,
+                        text,
+                        typed: self.cursor >= typed,
+                    });
                 }
-                if self.cursor >= typed {
-                    self.drafts.remove(&(q.task.clone(), q.n));
-                }
-                self.cursor = 0;
-                return Action::Send {
-                    task: q.task,
-                    n: q.n,
-                    text,
-                };
             }
             KeyCode::Esc => self.draft_mut(&q).clear(),
             KeyCode::Char('u') if ctrl => self.draft_mut(&q).clear(),
@@ -608,9 +649,47 @@ impl Inbox {
         Action::None
     }
 
+    /// A key while the confirm box is open: Enter sends its answer and takes
+    /// the question off the list at once, Esc goes back to the picker; any
+    /// other key does nothing.
+    fn confirm_key(&mut self, key: KeyEvent, ctrl: bool) -> Action {
+        match key.code {
+            KeyCode::Char('c') if ctrl => Action::Quit,
+            KeyCode::Esc => {
+                self.confirm = None;
+                Action::None
+            }
+            KeyCode::Enter => {
+                let Some(p) = self.confirm.take() else {
+                    return Action::None;
+                };
+                if p.typed {
+                    self.drafts.remove(&(p.task.clone(), p.n));
+                }
+                self.sent.insert((p.task.clone(), p.n));
+                self.cursor = 0;
+                Action::Send {
+                    task: p.task,
+                    n: p.n,
+                    text: p.text,
+                }
+            }
+            _ => Action::None,
+        }
+    }
+
     /// Draws the tab: the list and the question side by side, the answer
-    /// picker full width below.
+    /// picker full width below, and over them the confirm box when open.
     pub fn draw(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
+        self.draw_tab(frame, area, questions, now);
+        if let Some(p) = &self.confirm {
+            // Nothing under the box takes a click while it is open.
+            self.hits.borrow_mut().clear();
+            draw_confirm(frame, area, p);
+        }
+    }
+
+    fn draw_tab(&self, frame: &mut Frame, area: Rect, questions: &[QuestionRow], now: &str) {
         self.hits.borrow_mut().clear();
         if questions.is_empty() {
             frame.render_widget(
@@ -901,6 +980,69 @@ impl Inbox {
     }
 }
 
+/// What a question asks: its first line, up to its first question mark.
+fn first_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    line.find("? ")
+        .and_then(|at| line.get(..=at))
+        .unwrap_or(line)
+        .to_owned()
+}
+
+/// The confirm box over the tab: the question's number and first line, and
+/// the full answer Enter sends.
+fn draw_confirm(frame: &mut Frame, area: Rect, p: &Pending) {
+    let width = area.width.saturating_sub(4).min(90);
+    let room = usize::from(width.saturating_sub(4));
+    let mut lines = hang_all(vec![Line::from(p.ask.clone()).dim()], room);
+    lines.push(Line::raw(""));
+    lines.extend(hang_all(
+        vec![Line::from(vec![
+            Span::from(format!("Answer Q{} with: ", p.n)).bold(),
+            Span::from(p.text.clone()).fg(Color::Cyan).bold(),
+        ])],
+        room,
+    ));
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::from("Enter").bold(),
+        Span::from(" send · ").dim(),
+        Span::from("Esc").bold(),
+        Span::from(" back").dim(),
+    ]));
+    let height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(area.height);
+    let [_, row, _] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(height),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let [_, at, _] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(width),
+        Constraint::Fill(1),
+    ])
+    .areas(row);
+    frame.render_widget(ratatui::widgets::Clear, at);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(Color::Cyan))
+                .padding(ratatui::widgets::Padding::horizontal(1))
+                .title(Line::from(format!(" Answer Q{}? ", p.n)).bold()),
+        ),
+        at,
+    );
+}
+
 /// Rows `lines` take wrapped at `width`.
 fn rows_of(lines: &[Line<'_>], width: u16) -> u16 {
     lines
@@ -1126,6 +1268,144 @@ mod tests {
         )
     }
 
+    /// Enter on the picker opens the confirm box (sending nothing); Enter
+    /// in the box sends.
+    fn confirm(inbox: &mut Inbox, qs: &[QuestionRow]) -> Action {
+        assert_eq!(press(inbox, qs, KeyCode::Enter), Action::None);
+        assert!(inbox.confirming().is_some(), "Enter opened the box");
+        press(inbox, qs, KeyCode::Enter)
+    }
+
+    /// Q33 as the board showed it: three options, the first recommended.
+    fn q33() -> QuestionRow {
+        let mut row = q(
+            33,
+            "Make the announcements part of kitchn, for every user? (a) A short file ships in each build. (b) The brief asks once.",
+        );
+        row.options = vec![
+            "★ yes, after the switch-over".into(),
+            "fold it into the switch-over cook".into(),
+            "not now".into(),
+        ];
+        row.parsed = false;
+        row
+    }
+
+    #[test]
+    fn enter_opens_a_box_naming_the_question_and_the_whole_answer() {
+        let qs = [q33()];
+        let mut inbox = Inbox::default();
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        assert_eq!(
+            inbox.confirming(),
+            Some(&Pending {
+                task: "eu-sous".into(),
+                n: 33,
+                ask: "Make the announcements part of kitchn, for every user?".into(),
+                text: "yes, after the switch-over".into(),
+                typed: false,
+            })
+        );
+        // On a small screen the box still says exactly what Enter sends.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        term.draw(|f| inbox.draw(f, f.area(), &qs, "2026-12-17T10:05:00Z"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let text = rows.join("\n");
+        for want in [
+            "Answer Q33?",
+            "Make the announcements part of kitchn, for every",
+            "Answer Q33 with: yes, after the switch-over",
+            "Enter send · Esc back",
+        ] {
+            assert!(text.contains(want), "{want} not in:\n{text}");
+        }
+        let anything = (0..16).any(|y| (0..60).any(|x| inbox.hit(x, y).is_some()));
+        assert!(!anything, "nothing under the box is clickable");
+    }
+
+    #[test]
+    fn while_the_box_is_open_only_enter_and_esc_count() {
+        let qs = [q33(), q(34, "Other? (yes / no)")];
+        let mut inbox = Inbox::default();
+        press(&mut inbox, &qs, KeyCode::Down);
+        press(&mut inbox, &qs, KeyCode::Enter);
+        let open = inbox.confirming().cloned();
+        assert_eq!(
+            open.as_ref().map(|p| p.text.as_str()),
+            Some("fold it into the switch-over cook")
+        );
+        let ctrl_a = KeyEvent {
+            code: KeyCode::Char('a'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: ratatui::crossterm::event::KeyEventState::NONE,
+        };
+        assert_eq!(inbox.key(ctrl_a, &qs), Action::None);
+        for code in [
+            KeyCode::Char('1'),
+            KeyCode::Char('3'),
+            KeyCode::Char('y'),
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Right,
+            KeyCode::Backspace,
+        ] {
+            assert_eq!(press(&mut inbox, &qs, code), Action::None, "{code:?}");
+        }
+        assert_eq!(inbox.confirming().cloned(), open, "the box is unchanged");
+        assert!(!inbox.history);
+        // Esc goes back to the picker, on the same choice, sending nothing.
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Esc), Action::None);
+        assert!(inbox.confirming().is_none());
+        assert_eq!(
+            confirm(&mut inbox, &qs),
+            Action::Send {
+                task: "eu-sous".into(),
+                n: 33,
+                text: "fold it into the switch-over cook".into()
+            }
+        );
+        assert!(inbox.confirming().is_none());
+    }
+
+    #[test]
+    fn a_sent_question_leaves_the_list_and_a_stale_refresh_keeps_it_off() {
+        let mut open = vec![q33(), q(34, "Other? (yes / no)")];
+        let mut inbox = Inbox::default();
+        assert!(matches!(
+            confirm(&mut inbox, &open),
+            Action::Send { n: 33, .. }
+        ));
+        inbox.drop_sent(&mut open);
+        assert_eq!(open.iter().map(|q| q.n).collect::<Vec<_>>(), [34]);
+        // A refresh read before the answer was recorded still lists Q33.
+        let mut stale = vec![q33(), q(34, "Other? (yes / no)")];
+        inbox.drop_sent(&mut stale);
+        assert_eq!(stale.iter().map(|q| q.n).collect::<Vec<_>>(), [34]);
+        // Enter now opens the box for Q34, never Q33 again.
+        press(&mut inbox, &stale, KeyCode::Enter);
+        assert_eq!(inbox.confirming().map(|p| p.n), Some(34));
+        press(&mut inbox, &stale, KeyCode::Esc);
+        // Once the records say Q33 is answered, it is forgotten here.
+        let mut fresh = vec![q(34, "Other? (yes / no)")];
+        inbox.drop_sent(&mut fresh);
+        assert!(inbox.sent.is_empty());
+        // An answer that was not taken lists its question again.
+        assert!(matches!(
+            confirm(&mut inbox, &fresh),
+            Action::Send { n: 34, .. }
+        ));
+        inbox.unsent("eu-sous", 34);
+        let mut back = vec![q(34, "Other? (yes / no)")];
+        inbox.drop_sent(&mut back);
+        assert_eq!(back.len(), 1);
+    }
+
     #[test]
     fn options_in_parentheses_become_picks() {
         assert_eq!(
@@ -1155,7 +1435,7 @@ mod tests {
         press(&mut inbox, &qs, KeyCode::Char('3'));
         press(&mut inbox, &qs, KeyCode::Char('1'));
         assert_eq!(
-            press(&mut inbox, &qs, KeyCode::Enter),
+            confirm(&mut inbox, &qs),
             Action::Send {
                 task: "eu-sous".into(),
                 n: 1,
@@ -1203,7 +1483,7 @@ mod tests {
         let mut inbox = Inbox::default();
         press(&mut inbox, &qs, KeyCode::Down);
         assert_eq!(
-            press(&mut inbox, &qs, KeyCode::Enter),
+            confirm(&mut inbox, &qs),
             Action::Send {
                 task: "eu-sous".into(),
                 n: 1,
@@ -1218,7 +1498,7 @@ mod tests {
         press(&mut inbox, &qs, KeyCode::Char('2'));
         press(&mut inbox, &qs, KeyCode::Up);
         assert_eq!(
-            press(&mut inbox, &qs, KeyCode::Enter),
+            confirm(&mut inbox, &qs),
             Action::Send {
                 task: "eu-sous".into(),
                 n: 1,
@@ -1227,7 +1507,7 @@ mod tests {
         );
         press(&mut inbox, &qs, KeyCode::Right);
         assert_eq!(
-            press(&mut inbox, &qs, KeyCode::Enter),
+            confirm(&mut inbox, &qs),
             Action::Send {
                 task: "eu-sous".into(),
                 n: 2,
@@ -1267,12 +1547,15 @@ mod tests {
     }
 
     #[test]
-    fn a_click_chooses_and_a_second_click_on_it_says_send() {
+    fn a_click_only_moves_the_cursor() {
+        let qs = [q33()];
         let mut inbox = Inbox::default();
-        assert!(!inbox.choose(2));
-        assert!(inbox.choose(2));
-        assert!(!inbox.choose(0));
+        inbox.choose(2);
+        inbox.choose(2);
+        assert!(inbox.confirming().is_none());
         assert_eq!(inbox.hit(0, 0), None);
+        press(&mut inbox, &qs, KeyCode::Enter);
+        assert_eq!(inbox.confirming().map(|p| p.text.as_str()), Some("not now"));
     }
 
     #[test]

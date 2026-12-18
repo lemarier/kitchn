@@ -922,6 +922,7 @@ impl App {
                 selected: self.issues.selected_ready(),
                 loading: self.issues.loading(),
             },
+            View::Questions if self.inbox.confirming().is_some() => Mode::ConfirmAnswer,
             View::Questions => {
                 let q = self.selected_question();
                 Mode::Questions {
@@ -1414,7 +1415,8 @@ impl App {
     }
 
     /// A fresh snapshot, keeping the selections in range.
-    fn take(&mut self, snap: Snapshot) {
+    fn take(&mut self, mut snap: Snapshot) {
+        self.inbox.drop_sent(&mut snap.questions);
         if self.table.selected().is_none() && !snap.tasks.is_empty() {
             self.table.select(Some(0));
         }
@@ -1604,7 +1606,8 @@ impl App {
     }
 
     /// A mouse event: the wheel moves like ↑↓, a right click goes back, a
-    /// click picks what it lands on (a second click on it opens or sends).
+    /// click picks what it lands on (a second click on a task opens it; a
+    /// click on an answer opens its confirm box).
     /// Returns the key it stands for, if any.
     fn mouse(&mut self, m: event::MouseEvent) -> Option<event::KeyEvent> {
         use event::{KeyModifiers, MouseButton, MouseEventKind};
@@ -1631,6 +1634,10 @@ impl App {
                         self.table.select(Some(i));
                         None
                     }
+                    // The confirm box answers keys only: a click never sends.
+                    None if self.view == View::Questions && self.inbox.confirming().is_some() => {
+                        None
+                    }
                     None if self.view == View::Questions => {
                         let questions = self
                             .snap
@@ -1642,8 +1649,13 @@ impl App {
                                 self.inbox.select(i, &questions);
                                 None
                             }
-                            Some(Click::Pick(i)) if self.inbox.choose(i) => key(KeyCode::Enter),
-                            Some(Click::Pick(_)) | None => None,
+                            // A click selects its option and opens the
+                            // confirm box; only Enter there sends.
+                            Some(Click::Pick(i)) => {
+                                self.inbox.choose(i);
+                                key(KeyCode::Enter)
+                            }
+                            None => None,
                         }
                     }
                     None => None,
@@ -1683,7 +1695,20 @@ impl App {
                     .map_or_else(|| "no tab for this question".into(), |b| focus(&b));
             }
             InboxAction::Send { task, n, text } => {
-                self.message = send_answer(&task, n, &text);
+                // Off the list now; back only if the answer was not taken.
+                if let Some(snap) = self.snap.as_mut() {
+                    self.inbox.drop_sent(&mut snap.questions);
+                    let shown = self.inbox.shown(&snap.questions, &snap.answered);
+                    let (len, at) = (shown.len(), self.inbox.selected);
+                    self.inbox.select(at.min(len.saturating_sub(1)), shown);
+                }
+                self.message = match send_answer(&task, n, &text) {
+                    Ok(said) => said,
+                    Err(said) => {
+                        self.inbox.unsent(&task, n);
+                        said
+                    }
+                };
                 let _ = refresh.send(());
             }
         }
@@ -1691,36 +1716,47 @@ impl App {
     }
 }
 
-/// Runs `kitchn answer --by owner`, and says how it went.
 /// What the board says once `kitchn cook` ends: the tab it opened, or why not.
 fn cook_outcome(ok: bool, stdout: &str, stderr: &str) -> String {
     if ok {
         let id = stdout.split('\t').next().unwrap_or_default().trim();
         return format!("cook started: {id}; it shows here in a moment");
     }
-    let why = stderr
+    format!("not started: {}", failure(stderr, "kitchn cook failed"))
+}
+
+/// Why a kitchn command failed: the last line it wrote, without its prefix.
+fn failure<'a>(stderr: &'a str, otherwise: &'a str) -> &'a str {
+    stderr
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
-        .unwrap_or("kitchn cook failed")
+        .unwrap_or(otherwise)
         .trim()
         .trim_start_matches("kitchn: ")
-        .trim_start_matches("Error: ");
-    format!("not started: {why}")
+        .trim_start_matches("Error: ")
 }
 
-fn send_answer(task: &str, n: u32, text: &str) -> String {
+/// Runs `kitchn answer --by owner --q N`, and says how it went: `Err` when
+/// it was not taken, the question is then still open on record.
+fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, String> {
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
     match Command::new(exe)
         .args(["answer", "--by", "owner", "--q", &n.to_string(), task, text])
         .output()
     {
         Ok(out) if out.status.success() && task.ends_with("-sous") => {
-            "answered the sous-chef".to_owned()
+            Ok(format!("answered the sous-chef Q{n}"))
         }
-        Ok(out) if out.status.success() => format!("answered {task}; its sous-chef was told"),
-        Ok(out) => format!("not sent: {}", String::from_utf8_lossy(&out.stderr).trim()),
-        Err(e) => format!("not sent: {e}"),
+        Ok(out) if out.status.success() => Ok(format!("answered {task}; its sous-chef was told")),
+        Ok(out) => Err(format!(
+            "not sent: {}",
+            failure(
+                &String::from_utf8_lossy(&out.stderr),
+                "kitchn answer failed"
+            )
+        )),
+        Err(e) => Err(format!("not sent: {e}")),
     }
 }
 
@@ -2446,6 +2482,106 @@ mod tests {
             screen(&mut app, 120).last().map(String::as_str),
             Some("type your own · ⌃a answered · ⇥ views · ⌃c quit")
         );
+    }
+
+    /// A left click at a cell.
+    fn click(column: u16, row: u16) -> event::MouseEvent {
+        event::MouseEvent {
+            kind: event::MouseEventKind::Down(event::MouseButton::Left),
+            column,
+            row,
+            modifiers: event::KeyModifiers::NONE,
+        }
+    }
+
+    /// The board on its Questions tab with Q33 open, three options.
+    fn board_with_q33() -> App {
+        let asked: kitchn_core::Question = serde_json::from_value(serde_json::json!({
+            "n": 33, "task": "eu-sous", "asked_at": "2026-12-18T17:12:50Z",
+            "text": "Make the announcements part of kitchn, for every user?",
+            "options": ["yes, after the switch-over", "fold it into the switch-over cook", "not now"],
+            "recommended": 1
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut app = board(Some("eu"));
+        app.take(Snapshot {
+            questions: vec![QuestionRow::new(&asked, "sous-chef · eu".into())],
+            ..Snapshot::default()
+        });
+        app.view = View::Questions;
+        app
+    }
+
+    /// Where the drawn picker shows option `i`.
+    fn option_at(app: &App, i: usize) -> Option<(u16, u16)> {
+        (0..20u16).find_map(|y| {
+            (app.inbox.hit(30, y) == Some(crate::board_questions::Click::Pick(i)))
+                .then_some((30, y))
+        })
+    }
+
+    #[test]
+    fn a_click_on_an_option_opens_the_confirm_box_and_never_sends() {
+        let mut app = board_with_q33();
+        let (refresh, _) = mpsc::channel();
+        screen(&mut app, 60);
+        let (x, y) = option_at(&app, 1).unwrap_or_else(|| unreachable!("option 2 drawn"));
+        let key = app.mouse(click(x, y));
+        assert_eq!(key.map(|k| k.code), Some(KeyCode::Enter));
+        // Fed to the tab as the event loop does: it opens the box only.
+        let quit = app.questions_key(key.unwrap_or_else(|| unreachable!()), &refresh);
+        assert!(!quit);
+        let pending = app.inbox.confirming().cloned();
+        assert_eq!(
+            pending.as_ref().map(|p| (p.n, p.text.as_str())),
+            Some((33, "fold it into the switch-over cook"))
+        );
+        let text = screen(&mut app, 60).join("\n");
+        assert!(
+            text.contains("Answer Q33 with: fold it into the switch-over cook"),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().last(),
+            Some("⏎ send · esc back · ⌃c quit"),
+            "{text}"
+        );
+        // Another option, the box itself, outside it: no click confirms.
+        for (cx, cy) in [(x, y), (x, y.saturating_sub(1)), (30, 10), (0, 19), (59, 2)] {
+            assert_eq!(app.mouse(click(cx, cy)), None, "click at {cx},{cy}");
+        }
+        assert_eq!(app.inbox.confirming().cloned(), pending);
+    }
+
+    #[test]
+    fn a_question_answered_here_cannot_be_clicked_again() {
+        // Q33: the row stayed listed until the next refresh, with the cursor
+        // back on option 1, so a second click on it sent the answer again.
+        let mut app = board_with_q33();
+        screen(&mut app, 60);
+        let (x, y) = option_at(&app, 0).unwrap_or_else(|| unreachable!("option 1 drawn"));
+        let enter = event::KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE);
+        let shown = app
+            .snap
+            .as_ref()
+            .map(|s| s.questions.clone())
+            .unwrap_or_default();
+        assert!(app.mouse(click(x, y)).is_some());
+        assert_eq!(
+            app.inbox.key(enter, &shown),
+            crate::board_questions::Action::None
+        );
+        assert!(matches!(
+            app.inbox.key(enter, &shown),
+            crate::board_questions::Action::Send { n: 33, .. }
+        ));
+        // A refresh read before the answer was recorded still lists Q33.
+        let stale = app.snap.clone().unwrap_or_default();
+        app.take(stale);
+        let text = screen(&mut app, 60).join("\n");
+        assert!(text.contains("No open questions"), "{text}");
+        assert_eq!(app.mouse(click(x, y)), None);
+        assert!(app.inbox.confirming().is_none());
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub enum Mode {
     NewCook,
     /// Typing a search.
     Search,
+    /// The confirm box of an answer.
+    ConfirmAnswer,
     /// The Tasks list.
     Tasks {
         /// The board shows one project (a cook can start here).
@@ -109,6 +111,11 @@ pub fn keys(mode: Mode) -> Vec<Key> {
     let list: Vec<Option<Key>> = match mode {
         Mode::NewCook => vec![Some(key("⏎", "start", 0)), Some(key("esc", "cancel", 0))],
         Mode::Search => vec![Some(key("⏎", "done", 0)), Some(key("esc", "clear", 0))],
+        Mode::ConfirmAnswer => vec![
+            Some(key("⏎", "send", 0)),
+            Some(key("esc", "back", 0)),
+            Some(key("⌃c", "quit", 1)),
+        ],
         Mode::Tasks {
             project,
             rows,
@@ -154,6 +161,29 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(views),
             Some(key("q", "quit", 3)),
         ],
+        Mode::Questions { .. } => question_keys(mode, views),
+        Mode::Memory { .. } => memory_keys(mode, views),
+        Mode::Setup { ready: true } => vec![
+            Some(key("↑↓", "move", 1)),
+            Some(key("type", "to edit", 2)),
+            Some(key("←→", "choose", 2)),
+            Some(key("⌃s", "save", 0)),
+            Some(key("esc", "discard", 1)),
+            Some(views),
+        ],
+        Mode::Setup { ready: false } => vec![Some(views)],
+    };
+    list.into_iter().flatten().collect()
+}
+
+/// `k` when `on`.
+fn only(on: bool, k: Key) -> Option<Key> {
+    on.then_some(k)
+}
+
+/// The Questions tab's keys.
+fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
+    match mode {
         Mode::Questions {
             history: true,
             shown,
@@ -182,7 +212,7 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             options,
             terminal,
         } => vec![
-            only(send, key("⏎", "send", 0)),
+            only(send, key("⏎", "answer", 0)),
             only(options, key("↑↓", "choose", 1)),
             Some(key("type", "your own", 2)),
             only(shown > 1, key("←→", "question", 1)),
@@ -191,23 +221,15 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(views),
             Some(key("⌃c", "quit", 4)),
         ],
-        Mode::Memory { .. } => memory_keys(mode, views),
-        Mode::Setup { ready: true } => vec![
-            Some(key("↑↓", "move", 1)),
-            Some(key("type", "to edit", 2)),
-            Some(key("←→", "choose", 2)),
-            Some(key("⌃s", "save", 0)),
-            Some(key("esc", "discard", 1)),
-            Some(views),
-        ],
-        Mode::Setup { ready: false } => vec![Some(views)],
-    };
-    list.into_iter().flatten().collect()
-}
-
-/// `k` when `on`.
-fn only(on: bool, k: Key) -> Option<Key> {
-    on.then_some(k)
+        Mode::NewCook
+        | Mode::Search
+        | Mode::ConfirmAnswer
+        | Mode::Tasks { .. }
+        | Mode::Detail { .. }
+        | Mode::Issues { .. }
+        | Mode::Memory { .. }
+        | Mode::Setup { .. } => Vec::new(),
+    }
 }
 
 /// The Memory tab's keys.
@@ -419,8 +441,10 @@ mod tests {
     fn question_keys_follow_the_selected_question() {
         assert_eq!(
             line(questions(false, 2, true, true)),
-            "⏎ send · ↑↓ choose · type your own · ←→ question · ⌃a answered · ⌃o its tab · ⇥ views · ⌃c quit"
+            "⏎ answer · ↑↓ choose · type your own · ←→ question · ⌃a answered · ⌃o its tab · ⇥ views · ⌃c quit"
         );
+        // The confirm box: Enter sends, Esc goes back, nothing else.
+        assert_eq!(line(Mode::ConfirmAnswer), "⏎ send · esc back · ⌃c quit");
         // One free-text question, nothing typed: Enter and ↑↓ do nothing.
         assert_eq!(
             line(questions(false, 1, false, false)),
@@ -527,6 +551,7 @@ mod tests {
             Mode::Detail { terminal: true },
             issues(4, Some(true), false),
             questions(false, 3, true, true),
+            Mode::ConfirmAnswer,
             memory(Some(MemorySel::Proposal), None),
             memory(Some(MemorySel::Entry), Some(Confirming::Delete)),
             Mode::Setup { ready: true },

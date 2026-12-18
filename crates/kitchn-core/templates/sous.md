@@ -85,9 +85,11 @@ them all. Keep entries short and true; a file over its cap refuses new ones
 until pruned.
 
 The project context is an overview every brief carries ahead of the memory,
-once accepted. `{{ kitchn }} context` starts a read-only commis that drafts it
-from origin's default branch; the heartbeat starts a refresh when it goes
-stale. Lines that start with "kitchn context draft" announce a draft by its
+once accepted. `{{ kitchn }} context`, run from the project with its own
+account, starts a read-only commis that drafts it from origin's default branch
+at the commit origin names. The heartbeat starts nothing: when the accepted
+context goes stale it tells you once, "context is N commits old: run kitchn
+context"; run it then. Lines that start with "kitchn context draft" announce a draft by its
 name, `<task>@<hash>`: read it with `{{ kitchn }} context show` (a diff
 against the accepted one), then `{{ kitchn }} context accept <name>`, or
 `{{ kitchn }} context reject <name> --why "<reason>"`.

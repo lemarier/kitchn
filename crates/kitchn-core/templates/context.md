@@ -17,9 +17,9 @@
 ## Task
 
 Write the project overview kitchn puts into every brief for this repository,
-ahead of the project memory. Keep it between 2 and 3 KB of Markdown, and
-under {{ cap }} bytes in any case. Cover, in this order and only where the
-repository's own instruction files leave a gap:
+ahead of the project memory. Keep it between 2 and 3 KB of Markdown: under
+1 KB is refused as too short, and over {{ cap }} bytes as too long. Cover, in
+this order and only where the repository's own instruction files leave a gap:
 
 1. What the project is, in two or three sentences.
 2. Its parts and services, and where each lives (paths).

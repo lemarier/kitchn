@@ -405,13 +405,32 @@ fn names_mcp(name: &str) -> bool {
 /// One of an agent's own helpers, decided by the program itself (its name,
 /// or the harness git watcher's settings), never by words in its
 /// arguments: `python train.py /data/mcp` is work. Only the agent's direct
-/// children are read this way ([`kind_of`]), except the git watcher; what runs
-/// under a helper (a launcher's node) is a helper too, and what runs under a
-/// shell the agent started (`mcp-sync.py` from its Bash tool) is work.
+/// children are read this way ([`kind_of`]), except the git watcher, and a
+/// launcher the agent started that runs a tool server ([`launches_mcp`]);
+/// what runs under a helper is a helper too, and what runs under a shell the
+/// agent started (`mcp-sync.py` from its Bash tool) is work.
 fn is_agent_helper(p: &Proc) -> bool {
     AGENT_TOOLS.contains(&p.program())
         || is_harness_git(p)
         || program_names(p).into_iter().any(names_mcp)
+}
+
+/// How many launchers deep a tool server is looked for under the agent.
+const LAUNCHER_DEPTH: u8 = 4;
+
+/// Whether `p` is a runtime launcher (`node launcher.js`, `uvx …`) that runs
+/// a tool server: a child whose program names MCP, directly or through more
+/// launchers, never through a shell.
+fn launches_mcp(p: &Proc, mine: &[Proc], depth: u8) -> bool {
+    depth > 0
+        && RUNNERS.contains(&p.program())
+        && mine
+            .iter()
+            .filter(|q| q.ppid == p.pid && q.pid != p.pid)
+            .any(|q| {
+                program_names(q).into_iter().any(names_mcp)
+                    || launches_mcp(q, mine, depth.saturating_sub(1))
+            })
 }
 
 /// What one of a task's processes is. `kitchn procs`, the watchdog and
@@ -473,7 +492,9 @@ fn origin<'a>(p: &'a Proc, mine: &'a [Proc]) -> Origin<'a> {
         return Origin::NoAgent;
     };
     match at.checked_sub(1).and_then(|i| chain.get(i)) {
-        Some(child) if !is_agent_helper(child) => Origin::Command(child),
+        Some(child) if !is_agent_helper(child) && !launches_mcp(child, mine, LAUNCHER_DEPTH) => {
+            Origin::Command(child)
+        }
         Some(_) | None => Origin::AgentHelper,
     }
 }
@@ -1255,6 +1276,49 @@ mod tests {
                 (301, ProcKind::Work),
                 (302, ProcKind::Work),
                 (303, ProcKind::Work),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_server_behind_a_generic_launcher_is_a_helper() {
+        let m = machine(&[
+            // claude → node launcher.js → mcp-server, and what it runs.
+            proc(300, 200, 9_000, "node /opt/tools/launcher.js"),
+            proc(301, 300, 9_000, "/opt/tools/bin/mcp-server --stdio"),
+            proc(302, 301, 9_000, "git status"),
+            // Through two launchers.
+            proc(310, 200, 9_000, "uvx --from tools run"),
+            proc(311, 310, 9_000, "python3 -m serve"),
+            proc(312, 311, 9_000, "python3 /opt/tools/mcp_fetch.py"),
+            // A launcher whose child names no tool server: work.
+            proc(320, 200, 9_000, "node build.js"),
+            proc(321, 320, 9_000, "esbuild --watch"),
+            // A shell between agent and script: work.
+            proc(330, 200, 9_000, "/bin/zsh -c node run.js"),
+            proc(331, 330, 9_000, "node run.js"),
+            proc(332, 331, 9_000, "mcp-server --stdio"),
+        ]);
+        let mine = owned(&m.procs, &m.cwds, Path::new(WT));
+        let kinds: Vec<(u32, ProcKind)> = mine
+            .iter()
+            .filter(|p| p.pid >= 300)
+            .map(|p| (p.pid, kind_of(p, &mine)))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (300, ProcKind::Helper),
+                (301, ProcKind::Helper),
+                (302, ProcKind::Helper),
+                (310, ProcKind::Helper),
+                (311, ProcKind::Helper),
+                (312, ProcKind::Helper),
+                (320, ProcKind::Work),
+                (321, ProcKind::Work),
+                (330, ProcKind::Work),
+                (331, ProcKind::Work),
+                (332, ProcKind::Work),
             ]
         );
     }

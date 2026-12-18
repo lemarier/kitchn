@@ -137,6 +137,22 @@ fn an_answer_is_delivered_once_and_only_to_the_question_it_names() {
     let cook = k
         .pane(&block)
         .unwrap_or_else(|| unreachable!("no cook pane"));
+    let sous_block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let sous = k
+        .pane(&sous_block)
+        .unwrap_or_else(|| unreachable!("no sous-chef pane"));
+    // Both questions typed into the sous-chef's pane, each with its Enter,
+    // before anything is compared.
+    wait_for("both questions in the sous-chef's pane", || {
+        let shown = sous.input();
+        (shown
+            .lines()
+            .filter(|l| l.contains("kitchn question from"))
+            .count()
+            == 2
+            && shown.ends_with('\n'))
+        .then_some(())
+    });
 
     // A numbered answer answers that question alone.
     k.kitchn_as("shop-sous", &["answer", "--q", &second, &id, "no holidays"])
@@ -152,7 +168,10 @@ fn an_answer_is_delivered_once_and_only_to_the_question_it_names() {
         cook.input()
     );
 
-    // Answering it again is refused with its answer, and nothing is typed.
+    // Answering it again is refused with its answer, and nothing is typed
+    // into either pane.
+    let typed = || (cook.input(), sous.input());
+    let before = typed();
     let again = k.kitchn_as(
         "shop-sous",
         &["answer", "--q", &second, &id, "holidays too"],
@@ -165,19 +184,14 @@ fn an_answer_is_delivered_once_and_only_to_the_question_it_names() {
         "{}",
         again.stderr
     );
-    assert_eq!(
-        cook.input().matches(&typed).count(),
-        1,
-        "{:?}",
-        cook.input()
-    );
-    assert!(!cook.input().contains("holidays too"), "{:?}", cook.input());
+    assert_eq!(typed(), before, "a refused answer was typed");
     assert_eq!(k.questions(&id)[1]["answer"], "no holidays");
 
     // An unnumbered answer takes the one still open; then none is left.
     k.kitchn_as("shop-sous", &["answer", &id, "weekdays only"])
         .ok("the open question's answer");
     assert_eq!(k.questions(&id)[0]["answer"], "weekdays only");
+    let before = typed();
     let none = k.kitchn_as("shop-sous", &["answer", &id, "and Sundays"]);
     assert_eq!(none.code, Some(2), "answered nothing: {}", none.stdout);
     assert!(
@@ -185,5 +199,5 @@ fn an_answer_is_delivered_once_and_only_to_the_question_it_names() {
         "{}",
         none.stderr
     );
-    assert!(!cook.input().contains("and Sundays"), "{:?}", cook.input());
+    assert_eq!(typed(), before, "an answer to nothing was typed");
 }

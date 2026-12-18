@@ -72,9 +72,12 @@ impl Order {
     /// When the file cannot be read or the order is empty.
     pub fn from_cli(what: Option<String>, from: Option<&Path>) -> Result<Self> {
         let what = match from {
-            Some(path) => {
-                fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
-            }
+            Some(path) => fs::read_to_string(path).with_context(|| {
+                format!(
+                    "cannot read the task from {} (check the path given to --from)",
+                    path.display()
+                )
+            })?,
             None => what.unwrap_or_default(),
         };
         Self::parse(&what)
@@ -101,9 +104,12 @@ impl Order {
             return Ok((dir.to_path_buf(), Self::from_cli(what, from)?));
         }
         let text = match from {
-            Some(path) => {
-                fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
-            }
+            Some(path) => fs::read_to_string(path).with_context(|| {
+                format!(
+                    "cannot read the task from {} (check the path given to --from)",
+                    path.display()
+                )
+            })?,
             None => what.unwrap_or_default(),
         };
         // --repo names a member exactly: a part of a name could pick another

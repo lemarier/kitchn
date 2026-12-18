@@ -1045,7 +1045,12 @@ fn table(look: &crate::human::Look, readings: &[Reading], now: u64, zone: Zone) 
                 }),
                 Cell::new(w.label()),
                 mark(Cell::new(used).right()),
-                mark(Cell::new(bar(w.used_percent))),
+                // A bar is decoration: only where colour may show.
+                mark(Cell::new(if look.fancy {
+                    bar(w.used_percent)
+                } else {
+                    String::new()
+                })),
                 Cell::new(w.resets_at.map_or_else(String::new, |at| {
                     format!("resets {}", reset_time(at, now, zone))
                 }))
@@ -1629,10 +1634,16 @@ mod tests {
             table(&look, &readings, NOW, UTC),
             "codex is near its wk limit: 96% used, resets Fri 04:26\n\
              \n\
-             \x20 claude  5h  87%  ▮▮▮▮▮▮▮▮▯  resets 05:26\n\
-             \x20         wk  62%  ▮▮▮▮▮▮▯▯▯  resets Fri 04:26\n\
-             \x20 codex   wk  96%  ▮▮▮▮▮▮▮▮▮  resets Fri 04:26  read 3h ago\n"
+             \x20 claude  5h  87%  resets 05:26\n\
+             \x20         wk  62%  resets Fri 04:26\n\
+             \x20 codex   wk  96%  resets Fri 04:26  read 3h ago\n"
         );
+        // On a terminal with colour, the bars repeat the shares.
+        let fancy = crate::human::Look {
+            fancy: true,
+            ..look.clone()
+        };
+        assert!(table(&fancy, &readings, NOW, UTC).contains("▮▮▮▮▮▮▮▮▯"));
         let calm = [Reading {
             provider: Provider::Claude,
             windows: vec![w(300, 12.0, NOW + 3_600, NOW)],

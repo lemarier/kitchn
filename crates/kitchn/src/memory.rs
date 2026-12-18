@@ -289,13 +289,45 @@ fn note_proposer(home: &Home, p: &Proposal, text: &str) {
     }
 }
 
+/// The proposal `typed` names: its full id, or the end of one pending id
+/// (`3fa2c1` for `20261218-143000-3fa2c1`). An end several pending ids
+/// share is refused with them; one no pending id has is left for the
+/// lookup to refuse.
+///
+/// # Errors
+/// When `typed` is not an id, or names several proposals.
+fn resolve(memory: &Memory, typed: &str) -> Result<ProposalId> {
+    let ids: Vec<ProposalId> = memory.proposals()?.into_iter().map(|p| p.id).collect();
+    pick(&ids, typed)
+}
+
+/// [`resolve`] among the pending `ids`.
+fn pick(ids: &[ProposalId], typed: &str) -> Result<ProposalId> {
+    let id = ProposalId::new(typed)?;
+    if ids.contains(&id) {
+        return Ok(id);
+    }
+    let matches: Vec<&ProposalId> = ids.iter().filter(|p| p.as_str().ends_with(typed)).collect();
+    match matches.as_slice() {
+        [] => Ok(id),
+        [one] => Ok((*one).clone()),
+        many => bail!(
+            "{typed} ends several proposals' ids: {}; give more of the id",
+            many.iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// `kitchn memory accept`.
 pub fn run_accept(id: &str, edit: Option<&str>, dir: &Path) -> Result<()> {
     let home = Home::from_env()?;
     let caller = Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
     let by = decider(&caller)?;
     let memory = open(&home, &project(&home, &caller, dir)?)?;
-    let id = ProposalId::new(id)?;
+    let id = resolve(&memory, id)?;
     let p = memory.proposal(&id)?;
     let edit = edit.map(Fact::new).transpose()?;
     let line = memory.accept(&id, edit, by, &now_utc())?;
@@ -310,7 +342,7 @@ pub fn run_reject(id: &str, why: Option<&str>, dir: &Path) -> Result<()> {
     let caller = Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
     let by = decider(&caller)?;
     let memory = open(&home, &project(&home, &caller, dir)?)?;
-    let p = memory.reject(&ProposalId::new(id)?)?;
+    let p = memory.reject(&resolve(&memory, id)?)?;
     let why = why.map(str::trim).filter(|w| !w.is_empty());
     note_proposer(
         &home,
@@ -349,7 +381,8 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 /// What `kitchn memory list` prints: a summary, the proposals waiting for a
 /// decision, then each file's facts (source first, the fact last, cut to a
 /// terminal's width), the empty files on one line, and the next step.
-/// `folder` adds where the files are.
+/// `folder` adds where the files are; `scope` (` -C <dir>`) goes into the
+/// suggested command when the list was read from another project.
 ///
 /// # Errors
 /// When a file or the proposals cannot be read.
@@ -360,6 +393,7 @@ pub fn listing(
     only: Option<MemoryFile>,
     proposals: bool,
     folder: bool,
+    scope: &str,
 ) -> Result<String> {
     let files: Vec<_> = if proposals {
         Vec::new()
@@ -457,7 +491,7 @@ pub fn listing(
     if let Some(p) = pending.first() {
         out.push(String::new());
         out.push(look.next(&format!(
-            "kitchn memory accept {}   (or kitchn memory reject {} --why \"<reason>\")",
+            "kitchn memory accept {}{scope}   (or kitchn memory reject {}{scope} --why \"<reason>\")",
             p.id, p.id
         )));
     }
@@ -473,7 +507,15 @@ pub fn run_list(only: Option<MemoryFile>, proposals: bool, folder: bool, dir: &P
     let look = Look::stdout();
     println!(
         "{}",
-        listing(&look, &project, &memory, only, proposals, folder)?
+        listing(
+            &look,
+            &project,
+            &memory,
+            only,
+            proposals,
+            folder,
+            &crate::human::in_dir(dir)
+        )?
     );
     Ok(())
 }
@@ -690,7 +732,7 @@ mod tests {
     /// The plain listing, as a pipe gets it, at [`NOW`].
     fn list(memory: &Memory, only: Option<MemoryFile>, proposals: bool) -> String {
         let look = Look::plain(NOW, "/nowhere");
-        listing(&look, "kitchen", memory, only, proposals, false).unwrap_or_default()
+        listing(&look, "kitchen", memory, only, proposals, false, "").unwrap_or_default()
     }
 
     #[test]
@@ -865,6 +907,7 @@ mod tests {
             Some(MemoryFile::All),
             false,
             false,
+            "",
         )
         .unwrap_or_default();
         assert!(
@@ -899,5 +942,55 @@ mod tests {
             .map(|d| d.filter_map(std::result::Result::ok).collect())
             .unwrap_or_default();
         assert!(left.is_empty(), "the repository is untouched: {left:?}");
+    }
+
+    #[test]
+    fn a_proposal_is_named_by_its_id_or_a_unique_end_of_it() {
+        let id = |s: &str| ProposalId::new(s).unwrap_or_else(|e| unreachable!("{e}"));
+        let ids = [id("20261218-143000-3fa2c1"), id("20261218-143000-b07ec1")];
+        let picked = |typed: &str| pick(&ids, typed).map(|i| i.to_string());
+        assert_eq!(
+            picked("20261218-143000-3fa2c1").ok().as_deref(),
+            Some("20261218-143000-3fa2c1")
+        );
+        assert_eq!(
+            picked("3fa2c1").ok().as_deref(),
+            Some("20261218-143000-3fa2c1")
+        );
+        assert_eq!(
+            picked("b07ec1").ok().as_deref(),
+            Some("20261218-143000-b07ec1")
+        );
+        // An end both share is refused, naming both.
+        assert_eq!(
+            picked("c1").err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "c1 ends several proposals' ids: 20261218-143000-3fa2c1, \
+                 20261218-143000-b07ec1; give more of the id"
+            )
+        );
+        // Not an id at all.
+        assert!(picked("xyz").is_err());
+        // An end no pending id has is passed on, for the lookup to refuse.
+        assert_eq!(picked("abcdef").ok().as_deref(), Some("abcdef"));
+    }
+
+    #[test]
+    fn accepting_by_a_short_id_keeps_the_fact() {
+        let (_tmp, home, memory) = setup();
+        let cook = Caller::Worker(Box::new(task(&home, "kitchen-i7", Role::Cook)));
+        remember_in(&memory, &cook, "a fact", MemoryFile::Cook, NOW)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let full = memory
+            .proposals()
+            .unwrap_or_default()
+            .first()
+            .map(|p| p.id.to_string())
+            .unwrap_or_default();
+        let short = full.rsplit('-').next().unwrap_or_default();
+        assert_eq!(
+            resolve(&memory, short).ok().map(|i| i.to_string()),
+            Some(full)
+        );
     }
 }

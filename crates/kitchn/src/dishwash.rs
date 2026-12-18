@@ -1441,7 +1441,7 @@ pub fn run(confirm: bool, ids: &[String]) -> Result<()> {
     let trash = home.root().join("trash");
     print!(
         "{}",
-        render(&crate::human::Look::stdout(), &washed, confirm, &trash)
+        render(&crate::human::Look::stdout(), &washed, confirm, &trash, ids)
     );
     let released = washed
         .iter()
@@ -1563,8 +1563,15 @@ impl Washed {
 
 /// What dishwash prints: a summary, the tasks it releases (or released)
 /// and those it keeps with why, then the next step: `--confirm` after a
-/// preview, how to restore each worktree moved to `trash` after it.
-fn render(look: &crate::human::Look, washed: &[Washed], confirm: bool, trash: &Path) -> String {
+/// preview, for the same `ids` it was given, how to restore each worktree
+/// moved to `trash` after it.
+fn render(
+    look: &crate::human::Look,
+    washed: &[Washed],
+    confirm: bool,
+    trash: &Path,
+    ids: &[String],
+) -> String {
     use crate::human::{Cell, Glyph, Table};
     use std::fmt::Write as _;
     if washed.is_empty() {
@@ -1634,7 +1641,10 @@ fn render(look: &crate::human::Look, washed: &[Washed], confirm: bool, trash: &P
             text,
             "\n{}",
             look.next(&format!(
-                "kitchn dishwash --confirm, once the owner approves   ({to}; kitchn dishwash --restore <task> brings one back)"
+                "kitchn dishwash --confirm{}, once the owner approves   ({to}; kitchn dishwash --restore <task> brings one back)",
+                ids.iter()
+                    .map(|id| " ".to_owned() + &crate::human::shell_word(id))
+                    .collect::<String>()
             ))
         );
     }
@@ -4094,7 +4104,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            render(&look, &washed, false, Path::new(TRASH)),
+            render(&look, &washed, false, Path::new(TRASH), &[]),
             "2 can be released · 1 kept   (preview: nothing was moved)\n\
              \n\
              RELEASE\n\
@@ -4127,7 +4137,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            render(&look, &washed, true, Path::new(TRASH)),
+            render(&look, &washed, true, Path::new(TRASH), &[]),
             "released 2 · kept 0 · 1 released before\n\
              \n\
              RELEASED\n\
@@ -4141,8 +4151,23 @@ mod tests {
              \x20 kitchn dishwash --restore shop-i29\n"
         );
         assert_eq!(
-            render(&look, &[], true, Path::new(TRASH)),
+            render(&look, &[], true, Path::new(TRASH), &[]),
             "Nothing open to wash.\n"
+        );
+    }
+
+    #[test]
+    fn a_scoped_preview_suggests_confirming_only_its_tasks() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/Users/dana");
+        let washed = [Washed::WouldRelease {
+            meta: washed_meta("shop-i29", Some(29)),
+            plan: Plan::Release { remove: None },
+        }];
+        let ids = ["shop-i29".to_owned()];
+        let text = render(&look, &washed, false, Path::new(TRASH), &ids);
+        assert!(
+            text.contains("\nnext: kitchn dishwash --confirm shop-i29, once the owner approves"),
+            "{text}"
         );
     }
 }

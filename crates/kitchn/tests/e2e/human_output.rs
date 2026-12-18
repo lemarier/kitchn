@@ -69,13 +69,14 @@ fn is_age(word: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A short commit id: seven hex digits.
+/// A commit id: seven or more hex digits, with `+` when its checkout had
+/// changes.
 fn is_sha(word: &str) -> bool {
-    word.len() == 7
-        && word
+    let id = word.strip_suffix('+').unwrap_or(word);
+    id.len() >= 7
+        && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && word.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 /// A date: `2026-12-18`.
@@ -158,6 +159,10 @@ fn each_commands_plain_output_reads_as_its_snapshot() {
         &["ask", "Weekdays only?", "--option", "yes", "--option", "no"],
     );
     snapshot("ask", &out(&k, ask, "kitchn ask"));
+    // The sous-chef's question is the owner's: it needs you; the cook's
+    // question waits on its sous-chef.
+    let ask = k.kitchn_as("shop-sous", &["ask", "Push the cart branch?"]);
+    snapshot("ask-owner", &out(&k, ask, "kitchn ask (sous-chef)"));
     let status = wait_for("status to show the question", || {
         let run = k.kitchn(&["status"]).ok("kitchn status");
         run.stdout.contains("blocked:question").then_some(run)
@@ -165,6 +170,8 @@ fn each_commands_plain_output_reads_as_its_snapshot() {
     snapshot("status", &stable(&k, &status.stdout, None));
 
     let answer = k.kitchn_as("shop-sous", &["answer", &id, "weekdays only"]);
+    k.kitchn(&["answer", "--by", "owner", "shop-sous", "yes"])
+        .ok("kitchn answer (owner)");
     snapshot("answer", &out(&k, answer, "kitchn answer"));
 
     // The activity and the screen's header; the screen is the fake agent's.
@@ -208,6 +215,15 @@ fn each_commands_plain_output_reads_as_its_snapshot() {
         "status-empty",
         &out(&k, Kitchen::new().kitchn(&["status"]), "kitchn status"),
     );
+}
+
+#[test]
+fn commit_ids_of_any_hex_are_made_stable() {
+    assert!(is_sha("6512751"));
+    assert!(is_sha("c0ffee1+"));
+    assert!(is_sha("0929e55f682bde14d050304c7c0b7242b098f729"));
+    assert!(!is_sha("abc12"));
+    assert!(!is_sha("cooking"));
 }
 
 #[test]

@@ -464,7 +464,8 @@ pub fn run_next(dir: &Path, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else {
-        print!("{}", render(&crate::human::Look::stdout(), &items));
+        let scope = crate::human::in_dir(dir);
+        print!("{}", render(&crate::human::Look::stdout(), &items, &scope));
     }
     Ok(())
 }
@@ -484,8 +485,9 @@ const fn cookable(state: NextState) -> bool {
 }
 
 /// Plain `kitchn next`: a summary, the issues to cook now, those that
-/// wait and why, and the best one to cook.
-fn render(look: &crate::human::Look, items: &[Item]) -> String {
+/// wait and why, and the best one to cook, run with `scope` (` -C <dir>`
+/// when the list was read from another checkout).
+fn render(look: &crate::human::Look, items: &[Item], scope: &str) -> String {
     use crate::human::{Cell, Table, Tone};
     if items.is_empty() {
         return "No open issues.\n".into();
@@ -517,7 +519,7 @@ fn render(look: &crate::human::Look, items: &[Item]) -> String {
     }
     if let Some(best) = items.iter().find(|i| cookable(i.state)) {
         text.push('\n');
-        text.push_str(&look.next(&format!("kitchn cook {}", best.number)));
+        text.push_str(&look.next(&format!("kitchn cook{scope} {}", best.number)));
         text.push('\n');
     }
     text
@@ -878,7 +880,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            render(&look, &items),
+            render(&look, &items, ""),
             "2 ready to cook · 2 waiting\n\
              \n\
              READY\n\
@@ -897,10 +899,10 @@ mod tests {
         let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
         let waiting = [listed(4, "Email the receipt", NextState::Pr, "PR #9 open")];
         assert_eq!(
-            render(&look, &waiting),
+            render(&look, &waiting, ""),
             "0 ready to cook · 1 waiting\n\nWAITING\n  #4  Email the receipt  PR #9 open\n"
         );
-        assert_eq!(render(&look, &[]), "No open issues.\n");
+        assert_eq!(render(&look, &[], ""), "No open issues.\n");
     }
 
     #[test]
@@ -916,9 +918,19 @@ mod tests {
             "ready",
         )];
         assert!(
-            render(&look, &long).contains("\n  #45  Retry failed webhook deliveries…\n"),
+            render(&look, &long, "").contains("\n  #45  Retry failed webhook deliveries…\n"),
             "{}",
-            render(&look, &long)
+            render(&look, &long, "")
+        );
+    }
+
+    #[test]
+    fn the_suggestion_cooks_in_the_checkout_that_was_read() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
+        let items = [listed(45, "Retry", NextState::Ready, "ready")];
+        assert!(
+            render(&look, &items, " -C '/src/my shop'")
+                .ends_with("\nnext: kitchn cook -C '/src/my shop' 45\n")
         );
     }
 }

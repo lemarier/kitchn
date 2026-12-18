@@ -194,8 +194,48 @@ pub fn run(json: bool, record: bool, paths: bool, ids: &[String]) -> Result<()> 
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    write!(out, "{}", render(&Look::stdout(), &rows, paths))?;
+    let asks = if ids.is_empty() {
+        owner_questions(&home)
+    } else {
+        Vec::new()
+    };
+    write!(out, "{}", render(&Look::stdout(), &rows, &asks, paths))?;
     Ok(())
+}
+
+/// A sous-chef's open question to the owner.
+#[derive(Debug)]
+struct Asked {
+    /// The sous-chef's project.
+    project: String,
+    n: u32,
+    text: String,
+    at: String,
+}
+
+/// Every sous-chef's open questions to the owner, oldest first.
+fn owner_questions(home: &Home) -> Vec<Asked> {
+    let Ok(dirs) = fs::read_dir(home.root().join("sous")) else {
+        return Vec::new();
+    };
+    let mut asks: Vec<Asked> = dirs
+        .filter_map(std::result::Result::ok)
+        .filter_map(|d| d.file_name().to_str().map(str::to_owned))
+        .filter_map(|project| Some((crate::sous::task_id(&project).ok()?, project)))
+        .flat_map(|(id, project)| {
+            kitchn_core::questions(home, &id)
+                .into_iter()
+                .filter(kitchn_core::Question::is_open)
+                .map(move |q| Asked {
+                    project: project.clone(),
+                    n: q.n,
+                    text: q.text,
+                    at: q.asked_at,
+                })
+        })
+        .collect();
+    asks.sort_by(|a, b| a.at.cmp(&b.at));
+    asks
 }
 
 /// A task as plain `status` shows it.
@@ -208,20 +248,24 @@ struct Row {
     output: std::path::PathBuf,
 }
 
-/// Where a state is grouped.
+/// Where a task is grouped. What needs the owner are the sous-chefs'
+/// questions, not tasks: a cook's question goes to its sous-chef.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
-    NeedsYou,
+    /// Failed, or held by a prompt in its tab.
+    Stuck,
+    /// At work, or waiting on its sous-chef's answer.
     Working,
     Settled,
 }
 
 impl Group {
-    const ALL: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Settled];
+    const ALL: [Self; 3] = [Self::Stuck, Self::Working, Self::Settled];
 
-    const fn of(state: &TaskState) -> Self {
+    fn of(state: &TaskState) -> Self {
         match state {
-            TaskState::Blocked(_) | TaskState::Failed => Self::NeedsYou,
+            TaskState::Blocked(kind) if kind == "question" => Self::Working,
+            TaskState::Blocked(_) | TaskState::Failed => Self::Stuck,
             TaskState::Working | TaskState::Starting => Self::Working,
             TaskState::Done => Self::Settled,
         }
@@ -229,7 +273,7 @@ impl Group {
 
     const fn heading(self) -> &'static str {
         match self {
-            Self::NeedsYou => "NEEDS YOU",
+            Self::Stuck => "STUCK",
             Self::Working => "WORKING",
             Self::Settled => "SETTLED",
         }
@@ -237,18 +281,17 @@ impl Group {
 
     fn count(self, n: usize) -> String {
         match self {
-            Self::NeedsYou if n == 1 => "1 needs you".into(),
-            Self::NeedsYou => format!("{n} need you"),
+            Self::Stuck => format!("{n} stuck"),
             Self::Working => format!("{n} working"),
             Self::Settled => format!("{n} settled"),
         }
     }
 }
 
-/// Plain `status`: a summary, the tasks grouped as the board groups them,
-/// and the next step when something waits on the owner.
-fn render(look: &Look, rows: &[Row], paths: bool) -> String {
-    if rows.is_empty() {
+/// Plain `status`: a summary, the sous-chefs' questions to the owner, the
+/// tasks grouped by what they need, and the next step.
+fn render(look: &Look, rows: &[Row], asks: &[Asked], paths: bool) -> String {
+    if rows.is_empty() && asks.is_empty() {
         return format!("Nothing open.\n{}\n", look.next("kitchn cook \"<task>\""));
     }
     let counts: Vec<(Group, usize)> = Group::ALL
@@ -260,33 +303,50 @@ fn render(look: &Look, rows: &[Row], paths: bool) -> String {
             )
         })
         .collect();
-    let summary = counts
-        .iter()
-        .filter(|(_, n)| *n > 0)
-        .map(|(g, n)| g.count(*n))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let mut text = format!("{summary}\n\n");
+    let mut summary: Vec<String> = Vec::new();
+    match asks.len() {
+        0 => {}
+        1 => summary.push("1 question needs you".into()),
+        n => summary.push(format!("{n} questions need you")),
+    }
+    summary.extend(
+        counts
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(g, n)| g.count(*n)),
+    );
+    let mut text = format!("{}\n\n", summary.join(" · "));
     let mut table = Table::with_flex(2);
     let mut headings = Vec::new();
+    if !asks.is_empty() {
+        headings.push((0, "NEEDS YOU"));
+    }
+    for q in asks {
+        table.row(vec![
+            look.glyph_cell(Glyph::Asks),
+            Cell::new(format!("Q{}", q.n)).tone(Tone::Owner),
+            Cell::new(format!("{}'s sous-chef: {}", q.project, q.text)),
+            Cell::new(""),
+            Cell::new(""),
+            Cell::new(look.ago(&q.at)).right(),
+        ]);
+    }
     for (group, n) in &counts {
         if *n == 0 {
             continue;
         }
         headings.push((table.len(), group.heading()));
         for r in rows.iter().filter(|r| Group::of(&r.state) == *group) {
-            let glyph = Glyph::of_state(&r.state);
-            let named = human::named(&r.meta);
             let tone = match group {
-                Group::NeedsYou if r.state == TaskState::Failed => Tone::Failed,
-                Group::NeedsYou => Tone::Owner,
+                Group::Stuck if r.state == TaskState::Failed => Tone::Failed,
+                Group::Stuck => Tone::Owner,
                 Group::Working => Tone::Work,
                 Group::Settled => Tone::Done,
             };
             let mut cells = vec![
-                Cell::new(look.glyph(glyph)),
+                look.glyph_cell(Glyph::of_state(&r.state)),
                 Cell::new(r.meta.id.as_str()),
-                Cell::new(named),
+                Cell::new(human::named(&r.meta)),
                 Cell::new(r.meta.agent.to_string()),
                 Cell::new(r.state.to_string()).tone(tone),
                 Cell::new(r.heard.as_deref().map(|h| look.ago(h)).unwrap_or_default()).right(),
@@ -297,8 +357,7 @@ fn render(look: &Look, rows: &[Row], paths: bool) -> String {
             table.row(cells);
         }
     }
-    let lines = table.lines(look, 2);
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in table.lines(look, 2).iter().enumerate() {
         if let Some((_, heading)) = headings.iter().find(|(at, _)| *at == i) {
             text.push_str(&look.section(heading));
             text.push('\n');
@@ -306,13 +365,18 @@ fn render(look: &Look, rows: &[Row], paths: bool) -> String {
         text.push_str(line);
         text.push('\n');
     }
-    let waiting = counts.first().map_or(0, |(_, n)| *n);
-    if waiting > 0 {
-        let what = if waiting == 1 { "it" } else { "them" };
+    let stuck = rows.iter().find(|r| Group::of(&r.state) == Group::Stuck);
+    let next = match (asks.first(), stuck) {
+        (Some(q), _) => Some(format!(
+            "kitchn board to answer Q{} ({}'s sous-chef)",
+            q.n, q.project
+        )),
+        (None, Some(r)) => Some(format!("kitchn peek {} to see why it stopped", r.meta.id)),
+        (None, None) => None,
+    };
+    if let Some(next) = next {
         text.push('\n');
-        text.push_str(&look.next(&format!(
-            "kitchn board to answer or settle {what} (kitchn peek <task> to look first)"
-        )));
+        text.push_str(&look.next(&next));
         text.push('\n');
     }
     text
@@ -489,22 +553,64 @@ mod tests {
 
     const NOW: &str = "2026-12-18T15:00:00Z";
 
+    fn asked(project: &str, n: u32, text: &str) -> Asked {
+        Asked {
+            project: project.into(),
+            n,
+            text: text.into(),
+            at: "2026-12-18T14:36:00Z".into(),
+        }
+    }
+
     #[test]
-    fn plain_status_groups_tasks_as_the_board_does() {
+    fn plain_status_puts_the_owners_questions_first_and_a_cooks_under_working() {
         let look = Look::plain(NOW, "/Users/dana");
+        let asks = [asked("shop", 3, "push #4 and open its PR?")];
         assert_eq!(
-            render(&look, &rows(), false),
-            "2 need you · 1 working · 1 settled\n\
+            render(&look, &rows(), &asks, false),
+            "1 question needs you · 1 stuck · 2 working · 1 settled\n\
              \n\
              NEEDS YOU\n\
-             \x20 shop-i4   #4 shop i4 work  claude  blocked:question  12m\n\
-             \x20 shop-i7   #7 shop i7 work  claude  failed             2d\n\
+             \x20 Q3        shop's sous-chef: push #4 and open its PR?                            24m\n\
+             STUCK\n\
+             \x20 shop-i7   #7 shop i7 work                             claude  failed             2d\n\
              WORKING\n\
-             \x20 shop-tax  shop tax work    claude  working            2m\n\
+             \x20 shop-i4   #4 shop i4 work                             claude  blocked:question  12m\n\
+             \x20 shop-tax  shop tax work                               claude  working            2m\n\
              SETTLED\n\
-             \x20 shop-i9   #9 shop i9 work  claude  done               4h\n\
+             \x20 shop-i9   #9 shop i9 work                             claude  done               4h\n\
              \n\
-             next: kitchn board to answer or settle them (kitchn peek <task> to look first)\n"
+             next: kitchn board to answer Q3 (shop's sous-chef)\n"
+        );
+    }
+
+    #[test]
+    fn a_cooks_question_alone_needs_nobody_but_its_sous_chef() {
+        let look = Look::plain(NOW, "/h");
+        let one = [row(
+            "shop-i4",
+            Some(4),
+            TaskState::Blocked("question".into()),
+            NOW,
+        )];
+        let text = render(&look, &one, &[], false);
+        assert!(text.starts_with("1 working\n\nWORKING\n"), "{text}");
+        assert!(!text.contains("next:"), "{text}");
+        let failed = [row("shop-i7", Some(7), TaskState::Failed, NOW)];
+        assert!(
+            render(&look, &failed, &[], false)
+                .ends_with("\nnext: kitchn peek shop-i7 to see why it stopped\n")
+        );
+    }
+
+    #[test]
+    fn a_sous_chefs_question_shows_with_no_task_open() {
+        let look = Look::plain(NOW, "/h");
+        let asks = [asked("shop", 1, "start the next cook?")];
+        assert_eq!(
+            render(&look, &[], &asks, false),
+            "1 question needs you\n\nNEEDS YOU\n  Q1  shop's sous-chef: start the next cook?  24m\n\
+             \nnext: kitchn board to answer Q1 (shop's sous-chef)\n"
         );
     }
 
@@ -513,18 +619,18 @@ mod tests {
         let look = Look::plain(NOW, "/Users/dana");
         let one = [row("shop-tax", None, TaskState::Working, NOW)];
         assert_eq!(
-            render(&look, &one, true),
+            render(&look, &one, &[], true),
             "1 working\n\nWORKING\n  shop-tax  shop tax work  claude  working  now  \
              ~/.kitchn-rex/tasks/shop-tax/report.md\n"
         );
-        assert!(!render(&look, &one, false).contains("report.md"));
+        assert!(!render(&look, &one, &[], false).contains("report.md"));
     }
 
     #[test]
     fn nothing_open_says_what_to_do() {
         let look = Look::plain(NOW, "/h");
         assert_eq!(
-            render(&look, &[], false),
+            render(&look, &[], &[], false),
             "Nothing open.\nnext: kitchn cook \"<task>\"\n"
         );
     }
@@ -535,9 +641,9 @@ mod tests {
             fancy: true,
             ..Look::plain(NOW, "/h")
         };
-        let text = render(&look, &rows(), false);
+        let text = render(&look, &rows(), &[], false);
         assert!(text.contains("\x1b[31m✗\x1b[0m"), "{text}");
         assert!(text.contains("\x1b[31mfailed\x1b[0m"), "{text}");
-        assert!(text.contains("\x1b[1mNEEDS YOU\x1b[0m"), "{text}");
+        assert!(text.contains("\x1b[1mSTUCK\x1b[0m"), "{text}");
     }
 }

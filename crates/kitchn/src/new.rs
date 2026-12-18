@@ -27,6 +27,21 @@ fn trust_lines(home: &Home, project: &str, root: &Path) -> Vec<String> {
     untrusted_lines(&files, &station_agents(&config), &main)
 }
 
+/// What `kitchn new` says when the project's sous-chef is off: nothing was
+/// opened, and how to turn it on.
+fn off_report(look: &Look, name: &str, dir: &Path, facts: &[(&str, String)]) -> String {
+    report(
+        look,
+        Glyph::Warn,
+        &format!("{name}'s sous-chef is off: its sous-chef and board were not opened"),
+        facts,
+        &format!(
+            "kitchn souschef on{}, then kitchn new again",
+            crate::human::in_dir(dir)
+        ),
+    )
+}
+
 /// The settings row on a first run, before `kitchn setup`.
 fn first_time(home: &Home) -> Option<(&'static str, String)> {
     (!home.root().join("config.json").exists()).then(|| {
@@ -85,9 +100,7 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
         facts.extend(trust_lines(home, name, m).into_iter().map(|l| ("trust", l)));
     }
     crate::watch::ensure_running(home)?;
-    crate::sous::ensure(dir, None, false)?;
-    print!(
-        "{}",
+    let text = if crate::sous::ensure(dir, None, false)? {
         report(
             &Look::stdout(),
             Glyph::Done,
@@ -97,7 +110,10 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
             &facts,
             "cook in one of them: kitchn cook --repo <name> \"<task>\", or \"<name>: <task>\" (n on the board)",
         )
-    );
+    } else {
+        off_report(&Look::stdout(), name, dir, &facts)
+    };
+    print!("{text}");
     Ok(())
 }
 
@@ -128,9 +144,7 @@ pub fn run_new(dir: &Path) -> Result<()> {
             .map(|l| ("trust", l)),
     );
     crate::watch::ensure_running(&home)?;
-    crate::sous::ensure(&repo.root, None, false)?;
-    print!(
-        "{}",
+    let text = if crate::sous::ensure(&repo.root, None, false)? {
         report(
             &Look::stdout(),
             Glyph::Done,
@@ -141,7 +155,10 @@ pub fn run_new(dir: &Path) -> Result<()> {
             &facts,
             "tell the sous-chef what to cook, or press n on the board",
         )
-    );
+    } else {
+        off_report(&Look::stdout(), &repo.name, &repo.root, &facts)
+    };
+    print!("{text}");
     Ok(())
 }
 
@@ -176,5 +193,19 @@ mod tests {
     fn no_remote_gets_no_hint() {
         assert_eq!(local_hint(None), None);
         assert_eq!(local_hint(Some("/srv/notes.git")), None);
+    }
+
+    #[test]
+    fn an_off_sous_chef_is_said_and_how_to_turn_it_on() {
+        let look = Look::plain("2026-12-18T15:00:00Z", "/h");
+        let facts = [("repository", "GitHub acme/shop · gh".to_owned())];
+        assert_eq!(
+            off_report(&look, "shop", Path::new("/src/shop"), &facts),
+            "shop's sous-chef is off: its sous-chef and board were not opened\n\
+             \n\
+             \x20 repository  GitHub acme/shop · gh\n\
+             \n\
+             next: kitchn souschef on -C /src/shop, then kitchn new again\n"
+        );
     }
 }

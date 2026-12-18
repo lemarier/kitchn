@@ -11,6 +11,7 @@ use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use kitchn_core::{Role, TaskMeta, TaskState};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// What a line or a cell means, which sets its colour (the board's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,9 +105,6 @@ pub fn fancy(terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
 /// goal must not push every other column off a line.
 pub const PIPE_WIDTH: usize = 120;
 
-/// The fewest columns a table's flexible column is cut to.
-const MIN_FLEX: usize = 20;
-
 /// How one command's output looks.
 #[derive(Debug, Clone)]
 pub struct Look {
@@ -182,6 +180,17 @@ impl Look {
             self.paint(g.tone(), g.text())
         } else {
             String::new()
+        }
+    }
+
+    /// A table cell holding the glyph, coloured; empty when glyphs are off.
+    /// Its width is the glyph's, not its colour codes'.
+    #[must_use]
+    pub fn glyph_cell(&self, g: Glyph) -> Cell {
+        if self.fancy {
+            Cell::new(g.text()).tone(g.tone())
+        } else {
+            Cell::default()
         }
     }
 
@@ -280,18 +289,60 @@ pub fn tilde(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// `text` in at most `width` characters, ending in `…` (after no space)
-/// when cut.
+/// How many terminal cells `text` takes: a wide character counts two.
+#[must_use]
+pub fn cells(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// `text` in at most `width` terminal cells, ending in `…` (after no
+/// space) when cut.
 #[must_use]
 pub fn cut(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    if cells(text) <= width {
         return text.to_owned();
     }
     if width == 0 {
         return String::new();
     }
-    let kept: String = text.chars().take(width - 1).collect();
+    let mut kept = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > width - 1 {
+            break;
+        }
+        used += w;
+        kept.push(c);
+    }
     format!("{}…", kept.trim_end())
+}
+
+/// ` -C <dir>` for a suggested command when the command ran with `-C dir`
+/// other than the current folder; empty otherwise.
+#[must_use]
+pub fn in_dir(dir: &Path) -> String {
+    if dir == Path::new(".") {
+        String::new()
+    } else {
+        let shown = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        format!(" -C {}", shell_word(&shown.display().to_string()))
+    }
+}
+
+/// `text` as one shell word: as it is when nothing in it needs quoting,
+/// else in single quotes.
+#[must_use]
+pub fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+@%:,=~".contains(c));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
 }
 
 /// A cell of a [`Table`].
@@ -373,7 +424,7 @@ impl Table {
                 self.rows
                     .iter()
                     .filter_map(|r| r.get(c))
-                    .map(|cell| cell.text.chars().count())
+                    .map(|cell| cells(&cell.text))
                     .max()
                     .unwrap_or(0)
             })
@@ -388,7 +439,8 @@ impl Table {
                 .filter(|(c, _)| *c != flex)
                 .map(|(_, w)| *w)
                 .sum();
-            let room = width.saturating_sub(indent + gaps + others).max(MIN_FLEX);
+            // What is left, however little: the line keeps to the width.
+            let room = width.saturating_sub(indent + gaps + others);
             if let Some(w) = widths.get_mut(flex) {
                 *w = (*w).min(room);
             }
@@ -408,7 +460,7 @@ impl Table {
                     first = false;
                     let cell = row.get(c).cloned().unwrap_or_default();
                     let text = cut(&cell.text, *width);
-                    let pad = " ".repeat(width.saturating_sub(text.chars().count()));
+                    let pad = " ".repeat(width.saturating_sub(cells(&text)));
                     let shown = cell
                         .tone
                         .map_or_else(|| text.clone(), |t| look.paint(t, &text));
@@ -506,13 +558,22 @@ pub fn error_line(e: &anyhow::Error, verbose: bool) -> String {
 /// something; the causes between are left out.
 #[must_use]
 pub fn short(e: &anyhow::Error) -> String {
-    let top = e.to_string();
-    let root = e.root_cause().to_string();
+    let top = one_line(&e.to_string());
+    let root = one_line(&e.root_cause().to_string());
     if top.contains(&root) {
         top
     } else {
         format!("{top}: {root}")
     }
+}
+
+/// `text` on one line: its lines joined with "; ".
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
@@ -586,7 +647,10 @@ mod tests {
         assert_eq!(cut("export invoices", 15), "export invoices");
         assert_eq!(cut("export invoices", 8), "export…");
         assert_eq!(cut("export invoices", 9), "export i…");
-        assert_eq!(cut("漢字漢字", 3), "漢字…");
+        // Wide characters take two cells each.
+        assert_eq!(cut("漢字漢字", 5), "漢字…");
+        assert_eq!(cut("漢字漢字", 4), "漢…");
+        assert_eq!(cells(&cut("漢字漢字", 4)), 3);
         assert_eq!(cut("abc", 0), "");
     }
 
@@ -630,12 +694,14 @@ mod tests {
                 "  #120  tax                    12h"
             ]
         );
-        // Never below MIN_FLEX columns, however narrow.
+        // However narrow, the line keeps to the width the title is given.
         let tiny = Look {
-            width: Some(5),
+            width: Some(20),
             ..look
         };
-        assert!(table().lines(&tiny, 2)[0].contains("show the cart total…"));
+        let lines = table().lines(&tiny, 2);
+        assert_eq!(lines[0], "  #8    show t…   2m");
+        assert!(lines.iter().all(|l| cells(l) <= 20), "{lines:?}");
     }
 
     #[test]
@@ -655,6 +721,37 @@ mod tests {
             ),
             "shop is ready\n\n  repository  acme/shop\n  tab         open\n\nnext: cook something\n"
         );
+    }
+
+    #[test]
+    fn a_glyph_column_is_as_wide_as_the_glyph_not_its_colour() {
+        let look = Look {
+            fancy: true,
+            width: Some(20),
+            ..Look::plain(NOW, "/h")
+        };
+        let mut t = Table::with_flex(1);
+        t.row(vec![
+            look.glyph_cell(Glyph::Failed),
+            Cell::new("a long title to cut"),
+        ]);
+        let line = t.lines(&look, 0).remove(0);
+        // 20 cells: the glyph, two spaces, and 17 for the title.
+        assert_eq!(line, "\x1b[31m✗\x1b[0m  a long title to…");
+        assert!(
+            Look::plain(NOW, "/h")
+                .glyph_cell(Glyph::Failed)
+                .text
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_word_is_quoted_for_the_shell_only_when_needed() {
+        assert_eq!(shell_word("/src/shop"), "/src/shop");
+        assert_eq!(shell_word("/src/my shop"), "'/src/my shop'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
     }
 
     #[test]
@@ -710,6 +807,11 @@ mod tests {
         assert_eq!(
             error_line(&deep, true),
             "kitchn: reading the board: loading task shop-i9: no such task"
+        );
+        let lines = anyhow::anyhow!("records:\nr-1\nr-2").context("dishwash");
+        assert_eq!(
+            error_line(&lines, false),
+            "kitchn: dishwash: records:; r-1; r-2"
         );
         let alone = anyhow::anyhow!("the answer is empty");
         assert_eq!(error_line(&alone, false), "kitchn: the answer is empty");

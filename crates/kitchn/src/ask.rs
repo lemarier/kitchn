@@ -159,13 +159,24 @@ fn asked(look: &crate::human::Look, to: &str) -> String {
     )
 }
 
-/// What `kitchn answer` prints once delivered. Its first line starts with
-/// "answered " in a pipe: the board reads it so.
-fn answer_said(look: &crate::human::Look, whom: &str, qs: &str, text: &str, told: bool) -> String {
-    let told = if told {
-        "\n  its sous-chef was told"
-    } else {
-        ""
+/// What `kitchn answer` prints once delivered, with what became of the
+/// sous-chef's copy. Its first line starts with "answered " in a pipe: the
+/// board reads it so.
+fn answer_said(
+    look: &crate::human::Look,
+    whom: &str,
+    qs: &str,
+    text: &str,
+    told: Option<crate::sous::Delivery>,
+) -> String {
+    use crate::sous::Delivery;
+    let told = match told {
+        Some(Delivery::Told) => "\n  its sous-chef was told",
+        Some(Delivery::Queued) => "\n  its sous-chef is told once it can take it",
+        Some(Delivery::Off) => {
+            "\n  recorded; the sous-chef is off, so it was not told (kitchn souschef on)"
+        }
+        None => "",
     };
     format!(
         "{}{told}\n",
@@ -372,7 +383,7 @@ fn answer_in(
                 "the sous-chef",
                 &qs,
                 &text,
-                false
+                None
             )
         );
         return Ok(());
@@ -404,7 +415,11 @@ fn answer_in(
         kitchn_core::ActivityKind::Question,
         &format!("{who} answered {qs}: {text}"),
     );
-    let told = by == AnswerBy::Owner && told_sous(home, &meta, &qs, &text);
+    let told = if by == AnswerBy::Owner {
+        told_sous(home, &meta, &qs, &text)
+    } else {
+        None
+    };
     let whom = crate::human::id_named(&meta);
     print!(
         "{}",
@@ -413,24 +428,21 @@ fn answer_in(
     Ok(())
 }
 
-/// Tells the sous-chef the owner's answer to a worker. Relayed answers
-/// come from the sous-chef's tab, so it knows already. The answer is
-/// delivered either way: a sous-chef not told is a warning, and false.
-fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> bool {
-    let sent = tell_sous(
-        meta,
-        &format!(
-            "kitchn: {} answered {} ({}) {qs}: {text}",
-            owner(home),
-            label(meta),
-            meta.id,
-        ),
+/// Tells the sous-chef the owner's answer to a worker (relayed answers
+/// come from the sous-chef's tab, so it knows already) and says what became
+/// of it. The answer is delivered either way: a failure is a warning.
+fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> Option<crate::sous::Delivery> {
+    let line = format!(
+        "kitchn: {} answered {} ({}) {qs}: {text}",
+        owner(home),
+        label(meta),
+        meta.id,
     );
-    match sent {
-        Ok(()) => true,
+    match crate::sous::tell_how(&meta.root, &line).context("the sous-chef did not get it") {
+        Ok(how) => Some(how),
         Err(e) => {
             eprintln!("warning: {}", crate::human::short(&e));
-            false
+            None
         }
     }
 }
@@ -958,14 +970,38 @@ mod tests {
     #[test]
     fn an_answer_echoes_what_was_sent_and_starts_as_the_board_reads_it() {
         let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
-        let said = answer_said(&look, "shop-i8 (#8 cart total)", "Q1", "with tax", true);
+        let said = answer_said(
+            &look,
+            "shop-i8 (#8 cart total)",
+            "Q1",
+            "with tax",
+            Some(crate::sous::Delivery::Told),
+        );
         assert_eq!(
             said,
             "answered Q1 of shop-i8 (#8 cart total): with tax\n  its sous-chef was told\n"
         );
         assert_eq!(
-            answer_said(&look, "the sous-chef", "Q3, Q4", "yes", false),
+            answer_said(&look, "the sous-chef", "Q3, Q4", "yes", None),
             "answered Q3, Q4 of the sous-chef: yes\n"
         );
+        let off = answer_said(
+            &look,
+            "shop-i8 (x)",
+            "Q1",
+            "no",
+            Some(crate::sous::Delivery::Off),
+        );
+        assert!(off.ends_with(
+            "\n  recorded; the sous-chef is off, so it was not told (kitchn souschef on)\n"
+        ));
+        let queued = answer_said(
+            &look,
+            "shop-i8 (x)",
+            "Q1",
+            "no",
+            Some(crate::sous::Delivery::Queued),
+        );
+        assert!(queued.ends_with("\n  its sous-chef is told once it can take it\n"));
     }
 }

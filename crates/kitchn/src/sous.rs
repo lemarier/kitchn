@@ -965,12 +965,31 @@ fn record_codex_session(sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
 /// cannot take now (busy, opening message not yet received) waits there
 /// for the next drain.
 pub fn tell(dir: &Path, text: &str) -> Result<()> {
+    tell_how(dir, text).map(drop)
+}
+
+/// What became of a line for the sous-chef.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Typed into its tab, or in the opening message of a tab it reopened.
+    Told,
+    /// Waiting in its outbox: typed once it can take it.
+    Queued,
+    /// It is off: nothing was sent or kept.
+    Off,
+}
+
+/// [`tell`], saying what became of the line.
+///
+/// # Errors
+/// As [`tell`].
+pub fn tell_how(dir: &Path, text: &str) -> Result<Delivery> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let (_, name, _) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
     if sous.is_off() {
-        return Ok(());
+        return Ok(Delivery::Off);
     }
     let key = crate::outbox::Key::line();
     let open = || -> Result<bool> {
@@ -979,14 +998,24 @@ pub fn tell(dir: &Path, text: &str) -> Result<()> {
             None => Ok(false),
         }
     };
+    let typed = |t: crate::outbox::Told| {
+        let reached = t.reached();
+        told(&name, t);
+        if reached {
+            Delivery::Told
+        } else {
+            Delivery::Queued
+        }
+    };
     if open()? {
-        return crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(|t| told(&name, t));
+        return crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(typed);
     }
     match ensure_by(dir, Some(text), false, Trigger::Auto(Cause::PaneGone))? {
-        Ensured::Off | Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(()),
+        Ensured::Off => Ok(Delivery::Off),
+        Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(Delivery::Told),
         // Another kitchn opened it meanwhile: the line was not in its start.
         Ensured::Open | Ensured::BoardAdded => {
-            crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(|t| told(&name, t))
+            crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(typed)
         }
         Ensured::Capped => {
             bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")

@@ -160,13 +160,19 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
 /// `kitchn tell TASK TEXT`: an order typed into a worker's tab as "Order
 /// from the sous-chef: …", and recorded in its feed.
 pub fn run_tell(task: &str, text: &str) -> Result<()> {
-    let home = Home::from_env()?;
-    let rex = RexCli::from_env();
-    let meta = home.load(&TaskId::new(task)?)?;
+    tell_in(&Home::from_env()?, &RexCli::from_env(), task, text)
+}
+
+/// [`run_tell`] in `home`. Under the house lock, so a dishwash pass never
+/// closes a pane between this order and its own last look at the worker; an
+/// earlier `kitchn done` no longer stands once the worker has new work.
+fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
     let text = unsigned(&one_line(text)).to_owned();
     if text.is_empty() {
         bail!("an empty order says nothing");
     }
+    let _lock = home.lock()?;
+    let mut meta = home.load(&TaskId::new(task)?)?;
     let block = meta
         .block
         .clone()
@@ -175,8 +181,11 @@ pub fn run_tell(task: &str, text: &str) -> Result<()> {
         bail!("{task}'s tab is closed: kitchn reopen {task}, then tell it again");
     }
     rex.send_line(&block, &format!("Order from the sous-chef: {text}"))?;
+    if meta.done.take().is_some() {
+        home.save(&meta)?;
+    }
     crate::activity::note(
-        &home,
+        home,
         &meta,
         kitchn_core::ActivityKind::Event,
         &format!("order: {text}"),
@@ -309,6 +318,58 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marked_cook(home: &Home) -> TaskMeta {
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "r-c1", "role": "cook", "repo": "acme/app", "root": "/r",
+            "agent": "claude", "block": "block:1",
+            "done": {"at": "2026-12-18T00:00:00Z", "why": "finished"}
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        meta
+    }
+
+    #[test]
+    fn an_order_clears_an_earlier_done_marker() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let meta = marked_cook(&home);
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        tell_in(&home, &rex, "r-c1", "one more thing").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(home.load(&meta.id).is_ok_and(|m| m.done.is_none()));
+        assert!(
+            crate::test_rex::calls(tmp.path())
+                .contains("send -s block:1 -b block:1 Order from the sous-chef: one more thing")
+        );
+    }
+
+    #[test]
+    fn an_order_to_a_closed_tab_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let meta = marked_cook(&home);
+        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
+        assert!(tell_in(&home, &rex, "r-c1", "hello").is_err());
+        assert!(tell_in(&home, &rex, "r-c1", "  ").is_err());
+        assert!(home.load(&meta.id).is_ok_and(|m| m.done.is_some()));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+    }
+
+    #[test]
+    fn an_order_waits_for_the_house_lock() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        marked_cook(&home);
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let lock = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let (h, r) = (home.clone(), rex.clone());
+        let told = std::thread::spawn(move || tell_in(&h, &r, "r-c1", "go").is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+        drop(lock);
+        assert!(told.join().unwrap_or(false));
+    }
 
     #[test]
     fn answerers_read_from_the_command_line() {

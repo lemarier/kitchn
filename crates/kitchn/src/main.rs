@@ -30,6 +30,8 @@ mod setup;
 mod setup_tui;
 mod sous;
 mod status;
+#[cfg(test)]
+mod test_rex;
 mod tidy;
 mod util;
 mod watch;

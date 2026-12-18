@@ -303,6 +303,30 @@ fn reopened(mut meta: TaskMeta, window: String, block: kitchn_core::BlockId) -> 
     meta
 }
 
+/// What reopening starts from, read under the house lock.
+#[derive(Debug)]
+enum Reopen {
+    /// Its pane is open again (another reopen won): bring it forward.
+    Focus(kitchn_core::BlockId),
+    /// The record to reopen from.
+    From(Box<TaskMeta>),
+}
+
+/// The task's record now, or the pane it already has; an error when it was
+/// released.
+fn base(home: &Home, rex: &RexCli, id: &kitchn_core::TaskId) -> Result<Reopen> {
+    let fresh = home.load(id)?;
+    if !fresh.is_open() {
+        anyhow::bail!("{id} was released");
+    }
+    if let Some(block) = fresh.block.as_ref()
+        && rex.pane_exists(block)?
+    {
+        return Ok(Reopen::Focus(block.clone()));
+    }
+    Ok(Reopen::From(Box::new(fresh)))
+}
+
 /// Reopens a closed cook's tab on its conversation; `say` is its first
 /// message.
 pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
@@ -324,11 +348,17 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         return Ok(());
     }
     // The house lock until the new tab is saved, so a dishwash cannot remove
-    // the worktree under the reopened agent.
+    // the worktree under the reopened agent; the save starts from the record
+    // read under it, so a protection made meanwhile stays.
     let _lock = home.lock()?;
-    if !home.load(&meta.id)?.is_open() {
-        anyhow::bail!("{id} was released");
-    }
+    let meta = match base(&home, &rex, &meta.id)? {
+        Reopen::Focus(block) => {
+            rex.focus(&block)?;
+            println!("{id} is still open; brought its tab to the front");
+            return Ok(());
+        }
+        Reopen::From(meta) => *meta,
+    };
     let wt = meta
         .worktree
         .clone()
@@ -597,5 +627,42 @@ mod tests {
         ) -> kitchn_core::Result<Option<String>> {
             Ok(None)
         }
+    }
+
+    #[test]
+    fn reopening_starts_from_the_record_read_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            "  'block inspect -s block:live'*) exit 0 ;;\n  'block inspect'*) exit 3 ;;",
+        );
+        let before = meta("r-c1", Role::Cook);
+        home.save(&before).unwrap_or_else(|e| unreachable!("{e}"));
+        // Protected after reopen read the record, before it took the lock.
+        let mut now = before.clone();
+        now.extra
+            .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        home.save(&now).unwrap_or_else(|e| unreachable!("{e}"));
+        let Ok(Reopen::From(base_meta)) = base(&home, &rex, &before.id) else {
+            unreachable!("the closed pane is reopened from the fresh record")
+        };
+        let saved = reopened(
+            *base_meta,
+            "window:2".into(),
+            kitchn_core::BlockId::new("block:2").unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        assert!(saved.extra_str("protected_at").is_some());
+        // Another reopen won meanwhile: its live pane is brought forward.
+        now.block =
+            Some(kitchn_core::BlockId::new("block:live").unwrap_or_else(|e| unreachable!("{e}")));
+        home.save(&now).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            matches!(base(&home, &rex, &before.id), Ok(Reopen::Focus(b)) if b.as_str() == "block:live")
+        );
+        // Released meanwhile: refused.
+        now.released_at = Some("2026-12-18T00:00:01Z".into());
+        home.save(&now).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(base(&home, &rex, &before.id).is_err());
     }
 }

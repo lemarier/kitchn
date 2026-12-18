@@ -562,12 +562,8 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
 
     let goal = plan.meta.extra_str("goal").unwrap_or_default();
     let title = tracking_title(&goal);
-    let (tracking, tracking_url) = host
-        .create_issue(&title, &tracking_body(&goal, &record.issues), &[])
-        .context(
-            "the issues were created; the tracking issue could not be confirmed and may \
-             exist already, so check the code host before retrying",
-        )?;
+    let (tracking, tracking_url) =
+        create_tracking(&host, &title, &tracking_body(&goal, &record.issues))?;
     println!("{tracking}\t{tracking_url}\t{title}");
     record.tracking = Some(tracking_url);
     save_record(&record_path, &record)?;
@@ -596,6 +592,14 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
         record.issues.len()
     ));
     Ok(())
+}
+
+/// Creates the tracking issue. A failure may come after the host made it, so
+/// the error never says it was not created.
+fn create_tracking(host: &CodeHost, title: &str, body: &str) -> Result<(u64, String)> {
+    host.create_issue(title, body, &[]).context(
+        "could not confirm whether the tracking issue was created; check the host before retrying",
+    )
 }
 
 /// Fails, naming what exists, when the code host refused some links: the
@@ -903,6 +907,28 @@ mod tests {
         }
         assert!(calls.contains("repos/acme/app/issues/9/sub_issues"));
         assert!(calls.contains("repos/acme/app/issues/2/dependencies/blocked_by"));
+    }
+
+    /// The fake gh answers `77`, which names no issue: the issue may still
+    /// exist, so the error must not say it was not created.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_tracking_answer_is_reported_as_unconfirmed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (gh, _) = crate::code_host::fake_gh_elsewhere(tmp.path());
+        let host = CodeHost::GitHub {
+            slug: "acme/app".into(),
+            gh,
+        };
+        let err = create_tracking(&host, "Plan: export", "- [ ] #1")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert_eq!(
+            err,
+            "could not confirm whether the tracking issue was created; check the host before retrying"
+        );
+        assert!(create_tracking(&CodeHost::from_repo("local/n", "gh".into()), "t", "b").is_err());
     }
 
     #[test]

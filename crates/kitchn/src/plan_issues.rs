@@ -270,18 +270,39 @@ impl Plan {
         })
     }
 
-    /// The collected `issues.json`.
+    /// The plan's current `issues.json`, in its worktree (see [`current_list`]).
     fn issues(&self) -> Result<Vec<Planned>> {
-        let path = self.tdir.join("plan/issues.json");
-        let text = fs::read_to_string(&path).unwrap_or_default();
-        if text.trim().is_empty() {
-            bail!(
-                "no issues.json for {} yet (run with --extract)",
-                self.meta.id
-            );
-        }
-        parse_issues(&text).with_context(|| format!("reading {}", path.display()))
+        current_list(
+            &self.pdir.join("issues.json"),
+            &self.tdir.join("plan/issues.json"),
+            &self.meta.id,
+        )
     }
+}
+
+/// The issue list the plan proposes now: the worktree's `issues.json`,
+/// which must exist, not be a link, and match the collected copy (a
+/// collected copy can outlive a list the gardener withdrew).
+///
+/// # Errors
+/// When it is missing, a link, different from the collected copy, or not a
+/// valid list.
+pub fn current_list(current: &Path, collected: &Path, id: &TaskId) -> Result<Vec<Planned>> {
+    if fs::symlink_metadata(current).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a link; refusing to read it", current.display());
+    }
+    let text = fs::read_to_string(current).unwrap_or_default();
+    if text.trim().is_empty() {
+        bail!("no issues.json for {id} in its worktree (run with --extract)");
+    }
+    if fs::read_to_string(collected).ok().as_deref() != Some(text.as_str()) {
+        bail!(
+            "{} differs from the collected copy {}; list the plan again",
+            current.display(),
+            collected.display()
+        );
+    }
+    parse_issues(&text).with_context(|| format!("reading {}", current.display()))
 }
 
 /// `kitchn plan issues`.
@@ -873,6 +894,28 @@ mod tests {
             err.starts_with("partly done: created #41 #42 and tracking issue #43, but 1 link(s) were refused: #42 blocked by #41"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn only_the_current_worktree_list_is_used() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (current, collected) = (tmp.path().join("wt.json"), tmp.path().join("copy.json"));
+        let id = TaskId::new("app-plan-x").unwrap_or_else(|e| unreachable!("{e}"));
+        let read = || current_list(&current, &collected, &id).map_err(|e| e.to_string());
+        // Withdrawn from the worktree, still in the collected copy: refused.
+        fs::write(&collected, PLAN).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(read().err().unwrap_or_default().contains("no issues.json"));
+        // The same list in both: read.
+        fs::write(&current, PLAN).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(read().ok(), Some(plan()));
+        // Revised since it was collected: refused.
+        fs::write(&current, r#"[{"key": "1", "title": "Other"}]"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(read().err().unwrap_or_default().contains("differs"));
+        // A link in the worktree: refused.
+        fs::remove_file(&current).unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&collected, &current).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(read().err().unwrap_or_default().contains("is a link"));
     }
 
     #[test]

@@ -59,16 +59,8 @@ pub fn detached_checkout(repo: &Repo, wt: &Path, base: Option<&str>) -> Result<S
         .trim()
         .to_owned();
     let path = wt.display().to_string();
-    if wt.is_dir() {
-        let head = crate::repo::run("git", &["-C", &path, "rev-parse", "HEAD"], None)?;
-        if head.trim() != sha {
-            bail!(
-                "{} is at another commit ({}); dishwash the task that used it, or pass --base {}",
-                wt.display(),
-                head.trim(),
-                head.trim()
-            );
-        }
+    if wt.exists() {
+        reusable(wt, &sha)?;
         return Ok(sha);
     }
     if let Some(parent) = wt.parent() {
@@ -76,6 +68,60 @@ pub fn detached_checkout(repo: &Repo, wt: &Path, base: Option<&str>) -> Result<S
     }
     repo.git(&["worktree", "add", "-q", "--detach", &path, &sha])?;
     Ok(sha)
+}
+
+/// Refuses to reuse `wt` unless it is its own checkout, detached at `sha`,
+/// with no changed tracked files: a brief must not name a commit its
+/// checkout does not hold.
+fn reusable(wt: &Path, sha: &str) -> Result<()> {
+    let path = wt.display().to_string();
+    let git = |args: &[&str]| {
+        let mut all = vec!["-C", path.as_str()];
+        all.extend_from_slice(args);
+        crate::repo::run("git", &all, None)
+    };
+    let top = git(&["rev-parse", "--show-toplevel"])
+        .with_context(|| format!("{path} exists and is not a checkout"))?;
+    let same = |a: &Path| fs::canonicalize(a).ok();
+    if same(Path::new(top.trim())) != same(wt) {
+        bail!(
+            "{path} is inside another checkout ({}), not its own",
+            top.trim()
+        );
+    }
+    if git(&["symbolic-ref", "-q", "HEAD"]).is_ok() {
+        bail!("{path} is on a branch; a research checkout is detached");
+    }
+    let head = git(&["rev-parse", "HEAD"])?;
+    if head.trim() != sha {
+        bail!(
+            "{path} is at another commit ({}); dishwash the task that used it, or pass --base {}",
+            head.trim(),
+            head.trim()
+        );
+    }
+    if !git(&["status", "--porcelain", "--untracked-files=no"])?
+        .trim()
+        .is_empty()
+    {
+        bail!("{path} has changed files; dishwash the task that used it");
+    }
+    Ok(())
+}
+
+/// `text`'s first words as a slug, else the time as `MMDD-HHMM` (from `now`,
+/// an RFC 3339 time), as kr named a plan without words.
+#[must_use]
+pub fn slug_or_time(text: &str, max: usize, now: &str) -> String {
+    let slug = slugify(text, max);
+    if !slug.is_empty() {
+        return slug;
+    }
+    let digits: String = now.chars().filter(char::is_ascii_digit).collect();
+    match (digits.get(4..8), digits.get(8..12)) {
+        (Some(day), Some(time)) => format!("{day}-{time}"),
+        _ => "untitled".to_owned(),
+    }
 }
 
 /// One research run to start.
@@ -94,13 +140,28 @@ pub struct Start<'a> {
     pub model: Option<String>,
     /// The tab or pane label.
     pub title: String,
-    /// Where it opens.
-    pub place: Place,
 }
 
-/// Writes the commis brief and record, and opens the run: its pane and
-/// where its note will be.
-pub fn start(home: &Home, rex: &RexCli, repo: &Repo, run: Start<'_>) -> Result<(Pane, PathBuf)> {
+/// A research run with its brief and record written, ready to open.
+pub struct Prepared {
+    meta: TaskMeta,
+    brief: String,
+    model: Option<String>,
+    title: String,
+    /// Where its note will be.
+    pub out: PathBuf,
+}
+
+impl Prepared {
+    /// Its task id.
+    #[must_use]
+    pub const fn id(&self) -> &TaskId {
+        &self.meta.id
+    }
+}
+
+/// Writes the commis brief and record.
+pub fn prepare(home: &Home, repo: &Repo, run: Start<'_>) -> Result<Prepared> {
     let tdir = home.task_dir(run.id);
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
     let standards_dir = install_standards(home.root())?;
@@ -124,7 +185,7 @@ pub fn start(home: &Home, rex: &RexCli, repo: &Repo, run: Start<'_>) -> Result<(
     let mut extra = BTreeMap::new();
     extra.insert("question".into(), run.question.into());
     extra.insert("base".into(), run.base_sha.into());
-    let mut meta = TaskMeta {
+    let meta = TaskMeta {
         id: run.id.clone(),
         role: Role::Commis,
         repo: repo.slug.clone(),
@@ -144,31 +205,64 @@ pub fn start(home: &Home, rex: &RexCli, repo: &Repo, run: Start<'_>) -> Result<(
     };
     home.save(&meta)?;
     let out = output_path(home, &meta);
-    let pane = Headless {
+    Ok(Prepared {
+        meta,
+        brief,
+        model: run.model,
         title: run.title,
-        cwd: run.wt,
-        task_id: run.id.as_str(),
+        out,
+    })
+}
+
+/// Releases a task whose pane did not open, so a retry is not refused.
+pub fn release_unlaunched(home: &Home, meta: &mut TaskMeta) {
+    meta.released_at = Some(now_utc());
+    meta.extra
+        .insert("launch_failed".into(), serde_json::Value::Bool(true));
+    // Best effort: the launch error is what the caller reports.
+    let _ = home.save(meta);
+}
+
+/// Opens a prepared run's pane at `place`.
+pub fn open(home: &Home, rex: &RexCli, mut p: Prepared, place: Place) -> Result<Pane> {
+    let wt = p
+        .meta
+        .worktree
+        .clone()
+        .context("research has no checkout")?;
+    let tdir = home.task_dir(&p.meta.id);
+    let opened = Headless {
+        title: p.title,
+        cwd: &wt,
+        task_id: p.meta.id.as_str(),
         task_dir: &tdir,
-        agent: run.agent,
-        args: model_args(run.model),
-        prompt: brief,
-        out: &out,
-        place: run.place,
+        agent: p.meta.agent,
+        args: model_args(p.model),
+        prompt: p.brief,
+        out: &p.out,
+        place,
     }
-    .open(rex, home)?;
-    meta.window = Some(pane.window.clone());
-    meta.block = Some(pane.block.clone());
-    home.save(&meta)?;
-    Ok((pane, out))
+    .open(rex, home);
+    let pane = match opened {
+        Ok(pane) => pane,
+        Err(e) => {
+            release_unlaunched(home, &mut p.meta);
+            return Err(e);
+        }
+    };
+    p.meta.window = Some(pane.window.clone());
+    p.meta.block = Some(pane.block.clone());
+    home.save(&p.meta)?;
+    Ok(pane)
 }
 
 /// `kitchn research`.
 pub fn run(args: ResearchArgs<'_>) -> Result<()> {
     let question = args.question.trim();
-    let slug = slugify(question, 40);
-    if slug.is_empty() {
-        bail!("research needs a question, in a few words");
+    if question.is_empty() {
+        bail!("research needs a question");
     }
+    let slug = slug_or_time(question, 40, &now_utc());
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
@@ -184,9 +278,8 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
         .join(&repo.name)
         .join(format!("research-{slug}"));
     let base_sha = detached_checkout(&repo, &wt, args.base.as_deref())?;
-    let (pane, out) = start(
+    let prepared = prepare(
         &home,
-        &rex,
         &repo,
         Start {
             id: &id,
@@ -196,9 +289,17 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
             agent,
             model,
             title: format!("research ({agent})"),
-            place: repo_place(&rex, &repo.project)?,
         },
     )?;
+    let out = prepared.out.clone();
+    let pane = match repo_place(&rex, &repo.project) {
+        Ok(place) => open(&home, &rex, prepared, place)?,
+        Err(e) => {
+            let mut meta = prepared.meta;
+            release_unlaunched(&home, &mut meta);
+            return Err(e);
+        }
+    };
     println!("{id}\t{}\t{}", pane.block, out.display());
     say(&format!(
         "Research started with {agent}: tab \"research ({agent})\" in {}",
@@ -254,6 +355,19 @@ mod tests {
             choose_worker(Some(Agent::Codex), None, (None, Some("m".into()))),
             (Agent::Codex, Some("m".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_wordless_question_is_named_by_the_time() {
+        assert_eq!(
+            slug_or_time("Why is export slow?", 40, "x"),
+            "why-is-export-slow"
+        );
+        assert_eq!(
+            slug_or_time("何が変わった？", 40, "2026-12-18T09:41:00Z"),
+            "1218-0941"
+        );
+        assert_eq!(slug_or_time("…", 40, "bad"), "untitled");
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -329,5 +443,31 @@ mod tests {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(err.contains("at another commit"), "{err}");
+    }
+
+    fn refusal(repo: &Repo, wt: &Path) -> String {
+        detached_checkout(repo, wt, None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_checkout_on_a_branch_with_changes_or_inside_another_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let root = tmp.path().join("app");
+        fs::create_dir_all(root.join("sub")).unwrap_or_else(|e| unreachable!("{e}"));
+        let repo = repo_at(&root);
+        // A folder of the main checkout is not a checkout of its own.
+        assert!(refusal(&repo, &root.join("sub")).contains("inside another checkout"));
+        // The main checkout is on a branch.
+        assert!(refusal(&repo, &root).contains("on a branch"));
+        let wt = tmp.path().join("wt/research-x");
+        detached_checkout(&repo, &wt, None).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(wt.join("tracked.txt"), "a").unwrap_or_else(|e| unreachable!("{e}"));
+        // Untracked files are fine; a changed tracked file is not.
+        assert!(detached_checkout(&repo, &wt, None).is_ok());
+        git(&wt, &["add", "tracked.txt"]);
+        assert!(refusal(&repo, &wt).contains("changed files"));
     }
 }

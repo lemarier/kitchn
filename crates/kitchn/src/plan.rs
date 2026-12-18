@@ -16,8 +16,8 @@ use kitchn_core::{
 
 use crate::cook::refuse_open;
 use crate::launch::{Interactive, kitchn_exe, model_args, repo_place};
-use crate::repo::{Repo, exclude_add, slugify};
-use crate::research::{Start, choose_worker, detached_checkout};
+use crate::repo::{Repo, exclude_add};
+use crate::research::{Prepared, Start, choose_worker, detached_checkout, slug_or_time};
 use crate::util::{now_utc, say};
 
 /// Which agents research the goal before the gardener plans it.
@@ -76,65 +76,146 @@ pub fn plan_slug(goal: &str, now: &str) -> String {
         .split_whitespace()
         .filter(|w| !w.contains("://"))
         .collect();
-    let slug = slugify(&words.join(" "), 32);
-    if !slug.is_empty() {
-        return slug;
-    }
-    // `2026-12-18T09:41:00Z` → `1218-0941`, as kr named it.
-    let digits: String = now.chars().filter(char::is_ascii_digit).collect();
-    match (digits.get(4..8), digits.get(8..12)) {
-        (Some(day), Some(time)) => format!("{day}-{time}"),
-        _ => "plan".to_owned(),
+    slug_or_time(&words.join(" "), 32, now)
+}
+
+/// A real folder at `path`, made if missing: never a link that could send
+/// the plan's files out of the checkout.
+fn own_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            bail!(
+                "{} is not a plain folder; refusing to write there",
+                path.display()
+            )
+        }
+        Ok(_) => Ok(()),
+        Err(_) => fs::create_dir(path).with_context(|| format!("creating {}", path.display())),
     }
 }
 
-/// Starts the research panes; returns the first one's pane (the tab's anchor)
-/// and the research task ids.
-fn start_research(
+/// Writes `text` to `path`, refusing a link there.
+fn write_own(path: &Path, text: &str) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a link; refusing to write through it", path.display());
+    }
+    fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Writes every research run's brief and record; none opens yet.
+fn prepare_research(
     home: &Home,
     rex: &RexCli,
     repo: &Repo,
     (id, slug, wt, base_sha, goal): (&TaskId, &str, &Path, &str, &str),
     agents: &[Agent],
-) -> Result<(Option<Pane>, Vec<String>)> {
+) -> Result<Vec<Prepared>> {
     let station = crate::launch::station(home, &repo.root, Post::Commis)?;
-    let mut anchor: Option<Pane> = None;
-    let mut ids = Vec::with_capacity(agents.len());
-    for agent in agents {
-        let rid = TaskId::new(&format!("{id}-research-{agent}"))?;
-        refuse_open(home, rex, &rid)?;
-        let (_, model) = choose_worker(Some(*agent), None, station.clone());
-        let (title, place) = match &anchor {
-            None => (format!("plan: {slug}"), repo_place(rex, &repo.project)?),
-            Some(a) => (
-                format!("research ({agent})"),
-                Place::Split {
-                    anchor: a.block.clone(),
-                    window: a.window.clone(),
-                    direction: SplitDirection::Below,
-                    ratio: 50,
+    let ids = agents
+        .iter()
+        .map(|a| TaskId::new(&format!("{id}-research-{a}")).map_err(anyhow::Error::from))
+        .collect::<Result<Vec<_>>>()?;
+    for rid in &ids {
+        refuse_open(home, rex, rid)?;
+    }
+    ids.iter()
+        .zip(agents)
+        .enumerate()
+        .map(|(n, (rid, agent))| {
+            let (_, model) = choose_worker(Some(*agent), None, station.clone());
+            crate::research::prepare(
+                home,
+                repo,
+                Start {
+                    id: rid,
+                    wt,
+                    base_sha,
+                    question: goal,
+                    agent: *agent,
+                    model,
+                    // The first pane opens the tab, which it names.
+                    title: if n == 0 {
+                        format!("plan: {slug}")
+                    } else {
+                        format!("research ({agent})")
+                    },
                 },
-            ),
-        };
-        let (pane, _) = crate::research::start(
+            )
+        })
+        .collect()
+}
+
+/// The gardener, ready to open.
+struct Gardener<'a> {
+    id: &'a TaskId,
+    slug: &'a str,
+    wt: &'a Path,
+    agent: Agent,
+    model: Option<String>,
+    brief: String,
+}
+
+/// Opens one tab: the first researcher, the gardener on its left (60%),
+/// then the other researchers under the first, so research fills the right
+/// column. Returns the gardener's pane.
+fn open_tab(
+    home: &Home,
+    rex: &RexCli,
+    repo: &Repo,
+    research: Vec<Prepared>,
+    g: Gardener<'_>,
+) -> Result<Pane> {
+    let mut research = research.into_iter();
+    let first = match research.next() {
+        Some(p) => Some(crate::research::open(
             home,
             rex,
-            repo,
-            Start {
-                id: &rid,
-                wt,
-                base_sha,
-                question: goal,
-                agent: *agent,
-                model,
-                title,
-                place,
-            },
-        )?;
-        anchor.get_or_insert(pane);
-        ids.push(rid.to_string());
+            p,
+            repo_place(rex, &repo.project)?,
+        )?),
+        None => None,
+    };
+    let split = |a: &Pane, direction, ratio| Place::Split {
+        anchor: a.block.clone(),
+        window: a.window.clone(),
+        direction,
+        ratio,
+    };
+    let place = match &first {
+        Some(a) => split(a, SplitDirection::Left, 60),
+        None => repo_place(rex, &repo.project)?,
+    };
+    let pane = Interactive {
+        title: format!("plan: {}", g.slug),
+        cwd: g.wt,
+        task_id: g.id.as_str(),
+        agent: g.agent,
+        args: model_args(g.model),
+        prompt: g.brief,
+        place,
     }
-    Ok((anchor, ids))
+    .open(rex, home)?;
+    if let Some(a) = &first {
+        for p in research {
+            crate::research::open(home, rex, p, split(a, SplitDirection::Below, 50))?;
+        }
+        // Best effort: the gardener's pane takes the keys; the plan runs either way.
+        let _ = rex.focus(&pane.block);
+    }
+    Ok(pane)
+}
+
+/// After a failed launch: releases the records whose pane never opened, so
+/// a retry is not refused. Panes that did open keep running.
+fn release_unopened(home: &Home, ids: impl IntoIterator<Item = TaskId>) {
+    for id in ids {
+        if let Ok(mut m) = home.load(&id)
+            && m.block.is_none()
+            && m.is_open()
+        {
+            crate::research::release_unlaunched(home, &mut m);
+        }
+    }
 }
 
 /// The gardener's brief, from the template.
@@ -244,49 +325,40 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     let base_sha = detached_checkout(&repo, &wt, args.base.as_deref())?;
     exclude_add(&wt, &format!("/{PLAN_DIR}/"))?;
     let pdir = wt.join(PLAN_DIR);
-    fs::create_dir_all(&pdir).with_context(|| format!("creating {}", pdir.display()))?;
+    own_dir(&pdir)?;
+    write_own(&pdir.join("goal.md"), &format!("{goal}\n"))?;
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
-    fs::write(pdir.join("goal.md"), format!("{goal}\n")).context("writing goal.md")?;
 
-    let (anchor, research) = start_research(
+    let prepared = prepare_research(
         &home,
         &rex,
         &repo,
         (&id, &slug, &wt, &base_sha, goal),
         args.research.agents(),
     )?;
-
+    let research: Vec<String> = prepared.iter().map(|p| p.id().to_string()).collect();
     let brief = render_brief(&home, &repo, (&id, &wt, &pdir, &base_sha), &research, goal)?;
     fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
-
     let mut meta = gardener_meta(&repo, &id, &wt, agent, (goal, &base_sha, &research));
     home.save(&meta)?;
 
-    let place = anchor.as_ref().map_or_else(
-        || repo_place(&rex, &repo.project),
-        |a| {
-            Ok(Place::Split {
-                anchor: a.block.clone(),
-                window: a.window.clone(),
-                direction: SplitDirection::Left,
-                ratio: 60,
-            })
-        },
-    )?;
-    let pane = Interactive {
-        title: format!("plan: {slug}"),
-        cwd: &wt,
-        task_id: id.as_str(),
+    let mut all: Vec<TaskId> = prepared.iter().map(|p| p.id().clone()).collect();
+    all.push(id.clone());
+    let gardener = Gardener {
+        id: &id,
+        slug: &slug,
+        wt: &wt,
         agent,
-        args: model_args(model),
-        prompt: brief,
-        place,
-    }
-    .open(&rex, &home)?;
-    if anchor.is_some() {
-        // Best effort: the gardener's pane takes the keys; the plan runs either way.
-        let _ = rex.focus(&pane.block);
-    }
+        model,
+        brief,
+    };
+    let pane = match open_tab(&home, &rex, &repo, prepared, gardener) {
+        Ok(pane) => pane,
+        Err(e) => {
+            release_unopened(&home, all);
+            return Err(e);
+        }
+    };
     meta.window = Some(pane.window);
     meta.block = Some(pane.block.clone());
     home.save(&meta)?;
@@ -333,6 +405,78 @@ mod tests {
     }
 
     #[test]
+    fn plan_files_are_never_written_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap_or_else(|e| unreachable!("{e}"));
+        let plan = tmp.path().join("plan");
+        own_dir(&plan).unwrap_or_else(|e| unreachable!("{e}"));
+        own_dir(&plan).unwrap_or_else(|e| unreachable!("{e}"));
+        write_own(&plan.join("goal.md"), "g").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            fs::read_to_string(plan.join("goal.md")).ok().as_deref(),
+            Some("g")
+        );
+
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&outside, &linked).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(own_dir(&linked).is_err());
+        let file_link = plan.join("goal2.md");
+        std::os::unix::fs::symlink(outside.join("victim"), &file_link)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(write_own(&file_link, "x").is_err());
+        assert!(!outside.join("victim").exists());
+        fs::write(tmp.path().join("file"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(own_dir(&tmp.path().join("file")).is_err());
+    }
+
+    #[test]
+    fn a_failed_launch_releases_only_records_without_a_pane() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let repo = Repo {
+            root: tmp.path().join("app"),
+            name: "app".into(),
+            project: "app".into(),
+            slug: "local/app".into(),
+            host: crate::code_host::CodeHost::Local { name: "app".into() },
+        };
+        let id = |s: &str| TaskId::new(s).unwrap_or_else(|e| unreachable!("{e}"));
+        let unopened = gardener_meta(
+            &repo,
+            &id("app-plan-x"),
+            tmp.path(),
+            Agent::Claude,
+            ("g", "abc", &[]),
+        );
+        let mut opened = gardener_meta(
+            &repo,
+            &id("app-plan-y"),
+            tmp.path(),
+            Agent::Claude,
+            ("g", "abc", &[]),
+        );
+        opened.block = Some(
+            kitchn_core::BlockId::new("block:01a2894e-22e7-78d1-beec-6a7dce65db6b")
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        for m in [&unopened, &opened] {
+            home.save(m).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        release_unopened(
+            &home,
+            [id("app-plan-x"), id("app-plan-y"), id("app-plan-none")],
+        );
+        let load = |s: &str| home.load(&id(s)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!load("app-plan-x").is_open());
+        assert_eq!(
+            load("app-plan-x").extra.get("launch_failed"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert!(load("app-plan-y").is_open());
+    }
+
+    #[test]
     fn the_plan_slug_drops_links_and_falls_back_to_the_time() {
         assert_eq!(
             plan_slug("Export to CSV, see https://acme.example/spec/12", "x"),
@@ -342,6 +486,6 @@ mod tests {
             plan_slug("https://acme.example/x", "2026-12-18T09:41:00Z"),
             "1218-0941"
         );
-        assert_eq!(plan_slug("…", "bad"), "plan");
+        assert_eq!(plan_slug("…", "bad"), "untitled");
     }
 }

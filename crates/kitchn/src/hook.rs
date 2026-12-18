@@ -220,13 +220,30 @@ pub fn open_runs(text: &str) -> Vec<OpenRun> {
         .collect()
 }
 
-/// Every command the agent launched, ended or not, in the log's order: its
-/// id and when it started.
+/// A command the agent launched, ended or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStart {
+    /// When (UTC, RFC 3339).
+    pub at: String,
+    pub command: String,
+    pub background: bool,
+}
+
+/// Every command the agent launched, ended or not, in the log's order.
 #[must_use]
-pub fn run_starts(text: &str) -> Vec<(String, String)> {
+pub fn run_starts(text: &str) -> Vec<RunStart> {
     text.lines()
         .filter_map(|l| match serde_json::from_str(l).ok()? {
-            RunEvent::Start { id, at, .. } => Some((id, at)),
+            RunEvent::Start {
+                at,
+                command,
+                background,
+                ..
+            } => Some(RunStart {
+                at,
+                command,
+                background,
+            }),
             RunEvent::End { .. } => None,
         })
         .collect()
@@ -363,12 +380,17 @@ mod tests {
         .into_iter()
         .flatten()
         .collect();
-        let ids: Vec<(String, String)> = run_starts(&log(&all));
+        let starts = run_starts(&log(&all));
         assert_eq!(
-            ids.iter()
-                .map(|(i, a)| (i.as_str(), a.as_str()))
+            starts
+                .iter()
+                .map(|r| (r.at.as_str(), r.command.as_str(), r.background))
                 .collect::<Vec<_>>(),
-            [("t1", "10:00"), ("b1", "10:02"), ("t2", "10:03")]
+            [
+                ("10:00", "ls", false),
+                ("10:02", "serve", true),
+                ("10:03", "sed -n 1p f", false)
+            ]
         );
         assert!(run_starts("").is_empty());
         assert!(run_starts("garbage\n{\"event\":\"end\",\"id\":\"t1\",\"at\":\"x\"}\n").is_empty());

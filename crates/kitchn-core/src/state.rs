@@ -102,6 +102,11 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
         if kind.is_symlink() {
             return Err(link_refused(&src));
         }
+        // A link left in the copy (an older collector kept them) would send
+        // this copy outside the task folder.
+        if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(link_refused(&dst));
+        }
         if kind.is_dir() {
             copy_dir(&src, &dst)?;
         } else {
@@ -254,6 +259,16 @@ mod tests {
         std::os::unix::fs::symlink(&from, &linked_dir).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(copy_dir(&linked_dir, &tmp.path().join("copy3")).is_err());
         assert!(copy_dir(&tmp.path().join("missing"), &tmp.path().join("copy4")).is_err());
+
+        // A link already in the copy is refused, not written through.
+        let (from5, to5) = (tmp.path().join("plan5"), tmp.path().join("copy5"));
+        fs::create_dir_all(&from5).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(&to5).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(from5.join("plan.md"), "new").unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&secret, to5.join("plan.md"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(copy_dir(&from5, &to5).is_err());
+        assert_eq!(fs::read_to_string(&secret).ok().as_deref(), Some("s"));
     }
     use crate::rex::{ProgramStatus, StatusRecord};
     use crate::task::{BlockId, TaskId};

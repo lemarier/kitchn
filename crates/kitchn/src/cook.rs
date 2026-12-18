@@ -12,7 +12,7 @@ use kitchn_core::{
 };
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
-use crate::repo::{MAX_SUFFIX, Repo, attempts, cook_worktree, exclude_add, run, slugify};
+use crate::repo::{Repo, attempt_of, cook_worktree, exclude_add, next_suffix, run, slugify};
 use crate::util::{now_utc, say};
 
 /// The options of `kitchn cook`.
@@ -138,11 +138,12 @@ impl Order {
         &self,
         repo: &Repo,
         home: &Home,
+        rex: &impl Rex,
         body: &str,
         base: Option<String>,
     ) -> Result<(String, Option<StackInfo>)> {
         match self {
-            Self::Issue(n) => choose_base(repo, home, *n, body, base),
+            Self::Issue(n) => choose_base(repo, home, rex, *n, body, base),
             Self::Written(_) => Ok((base.unwrap_or_else(|| repo.default_base()), None)),
         }
     }
@@ -190,36 +191,39 @@ pub fn refuse_open(home: &Home, rex: &impl Rex, id: &TaskId) -> Result<()> {
     Ok(())
 }
 
-/// A new cook's key: `key` when no task holds it; else, while every task
-/// holding it or one of its suffixes is settled (done, failed or released),
-/// the first suffix (`-2`, `-3`, …) that no task holds and `in_use` does not
-/// refuse (its worktree or branch is there). Any attempt still working,
-/// blocked or starting refuses the brief, as before; so does a record that
-/// cannot be read. Returns the suffix: empty for `key` itself.
-fn fresh_suffix(
+/// The suffix of a new attempt at the brief whose first task is
+/// `name-key`: after the highest attempt that exists, in a task record or
+/// in `others` (attempts its branches and worktrees show), never in a gap;
+/// empty when none exists. Any attempt still working, blocked or starting
+/// refuses the brief, as before; so does a record that cannot be read.
+fn pick_suffix(
     home: &Home,
     rex: &impl Rex,
     name: &str,
     key: &str,
-    in_use: impl Fn(&str) -> bool,
+    others: impl IntoIterator<Item = u32>,
 ) -> Result<String> {
-    let mut free = None;
-    for (suffix, id) in attempts(name, key)? {
-        match home.load(&id) {
-            Ok(m) => refuse_live(home, rex, &m)?,
-            Err(kitchn_core::Error::NoTask(_)) => {
-                if free.is_none() && (suffix.is_empty() || !in_use(&suffix)) {
-                    free = Some(suffix);
-                }
-            }
-            Err(e) => return Err(e).with_context(|| format!("reading task {id}")),
-        }
+    let stem = format!("{name}-{key}");
+    let mut taken: Vec<u32> = others.into_iter().collect();
+    for id in home.task_ids()? {
+        let Some(n) = attempt_of(&stem, id.as_str()) else {
+            continue;
+        };
+        let m = home
+            .load(&id)
+            .with_context(|| format!("reading task {id}"))?;
+        refuse_live(home, rex, &m)?;
+        taken.push(n);
     }
-    free.with_context(|| {
-        format!(
-            "task {name}-{key} and its suffixes up to -{MAX_SUFFIX} are taken; dishwash some first"
-        )
-    })
+    next_suffix(taken).with_context(|| format!("no attempt number is left after {stem}"))
+}
+
+/// The attempts of `stem` that names in `names` show.
+fn attempts_in<'a>(stem: &'a str, names: impl IntoIterator<Item = &'a str>) -> Vec<u32> {
+    names
+        .into_iter()
+        .filter_map(|n| attempt_of(stem, n))
+        .collect()
 }
 
 /// Refuses a task that is not settled: one live task per brief.
@@ -260,6 +264,7 @@ fn disk_check(home: &Home) {
 fn choose_base(
     repo: &Repo,
     home: &Home,
+    rex: &impl Rex,
     issue: u64,
     body: &str,
     base: Option<String>,
@@ -270,7 +275,7 @@ fn choose_base(
     let mut waiting = Vec::new();
     let mut stacked = Vec::new();
     for d in repo.issue_deps(issue, body) {
-        match repo.issue_branch(home, d) {
+        match repo.issue_branch(home, rex, d) {
             Some(b) => stacked.push(StackInfo {
                 issue: d,
                 branch: b,
@@ -427,38 +432,135 @@ fn after_start(repo: &Repo, args: &CookArgs<'_>, agent: Agent, stack: Option<&St
     ));
 }
 
-/// The key, id and branch of a new cook for `order`: its own, or the next
-/// free suffix's when settled tasks hold it (see [`fresh_suffix`]).
-fn new_task(
-    home: &Home,
-    rex: &impl Rex,
-    repo: &Repo,
-    order: &Order,
-    config: &Config,
-    title: &str,
-) -> Result<(String, TaskId, String)> {
-    let branch_of =
-        |suffix: &str| format!("{}{}{suffix}", config.branch_prefix, slugify(title, 32));
-    let base_key = order.key();
+/// What a cook is started with, before its attempt is chosen.
+struct Plan<'a> {
+    repo: &'a Repo,
+    order: &'a Order,
+    agent: Agent,
+    branch_stem: String,
+    base: String,
+    stack: Option<StackInfo>,
+}
+
+/// Chooses the cook's attempt and saves its record, starting, under the
+/// house lock before anything is created: a second `kitchn cook` of the
+/// same brief then sees it. Returns the record.
+fn reserve(home: &Home, rex: &impl Rex, plan: &Plan<'_>) -> Result<TaskMeta> {
+    let repo = plan.repo;
+    let base_key = plan.order.key();
     let worktrees = home.root().join("worktrees").join(&repo.name);
-    // Origin's branches as last fetched (run_cook fetches first).
-    let suffix = fresh_suffix(home, rex, &repo.name, &base_key, |suffix| {
-        let branch = branch_of(suffix);
-        worktrees.join(format!("{base_key}{suffix}")).exists()
-            || ["refs/heads", "refs/remotes/origin"].iter().any(|refs| {
-                repo.git_ok(&["show-ref", "-q", "--verify", &format!("{refs}/{branch}")])
-            })
-    })?;
+    let _lock = home.lock()?;
+    let folders: Vec<String> = fs::read_dir(&worktrees)
+        .map(|d| {
+            d.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    // Local branches and origin's, as last fetched.
+    let refs = repo.git(&[
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/heads",
+        "refs/remotes/origin",
+    ])?;
+    let branches = refs.lines().filter_map(|r| {
+        r.strip_prefix("refs/heads/")
+            .or_else(|| r.strip_prefix("refs/remotes/origin/"))
+    });
+    let mut others = attempts_in(&base_key, folders.iter().map(String::as_str));
+    others.extend(attempts_in(&plan.branch_stem, branches));
+    let suffix = pick_suffix(home, rex, &repo.name, &base_key, others)?;
     let key = format!("{base_key}{suffix}");
     let id = TaskId::new(&format!("{}-{key}", repo.name))?;
-    let branch = branch_of(&suffix);
+    let branch = format!("{}{suffix}", plan.branch_stem);
     if !suffix.is_empty() {
         eprintln!(
-            "kitchn: {}-{base_key} is settled; cooking this as {id} on branch {branch}",
+            "kitchn: {}-{base_key} was cooked before; cooking this as {id} on branch {branch}",
             repo.name
         );
     }
-    Ok((key, id, branch))
+    let mut extra = BTreeMap::new();
+    extra.insert("base".into(), plan.base.clone().into());
+    // Kept from dishwash and clean until the owner decides on it.
+    extra.insert("protected_at".into(), now_utc().into());
+    if let Some(s) = &plan.stack {
+        extra.insert(
+            "stack_on".into(),
+            serde_json::json!({ "issue": s.issue, "branch": s.branch }),
+        );
+    }
+    let meta = TaskMeta {
+        id,
+        role: Role::Cook,
+        repo: repo.slug.clone(),
+        root: repo.root.clone(),
+        worktree: Some(worktrees.join(&key)),
+        agent: plan.agent,
+        window: None,
+        block: None,
+        issue: match plan.order {
+            Order::Issue(n) => Some(*n),
+            Order::Written(_) => None,
+        },
+        pr: None,
+        branch: Some(branch),
+        subject: None,
+        created_at: Some(now_utc()),
+        released_at: None,
+        done: None,
+        extra,
+    };
+    home.save(&meta)?;
+    Ok(meta)
+}
+
+/// Creates the reserved cook's worktree and brief and opens its pane.
+fn start(
+    home: &Home,
+    rex: &RexCli,
+    plan: &Plan<'_>,
+    meta: &TaskMeta,
+    issue: &IssueView,
+    model: Option<&str>,
+) -> Result<kitchn_core::Pane> {
+    let repo = plan.repo;
+    let branch = meta.branch.as_deref().unwrap_or_default();
+    let wt = meta
+        .worktree
+        .as_deref()
+        .context("a cook's record has its worktree")?;
+    ensure_new_branch(repo, branch)?;
+    let tdir = home.task_dir(&meta.id);
+    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    if let Some(parent) = wt.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    disk_check(home);
+    cook_worktree(repo, wt, branch, &plan.base)?;
+    exclude_add(wt, &format!("/{COOK_REPORT}"))?;
+    let brief = render_brief(
+        home,
+        repo,
+        issue,
+        &meta.id,
+        wt,
+        (branch, &plan.base),
+        plan.stack.as_ref(),
+    )?;
+    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+    Interactive {
+        title: plan.order.tab(),
+        cwd: wt,
+        task_id: meta.id.as_str(),
+        agent: plan.agent,
+        args: model
+            .iter()
+            .flat_map(|m| ["--model".to_owned(), (*m).to_owned()])
+            .collect(),
+        prompt: brief,
+        place: repo_place(rex, &repo.project)?,
+    }
+    .open(rex, home)
 }
 
 /// `kitchn cook`.
@@ -474,80 +576,36 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     if repo.has_origin() {
         repo.git(&["fetch", "-q", "origin"])?;
     }
-    let (key, id, branch) = new_task(&home, &rex, &repo, &args.order, &config, &issue.title)?;
     let (base, stack) = args
         .order
-        .base(&repo, &home, &issue.body, args.base.clone())?;
-    ensure_new_branch(&repo, &branch)?;
-
-    let wt = home.root().join("worktrees").join(&repo.name).join(&key);
-    let tdir = home.task_dir(&id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
-    if let Some(parent) = wt.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let _ = fs::remove_file(tdir.join("report.md"));
-    disk_check(&home);
-    cook_worktree(&repo, &wt, &branch, &base)?;
-    exclude_add(&wt, &format!("/{COOK_REPORT}"))?;
-
-    let brief = render_brief(
-        &home,
-        &repo,
-        &issue,
-        &id,
-        &wt,
-        (&branch, &base),
-        stack.as_ref(),
-    )?;
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
-
-    let pane = Interactive {
-        title: args.order.tab(),
-        cwd: &wt,
-        task_id: id.as_str(),
+        .base(&repo, &home, &rex, &issue.body, args.base.clone())?;
+    let plan = Plan {
+        repo: &repo,
+        order: &args.order,
         agent,
-        args: model
-            .iter()
-            .flat_map(|m| ["--model".to_owned(), m.clone()])
-            .collect(),
-        prompt: brief,
-        place: repo_place(&rex, &repo.project)?,
-    }
-    .open(&rex, &home)?;
-
-    let mut extra = BTreeMap::new();
-    extra.insert("base".into(), base.into());
-    // Kept from dishwash and clean until the owner decides on it.
-    extra.insert("protected_at".into(), now_utc().into());
-    if let Some(s) = &stack {
-        extra.insert(
-            "stack_on".into(),
-            serde_json::json!({ "issue": s.issue, "branch": s.branch }),
-        );
-    }
-    let meta = TaskMeta {
-        id: id.clone(),
-        role: Role::Cook,
-        repo: repo.slug.clone(),
-        root: repo.root.clone(),
-        worktree: Some(wt.clone()),
-        agent,
-        window: Some(pane.window),
-        block: Some(pane.block.clone()),
-        issue: match args.order {
-            Order::Issue(n) => Some(n),
-            Order::Written(_) => None,
-        },
-        pr: None,
-        branch: Some(branch),
-        subject: None,
-        created_at: Some(now_utc()),
-        released_at: None,
-        done: None,
-        extra,
+        branch_stem: format!("{}{}", config.branch_prefix, slugify(&issue.title, 32)),
+        base,
+        stack,
     };
-    crate::launch::save_locked(&home, &meta)?;
+    let mut meta = reserve(&home, &rex, &plan)?;
+    let pane = match start(&home, &rex, &plan, &meta, &issue, model.as_deref()) {
+        Ok(pane) => pane,
+        // Its pane may run: the record stays starting.
+        Err(e) if crate::launch::open_unconfirmed(&e) => {
+            return Err(crate::launch::left_starting(&e, &meta.id));
+        }
+        Err(e) => {
+            meta.extra.insert(
+                kitchn_core::LAUNCH_FAILED.into(),
+                serde_json::Value::Bool(true),
+            );
+            crate::launch::save_launched_locked(&home, &meta)?;
+            return Err(e);
+        }
+    };
+    meta.window = Some(pane.window);
+    meta.block = Some(pane.block.clone());
+    crate::launch::save_launched_locked(&home, &meta)?;
     crate::activity::note(
         &home,
         &meta,
@@ -560,9 +618,10 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
             meta.branch.as_deref().unwrap_or("?")
         ),
     );
-    println!("{id}\t{}\t{}", pane.block, wt.display());
+    let wt = meta.worktree.as_deref().unwrap_or(&repo.root);
+    println!("{}\t{}\t{}", meta.id, pane.block, wt.display());
 
-    after_start(&repo, args, agent, stack.as_ref());
+    after_start(&repo, args, agent, plan.stack.as_ref());
     Ok(())
 }
 
@@ -671,66 +730,60 @@ mod tests {
         home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
     }
 
-    fn suffix(home: &Home, in_use: impl Fn(&str) -> bool) -> std::result::Result<String, String> {
-        fresh_suffix(home, &Idle, "shop", "fix-login", in_use).map_err(|e| e.to_string())
+    /// The next suffix for brief `shop-fix-login`, with `others` the
+    /// attempts its branches and worktrees show.
+    fn suffix(home: &Home, others: &[u32]) -> std::result::Result<String, String> {
+        pick_suffix(home, &Idle, "shop", "fix-login", others.iter().copied())
+            .map_err(|e| e.to_string())
     }
 
     #[test]
-    fn a_free_key_is_kept() {
+    fn a_first_cook_takes_the_key_itself() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        assert_eq!(suffix(&home, |_| false), Ok(String::new()));
+        // Other tasks of the repository are not attempts of this brief.
+        save(&home, "fix-login-page", true, false);
+        save(&home, "fix-login-inspect-1", true, false);
+        assert_eq!(suffix(&home, &[]), Ok(String::new()));
     }
 
     #[test]
-    fn a_settled_key_gets_the_next_free_suffix() {
+    fn a_settled_brief_takes_the_highest_attempt_plus_one() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         save(&home, "fix-login", true, false);
-        assert_eq!(suffix(&home, |_| false), Ok("-2".into()));
-        // -2 released, -3's branch or worktree still there: -4.
+        assert_eq!(suffix(&home, &[]), Ok("-2".into()));
+        // -2 released, a -3 branch left on origin: -4.
         save(&home, "fix-login-2", false, true);
-        assert_eq!(suffix(&home, |s| s == "-3"), Ok("-4".into()));
-        // A released task under the key itself counts as settled too.
+        assert_eq!(suffix(&home, &[3]), Ok("-4".into()));
+        // Gaps are never filled: only -5's worktree left, -6 next.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        save(&home, "fix-login", false, true);
-        assert_eq!(suffix(&home, |_| false), Ok("-2".into()));
+        assert_eq!(suffix(&home, &[5]), Ok("-6".into()));
+        // The first attempt's branch alone (record dishwashed): -2.
+        assert_eq!(suffix(&home, &[1]), Ok("-2".into()));
     }
 
     #[test]
-    fn a_working_task_still_refuses_its_key() {
+    fn any_live_attempt_refuses_the_brief() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         save(&home, "fix-login", false, false);
         assert_eq!(
-            suffix(&home, |_| false),
+            suffix(&home, &[]),
             Err("task shop-fix-login is already open (working); dishwash it first".into())
         );
-        // Settled itself, but its -2 still working: refused on -2.
+        // Settled itself, -2 gone, -3 working: refused on -3.
         save(&home, "fix-login", true, false);
-        save(&home, "fix-login-2", false, false);
-        assert_eq!(
-            suffix(&home, |_| false),
-            Err("task shop-fix-login-2 is already open (working); dishwash it first".into())
-        );
-    }
-
-    #[test]
-    fn a_live_later_attempt_refuses_even_with_an_earlier_gap() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let home = Home::new(tmp.path());
-        save(&home, "fix-login", true, false);
-        // -2 was skipped (its branch was there then); -3 is working.
         save(&home, "fix-login-3", false, false);
         assert_eq!(
-            suffix(&home, |_| false),
+            suffix(&home, &[]),
             Err("task shop-fix-login-3 is already open (working); dishwash it first".into())
         );
     }
 
     #[test]
-    fn an_unreadable_attempt_is_an_error_not_a_free_id() {
+    fn an_unreadable_attempt_is_an_error() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         save(&home, "fix-login", true, false);
@@ -738,21 +791,85 @@ mod tests {
         fs::create_dir_all(home.task_dir(&id)).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(home.task_dir(&id).join("meta.json"), "{\"id\":")
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let err = suffix(&home, |_| false).err().unwrap_or_default();
+        let err = suffix(&home, &[]).err().unwrap_or_default();
         assert!(err.starts_with("reading task shop-fix-login-2"), "{err}");
     }
 
     #[test]
-    fn the_suffixes_run_out() {
+    fn branches_and_worktrees_show_attempts_by_name() {
+        let names = [
+            "fix-login",
+            "fix-login-4",
+            "fix-login-page",
+            "other",
+            "fix-login-0",
+        ];
+        assert_eq!(attempts_in("fix-login", names), [1, 4]);
+        assert!(attempts_in("fix-login", []).is_empty());
+    }
+
+    #[test]
+    fn a_reserved_attempt_refuses_a_second_cook_of_the_brief() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let home = Home::new(tmp.path());
+        let home = Home::new(tmp.path().join("home"));
+        let root = tmp.path().join("shop");
+        fs::create_dir_all(&root).unwrap_or_else(|e| unreachable!("{e}"));
+        run("git", &["init", "-q", "-b", "main"], Some(&root))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // A -2 branch from an earlier attempt, its record gone.
+        run(
+            "git",
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+            Some(&root),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        run("git", &["branch", "d/fix-login-2"], Some(&root))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let repo = Repo {
+            root: root.clone(),
+            name: "shop".into(),
+            project: "shop".into(),
+            slug: "o/shop".into(),
+            host: crate::code_host::CodeHost::Local {
+                name: "shop".into(),
+            },
+        };
+        let order = Order::Written("fix login".into());
+        let plan = Plan {
+            repo: &repo,
+            order: &order,
+            agent: Agent::Claude,
+            branch_stem: "d/fix-login".into(),
+            base: "main".into(),
+            stack: None,
+        };
         save(&home, "fix-login", true, false);
+        let meta = reserve(&home, &Idle, &plan).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(meta.id.as_str(), "shop-fix-login-3");
+        assert_eq!(meta.branch.as_deref(), Some("d/fix-login-3"));
         assert_eq!(
-            suffix(&home, |_| true),
-            Err(
-                "task shop-fix-login and its suffixes up to -99 are taken; dishwash some first"
-                    .into()
-            )
+            meta.worktree,
+            Some(home.root().join("worktrees/shop/fix-login-3"))
+        );
+        // Saved before anything else exists: it reads as starting.
+        let saved = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.block, None);
+        assert!(!home.root().join("worktrees/shop/fix-login-3").exists());
+        // A second cook of the brief meanwhile is refused, not given -4.
+        let err = reserve(&home, &Idle, &plan).err().map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some("task shop-fix-login-3 is already open (starting); dishwash it first")
         );
     }
 

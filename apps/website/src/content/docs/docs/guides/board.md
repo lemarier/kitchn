@@ -20,9 +20,8 @@ on what is focused, and only those.
 
 ## Views
 
-Tab (⇥), or `]` and `[` on every view (except while a new cook, a search
-or a reason is being typed), moves through the views in this order; a click
-on a view's name opens it:
+Tab (⇥), or `]` and `[` wherever no text is being typed, moves through the
+views in this order; a click on a view's name opens it:
 
 | View | Shows |
 | --- | --- |
@@ -152,10 +151,13 @@ message wraps onto up to three rows, and a line being typed keeps its end
 in sight on two rows.
 
 Taps are mouse clicks: a tap on a view opens it, a tap on a task, issue or
-memory row selects it and does nothing more, and a tap on a key in the key
-bar does what the key does, so Esc, Tab and the Ctrl keys need no keyboard.
-Each half of a pair is its own tap: `↑` and `↓ move`, `←` and `→ choose`,
-`[` and `] views`. A key that sends or deletes takes no tap: a tap on
+memory row or a Setup field selects it and does nothing more, and a tap on
+a key in the key bar does what the key does, so Esc, Tab and the Ctrl keys
+need no keyboard. Each half of a pair is its own tap: `↑` and `↓ move`, `←`
+and `→ choose`, `⇧↓` and `↑ scroll`, `[` and `] views`. The wheel over a
+question too long for its pane scrolls it. While an answer, a new cook, a
+search or a Setup field takes typing, every key goes to it; a tap on "type
+your own answer" opens it for typing. A key that sends or deletes takes no tap: a tap on
 `⏎ answer` opens the confirm box as Enter does, but `⏎ send` in the box,
 `y delete` and `y reject` act only from the keyboard.
 

@@ -36,7 +36,7 @@ impl Key {
     /// The entry's tap targets: where each starts in the entry, how wide
     /// it is, and the key it presses. A whole entry is one target; a pair
     /// is two, one action each: `↑` and `↓ move`, `←` and `→ choose`,
-    /// `[ ` and `] views`. None for an entry of several keys or typing, or
+    /// `⇧↓` and `↑ scroll`, `[ ` and `] views`. None for an entry of several keys or typing, or
     /// one that sends or deletes.
     #[must_use]
     pub fn targets(&self) -> Vec<(usize, usize, KeyEvent)> {
@@ -45,15 +45,18 @@ impl Key {
         if let Some(press) = self.tap {
             return vec![(0, whole, press)];
         }
+        let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
         let (first, second, split) = match self.glyph {
-            "↑↓" => (KeyCode::Up, KeyCode::Down, 1),
-            "←→" => (KeyCode::Left, KeyCode::Right, 1),
-            VIEWS_BY_LETTER => (KeyCode::Char('['), KeyCode::Char(']'), 2),
+            "↑↓" => (plain(KeyCode::Up), plain(KeyCode::Down), 1),
+            "←→" => (plain(KeyCode::Left), plain(KeyCode::Right), 1),
+            // The card's scroll: `⇧↓` down, `↑ scroll` up.
+            "⇧↓↑" => (shift(KeyCode::Down), shift(KeyCode::Up), 2),
+            VIEWS_BY_LETTER => (plain(KeyCode::Char('[')), plain(KeyCode::Char(']')), 2),
             _ => return Vec::new(),
         };
         vec![
-            (0, split, plain(first)),
-            (split, whole.saturating_sub(split), plain(second)),
+            (0, split, first),
+            (split, whole.saturating_sub(split), second),
         ]
     }
 }
@@ -240,17 +243,17 @@ pub enum Confirming {
 }
 
 impl Mode {
-    /// Whether `[` and `]` change views here: on every view, so a keyboard
-    /// without Tab never stops on one; not while a line is typed (a new
-    /// cook, a search, a reason) or the confirm box is open.
+    /// Whether `[` and `]` change views here: wherever no text input
+    /// takes keys. While one does (a new cook, a search, a reason, an
+    /// answer on the Questions view, a Setup text field) every printable
+    /// key goes to it, and the tabs, which take taps, change views.
     #[must_use]
     pub const fn views_by_letter(self) -> bool {
         match self {
-            Self::Tasks { .. }
-            | Self::Detail { .. }
-            | Self::Issues { .. }
-            | Self::Questions { .. }
-            | Self::Setup { .. } => true,
+            Self::Tasks { .. } | Self::Detail { .. } | Self::Issues { .. } => true,
+            // Typing goes into the selected question's answer.
+            Self::Questions { history, shown, .. } => history || shown == 0,
+            Self::Setup { ready, text, .. } => !ready || !text,
             Self::Memory { confirming, .. } => confirming.is_none(),
             Self::NewCook | Self::Search | Self::ConfirmAnswer => false,
         }
@@ -758,14 +761,14 @@ mod tests {
     fn question_keys_follow_the_selected_question() {
         assert_eq!(
             line(questions(false, 2, true, true)),
-            "⏎ answer   ↑↓ choose   type your own   ←→ question   ⌃a answered   ⌃o its tab   [ ] views   ⌃c quit"
+            "⏎ answer   ↑↓ choose   type your own   ←→ question   ⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
         );
         // The confirm box: Enter sends, Esc goes back, nothing else.
         assert_eq!(line(Mode::ConfirmAnswer), "⏎ send   esc back   ⌃c quit");
         // One free-text question, nothing typed: Enter and ↑↓ do nothing.
         assert_eq!(
             line(questions(false, 1, false, false)),
-            "type your own   ⌃a answered   ⌃o its tab   [ ] views   ⌃c quit"
+            "type your own   ⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
         );
         assert_eq!(
             line(questions(false, 0, false, false)),
@@ -866,11 +869,11 @@ mod tests {
         // A station: an agent to choose, a model to type.
         assert_eq!(
             line(setup(true, true, true)),
-            "↑↓ move   type to edit   ←→ choose   ⌃s save   esc discard   [ ] views"
+            "↑↓ move   type to edit   ←→ choose   ⌃s save   esc discard   ⇥ views"
         );
         assert_eq!(
             line(setup(true, true, false)),
-            "↑↓ move   type to edit   ⌃s save   esc discard   [ ] views"
+            "↑↓ move   type to edit   ⌃s save   esc discard   ⇥ views"
         );
         assert_eq!(
             line(setup(true, false, true)),
@@ -983,7 +986,7 @@ mod tests {
                 KeyModifiers::CONTROL
             )))
         );
-        assert_eq!(tap(q, "views"), Some(None));
+        assert_eq!(tap(q, "views"), plain(KeyCode::Tab));
         // An entry of several keys, or of typing, takes no tap.
         assert_eq!(tap(q, "choose"), Some(None));
         assert_eq!(tap(q, "your own"), Some(None));
@@ -1001,11 +1004,19 @@ mod tests {
     }
 
     #[test]
-    fn brackets_change_views_except_while_a_line_is_typed() {
+    fn brackets_change_views_except_where_text_is_typed() {
         assert!(tasks(true, 1, false).views_by_letter());
         assert!(memory(None, None).views_by_letter());
-        assert!(questions(false, 1, false, false).views_by_letter());
-        assert!(questions(true, 0, false, false).views_by_letter());
+        assert!(!questions(false, 1, false, false).views_by_letter());
+        assert!(questions(false, 0, false, false).views_by_letter());
+        assert!(questions(true, 3, false, false).views_by_letter());
+        let setup = |text| Mode::Setup {
+            ready: true,
+            text,
+            choose: true,
+        };
+        assert!(setup(false).views_by_letter());
+        assert!(!setup(true).views_by_letter());
         assert!(!memory(None, Some(Confirming::Reason)).views_by_letter());
         assert!(!memory(None, Some(Confirming::Delete)).views_by_letter());
         assert!(!Mode::NewCook.views_by_letter());

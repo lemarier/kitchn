@@ -27,4 +27,4 @@
 
 
 
- ⏎ answer   ↑↓ choose   ⇧↓↑ scroll   type your own   ←→ question   ⌃a answered   [ ] views
+ ⏎ answer   ↑↓ choose   ⇧↓↑ scroll   type your own   ←→ question   ⌃a answered   ⇥ views

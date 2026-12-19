@@ -1154,17 +1154,24 @@ fn history_lines(
 /// the key for it; or why the tasks could not be read.
 fn empty(app: &App, snap: &Snapshot, frame: &mut Frame, body: Rect) {
     let room = usize::from(body.width.saturating_sub(4));
+    // Wrapped, never cut: a phone is narrow and the hint is the way on.
+    let quiet_rows = |text: &str| {
+        look::wrapped(text, room)
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, quiet())))
+            .collect::<Vec<_>>()
+    };
     let lines = if let Some(e) = snap.errors.first() {
-        vec![
-            Line::from("Tasks could not be read.").bold().fg(BAD),
-            Line::from(Span::styled(cut(e, room), quiet())),
-        ]
+        let mut lines = vec![Line::from("Tasks could not be read.").bold().fg(BAD)];
+        lines.extend(quiet_rows(e));
+        lines
     } else if app.project.is_none() {
-        vec![
+        let mut lines = vec![
             Line::from("Nothing needs you and nothing is cooking.").bold(),
             Line::default(),
-            Line::from(Span::styled(cut(super::NEEDS_PROJECT, room), quiet())),
-        ]
+        ];
+        lines.extend(quiet_rows(super::NEEDS_PROJECT));
+        lines
     } else {
         let mut lines = vec![
             Line::from("Nothing needs you and nothing is cooking.").bold(),

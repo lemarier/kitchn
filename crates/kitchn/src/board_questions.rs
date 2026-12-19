@@ -485,6 +485,8 @@ pub struct Inbox {
     /// The last frame's card: how far it can scroll, and whether rows wait
     /// below.
     room: std::cell::Cell<(u16, bool)>,
+    /// Where the last frame drew the question's card, for the wheel.
+    card: std::cell::Cell<Rect>,
 }
 
 impl Inbox {
@@ -553,6 +555,14 @@ impl Inbox {
         self.drafts
             .get(&(q.task.clone(), q.n))
             .map_or("", String::as_str)
+    }
+
+    /// Whether a cell is on the card the last frame drew.
+    #[must_use]
+    pub fn on_card(&self, column: u16, row: u16) -> bool {
+        self.card
+            .get()
+            .contains(ratatui::layout::Position::new(column, row))
     }
 
     /// What sits at a screen cell, from the last frame.
@@ -750,6 +760,7 @@ impl Inbox {
         now: &str,
     ) {
         self.hits.borrow_mut().clear();
+        self.card.set(Rect::default());
         self.draw_tab(frame, area, questions, others, now);
         self.draw_box(frame, area);
     }
@@ -857,6 +868,7 @@ impl Inbox {
     /// asks, its context and what a yes sends, then the answers right
     /// after them.
     fn draw_card(&self, frame: &mut Frame, area: Rect, q: &QuestionRow, now: &str) {
+        self.card.set(area);
         let room = usize::from(area.width);
         let to = if q.to_owner {
             "to you"

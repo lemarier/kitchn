@@ -205,6 +205,8 @@ pub struct Form {
     /// For a project's form, which of its settings it sets itself rather
     /// than takes from the global ones.
     sets: ProjectSets,
+    /// Where the board's last draw put each field's row, for taps.
+    rows: std::cell::RefCell<Vec<(Rect, usize)>>,
 }
 
 /// Which of a project's account and branch prefix the project sets itself.
@@ -240,6 +242,7 @@ impl Form {
             host_note: None,
             embedded: false,
             sets: ProjectSets::default(),
+            rows: std::cell::RefCell::default(),
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
@@ -624,6 +627,22 @@ impl Form {
         (f.is_text() || matches!(f, Field::Station(_)), !f.is_text())
     }
 
+    /// A tap at a cell of the board's Setup tab: focuses the field drawn
+    /// there and changes nothing. True when a field was focused.
+    pub fn tap(&mut self, column: u16, row: u16) -> bool {
+        let at = ratatui::layout::Position::new(column, row);
+        let hit = self
+            .rows
+            .borrow()
+            .iter()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, i)| *i);
+        hit.is_some_and(|i| {
+            self.focus = i;
+            true
+        })
+    }
+
     /// The form as a whole screen.
     fn draw(&self, frame: &mut Frame) {
         self.draw_in(frame, frame.area());
@@ -912,6 +931,7 @@ impl Form {
             + 2;
         let mut lines = vec![heading("YOU", Vec::new())];
         let mut focus_line = 0;
+        let mut field_lines = Vec::with_capacity(self.fields.len());
         let mut stations = false;
         for (i, f) in self.fields.iter().copied().enumerate() {
             let on = i == self.focus;
@@ -930,6 +950,7 @@ impl Form {
             if on {
                 focus_line = lines.len();
             }
+            field_lines.push((lines.len(), i));
             let label = if station {
                 format!("{:<18}", f.label())
             } else {
@@ -963,6 +984,13 @@ impl Form {
             Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(area);
         // Too short for every row: scroll so the focused one shows.
         let skip = focus_line.saturating_sub(usize::from(body.height).saturating_sub(1));
+        *self.rows.borrow_mut() = field_lines
+            .into_iter()
+            .filter_map(|(line, i)| {
+                let y = u16::try_from(line.checked_sub(skip)?).ok()?;
+                (y < body.height).then(|| (Rect::new(body.x, body.y + y, body.width, 1), i))
+            })
+            .collect();
         frame.render_widget(
             Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
             body,

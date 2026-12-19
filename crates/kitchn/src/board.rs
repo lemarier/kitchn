@@ -1571,7 +1571,13 @@ impl App {
             return None;
         }
         let typing = self.new_cook.is_some() || self.searching;
+        // The wheel over a question's card that is longer than its pane
+        // scrolls the card, as ⇧↓ ⇧↑ do; elsewhere it moves like ↑↓.
+        let card = !typing && self.scrolls_card(m.column, m.row);
+        let shift = |code| Some(KeyEvent::new(code, KeyModifiers::SHIFT));
         match m.kind {
+            MouseEventKind::ScrollDown if card => shift(KeyCode::Down),
+            MouseEventKind::ScrollUp if card => shift(KeyCode::Up),
             MouseEventKind::ScrollDown if !typing => key(KeyCode::Down),
             MouseEventKind::ScrollUp if !typing => key(KeyCode::Up),
             MouseEventKind::Down(MouseButton::Right) if !typing => key(KeyCode::Esc),
@@ -1589,7 +1595,12 @@ impl App {
                         View::Memory => {
                             self.memory.tap(m.column, m.row);
                         }
-                        View::Tasks | View::Questions | View::Setup => {
+                        View::Setup => {
+                            if let Some(form) = self.setup.as_mut() {
+                                form.tap(m.column, m.row);
+                            }
+                        }
+                        View::Tasks | View::Questions => {
                             self.answer_click(m.column, m.row);
                         }
                     },
@@ -1598,6 +1609,14 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Whether the wheel at a cell scrolls a question's card: the card is
+    /// drawn there and is longer than its pane.
+    fn scrolls_card(&self, column: u16, row: u16) -> bool {
+        let answering = self.view == View::Questions
+            || (self.view == View::Tasks && self.current_question().is_some());
+        answering && self.inbox.scrolls() && self.inbox.on_card(column, row)
     }
 
     /// A click on a question's list or answer picker: the list selects a
@@ -1621,6 +1640,15 @@ impl App {
                 // The line being typed belongs to the list: it closes.
                 self.new_cook = None;
                 self.searching = false;
+                let typed = self
+                    .current_question()
+                    .filter(|_| self.view == View::Tasks)
+                    .is_some_and(|q| i == q.options.len());
+                if typed {
+                    // Your own answer is typed on the Questions view, as
+                    // its digit does: every key goes to it there.
+                    self.switch(View::Questions);
+                }
                 self.inbox.choose(i);
             }
             Some(Click::Question(_)) | None => {}
@@ -3033,40 +3061,165 @@ mod tests {
     }
 
     #[test]
-    fn brackets_never_stop_on_a_view_and_leave_a_typed_line_alone() {
+    fn brackets_change_views_and_any_text_input_takes_them_as_text() {
         let (_house, mut app) = demo_board(false);
-        // Round the five views both ways, Questions and Setup included.
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            press(&mut app, KeyCode::Char(']'));
-            seen.push(app.view);
-        }
-        assert_eq!(
-            seen,
-            [
-                View::Issues,
-                View::Questions,
-                View::Memory,
-                View::Setup,
-                View::Tasks
-            ]
-        );
-        for _ in 0..5 {
-            press(&mut app, KeyCode::Char('['));
-        }
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Setup);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Memory);
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.view, View::Tasks);
-        // A search being typed takes the bracket as text.
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Issues);
+        // On Questions every printable key goes into the answer.
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Questions);
+        for c in "use [draft] q".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.view, View::Questions);
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("❯ 3. use [draft] q"), "{text}");
+        // With nothing to answer, the brackets move on.
+        app.inbox.history = true;
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Memory);
+        // A search and a new cook take them as text.
+        app.switch(View::Tasks);
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char(']'));
         assert_eq!((app.view, app.query.as_str()), (View::Tasks, "]"));
         press(&mut app, KeyCode::Esc);
-        // So does a new cook.
         press(&mut app, KeyCode::Char('n'));
         press(&mut app, KeyCode::Char('['));
         assert_eq!(
             (app.view, app.new_cook.as_deref()),
             (View::Tasks, Some("["))
         );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_tap_on_type_your_own_answer_opens_it_for_typing() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        screen(&app, w, h);
+        let own = (0..h)
+            .find(|y| app.inbox.hit(10, *y) == Some(Click::Pick(2)))
+            .unwrap_or_else(|| unreachable!("type your own answer drawn"));
+        assert_eq!(app.mouse(click(10, own)), None);
+        assert_eq!(app.view, View::Questions);
+        // q types, it does not quit.
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('q')),
+            Step::Continue
+        ));
+        let text = screen(&app, w, h).join("\n");
+        assert!(text.contains("❯ 3. q"), "{text}");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_long_card_scrolls_by_tap_and_by_the_wheel_over_it() {
+        let (_house, mut app) = demo_board(false);
+        // A short phone screen: Q3's card is longer than its pane.
+        let (w, h) = (44, 34);
+        let (refresh, _) = mpsc::channel();
+        let before = screen(&app, w, h);
+        assert!(app.inbox.scrolls(), "{before:#?}");
+        let shift = KeyModifiers::SHIFT;
+        let down = key_entry(&app, KeyCode::Down, shift)
+            .unwrap_or_else(|| unreachable!("⇧↓ drawn: {before:#?}"));
+        let up =
+            key_entry(&app, KeyCode::Up, shift).unwrap_or_else(|| unreachable!("↑ scroll drawn"));
+        assert_ne!(down, up, "two taps, one each way");
+        if let Some(k) = app.mouse(click(down.x, down.y)) {
+            app.key(k, &refresh);
+        }
+        let scrolled = screen(&app, w, h);
+        assert_ne!(scrolled, before, "the card moved");
+        assert_eq!(app.current_question().map(|q| q.n), Some(3));
+        let up = key_entry(&app, KeyCode::Up, shift).unwrap_or_else(|| unreachable!());
+        if let Some(k) = app.mouse(click(up.x + 2, up.y)) {
+            app.key(k, &refresh);
+        }
+        assert_eq!(screen(&app, w, h), before, "and back");
+        // The wheel over the card scrolls it, and keeps the question.
+        let card = (0..h)
+            .find(|y| app.inbox.on_card(5, *y))
+            .unwrap_or_else(|| unreachable!("the card is drawn: {before:#?}"));
+        assert!(!app.inbox.on_card(5, 6), "the list is not the card");
+        let wheel = event::MouseEvent {
+            kind: event::MouseEventKind::ScrollDown,
+            ..click(5, card)
+        };
+        let k = app.mouse(wheel);
+        assert_eq!(k, Some(KeyEvent::new(KeyCode::Down, shift)));
+        if let Some(k) = k {
+            app.key(k, &refresh);
+        }
+        assert_ne!(screen(&app, w, h), before);
+        assert_eq!(app.current_question().map(|q| q.n), Some(3));
+        // Over the list, the wheel moves through it.
+        let list = event::MouseEvent {
+            kind: event::MouseEventKind::ScrollDown,
+            ..click(5, 6)
+        };
+        assert_eq!(
+            app.mouse(list).map(|k| (k.code, k.modifiers)),
+            Some((KeyCode::Down, KeyModifiers::NONE))
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_the_empty_all_projects_board_shows_its_whole_hint() {
+        let (house, mut app) = demo_board(true);
+        let mut snap = house.all.clone();
+        snap.tasks.clear();
+        snap.questions.clear();
+        app.take(snap);
+        let text = screen(&app, 44, 50).join(" ");
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains(NEEDS_PROJECT), "{text}");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_tap_on_a_setup_row_focuses_it_and_changes_nothing() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        app.switch(View::Setup);
+        app.receive_now();
+        let before = screen(&app, w, h);
+        let y = before
+            .iter()
+            .position(|l| l.contains("Branch prefix"))
+            .and_then(|y| u16::try_from(y).ok())
+            .unwrap_or_else(|| unreachable!("{before:#?}"));
+        assert_eq!(app.mouse(click(6, y)), None);
+        let after = screen(&app, w, h);
+        let row = |lines: &[String], label: &str| {
+            lines
+                .iter()
+                .find(|l| l.contains(label))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(row(&after, "Branch prefix").contains('▌'), "{after:#?}");
+        assert!(!row(&after, "GitHub account").contains('▌'), "{after:#?}");
+        // Only the focus moved: every value reads as before.
+        let values = |lines: &[String]| {
+            lines
+                .iter()
+                .map(|l| l.replace(['▌', '▏', '‹', '›'], " "))
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .take(12)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&before), values(&after));
+        assert!(app.message.is_empty(), "{}", app.message);
         crate::util::freeze_clock(None);
     }
 

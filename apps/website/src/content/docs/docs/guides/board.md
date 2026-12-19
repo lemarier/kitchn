@@ -20,7 +20,8 @@ on what is focused, and only those.
 
 ## Views
 
-Tab (⇥) moves through the views in this order:
+Tab (⇥), or `]` and `[` wherever nothing is being typed, moves through the
+views in this order; a click on a view's name opens it:
 
 | View | Shows |
 | --- | --- |
@@ -137,6 +138,23 @@ with where its value comes from (global, the project, or kitchn's default),
 then the tools kitchn found and the code host's accounts. ↑ ↓ move between
 fields, type to edit, ← → choose, Ctrl-S saves and Esc discards; the key bar
 lists only what the focused field takes.
+
+## On a phone
+
+On a screen narrower than the header (Rex on a phone held upright is about
+44 columns), the views take a row of their own above the project's name,
+with short names (`Q` for Questions, `Mem` for Memory) when the full ones do
+not fit, so each one stays on screen. Usage, then the rest of the header's
+right side, go first when space runs out. Below 60 columns the key bar shows
+every key on up to three rows instead of dropping some, and a message wraps
+onto up to three rows.
+
+Taps are mouse clicks: a tap on a view opens it, a tap on an item selects
+it and does nothing more, and a tap on a key in the key bar does what the
+key does, so Esc, Tab and the Ctrl keys need no keyboard. A key that sends
+or deletes takes no tap: a tap on `⏎ answer` opens the confirm box as Enter
+does, but `⏎ send` in the box, `y delete` and `y reject` act only from the
+keyboard. `[ ] views` in the key bar names the letter keys that change views.
 
 ## The status badge
 

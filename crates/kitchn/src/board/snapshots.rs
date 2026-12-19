@@ -250,6 +250,43 @@ fn on_a_phone_the_key_bar_shows_each_entry_whole_once_where_it_is_tapped() {
     crate::util::freeze_clock(None);
 }
 
+/// The text of a terminal's buffer, one line per row.
+fn buffer_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+    let buf = term.backend().buffer();
+    let mut text = String::new();
+    for y in 0..buf.area.height {
+        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        text.push_str(line.trim_end());
+        text.push('\n');
+    }
+    text
+}
+
+#[test]
+fn on_a_phone_a_frame_drawn_over_another_leaves_nothing_behind() {
+    // The terminal gets only the cells that changed from one frame to the
+    // next: a frame drawn over another must read as if drawn alone, the
+    // key bar above all (its rows and entries differ from view to view).
+    crate::util::freeze_clock(Some(demo::NOW_SECS));
+    let house = Rc::new(demo::house());
+    let (w, h) = (44, 50);
+    for first in Screen::EVERY {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let before = app(&house, first);
+        term.draw(|f| rail::draw(&before, f))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for then in Screen::EVERY {
+            let after = app(&house, then);
+            term.draw(|f| rail::draw(&after, f))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            let alone = frame_text(w, h, |f| rail::draw(&after, f));
+            assert_eq!(buffer_text(&term), alone, "{first:?} then {then:?}");
+        }
+    }
+    crate::util::freeze_clock(None);
+}
+
 #[test]
 fn only_one_rewrites_the_snapshots() {
     assert!(updating(Some("1")));

@@ -2979,9 +2979,16 @@ mod tests {
         // In the box, `⏎ send` takes no tap: only the key sends.
         let lines = screen(&app, w, h);
         let last = lines.last().cloned().unwrap_or_default();
-        assert_eq!(last, " ⏎ send   esc back   ⌃c quit");
+        // On a phone the entries a tap presses come first.
+        assert_eq!(last, " esc back   ⌃c quit   ⏎ send");
         assert_eq!(key_entry(&app, KeyCode::Enter, KeyModifiers::NONE), None);
-        assert_eq!(app.mouse(click(2, h - 1)), None);
+        let send = last
+            .find("⏎ send")
+            .map(|at| last.get(..at).map_or(0, |s| s.chars().count()))
+            .and_then(|x| u16::try_from(x).ok())
+            .unwrap_or_else(|| unreachable!("⏎ send drawn"));
+        assert_eq!(app.mouse(click(send, h - 1)), None);
+        assert_eq!(app.mouse(click(send + 3, h - 1)), None);
         assert!(app.inbox.confirming().is_some());
         assert!(app.message.is_empty(), "nothing sent: {}", app.message);
         // Nothing under the box takes a tap either.

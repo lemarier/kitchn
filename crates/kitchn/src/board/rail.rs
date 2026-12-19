@@ -20,20 +20,34 @@ use crate::board_detail::Detail;
 /// The width of a detail row's label.
 const LABEL: usize = 10;
 
-/// Draws the board.
+/// Draws the board. On a phone every key shows, on as many rows as it
+/// takes (three at most); elsewhere the least important go to keep one
+/// row. Drawing the view can change the keys (whether the focused card
+/// scrolls, which issue is selected): when it changes how many rows they
+/// take, the board is drawn once more with that many.
 pub(super) fn draw(app: &App, frame: &mut Frame) {
-    app.hits.borrow_mut().clear();
     let width = frame.area().width;
-    let plan = head_plan(app, width);
+    let phone = width < look::PHONE;
     // The key bar's room: one column of margin on the left.
     let room = usize::from(width.saturating_sub(1));
-    // On a phone every key shows, on as many rows as it takes (three at
-    // most); elsewhere the least important go to keep one row. The rows
-    // are counted before the view is drawn and filled after, as drawing
-    // tells whether the focused card scrolls.
-    let most = if width < look::PHONE { 3 } else { 1 };
-    let key_height =
-        crate::board_keys::rows(&crate::board_keys::keys(app.mode()), room, most).len();
+    let most = if phone { 3 } else { 1 };
+    let planned = crate::board_keys::rows(&bar_keys(app, phone), room, most).len();
+    let needed = draw_with(app, frame, planned);
+    if needed != planned {
+        frame.render_widget(ratatui::widgets::Clear, frame.area());
+        draw_with(app, frame, needed);
+    }
+}
+
+/// Draws the board with `key_height` rows for the key bar; returns how
+/// many rows the keys need once the view is drawn.
+fn draw_with(app: &App, frame: &mut Frame, key_height: usize) -> usize {
+    app.hits.borrow_mut().clear();
+    let width = frame.area().width;
+    let phone = width < look::PHONE;
+    let room = usize::from(width.saturating_sub(1));
+    let most = if phone { 3 } else { 1 };
+    let plan = head_plan(app, width);
     let status_lines = status_lines(app, usize::from(width.saturating_sub(2)));
     let height = |n: usize| u16::try_from(n.max(1)).unwrap_or(1);
     let [head, body, status, bar] = Layout::vertical([
@@ -67,9 +81,21 @@ pub(super) fn draw(app: &App, frame: &mut Frame) {
         },
     }
     draw_status(app, frame, status, status_lines);
-    let keys = crate::board_keys::keys(app.mode());
+    let keys = bar_keys(app, phone);
     let key_rows = crate::board_keys::rows(&keys, room, usize::from(bar.height));
     draw_keys(app, frame, bar, &keys, &key_rows, room);
+    crate::board_keys::rows(&keys, room, most).len()
+}
+
+/// The key bar's entries in the order they show. On a phone the ones a
+/// tap presses come first, so the first rows need no keyboard; the order
+/// among each is kept.
+pub(super) fn bar_keys(app: &App, phone: bool) -> Vec<crate::board_keys::Key> {
+    let mut keys = crate::board_keys::keys(app.mode());
+    if phone {
+        keys.sort_by_key(|k| k.tap().is_none());
+    }
+    keys
 }
 
 /// The key bar: its rows, each entry a tap target for the key it names

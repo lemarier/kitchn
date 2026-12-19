@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{App, ItemId, demo, rail};
+use super::{App, Hit, ItemId, demo, rail};
 
 /// The sizes every screen is drawn at: two wide panes, a narrow one,
 /// where the detail moves under the list, and a phone held upright.
@@ -180,6 +180,52 @@ fn the_board_matches_its_snapshots() {
         stale.is_empty(),
         "frames differ from their snapshots (KITCHN_UPDATE_SNAPSHOTS=1 rewrites them): {stale:#?}"
     );
+}
+
+#[test]
+fn on_a_phone_the_key_bar_shows_each_entry_whole_once_where_it_is_tapped() {
+    crate::util::freeze_clock(Some(demo::NOW_SECS));
+    let house = Rc::new(demo::house());
+    let (w, h) = (44, 50);
+    for screen in Screen::EVERY {
+        let app = app(&house, screen);
+        let frame: Vec<String> = frame_text(w, h, |f| rail::draw(&app, f))
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let keys = rail::bar_keys(&app, true);
+        let rows = crate::board_keys::rows(&keys, usize::from(w) - 1, 3);
+        // Every key shows: none is dropped on a phone.
+        assert_eq!(
+            rows.iter().map(Vec::len).sum::<usize>(),
+            keys.len(),
+            "{screen:?}: {rows:?}"
+        );
+        // The bar's rows are the entries joined, nothing drawn over them.
+        let want: Vec<String> = rows
+            .iter()
+            .map(|r| format!(" {}", crate::board_keys::line(r)))
+            .collect();
+        let got = frame
+            .get(frame.len() - want.len()..)
+            .map(<[String]>::to_vec);
+        assert_eq!(got, Some(want), "{screen:?}: {frame:#?}");
+        // Each tap target covers exactly its entry's text.
+        let entries: Vec<String> = keys.iter().map(ToString::to_string).collect();
+        for (rect, hit) in app.hits.borrow().iter() {
+            if let Hit::Key(_) = hit {
+                let row = frame.get(usize::from(rect.y)).cloned().unwrap_or_default();
+                let text: String = row
+                    .chars()
+                    .skip(usize::from(rect.x))
+                    .take(usize::from(rect.width))
+                    .collect();
+                assert!(entries.contains(&text), "{screen:?}: tap over {text:?}");
+                assert!(rect.right() <= w, "{screen:?}: {rect:?}");
+            }
+        }
+    }
+    crate::util::freeze_clock(None);
 }
 
 #[test]

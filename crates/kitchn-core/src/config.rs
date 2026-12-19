@@ -79,10 +79,16 @@ pub struct Station {
     /// claude or codex.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>,
-    /// Passed to the agent as `--model`, as written.
+    /// Passed to the agent as `--model`, as written; [`AGENT_DEFAULT`]
+    /// passes none, without taking a model from the global station.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
+
+/// The `model` a project stores for "the agent's own default": unlike an
+/// unset model it does not take the global station's, and no `--model` is
+/// passed.
+pub const AGENT_DEFAULT: &str = "default";
 
 impl Station {
     /// `self`, with `over`'s fields where set.
@@ -378,7 +384,8 @@ impl Config {
     #[must_use]
     pub fn station(&self, post: Post) -> (Option<Agent>, Option<String>) {
         let s = self.stations.get(post);
-        (s.agent.or(post.default_agent()), s.model.clone())
+        let model = s.model.clone().filter(|m| m != AGENT_DEFAULT);
+        (s.agent.or(post.default_agent()), model)
     }
 
     /// The cook's agent: its station's, else claude.
@@ -692,6 +699,34 @@ mod tests {
                 .unwrap_or_default()
                 .contains("\"branchPrefix\": \"kitchn/\"")
         );
+    }
+
+    #[test]
+    fn a_project_agent_default_takes_no_global_model() {
+        let mut c = Config::for_name("Dana");
+        c.stations.cook.model = Some("sonnet".into());
+        let mut eu = ProjectConfig::default();
+        eu.stations.cook = Station {
+            agent: Some(Agent::Codex),
+            model: Some(AGENT_DEFAULT.into()),
+        };
+        c.projects.insert("eu".into(), eu);
+        c.validate().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            c.for_project("eu").station(Post::Cook),
+            (Some(Agent::Codex), None)
+        );
+        // Unset instead: the global model is still taken.
+        if let Some(eu) = c.projects.get_mut("eu") {
+            eu.stations.cook.model = None;
+        }
+        assert_eq!(
+            c.for_project("eu").station(Post::Cook).1.as_deref(),
+            Some("sonnet")
+        );
+        // Globally it is the same as unset.
+        c.stations.cook.model = Some(AGENT_DEFAULT.into());
+        assert_eq!(c.station(Post::Cook).1, None);
     }
 
     #[test]

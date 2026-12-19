@@ -384,7 +384,7 @@ impl Form {
                 };
                 // A model is one agent's: a new agent starts on its default.
                 if self.agent_of(p) != before {
-                    self.own.get_mut(p).model = None;
+                    self.reset_to_default(p);
                     self.notice = Some(self.reset_notice(p));
                 }
             }
@@ -419,27 +419,36 @@ impl Form {
     /// What the status line says once `post`'s agent changed.
     fn reset_notice(&self, post: Post) -> String {
         let agent = self.agent_of(post).map_or("its agent", Agent::as_str);
-        let head = format!(
+        format!(
             "{}: {agent}, model reset to the agent default",
             post.label()
-        );
-        match &self.base.get(post).model {
-            // A project's unset model still takes the global one.
-            Some(m) if self.project.is_some() => {
-                format!("{head}; it still inherits the global {m}")
-            }
-            Some(_) | None => head,
-        }
+        )
+    }
+
+    /// Sets `post` to its agent's default model. A project that sets the
+    /// station, or whose global station names a model, stores the default
+    /// explicitly: unset, it would take the global model.
+    fn reset_to_default(&mut self, post: Post) {
+        let explicit = self.project.is_some()
+            && (self.own.get(post).agent.is_some() || self.base.get(post).model.is_some());
+        self.own.get_mut(post).model = explicit.then(|| kitchn_core::AGENT_DEFAULT.to_owned());
+    }
+
+    /// The model `post` runs with: its own, else the fallback's; `None` for
+    /// the agent's default.
+    fn model_of(&self, post: Post) -> Option<&str> {
+        self.own
+            .get(post)
+            .model
+            .as_deref()
+            .or(self.base.get(post).model.as_deref())
+            .filter(|m| *m != kitchn_core::AGENT_DEFAULT)
     }
 
     /// Opens the model picker on the focused station.
     fn open_picker(&mut self, post: Post) {
         if let Some(catalog) = &self.catalog {
-            let current = self.own.get(post).model.as_deref().or(self
-                .base
-                .get(post)
-                .model
-                .as_deref());
+            let current = self.model_of(post);
             self.picker = Some(Picker::open(post, self.agent_of(post), catalog, current));
         }
     }
@@ -454,9 +463,13 @@ impl Form {
             Picked::Open => {}
             Picked::Closed => self.picker = None,
             Picked::Refused(e) => self.error = Some(e),
-            Picked::Chose(model) => {
+            Picked::Chose(Some(model)) => {
                 self.picker = None;
-                self.own.get_mut(post).model = model;
+                self.own.get_mut(post).model = Some(model);
+            }
+            Picked::Chose(None) => {
+                self.picker = None;
+                self.reset_to_default(post);
             }
         }
     }
@@ -1014,19 +1027,16 @@ impl Form {
                     .or(p.default_agent())
                     .map_or("other", Agent::as_str);
                 let agent = format!("{agent:<10}");
-                let model = own
-                    .model
-                    .clone()
-                    .or_else(|| base.model.clone())
-                    .unwrap_or_else(|| {
-                        match self
-                            .agent_of(p)
-                            .and_then(|a| self.catalog.as_ref()?.default_of(a))
-                        {
-                            Some(d) => format!("— {d} (agent default)"),
-                            None => "—".into(),
-                        }
-                    });
+                let model = self.model_of(p).map_or_else(
+                    || match self
+                        .agent_of(p)
+                        .and_then(|a| self.catalog.as_ref()?.default_shown(a))
+                    {
+                        Some(d) => format!("— {d} (agent default)"),
+                        None => "—".into(),
+                    },
+                    str::to_owned,
+                );
                 let mut spans = vec![
                     if on {
                         Span::styled(agent, Style::new().fg(look::ACCENT).bold())
@@ -1114,7 +1124,10 @@ impl Form {
                     }
                     lines.push(line);
                 }
-                focus_line = lines.len().saturating_sub(1);
+                // Scroll to the selected entry, not the list's end.
+                if let Some(&(line, _)) = picks.iter().find(|(_, i)| *i == picker.selected()) {
+                    focus_line = line;
+                }
             }
         }
         if self.fields.iter().any(|f| matches!(f, Field::Station(_))) {
@@ -2066,19 +2079,158 @@ mod tests {
     }
 
     #[test]
-    fn a_project_agent_switch_says_the_global_model_still_applies() {
-        let global = global_with_eu();
+    fn a_project_agent_switch_stores_the_default_explicitly() {
+        let mut global = global_with_eu();
         let mut f = project_form(&global).models(catalog()).embedded();
         while f.field() != Field::Station(Post::Cook) {
             press(&mut f, KeyCode::Down);
         }
         press(&mut f, KeyCode::Left);
-        assert_eq!(f.own.cook.model, None);
+        assert_eq!(
+            f.own.cook.model.as_deref(),
+            Some(kitchn_core::AGENT_DEFAULT)
+        );
         assert_eq!(
             f.take_notice().as_deref(),
-            Some(
-                "Cook: claude, model reset to the agent default; it still inherits the global claude-opus-5-5"
-            )
+            Some("Cook: claude, model reset to the agent default")
+        );
+        let cook = board_screen(&f, 120, 36)
+            .into_iter()
+            .find(|l| l.contains("Cook "))
+            .unwrap_or_default();
+        assert!(cook.contains("claude    —"), "not the global model: {cook}");
+        assert!(
+            cook.trim_end().ends_with("eu (global: claude-opus-5-5)"),
+            "{cook}"
+        );
+        save_eu(&f, &mut global);
+        assert_eq!(
+            global.for_project("eu").station(Post::Cook),
+            (Some(Agent::Claude), None),
+            "the global claude-opus-5-5 is not taken"
+        );
+    }
+
+    #[test]
+    fn a_project_picks_agent_default_over_a_global_model() {
+        // The demo's reproducer: global cook claude sonnet, the project's codex.
+        let mut global = Config::for_name("Dana");
+        global.stations.cook.agent = Some(Agent::Claude);
+        global.stations.cook.model = Some("sonnet".into());
+        let mut eu = kitchn_core::ProjectConfig::default();
+        eu.stations.cook.agent = Some(Agent::Codex);
+        eu.stations.cook.model = Some("gpt-6-sol".into());
+        global.projects.insert("eu".into(), eu);
+        let mut f = project_form(&global).models(catalog()).embedded();
+        while f.field() != Field::Station(Post::Cook) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        for _ in 0..9 {
+            press(&mut f, KeyCode::Up);
+        }
+        press(&mut f, KeyCode::Enter);
+        save_eu(&f, &mut global);
+        assert_eq!(
+            global
+                .projects
+                .get("eu")
+                .and_then(|p| p.stations.cook.model.clone()),
+            Some(kitchn_core::AGENT_DEFAULT.to_owned())
+        );
+        assert_eq!(
+            global.for_project("eu").station(Post::Cook),
+            (Some(Agent::Codex), None)
+        );
+        // A project station that sets nothing and has no global model to
+        // shadow stays unset.
+        let mut f = project_form(&global).models(catalog()).embedded();
+        while f.field() != Field::Station(Post::Gardener) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Up);
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(f.own.gardener.model, None);
+    }
+
+    #[test]
+    fn a_long_list_keeps_the_selection_in_view() {
+        let models: Vec<crate::models::Model> = (0..30)
+            .map(|i| crate::models::Model {
+                id: format!("m-{i:02}"),
+                detail: None,
+            })
+            .collect();
+        let mut c = catalog();
+        c.codex = Ok(models);
+        let mut f = form().models(c).embedded();
+        while f.field() != Field::Station(Post::Expediter) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        let selected = |f: &Form| {
+            board_screen(f, 90, 30)
+                .into_iter()
+                .find(|l| l.contains('▸'))
+                .unwrap_or_default()
+        };
+        assert!(
+            selected(&f).contains("agent default"),
+            "{:#?}",
+            board_screen(&f, 90, 30)
+        );
+        for i in 0..31 {
+            press(&mut f, KeyCode::Down);
+            let want = if i < 30 {
+                format!("m-{i:02}")
+            } else {
+                "type a model".into()
+            };
+            assert!(
+                selected(&f).contains(&want),
+                "{want}: {:#?}",
+                board_screen(&f, 90, 30)
+            );
+        }
+        for _ in 0..31 {
+            press(&mut f, KeyCode::Up);
+        }
+        assert!(
+            selected(&f).contains("agent default"),
+            "{:#?}",
+            board_screen(&f, 90, 30)
+        );
+    }
+
+    #[test]
+    fn the_default_shows_the_full_claude_id_when_known() {
+        let mut c = catalog();
+        c.claude = crate::models::claude_aliases(|k| {
+            (k == "ANTHROPIC_DEFAULT_OPUS_MODEL").then(|| "claude-opus-5-5".to_owned())
+        });
+        c.claude_default = Some("opus".into());
+        let mut f = form().models(c).embedded();
+        while f.field() != Field::Station(Post::Gardener) {
+            press(&mut f, KeyCode::Down);
+        }
+        let lines = board_screen(&f, 120, 36);
+        let row = lines
+            .iter()
+            .find(|l| l.contains("Gardener"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(row.contains("— claude-opus-5-5 (agent default)"), "{row}");
+        press(&mut f, KeyCode::Enter);
+        let lines = board_screen(&f, 120, 36);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("▸ agent default  claude-opus-5-5")),
+            "{lines:#?}"
         );
     }
 

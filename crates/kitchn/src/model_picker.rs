@@ -105,7 +105,7 @@ impl Picker {
                 String::new()
             },
             editing: typed_here,
-            default: agent.and_then(|a| catalog.default_of(a)).map(str::to_owned),
+            default: agent.and_then(|a| catalog.default_shown(a)),
             note,
         }
     }
@@ -114,6 +114,12 @@ impl Picker {
     #[must_use]
     pub const fn post(&self) -> Post {
         self.post
+    }
+
+    /// The selected entry.
+    #[must_use]
+    pub const fn selected(&self) -> usize {
+        self.at
     }
 
     /// What it takes now.

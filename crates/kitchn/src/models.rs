@@ -167,12 +167,18 @@ pub struct AgentHomes {
 }
 
 impl AgentHomes {
-    /// The folders under `home`, Codex's moved by `codex_home` when set.
+    /// The folders under `home`, Codex's moved by `codex_home`
+    /// (`CODEX_HOME`) and Claude Code's by `claude_dir`
+    /// (`CLAUDE_CONFIG_DIR`) when set.
     #[must_use]
-    pub fn under(home: Option<&Path>, codex_home: Option<PathBuf>) -> Self {
+    pub fn under(
+        home: Option<&Path>,
+        codex_home: Option<PathBuf>,
+        claude_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             codex: codex_home.or_else(|| home.map(|h| h.join(".codex"))),
-            claude: home.map(|h| h.join(".claude")),
+            claude: claude_dir.or_else(|| home.map(|h| h.join(".claude"))),
         }
     }
 }
@@ -194,15 +200,20 @@ impl Catalog {
     }
 
     /// The catalog of this machine: `$CODEX_HOME`, else `~/.codex`;
-    /// `~/.claude`; and the process's environment.
+    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`; and the process's
+    /// environment.
     pub fn read() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let codex_home = std::env::var_os("CODEX_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        Self::read_from(&AgentHomes::under(home.as_deref(), codex_home), |k| {
-            std::env::var(k).ok()
-        })
+        let set = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let homes = AgentHomes::under(
+            set("HOME").as_deref(),
+            set("CODEX_HOME"),
+            set("CLAUDE_CONFIG_DIR"),
+        );
+        Self::read_from(&homes, |k| std::env::var(k).ok())
     }
 
     /// The models offered for `agent`, or why there are none to offer.
@@ -211,6 +222,21 @@ impl Catalog {
             Agent::Codex => self.codex.as_deref(),
             Agent::Claude => Ok(&self.claude),
         }
+    }
+
+    /// What `agent`'s default is shown as: a Claude alias as the full id it
+    /// resolves to, when known.
+    pub fn default_shown(&self, agent: Agent) -> Option<String> {
+        let d = self.default_of(agent)?;
+        let full = match agent {
+            Agent::Claude => self
+                .claude
+                .iter()
+                .find(|m| m.id == d)
+                .and_then(|m| m.detail.clone()),
+            Agent::Codex => None,
+        };
+        Some(full.unwrap_or_else(|| d.to_owned()))
     }
 
     /// What `agent` uses when no model is set, when known.
@@ -341,7 +367,7 @@ mod tests {
         home: &Path,
         env: impl Fn(&str) -> Option<String>,
     ) -> (Option<String>, Option<String>) {
-        let c = Catalog::read_from(&AgentHomes::under(Some(home), None), env);
+        let c = Catalog::read_from(&AgentHomes::under(Some(home), None, None), env);
         (c.codex_default, c.claude_default)
     }
 
@@ -401,12 +427,49 @@ mod tests {
         );
         assert_eq!(listing(home.path()), before, "nothing written or added");
         let codex_home = home.path().join("elsewhere");
-        let moved = AgentHomes::under(Some(home.path()), Some(codex_home.clone()));
+        let moved = AgentHomes::under(Some(home.path()), Some(codex_home.clone()), None);
         assert_eq!(
             moved.codex,
             Some(codex_home),
             "CODEX_HOME moves Codex's folder"
         );
         assert_eq!(moved.claude, Some(home.path().join(".claude")));
+    }
+
+    #[test]
+    fn claude_config_dir_moves_where_its_settings_are_read() {
+        let home = scratch_home(None, Some(r#"{"model": "opus"}"#));
+        let other = home.path().join("other-claude");
+        std::fs::create_dir_all(&other).unwrap_or_else(|e| unreachable!("{e}"));
+        let read = |homes: &AgentHomes| Catalog::read_from(homes, |_| None).claude_default;
+        let moved = AgentHomes::under(Some(home.path()), None, Some(other.clone()));
+        assert_eq!(read(&moved), None, "~/.claude is not the active settings");
+        std::fs::write(other.join("settings.json"), r#"{"model": "haiku"}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(read(&moved).as_deref(), Some("haiku"));
+        assert_eq!(
+            read(&AgentHomes::under(Some(home.path()), None, None)).as_deref(),
+            Some("opus")
+        );
+    }
+
+    #[test]
+    fn a_claude_default_alias_is_shown_as_its_full_id() {
+        let env = |k: &str| match k {
+            "ANTHROPIC_MODEL" => Some("opus".to_owned()),
+            "ANTHROPIC_DEFAULT_OPUS_MODEL" => Some("claude-opus-5-5".to_owned()),
+            _ => None,
+        };
+        let c = Catalog::read_from(&AgentHomes::default(), env);
+        assert_eq!(c.default_of(Agent::Claude), Some("opus"));
+        assert_eq!(
+            c.default_shown(Agent::Claude).as_deref(),
+            Some("claude-opus-5-5")
+        );
+        let bare = Catalog::read_from(&AgentHomes::default(), |k| {
+            (k == "ANTHROPIC_MODEL").then(|| "opus".to_owned())
+        });
+        assert_eq!(bare.default_shown(Agent::Claude).as_deref(), Some("opus"));
+        assert_eq!(bare.default_shown(Agent::Codex), None);
     }
 }

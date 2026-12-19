@@ -21,6 +21,7 @@ them.
 - `kitchn hold <task>` keeps an inspection's hand-back from a cook until
   `kitchn hold --off <task>`.
 - The board confirms an answer in a box before sending it.
+- The board's Setup view picks each station's model from a list.
 - Two `kitchn fix` calls for one cook at once start one fixing agent; the
   other stops with "kitchn fix <task> is already running (round N)". A round
   that records no pane within 10 minutes is marked failed with its cause, and

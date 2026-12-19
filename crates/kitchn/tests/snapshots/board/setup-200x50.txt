@@ -7,8 +7,8 @@
   STATIONS            agent     model
     Sous-chef         claude    —                                                                                                                                                       kitchn default
     Cook              codex     gpt-6-sol                                                                                                                                 acme (global: claude sonnet)
-    Inspector         codex     —                                                                                                                                                               global
-    Expediter         codex     —                                                                                                                                                       kitchn default
+    Inspector         codex     — nova-3 (agent default)                                                                                                                                        global
+    Expediter         codex     — nova-3 (agent default)                                                                                                                                kitchn default
     Commis            claude    —                                                                                                                                                       kitchn default
     Gardener          claude    —                                                                                                                                                       kitchn default
     — the agent's own default model; the inspector takes the agent that did not write it

@@ -136,7 +136,8 @@ The Setup view shows your settings and each station's agent and model, each
 with where its value comes from (global, the project, or kitchn's default),
 then the tools kitchn found and the code host's accounts. ↑ ↓ move between
 fields, type to edit, ← → choose, Ctrl-S saves and Esc discards; the key bar
-lists only what the focused field takes.
+lists only what the focused field takes. Enter on a station opens its model
+picker: ↑ ↓ or a click select, Enter confirms, Esc closes it.
 
 ## The status badge
 

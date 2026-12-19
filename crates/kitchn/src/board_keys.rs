@@ -6,6 +6,8 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+pub use crate::model_picker::PickState;
+
 /// A key and what it does, with how much it matters: 0 stays longest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
@@ -99,6 +101,8 @@ pub enum Mode {
         text: bool,
         /// The focused field takes ←/→ to choose.
         choose: bool,
+        /// The focused station's model picker.
+        pick: PickState,
     },
 }
 
@@ -217,9 +221,32 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         Mode::Memory { .. } => memory_keys(mode, views),
         Mode::Setup {
             ready: true,
+            pick: PickState::List,
+            ..
+        } => vec![
+            Some(key("⏎", "pick", 0)),
+            Some(key("↑↓", "choose", 1)),
+            Some(key("esc", "close", 1)),
+            Some(views),
+        ],
+        Mode::Setup {
+            ready: true,
+            pick: PickState::Typing,
+            ..
+        } => vec![
+            Some(key("⏎", "set", 0)),
+            Some(key("type", "a model", 1)),
+            Some(key("↑↓", "choose", 2)),
+            Some(key("esc", "close", 1)),
+            Some(views),
+        ],
+        Mode::Setup {
+            ready: true,
             text,
             choose,
+            pick: pick @ (PickState::None | PickState::Shut),
         } => vec![
+            only(pick == PickState::Shut, key("⏎", "models", 0)),
             Some(key("↑↓", "move", 1)),
             only(text, key("type", "to edit", 2)),
             only(choose, key("←→", "choose", 2)),
@@ -708,6 +735,7 @@ mod tests {
             ready,
             text,
             choose,
+            pick: PickState::None,
         };
         // A station: an agent to choose, a model to type.
         assert_eq!(
@@ -723,6 +751,28 @@ mod tests {
             "↑↓ move   ←→ choose   ⌃s save   esc discard   ⇥ views"
         );
         assert_eq!(line(setup(false, true, true)), "⇥ views");
+    }
+
+    #[test]
+    fn setup_names_the_model_pickers_keys() {
+        let setup = |pick| Mode::Setup {
+            ready: true,
+            text: false,
+            choose: true,
+            pick,
+        };
+        assert_eq!(
+            line(setup(PickState::Shut)),
+            "⏎ models   ↑↓ move   ←→ choose   ⌃s save   esc discard   ⇥ views"
+        );
+        assert_eq!(
+            line(setup(PickState::List)),
+            "⏎ pick   ↑↓ choose   esc close   ⇥ views"
+        );
+        assert_eq!(
+            line(setup(PickState::Typing)),
+            "⏎ set   type a model   ↑↓ choose   esc close   ⇥ views"
+        );
     }
 
     #[test]
@@ -754,6 +804,13 @@ mod tests {
                 ready: true,
                 text: true,
                 choose: true,
+                pick: PickState::Shut,
+            },
+            Mode::Setup {
+                ready: true,
+                text: false,
+                choose: false,
+                pick: PickState::Typing,
             },
         ];
         for mode in all {

@@ -80,6 +80,10 @@ kitchn's default. A `model` must look like a model name (`opus`,
 takes `--agent` only. `kitchn new` takes neither: the sous-chef always comes
 from the `sousChef` station.
 `kitchn fix` uses the cook station's model when its agent is the station's.
+The board's Setup view picks a model from Codex's `models_cache.json` or
+Claude's aliases, and shows the agent default the `model` key of
+`~/.codex/config.toml` or `~/.claude/settings.json` (or `ANTHROPIC_MODEL`)
+names; it only reads those files.
 
 ## Projects
 

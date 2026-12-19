@@ -985,6 +985,10 @@ impl App {
                     ready: self.setup.is_some(),
                     text,
                     choose,
+                    pick: self.setup.as_ref().map_or(
+                        crate::model_picker::PickState::None,
+                        crate::setup_tui::Form::pick_state,
+                    ),
                 }
             }
         }
@@ -1451,7 +1455,11 @@ impl App {
         let Some(form) = self.setup.as_mut() else {
             return;
         };
-        match form.key(key) {
+        let outcome = form.key(key);
+        if let Some(notice) = form.take_notice() {
+            self.message = notice;
+        }
+        match outcome {
             Outcome::Continue => {}
             Outcome::Cancel => {
                 if let Some(demo) = &self.demo {
@@ -1556,6 +1564,11 @@ impl App {
                     Some(_) if typing => {}
                     Some(Hit::View(v)) => self.switch(v),
                     Some(Hit::Item(i)) => self.select(i),
+                    None if self.view == View::Setup => {
+                        if let Some(form) = self.setup.as_mut() {
+                            form.click(m.column, m.row);
+                        }
+                    }
                     None => self.answer_click(m.column, m.row),
                 }
                 None
@@ -1890,6 +1903,7 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     .hosted_on(project.and_then(|p| not_github(&home, p)))
     .under(&global.stations)
     .against(&global)
+    .models(crate::models::Catalog::read())
     .embedded()
 }
 
@@ -2635,6 +2649,62 @@ mod tests {
     /// Where the drawn picker shows option `i`.
     fn option_at(app: &App, i: usize) -> Option<(u16, u16)> {
         (0..36u16).find_map(|y| (app.inbox.hit(80, y) == Some(Click::Pick(i))).then_some((80, y)))
+    }
+
+    #[test]
+    fn setup_picks_a_model_by_click_and_enter_and_reports_an_agent_reset() {
+        let (_house, mut app) = demo_board(false);
+        press(&mut app, KeyCode::BackTab);
+        // GitHub account, branch prefix, sous-chef, cook, inspector, expediter.
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.mode(),
+            crate::board_keys::Mode::Setup {
+                ready: true,
+                text: false,
+                choose: true,
+                pick: crate::model_picker::PickState::List,
+            }
+        );
+        let lines = screen(&app, 120, 36);
+        let y = lines
+            .iter()
+            .position(|l| l.contains("orion-1"))
+            .and_then(|y| u16::try_from(y).ok())
+            .unwrap_or_else(|| unreachable!("{lines:#?}"));
+        assert_eq!(app.mouse(click(40, y)), None);
+        // A click only selected it: Enter takes it.
+        press(&mut app, KeyCode::Enter);
+        let lines = screen(&app, 120, 36);
+        let row = |lines: &[String]| {
+            lines
+                .iter()
+                .find(|l| l.contains("Expediter"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(row(&lines).contains("orion-1"), "{lines:#?}");
+        assert!(row(&lines).trim_end().ends_with("acme"), "{lines:#?}");
+        // Codex set by hand is the agent it already ran: the model stays.
+        press(&mut app, KeyCode::Left);
+        assert!(app.message.is_empty(), "{}", app.message);
+        assert!(row(&screen(&app, 120, 36)).contains("orion-1"));
+        // Another agent: the model goes back to the default, and the
+        // status line says so.
+        press(&mut app, KeyCode::Left);
+        assert_eq!(
+            app.message,
+            "Expediter: claude, model reset to the agent default"
+        );
+        let lines = screen(&app, 120, 36);
+        assert!(
+            lines.iter().any(|l| l.contains("model reset")),
+            "{lines:#?}"
+        );
+        assert!(!row(&lines).contains("orion-1"), "{lines:#?}");
     }
 
     #[test]

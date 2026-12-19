@@ -277,7 +277,8 @@ pub struct ProjectConfig {
 
 /// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
 /// `opus`): it is passed to the agent as one argument.
-fn valid_model(s: &str) -> bool {
+#[must_use]
+pub fn valid_model(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 80
         && s.chars()

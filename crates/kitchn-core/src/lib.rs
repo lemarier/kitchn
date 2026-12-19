@@ -27,7 +27,7 @@ pub use brief::{
     IssueDraftBrief, Notes, PlanBrief, ResearchBrief, SousBrief, StackInfo, demote_headings,
     without_memory,
 };
-pub use config::{Config, Post, ProjectConfig, Station, Stations, valid_login};
+pub use config::{Config, Post, ProjectConfig, Station, Stations, valid_login, valid_model};
 pub use error::{Error, Result};
 pub use home::{Home, HouseLock};
 pub use memory::{

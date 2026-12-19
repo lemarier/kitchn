@@ -934,6 +934,26 @@ fn memory() -> (Vec<MemoryFileState>, Vec<Proposal>) {
     (files, proposals)
 }
 
+/// The demo's models: Codex's from a cache of invented models, Claude's
+/// aliases resolved as Claude Code's settings would say.
+fn catalog() -> crate::models::Catalog {
+    crate::models::Catalog {
+        codex: crate::models::parse_codex_cache(crate::models::FIXTURE),
+        claude: crate::models::claude_aliases(|k| {
+            let id = match k {
+                "ANTHROPIC_DEFAULT_FABLE_MODEL" => "claude-fable-5-2",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL" => "claude-opus-5-5",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL" => "claude-sonnet-5-5",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL" => "claude-haiku-5-5",
+                _ => return None,
+            };
+            Some(id.to_owned())
+        }),
+        codex_default: Some("nova-3".into()),
+        claude_default: None,
+    }
+}
+
 fn config() -> kitchn_core::Config {
     let mut c = kitchn_core::Config::default();
     c.owner = "Dana".into();
@@ -1054,6 +1074,7 @@ impl Demo {
         )
         .under(&self.config.stations)
         .against(&self.config)
+        .models(catalog())
         .embedded()
     }
 

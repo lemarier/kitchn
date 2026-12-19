@@ -35,12 +35,14 @@ pub(super) enum Screen {
     Questions,
     Memory,
     Setup,
+    /// Setup with the expediter's model picker open.
+    SetupPicker,
     /// The board of every project.
     AllProjects,
 }
 
 impl Screen {
-    const EVERY: [Self; 10] = [
+    const EVERY: [Self; 11] = [
         Self::Active,
         Self::NeedsYou,
         Self::Everything,
@@ -50,8 +52,27 @@ impl Screen {
         Self::Questions,
         Self::Memory,
         Self::Setup,
+        Self::SetupPicker,
         Self::AllProjects,
     ];
+
+    /// The sizes it is drawn at: the open picker at a roomy pane and the
+    /// narrow one.
+    const fn sizes(self) -> &'static [(u16, u16)] {
+        match self {
+            Self::SetupPicker => &[(140, 40), (90, 30)],
+            Self::Active
+            | Self::NeedsYou
+            | Self::Everything
+            | Self::Empty
+            | Self::Detail
+            | Self::Issues
+            | Self::Questions
+            | Self::Memory
+            | Self::Setup
+            | Self::AllProjects => &SIZES,
+        }
+    }
 
     /// Its snapshot's name.
     const fn name(self) -> &'static str {
@@ -65,6 +86,7 @@ impl Screen {
             Self::Questions => "questions",
             Self::Memory => "memory",
             Self::Setup => "setup",
+            Self::SetupPicker => "setup-picker",
             Self::AllProjects => "all-projects",
         }
     }
@@ -119,6 +141,15 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
         Screen::Setup => {
             press(&mut app, KeyCode::BackTab);
         }
+        Screen::SetupPicker => {
+            press(&mut app, KeyCode::BackTab);
+            // GitHub account, branch prefix, sous-chef, cook, inspector,
+            // then the expediter.
+            for _ in 0..5 {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+        }
     }
     app.receive_now();
     app
@@ -154,7 +185,7 @@ fn the_board_matches_its_snapshots() {
     let mut stale = Vec::new();
     for screen in Screen::EVERY {
         let app = app(&house, screen);
-        for (w, h) in SIZES {
+        for &(w, h) in screen.sizes() {
             let text = frame_text(w, h, |f| rail::draw(&app, f));
             let path = dir.join(format!("{}-{w}x{h}.txt", screen.name()));
             if update {

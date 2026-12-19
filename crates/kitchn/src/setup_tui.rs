@@ -967,23 +967,27 @@ impl Form {
             Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
             body,
         );
-        let foot_line = self.error.as_ref().map_or_else(
-            || {
-                Line::from(Span::styled(
-                    look::cut(&self.meaning(), room),
-                    look::quiet(),
-                ))
-            },
-            |e| {
-                Line::from(Span::styled(
-                    look::cut(e, room),
-                    Style::new().fg(look::BAD).bold(),
-                ))
-            },
+        // The foot's two rows: what the field means, or the error, wrapped
+        // to the pane (a phone is narrow) and cut only past them.
+        let (text, style) = self.error.as_ref().map_or_else(
+            || (self.meaning(), look::quiet()),
+            |e| (e.clone(), Style::new().fg(look::BAD).bold()),
         );
+        let foot = foot.inner(ratatui::layout::Margin::new(2, 0));
+        let room = usize::from(foot.width);
+        let mut rows = look::wrapped(&text, room);
+        if rows.len() > usize::from(foot.height)
+            && let Some(last) = rows.get_mut(usize::from(foot.height).saturating_sub(1))
+        {
+            *last = look::cut(&format!("{last} …"), room);
+        }
         frame.render_widget(
-            Paragraph::new(foot_line),
-            foot.inner(ratatui::layout::Margin::new(2, 0)),
+            Paragraph::new(
+                rows.into_iter()
+                    .map(|r| Line::from(Span::styled(r, style)))
+                    .collect::<Vec<_>>(),
+            ),
+            foot,
         );
     }
 

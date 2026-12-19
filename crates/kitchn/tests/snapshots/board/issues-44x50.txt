@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Q 2  Mem 2  Setup
+ kitchn acme               sous ●     182Gi
+────────────────────────────────────────────
+ READY TO COOK                            3
+ ▌#45    Retry failed webhook deliveries …
+  #48    Show the API key's rate limit in…
+  #50    Document the export formats for …
+
+ WAITING                                  4
+  #46    Alert when the webhook queue bac…
+  #49    Audit log: filter by actor
+  #43    Remove the legacy session store
+  #40    Billing reliability
+
+
+
+────────────────────────────────────────────
+ #45 Retry failed webhook deliveries from
+ the dashboard
+
+ state     ready to cook
+ why       ready · part of #40
+
+ ⏎ starts a cook on #45
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ⏎ cook   ↑↓ select   r refresh   [ ] views
+ q quit

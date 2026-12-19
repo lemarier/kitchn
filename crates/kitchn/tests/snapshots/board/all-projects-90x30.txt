@@ -27,4 +27,4 @@
 
 
 
- 1 choose   / search   f filter   ↑↓ move   ⇥ views   r refresh   q quit
+ 1 choose   / search   f filter   ↑↓ move   [ ] views   r refresh   q quit

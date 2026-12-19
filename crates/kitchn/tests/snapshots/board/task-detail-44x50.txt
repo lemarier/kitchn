@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Q 2  Mem 2  Setup
+ kitchn acme               sous ●     182Gi
+────────────────────────────────────────────
+ ● #37  fix …  acme · claude · heard 2m ago
+ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2)…
+
+ said      fixing finding 2: the redir…  9m
+ next      rerun the e2e suite three tim…
+ running   Rerun the e2e suite three t…  2m
+
+ report    done      at c0ffee12 · 41 lines
+           The redirect test waited on a…
+ inspected revise (2)
+ branch    dana/fix-th…  +64 −41 in 4 files
+ commits   c0ffee1 fix(auth): wait for t…
+           b4d2e91 test(auth): drop the …
+ answered  Q1 Keep the ol…  → no, remove it
+
+ activity    2m › Running pnpm e2e --rep…
+             9m ● fixing finding 2: the …
+            38m ◆ fix round 2 started
+            40m ◆ inspection: revise · 2…
+             1h ? Q1 answered by owner: …
+             1h ? Q1: Keep the old redir…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ o its terminal   r refresh   esc back
+ [ ] views   q quit

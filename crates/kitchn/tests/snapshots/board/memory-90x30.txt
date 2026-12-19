@@ -27,4 +27,4 @@
 
 
 
- e edit file   ↑↓ select   r refresh   ⇥ views   q quit
+ e edit file   ↑↓ select   r refresh   [ ] views   q quit

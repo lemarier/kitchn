@@ -1,0 +1,50 @@
+ Tasks 9  Issues  Q 3  Mem  Setup
+ kitchn all projects      sous ●●     182Gi
+────────────────────────────────────────────
+ NEEDS YOU                                4
+ ▌? demo Q1  The onboarding plan has…   48m
+  ? acme Q3  cook #35 is sound. Push…   24m
+  ✗ acme #39   dark mode for the set…    2h
+  ↑ acme #35   paginate the audit lo…   25m
+
+ WORKING                                  7
+  ? acme #44   export invoices as csv   12m
+  ● acme rename the export settings …   38m
+  ● acme #37   fix the flaky login r…    2m
+  ● acme #41   add rate limiter to t…    1m
+  ● acme #42   move billing webhooks…    6m
+  ◌ demo #7    onboarding checklist …
+  ● acme PR #118 review                  3m
+
+ SETTLED  f shows                         3
+────────────────────────────────────────────
+ Q1  sous-chef · d…  to you · asked 48m ago
+
+ The onboarding plan has 6 issues. Start
+ cooks on the 2 that are ready now?
+
+ ── your answer
+ ❯ 1. type your answer
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 1 choose   / search   f filter   ↑↓ move
+ [ ] views   r refresh   q quit

@@ -27,4 +27,4 @@
   The gh login kitchn and its agents use (gh auth login adds one).
 
 
- ↑↓ move   ←→ choose   ⌃s save   esc discard   ⇥ views
+ ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views

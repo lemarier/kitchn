@@ -1,5 +1,6 @@
 //! The board's frames over the demo house, kept as text under
-//! `tests/snapshots/board/`: every view at two wide sizes and a narrow one.
+//! `tests/snapshots/board/`: every view at two wide sizes, a narrow one and
+//! a phone's.
 //!
 //! A frame that differs from its file fails the test. To write the files
 //! again after a deliberate change, run the tests with
@@ -14,9 +15,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{App, ItemId, demo, rail};
 
-/// The sizes every screen is drawn at: two wide panes and a narrow one,
-/// where the detail moves under the list.
-const SIZES: [(u16, u16); 3] = [(120, 36), (200, 50), (90, 30)];
+/// The sizes every screen is drawn at: two wide panes, a narrow one,
+/// where the detail moves under the list, and a phone held upright.
+const SIZES: [(u16, u16); 4] = [(120, 36), (200, 50), (90, 30), (44, 50)];
 
 /// The screens the snapshot frames show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,10 +38,12 @@ pub(super) enum Screen {
     Setup,
     /// The board of every project.
     AllProjects,
+    /// The confirm box of an answer, over the Tasks list.
+    Confirm,
 }
 
 impl Screen {
-    const EVERY: [Self; 10] = [
+    const EVERY: [Self; 11] = [
         Self::Active,
         Self::NeedsYou,
         Self::Everything,
@@ -51,6 +54,7 @@ impl Screen {
         Self::Memory,
         Self::Setup,
         Self::AllProjects,
+        Self::Confirm,
     ];
 
     /// Its snapshot's name.
@@ -66,6 +70,7 @@ impl Screen {
             Self::Memory => "memory",
             Self::Setup => "setup",
             Self::AllProjects => "all-projects",
+            Self::Confirm => "confirm",
         }
     }
 }
@@ -118,6 +123,11 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
         }
         Screen::Setup => {
             press(&mut app, KeyCode::BackTab);
+        }
+        // The list opens on Q3: its second answer, then Enter.
+        Screen::Confirm => {
+            press(&mut app, KeyCode::Char('2'));
+            press(&mut app, KeyCode::Enter);
         }
     }
     app.receive_now();

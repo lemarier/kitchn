@@ -21,6 +21,10 @@ pub(crate) use crate::palette::{ACCENT, ASK, BAD, BUSY, GOOD};
 /// Below this many columns the detail goes under the list.
 pub(crate) const NARROW: u16 = 100;
 
+/// Below this many columns the board is on a phone: every key shows on
+/// the key bar, on as many rows as it takes.
+pub(crate) const PHONE: u16 = 60;
+
 pub(crate) use crate::palette::quiet;
 
 pub(crate) use crate::lane::Lane;

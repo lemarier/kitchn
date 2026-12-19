@@ -47,4 +47,4 @@
                                                                 │
                                                                 │
 
- o its terminal   r refresh   esc back   ⇥ views   q quit
+ o its terminal   r refresh   esc back   [ ] views   q quit

@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Q 2  Mem 2  Setup
+ kitchn acme               sous ●     182Gi
+────────────────────────────────────────────
+  YOU
+  ▌ GitHub account  ‹ dana-acme ›   global
+    Branch prefix   dana/           global
+
+  STATIONS            agent     model
+    Sous-chef         claude    kitchn defau
+    Cook              codex     acme (global
+    Inspector         codex     —   global
+    Expediter         codex     kitchn defau
+    Commis            claude    kitchn defau
+    Gardener          claude    kitchn defau
+    — the agent's own default model; the …
+
+  TOOLS  all found
+    ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
+
+  GITHUB ACCOUNTS  2
+    ● dana-acme  gh's active account
+    ○ dana-personal
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  The gh login kitchn and its agents use
+  (gh auth login adds one).
+
+ ↑↓ move   ←→ choose   ⌃s save   esc discard
+ [ ] views

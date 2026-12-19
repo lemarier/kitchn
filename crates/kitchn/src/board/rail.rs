@@ -23,14 +23,27 @@ const LABEL: usize = 10;
 /// Draws the board.
 pub(super) fn draw(app: &App, frame: &mut Frame) {
     app.hits.borrow_mut().clear();
-    let [head, body, status, keys] = Layout::vertical([
-        Constraint::Length(2),
+    let width = frame.area().width;
+    let plan = head_plan(app, width);
+    // The key bar's room: one column of margin on the left.
+    let room = usize::from(width.saturating_sub(1));
+    // On a phone every key shows, on as many rows as it takes (three at
+    // most); elsewhere the least important go to keep one row. The rows
+    // are counted before the view is drawn and filled after, as drawing
+    // tells whether the focused card scrolls.
+    let most = if width < look::PHONE { 3 } else { 1 };
+    let key_height =
+        crate::board_keys::rows(&crate::board_keys::keys(app.mode()), room, most).len();
+    let status_lines = status_lines(app, usize::from(width.saturating_sub(2)));
+    let height = |n: usize| u16::try_from(n.max(1)).unwrap_or(1);
+    let [head, body, status, bar] = Layout::vertical([
+        Constraint::Length(plan.height()),
         Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(height(status_lines.len())),
+        Constraint::Length(height(key_height)),
     ])
     .areas(frame.area());
-    draw_head(app, frame, head);
+    draw_head(app, frame, head, &plan);
     let now = crate::util::now_utc();
     match app.view {
         View::Tasks => tasks(app, frame, body, &now),
@@ -53,11 +66,47 @@ pub(super) fn draw(app: &App, frame: &mut Frame) {
             None => quiet_text(frame, body, "reading settings and GitHub accounts…"),
         },
     }
-    draw_status(app, frame, status);
-    let room = usize::from(keys.width.saturating_sub(1));
-    let mut bar = crate::board_keys::styled(&crate::board_keys::keys(app.mode()), room);
-    bar.spans.insert(0, Span::raw(" "));
-    frame.render_widget(Paragraph::new(bar), keys);
+    draw_status(app, frame, status, status_lines);
+    let keys = crate::board_keys::keys(app.mode());
+    let key_rows = crate::board_keys::rows(&keys, room, usize::from(bar.height));
+    draw_keys(app, frame, bar, &keys, &key_rows, room);
+}
+
+/// The key bar: its rows, each entry a tap target for the key it names
+/// (one that sends or deletes is not: only its key does that).
+fn draw_keys(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    keys: &[crate::board_keys::Key],
+    rows: &[Vec<crate::board_keys::Key>],
+    room: usize,
+) {
+    if rows.is_empty() {
+        // Not one key fits whole: the most important, cut.
+        let mut bar = crate::board_keys::styled(keys, room);
+        bar.spans.insert(0, Span::raw(" "));
+        frame.render_widget(Paragraph::new(bar), area);
+        return;
+    }
+    let mut lines = Vec::with_capacity(rows.len());
+    let mut hits = app.hits.borrow_mut();
+    for (r, row) in rows.iter().enumerate() {
+        let y = area.y.saturating_add(u16::try_from(r).unwrap_or(u16::MAX));
+        let mut x = area.x.saturating_add(1);
+        for k in row {
+            let w = u16::try_from(crate::board_keys::entry_width(k)).unwrap_or(u16::MAX);
+            if let Some(press) = k.tap() {
+                hits.push((Rect::new(x, y, w, 1), Hit::Key(press)));
+            }
+            let gap = u16::try_from(crate::board_keys::gap_width()).unwrap_or(u16::MAX);
+            x = x.saturating_add(w).saturating_add(gap);
+        }
+        let mut line = crate::board_keys::line(row);
+        line.spans.insert(0, Span::raw(" "));
+        lines.push(line);
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// One quiet line, in from the edge.
@@ -71,73 +120,168 @@ fn quiet_text(frame: &mut Frame, area: Rect, text: &str) {
     );
 }
 
-/// The views with a count each (Tasks: the open ones, settled aside; Issues: ready ones;
-/// Questions: open ones; Memory: proposals and drafts); the shown one in
-/// the accent. Each view's place is kept for clicks.
-fn views(app: &App, y: u16, x: u16) -> Vec<Span<'static>> {
+/// A view's tab: its name and its count (Tasks: the open ones, settled
+/// aside; Issues: ready ones; Questions: open ones; Memory: proposals and
+/// drafts), the shown one in the accent. `short` names it in a few
+/// letters, for a phone.
+fn view_tab(app: &App, view: View, short: bool) -> Vec<Span<'static>> {
     let snap = app.snap.as_ref();
-    let mut spans = Vec::new();
-    let mut x = x;
-    for view in View::ALL {
-        let on = app.view == view;
-        let name = Span::from(format!(" {} ", view.name()));
-        let mut label = vec![if on {
-            name.fg(ACCENT).bold().underlined()
-        } else {
-            name
-        }];
-        let count = |n: usize, color| (n > 0).then(|| Span::from(format!("{n} ")).fg(color).bold());
-        match view {
-            // The open tasks: settled ones wait behind `f`.
-            View::Tasks => label.extend(count(
-                snap.map_or(0, Snapshot::open_count),
-                ratatui::style::Color::Reset,
-            )),
-            // Not read yet is not zero.
-            View::Issues if app.issues.loading() => label.push(Span::from("… ").dim()),
-            // A failed or partial read is never a count.
-            View::Issues if app.issues.failed() => label.push(Span::from("! ").fg(BAD).bold()),
-            View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
-            View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
-            View::Memory if app.memory.over_cap() => {
-                label.push(Span::from("over cap ").fg(BAD).bold());
-            }
-            View::Memory => label.extend(count(app.memory.pending(), ASK)),
-            View::Setup => {}
+    let on = app.view == view;
+    let name = Span::from(format!(
+        " {} ",
+        if short { view.short() } else { view.name() }
+    ));
+    let mut label = vec![if on {
+        name.fg(ACCENT).bold().underlined()
+    } else {
+        name
+    }];
+    let count = |n: usize, color| (n > 0).then(|| Span::from(format!("{n} ")).fg(color).bold());
+    match view {
+        // The open tasks: settled ones wait behind `f`.
+        View::Tasks => label.extend(count(
+            snap.map_or(0, Snapshot::open_count),
+            ratatui::style::Color::Reset,
+        )),
+        // Not read yet is not zero.
+        View::Issues if app.issues.loading() => label.push(Span::from("… ").dim()),
+        // A failed or partial read is never a count.
+        View::Issues if app.issues.failed() => label.push(Span::from("! ").fg(BAD).bold()),
+        View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
+        View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
+        View::Memory if app.memory.over_cap() => {
+            label.push(
+                Span::from(if short { "! " } else { "over cap " })
+                    .fg(BAD)
+                    .bold(),
+            );
         }
-        let w: usize = label.iter().map(Span::width).sum();
-        let w = u16::try_from(w).unwrap_or(u16::MAX);
-        app.hits
-            .borrow_mut()
-            .push((Rect::new(x, y, w, 1), Hit::View(view)));
-        x = x.saturating_add(w);
-        spans.extend(label);
+        View::Memory => label.extend(count(app.memory.pending(), ASK)),
+        View::Setup => {}
     }
-    spans
+    label
 }
 
-/// One line: the board, the views with their counts, then the sous-chefs,
-/// usage at its tightest, disk and the read's age, against the right edge.
-fn draw_head(app: &App, frame: &mut Frame, area: Rect) {
-    let mut left = vec![
+/// The width of some spans.
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+/// The board's name: ` kitchn acme`.
+fn board_name(app: &App) -> Vec<Span<'static>> {
+    vec![
         Span::from(" kitchn ").bold(),
         Span::from(app.title.clone()).fg(ACCENT).bold(),
-        Span::raw("   "),
-    ];
-    let used: usize = left.iter().map(Span::width).sum();
-    let x = area
-        .x
-        .saturating_add(u16::try_from(used).unwrap_or(u16::MAX));
-    left.extend(views(app, area.y, x));
+    ]
+}
+
+/// How the header lays out at a width.
+pub(super) struct HeadPlan {
+    /// The views' tabs, by row; one row on the board's own line when
+    /// `stacked` is false.
+    pub(super) rows: Vec<Vec<(View, Vec<Span<'static>>)>>,
+    /// The views have rows of their own above the board's name: the line
+    /// was too narrow for both.
+    pub(super) stacked: bool,
+}
+
+impl HeadPlan {
+    /// The header's rows, its rule under them included.
+    fn height(&self) -> u16 {
+        let rows = if self.stacked {
+            self.rows.len().saturating_add(1)
+        } else {
+            1
+        };
+        u16::try_from(rows.saturating_add(1)).unwrap_or(u16::MAX)
+    }
+}
+
+/// The header at `width` columns: the board's name and every view on one
+/// line when they fit; else the views on rows of their own (short names
+/// when the full ones do not fit one row), the name under them. A view is
+/// never off-screen.
+pub(super) fn head_plan(app: &App, width: u16) -> HeadPlan {
+    let width = usize::from(width);
+    let tabs = |short| {
+        View::ALL
+            .into_iter()
+            .map(|v| (v, view_tab(app, v, short)))
+            .collect::<Vec<_>>()
+    };
+    let full = tabs(false);
+    let full_w: usize = full.iter().map(|(_, t)| spans_width(t)).sum();
+    if spans_width(&board_name(app)) + 3 + full_w <= width {
+        return HeadPlan {
+            rows: vec![full],
+            stacked: false,
+        };
+    }
+    let tabs = if full_w <= width { full } else { tabs(true) };
+    let mut rows: Vec<Vec<(View, Vec<Span<'static>>)>> = Vec::new();
+    let mut used = 0;
+    for (view, tab) in tabs {
+        let w = spans_width(&tab);
+        match rows.last_mut() {
+            Some(row) if used + w <= width => {
+                row.push((view, tab));
+                used += w;
+            }
+            Some(_) | None => {
+                rows.push(vec![(view, tab)]);
+                used = w;
+            }
+        }
+    }
+    HeadPlan {
+        rows,
+        stacked: true,
+    }
+}
+
+/// The header: the board, the views with their counts, then the
+/// sous-chefs, usage at its tightest, disk and the read's age, against the
+/// right edge. Each view's place is kept for clicks.
+fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
     let width = usize::from(area.width);
-    let left_w: usize = left.iter().map(Span::width).sum();
+    let mut lines = Vec::new();
+    let mut hits = Vec::new();
+    let mut name = board_name(app);
+    let (first_x, first_y) = if plan.stacked {
+        (area.x, area.y)
+    } else {
+        name.push(Span::raw("   "));
+        let used = u16::try_from(spans_width(&name)).unwrap_or(u16::MAX);
+        (area.x.saturating_add(used), area.y)
+    };
+    let mut tab_rows = Vec::new();
+    for (r, row) in plan.rows.iter().enumerate() {
+        let y = first_y.saturating_add(u16::try_from(r).unwrap_or(u16::MAX));
+        let mut x = first_x;
+        let mut spans = Vec::new();
+        for (view, tab) in row {
+            let w = u16::try_from(spans_width(tab)).unwrap_or(u16::MAX);
+            hits.push((Rect::new(x, y, w, 1), Hit::View(*view)));
+            x = x.saturating_add(w);
+            spans.extend(tab.iter().cloned());
+        }
+        tab_rows.push(spans);
+    }
+    app.hits.borrow_mut().extend(hits);
+    let mut left = name;
+    if plan.stacked {
+        lines.extend(tab_rows.into_iter().map(Line::from));
+    } else {
+        left.extend(tab_rows.into_iter().flatten());
+    }
     let right = app
         .snap
         .as_ref()
-        .map(|s| head_right(app, s, width.saturating_sub(left_w + 2)))
+        .map(|s| head_right(app, s, width.saturating_sub(spans_width(&left) + 2)))
         .unwrap_or_default();
+    lines.push(spread(left, right, width));
     frame.render_widget(
-        Paragraph::new(spread(left, right, width)).block(
+        Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::BOTTOM)
                 .border_style(quiet()),
@@ -229,11 +373,13 @@ fn tight_usage(snap: &Snapshot) -> Vec<Span<'static>> {
     spans
 }
 
-/// The status line: the line being typed (a new cook, a search), else the
-/// last action's outcome.
-fn draw_status(app: &App, frame: &mut Frame, area: Rect) {
-    let room = usize::from(area.width.saturating_sub(2));
-    let line = if let Some(draft) = &app.new_cook {
+/// Most rows a message takes on the status line; the rest is cut.
+const STATUS_ROWS: usize = 3;
+
+/// The status line's rows at `room` columns: the line being typed (a new
+/// cook, a search), else the last action's outcome, wrapped at words.
+fn status_lines(app: &App, room: usize) -> Vec<Line<'static>> {
+    if let Some(draft) = &app.new_cook {
         let prompt = Span::from(" cook: ").fg(ACCENT).bold();
         let typed = if draft.is_empty() {
             Span::styled(
@@ -247,7 +393,44 @@ fn draw_status(app: &App, frame: &mut Frame, area: Rect) {
         } else {
             Span::from(cut(draft, room.saturating_sub(7)))
         };
-        let at = prompt.width() + if draft.is_empty() { 0 } else { typed.width() };
+        return vec![Line::from(vec![prompt, typed])];
+    }
+    if app.searching {
+        return vec![Line::from(vec![
+            Span::from(" search › ").fg(ACCENT).bold(),
+            Span::from(cut(&app.query, room.saturating_sub(12))),
+            Span::styled("▏", quiet()),
+        ])];
+    }
+    if app.message.is_empty() {
+        return vec![Line::default()];
+    }
+    let failed = ["not ", "can't ", "no "]
+        .iter()
+        .any(|p| app.message.starts_with(p));
+    let mut rows = look::wrapped(&app.message, room);
+    if rows.len() > STATUS_ROWS {
+        rows.truncate(STATUS_ROWS);
+        if let Some(last) = rows.last_mut() {
+            *last = cut(&format!("{last} …"), room);
+        }
+    }
+    rows.into_iter()
+        .map(|row| {
+            let text = Span::from(format!(" {row}"));
+            Line::from(if failed { text.fg(BAD) } else { text })
+        })
+        .collect()
+}
+
+/// Draws the status line's rows, the cursor after a new cook being typed.
+fn draw_status(app: &App, frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+    if let (Some(draft), Some(line)) = (&app.new_cook, lines.first()) {
+        let at = if draft.is_empty() {
+            line.spans.first().map_or(0, Span::width)
+        } else {
+            line.width()
+        };
         let col = u16::try_from(at).unwrap_or(u16::MAX);
         frame.set_cursor_position((
             area.x
@@ -255,23 +438,8 @@ fn draw_status(app: &App, frame: &mut Frame, area: Rect) {
                 .min(area.right().saturating_sub(1)),
             area.y,
         ));
-        Line::from(vec![prompt, typed])
-    } else if app.searching {
-        Line::from(vec![
-            Span::from(" search › ").fg(ACCENT).bold(),
-            Span::from(cut(&app.query, room.saturating_sub(12))),
-            Span::styled("▏", quiet()),
-        ])
-    } else if app.message.is_empty() {
-        Line::default()
-    } else {
-        let failed = ["not ", "can't ", "no "]
-            .iter()
-            .any(|p| app.message.starts_with(p));
-        let text = Span::from(format!(" {}", cut(&app.message, room)));
-        Line::from(if failed { text.fg(BAD) } else { text })
-    };
-    frame.render_widget(Paragraph::new(line), area);
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// The Tasks view: the list beside the focused item's detail (under it on
@@ -930,7 +1098,7 @@ fn empty(app: &App, snap: &Snapshot, frame: &mut Frame, body: Rect) {
         ];
         if let Some(ready) = app.issues.ready() {
             lines.push(Line::from(vec![
-                Span::from("⇥").fg(ACCENT).bold(),
+                Span::from("]").fg(ACCENT).bold(),
                 Span::styled(format!("  Issues: {ready} ready to cook"), quiet()),
             ]));
         }

@@ -616,6 +616,17 @@ impl View {
         }
     }
 
+    /// Its name in a narrow header, where all five share a phone's width.
+    const fn short(self) -> &'static str {
+        match self {
+            Self::Tasks => "Tasks",
+            Self::Issues => "Issues",
+            Self::Questions => "Q",
+            Self::Memory => "Mem",
+            Self::Setup => "Setup",
+        }
+    }
+
     const fn next(self) -> Self {
         match self {
             Self::Tasks => Self::Issues,
@@ -705,6 +716,8 @@ enum Hit {
     View(View),
     /// An item of the Tasks list, by position.
     Item(usize),
+    /// An entry of the key bar: the key a tap presses.
+    Key(KeyEvent),
 }
 
 /// The focused task's detail: the one read last, the read under way, and
@@ -1495,11 +1508,15 @@ impl App {
         }
     }
 
-    /// Tab and Shift-Tab change views. True when the key changed the view.
+    /// Tab and Shift-Tab change views, and `]` and `[` wherever nothing is
+    /// typed. True when the key changed the view.
     fn tab_key(&mut self, code: KeyCode) -> bool {
+        let letters = self.mode().views_by_letter();
         let view = match code {
             KeyCode::Tab => self.view.next(),
             KeyCode::BackTab => self.view.previous(),
+            KeyCode::Char(']') if letters => self.view.next(),
+            KeyCode::Char('[') if letters => self.view.previous(),
             _ => return false,
         };
         self.switch(view);
@@ -1528,15 +1545,28 @@ impl App {
         self.settle_focus();
     }
 
-    /// A mouse event: the wheel moves like ↑↓, a right click goes back, a
-    /// click only selects what it lands on (a view, an item, a question, an
-    /// answer). No click ever sends or confirms: Enter does. While the
-    /// confirm box is open nothing is clicked; while a line is being typed
-    /// (a new cook, a search) only an answer can be, which closes the line
-    /// first. Returns the key it stands for, if any.
+    /// A mouse event (a tap on a phone): the wheel moves like ↑↓, a right
+    /// click goes back, a click on the key bar presses the key it names,
+    /// and anywhere else a click only selects what it lands on (a view, an
+    /// item, a question, an answer). No click ever sends, deletes or
+    /// confirms: the key bar offers no tap for those, so Enter (or `y`)
+    /// does. While the confirm box is open only the key bar is clicked;
+    /// while a line is being typed (a new cook, a search) the key bar and
+    /// an answer can be, and an answer closes the line first. Returns the
+    /// key it stands for, if any.
     fn mouse(&mut self, m: event::MouseEvent) -> Option<KeyEvent> {
         use event::{MouseButton, MouseEventKind};
         let key = |code| Some(KeyEvent::new(code, KeyModifiers::NONE));
+        let hit = self
+            .hits
+            .borrow()
+            .iter()
+            .find(|(r, _)| r.contains(ratatui::layout::Position::new(m.column, m.row)))
+            .map(|(_, h)| *h);
+        let left = m.kind == MouseEventKind::Down(MouseButton::Left);
+        if let (true, Some(Hit::Key(press))) = (left, hit) {
+            return Some(press);
+        }
         if self.inbox.confirming().is_some() {
             return None;
         }
@@ -1546,16 +1576,12 @@ impl App {
             MouseEventKind::ScrollUp if !typing => key(KeyCode::Up),
             MouseEventKind::Down(MouseButton::Right) if !typing => key(KeyCode::Esc),
             MouseEventKind::Down(MouseButton::Left) => {
-                let hit = self
-                    .hits
-                    .borrow()
-                    .iter()
-                    .find(|(r, _)| r.contains(ratatui::layout::Position::new(m.column, m.row)))
-                    .map(|(_, h)| *h);
                 match hit {
                     Some(_) if typing => {}
                     Some(Hit::View(v)) => self.switch(v),
                     Some(Hit::Item(i)) => self.select(i),
+                    // Taken above.
+                    Some(Hit::Key(_)) => {}
                     None => self.answer_click(m.column, m.row),
                 }
                 None
@@ -2792,6 +2818,247 @@ mod tests {
         crate::util::freeze_clock(None);
     }
 
+    /// A phone held upright, as Rex on iOS draws the board.
+    const PHONE: (u16, u16) = (44, 50);
+
+    /// Where the last frame drew `hit`.
+    fn drawn(app: &App, hit: Hit) -> Option<ratatui::layout::Rect> {
+        app.hits
+            .borrow()
+            .iter()
+            .find(|(_, h)| *h == hit)
+            .map(|(r, _)| *r)
+    }
+
+    /// Where the last frame drew the key bar's entry that presses `key`.
+    fn key_entry(
+        app: &App,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> Option<ratatui::layout::Rect> {
+        drawn(app, Hit::Key(KeyEvent::new(code, modifiers)))
+    }
+
+    #[test]
+    fn on_a_phone_every_view_is_on_screen_and_a_tap_switches_to_it() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        for view in View::ALL {
+            let lines = screen(&app, w, h);
+            let at = drawn(&app, Hit::View(view))
+                .unwrap_or_else(|| unreachable!("{view:?} drawn: {lines:#?}"));
+            assert!(at.right() <= w, "{view:?} off-screen at {at:?}");
+            // The tab shows the view's name where it is tapped.
+            let row = lines.get(usize::from(at.y)).cloned().unwrap_or_default();
+            let tab: String = row
+                .chars()
+                .skip(usize::from(at.x))
+                .take(usize::from(at.width))
+                .collect();
+            assert!(tab.contains(view.short()), "{view:?}: {tab:?} in {row:?}");
+            assert_eq!(app.mouse(click(at.x + 1, at.y)), None);
+            assert_eq!(app.view, view);
+        }
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn the_header_keeps_one_line_while_it_fits_and_stacks_the_views_after() {
+        let (_house, app) = demo_board(false);
+        let wide = rail::head_plan(&app, 120);
+        assert!(!wide.stacked);
+        let phone = rail::head_plan(&app, 44);
+        assert!(phone.stacked);
+        assert_eq!(phone.rows.len(), 1, "five short tabs share a row");
+        let head = screen(&app, 44, 50);
+        assert_eq!(
+            head.get(..2).map(<[String]>::to_vec),
+            Some(vec![
+                " Tasks 8  Issues 3  Q 2  Mem 2  Setup".to_owned(),
+                " kitchn acme               sous ●     182Gi".to_owned(),
+            ])
+        );
+        // Narrower still, the tabs take more rows and none is cut.
+        let tiny = rail::head_plan(&app, 20);
+        assert!(tiny.rows.len() > 1);
+        let lines = screen(&app, 20, 30);
+        for view in View::ALL {
+            let at = drawn(&app, Hit::View(view)).unwrap_or_else(|| unreachable!("{view:?}"));
+            assert!(at.right() <= 20, "{view:?} at {at:?}: {lines:#?}");
+        }
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_tap_on_an_item_selects_it_and_never_opens_it() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        screen(&app, w, h);
+        let at = app
+            .items()
+            .iter()
+            .position(|i| i.id() == ItemId::Task("acme-i37".into()))
+            .unwrap_or_else(|| unreachable!());
+        let rect = drawn(&app, Hit::Item(at)).unwrap_or_else(|| unreachable!("the row is drawn"));
+        assert!(rect.right() <= w);
+        assert_eq!(app.mouse(click(rect.x + 2, rect.y)), None);
+        assert_eq!(app.current_task().map(|r| r.id.as_str()), Some("acme-i37"));
+        assert!(!app.opened);
+        assert!(app.inbox.confirming().is_none());
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_tap_on_the_key_bar_presses_its_key() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        focus_task(&mut app, "acme-i37");
+        let lines = screen(&app, w, h);
+        // Every key shows on a phone, the bar on rows of its own.
+        let bar = lines.get(usize::from(h) - 3..).map(|rows| rows.join("\n"));
+        for entry in [
+            "⏎ open",
+            "o its terminal",
+            "n new cook",
+            "f filter",
+            "[ ] views",
+            "q quit",
+        ] {
+            assert!(
+                bar.as_ref().is_some_and(|b| b.contains(entry)),
+                "{entry}: {lines:#?}"
+            );
+        }
+        // `⏎ open` opens the task, as Enter does.
+        let open = key_entry(&app, KeyCode::Enter, KeyModifiers::NONE)
+            .unwrap_or_else(|| unreachable!("⏎ open drawn"));
+        assert!(open.right() <= w);
+        let pressed = app.mouse(click(open.x, open.y));
+        assert_eq!(pressed.map(|k| k.code), Some(KeyCode::Enter));
+        if let Some(k) = pressed {
+            let (refresh, _) = mpsc::channel();
+            app.key(k, &refresh);
+        }
+        assert!(app.opened);
+        // `[ ] views` goes to the next view.
+        screen(&app, w, h);
+        let views = key_entry(&app, KeyCode::Char(']'), KeyModifiers::NONE)
+            .unwrap_or_else(|| unreachable!("[ ] views drawn"));
+        let pressed = app.mouse(click(views.x + 2, views.y));
+        assert_eq!(pressed.map(|k| k.code), Some(KeyCode::Char(']')));
+        if let Some(k) = pressed {
+            let (refresh, _) = mpsc::channel();
+            app.key(k, &refresh);
+        }
+        assert_eq!(app.view, View::Issues);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_tap_opens_the_confirm_box_and_never_sends() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        let (refresh, _) = mpsc::channel();
+        // Q3 is focused; its second answer is chosen with a tap.
+        screen(&app, w, h);
+        let pick = (0..h)
+            .find(|y| app.inbox.hit(10, *y) == Some(Click::Pick(1)))
+            .unwrap_or_else(|| unreachable!("option 2 drawn"));
+        assert_eq!(app.mouse(click(10, pick)), None);
+        // `⏎ answer` on the bar opens the confirm box, as Enter does.
+        screen(&app, w, h);
+        let answer = key_entry(&app, KeyCode::Enter, KeyModifiers::NONE)
+            .unwrap_or_else(|| unreachable!("⏎ answer drawn"));
+        if let Some(k) = app.mouse(click(answer.x, answer.y)) {
+            app.key(k, &refresh);
+        }
+        assert_eq!(
+            app.inbox.confirming().map(|p| p.text.as_str()),
+            Some("not yet")
+        );
+        // In the box, `⏎ send` takes no tap: only the key sends.
+        let lines = screen(&app, w, h);
+        let last = lines.last().cloned().unwrap_or_default();
+        assert_eq!(last, " ⏎ send   esc back   ⌃c quit");
+        assert_eq!(key_entry(&app, KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(app.mouse(click(2, h - 1)), None);
+        assert!(app.inbox.confirming().is_some());
+        assert!(app.message.is_empty(), "nothing sent: {}", app.message);
+        // Nothing under the box takes a tap either.
+        let tasks = drawn(&app, Hit::View(View::Issues)).unwrap_or_else(|| unreachable!());
+        assert_eq!(app.mouse(click(tasks.x + 1, tasks.y)), None);
+        assert_eq!(app.view, View::Tasks);
+        // `esc back` closes it: a phone has no Esc key.
+        let back = key_entry(&app, KeyCode::Esc, KeyModifiers::NONE)
+            .unwrap_or_else(|| unreachable!("esc back drawn"));
+        if let Some(k) = app.mouse(click(back.x, back.y)) {
+            app.key(k, &refresh);
+        }
+        assert!(app.inbox.confirming().is_none());
+        assert!(app.message.is_empty(), "nothing sent: {}", app.message);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_ctrl_keys_are_taps_on_the_questions_view() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        app.switch(View::Questions);
+        screen(&app, w, h);
+        let answered = key_entry(&app, KeyCode::Char('a'), KeyModifiers::CONTROL)
+            .unwrap_or_else(|| unreachable!("⌃a answered drawn"));
+        if let Some(k) = app.mouse(click(answered.x + 1, answered.y)) {
+            let (refresh, _) = mpsc::channel();
+            app.key(k, &refresh);
+        }
+        assert!(app.inbox.history);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn brackets_change_views_only_where_nothing_is_typed() {
+        let (_house, mut app) = demo_board(false);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Issues);
+        press(&mut app, KeyCode::Char('['));
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Setup);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Tasks);
+        // A search being typed takes the bracket as text.
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!((app.view, app.query.as_str()), (View::Tasks, "]"));
+        press(&mut app, KeyCode::Esc);
+        // On Questions a bracket is part of the answer being typed.
+        app.switch(View::Questions);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Questions);
+        let screen = screen(&app, 120, 36).join("\n");
+        assert!(screen.contains("❯ 3. ]"), "{screen}");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_long_message_wraps_on_a_phone_instead_of_being_cut() {
+        let (_house, mut app) = demo_board(false);
+        app.message =
+            "#4 waits: blocked by #9, which waits on the billing migration and its review".into();
+        let lines = screen(&app, 44, 50);
+        let words = ["#4 waits", "billing migration", "its review"];
+        for word in words {
+            assert!(lines.iter().any(|l| l.contains(word)), "{word}: {lines:#?}");
+        }
+        assert!(!lines.iter().any(|l| l.contains("review…")));
+        // Past three rows the rest is cut, and says so.
+        app.message = "word ".repeat(60);
+        let lines = screen(&app, 44, 50);
+        let rows = lines.iter().filter(|l| l.starts_with(" word")).count();
+        assert_eq!(rows, 3, "{lines:#?}");
+        assert!(lines.iter().any(|l| l.ends_with('…')), "{lines:#?}");
+        crate::util::freeze_clock(None);
+    }
+
     #[test]
     fn a_narrow_pane_puts_the_detail_under_the_list_and_enter_opens_it() {
         let (_house, mut app) = demo_board(false);
@@ -2867,7 +3134,7 @@ mod tests {
         assert!(all.contains("n  cook an issue or a written task"), "{all}");
         assert_eq!(
             text.last().map(String::as_str),
-            Some(" n new cook   / search   f filter   ⇥ views   r refresh   q quit")
+            Some(" n new cook   / search   f filter   [ ] views   r refresh   q quit")
         );
         let mut all_projects = App::blank(None);
         all_projects.take(Snapshot::default());
@@ -2983,7 +3250,7 @@ mod tests {
         );
         assert_eq!(
             lines.last().map(String::as_str),
-            Some(" ⏎ cook   ↑↓ select   r refresh   ⇥ views   q quit")
+            Some(" ⏎ cook   ↑↓ select   r refresh   [ ] views   q quit")
         );
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
@@ -3060,7 +3327,7 @@ mod tests {
         }
         assert_eq!(
             text.last().map(String::as_str),
-            Some(" e edit file   ↑↓ select   r refresh   ⇥ views   q quit")
+            Some(" e edit file   ↑↓ select   r refresh   [ ] views   q quit")
         );
     }
 
@@ -3070,9 +3337,9 @@ mod tests {
         app.message = "#4 waits: blocked by #9".into();
         app.take(Snapshot::default());
         let text = screen(&app, 30, 10);
-        assert_eq!(
-            text.get(8).map(String::as_str),
-            Some(" #4 waits: blocked by #9")
+        assert!(
+            text.iter().any(|l| l == " #4 waits: blocked by #9"),
+            "{text:#?}"
         );
         app.message = REFRESHING.into();
         app.take(Snapshot::default());

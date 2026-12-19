@@ -788,19 +788,18 @@ impl Inbox {
                     " shows the answered ones; cooks and sous-chefs ask here",
                 )
             };
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::raw(""),
-                    Line::from(title).bold(),
-                    Line::raw(""),
-                    Line::from(vec![
-                        Span::from("⌃a").fg(crate::palette::ACCENT).bold(),
-                        Span::from(look::cut(hint, usize::from(area.width).saturating_sub(4)))
-                            .dim(),
-                    ]),
-                ]),
-                look::inset(area, 1),
-            );
+            // Wrapped under the key, never cut: a phone is narrow.
+            let room = usize::from(area.width).saturating_sub(5);
+            let mut lines = vec![Line::raw(""), Line::from(title).bold(), Line::raw("")];
+            for (i, row) in look::wrapped(hint, room).into_iter().enumerate() {
+                let key = if i == 0 {
+                    Span::from("⌃a ").fg(crate::palette::ACCENT).bold()
+                } else {
+                    Span::raw("   ")
+                };
+                lines.push(Line::from(vec![key, Span::from(row).dim()]));
+            }
+            frame.render_widget(Paragraph::new(lines), look::inset(area, 1));
             return;
         }
         let Some(q) = self.current(questions) else {

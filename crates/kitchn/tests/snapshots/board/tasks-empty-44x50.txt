@@ -1,0 +1,50 @@
+ Tasks  Issues 3  Q  Mem 2  Setup
+ kitchn acme               sous ●     182Gi
+────────────────────────────────────────────
+  Nothing needs you and nothing is cooking
+
+  n  cook an issue or a written task
+  ]  Issues: 3 ready to cook
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ n new cook   / search   f filter
+ [ ] views   r refresh   q quit

@@ -3,6 +3,7 @@
 //! keys first. This is the one table of keys: the board's key handler acts
 //! on the same states, and a test presses every key listed here.
 
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -12,6 +13,10 @@ pub struct Key {
     glyph: &'static str,
     does: &'static str,
     rank: u8,
+    /// What a tap on its entry presses; None when the entry stands for
+    /// several keys (`↑↓`, `1-3`, typing) or when it sends or deletes,
+    /// which only the key itself does.
+    tap: Option<KeyEvent>,
 }
 
 impl Key {
@@ -20,11 +25,63 @@ impl Key {
     pub const fn glyph(&self) -> &'static str {
         self.glyph
     }
+
+    /// What a tap on the key's entry presses, if anything.
+    #[must_use]
+    pub const fn tap(&self) -> Option<KeyEvent> {
+        self.tap
+    }
 }
 
-const fn key(glyph: &'static str, does: &'static str, rank: u8) -> Key {
-    Key { glyph, does, rank }
+/// A key a tap on its entry presses too.
+fn key(glyph: &'static str, does: &'static str, rank: u8) -> Key {
+    Key {
+        glyph,
+        does,
+        rank,
+        tap: press(glyph),
+    }
 }
+
+/// A key that sends or deletes at once: a tap on its entry does nothing,
+/// so a stray touch never does what only a deliberate key should.
+const fn by_key_only(glyph: &'static str, does: &'static str, rank: u8) -> Key {
+    Key {
+        glyph,
+        does,
+        rank,
+        tap: None,
+    }
+}
+
+/// The key a bar glyph names: `⏎`, `esc`, `⇥`, `[ ]` (the next view), a
+/// control key `⌃a`, a letter; `any key` is Esc. None for an entry that
+/// stands for several keys or for typing.
+fn press(glyph: &str) -> Option<KeyEvent> {
+    let plain = |code| Some(KeyEvent::new(code, KeyModifiers::NONE));
+    match glyph {
+        "⏎" => plain(KeyCode::Enter),
+        "esc" | "any key" => plain(KeyCode::Esc),
+        "⇥" => plain(KeyCode::Tab),
+        VIEWS_BY_LETTER => plain(KeyCode::Char(']')),
+        g => {
+            let mut chars = g.chars();
+            match (chars.next(), chars.next(), chars.next()) {
+                (Some('⌃'), Some(c), None) => {
+                    Some(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+                }
+                (Some(c), None, None) if c.is_ascii_punctuation() || c.is_ascii_lowercase() => {
+                    plain(KeyCode::Char(c))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The bar's glyph for the letter keys that change views: `[` the
+/// previous one, `]` the next.
+const VIEWS_BY_LETTER: &str = "[ ]";
 
 /// Where the owner is and what can be done there, as far as the keys go.
 /// A key shows only when pressing it would do something.
@@ -158,15 +215,33 @@ pub enum Confirming {
     Accept,
 }
 
+impl Mode {
+    /// Whether `[` and `]` change views here: wherever nothing is typed,
+    /// so a keyboard without Tab still reaches every view.
+    #[must_use]
+    pub const fn views_by_letter(self) -> bool {
+        match self {
+            Self::Tasks { .. } | Self::Detail { .. } | Self::Issues { .. } => true,
+            Self::Memory { confirming, .. } => confirming.is_none(),
+            Self::Setup { ready, text, .. } => !ready || !text,
+            Self::NewCook | Self::Search | Self::ConfirmAnswer | Self::Questions { .. } => false,
+        }
+    }
+}
+
 /// The keys that work in `mode`, in the order they show.
 #[must_use]
 pub fn keys(mode: Mode) -> Vec<Key> {
-    let views = key("⇥", "views", 1);
+    let views = if mode.views_by_letter() {
+        key(VIEWS_BY_LETTER, "views", 1)
+    } else {
+        key("⇥", "views", 1)
+    };
     let list: Vec<Option<Key>> = match mode {
         Mode::NewCook => vec![Some(key("⏎", "start", 0)), Some(key("esc", "cancel", 0))],
         Mode::Search => vec![Some(key("⏎", "done", 0)), Some(key("esc", "clear", 0))],
         Mode::ConfirmAnswer => vec![
-            Some(key("⏎", "send", 0)),
+            Some(by_key_only("⏎", "send", 0)),
             Some(key("esc", "back", 0)),
             Some(key("⌃c", "quit", 1)),
         ],
@@ -327,9 +402,9 @@ fn memory_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
     match (project, confirming) {
         (_, Some(c)) => vec![
             Some(match c {
-                Confirming::Delete => key("y", "delete", 0),
-                Confirming::Reject => key("y", "reject", 0),
-                Confirming::Reason => key("⏎", "reject with this reason", 0),
+                Confirming::Delete => by_key_only("y", "delete", 0),
+                Confirming::Reject => by_key_only("y", "reject", 0),
+                Confirming::Reason => by_key_only("⏎", "reject with this reason", 0),
                 Confirming::Accept => key("⏎", "keep it", 0),
             }),
             Some(match c {
@@ -376,20 +451,31 @@ pub fn bar(keys: &[Key], width: usize) -> String {
 /// it does quiet.
 #[must_use]
 pub fn styled(keys: &[Key], width: usize) -> Line<'static> {
+    let mut rows = rows(keys, width, 1);
+    match rows.pop() {
+        Some(row) if !row.is_empty() => line(&row),
+        Some(_) | None => keys
+            .iter()
+            .min_by_key(|k| k.rank)
+            .map_or_else(Line::default, |k| {
+                Line::from(Span::styled(
+                    cut(&k.to_string(), width),
+                    Style::new().add_modifier(Modifier::DIM),
+                ))
+            }),
+    }
+}
+
+/// One row of the bar: each key in the accent, what it does quiet, the
+/// keys [`GAP`] apart.
+#[must_use]
+pub fn line(row: &[Key]) -> Line<'static> {
     let accent = Style::new()
         .fg(crate::palette::ACCENT)
         .add_modifier(Modifier::BOLD);
     let quiet = Style::new().add_modifier(Modifier::DIM);
-    let Some(kept) = kept(keys, width) else {
-        return keys
-            .iter()
-            .min_by_key(|k| k.rank)
-            .map_or_else(Line::default, |k| {
-                Line::from(Span::styled(cut(&k.to_string(), width), quiet))
-            });
-    };
-    let mut spans = Vec::with_capacity(kept.len() * 3);
-    for (i, k) in kept.iter().enumerate() {
+    let mut spans = Vec::with_capacity(row.len() * 3);
+    for (i, k) in row.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw(GAP));
         }
@@ -399,18 +485,28 @@ pub fn styled(keys: &[Key], width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The keys of `keys` that fit `width` whole, least important dropped
-/// first; None when not even one does.
-fn kept(keys: &[Key], width: usize) -> Option<Vec<&Key>> {
-    let mut kept: Vec<&Key> = keys.iter().collect();
+/// How wide `k`'s entry is on the bar.
+#[must_use]
+pub fn entry_width(k: &Key) -> usize {
+    Line::raw(k.to_string()).width()
+}
+
+/// How wide [`GAP`] is.
+#[must_use]
+pub fn gap_width() -> usize {
+    Line::raw(GAP).width()
+}
+
+/// `keys` laid out in at most `most` rows of `width` columns, each key
+/// whole and in the order listed; while they need more rows, the least
+/// important key goes (the last listed among equals). Empty when not
+/// even one key fits a row.
+#[must_use]
+pub fn rows(keys: &[Key], width: usize, most: usize) -> Vec<Vec<Key>> {
+    let mut kept: Vec<Key> = keys.to_vec();
     while !kept.is_empty() {
-        let text = kept
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(GAP);
-        if Line::raw(text.as_str()).width() <= width {
-            return Some(kept);
+        if let Some(rows) = wrap(&kept, width).filter(|r| r.len() <= most) {
+            return rows;
         }
         let least = kept
             .iter()
@@ -419,7 +515,31 @@ fn kept(keys: &[Key], width: usize) -> Option<Vec<&Key>> {
             .map_or(0, |(i, _)| i);
         kept.remove(least);
     }
-    None
+    Vec::new()
+}
+
+/// `keys` in rows of `width` columns, a new row when the next key does
+/// not fit; None when one key is wider than a row.
+fn wrap(keys: &[Key], width: usize) -> Option<Vec<Vec<Key>>> {
+    let mut rows: Vec<Vec<Key>> = Vec::new();
+    let mut used = 0;
+    for k in keys {
+        let w = entry_width(k);
+        if w > width {
+            return None;
+        }
+        match rows.last_mut() {
+            Some(row) if used + gap_width() + w <= width => {
+                row.push(*k);
+                used += gap_width() + w;
+            }
+            Some(_) | None => {
+                rows.push(vec![*k]);
+                used = w;
+            }
+        }
+    }
+    Some(rows)
 }
 
 impl std::fmt::Display for Key {
@@ -484,7 +604,7 @@ mod tests {
     fn the_tasks_list_shows_the_focused_tasks_keys_first() {
         assert_eq!(
             line(tasks(true, 2, false)),
-            "⏎ open   o its terminal   n new cook   / search   f filter   ↑↓ move   ⇥ views   r refresh   q quit"
+            "⏎ open   o its terminal   n new cook   / search   f filter   ↑↓ move   [ ] views   r refresh   q quit"
         );
         let pr = Mode::Tasks {
             project: true,
@@ -497,7 +617,7 @@ mod tests {
         };
         assert_eq!(
             line(pr),
-            "⏎ open   g refresh PR   n new cook   / search   f filter   esc clear search   ⇥ views   r refresh   q quit"
+            "⏎ open   g refresh PR   n new cook   / search   f filter   esc clear search   [ ] views   r refresh   q quit"
         );
     }
 
@@ -537,7 +657,7 @@ mod tests {
         };
         assert_eq!(
             line(empty),
-            "n new cook   / search   f filter   ⇥ views   r refresh   q quit"
+            "n new cook   / search   f filter   [ ] views   r refresh   q quit"
         );
         // No project: n starts nothing, so it is not offered.
         let everywhere = Mode::Tasks {
@@ -562,14 +682,14 @@ mod tests {
                 terminal: true,
                 pr: true
             }),
-            "o its terminal   g refresh PR   r refresh   esc back   ⇥ views   q quit"
+            "o its terminal   g refresh PR   r refresh   esc back   [ ] views   q quit"
         );
         assert_eq!(
             line(Mode::Detail {
                 terminal: false,
                 pr: false
             }),
-            "r refresh   esc back   ⇥ views   q quit"
+            "r refresh   esc back   [ ] views   q quit"
         );
     }
 
@@ -577,19 +697,25 @@ mod tests {
     fn issues_enter_says_what_it_does_for_the_selected_issue() {
         assert_eq!(
             line(issues(5, Some(true), false)),
-            "⏎ cook   ↑↓ select   r refresh   ⇥ views   q quit"
+            "⏎ cook   ↑↓ select   r refresh   [ ] views   q quit"
         );
         assert_eq!(
             line(issues(1, Some(false), false)),
-            "⏎ why it waits   r refresh   ⇥ views   q quit"
+            "⏎ why it waits   r refresh   [ ] views   q quit"
         );
-        assert_eq!(line(issues(0, None, false)), "r refresh   ⇥ views   q quit");
+        assert_eq!(
+            line(issues(0, None, false)),
+            "r refresh   [ ] views   q quit"
+        );
         // Read but not drawn yet: no Enter, nothing to move.
-        assert_eq!(line(issues(5, None, false)), "r refresh   ⇥ views   q quit");
+        assert_eq!(
+            line(issues(5, None, false)),
+            "r refresh   [ ] views   q quit"
+        );
         // While it reads, Enter and refresh do nothing.
         assert_eq!(
             line(issues(5, Some(true), true)),
-            "↑↓ select   ⇥ views   q quit"
+            "↑↓ select   [ ] views   q quit"
         );
         let none = Mode::Issues {
             project: false,
@@ -597,7 +723,7 @@ mod tests {
             selected: None,
             loading: false,
         };
-        assert_eq!(line(none), "⇥ views   q quit");
+        assert_eq!(line(none), "[ ] views   q quit");
     }
 
     #[test]
@@ -653,15 +779,15 @@ mod tests {
         );
         assert_eq!(
             line(memory(Some(MemorySel::Proposal), None)),
-            "⏎ accept   d reject   e edit file   ↑↓ select   r refresh   ⇥ views   q quit"
+            "⏎ accept   d reject   e edit file   ↑↓ select   r refresh   [ ] views   q quit"
         );
         assert_eq!(
             line(memory(Some(MemorySel::Entry), None)),
-            "d delete   e edit file   ↑↓ select   r refresh   ⇥ views   q quit"
+            "d delete   e edit file   ↑↓ select   r refresh   [ ] views   q quit"
         );
         assert_eq!(
             line(memory(Some(MemorySel::File), None)),
-            "e edit file   ↑↓ select   r refresh   ⇥ views   q quit"
+            "e edit file   ↑↓ select   r refresh   [ ] views   q quit"
         );
         let one = Mode::Memory {
             project: true,
@@ -699,7 +825,7 @@ mod tests {
             selected: None,
             confirming: None,
         };
-        assert_eq!(line(none), "⇥ views   q quit");
+        assert_eq!(line(none), "[ ] views   q quit");
     }
 
     #[test]
@@ -720,9 +846,9 @@ mod tests {
         );
         assert_eq!(
             line(setup(true, false, true)),
-            "↑↓ move   ←→ choose   ⌃s save   esc discard   ⇥ views"
+            "↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views"
         );
-        assert_eq!(line(setup(false, true, true)), "⇥ views");
+        assert_eq!(line(setup(false, true, true)), "[ ] views");
     }
 
     #[test]
@@ -730,7 +856,7 @@ mod tests {
         let k = keys(tasks(true, 2, false));
         assert_eq!(
             bar(&k, 60),
-            "⏎ open   o its terminal   n new cook   ↑↓ move   ⇥ views"
+            "⏎ open   o its terminal   n new cook   ↑↓ move   [ ] views"
         );
         assert_eq!(bar(&k, 30), "⏎ open   n new cook");
         assert_eq!(bar(&k, 12), "⏎ open");
@@ -766,6 +892,104 @@ mod tests {
                 assert!(!text.contains('\n'));
             }
         }
+    }
+
+    #[test]
+    fn on_a_phone_every_key_shows_on_rows_and_none_is_cut() {
+        let k = keys(tasks(true, 2, false));
+        let rows = rows(&k, 43, 3);
+        let texts: Vec<String> = rows.iter().map(|r| super::line(r).to_string()).collect();
+        assert_eq!(
+            texts,
+            [
+                "⏎ open   o its terminal   n new cook",
+                "/ search   f filter   ↑↓ move   [ ] views",
+                "r refresh   q quit",
+            ]
+        );
+        // Past the rows allowed, the least important key goes first.
+        let two = super::rows(&k, 43, 2);
+        let kept: Vec<&str> = two.iter().flatten().map(|k| k.does).collect();
+        assert_eq!(
+            kept,
+            [
+                "open",
+                "its terminal",
+                "new cook",
+                "search",
+                "filter",
+                "move",
+                "views"
+            ]
+        );
+        // Not one key fits: no rows (the bar then cuts the first).
+        assert!(super::rows(&k, 3, 3).is_empty());
+        assert!(super::rows(&[], 40, 3).is_empty());
+    }
+
+    #[test]
+    fn a_tap_presses_the_key_an_entry_names_and_never_sends_or_deletes() {
+        let tap = |mode: Mode, does: &str| {
+            keys(mode)
+                .into_iter()
+                .find(|k| k.does == does)
+                .map(|k| k.tap())
+        };
+        let plain = |code| Some(Some(KeyEvent::new(code, KeyModifiers::NONE)));
+        assert_eq!(tap(tasks(true, 2, false), "open"), plain(KeyCode::Enter));
+        assert_eq!(
+            tap(tasks(true, 2, false), "new cook"),
+            plain(KeyCode::Char('n'))
+        );
+        assert_eq!(
+            tap(tasks(true, 2, false), "search"),
+            plain(KeyCode::Char('/'))
+        );
+        assert_eq!(
+            tap(tasks(true, 2, false), "views"),
+            plain(KeyCode::Char(']'))
+        );
+        let q = questions(false, 2, true, true);
+        assert_eq!(
+            tap(q, "answered"),
+            Some(Some(KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::CONTROL
+            )))
+        );
+        assert_eq!(tap(q, "views"), plain(KeyCode::Tab));
+        // An entry of several keys, or of typing, takes no tap.
+        assert_eq!(tap(q, "choose"), Some(None));
+        assert_eq!(tap(q, "your own"), Some(None));
+        // Sending and deleting are the key's alone; going back is a tap.
+        assert_eq!(tap(Mode::ConfirmAnswer, "send"), Some(None));
+        assert_eq!(tap(Mode::ConfirmAnswer, "back"), plain(KeyCode::Esc));
+        let delete = memory(Some(MemorySel::Entry), Some(Confirming::Delete));
+        assert_eq!(tap(delete, "delete"), Some(None));
+        assert_eq!(tap(delete, "keep"), plain(KeyCode::Esc));
+        let reason = memory(Some(MemorySel::ContextDraft), Some(Confirming::Reason));
+        assert_eq!(tap(reason, "reject with this reason"), Some(None));
+        // `d` only asks: a tap may press it.
+        let entry = memory(Some(MemorySel::Entry), None);
+        assert_eq!(tap(entry, "delete"), plain(KeyCode::Char('d')));
+    }
+
+    #[test]
+    fn brackets_change_views_only_where_nothing_is_typed() {
+        assert!(tasks(true, 1, false).views_by_letter());
+        assert!(memory(None, None).views_by_letter());
+        assert!(!memory(None, Some(Confirming::Reason)).views_by_letter());
+        assert!(!memory(None, Some(Confirming::Delete)).views_by_letter());
+        assert!(!questions(false, 1, false, false).views_by_letter());
+        assert!(!Mode::NewCook.views_by_letter());
+        assert!(!Mode::ConfirmAnswer.views_by_letter());
+        let setup = |text| Mode::Setup {
+            ready: true,
+            text,
+            choose: true,
+        };
+        assert!(setup(false).views_by_letter());
+        assert!(!setup(true).views_by_letter());
     }
 
     #[test]

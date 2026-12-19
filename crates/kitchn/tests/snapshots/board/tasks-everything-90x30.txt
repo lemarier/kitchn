@@ -27,4 +27,4 @@
    2. not yet
    3. type your own answer
 
- ⏎ answer   1-3 choose   ⇧↓↑ scroll   n new cook   / search   f filter   ↑↓ move   ⇥ views
+ ⏎ answer   1-3 choose   ⇧↓↑ scroll   n new cook   / search   ↑↓ move   [ ] views

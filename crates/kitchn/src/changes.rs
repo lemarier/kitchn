@@ -30,7 +30,8 @@ const CHANGES_MD: &str = include_str!("../../../CHANGES.md");
 
 /// The longest update note typed into a sous-chef, in bytes: past it, the
 /// newest sections that fit and a pointer to `kitchn changes`, or, when the
-/// newest alone is longer, its first items that fit whole and how many more.
+/// newest alone is longer, its first items that fit whole and how many more
+/// ([`Changes::note`]).
 pub const MAX_NOTE_BYTES: usize = 2048;
 
 /// The file in a sous-chef's folder naming the last version it received.
@@ -190,64 +191,91 @@ impl Changes {
     }
 
     /// The line a sous-chef last told about `since` (never: `None`) gets on
-    /// `current`, at most [`MAX_NOTE_BYTES`]: the newest sections that fit,
-    /// then, only when some were left out, where to read them. When the
-    /// newest section alone is longer, its first items that fit whole, then
-    /// how many items were left out and where to read them; an item is never
-    /// cut. `None` when no section is newer.
+    /// `current`, at most [`MAX_NOTE_BYTES`] with its footer: the most newest
+    /// sections that fit, then, when some were left out, where to read them.
+    /// When the newest section alone is longer, its most whole items that fit,
+    /// then how many more and where; when not even one item fits, the first
+    /// item cut at a word, then where to read it. `None` when no section is
+    /// newer.
     #[must_use]
     pub fn note(&self, current: Version, since: Option<Version>) -> Option<String> {
         let sections = self.between(since, current);
-        if sections.is_empty() {
-            return None;
-        }
+        let newest = sections.first()?;
         let more = match since {
             Some(v) => format!("kitchn changes --since {v}"),
             None => "kitchn changes".to_owned(),
         };
-        let ask = "Tell each active cook what applies to it, in a line or two, with kitchn tell.";
         let lines: Vec<String> = sections.iter().map(|s| s.one_line()).collect();
-        // The most sections that fit, newest first, with the pointer when
-        // any is left out.
-        let fitting = (1..=lines.len()).rev().find_map(|shown| {
-            let kept = lines.get(..shown)?;
-            let pointer = (shown < lines.len()).then(|| format!("(Older notes: {more}.)"));
-            let text = [format!("kitchn {current} is installed:")]
-                .into_iter()
-                .chain(kept.iter().cloned())
-                .chain(pointer)
-                .chain([ask.to_owned()])
-                .collect::<Vec<_>>()
-                .join(" ");
-            (text.len() <= MAX_NOTE_BYTES).then_some(text)
-        });
-        let fitting = fitting.or_else(|| {
-            let newest = sections.first()?;
-            let items = newest.items();
-            let older: usize = sections.iter().skip(1).map(|s| s.items().len()).sum();
-            // The most whole items of the newest section that fit, then how
-            // many were left out, the older sections' included.
-            (0..items.len()).rev().find_map(|shown| {
-                let kept = items.get(..shown)?;
+        let whole = most_that_fit(
+            &format!("kitchn {current} is installed:"),
+            &lines,
+            |shown| {
+                if shown < lines.len() {
+                    format!(" (Older notes: {more}.)")
+                } else {
+                    String::new()
+                }
+            },
+        );
+        let head = format!("kitchn {current} is installed: New in {}:", newest.version);
+        let items = newest.items();
+        let older: usize = sections.iter().skip(1).map(|s| s.items().len()).sum();
+        let some_items = || {
+            most_that_fit(&head, &items, |shown| {
                 let left = items.len().saturating_sub(shown).saturating_add(older);
-                let text = [format!(
-                    "kitchn {current} is installed: New in {}:",
-                    newest.version
-                )]
-                .into_iter()
-                .chain(kept.iter().cloned())
-                .chain([format!("and {left} more: {more}."), ask.to_owned()])
-                .collect::<Vec<_>>()
-                .join(" ");
-                (text.len() <= MAX_NOTE_BYTES).then_some(text)
+                if left > 0 {
+                    format!(" and {left} more: {more}.")
+                } else {
+                    String::new()
+                }
             })
-        });
-        Some(fitting.unwrap_or_else(|| {
+        };
+        let cut = || {
+            let words: Vec<String> = items.first()?.split(' ').map(str::to_owned).collect();
+            most_that_fit(&head, &words, |_| format!("\u{2026} ({more})"))
+        };
+        Some(whole.or_else(some_items).or_else(cut).unwrap_or_else(|| {
             format!(
-                "kitchn {current} is installed, with more changes than fit here: read them with {more}. {ask}"
+                "kitchn {current} is installed, with more changes than fit here: read them with {more}. {ASK}"
             )
         }))
     }
+}
+
+/// What every update note ends with.
+const ASK: &str = "Tell each active cook what applies to it, in a line or two, with kitchn tell.";
+
+/// `head`, the most of `parts` (one at least) that fit in one note together
+/// with `footer` for that many, then [`ASK`]: counted as they add up, and
+/// written once. `None` when not even one part fits.
+fn most_that_fit(head: &str, parts: &[String], footer: impl Fn(usize) -> String) -> Option<String> {
+    let mut bytes = head.len();
+    let mut best = None;
+    for (shown, part) in (1..).zip(parts) {
+        bytes = bytes.saturating_add(1).saturating_add(part.len());
+        if bytes > MAX_NOTE_BYTES {
+            break;
+        }
+        let foot = footer(shown);
+        let total = bytes
+            .saturating_add(foot.len())
+            .saturating_add(1)
+            .saturating_add(ASK.len());
+        if total <= MAX_NOTE_BYTES {
+            best = Some((shown, foot));
+        }
+    }
+    let (shown, foot) = best?;
+    let mut text = String::with_capacity(MAX_NOTE_BYTES);
+    text.push_str(head);
+    for part in parts.get(..shown)? {
+        text.push(' ');
+        text.push_str(part);
+    }
+    text.push_str(&foot);
+    text.push(' ');
+    text.push_str(ASK);
+    Some(text)
 }
 
 /// Reads the version named in `path`; none when it is missing or unreadable
@@ -885,28 +913,22 @@ mod tests {
 
     #[test]
     fn a_section_longer_than_a_note_keeps_its_first_whole_items() {
-        // Ten items of 300 bytes: about 3 KB, past the bound.
+        // Ten items of 300 bytes: about 3 KB, past the bound. Six fit whole,
+        // in order, with their footer; the seventh is left out, never cut.
         let c = changes(&long_section("0.2.0", 10, 300));
+        let six: Vec<String> = "abcdef"
+            .chars()
+            .map(|c| c.to_string().repeat(300))
+            .collect();
         let note = c.note(v("0.2.0"), None).unwrap_or_default();
+        assert_eq!(
+            note,
+            format!(
+                "kitchn 0.2.0 is installed: New in 0.2.0: {} and 4 more: kitchn changes. {ASK}",
+                six.join(" ")
+            )
+        );
         assert!(note.len() <= MAX_NOTE_BYTES, "{} bytes", note.len());
-        let a = "a".repeat(300);
-        let f = "f".repeat(300);
-        assert!(
-            note.starts_with(&format!("kitchn 0.2.0 is installed: New in 0.2.0: {a} ")),
-            "{note}"
-        );
-        // Six items fit whole; the seventh is left out, never cut.
-        assert!(
-            note.contains(&format!(" {f} and 4 more: kitchn changes. ")),
-            "{note}"
-        );
-        assert!(!note.contains(&"g".repeat(300)), "{note}");
-        assert!(
-            note.ends_with(
-                "Tell each active cook what applies to it, in a line or two, with kitchn tell."
-            ),
-            "{note}"
-        );
 
         // Older sections left out count in the rest, and the pointer starts
         // after the version last told.
@@ -914,20 +936,56 @@ mod tests {
         let note = changes(&text)
             .note(v("0.3.0"), Some(v("0.1.0")))
             .unwrap_or_default();
-        assert!(
-            note.contains(" and 7 more: kitchn changes --since 0.1.0. "),
-            "{note}"
+        assert_eq!(
+            note,
+            format!(
+                "kitchn 0.3.0 is installed: New in 0.3.0: {} and 7 more: \
+                 kitchn changes --since 0.1.0. {ASK}",
+                six.join(" ")
+            )
         );
-        assert!(!note.contains("0.2.0"), "{note}");
+    }
 
-        // One item past the bound alone: none shown, the count and pointer.
+    #[test]
+    fn a_long_newest_item_is_shown_when_only_the_older_ones_must_go() {
+        // 1,901 bytes: with the older notes' pointer the note is 2,051 bytes;
+        // with "and 1 more" it is exactly the bound.
+        let item = "n".repeat(1901);
+        let c = changes(&format!(
+            "\n## 0.2.0\n\n- {item}\n\n## 0.1.0\n\n- {}\n",
+            "o".repeat(100)
+        ));
+        let note = c.note(v("0.2.0"), None).unwrap_or_default();
+        assert_eq!(
+            note,
+            format!(
+                "kitchn 0.2.0 is installed: New in 0.2.0: {item} and 1 more: kitchn changes. {ASK}"
+            )
+        );
+        assert_eq!(note.len(), MAX_NOTE_BYTES);
+    }
+
+    #[test]
+    fn an_item_longer_than_a_note_is_cut_at_a_word() {
+        // Five-byte words: the note holds as many as fit with the pointer.
+        let words: Vec<String> = (1..=500).map(|n| format!("w{n:04}")).collect();
+        let c = changes(&format!("\n## 0.2.0\n\n- {}\n- Second.\n", words.join(" ")));
+        let head = "kitchn 0.2.0 is installed: New in 0.2.0:";
+        let foot = "\u{2026} (kitchn changes)";
+        let room = MAX_NOTE_BYTES - head.len() - foot.len() - 1 - ASK.len();
+        let shown = words.get(..room / 6).unwrap_or_default().join(" ");
+        let note = c.note(v("0.2.0"), None).unwrap_or_default();
+        assert_eq!(note, format!("{head} {shown}{foot} {ASK}"));
+        assert!(note.len() <= MAX_NOTE_BYTES, "{} bytes", note.len());
+
+        // One word past the bound: only the pointer.
         let huge = changes(&format!("\n## 0.2.0\n\n- {}\n", "y".repeat(MAX_NOTE_BYTES)));
         assert_eq!(
-            huge.note(v("0.2.0"), None).as_deref(),
-            Some(
-                "kitchn 0.2.0 is installed: New in 0.2.0: and 1 more: kitchn changes. \
-                 Tell each active cook what applies to it, in a line or two, with kitchn tell."
-            )
+            huge.note(v("0.2.0"), None),
+            Some(format!(
+                "kitchn 0.2.0 is installed, with more changes than fit here: read them with \
+                 kitchn changes. {ASK}"
+            ))
         );
     }
 

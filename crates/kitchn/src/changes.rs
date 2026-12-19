@@ -29,7 +29,8 @@ use crate::sous::Sous;
 const CHANGES_MD: &str = include_str!("../../../CHANGES.md");
 
 /// The longest update note typed into a sous-chef, in bytes: past it, the
-/// newest sections that fit and a pointer to `kitchn changes`.
+/// newest sections that fit and a pointer to `kitchn changes`, or, when the
+/// newest alone is longer, its first items that fit whole and how many more.
 pub const MAX_NOTE_BYTES: usize = 2048;
 
 /// The file in a sous-chef's folder naming the last version it received.
@@ -106,10 +107,9 @@ struct Section {
 }
 
 impl Section {
-    /// The notes on one line: each item, one after the other.
-    fn one_line(&self) -> String {
-        let items: Vec<String> = self
-            .body
+    /// Each item, on one line.
+    fn items(&self) -> Vec<String> {
+        self.body
             .split("\n- ")
             .map(|item| {
                 item.trim_start_matches("- ")
@@ -118,8 +118,12 @@ impl Section {
                     .join(" ")
             })
             .filter(|item| !item.is_empty())
-            .collect();
-        format!("New in {}: {}", self.version, items.join(" "))
+            .collect()
+    }
+
+    /// The notes on one line: each item, one after the other.
+    fn one_line(&self) -> String {
+        format!("New in {}: {}", self.version, self.items().join(" "))
     }
 }
 
@@ -187,8 +191,10 @@ impl Changes {
 
     /// The line a sous-chef last told about `since` (never: `None`) gets on
     /// `current`, at most [`MAX_NOTE_BYTES`]: the newest sections that fit,
-    /// then, only when some were left out, where to read them. `None` when
-    /// no section is newer.
+    /// then, only when some were left out, where to read them. When the
+    /// newest section alone is longer, its first items that fit whole, then
+    /// how many items were left out and where to read them; an item is never
+    /// cut. `None` when no section is newer.
     #[must_use]
     pub fn note(&self, current: Version, since: Option<Version>) -> Option<String> {
         let sections = self.between(since, current);
@@ -214,6 +220,27 @@ impl Changes {
                 .collect::<Vec<_>>()
                 .join(" ");
             (text.len() <= MAX_NOTE_BYTES).then_some(text)
+        });
+        let fitting = fitting.or_else(|| {
+            let newest = sections.first()?;
+            let items = newest.items();
+            let older: usize = sections.iter().skip(1).map(|s| s.items().len()).sum();
+            // The most whole items of the newest section that fit, then how
+            // many were left out, the older sections' included.
+            (0..items.len()).rev().find_map(|shown| {
+                let kept = items.get(..shown)?;
+                let left = items.len().saturating_sub(shown).saturating_add(older);
+                let text = [format!(
+                    "kitchn {current} is installed: New in {}:",
+                    newest.version
+                )]
+                .into_iter()
+                .chain(kept.iter().cloned())
+                .chain([format!("and {left} more: {more}."), ask.to_owned()])
+                .collect::<Vec<_>>()
+                .join(" ");
+                (text.len() <= MAX_NOTE_BYTES).then_some(text)
+            })
         });
         Some(fitting.unwrap_or_else(|| {
             format!(
@@ -846,17 +873,90 @@ mod tests {
         let note = exact.note(v("0.2.0"), None).unwrap_or_default();
         assert_eq!(note.len(), MAX_NOTE_BYTES, "{note}");
         assert!(!note.contains("Older notes"), "{note}");
+    }
 
-        // One section past the bound: only the pointer.
+    /// A section of `count` items, each `len` bytes of its index's letter.
+    fn long_section(version: &str, count: u8, len: usize) -> String {
+        let items: Vec<String> = (0..count)
+            .map(|n| format!("- {}\n", char::from(b'a' + n).to_string().repeat(len)))
+            .collect();
+        format!("\n## {version}\n\n{}", items.concat())
+    }
+
+    #[test]
+    fn a_section_longer_than_a_note_keeps_its_first_whole_items() {
+        // Ten items of 300 bytes: about 3 KB, past the bound.
+        let c = changes(&long_section("0.2.0", 10, 300));
+        let note = c.note(v("0.2.0"), None).unwrap_or_default();
+        assert!(note.len() <= MAX_NOTE_BYTES, "{} bytes", note.len());
+        let a = "a".repeat(300);
+        let f = "f".repeat(300);
+        assert!(
+            note.starts_with(&format!("kitchn 0.2.0 is installed: New in 0.2.0: {a} ")),
+            "{note}"
+        );
+        // Six items fit whole; the seventh is left out, never cut.
+        assert!(
+            note.contains(&format!(" {f} and 4 more: kitchn changes. ")),
+            "{note}"
+        );
+        assert!(!note.contains(&"g".repeat(300)), "{note}");
+        assert!(
+            note.ends_with(
+                "Tell each active cook what applies to it, in a line or two, with kitchn tell."
+            ),
+            "{note}"
+        );
+
+        // Older sections left out count in the rest, and the pointer starts
+        // after the version last told.
+        let text = [long_section("0.3.0", 10, 300), long_section("0.2.0", 3, 10)].concat();
+        let note = changes(&text)
+            .note(v("0.3.0"), Some(v("0.1.0")))
+            .unwrap_or_default();
+        assert!(
+            note.contains(" and 7 more: kitchn changes --since 0.1.0. "),
+            "{note}"
+        );
+        assert!(!note.contains("0.2.0"), "{note}");
+
+        // One item past the bound alone: none shown, the count and pointer.
         let huge = changes(&format!("\n## 0.2.0\n\n- {}\n", "y".repeat(MAX_NOTE_BYTES)));
         assert_eq!(
             huge.note(v("0.2.0"), None).as_deref(),
             Some(
-                "kitchn 0.2.0 is installed, with more changes than fit here: read them with \
-                 kitchn changes. Tell each active cook what applies to it, in a line or two, \
-                 with kitchn tell."
+                "kitchn 0.2.0 is installed: New in 0.2.0: and 1 more: kitchn changes. \
+                 Tell each active cook what applies to it, in a line or two, with kitchn tell."
             )
         );
+    }
+
+    #[test]
+    fn a_section_one_byte_past_a_note_leaves_out_its_last_item() {
+        let fixed = "kitchn 0.2.0 is installed: New in 0.2.0:  \
+             Tell each active cook what applies to it, in a line or two, with kitchn tell."
+            .len();
+        // Two items whose whole note is exactly the bound: shown whole.
+        let first = MAX_NOTE_BYTES - fixed - 1 - 100;
+        let exact = changes(&format!(
+            "\n## 0.2.0\n\n- {}\n- {}\n",
+            "p".repeat(first),
+            "q".repeat(100)
+        ));
+        let note = exact.note(v("0.2.0"), None).unwrap_or_default();
+        assert_eq!(note.len(), MAX_NOTE_BYTES, "{note}");
+        assert!(!note.contains("more:"), "{note}");
+
+        // One byte more: the second item goes, whole.
+        let over = changes(&format!(
+            "\n## 0.2.0\n\n- {}\n- {}\n",
+            "p".repeat(first),
+            "q".repeat(101)
+        ));
+        let note = over.note(v("0.2.0"), None).unwrap_or_default();
+        assert!(note.len() <= MAX_NOTE_BYTES, "{} bytes", note.len());
+        assert!(!note.contains('q'), "{note}");
+        assert!(note.contains(" and 1 more: kitchn changes. "), "{note}");
     }
 
     #[test]
@@ -868,6 +968,27 @@ mod tests {
         );
         assert_eq!(c.listing(Some(v("0.4.0")), v("0.4.0")), "");
         assert_eq!(c.listing(None, v("0.4.0")).matches("## ").count(), 3);
+    }
+
+    #[test]
+    fn a_section_longer_than_a_note_is_told_once() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(tmp.path());
+        let c = changes(&long_section("0.2.0", 10, 300));
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        write_version(&shop.dir().join(ANNOUNCED), v("0.1.0"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        assert_eq!(announce(&home, &rex, &c, v("0.2.0"), true), (1, Vec::new()));
+        assert_eq!(announce(&home, &rex, &c, v("0.2.0"), true), (0, Vec::new()));
+        let lines = typed(tmp.path(), "block:1");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines.iter().all(|l| l.contains("New in 0.2.0")
+                && l.contains("and 4 more: kitchn changes --since 0.1.0.")),
+            "{lines:?}"
+        );
+        assert_eq!(told(&shop), Some(v("0.2.0")));
     }
 
     #[test]

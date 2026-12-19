@@ -95,9 +95,10 @@ The Questions view shows each open question for you: who asked
 (`sous-chef · acme-web`, `cook #42`), the question, and the quick answers it
 offered, a recommended one marked ★. ← → move between questions.
 
-Typing goes straight into the selected question's answer, and each question
-keeps its own draft. ↑ ↓ pick a quick answer; a digit in an empty box picks
-one by number.
+↑ ↓ pick a quick answer, and a digit picks one by number. The last row,
+"type your own answer", opens with the digit after the options (or ↓ past
+them, or a tap); a question without quick answers opens on it. There every
+key types into your answer, and each question keeps its own draft.
 
 ### The confirm box
 
@@ -110,9 +111,10 @@ A sent question leaves the list at once. The answer is recorded, then typed
 into the asking tab. When the question is about a push or a pull request, the
 board also shows the commits and files that would go out.
 
-Ctrl-A shows the questions already answered, and back. Ctrl-O jumps to the
-tab that asked. Because typing goes into the answer, Ctrl-C quits here
-instead of `q`.
+On a quick answer, `a` shows the questions already answered, and back; `o`
+jumps to the tab that asked; `q` quits; `[` `]` change views. While you type
+your own answer the letters are text, so Ctrl-A, Ctrl-O and Ctrl-C do the
+same (and are taps on the key bar).
 
 See [Questions](/docs/guides/questions/) for how questions reach the board
 and why each is answered once.

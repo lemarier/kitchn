@@ -616,18 +616,32 @@ impl Inbox {
             .map_or(0, |q| q.options.len());
     }
 
-    /// A key on the tab: ↑↓ pick a row, typing fills the last one, Enter
-    /// opens the confirm box for the highlighted row, ←→ change question.
-    /// While the box is open only Enter (send) and Esc (back) count.
+    /// Whether the selected question's own-answer row is selected: then
+    /// every printable key types into it, and no letter is a key.
+    #[must_use]
+    pub fn typing(&self, questions: &[QuestionRow]) -> bool {
+        !self.history
+            && self
+                .current(questions)
+                .is_some_and(|q| self.cursor >= q.options.len())
+    }
+
+    /// A key on the tab: ↑↓ pick a row, Enter opens the confirm box for
+    /// the highlighted row, ←→ change question. On an option, letters are
+    /// keys (`a` answered, `o` its tab, `q` quit) and the digit after the
+    /// options opens your own answer; there, every key types. While the
+    /// box is open only Enter (send) and Esc (back) count.
     pub fn key(&mut self, key: KeyEvent, questions: &[QuestionRow]) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.confirm.is_some() {
             return self.confirm_key(key, ctrl);
         }
+        let letters = !ctrl && !self.typing(questions);
         match key.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
-            KeyCode::Char('o') if ctrl => return Action::Focus,
-            KeyCode::Char('a') if ctrl => {
+            KeyCode::Char('q') if letters => return Action::Quit,
+            KeyCode::Char('o') if ctrl || letters => return Action::Focus,
+            KeyCode::Char('a') if ctrl || letters => {
                 self.history = !self.history;
                 self.selected = 0;
                 self.cursor = 0;
@@ -696,21 +710,16 @@ impl Inbox {
                 self.cursor = typed;
                 self.draft_mut(&q).pop();
             }
-            KeyCode::Char(c)
-                if c.is_ascii_digit() && self.draft(&q).is_empty() && self.cursor < typed =>
-            {
+            // On an option: a digit picks, the one after them opens your
+            // own answer; other keys type nothing.
+            KeyCode::Char(c) if self.cursor < typed => {
                 match c.to_digit(10).and_then(|d| usize::try_from(d).ok()) {
                     Some(d) if (1..=typed).contains(&d) => self.cursor = d - 1,
-                    _ => {
-                        self.cursor = typed;
-                        self.draft_mut(&q).push(c);
-                    }
+                    Some(d) if d == typed + 1 => self.cursor = typed,
+                    Some(_) | None => {}
                 }
             }
-            KeyCode::Char(c) if !ctrl => {
-                self.cursor = typed;
-                self.draft_mut(&q).push(c);
-            }
+            KeyCode::Char(c) if !ctrl => self.draft_mut(&q).push(c),
             _ => {}
         }
         Action::None

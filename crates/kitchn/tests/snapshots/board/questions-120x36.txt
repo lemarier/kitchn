@@ -33,4 +33,4 @@
                                                 │
                                                 │
 
- ⏎ answer   ↑↓ choose   type your own   ←→ question   ⌃a answered   ⇥ views   ⌃c quit
+ ⏎ answer   ↑↓ choose   3 type your own answer   ←→ question   a answered   [ ] views   q quit

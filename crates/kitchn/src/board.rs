@@ -983,7 +983,11 @@ impl App {
                         .as_ref()
                         .map_or(0, |s| self.inbox.shown(&s.questions, &s.answered).len()),
                     send: q.is_some_and(|q| self.inbox.can_send(q)),
-                    options: q.is_some_and(|q| !q.options.is_empty()),
+                    options: q.map_or(0, |q| q.options.len()),
+                    typing: self.snap.as_ref().is_some_and(|s| {
+                        self.inbox
+                            .typing(self.inbox.shown(&s.questions, &s.answered))
+                    }),
                     terminal: q.is_some_and(|q| self.block_of(&q.task).is_some()),
                     scrolls: q.is_some() && self.inbox.scrolls(),
                 }
@@ -3113,15 +3117,31 @@ mod tests {
     }
 
     #[test]
-    fn on_a_phone_ctrl_keys_are_taps_on_the_questions_view() {
+    fn on_a_phone_questions_take_letters_on_an_option_and_taps_while_typing() {
         let (_house, mut app) = demo_board(false);
         let (w, h) = PHONE;
+        let (refresh, _) = mpsc::channel();
         app.switch(View::Questions);
+        // On an option, `a` shows the answered ones and back.
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.inbox.history);
+        press(&mut app, KeyCode::Char('a'));
+        assert!(!app.inbox.history);
+        // `3 type your own answer` on the bar opens it for typing.
         screen(&app, w, h);
+        let own = key_entry(&app, KeyCode::Char('3'), KeyModifiers::NONE)
+            .unwrap_or_else(|| unreachable!("3 type your own answer drawn"));
+        if let Some(k) = app.mouse(click(own.x + 4, own.y)) {
+            app.key(k, &refresh);
+        }
+        // Now `a` types, and ⌃a answered is a tap.
+        press(&mut app, KeyCode::Char('a'));
+        assert!(!app.inbox.history);
+        let text = screen(&app, w, h).join("\n");
+        assert!(text.contains("❯ 3. a"), "{text}");
         let answered = key_entry(&app, KeyCode::Char('a'), KeyModifiers::CONTROL)
-            .unwrap_or_else(|| unreachable!("⌃a answered drawn"));
+            .unwrap_or_else(|| unreachable!("⌃a answered drawn: {text}"));
         if let Some(k) = app.mouse(click(answered.x + 1, answered.y)) {
-            let (refresh, _) = mpsc::channel();
             app.key(k, &refresh);
         }
         assert!(app.inbox.history);
@@ -3140,9 +3160,15 @@ mod tests {
         assert_eq!(app.view, View::Tasks);
         press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.view, View::Issues);
-        // On Questions every printable key goes into the answer.
+        // On Questions an option is selected: the brackets move on, and
+        // the digit after the options opens your own answer, which then
+        // takes every printable key.
         press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.view, View::Questions);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Memory);
+        press(&mut app, KeyCode::Char('['));
+        press(&mut app, KeyCode::Char('3'));
         for c in "use [draft] q".chars() {
             press(&mut app, KeyCode::Char(c));
         }

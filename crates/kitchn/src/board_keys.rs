@@ -99,7 +99,9 @@ fn press(glyph: &str) -> Option<KeyEvent> {
                 (Some('⌃'), Some(c), None) => {
                     Some(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
                 }
-                (Some(c), None, None) if c.is_ascii_punctuation() || c.is_ascii_lowercase() => {
+                (Some(c), None, None)
+                    if c.is_ascii_punctuation() || c.is_ascii_lowercase() || c.is_ascii_digit() =>
+                {
                     plain(KeyCode::Char(c))
                 }
                 _ => None,
@@ -159,8 +161,10 @@ pub enum Mode {
         shown: usize,
         /// Enter would send: an option is highlighted or an answer typed.
         send: bool,
-        /// The question offers options to choose from.
-        options: bool,
+        /// How many options the question offers.
+        options: usize,
+        /// The own-answer row is selected: every key types into it.
+        typing: bool,
         /// Its asker has a terminal to open.
         terminal: bool,
         /// Its card is longer than its pane and scrolls.
@@ -214,6 +218,10 @@ pub enum Focus {
     },
 }
 
+/// A digit by its value less one: the key that opens your own answer
+/// after a question's options.
+const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
 /// The digits a question's picks take, by how many options it offers: one
 /// more than the options, for an answer of one's own.
 const PICKS: [&str; 9] = ["1", "1-2", "1-3", "1-4", "1-5", "1-6", "1-7", "1-8", "1-9"];
@@ -256,7 +264,12 @@ impl Mode {
         match self {
             Self::Tasks { .. } | Self::Detail { .. } | Self::Issues { .. } => true,
             // Typing goes into the selected question's answer.
-            Self::Questions { history, shown, .. } => history || shown == 0,
+            Self::Questions {
+                history,
+                shown,
+                typing,
+                ..
+            } => history || shown == 0 || !typing,
             // The open picker takes typing too (a model's name).
             Self::Setup {
                 ready, text, pick, ..
@@ -406,32 +419,56 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
             ..
         } => vec![
             only(shown > 1, key("↑↓", "question", 0)),
-            Some(key("⌃a", "open questions", 1)),
-            only(shown > 0 && terminal, key("⌃o", "its tab", 2)),
+            Some(key("a", "open questions", 1)),
+            only(shown > 0 && terminal, key("o", "its tab", 2)),
             Some(views),
-            Some(key("⌃c", "quit", 3)),
+            Some(key("q", "quit", 3)),
         ],
         Mode::Questions {
             history: false,
             shown: 0,
             ..
         } => vec![
-            Some(key("⌃a", "answered", 0)),
+            Some(key("a", "answered", 0)),
             Some(views),
-            Some(key("esc", "quit", 2)),
+            Some(key("q", "quit", 2)),
         ],
+        // An option is selected: letters are keys, and the digit after
+        // the options opens your own answer for typing.
         Mode::Questions {
             history: false,
             shown,
             send,
             options,
+            typing: false,
             terminal,
             scrolls,
         } => vec![
             only(send, key("⏎", "answer", 0)),
-            only(options, key("↑↓", "choose", 1)),
+            Some(key("↑↓", "choose", 1)),
+            DIGITS
+                .get(options)
+                .map(|d| key(d, "type your own answer", 2)),
             only(scrolls, key("⇧↓↑", "scroll", 1)),
-            Some(key("type", "your own", 2)),
+            only(shown > 1, key("←→", "question", 1)),
+            Some(key("a", "answered", 3)),
+            only(terminal, key("o", "its tab", 3)),
+            Some(views),
+            Some(key("q", "quit", 4)),
+        ],
+        // Your own answer takes every key: the rest are taps or Ctrl.
+        Mode::Questions {
+            history: false,
+            shown,
+            send,
+            options,
+            typing: true,
+            terminal,
+            scrolls,
+        } => vec![
+            only(send, key("⏎", "answer", 0)),
+            only(options > 0, key("↑↓", "choose", 1)),
+            only(scrolls, key("⇧↓↑", "scroll", 1)),
             only(shown > 1, key("←→", "question", 1)),
             Some(key("⌃a", "answered", 3)),
             only(terminal, key("⌃o", "its tab", 3)),
@@ -642,7 +679,9 @@ mod tests {
             history,
             shown,
             send,
-            options,
+            options: if options { 2 } else { 0 },
+            // A question without options opens on your own answer.
+            typing: !options,
             terminal: true,
             scrolls: false,
         }
@@ -789,20 +828,36 @@ mod tests {
 
     #[test]
     fn question_keys_follow_the_selected_question() {
+        // An option selected: letters are keys, and the digit after the
+        // options opens your own answer.
         assert_eq!(
             line(questions(false, 2, true, true)),
-            "⏎ answer   ↑↓ choose   type your own   ←→ question   ⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
+            "⏎ answer   ↑↓ choose   3 type your own answer   ←→ question   a answered   o its tab   [ ] views   q quit"
+        );
+        // Your own answer selected: every key types, the rest are taps.
+        let typing = Mode::Questions {
+            history: false,
+            shown: 2,
+            send: true,
+            options: 2,
+            typing: true,
+            terminal: true,
+            scrolls: false,
+        };
+        assert_eq!(
+            line(typing),
+            "⏎ answer   ↑↓ choose   ←→ question   ⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
         );
         // The confirm box: Enter sends, Esc goes back, nothing else.
         assert_eq!(line(Mode::ConfirmAnswer), "⏎ send   esc back   ⌃c quit");
         // One free-text question, nothing typed: Enter and ↑↓ do nothing.
         assert_eq!(
             line(questions(false, 1, false, false)),
-            "type your own   ⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
+            "⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
         );
         assert_eq!(
             line(questions(false, 0, false, false)),
-            "⌃a answered   [ ] views   esc quit"
+            "a answered   [ ] views   q quit"
         );
     }
 
@@ -810,15 +865,15 @@ mod tests {
     fn answered_history_keys_need_answered_questions() {
         assert_eq!(
             line(questions(true, 3, false, false)),
-            "↑↓ question   ⌃a open questions   ⌃o its tab   [ ] views   ⌃c quit"
+            "↑↓ question   a open questions   o its tab   [ ] views   q quit"
         );
         assert_eq!(
             line(questions(true, 1, false, false)),
-            "⌃a open questions   ⌃o its tab   [ ] views   ⌃c quit"
+            "a open questions   o its tab   [ ] views   q quit"
         );
         assert_eq!(
             line(questions(true, 0, false, false)),
-            "⌃a open questions   [ ] views   ⌃c quit"
+            "a open questions   [ ] views   q quit"
         );
     }
 
@@ -1039,17 +1094,20 @@ mod tests {
         // A pair has no tap of its own: each half is one ([`Key::targets`]).
         assert_eq!(tap(tasks(true, 2, false), "views"), Some(None));
         let q = questions(false, 2, true, true);
+        assert_eq!(tap(q, "answered"), plain(KeyCode::Char('a')));
+        assert_eq!(tap(q, "type your own answer"), plain(KeyCode::Char('3')));
+        // While your own answer is typed, Ctrl and Tab are the taps.
+        let free = questions(false, 2, true, false);
         assert_eq!(
-            tap(q, "answered"),
+            tap(free, "answered"),
             Some(Some(KeyEvent::new(
                 KeyCode::Char('a'),
                 KeyModifiers::CONTROL
             )))
         );
-        assert_eq!(tap(q, "views"), plain(KeyCode::Tab));
-        // An entry of several keys, or of typing, takes no tap.
+        assert_eq!(tap(free, "views"), plain(KeyCode::Tab));
+        // An entry of several keys takes no tap of its own.
         assert_eq!(tap(q, "choose"), Some(None));
-        assert_eq!(tap(q, "your own"), Some(None));
         // Sending and deleting are the key's alone; going back is a tap.
         assert_eq!(tap(Mode::ConfirmAnswer, "send"), Some(None));
         assert_eq!(tap(Mode::ConfirmAnswer, "back"), plain(KeyCode::Esc));

@@ -46,5 +46,5 @@
 
 
  ⏎ answer   n new cook   / search   f filter
- [ ] views   r refresh   q quit   1-3 choose
- ↑↓ move
+ ↑↓ move   [ ] views   r refresh   q quit
+ 1-3 choose

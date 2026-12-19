@@ -116,6 +116,8 @@ pub struct Issues {
     /// The list read last has been drawn: until then Enter does nothing,
     /// so it never acts on an issue the owner has not seen.
     drawn: std::cell::Cell<bool>,
+    /// Where the last draw put each issue's row, for taps.
+    hits: std::cell::RefCell<Vec<(Rect, usize)>>,
 }
 
 impl Issues {
@@ -210,6 +212,22 @@ impl Issues {
         self.selected = self.selected.saturating_sub(1);
     }
 
+    /// A tap at a cell: selects the issue drawn there, and does nothing
+    /// more. True when an issue was selected.
+    pub fn tap(&mut self, column: u16, row: u16) -> bool {
+        let at = ratatui::layout::Position::new(column, row);
+        let hit = self
+            .hits
+            .borrow()
+            .iter()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, i)| *i);
+        hit.is_some_and(|i| {
+            self.selected = i;
+            true
+        })
+    }
+
     /// What Enter does on the selected issue; nothing before it is drawn.
     #[must_use]
     pub fn enter(&self) -> Option<Enter> {
@@ -237,6 +255,16 @@ impl Issues {
             .unwrap_or(0);
         let room = usize::from(list.height).max(1);
         let first = at.saturating_sub(room - 1);
+        *self.hits.borrow_mut() = lines
+            .iter()
+            .skip(first)
+            .take(room)
+            .enumerate()
+            .filter_map(|(y, (row, _))| {
+                let y = u16::try_from(y).ok()?;
+                Some((Rect::new(list.x, list.y + y, list.width, 1), (*row)?))
+            })
+            .collect();
         let shown: Vec<Line> = lines.into_iter().skip(first).map(|(_, l)| l).collect();
         // Every line fits the width: one line is one screen row, so the
         // scroll above keeps the selected issue on screen.

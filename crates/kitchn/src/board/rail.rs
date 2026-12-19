@@ -21,7 +21,7 @@ use crate::board_detail::Detail;
 const LABEL: usize = 10;
 
 /// Draws the board. On a phone every key shows, on as many rows as it
-/// takes (three at most); elsewhere the least important go to keep one
+/// takes (the view above shrinks); elsewhere the least important go to keep one
 /// row. Drawing the view can change the keys (whether the focused card
 /// scrolls, which issue is selected): when it changes how many rows they
 /// take, the board is drawn once more with that many.
@@ -30,7 +30,7 @@ pub(super) fn draw(app: &App, frame: &mut Frame) {
     let phone = width < look::PHONE;
     // The key bar's room: one column of margin on the left.
     let room = usize::from(width.saturating_sub(1));
-    let most = if phone { 3 } else { 1 };
+    let most = if phone { usize::MAX } else { 1 };
     let planned = crate::board_keys::rows(&bar_keys(app, phone), room, most).len();
     let needed = draw_with(app, frame, planned);
     if needed != planned {
@@ -46,7 +46,7 @@ fn draw_with(app: &App, frame: &mut Frame, key_height: usize) -> usize {
     let width = frame.area().width;
     let phone = width < look::PHONE;
     let room = usize::from(width.saturating_sub(1));
-    let most = if phone { 3 } else { 1 };
+    let most = if phone { usize::MAX } else { 1 };
     let plan = head_plan(app, width);
     let status_lines = status_lines(app, usize::from(width.saturating_sub(2)));
     let height = |n: usize| u16::try_from(n.max(1)).unwrap_or(1);
@@ -88,12 +88,12 @@ fn draw_with(app: &App, frame: &mut Frame, key_height: usize) -> usize {
 }
 
 /// The key bar's entries in the order they show. On a phone the ones a
-/// tap presses come first, so the first rows need no keyboard; the order
+/// tap can press come first, so the first rows need no keyboard; the order
 /// among each is kept.
 pub(super) fn bar_keys(app: &App, phone: bool) -> Vec<crate::board_keys::Key> {
     let mut keys = crate::board_keys::keys(app.mode());
     if phone {
-        keys.sort_by_key(|k| k.tap().is_none());
+        keys.sort_by_key(|k| k.targets().is_empty());
     }
     keys
 }
@@ -122,8 +122,13 @@ fn draw_keys(
         let mut x = area.x.saturating_add(1);
         for k in row {
             let w = u16::try_from(crate::board_keys::entry_width(k)).unwrap_or(u16::MAX);
-            if let Some(press) = k.tap() {
-                hits.push((Rect::new(x, y, w, 1), Hit::Key(press)));
+            for (at, width, press) in k.targets() {
+                let at = u16::try_from(at).unwrap_or(u16::MAX);
+                let width = u16::try_from(width).unwrap_or(u16::MAX);
+                hits.push((
+                    Rect::new(x.saturating_add(at), y, width, 1),
+                    Hit::Key(press),
+                ));
             }
             let gap = u16::try_from(crate::board_keys::gap_width()).unwrap_or(u16::MAX);
             x = x.saturating_add(w).saturating_add(gap);
@@ -403,30 +408,30 @@ fn tight_usage(snap: &Snapshot) -> Vec<Span<'static>> {
 const STATUS_ROWS: usize = 3;
 
 /// The status line's rows at `room` columns: the line being typed (a new
-/// cook, a search), else the last action's outcome, wrapped at words.
+/// cook, a search), its end in sight and on two rows on a phone, else the
+/// last action's outcome, wrapped at words.
 fn status_lines(app: &App, room: usize) -> Vec<Line<'static>> {
+    let rows = if room + 2 < usize::from(look::PHONE) {
+        2
+    } else {
+        1
+    };
     if let Some(draft) = &app.new_cook {
         let prompt = Span::from(" cook: ").fg(ACCENT).bold();
-        let typed = if draft.is_empty() {
-            Span::styled(
-                if app.workspace {
-                    "<repo>: #issue or a short task"
-                } else {
-                    "#issue or a short task"
-                },
-                quiet(),
-            )
-        } else {
-            Span::from(cut(draft, room.saturating_sub(7)))
-        };
-        return vec![Line::from(vec![prompt, typed])];
+        if draft.is_empty() {
+            let hint = if app.workspace {
+                "<repo>: #issue or a short task"
+            } else {
+                "#issue or a short task"
+            };
+            return vec![Line::from(vec![prompt, Span::styled(hint, quiet())])];
+        }
+        return typed_rows(&prompt, draft, None, room, rows);
     }
     if app.searching {
-        return vec![Line::from(vec![
-            Span::from(" search › ").fg(ACCENT).bold(),
-            Span::from(cut(&app.query, room.saturating_sub(12))),
-            Span::styled("▏", quiet()),
-        ])];
+        let prompt = Span::from(" search › ").fg(ACCENT).bold();
+        let cursor = Span::styled("▏", quiet());
+        return typed_rows(&prompt, &app.query, Some(&cursor), room, rows);
     }
     if app.message.is_empty() {
         return vec![Line::default()];
@@ -449,20 +454,67 @@ fn status_lines(app: &App, room: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// A line being typed after `prompt`, in at most `rows` rows of `room`
+/// columns, the rows after the first in under the prompt: its end always
+/// shows, where the next key lands; what no longer fits goes from the
+/// start, which shows `…`. `cursor` follows the text.
+fn typed_rows(
+    prompt: &Span<'static>,
+    text: &str,
+    cursor: Option<&Span<'static>>,
+    room: usize,
+    rows: usize,
+) -> Vec<Line<'static>> {
+    let indent = prompt.width();
+    let each = room.saturating_sub(indent).max(1);
+    let fits = (each * rows).saturating_sub(cursor.map_or(0, Span::width));
+    let shown = look::tail(text, fits);
+    let mut chunks: Vec<String> = Vec::new();
+    for c in shown.chars() {
+        match chunks.last_mut() {
+            Some(last) if look::width(last) < each => last.push(c),
+            Some(_) | None => chunks.push(c.to_string()),
+        }
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    let last = chunks.len() - 1;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let lead = if i == 0 {
+                prompt.clone()
+            } else {
+                Span::raw(" ".repeat(indent))
+            };
+            let mut spans = vec![lead, Span::from(chunk)];
+            if i == last {
+                spans.extend(cursor.cloned());
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
 /// Draws the status line's rows, the cursor after a new cook being typed.
 fn draw_status(app: &App, frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
-    if let (Some(draft), Some(line)) = (&app.new_cook, lines.first()) {
+    if let (Some(draft), Some(line)) = (&app.new_cook, lines.last()) {
         let at = if draft.is_empty() {
             line.spans.first().map_or(0, Span::width)
         } else {
             line.width()
         };
         let col = u16::try_from(at).unwrap_or(u16::MAX);
+        let row = u16::try_from(lines.len().saturating_sub(1)).unwrap_or(0);
         frame.set_cursor_position((
             area.x
                 .saturating_add(col)
                 .min(area.right().saturating_sub(1)),
-            area.y,
+            area.y
+                .saturating_add(row)
+                .min(area.bottom().saturating_sub(1)),
         ));
     }
     frame.render_widget(Paragraph::new(lines), area);

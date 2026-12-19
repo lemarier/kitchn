@@ -194,7 +194,7 @@ fn on_a_phone_the_key_bar_shows_each_entry_whole_once_where_it_is_tapped() {
             .map(str::to_owned)
             .collect();
         let keys = rail::bar_keys(&app, true);
-        let rows = crate::board_keys::rows(&keys, usize::from(w) - 1, 3);
+        let rows = crate::board_keys::rows(&keys, usize::from(w) - 1, usize::MAX);
         // Every key shows: none is dropped on a phone.
         assert_eq!(
             rows.iter().map(Vec::len).sum::<usize>(),
@@ -210,20 +210,42 @@ fn on_a_phone_the_key_bar_shows_each_entry_whole_once_where_it_is_tapped() {
             .get(frame.len() - want.len()..)
             .map(<[String]>::to_vec);
         assert_eq!(got, Some(want), "{screen:?}: {frame:#?}");
-        // Each tap target covers exactly its entry's text.
-        let entries: Vec<String> = keys.iter().map(ToString::to_string).collect();
-        for (rect, hit) in app.hits.borrow().iter() {
-            if let Hit::Key(_) = hit {
-                let row = frame.get(usize::from(rect.y)).cloned().unwrap_or_default();
-                let text: String = row
-                    .chars()
-                    .skip(usize::from(rect.x))
-                    .take(usize::from(rect.width))
-                    .collect();
-                assert!(entries.contains(&text), "{screen:?}: tap over {text:?}");
-                assert!(rect.right() <= w, "{screen:?}: {rect:?}");
+        // Each tap target sits over its own part of what is drawn, and
+        // no other key-bar target exists.
+        let top = frame.len() - rows.len();
+        let mut want = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            let line: Vec<String> = frame
+                .get(top + r)
+                .map(|l| l.chars().map(String::from).collect())
+                .unwrap_or_default();
+            let mut x = 1;
+            for k in row {
+                let entry: Vec<char> = k.to_string().chars().collect();
+                for (at, width, press) in k.targets() {
+                    let drawn: String = line.iter().skip(x + at).take(width).cloned().collect();
+                    let named: String = entry.iter().skip(at).take(width).collect();
+                    assert_eq!(drawn, named, "{screen:?}: {k}");
+                    let rect = ratatui::layout::Rect::new(
+                        u16::try_from(x + at).unwrap_or(u16::MAX),
+                        u16::try_from(top + r).unwrap_or(u16::MAX),
+                        u16::try_from(width).unwrap_or(u16::MAX),
+                        1,
+                    );
+                    assert!(rect.right() <= w, "{screen:?}: {rect:?}");
+                    want.push((rect, Hit::Key(press)));
+                }
+                x += crate::board_keys::entry_width(k) + crate::board_keys::gap_width();
             }
         }
+        let got: Vec<_> = app
+            .hits
+            .borrow()
+            .iter()
+            .filter(|(_, h)| matches!(h, Hit::Key(_)))
+            .copied()
+            .collect();
+        assert_eq!(got, want, "{screen:?}");
     }
     crate::util::freeze_clock(None);
 }

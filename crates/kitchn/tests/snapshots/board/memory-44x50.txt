@@ -46,5 +46,5 @@
 
 
 
- e edit file   r refresh   [ ] views
- q quit   ↑↓ select
+ e edit file   ↑↓ select   r refresh
+ [ ] views   q quit

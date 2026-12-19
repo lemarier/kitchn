@@ -46,5 +46,5 @@
 
 
 
- ⏎ cook   r refresh   [ ] views   q quit
- ↑↓ select
+ ⏎ cook   ↑↓ select   r refresh   [ ] views
+ q quit

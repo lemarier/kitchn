@@ -199,6 +199,8 @@ pub struct MemoryTab {
     /// The draft the last draw showed, by its key: Enter and d act on a
     /// draft row only when it is this one.
     drawn_draft: std::cell::RefCell<Option<ContextDraftKey>>,
+    /// Where the last draw put each selectable row, for taps.
+    hits: std::cell::RefCell<Vec<(Rect, usize)>>,
 }
 
 /// The context as last read.
@@ -689,7 +691,11 @@ impl MemoryTab {
         let width = usize::from(area.width.saturating_sub(2)).max(8);
         self.drawn_width.set(width);
         let mut selected_end = 0;
+        let mut row_lines = Vec::with_capacity(self.rows.len());
         for (i, row) in self.rows.iter().enumerate() {
+            if row.sel().is_some() {
+                row_lines.push((lines.len(), i));
+            }
             let on = i == self.selected;
             let mut line = row_line(row, memory.cap(), width);
             let selected = on && row.sel().is_some();
@@ -720,10 +726,37 @@ impl MemoryTab {
         // Keep the selection (or the reason being typed) on screen.
         let room = usize::from(area.height);
         let skip = selected_end.saturating_sub(room);
+        *self.hits.borrow_mut() = row_lines
+            .into_iter()
+            .filter_map(|(line, i)| {
+                let y = u16::try_from(line.checked_sub(skip)?).ok()?;
+                (y < area.height).then(|| (Rect::new(area.x, area.y + y, area.width, 1), i))
+            })
+            .collect();
         frame.render_widget(
             Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
             area,
         );
+    }
+
+    /// A tap at a cell: selects the row drawn there, and does nothing
+    /// more. Nothing is selected while a delete, a reject or its reason
+    /// waits. True when a row was selected.
+    pub fn tap(&mut self, column: u16, row: u16) -> bool {
+        if self.confirm.is_some() || self.reason.is_some() {
+            return false;
+        }
+        let at = ratatui::layout::Position::new(column, row);
+        let hit = self
+            .hits
+            .borrow()
+            .iter()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, i)| *i);
+        hit.is_some_and(|i| {
+            self.selected = i;
+            true
+        })
     }
 }
 

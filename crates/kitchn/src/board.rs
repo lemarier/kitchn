@@ -1582,7 +1582,17 @@ impl App {
                     Some(Hit::Item(i)) => self.select(i),
                     // Taken above.
                     Some(Hit::Key(_)) => {}
-                    None => self.answer_click(m.column, m.row),
+                    None => match self.view {
+                        View::Issues => {
+                            self.issues.tap(m.column, m.row);
+                        }
+                        View::Memory => {
+                            self.memory.tap(m.column, m.row);
+                        }
+                        View::Tasks | View::Questions | View::Setup => {
+                            self.answer_click(m.column, m.row);
+                        }
+                    },
                 }
                 None
             }
@@ -3023,26 +3033,173 @@ mod tests {
     }
 
     #[test]
-    fn brackets_change_views_only_where_nothing_is_typed() {
+    fn brackets_never_stop_on_a_view_and_leave_a_typed_line_alone() {
         let (_house, mut app) = demo_board(false);
-        press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.view, View::Issues);
-        press(&mut app, KeyCode::Char('['));
-        press(&mut app, KeyCode::Char('['));
-        assert_eq!(app.view, View::Setup);
-        press(&mut app, KeyCode::Char(']'));
+        // Round the five views both ways, Questions and Setup included.
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char(']'));
+            seen.push(app.view);
+        }
+        assert_eq!(
+            seen,
+            [
+                View::Issues,
+                View::Questions,
+                View::Memory,
+                View::Setup,
+                View::Tasks
+            ]
+        );
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('['));
+        }
         assert_eq!(app.view, View::Tasks);
         // A search being typed takes the bracket as text.
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char(']'));
         assert_eq!((app.view, app.query.as_str()), (View::Tasks, "]"));
         press(&mut app, KeyCode::Esc);
-        // On Questions a bracket is part of the answer being typed.
-        app.switch(View::Questions);
-        press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.view, View::Questions);
-        let screen = screen(&app, 120, 36).join("\n");
-        assert!(screen.contains("❯ 3. ]"), "{screen}");
+        // So does a new cook.
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(
+            (app.view, app.new_cook.as_deref()),
+            (View::Tasks, Some("["))
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_line_being_typed_keeps_its_end_in_sight_on_two_rows() {
+        let (_house, mut app) = demo_board(false);
+        press(&mut app, KeyCode::Char('n'));
+        let draft =
+            "fix the footer that overlaps the cookie banner and the chat bubble on small screens";
+        for c in draft.chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let lines = screen(&app, 44, 50);
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with(" cook: "))
+            .unwrap_or_else(|| unreachable!("{lines:#?}"));
+        let two = lines.get(at..at + 2).map(<[String]>::concat);
+        // The start goes; the end, where the next key lands, shows.
+        assert!(
+            two.as_ref()
+                .is_some_and(|t| t.contains('…') && t.ends_with("on small screens")),
+            "{lines:#?}"
+        );
+        // Wide, one row, its end in sight too.
+        let wide = screen(&app, 120, 36);
+        assert!(
+            wide.iter()
+                .any(|l| l.starts_with(" cook: ") && l.ends_with("on small screens")),
+            "{wide:#?}"
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_tap_on_an_issue_selects_it_and_cook_names_that_one() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        app.switch(View::Issues);
+        let lines = screen(&app, w, h);
+        let y = lines
+            .iter()
+            .position(|l| l.contains("#48"))
+            .and_then(|y| u16::try_from(y).ok())
+            .unwrap_or_else(|| unreachable!("{lines:#?}"));
+        assert_eq!(app.mouse(click(4, y)), None);
+        assert!(app.message.is_empty(), "nothing started: {}", app.message);
+        let lines = screen(&app, w, h);
+        assert!(
+            lines.iter().any(|l| l.contains("▌#48")),
+            "the marker moved: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("⏎ starts a cook on #48")),
+            "{lines:#?}"
+        );
+        let cook = key_entry(&app, KeyCode::Enter, KeyModifiers::NONE)
+            .unwrap_or_else(|| unreachable!("⏎ cook drawn"));
+        if let Some(k) = app.mouse(click(cook.x, cook.y)) {
+            let (refresh, _) = mpsc::channel();
+            app.key(k, &refresh);
+        }
+        assert_eq!(app.message, "demo: would start a cook on #48");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_a_tap_on_a_memory_row_selects_it() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        app.switch(View::Memory);
+        let lines = screen(&app, w, h);
+        let y = lines
+            .iter()
+            .position(|l| l.contains("cook.md"))
+            .and_then(|y| u16::try_from(y).ok())
+            .unwrap_or_else(|| unreachable!("{lines:#?}"));
+        assert_eq!(app.mouse(click(4, y)), None);
+        let lines = screen(&app, w, h);
+        assert!(lines.iter().any(|l| l.contains("▌cook.md")), "{lines:#?}");
+        assert!(app.message.is_empty(), "{}", app.message);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_each_half_of_a_pair_is_its_own_tap() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        let (refresh, _) = mpsc::channel();
+        let tap = |app: &mut App, code: KeyCode| {
+            screen(app, w, h);
+            let at = key_entry(app, code, KeyModifiers::NONE)
+                .unwrap_or_else(|| unreachable!("{code:?} drawn"));
+            if let Some(k) = app.mouse(click(at.x, at.y)) {
+                assert_eq!(k.code, code);
+                app.key(k, &refresh);
+            }
+        };
+        tap(&mut app, KeyCode::Char('['));
+        assert_eq!(app.view, View::Setup);
+        tap(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Tasks);
+        tap(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, 1);
+        tap(&mut app, KeyCode::Up);
+        assert_eq!(app.selected, 0);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_the_key_bar_never_drops_an_entry() {
+        let (_house, mut app) = demo_board(false);
+        // A task with a terminal and a PR, a search matching several rows:
+        // the most keys the Tasks list offers.
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter);
+        focus_task(&mut app, "acme-pr118");
+        let keys = rail::bar_keys(&app, true);
+        assert!(keys.len() >= 9, "{keys:?}");
+        let text = screen(&app, 44, 50).join("\n");
+        for k in keys {
+            assert!(text.contains(&k.to_string()), "{k} dropped:\n{text}");
+        }
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn the_header_keeps_every_view_whole_at_an_exact_fit() {
+        let (_house, app) = demo_board(false);
+        let line = screen(&app, 64, 30).swap_remove(0);
+        assert!(line.ends_with(" Setup"), "{line:?}");
+        assert!(!line.contains('…'), "{line:?}");
         crate::util::freeze_clock(None);
     }
 

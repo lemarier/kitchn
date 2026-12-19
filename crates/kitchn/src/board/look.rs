@@ -236,6 +236,29 @@ pub(crate) fn cut(text: &str, room: usize) -> String {
     out
 }
 
+/// The end of `text` in at most `room` columns, its start cut to `…`:
+/// what is being typed, where the next key lands.
+pub(crate) fn tail(text: &str, room: usize) -> String {
+    if width(text) <= room {
+        return text.to_owned();
+    }
+    let mut kept: Vec<char> = Vec::new();
+    for c in text.chars().rev() {
+        if width(&kept.iter().rev().collect::<String>()) + width(c.encode_utf8(&mut [0; 4])) + 1
+            > room
+        {
+            break;
+        }
+        kept.push(c);
+    }
+    let mut out = String::new();
+    if room > 0 {
+        out.push('…');
+    }
+    out.extend(kept.iter().rev());
+    out
+}
+
 /// `left` and `right` on one line of `room` columns, `right` against the
 /// edge; `left`'s last span is cut to make room.
 pub(crate) fn spread(
@@ -245,7 +268,8 @@ pub(crate) fn spread(
 ) -> Line<'static> {
     let right_w: usize = right.iter().map(Span::width).sum();
     let left_w: usize = left.iter().map(Span::width).sum();
-    let gap = 2;
+    // Nothing on the right: no gap is kept for it.
+    let gap = if right_w == 0 { 0 } else { 2 };
     if left_w + right_w + gap > room
         && let Some(last) = left.pop()
     {
@@ -561,6 +585,14 @@ mod tests {
         assert_eq!(cut("export invoices as csv", 10), "export in…");
         assert_eq!(cut("short", 10), "short");
         assert_eq!(cut("anything", 0), "");
+    }
+
+    #[test]
+    fn a_line_being_typed_keeps_its_end() {
+        assert_eq!(tail("fix the footer on mobile", 10), "…on mobile");
+        assert_eq!(tail("short", 10), "short");
+        assert_eq!(tail("anything", 0), "");
+        assert_eq!(width(&tail("ééééééééééé", 6)), 6);
     }
 
     #[test]

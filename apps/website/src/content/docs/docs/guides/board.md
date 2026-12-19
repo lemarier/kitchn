@@ -20,8 +20,9 @@ on what is focused, and only those.
 
 ## Views
 
-Tab (⇥), or `]` and `[` wherever nothing is being typed, moves through the
-views in this order; a click on a view's name opens it:
+Tab (⇥), or `]` and `[` on every view (except while a new cook, a search
+or a reason is being typed), moves through the views in this order; a click
+on a view's name opens it:
 
 | View | Shows |
 | --- | --- |
@@ -146,15 +147,17 @@ On a screen narrower than the header (Rex on a phone held upright is about
 with short names (`Q` for Questions, `Mem` for Memory) when the full ones do
 not fit, so each one stays on screen. Usage, then the rest of the header's
 right side, go first when space runs out. Below 60 columns the key bar shows
-every key on up to three rows instead of dropping some, and a message wraps
-onto up to three rows.
+every key, on as many rows as it takes, the keys a tap can press first; a
+message wraps onto up to three rows, and a line being typed keeps its end
+in sight on two rows.
 
-Taps are mouse clicks: a tap on a view opens it, a tap on an item selects
-it and does nothing more, and a tap on a key in the key bar does what the
-key does, so Esc, Tab and the Ctrl keys need no keyboard. A key that sends
-or deletes takes no tap: a tap on `⏎ answer` opens the confirm box as Enter
-does, but `⏎ send` in the box, `y delete` and `y reject` act only from the
-keyboard. `[ ] views` in the key bar names the letter keys that change views.
+Taps are mouse clicks: a tap on a view opens it, a tap on a task, issue or
+memory row selects it and does nothing more, and a tap on a key in the key
+bar does what the key does, so Esc, Tab and the Ctrl keys need no keyboard.
+Each half of a pair is its own tap: `↑` and `↓ move`, `←` and `→ choose`,
+`[` and `] views`. A key that sends or deletes takes no tap: a tap on
+`⏎ answer` opens the confirm box as Enter does, but `⏎ send` in the box,
+`y delete` and `y reject` act only from the keyboard.
 
 ## The status badge
 

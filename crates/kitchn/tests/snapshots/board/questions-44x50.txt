@@ -45,6 +45,6 @@
 
 
 
-
- ⏎ answer   ⌃a answered   ⇥ views   ⌃c quit
- ↑↓ choose   type your own   ←→ question
+ ⏎ answer   ↑↓ choose   ←→ question
+ ⌃a answered   [ ] views   ⌃c quit
+ type your own

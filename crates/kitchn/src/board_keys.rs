@@ -27,9 +27,34 @@ impl Key {
     }
 
     /// What a tap on the key's entry presses, if anything.
+    #[cfg(test)]
     #[must_use]
     pub const fn tap(&self) -> Option<KeyEvent> {
         self.tap
+    }
+
+    /// The entry's tap targets: where each starts in the entry, how wide
+    /// it is, and the key it presses. A whole entry is one target; a pair
+    /// is two, one action each: `↑` and `↓ move`, `←` and `→ choose`,
+    /// `[ ` and `] views`. None for an entry of several keys or typing, or
+    /// one that sends or deletes.
+    #[must_use]
+    pub fn targets(&self) -> Vec<(usize, usize, KeyEvent)> {
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let whole = entry_width(self);
+        if let Some(press) = self.tap {
+            return vec![(0, whole, press)];
+        }
+        let (first, second, split) = match self.glyph {
+            "↑↓" => (KeyCode::Up, KeyCode::Down, 1),
+            "←→" => (KeyCode::Left, KeyCode::Right, 1),
+            VIEWS_BY_LETTER => (KeyCode::Char('['), KeyCode::Char(']'), 2),
+            _ => return Vec::new(),
+        };
+        vec![
+            (0, split, plain(first)),
+            (split, whole.saturating_sub(split), plain(second)),
+        ]
     }
 }
 
@@ -54,16 +79,15 @@ const fn by_key_only(glyph: &'static str, does: &'static str, rank: u8) -> Key {
     }
 }
 
-/// The key a bar glyph names: `⏎`, `esc`, `⇥`, `[ ]` (the next view), a
-/// control key `⌃a`, a letter; `any key` is Esc. None for an entry that
-/// stands for several keys or for typing.
+/// The key a bar glyph names: `⏎`, `esc`, `⇥`, a control key `⌃a`, a
+/// letter; `any key` is Esc. None for an entry that stands for several
+/// keys (a pair splits in [`Key::targets`]) or for typing.
 fn press(glyph: &str) -> Option<KeyEvent> {
     let plain = |code| Some(KeyEvent::new(code, KeyModifiers::NONE));
     match glyph {
         "⏎" => plain(KeyCode::Enter),
         "esc" | "any key" => plain(KeyCode::Esc),
         "⇥" => plain(KeyCode::Tab),
-        VIEWS_BY_LETTER => plain(KeyCode::Char(']')),
         g => {
             let mut chars = g.chars();
             match (chars.next(), chars.next(), chars.next()) {
@@ -216,15 +240,19 @@ pub enum Confirming {
 }
 
 impl Mode {
-    /// Whether `[` and `]` change views here: wherever nothing is typed,
-    /// so a keyboard without Tab still reaches every view.
+    /// Whether `[` and `]` change views here: on every view, so a keyboard
+    /// without Tab never stops on one; not while a line is typed (a new
+    /// cook, a search, a reason) or the confirm box is open.
     #[must_use]
     pub const fn views_by_letter(self) -> bool {
         match self {
-            Self::Tasks { .. } | Self::Detail { .. } | Self::Issues { .. } => true,
+            Self::Tasks { .. }
+            | Self::Detail { .. }
+            | Self::Issues { .. }
+            | Self::Questions { .. }
+            | Self::Setup { .. } => true,
             Self::Memory { confirming, .. } => confirming.is_none(),
-            Self::Setup { ready, text, .. } => !ready || !text,
-            Self::NewCook | Self::Search | Self::ConfirmAnswer | Self::Questions { .. } => false,
+            Self::NewCook | Self::Search | Self::ConfirmAnswer => false,
         }
     }
 }
@@ -730,18 +758,18 @@ mod tests {
     fn question_keys_follow_the_selected_question() {
         assert_eq!(
             line(questions(false, 2, true, true)),
-            "⏎ answer   ↑↓ choose   type your own   ←→ question   ⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
+            "⏎ answer   ↑↓ choose   type your own   ←→ question   ⌃a answered   ⌃o its tab   [ ] views   ⌃c quit"
         );
         // The confirm box: Enter sends, Esc goes back, nothing else.
         assert_eq!(line(Mode::ConfirmAnswer), "⏎ send   esc back   ⌃c quit");
         // One free-text question, nothing typed: Enter and ↑↓ do nothing.
         assert_eq!(
             line(questions(false, 1, false, false)),
-            "type your own   ⌃a answered   ⌃o its tab   ⇥ views   ⌃c quit"
+            "type your own   ⌃a answered   ⌃o its tab   [ ] views   ⌃c quit"
         );
         assert_eq!(
             line(questions(false, 0, false, false)),
-            "⌃a answered   ⇥ views   esc quit"
+            "⌃a answered   [ ] views   esc quit"
         );
     }
 
@@ -749,15 +777,15 @@ mod tests {
     fn answered_history_keys_need_answered_questions() {
         assert_eq!(
             line(questions(true, 3, false, false)),
-            "↑↓ question   ⌃a open questions   ⌃o its tab   ⇥ views   ⌃c quit"
+            "↑↓ question   ⌃a open questions   ⌃o its tab   [ ] views   ⌃c quit"
         );
         assert_eq!(
             line(questions(true, 1, false, false)),
-            "⌃a open questions   ⌃o its tab   ⇥ views   ⌃c quit"
+            "⌃a open questions   ⌃o its tab   [ ] views   ⌃c quit"
         );
         assert_eq!(
             line(questions(true, 0, false, false)),
-            "⌃a open questions   ⇥ views   ⌃c quit"
+            "⌃a open questions   [ ] views   ⌃c quit"
         );
     }
 
@@ -838,11 +866,11 @@ mod tests {
         // A station: an agent to choose, a model to type.
         assert_eq!(
             line(setup(true, true, true)),
-            "↑↓ move   type to edit   ←→ choose   ⌃s save   esc discard   ⇥ views"
+            "↑↓ move   type to edit   ←→ choose   ⌃s save   esc discard   [ ] views"
         );
         assert_eq!(
             line(setup(true, true, false)),
-            "↑↓ move   type to edit   ⌃s save   esc discard   ⇥ views"
+            "↑↓ move   type to edit   ⌃s save   esc discard   [ ] views"
         );
         assert_eq!(
             line(setup(true, false, true)),
@@ -945,10 +973,8 @@ mod tests {
             tap(tasks(true, 2, false), "search"),
             plain(KeyCode::Char('/'))
         );
-        assert_eq!(
-            tap(tasks(true, 2, false), "views"),
-            plain(KeyCode::Char(']'))
-        );
+        // A pair has no tap of its own: each half is one ([`Key::targets`]).
+        assert_eq!(tap(tasks(true, 2, false), "views"), Some(None));
         let q = questions(false, 2, true, true);
         assert_eq!(
             tap(q, "answered"),
@@ -957,7 +983,7 @@ mod tests {
                 KeyModifiers::CONTROL
             )))
         );
-        assert_eq!(tap(q, "views"), plain(KeyCode::Tab));
+        assert_eq!(tap(q, "views"), Some(None));
         // An entry of several keys, or of typing, takes no tap.
         assert_eq!(tap(q, "choose"), Some(None));
         assert_eq!(tap(q, "your own"), Some(None));
@@ -975,21 +1001,54 @@ mod tests {
     }
 
     #[test]
-    fn brackets_change_views_only_where_nothing_is_typed() {
+    fn brackets_change_views_except_while_a_line_is_typed() {
         assert!(tasks(true, 1, false).views_by_letter());
         assert!(memory(None, None).views_by_letter());
+        assert!(questions(false, 1, false, false).views_by_letter());
+        assert!(questions(true, 0, false, false).views_by_letter());
         assert!(!memory(None, Some(Confirming::Reason)).views_by_letter());
         assert!(!memory(None, Some(Confirming::Delete)).views_by_letter());
-        assert!(!questions(false, 1, false, false).views_by_letter());
         assert!(!Mode::NewCook.views_by_letter());
+        assert!(!Mode::Search.views_by_letter());
         assert!(!Mode::ConfirmAnswer.views_by_letter());
-        let setup = |text| Mode::Setup {
+    }
+
+    #[test]
+    fn a_pair_is_two_taps_and_a_whole_entry_one() {
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let find = |mode: Mode, does: &str| {
+            keys(mode)
+                .into_iter()
+                .find(|k| k.does == does)
+                .map(|k| k.targets())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            find(tasks(true, 2, false), "views"),
+            [
+                (0, 2, plain(KeyCode::Char('['))),
+                (2, 7, plain(KeyCode::Char(']')))
+            ]
+        );
+        assert_eq!(
+            find(tasks(true, 2, false), "move"),
+            [(0, 1, plain(KeyCode::Up)), (1, 6, plain(KeyCode::Down))]
+        );
+        let setup = Mode::Setup {
             ready: true,
-            text,
+            text: false,
             choose: true,
         };
-        assert!(setup(false).views_by_letter());
-        assert!(!setup(true).views_by_letter());
+        assert_eq!(
+            find(setup, "choose"),
+            [(0, 1, plain(KeyCode::Left)), (1, 8, plain(KeyCode::Right))]
+        );
+        assert_eq!(
+            find(tasks(true, 2, false), "open"),
+            [(0, 6, plain(KeyCode::Enter))]
+        );
+        assert!(find(Mode::ConfirmAnswer, "send").is_empty());
+        assert!(find(questions(false, 2, true, true), "your own").is_empty());
     }
 
     #[test]

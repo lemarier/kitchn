@@ -1,6 +1,7 @@
 //! `kitchn setup` as a one-screen form: settings on the left, the tools
 //! kitchn found on the right, Enter to save.
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use anyhow::Result;
@@ -14,6 +15,8 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::account::GhAccount;
 use crate::board::look;
+use crate::model_picker::{PickState, Picked, Picker};
+use crate::models::Catalog;
 use crate::setup::Tool;
 
 use crate::palette::ACCENT;
@@ -26,9 +29,13 @@ enum Field {
     GhUser,
     MinFree,
     Palette,
-    /// A post's agent (←/→) and model (typed).
+    /// A post's agent (←/→) and model (typed, or picked on the board).
     Station(Post),
 }
+
+/// Where the board's Setup view puts a station's model: after the margin,
+/// the marker, the 18-column label and the 10-column agent.
+const MODEL_COLUMN: usize = 2 + 1 + 1 + 18 + 10;
 
 /// The Stations section's rows, one per post.
 const STATIONS: [Field; 6] = [
@@ -206,7 +213,15 @@ pub struct Form {
     /// than takes from the global ones.
     sets: ProjectSets,
     /// Where the board's last draw put each field's row, for taps.
-    rows: std::cell::RefCell<Vec<(Rect, usize)>>,
+    rows: RefCell<Vec<(Rect, usize)>>,
+    /// The models a station's picker offers; without it, models are typed.
+    catalog: Option<Catalog>,
+    /// The open model picker.
+    picker: Option<Picker>,
+    /// What the last key did that the status line should say.
+    notice: Option<String>,
+    /// Where the open picker's entries were last drawn, for clicks.
+    pick_hits: RefCell<Vec<(Rect, usize)>>,
 }
 
 /// Which of a project's account and branch prefix the project sets itself.
@@ -242,7 +257,11 @@ impl Form {
             host_note: None,
             embedded: false,
             sets: ProjectSets::default(),
-            rows: std::cell::RefCell::default(),
+            rows: RefCell::default(),
+            catalog: None,
+            picker: None,
+            notice: None,
+            pick_hits: RefCell::new(Vec::new()),
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             prefix_edited: Config::for_name(&current.owner).branch_prefix != current.branch_prefix,
@@ -314,6 +333,14 @@ impl Form {
         self.follow(global);
     }
 
+    /// Stations pick their model from `catalog` (Enter opens the list)
+    /// instead of typing it on the row.
+    #[must_use]
+    pub fn models(mut self, catalog: Catalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
     /// For the board's Setup tab: no palette field; Esc discards edits.
     #[must_use]
     pub fn embedded(mut self) -> Self {
@@ -341,6 +368,7 @@ impl Form {
             Field::Owner => Some(&mut self.owner),
             Field::Prefix => Some(&mut self.prefix),
             Field::MinFree => Some(&mut self.min_free),
+            Field::Station(_) if self.catalog.is_some() => None,
             Field::Station(p) => Some(self.own.get_mut(p).model.get_or_insert_with(String::new)),
             Field::Palette | Field::GhUser => None,
         }
@@ -349,13 +377,19 @@ impl Form {
     fn toggle(&mut self, forward: bool) {
         match self.field() {
             Field::Station(p) => {
-                let agent = &mut self.own.get_mut(p).agent;
+                let before = self.agent_of(p);
+                let station = self.own.get_mut(p);
                 // Unset (inherit), claude, codex, around.
-                *agent = match (*agent, forward) {
+                station.agent = match (station.agent, forward) {
                     (None, true) | (Some(Agent::Codex), false) => Some(Agent::Claude),
                     (Some(Agent::Claude), true) | (None, false) => Some(Agent::Codex),
                     (Some(Agent::Codex), true) | (Some(Agent::Claude), false) => None,
                 };
+                // A model is one agent's: a new agent starts on its default.
+                if self.agent_of(p) != before {
+                    self.reset_to_default(p);
+                    self.notice = Some(self.reset_notice(p));
+                }
             }
             Field::Palette => {
                 self.palette = match self.palette {
@@ -373,6 +407,107 @@ impl Form {
                 };
             }
             Field::Owner | Field::Prefix | Field::MinFree => {}
+        }
+    }
+
+    /// The agent `post` runs: its own, else the fallback, else kitchn's.
+    fn agent_of(&self, post: Post) -> Option<Agent> {
+        self.own
+            .get(post)
+            .agent
+            .or(self.base.get(post).agent)
+            .or(post.default_agent())
+    }
+
+    /// What the status line says once `post`'s agent changed.
+    fn reset_notice(&self, post: Post) -> String {
+        let agent = self.agent_of(post).map_or("its agent", Agent::as_str);
+        format!(
+            "{}: {agent}, model reset to the agent default",
+            post.label()
+        )
+    }
+
+    /// Sets `post` to its agent's default model. A project that sets the
+    /// station, or whose global station names a model, stores the default
+    /// explicitly: unset, it would take the global model.
+    fn reset_to_default(&mut self, post: Post) {
+        let explicit = self.project.is_some()
+            && (self.own.get(post).agent.is_some() || self.base.get(post).model.is_some());
+        self.own.get_mut(post).model = explicit.then(|| kitchn_core::AGENT_DEFAULT.to_owned());
+    }
+
+    /// The model `post` runs with: its own, else the fallback's; `None` for
+    /// the agent's default.
+    fn model_of(&self, post: Post) -> Option<&str> {
+        self.own
+            .get(post)
+            .model
+            .as_deref()
+            .or(self.base.get(post).model.as_deref())
+            .filter(|m| *m != kitchn_core::AGENT_DEFAULT)
+    }
+
+    /// Opens the model picker on the focused station.
+    fn open_picker(&mut self, post: Post) {
+        if let Some(catalog) = &self.catalog {
+            let current = self.model_of(post);
+            self.picker = Some(Picker::open(post, self.agent_of(post), catalog, current));
+        }
+    }
+
+    /// A key while the picker is open.
+    fn picker_key(&mut self, k: KeyEvent) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        let post = picker.post();
+        match picker.key(k) {
+            Picked::Open => {}
+            Picked::Closed => self.picker = None,
+            Picked::Refused(e) => self.error = Some(e),
+            Picked::Chose(Some(model)) => {
+                self.picker = None;
+                self.own.get_mut(post).model = Some(model);
+            }
+            Picked::Chose(None) => {
+                self.picker = None;
+                self.reset_to_default(post);
+            }
+        }
+    }
+
+    /// The model picker's state, for the board's key bar.
+    #[must_use]
+    pub fn pick_state(&self) -> PickState {
+        match (&self.picker, self.field(), &self.catalog) {
+            (Some(p), _, _) => p.state(),
+            (None, Field::Station(_), Some(_)) => PickState::Shut,
+            (None, _, _) => PickState::None,
+        }
+    }
+
+    /// What the status line should say after the last key, once.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
+    /// A click at (`column`, `row`): selects the picker entry there, if
+    /// any. True when it landed on one.
+    pub fn click(&mut self, column: u16, row: u16) -> bool {
+        let at = ratatui::layout::Position::new(column, row);
+        let hit = self
+            .pick_hits
+            .borrow()
+            .iter()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, i)| *i);
+        match (hit, self.picker.as_mut()) {
+            (Some(i), Some(p)) => {
+                p.select(i);
+                true
+            }
+            (Some(_) | None, _) => false,
         }
     }
 
@@ -459,6 +594,15 @@ impl Form {
     /// Applies a key.
     pub fn key(&mut self, k: KeyEvent) -> Outcome {
         self.error = None;
+        self.notice = None;
+        if self.picker.is_some() {
+            if !k.modifiers.contains(KeyModifiers::CONTROL) {
+                self.picker_key(k);
+                return Outcome::Continue;
+            }
+            // ⌃s saves and ⌃c leaves, with the picker shut.
+            self.picker = None;
+        }
         let last = self.fields.len().saturating_sub(1);
         match k.code {
             KeyCode::Esc => return Outcome::Cancel,
@@ -467,6 +611,11 @@ impl Form {
             }
             KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Outcome::Save;
+            }
+            KeyCode::Enter if self.pick_state() == PickState::Shut => {
+                if let Field::Station(p) = self.field() {
+                    self.open_picker(p);
+                }
             }
             KeyCode::Enter if self.focus == last => return Outcome::Save,
             KeyCode::Enter | KeyCode::Down | KeyCode::Tab => {
@@ -612,6 +761,12 @@ impl Form {
     /// lists those.
     fn meaning(&self) -> String {
         let f = self.field();
+        if let Some(p) = &self.picker {
+            return format!(
+                "{}'s model. agent default passes no --model; the agent picks.",
+                p.post().label()
+            );
+        }
         match f {
             Field::Station(_) => format!("{} {}", f.help(), self.unset()),
             Field::Owner | Field::Prefix | Field::MinFree | Field::GhUser | Field::Palette => {
@@ -624,12 +779,16 @@ impl Form {
     #[must_use]
     pub fn takes(&self) -> (bool, bool) {
         let f = self.field();
-        (f.is_text() || matches!(f, Field::Station(_)), !f.is_text())
+        let typed_model = matches!(f, Field::Station(_)) && self.catalog.is_none();
+        (f.is_text() || typed_model, !f.is_text())
     }
 
     /// A tap at a cell of the board's Setup tab: focuses the field drawn
     /// there and changes nothing. True when a field was focused.
     pub fn tap(&mut self, column: u16, row: u16) -> bool {
+        if self.picker.is_some() {
+            return false;
+        }
         let at = ratatui::layout::Position::new(column, row);
         let hit = self
             .rows
@@ -701,7 +860,12 @@ impl Form {
             "↑↓ move · type to edit · ←→/space choose · ⏎ next · ctrl-s save · esc cancel"
         };
         let line = self.error.as_ref().map_or_else(
-            || Line::from(Span::styled(keys, crate::palette::quiet())),
+            || {
+                Line::from(Span::styled(
+                    self.notice.as_deref().unwrap_or(keys),
+                    crate::palette::quiet(),
+                ))
+            },
             |e| {
                 Line::from(Span::styled(
                     e.as_str(),
@@ -885,11 +1049,16 @@ impl Form {
                     .or(p.default_agent())
                     .map_or("other", Agent::as_str);
                 let agent = format!("{agent:<10}");
-                let model = own
-                    .model
-                    .clone()
-                    .or_else(|| base.model.clone())
-                    .unwrap_or_else(|| "—".into());
+                let model = self.model_of(p).map_or_else(
+                    || match self
+                        .agent_of(p)
+                        .and_then(|a| self.catalog.as_ref()?.default_shown(a))
+                    {
+                        Some(d) => format!("— {d} (agent default)"),
+                        None => "—".into(),
+                    },
+                    str::to_owned,
+                );
                 let mut spans = vec![
                     if on {
                         Span::styled(agent, Style::new().fg(look::ACCENT).bold())
@@ -902,7 +1071,7 @@ impl Form {
                         Span::styled(model, look::quiet())
                     },
                 ];
-                if on {
+                if on && self.catalog.is_none() {
                     spans.push(caret());
                 }
                 spans
@@ -933,6 +1102,8 @@ impl Form {
         let mut focus_line = 0;
         let mut field_lines = Vec::with_capacity(self.fields.len());
         let mut stations = false;
+        // The picker's entries: the line each is on.
+        let mut picks: Vec<(usize, usize)> = Vec::new();
         for (i, f) in self.fields.iter().copied().enumerate() {
             let on = i == self.focus;
             let station = matches!(f, Field::Station(_));
@@ -969,6 +1140,19 @@ impl Form {
             left.extend(self.plain_value(f, on));
             let origin = Span::styled(self.origin(f), look::quiet());
             lines.push(look::spread(left, vec![origin], room));
+            if let (true, Some(picker)) = (on, &self.picker) {
+                // Under the row, lined up with the model column.
+                for (line, item) in picker.lines(MODEL_COLUMN, room) {
+                    if let Some(i) = item {
+                        picks.push((lines.len(), i));
+                    }
+                    lines.push(line);
+                }
+                // Scroll to the selected entry, not the list's end.
+                if let Some(&(line, _)) = picks.iter().find(|(_, i)| *i == picker.selected()) {
+                    focus_line = line;
+                }
+            }
         }
         if self.fields.iter().any(|f| matches!(f, Field::Station(_))) {
             lines.push(Line::from(Span::styled(
@@ -984,19 +1168,27 @@ impl Form {
             Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(area);
         // Too short for every row: scroll so the focused one shows.
         let skip = focus_line.saturating_sub(usize::from(body.height).saturating_sub(1));
-        *self.rows.borrow_mut() = field_lines
-            .into_iter()
-            .filter_map(|(line, i)| {
-                let y = u16::try_from(line.checked_sub(skip)?).ok()?;
-                (y < body.height).then(|| (Rect::new(body.x, body.y + y, body.width, 1), i))
-            })
-            .collect();
+        let drawn = |at: Vec<(usize, usize)>| {
+            at.into_iter()
+                .filter_map(|(line, i)| {
+                    let y = u16::try_from(line.checked_sub(skip)?).ok()?;
+                    (y < body.height).then(|| (Rect::new(body.x, body.y + y, body.width, 1), i))
+                })
+                .collect::<Vec<_>>()
+        };
+        *self.rows.borrow_mut() = drawn(field_lines);
+        *self.pick_hits.borrow_mut() = drawn(picks);
         frame.render_widget(
             Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
             body,
         );
-        // The foot's two rows: what the field means, or the error, wrapped
-        // to the pane (a phone is narrow) and cut only past them.
+        self.draw_foot(frame, foot);
+    }
+
+    /// The board's Setup foot: the error, else what the focused field
+    /// means, wrapped to its two rows (a phone is narrow) and cut only
+    /// past them.
+    fn draw_foot(&self, frame: &mut Frame, foot: Rect) {
         let (text, style) = self.error.as_ref().map_or_else(
             || (self.meaning(), look::quiet()),
             |e| (e.clone(), Style::new().fg(look::BAD).bold()),
@@ -1806,6 +1998,326 @@ mod tests {
         let f = Form::new(&base, &[], Path::new("/h"), false, &accounts(), None);
         let (c, _) = f.result(&base).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!((c.board_share, c.projects.len()), (70, 1));
+    }
+
+    /// A catalog over the fixture cache: Codex's default known, Claude's not.
+    fn catalog() -> Catalog {
+        Catalog {
+            codex: crate::models::parse_codex_cache(crate::models::FIXTURE),
+            claude: crate::models::claude_aliases(|_| None),
+            codex_default: Some("nova-3".into()),
+            claude_default: None,
+        }
+    }
+
+    /// The board's global form, focused on `post`'s row.
+    fn board_at(post: Post) -> Form {
+        let mut f = form().models(catalog()).embedded();
+        while f.field() != Field::Station(post) {
+            press(&mut f, KeyCode::Down);
+        }
+        f
+    }
+
+    #[test]
+    fn enter_opens_the_picker_and_a_pick_is_saved_globally() {
+        let mut f = board_at(Post::Expediter);
+        typed(&mut f, "zz");
+        assert_eq!(f.own.expediter.model, None, "the row takes no typing");
+        assert_eq!(f.pick_state(), PickState::Shut);
+        assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Continue);
+        assert_eq!(f.pick_state(), PickState::List);
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(f.pick_state(), PickState::Shut, "Enter confirms and closes");
+        let (c, _) = f
+            .result(&Config::for_name("Dana"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.stations.expediter.model.as_deref(), Some("nova-3-mini"));
+        assert_eq!(f.origin(Field::Station(Post::Expediter)), "global");
+        // Back to the agent default: unset again.
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Up);
+        press(&mut f, KeyCode::Up);
+        press(&mut f, KeyCode::Enter);
+        let (c, _) = f
+            .result(&Config::for_name("Dana"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.stations.expediter.model, None);
+    }
+
+    #[test]
+    fn esc_closes_the_picker_without_discarding_the_form() {
+        let mut f = board_at(Post::Cook);
+        press(&mut f, KeyCode::Right);
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(press(&mut f, KeyCode::Esc), Outcome::Continue);
+        assert_eq!(f.pick_state(), PickState::Shut);
+        assert_eq!(f.own.cook.agent, Some(Agent::Claude), "the edit stays");
+        assert_eq!(press(&mut f, KeyCode::Esc), Outcome::Cancel);
+    }
+
+    #[test]
+    fn a_refused_typed_model_keeps_the_picker_open_with_why() {
+        let mut f = board_at(Post::Gardener);
+        press(&mut f, KeyCode::Enter);
+        for _ in 0..9 {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        typed(&mut f, "a b");
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(f.pick_state(), PickState::Typing);
+        assert!(f.error.as_deref().is_some_and(|e| e.contains("no spaces")));
+        for _ in 0..2 {
+            press(&mut f, KeyCode::Backspace);
+        }
+        typed(&mut f, "-x");
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(f.own.gardener.model.as_deref(), Some("a-x"));
+    }
+
+    #[test]
+    fn switching_the_agent_resets_the_model_and_says_so() {
+        let mut f = board_at(Post::Cook);
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(f.own.cook.model.as_deref(), Some("opus"));
+        // Unset is claude already: setting claude keeps the model.
+        press(&mut f, KeyCode::Right);
+        assert_eq!(f.take_notice(), None);
+        assert_eq!(
+            (f.own.cook.agent, f.own.cook.model.as_deref()),
+            (Some(Agent::Claude), Some("opus"))
+        );
+        press(&mut f, KeyCode::Right);
+        assert_eq!(f.own.cook.model, None);
+        assert_eq!(
+            f.take_notice().as_deref(),
+            Some("Cook: codex, model reset to the agent default")
+        );
+        assert_eq!(f.take_notice(), None, "said once");
+        let lines = board_screen(&f, 120, 36);
+        let cook = lines
+            .iter()
+            .find(|l| l.contains("Cook "))
+            .cloned()
+            .unwrap_or_default();
+        assert!(cook.contains("— nova-3 (agent default)"), "{cook}");
+    }
+
+    #[test]
+    fn a_project_agent_switch_stores_the_default_explicitly() {
+        let mut global = global_with_eu();
+        let mut f = project_form(&global).models(catalog()).embedded();
+        while f.field() != Field::Station(Post::Cook) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Left);
+        assert_eq!(
+            f.own.cook.model.as_deref(),
+            Some(kitchn_core::AGENT_DEFAULT)
+        );
+        assert_eq!(
+            f.take_notice().as_deref(),
+            Some("Cook: claude, model reset to the agent default")
+        );
+        let cook = board_screen(&f, 120, 36)
+            .into_iter()
+            .find(|l| l.contains("Cook "))
+            .unwrap_or_default();
+        assert!(cook.contains("claude    —"), "not the global model: {cook}");
+        assert!(
+            cook.trim_end().ends_with("eu (global: claude-opus-5-5)"),
+            "{cook}"
+        );
+        save_eu(&f, &mut global);
+        assert_eq!(
+            global.for_project("eu").station(Post::Cook),
+            (Some(Agent::Claude), None),
+            "the global claude-opus-5-5 is not taken"
+        );
+    }
+
+    #[test]
+    fn a_project_picks_agent_default_over_a_global_model() {
+        // The demo's reproducer: global cook claude sonnet, the project's codex.
+        let mut global = Config::for_name("Dana");
+        global.stations.cook.agent = Some(Agent::Claude);
+        global.stations.cook.model = Some("sonnet".into());
+        let mut eu = kitchn_core::ProjectConfig::default();
+        eu.stations.cook.agent = Some(Agent::Codex);
+        eu.stations.cook.model = Some("gpt-6-sol".into());
+        global.projects.insert("eu".into(), eu);
+        let mut f = project_form(&global).models(catalog()).embedded();
+        while f.field() != Field::Station(Post::Cook) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        for _ in 0..9 {
+            press(&mut f, KeyCode::Up);
+        }
+        press(&mut f, KeyCode::Enter);
+        save_eu(&f, &mut global);
+        assert_eq!(
+            global
+                .projects
+                .get("eu")
+                .and_then(|p| p.stations.cook.model.clone()),
+            Some(kitchn_core::AGENT_DEFAULT.to_owned())
+        );
+        assert_eq!(
+            global.for_project("eu").station(Post::Cook),
+            (Some(Agent::Codex), None)
+        );
+        // A project station that sets nothing and has no global model to
+        // shadow stays unset.
+        let mut f = project_form(&global).models(catalog()).embedded();
+        while f.field() != Field::Station(Post::Gardener) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Up);
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(f.own.gardener.model, None);
+    }
+
+    #[test]
+    fn a_long_list_keeps_the_selection_in_view() {
+        let models: Vec<crate::models::Model> = (0..30)
+            .map(|i| crate::models::Model {
+                id: format!("m-{i:02}"),
+                detail: None,
+            })
+            .collect();
+        let mut c = catalog();
+        c.codex = Ok(models);
+        let mut f = form().models(c).embedded();
+        while f.field() != Field::Station(Post::Expediter) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        let selected = |f: &Form| {
+            board_screen(f, 90, 30)
+                .into_iter()
+                .find(|l| l.contains('▸'))
+                .unwrap_or_default()
+        };
+        assert!(
+            selected(&f).contains("agent default"),
+            "{:#?}",
+            board_screen(&f, 90, 30)
+        );
+        for i in 0..31 {
+            press(&mut f, KeyCode::Down);
+            let want = if i < 30 {
+                format!("m-{i:02}")
+            } else {
+                "type a model".into()
+            };
+            assert!(
+                selected(&f).contains(&want),
+                "{want}: {:#?}",
+                board_screen(&f, 90, 30)
+            );
+        }
+        for _ in 0..31 {
+            press(&mut f, KeyCode::Up);
+        }
+        assert!(
+            selected(&f).contains("agent default"),
+            "{:#?}",
+            board_screen(&f, 90, 30)
+        );
+    }
+
+    #[test]
+    fn the_default_shows_the_full_claude_id_when_known() {
+        let mut c = catalog();
+        c.claude = crate::models::claude_aliases(|k| {
+            (k == "ANTHROPIC_DEFAULT_OPUS_MODEL").then(|| "claude-opus-5-5".to_owned())
+        });
+        c.claude_default = Some("opus".into());
+        let mut f = form().models(c).embedded();
+        while f.field() != Field::Station(Post::Gardener) {
+            press(&mut f, KeyCode::Down);
+        }
+        let lines = board_screen(&f, 120, 36);
+        let row = lines
+            .iter()
+            .find(|l| l.contains("Gardener"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(row.contains("— claude-opus-5-5 (agent default)"), "{row}");
+        press(&mut f, KeyCode::Enter);
+        let lines = board_screen(&f, 120, 36);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("▸ agent default  claude-opus-5-5")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_project_pick_is_saved_as_its_override() {
+        let mut global = global_with_eu();
+        let mut f = project_form(&global)
+            .against(&global)
+            .models(catalog())
+            .embedded();
+        while f.field() != Field::Station(Post::Commis) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Right);
+        press(&mut f, KeyCode::Right);
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Enter);
+        save_eu(&f, &mut global);
+        let eu = global.projects.get("eu").map(|p| p.stations.commis.clone());
+        assert_eq!(
+            eu.map(|s| (s.agent, s.model)),
+            Some((Some(Agent::Codex), Some("nova-3".into())))
+        );
+        assert_eq!(
+            global.stations.commis.model, None,
+            "the global one stays unset"
+        );
+        f.saved(&global);
+        assert_eq!(f.origin(Field::Station(Post::Commis)), "eu");
+    }
+
+    #[test]
+    fn a_click_on_the_open_picker_selects_and_enter_confirms() {
+        let mut f = board_at(Post::Expediter);
+        press(&mut f, KeyCode::Enter);
+        let lines = board_screen(&f, 120, 36);
+        let row = lines
+            .iter()
+            .position(|l| l.contains("vega-2"))
+            .unwrap_or_else(|| unreachable!("{lines:#?}"));
+        let row = u16::try_from(row).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!f.click(0, 0), "outside the list");
+        assert!(f.click(40, row));
+        assert_eq!(f.pick_state(), PickState::List, "a click only selects");
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(f.own.expediter.model.as_deref(), Some("vega-2"));
+        assert!(!f.click(40, row), "closed: nothing to click");
+    }
+
+    #[test]
+    fn without_a_catalog_the_model_is_typed_on_the_row() {
+        let mut f = at_station(Post::Gardener);
+        assert_eq!(f.pick_state(), PickState::None);
+        typed(&mut f, "zz");
+        assert_eq!(f.own.gardener.model.as_deref(), Some("zz"));
     }
 
     #[test]

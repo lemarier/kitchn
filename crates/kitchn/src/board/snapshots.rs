@@ -36,6 +36,8 @@ pub(super) enum Screen {
     Questions,
     Memory,
     Setup,
+    /// Setup with the expediter's model picker open.
+    SetupPicker,
     /// The board of every project.
     AllProjects,
     /// The confirm box of an answer, over the Tasks list.
@@ -43,7 +45,7 @@ pub(super) enum Screen {
 }
 
 impl Screen {
-    const EVERY: [Self; 11] = [
+    const EVERY: [Self; 12] = [
         Self::Active,
         Self::NeedsYou,
         Self::Everything,
@@ -53,9 +55,29 @@ impl Screen {
         Self::Questions,
         Self::Memory,
         Self::Setup,
+        Self::SetupPicker,
         Self::AllProjects,
         Self::Confirm,
     ];
+
+    /// The sizes it is drawn at: the open picker at a roomy pane, the
+    /// narrow one and a phone's.
+    const fn sizes(self) -> &'static [(u16, u16)] {
+        match self {
+            Self::SetupPicker => &[(140, 40), (90, 30), (44, 50)],
+            Self::Active
+            | Self::NeedsYou
+            | Self::Everything
+            | Self::Empty
+            | Self::Detail
+            | Self::Issues
+            | Self::Questions
+            | Self::Memory
+            | Self::Setup
+            | Self::AllProjects
+            | Self::Confirm => &SIZES,
+        }
+    }
 
     /// Its snapshot's name.
     const fn name(self) -> &'static str {
@@ -69,6 +91,7 @@ impl Screen {
             Self::Questions => "questions",
             Self::Memory => "memory",
             Self::Setup => "setup",
+            Self::SetupPicker => "setup-picker",
             Self::AllProjects => "all-projects",
             Self::Confirm => "confirm",
         }
@@ -124,6 +147,15 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
         Screen::Setup => {
             press(&mut app, KeyCode::BackTab);
         }
+        Screen::SetupPicker => {
+            press(&mut app, KeyCode::BackTab);
+            // GitHub account, branch prefix, sous-chef, cook, inspector,
+            // then the expediter.
+            for _ in 0..5 {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+        }
         // The list opens on Q3: its second answer, then Enter.
         Screen::Confirm => {
             press(&mut app, KeyCode::Char('2'));
@@ -164,7 +196,7 @@ fn the_board_matches_its_snapshots() {
     let mut stale = Vec::new();
     for screen in Screen::EVERY {
         let app = app(&house, screen);
-        for (w, h) in SIZES {
+        for &(w, h) in screen.sizes() {
             let text = frame_text(w, h, |f| rail::draw(&app, f));
             let path = dir.join(format!("{}-{w}x{h}.txt", screen.name()));
             if update {

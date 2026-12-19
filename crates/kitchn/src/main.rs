@@ -33,6 +33,8 @@ mod keepalive;
 mod lane;
 mod launch;
 mod memory;
+mod model_picker;
+mod models;
 mod new;
 mod next;
 mod ops;

@@ -8,7 +8,7 @@
   STATIONS            agent     model
     Sous-chef         claude    kitchn defau
     Cook              codex     acme (global
-    Inspector         codex     —   global
+    Inspector         codex     —…  global
     Expediter         codex     kitchn defau
     Commis            claude    kitchn defau
     Gardener          claude    kitchn defau

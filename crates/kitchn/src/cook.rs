@@ -562,14 +562,25 @@ fn start(
         cwd: wt,
         task_id: meta.id.as_str(),
         agent: plan.agent,
-        args: model
-            .iter()
-            .flat_map(|m| ["--model".to_owned(), (*m).to_owned()])
-            .collect(),
+        args: crate::launch::model_args(model.map(str::to_owned)),
         prompt: brief,
         place: repo_place(rex, &repo.project)?,
     }
     .open(rex, home)
+}
+
+/// The cook's agent and model for a project's `config`: `agent` and
+/// `model` given on the command line, else its cook station's.
+fn cook_worker(
+    config: &Config,
+    agent: Option<Agent>,
+    model: Option<String>,
+) -> (Agent, Option<String>) {
+    let (station_agent, station_model) = config.station(kitchn_core::Post::Cook);
+    (
+        agent.or(station_agent).unwrap_or(Agent::Claude),
+        model.or(station_model),
+    )
 }
 
 /// `kitchn cook`.
@@ -579,9 +590,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let repo = Repo::resolve(args.dir)?;
     let issue = args.order.issue(&repo)?;
     let config = Config::load(&home)?.for_project(&repo.project);
-    let (station_agent, station_model) = config.station(kitchn_core::Post::Cook);
-    let agent = args.agent.or(station_agent).unwrap_or(Agent::Claude);
-    let model = args.model.clone().or(station_model);
+    let (agent, model) = cook_worker(&config, args.agent, args.model.clone());
     if repo.has_origin() {
         repo.git(&["fetch", "-q", "origin"])?;
     }
@@ -673,6 +682,52 @@ fn started(look: &crate::human::Look, meta: &TaskMeta, wt: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_agent_default_launches_the_cook_with_no_model() {
+        // The demo's reproducer: global cook claude sonnet, acme's codex gpt-6-sol.
+        let mut global = Config::for_name("Dana");
+        global.stations.cook.agent = Some(Agent::Claude);
+        global.stations.cook.model = Some("sonnet".into());
+        let mut acme = kitchn_core::ProjectConfig::default();
+        acme.stations.cook.agent = Some(Agent::Codex);
+        acme.stations.cook.model = Some("gpt-6-sol".into());
+        global.projects.insert("acme".into(), acme);
+        let launch = |c: &Config| {
+            let (agent, model) = cook_worker(&c.for_project("acme"), None, None);
+            (agent, crate::launch::model_args(model))
+        };
+        assert_eq!(
+            launch(&global),
+            (
+                Agent::Codex,
+                vec!["--model".to_owned(), "gpt-6-sol".to_owned()]
+            )
+        );
+        // Setup's picker chose "agent default" for acme's cook, saved and read back.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut chosen = global.for_project("acme");
+        if let Some(p) = global.projects.get("acme") {
+            let mut own = p.stations.clone();
+            own.cook.model = Some(kitchn_core::AGENT_DEFAULT.into());
+            chosen.stations = global.stations.overridden_by(&own);
+            chosen.projects.entry("acme".into()).or_default().stations = own;
+        }
+        crate::setup::save_choice(&home, &mut global, Some("acme"), chosen)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let read = Config::load(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            launch(&read),
+            (Agent::Codex, Vec::new()),
+            "no --model sonnet"
+        );
+        // A model on the command line still wins.
+        assert_eq!(
+            cook_worker(&read.for_project("acme"), None, Some("nova-3".into())).1,
+            Some("nova-3".into())
+        );
+    }
 
     #[test]
     fn a_number_is_an_issue_and_words_are_a_task() {

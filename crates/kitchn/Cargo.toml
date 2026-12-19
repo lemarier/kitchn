@@ -1,0 +1,31 @@
+[package]
+name = "kitchn"
+description = "Run kitchn's brigade of coding agents in Rex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kitchn"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+kitchn-core.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml = "1.2.3"
+unicode-width.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

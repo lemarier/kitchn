@@ -1,0 +1,1150 @@
+//! `kitchn`: run kitchn's brigade of coding agents in Rex.
+
+mod account;
+mod activity;
+mod ask;
+mod azure;
+mod board;
+mod board_detail;
+mod board_issues;
+mod board_keys;
+mod board_memory;
+mod board_questions;
+mod board_status;
+mod briefs;
+mod change_head;
+mod changes;
+mod ci;
+mod code_host;
+mod codex_session;
+mod context;
+mod cook;
+mod dishwash;
+mod done;
+mod expedite;
+mod fix;
+mod headless;
+mod heartbeat;
+mod hook;
+mod human;
+mod inspect;
+mod issue;
+mod keepalive;
+mod lane;
+mod launch;
+mod memory;
+mod model_picker;
+mod models;
+mod new;
+mod next;
+mod ops;
+mod outbox;
+mod palette;
+mod peek;
+mod pipe;
+mod plan;
+mod plan_issues;
+mod procs;
+mod push;
+mod repo;
+mod research;
+mod setup;
+mod setup_tui;
+mod sous;
+mod status;
+#[cfg(test)]
+mod test_rex;
+mod tidy;
+mod trust;
+mod usage;
+mod util;
+mod verdict;
+mod watch;
+mod workspace;
+
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+/// Run kitchn's brigade of coding agents in Rex.
+#[derive(Debug, Parser)]
+#[command(name = "kitchn", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+    /// On an error, print each cause it went through, not only the first
+    /// and the last.
+    #[arg(long, global = true)]
+    verbose: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start kitchn on this repository: where it is hosted, the watcher, and
+    /// its sous-chef with the board in Rex (again: reopens them).
+    New {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// Start a cook for an issue or a written task: a worktree on a new branch, and the agent
+    /// in a tab with its brief.
+    Cook {
+        /// A folder inside the repository, or a workspace folder.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// In a workspace: the repository to work in (else "<repo>: <task>").
+        #[arg(long)]
+        repo: Option<String>,
+        /// claude or codex (default: the cook station in kitchn's settings).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the cook station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Start the branch from this instead of the default branch or a stack.
+        #[arg(long)]
+        base: Option<String>,
+        /// The task, written out instead of on the command line.
+        #[arg(long, conflicts_with = "what")]
+        from: Option<std::path::PathBuf>,
+        /// An issue number, or the task in words: "rename the export settings page".
+        #[arg(required_unless_present = "from")]
+        what: Option<String>,
+    },
+    /// A read-only commis answers a question about the repository in a
+    /// detached worktree and writes research.md.
+    Research {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// claude or codex (default: the commis station in kitchn's settings).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the commis station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Read this commit instead of the default branch.
+        #[arg(long)]
+        base: Option<String>,
+        /// The question.
+        #[arg(required = true)]
+        question: Vec<String>,
+    },
+    /// Plan a goal: Claude and Codex research it, then a gardener writes the
+    /// plan, has it inspected and creates issues only after you approve.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    Plan {
+        #[command(subcommand)]
+        action: Option<PlanAction>,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The gardener's agent: claude or codex (default: the gardener station's).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The gardener's model (default: the gardener station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Who researches first: claude,codex, one of them, or none.
+        #[arg(long, default_value = "claude,codex")]
+        research: plan::ResearchSet,
+        /// Read this commit instead of the default branch.
+        #[arg(long)]
+        base: Option<String>,
+        /// The goal, with its context.
+        #[arg(required = true)]
+        goal: Vec<String>,
+    },
+    /// Have the other agent check a finished result, read only, in a pane
+    /// under the subject's tab.
+    Inspect {
+        /// claude or codex (default: the one that did not write it).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model.
+        #[arg(long)]
+        model: Option<String>,
+        /// The task to inspect.
+        subject: String,
+    },
+    /// Create an issue on the repository's code host, or draft one with an
+    /// agent first.
+    Issue {
+        #[command(subcommand)]
+        action: IssueAction,
+    },
+    /// Review a pull or merge request at its exact head, read only, in a
+    /// detached worktree (once per head without --again).
+    Expedite {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// claude or codex (default: the expediter station's, else codex).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the expediter station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// Review again at a head already reviewed.
+        #[arg(long)]
+        again: bool,
+        /// The repository the request was picked from (`owner/name`, as the
+        /// code host names it): refused when origin resolves to another.
+        #[arg(long)]
+        repo: Option<String>,
+        /// The pull or merge request's number.
+        number: u64,
+    },
+    /// Print the settled review at a pull or merge request's live head; exits
+    /// 1 when there is none. Reviews at older heads are noted as stale.
+    Verdict {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The pull or merge request's number.
+        number: u64,
+    },
+    /// Close finished panes: inspections with a saved result, and cooks that
+    /// finished, went quiet and asked nothing.
+    Tidy {
+        /// Close them; without this, only show what would close.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Hold a cook's finished inspections for the sous-chef instead of
+    /// typing them into its tab; --off delivers the ones waiting.
+    Hold {
+        /// Lift the hold and deliver what waits.
+        #[arg(long)]
+        off: bool,
+        /// The cook.
+        task: String,
+    },
+    /// Keep tasks' worktrees from dishwash and clean until you decide on them
+    /// (new cooks start protected).
+    Protect {
+        /// Lift the protection.
+        #[arg(long)]
+        off: bool,
+        /// The tasks.
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Release finished tasks and move their worktrees to the trash, only
+    /// with proof nothing in them would be lost (the work is pushed, or on
+    /// another branch without origin). HEAD is pinned at
+    /// refs/kitchn/kept/<task>-<time> first. `--restore <task>` brings a
+    /// trashed worktree back. Nothing here deletes a checkout or a pin.
+    Dishwash {
+        /// Do it; without this, only show what would be kept or released.
+        #[arg(long)]
+        confirm: bool,
+        /// Move this task's latest trashed worktree back and open the task
+        /// again (protected), so `kitchn reopen` works.
+        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "confirm"])]
+        restore: Option<String>,
+        /// The tasks (default: every open one).
+        ids: Vec<String>,
+    },
+    /// Bring a closed cook's conversation back in a new tab.
+    Reopen {
+        /// The cook's task id.
+        id: String,
+        /// The first message the reopened cook gets.
+        #[arg(long)]
+        say: Option<String>,
+    },
+    /// Ask a question, then stop: from a worker's tab it goes to the
+    /// sous-chef; from the sous-chef's tab, to the owner on the board's
+    /// Questions tab. The answer is typed into the asking tab.
+    Ask {
+        /// The asking task (default: `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+        /// The question.
+        text: String,
+        /// An answer to offer (repeat it: --option "push it" --option "not yet").
+        /// The board shows them as one-key picks.
+        #[arg(long = "option")]
+        options: Vec<String>,
+        /// Which option you recommend, from 1.
+        #[arg(long)]
+        recommend: Option<u32>,
+        /// What a yes would do: push, pr, restart, cleanup or decision. The
+        /// board shows what it touches (for push and pr: the commits and files).
+        #[arg(long)]
+        action: Option<kitchn_core::AskAction>,
+        /// The task it is about, when not your own (a sous-chef asking about a cook).
+        #[arg(long)]
+        about: Option<String>,
+    },
+    /// Remember a fact about this project for later briefs. From the owner's
+    /// terminal or the sous-chef it is kept at once; from another worker it
+    /// is proposed to the sous-chef.
+    Remember {
+        /// The fact, one short line.
+        text: String,
+        /// Only for this role: cook, inspector, expediter, commis, gardener
+        /// or sous (default: all).
+        #[arg(long, default_value = "all")]
+        role: kitchn_core::MemoryFile,
+        /// A folder inside the project (the owner's terminal only; workers
+        /// use their own project).
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// The project's memory: list it, or accept or reject a proposed fact.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+        /// A folder inside the project (the owner's terminal only).
+        #[arg(short = 'C', default_value = ".", global = true)]
+        dir: std::path::PathBuf,
+    },
+    /// The project overview every brief carries once accepted. Alone, it
+    /// starts a read-only commis that drafts one from the default branch;
+    /// show, accept or reject the draft (the owner or the sous-chef).
+    Context {
+        #[command(subcommand)]
+        action: Option<ContextAction>,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".", global = true)]
+        dir: std::path::PathBuf,
+        /// claude or codex (default: the commis station in kitchn's settings).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the commis station's).
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Tie a pull request to a cook by hand; the heartbeat then watches it.
+    Attach {
+        /// The cook's task.
+        id: String,
+        /// The pull request number.
+        pr: u64,
+    },
+    /// Answer a worker's open question: recorded, then typed into its tab.
+    /// A question is answered once: an answered one is refused, nothing typed.
+    Answer {
+        /// Who answers: sous-chef or owner (owner also tells the sous-chef).
+        #[arg(long, default_value = "sous-chef", value_parser = ["sous-chef", "owner"])]
+        by: String,
+        /// Answer only this question number (default: all open ones).
+        #[arg(long = "q")]
+        question: Option<u32>,
+        /// The owner said it in the sous-chef's tab and the sous-chef records
+        /// it: kept as the owner's answer, and not sent back to the sous-chef.
+        #[arg(long, requires = "by")]
+        relayed: bool,
+        /// The task that asked.
+        id: String,
+        /// The answer.
+        text: String,
+    },
+    /// The project's sous-chef: start or reopen it (default), say something to
+    /// it, turn it on or off, or list every project's.
+    #[command(name = "souschef", alias = "sous")]
+    Sous {
+        #[command(subcommand)]
+        action: Option<SousAction>,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".", global = true)]
+        dir: std::path::PathBuf,
+        /// Start it even after 3 starts in 10 minutes.
+        #[arg(long, global = true)]
+        force: bool,
+    },
+    /// What's new in kitchn, by version, newest first.
+    Changes {
+        /// Only what came after this version.
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Run kitchn's Rex watcher (events, hand-backs, tidy, disk).
+    Watch {
+        /// Start it in its own tab instead of this terminal.
+        #[arg(long)]
+        tab: bool,
+    },
+    /// Which open issue to cook next, and why the others wait.
+    Next {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// Print JSON (the palette's format).
+        #[arg(long)]
+        json: bool,
+    },
+    /// A fresh agent fixes a cook's branch from inspections, a review, PR
+    /// threads or your note (at most two rounds without --again).
+    Fix {
+        /// The cook's task id.
+        id: String,
+        /// claude or codex (default: the cook's).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// A task whose output holds findings (repeatable).
+        #[arg(long)]
+        from: Vec<String>,
+        /// Add the open pull request's unresolved review threads.
+        #[arg(long)]
+        pr_threads: bool,
+        /// A note from you.
+        #[arg(long)]
+        note: Option<String>,
+        /// Allow a third round or more.
+        #[arg(long)]
+        again: bool,
+    },
+    /// Set kitchn up: your settings, a check of the tools it needs, the
+    /// standards, and its palette in Rex (asked first).
+    Setup {
+        /// A project (its checkout's folder name, as on the board): set its
+        /// GitHub account, branch prefix and agent.
+        project: Option<String>,
+        /// Keep current settings and answer yes (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show the settings, or open them in your editor.
+    Config {
+        /// Open them in $VISUAL, $EDITOR, VS Code or the system's editor.
+        #[arg(value_parser = ["edit"])]
+        edit: Option<String>,
+    },
+    /// Alert each task's sous-chef once about a process it launched that runs
+    /// past the settings' processAlertMinutes; stops nothing (a preview
+    /// without --confirm).
+    Watchdog {
+        /// Send the alerts; without it, only list them.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Note how a task goes in its activity feed (from an agent's tab; the
+    /// task defaults to `KR_TASK`). Also records the commit, as a checkpoint.
+    Ping {
+        /// The task (default: `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+        /// One line on how it goes.
+        text: String,
+        /// What you do next.
+        #[arg(long)]
+        next: Option<String>,
+    },
+    /// Keep working cooks' activity current, ask quiet ones for a status,
+    /// and tell the sous-chef about ones that stay quiet (a preview without
+    /// --confirm).
+    Heartbeat {
+        /// Act; without it, only say what it would do.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Mark a cook finished by hand: it counts as done and tidy closes its tab.
+    #[command(override_usage = "kitchn done <TASK> <WHY>...")]
+    Done {
+        /// The task id.
+        task: String,
+        // Optional to clap, so that a missing reason gets kitchn's message
+        // naming it rather than clap's generic one.
+        /// Why it is done (required; several words need no quotes).
+        #[arg(value_name = "WHY")]
+        why: Vec<String>,
+    },
+    /// The exact brief a task or a project's sous-chef was started with.
+    Brief {
+        /// A task id, or a project name for its sous-chef.
+        target: String,
+        /// Print only where the briefs are.
+        #[arg(long)]
+        path: bool,
+    },
+    /// A task's latest activity and screen, without opening its tab.
+    Peek {
+        /// The task id.
+        id: String,
+        /// Screen lines to show.
+        #[arg(long, default_value_t = 40)]
+        lines: usize,
+    },
+    /// What each task launched (processes started in its worktree and their
+    /// children), with run time, CPU and memory.
+    Procs {
+        /// Only this task.
+        id: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop one process a task launched (never anything else).
+    Stop {
+        /// The task.
+        task: String,
+        /// The process, from kitchn procs.
+        pid: u32,
+    },
+    /// Give a worker an order: typed into its tab, recorded in its feed.
+    Tell {
+        /// The task.
+        task: String,
+        /// The order.
+        text: String,
+    },
+    /// Claude Code / Codex hook: logs a command an agent launches (pre) or
+    /// that ended (post). Run by the agents, not by hand; always succeeds.
+    #[command(hide = true)]
+    Hook {
+        /// pre, post or stop.
+        #[arg(value_parser = ["pre", "post", "stop"])]
+        phase: String,
+    },
+    /// Claude Code status line in kitchn's sessions: saves the rate limits
+    /// and prints the user's own status line. Run by Claude, not by hand;
+    /// always succeeds.
+    #[command(hide = true)]
+    Statusline,
+    /// Claude's and Codex's remaining usage: each window's used share and
+    /// when the tightest resets.
+    Usage {
+        /// The readings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Runs one read-only worker in its pane (kitchn starts it; not by hand).
+    #[command(hide = true)]
+    Headless {
+        /// claude or codex.
+        agent: kitchn_core::Agent,
+        /// The checkout it reads.
+        worktree: std::path::PathBuf,
+        /// Where its final message goes.
+        out: std::path::PathBuf,
+        /// The brief.
+        prompt: String,
+        /// Where the exit code goes.
+        exit_file: std::path::PathBuf,
+        /// The agent's program.
+        bin: String,
+        /// The pane's label.
+        label: String,
+        /// Extra agent arguments, such as `--model x`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
+    },
+    /// Open tasks and their state, as a table or JSON.
+    Status {
+        /// Print JSON: each record with its state and output path.
+        #[arg(long)]
+        json: bool,
+        /// Keep each state and what decided it, and note its changes in the
+        /// task's feed; a done task reads failed only on a second look (the
+        /// watcher's mode). Only with --json.
+        #[arg(long, requires = "json")]
+        record: bool,
+        /// Show each task's output path too.
+        #[arg(long, conflicts_with = "json")]
+        paths: bool,
+        /// Show every settled task, not only the 10 newest (--json always
+        /// has every task).
+        #[arg(long)]
+        all: bool,
+        /// Only these tasks.
+        ids: Vec<String>,
+    },
+    /// A live board: one project's tasks, questions and sous-chef, or every project's.
+    Board {
+        /// Only this project (its checkout's folder name, such as eu-fstp).
+        project: Option<String>,
+        /// Draw over a made-up demo house: nothing is read or started.
+        #[arg(long, hide = true, conflicts_with = "project")]
+        demo: bool,
+    },
+    /// Wait until the tasks stop working. Exits 10 when one is blocked, 11 when
+    /// one failed, 124 when --for runs out.
+    Wait {
+        /// Give up after this many seconds.
+        #[arg(long = "for")]
+        limit: Option<u64>,
+        /// Only these tasks (default: every open task).
+        ids: Vec<String>,
+    },
+    /// Type a finished inspection into its cook's tab (the watcher does this).
+    Deliver {
+        /// The inspection's task id.
+        id: String,
+    },
+    /// Free space and each open cook's build output.
+    Disk {
+        /// Append the line to disk.log.
+        #[arg(long)]
+        log: bool,
+        /// Under the settings' minFreeGb (30), notify and clean idle worktrees.
+        #[arg(long)]
+        guard: bool,
+    },
+    /// Remove target/ from worktrees whose worker is not running.
+    Clean {
+        /// Remove it; without this, only show what would go.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IssueAction {
+    /// Create one issue (Azure DevOps: a work item) and print
+    /// "<number>\t<url>". Run it only once the owner approved it.
+    New {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The title.
+        #[arg(long)]
+        title: String,
+        /// The body, from a file, or "-" for standard input.
+        #[arg(long)]
+        body_file: Option<std::path::PathBuf>,
+        /// A label (repeat it).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// The repository it was approved for (`owner/name`,
+        /// `host/group/name`, `dev.azure.com/org/project/repo`): refused when
+        /// origin no longer resolves to it.
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Open a Claude tab that drafts the issue with you and creates it once
+    /// you approve it.
+    Draft {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The working title.
+        #[arg(required = true)]
+        title: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PlanAction {
+    /// A plan's issues: list them (default), extract them from plan.md, or
+    /// create them with a tracking issue.
+    Issues {
+        /// The plan's task id.
+        id: String,
+        /// Print each issue's key and title.
+        #[arg(long, group = "mode")]
+        list: bool,
+        /// Write issues.json from plan.md with a read-only Claude run, in a
+        /// pane of the plan's tab.
+        #[arg(long, group = "mode")]
+        extract: bool,
+        /// Create the issues in dependency order, then a tracking issue.
+        #[arg(long, group = "mode")]
+        create: bool,
+        /// With --create: only these keys, comma separated.
+        #[arg(long, requires = "create")]
+        only: Option<String>,
+        /// With --extract: run in this terminal (the pane runs this).
+        #[arg(long, requires = "extract", hide = true)]
+        here: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ContextAction {
+    /// The accepted context, and the draft as a diff against it.
+    Show,
+    /// Put the draft into every brief from now on.
+    Accept {
+        /// The draft as `kitchn context show` names it: `<task>@<hash>`.
+        draft: String,
+    },
+    /// Drop the draft; the accepted context stays.
+    Reject {
+        /// The draft as `kitchn context show` names it: `<task>@<hash>`.
+        draft: String,
+        /// Why, kept with the decision.
+        #[arg(long)]
+        why: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryAction {
+    /// Every file's entries and the pending proposals.
+    List {
+        /// Only this role's file: all, cook, inspector, expediter, commis,
+        /// gardener or sous.
+        #[arg(long)]
+        role: Option<kitchn_core::MemoryFile>,
+        /// Only the pending proposals.
+        #[arg(long)]
+        proposals: bool,
+        /// Say which folder the files are in.
+        #[arg(long)]
+        path: bool,
+    },
+    /// Keep a proposed fact (the sous-chef or the owner).
+    Accept {
+        /// The proposal's id.
+        id: String,
+        /// Keep this wording instead.
+        #[arg(long)]
+        edit: Option<String>,
+    },
+    /// Drop a proposed fact (the sous-chef or the owner).
+    Reject {
+        /// The proposal's id.
+        id: String,
+        /// Why, noted in the proposer's feed.
+        #[arg(long)]
+        why: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SousAction {
+    /// Start or reopen it, with its board.
+    Ensure {
+        /// Every project's that is on and closed (keep-alive); touches no
+        /// pane when all are open.
+        #[arg(long, conflicts_with = "cause")]
+        all: bool,
+        /// With --all: only the sous-chef this closed pane belonged to.
+        #[arg(long, requires = "all")]
+        closed: Option<String>,
+        /// Keep-alive's own reopen, for this cause (kitchn runs it).
+        #[arg(long, value_enum, hide = true)]
+        cause: Option<keepalive::Cause>,
+    },
+    /// Type a line into it (a closed one is reopened with the line).
+    Tell {
+        /// The line.
+        text: String,
+    },
+    /// Turn it on again.
+    On,
+    /// Turn it off and close its tab.
+    Off,
+    /// Every project's sous-chef, as JSON.
+    List,
+}
+
+/// `kitchn souschef`.
+fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> Result<()> {
+    match action.unwrap_or(SousAction::Ensure {
+        all: false,
+        closed: None,
+        cause: None,
+    }) {
+        SousAction::Ensure {
+            all: true, closed, ..
+        } => keepalive::ensure_all(closed.as_deref()),
+        SousAction::Ensure {
+            cause: Some(cause), ..
+        } => sous::ensure_by(dir, None, force, keepalive::Trigger::Auto(cause)).map(drop),
+        SousAction::Ensure { .. } => sous::ensure(dir, None, force).map(drop),
+        SousAction::Tell { text } => sous::tell(dir, &text),
+        SousAction::On => sous::switch(dir, true),
+        SousAction::Off => sous::switch(dir, false),
+        SousAction::List => sous::list(),
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        cmd @ Command::Status { .. } => run_status(cmd),
+        Command::Board { demo: true, .. } => board::run_demo(),
+        Command::Board { project, .. } => board::run(project),
+        // The agents' hook and status line: main runs them, outside the error path.
+        Command::Hook { .. } | Command::Statusline => Ok(()),
+        Command::Usage { json } => usage::run(json),
+        Command::Peek { id, lines } => peek::run_peek(&id, lines),
+        Command::Brief { target, path } => briefs::run_brief(&target, path),
+        Command::Done { task, why } => done::run_done(&task, &why.join(" ")),
+        Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
+        Command::Ping { task, text, next } => {
+            activity::run_ping(task.as_deref(), &text, next.as_deref())
+        }
+        Command::Watchdog { confirm } => procs::run_watchdog(confirm),
+        Command::Procs { id, json } => procs::run_procs(id.as_deref(), json),
+        Command::Stop { task, pid } => procs::run_stop(&task, pid),
+        Command::Tell { task, text } => ask::run_tell(&task, &text),
+        Command::Setup { project, yes } => setup::run_setup(yes, project.as_deref()),
+        Command::Config { edit } => setup::run_config(edit.is_some()),
+        Command::Fix {
+            id,
+            agent,
+            from,
+            pr_threads,
+            note,
+            again,
+        } => fix::run_fix(&fix::FixArgs {
+            id,
+            agent,
+            from,
+            pr_threads,
+            note,
+            again,
+        }),
+        Command::Next { dir, json } => next::run_next(&dir, json),
+        Command::Changes { since } => changes::run(since.as_deref()),
+        Command::Watch { tab } => watch::run(tab),
+        Command::Sous { action, dir, force } => souschef(action, &dir, force),
+        Command::Ask {
+            task,
+            text,
+            options,
+            recommend,
+            action,
+            about,
+        } => ask::run_ask(
+            task.as_deref(),
+            &text,
+            &ask::Offer {
+                options,
+                recommend,
+                action,
+                about,
+            },
+        ),
+        Command::Attach { id, pr } => ci::attach(&id, pr),
+        cmd @ (Command::Remember { .. } | Command::Memory { .. }) => run_memory(cmd),
+        cmd @ Command::Context { .. } => run_context(cmd),
+        Command::Answer {
+            by,
+            question,
+            relayed,
+            id,
+            text,
+        } => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(&by, relayed)?),
+        Command::Protect { off, ids } => ops::protect(off, &ids),
+        Command::Hold { off, task } => ops::hold(off, &task),
+        Command::Tidy { confirm } => tidy::run(confirm),
+        Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
+        Command::Inspect {
+            agent,
+            model,
+            subject,
+        } => inspect::run(&inspect::InspectArgs {
+            subject: &subject,
+            agent,
+            model,
+        }),
+        Command::New { dir } => new::run_new(&dir),
+        cmd @ Command::Cook { .. } => run_cook(cmd),
+        Command::Issue { action } => run_issue(action),
+        cmd @ Command::Expedite { .. } => run_expedite(cmd),
+        Command::Verdict { dir, number } => verdict::run(&dir, number),
+        cmd @ Command::Research { .. } => run_research(cmd),
+        cmd @ Command::Plan { .. } => run_plan(cmd),
+        Command::Wait { limit, ids } => ops::wait(limit, &ids),
+        Command::Deliver { id } => ops::deliver(&id),
+        Command::Disk { log, guard } => ops::disk(log, guard),
+        Command::Clean { confirm } => ops::clean(confirm),
+        Command::Dishwash {
+            restore: Some(task),
+            ..
+        } => dishwash::restore(&task),
+        Command::Dishwash { confirm, ids, .. } => dishwash::run(confirm, &ids),
+        cmd @ Command::Headless { .. } => run_headless(cmd),
+    }
+}
+
+/// `kitchn context`.
+fn run_status(cmd: Command) -> Result<()> {
+    let Command::Status {
+        json,
+        record,
+        paths,
+        all,
+        ids,
+    } = cmd
+    else {
+        anyhow::bail!("not a status command");
+    };
+    status::run(json, record, status::List { paths, all }, &ids)
+}
+
+fn run_context(cmd: Command) -> Result<()> {
+    let Command::Context {
+        action,
+        dir,
+        agent,
+        model,
+    } = cmd
+    else {
+        anyhow::bail!("not a context command");
+    };
+    match action {
+        None => context::run_start(&dir, agent, model),
+        Some(_) if agent.is_some() || model.is_some() => {
+            anyhow::bail!("--agent and --model are for starting a draft: kitchn context")
+        }
+        Some(ContextAction::Show) => context::run_show(&dir),
+        Some(ContextAction::Accept { draft }) => context::run_accept(&dir, &draft),
+        Some(ContextAction::Reject { draft, why }) => context::run_reject(&dir, &draft, &why),
+    }
+}
+
+/// `kitchn remember` and `kitchn memory`.
+fn run_memory(cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Remember { text, role, dir } => memory::run_remember(&text, role, &dir),
+        Command::Memory { action, dir } => match action {
+            MemoryAction::List {
+                role,
+                proposals,
+                path,
+            } => memory::run_list(role, proposals, path, &dir),
+            MemoryAction::Accept { id, edit } => memory::run_accept(&id, edit.as_deref(), &dir),
+            MemoryAction::Reject { id, why } => memory::run_reject(&id, why.as_deref(), &dir),
+        },
+        _ => anyhow::bail!("not a memory command"),
+    }
+}
+
+/// `kitchn headless`.
+fn run_headless(cmd: Command) -> Result<()> {
+    let Command::Headless {
+        agent,
+        worktree,
+        out,
+        prompt,
+        exit_file,
+        bin,
+        label,
+        extra,
+    } = cmd
+    else {
+        anyhow::bail!("not a headless command");
+    };
+    headless::main(&headless::Run {
+        agent,
+        worktree,
+        out,
+        prompt,
+        exit_file,
+        bin,
+        label,
+        extra,
+    })
+}
+
+/// `kitchn issue new` and `kitchn issue draft`.
+fn run_issue(action: IssueAction) -> Result<()> {
+    match action {
+        IssueAction::New {
+            dir,
+            title,
+            body_file,
+            labels,
+            repo,
+        } => issue::run_new(&issue::NewArgs {
+            dir: &dir,
+            title: &title,
+            body: issue::BodySource::from_cli(body_file),
+            labels: &labels,
+            repo: repo.as_deref(),
+        }),
+        IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
+    }
+}
+
+/// `kitchn expedite`.
+fn run_expedite(cmd: Command) -> Result<()> {
+    let Command::Expedite {
+        dir,
+        agent,
+        model,
+        again,
+        repo,
+        number,
+    } = cmd
+    else {
+        anyhow::bail!("not an expedite command");
+    };
+    expedite::run(&expedite::ExpediteArgs {
+        dir: &dir,
+        repo: repo.as_deref(),
+        number,
+        agent,
+        model,
+        again,
+    })
+}
+
+/// `kitchn research`.
+fn run_research(cmd: Command) -> Result<()> {
+    let Command::Research {
+        dir,
+        agent,
+        model,
+        base,
+        question,
+    } = cmd
+    else {
+        anyhow::bail!("not a research command");
+    };
+    research::run(research::ResearchArgs {
+        dir: &dir,
+        agent,
+        model,
+        base,
+        question: question.join(" "),
+    })
+}
+
+/// `kitchn plan` and `kitchn plan issues`.
+fn run_plan(cmd: Command) -> Result<()> {
+    let Command::Plan {
+        action,
+        dir,
+        agent,
+        model,
+        research,
+        base,
+        goal,
+    } = cmd
+    else {
+        anyhow::bail!("not a plan command");
+    };
+    if let Some(PlanAction::Issues {
+        id,
+        list: _,
+        extract,
+        create,
+        only,
+        here,
+    }) = action
+    {
+        let mode = match (extract, create) {
+            (true, _) => plan_issues::Mode::Extract { here },
+            (false, true) => plan_issues::Mode::Create,
+            (false, false) => plan_issues::Mode::List,
+        };
+        return plan_issues::run(&id, mode, only.as_deref());
+    }
+    plan::run(plan::PlanArgs {
+        dir: &dir,
+        agent,
+        model,
+        research,
+        base,
+        goal: goal.join(" "),
+    })
+}
+
+/// `kitchn cook`, in a repository or a workspace.
+fn run_cook(cmd: Command) -> Result<()> {
+    let Command::Cook {
+        dir,
+        repo,
+        agent,
+        model,
+        base,
+        from,
+        what,
+    } = cmd
+    else {
+        anyhow::bail!("not a cook command");
+    };
+    let (dir, order) = cook::Order::in_dir(&dir, repo.as_deref(), what, from.as_deref())?;
+    cook::run_cook(&cook::CookArgs {
+        dir: &dir,
+        order,
+        agent,
+        model,
+        base,
+    })
+}
+
+fn main() -> ExitCode {
+    pipe::quiet_when_closed(|| {
+        let cli = Cli::parse();
+        // An agent's hook and status line always succeed: an error would only
+        // get in the agent's way.
+        if let Command::Hook { phase } = &cli.command {
+            hook::run_hook(phase);
+            return ExitCode::SUCCESS;
+        }
+        if matches!(cli.command, Command::Statusline) {
+            usage::run_status_line();
+            return ExitCode::SUCCESS;
+        }
+        let verbose = cli.verbose;
+        match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                if let Some(util::Exit(code)) = e.downcast_ref::<util::Exit>() {
+                    return ExitCode::from(*code);
+                }
+                // Its reader went away (`kitchn status --json | head -1`).
+                if pipe::is_broken_pipe(&e) {
+                    return ExitCode::from(pipe::CLOSED);
+                }
+                eprintln!("{}", human::error_line(&e, verbose));
+                ExitCode::from(2)
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_records_only_with_json() {
+        assert!(Cli::try_parse_from(["kitchn", "status", "--record"]).is_err());
+        assert!(Cli::try_parse_from(["kitchn", "status", "--json", "--record"]).is_ok());
+        assert!(Cli::try_parse_from(["kitchn", "status"]).is_ok());
+    }
+
+    fn done(args: &[&str]) -> std::result::Result<String, String> {
+        let cli = Cli::try_parse_from(["kitchn", "done"].iter().chain(args))
+            .map_err(|e| e.to_string())?;
+        let Command::Done { task, why } = cli.command else {
+            return Err("not done".into());
+        };
+        Ok(format!("{task}: {}", why.join(" ")))
+    }
+
+    #[test]
+    fn done_without_a_reason_names_it() {
+        let cli = Cli::try_parse_from(["kitchn", "done", "shop-i3"])
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let err = run(cli).err().map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some("kitchn done needs a reason: kitchn done shop-i3 \"<why>\"")
+        );
+    }
+
+    #[test]
+    fn done_takes_its_reason_quoted_or_in_words() {
+        assert_eq!(
+            done(&["shop-i3", "merged, checks green"]).as_deref(),
+            Ok("shop-i3: merged, checks green")
+        );
+        assert_eq!(
+            done(&["shop-i3", "merged,", "checks", "green"]).as_deref(),
+            Ok("shop-i3: merged, checks green")
+        );
+        // The usage says the reason is required, as kitchn enforces.
+        let usage = Cli::try_parse_from(["kitchn", "done", "--help"])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            usage.contains("Usage: kitchn done <TASK> <WHY>..."),
+            "{usage}"
+        );
+        // The task itself is still required by clap.
+        assert!(done(&[]).is_err_and(|e| e.contains("<TASK>")));
+    }
+}

@@ -1,0 +1,287 @@
+//! `kitchn watch`: runs kitchn's Rex script (`rex do watch.lua --all`), which
+//! reacts to Rex's events and keeps kitchn's timers: hand inspections back,
+//! tell sous-chefs, close finished panes, watch the disk.
+
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{Home, RexCli, now_utc};
+
+use crate::launch::{kitchn_exe, with_kitchn_self};
+
+/// The watcher script, built into the binary.
+const WATCH_LUA: &str = include_str!("../../../skills/kitchn-rex/rex/watch.lua");
+
+fn pidfile(home: &Home) -> PathBuf {
+    home.root().join("watch.pid")
+}
+
+/// Written by a start that opened the watcher's tab, removed once the watcher
+/// holds watch.pid: another start within [`STARTING_SECS`] opens none.
+fn starting_file(home: &Home) -> PathBuf {
+    home.root().join("watch.starting")
+}
+
+/// How long a start that opened a tab counts, before its watcher claims.
+const STARTING_SECS: u64 = 30;
+
+/// The house's watcher lock: one start at a time checks and claims.
+fn lock(home: &Home) -> Result<fs::File> {
+    fs::create_dir_all(home.root())
+        .with_context(|| format!("creating {}", home.root().display()))?;
+    let path = home.root().join("watch.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
+}
+
+/// Whether a start opened the watcher's tab in the last [`STARTING_SECS`].
+fn start_pending(home: &Home) -> bool {
+    fs::metadata(starting_file(home))
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| {
+            at.elapsed()
+                .map_or(true, |age| age.as_secs() < STARTING_SECS)
+        })
+}
+
+/// Makes `pid` the house's watcher unless one runs: under the watcher lock,
+/// watch.pid is checked again and written before the lock is let go.
+/// `Ok(false)` when another watcher holds it.
+fn claim(home: &Home, pid: u32) -> Result<bool> {
+    let _lock = lock(home)?;
+    if watcher_pid(home).is_some() {
+        return Ok(false);
+    }
+    fs::write(pidfile(home), pid.to_string()).context("writing watch.pid")?;
+    match fs::remove_file(starting_file(home)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("removing watch.starting"),
+    }
+    Ok(true)
+}
+
+/// Whether a process with this id is running.
+fn running(pid: &str) -> bool {
+    !pid.is_empty()
+        && pid.chars().all(|c| c.is_ascii_digit())
+        && Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+/// The running watcher's process id, if any.
+pub fn watcher_pid(home: &Home) -> Option<String> {
+    let pid = fs::read_to_string(pidfile(home)).ok()?.trim().to_owned();
+    running(&pid).then_some(pid)
+}
+
+/// Writes the script where `rex do` can read it, and returns its path.
+fn install_script(home: &Home, exe: &str) -> Result<PathBuf> {
+    let dir = home.root().join("rex");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("watch.lua");
+    let script = with_kitchn_self(WATCH_LUA, exe);
+    if fs::read_to_string(&path).ok().as_deref() != Some(script.as_str()) {
+        fs::write(&path, script).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(path)
+}
+
+/// Starts the watcher in its own tab of `session` unless one is running: no
+/// watch.pid, or one naming a dead process, starts it. Under the watcher
+/// lock, so of two starts at once only one opens a tab.
+pub fn start_tab(home: &Home, rex: &RexCli, session: &str) -> Result<()> {
+    let _lock = lock(home)?;
+    if watcher_pid(home).is_some() || start_pending(home) {
+        return Ok(());
+    }
+    fs::write(starting_file(home), now_utc()).context("writing watch.starting")?;
+    let opened = rex.open(&kitchn_core::Launch {
+        title: "kitchn watch".into(),
+        cwd: home.root().to_path_buf(),
+        env: vec![("KR_HOME".into(), home.root().display().to_string())],
+        command: vec![kitchn_exe(), "watch".into()],
+        place: kitchn_core::Place::Tab {
+            session: session.to_owned(),
+        },
+    });
+    if let Err(e) = opened {
+        // Nothing opened: the next start must not wait on this one.
+        let _ = fs::remove_file(starting_file(home));
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Starts the watcher in a tab of the session holding this pane (or the
+/// `KR_SESSION`), unless one is running.
+pub fn ensure_running(home: &Home) -> Result<()> {
+    if watcher_pid(home).is_some() {
+        return Ok(());
+    }
+    let session = std::env::var("REX_BLOCK")
+        .ok()
+        .or_else(|| std::env::var("KR_SESSION").ok())
+        .filter(|s| !s.is_empty())
+        .context("run kitchn inside a Rex pane or set KR_SESSION to start the watcher")?;
+    start_tab(home, &RexCli::from_env(), &session)
+}
+
+/// `kitchn watch [--tab]`.
+pub fn run(tab: bool) -> Result<()> {
+    let home = Home::from_env()?;
+    if let Some(pid) = watcher_pid(&home) {
+        eprintln!("kitchn: watcher already running (pid {pid})");
+        return Ok(());
+    }
+    if tab {
+        return ensure_running(&home);
+    }
+    let script = install_script(&home, &kitchn_exe())?;
+    if !claim(&home, std::process::id())? {
+        eprintln!("kitchn: another watcher started first");
+        return Ok(());
+    }
+    // A newer build tells each open sous-chef what's new, once.
+    crate::changes::announce_on_watch(&home);
+    // exec: the watcher keeps this process id, so watch.pid stays right.
+    // KITCHN_BIN: the script calls this binary, not whatever is on PATH.
+    let err = Command::new(RexCli::from_env().bin())
+        .env("KITCHN_BIN", kitchn_exe())
+        .arg("do")
+        .arg(&script)
+        .arg("--all")
+        .exec();
+    bail!("could not start rex do: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_rejects_junk_and_dead_ids() {
+        assert!(!running(""));
+        assert!(!running("12a"));
+        assert!(!running("999999999"));
+        assert!(running(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn script_is_written_once() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let exe = tmp.path().join(".local/bin/kitchn").display().to_string();
+        let path = install_script(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
+        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(written, with_kitchn_self(WATCH_LUA, &exe));
+        assert!(written.starts_with(&format!("local KITCHN_SELF = \"{exe}\"\n")));
+        assert!(!written.contains(".cargo/bin"));
+        assert!(install_script(&home, &exe).is_ok());
+    }
+
+    #[test]
+    fn script_follows_a_moved_binary() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let path = install_script(&home, "/old/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+        install_script(&home, "/h/.local/bin/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(written.starts_with("local KITCHN_SELF = \"/h/.local/bin/kitchn\"\n"));
+        assert!(!written.contains("/old/kitchn"));
+    }
+
+    /// A home whose watch.pid names a dead process, and a fake `rex` that
+    /// opens tabs.
+    fn dead_watcher(dir: &std::path::Path) -> (Home, RexCli) {
+        let home = Home::new(dir.join("home"));
+        fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(pidfile(&home), "999999999").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(
+            dir,
+            "  'block ls'*) echo '{\"blocks\":[]}'; exit 0 ;;\n  'window new'*) echo '{\"window_id\":\"window:9\",\"block_ids\":[\"block:9\"]}'; exit 0 ;;",
+        );
+        (home, rex)
+    }
+
+    fn tabs_opened(dir: &std::path::Path) -> usize {
+        crate::test_rex::calls(dir)
+            .lines()
+            .filter(|l| l.starts_with("window new kitchn watch"))
+            .count()
+    }
+
+    #[test]
+    fn a_second_start_before_the_watcher_claims_opens_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = dead_watcher(tmp.path());
+        assert!(start_tab(&home, &rex, "block:1").is_ok());
+        assert!(start_tab(&home, &rex, "block:1").is_ok());
+        assert_eq!(tabs_opened(tmp.path()), 1);
+    }
+
+    #[test]
+    fn concurrent_starts_open_one_tab() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = dead_watcher(tmp.path());
+        std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| start_tab(&home, &rex, "block:1").is_ok()))
+                .collect();
+            for r in runs {
+                assert!(r.join().unwrap_or(false));
+            }
+        });
+        assert_eq!(tabs_opened(tmp.path()), 1);
+    }
+
+    #[test]
+    fn a_failed_open_leaves_the_next_start_free() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _) = dead_watcher(tmp.path());
+        let down = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
+        assert!(start_tab(&home, &down, "block:1").is_err());
+        assert!(!starting_file(&home).exists());
+    }
+
+    #[test]
+    fn only_one_watcher_claims_the_house() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        fs::write(pidfile(&home), "999999999").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(starting_file(&home), "t").unwrap_or_else(|e| unreachable!("{e}"));
+        let me = std::process::id();
+        let won = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4).map(|_| s.spawn(|| claim(&home, me))).collect();
+            runs.into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .filter(|r| matches!(r, Ok(Ok(true))))
+                .count()
+        });
+        assert_eq!(won, 1);
+        assert_eq!(
+            fs::read_to_string(pidfile(&home)).ok(),
+            Some(me.to_string())
+        );
+        assert!(!starting_file(&home).exists());
+    }
+
+    #[test]
+    fn no_pidfile_means_no_watcher() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(watcher_pid(&Home::new(tmp.path())).is_none());
+    }
+}

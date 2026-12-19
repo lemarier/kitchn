@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  YOU
+  ▌ GitHub account  ‹ dana-acme ›                                                                               global
+    Branch prefix   dana/                                                                                       global
+
+  STATIONS            agent     model
+    Sous-chef         claude    —                                                                       kitchn default
+    Cook              codex     gpt-6-sol                                                 acme (global: claude sonnet)
+    Inspector         codex     — nova-3 (agent default)                                                        global
+    Expediter         codex     — nova-3 (agent default)                                                kitchn default
+    Commis            claude    —                                                                       kitchn default
+    Gardener          claude    —                                                                       kitchn default
+    — the agent's own default model; the inspector takes the agent that did not write it
+
+  TOOLS  all found
+    ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
+
+  GITHUB ACCOUNTS  2
+    ● dana-acme  gh's active account
+    ○ dana-personal
+
+
+
+
+
+
+
+
+
+
+
+  The gh login kitchn and its agents use (gh auth login adds one).
+
+
+ ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views

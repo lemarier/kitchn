@@ -1,0 +1,118 @@
+name: Release
+
+# A pushed tag vX.Y.Z builds both macOS targets and creates a draft release
+# for the maintainer to review and publish (docs/release.md). Run it by hand
+# for a dry run: it builds, packages and checksums the same files inside the
+# job and uploads nothing.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # One Apple Silicon runner builds both targets; the Intel one is
+    # cross-compiled and checked by its architecture.
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the crate version
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name == "kitchn") | .version')
+          if [ -z "$version" ]; then
+            echo "::error::could not read the kitchn crate version"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the crate version $version (expected v$version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install the pinned Rust toolchain and targets
+        run: |
+          rustup show active-toolchain
+          # shellcheck disable=SC2086 # TARGETS is a space-separated list
+          rustup target add $TARGETS
+      - name: Build, strip and package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for target in $TARGETS; do
+            case "$target" in
+              aarch64-apple-darwin) arch=arm64 ;;
+              x86_64-apple-darwin) arch=x86_64 ;;
+              *) echo "::error::unknown target $target"; exit 1 ;;
+            esac
+            cargo build --release --locked --package kitchn --target "$target"
+            name="kitchn-$VERSION-$target"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/kitchn" "dist/$name/kitchn"
+            strip -x "dist/$name/kitchn"
+            [ "$(lipo -archs "dist/$name/kitchn")" = "$arch" ]
+            cp LICENSE-MIT LICENSE-APACHE README.md "dist/$name/"
+            COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
+            tar -tzf "dist/$name.tar.gz"
+          done
+      - name: Smoke-test the native binary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          out=$("dist/kitchn-$VERSION-aarch64-apple-darwin/kitchn" --version)
+          echo "$out"
+          [ "$out" = "kitchn $VERSION" ]
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          shasum -a 256 kitchn-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" -eq 2 ]
+          shasum -a 256 -c SHA256SUMS
+      # Only a tag push hands the files on; a manual run uploads nothing.
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        working-directory: dist
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+            --generate-notes kitchn-*.tar.gz SHA256SUMS

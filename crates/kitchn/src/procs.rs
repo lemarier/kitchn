@@ -1,0 +1,1516 @@
+//! What each task launched: processes started in its worktree, and their
+//! children. `kitchn procs` lists them; `kitchn watchdog` alerts a task's
+//! sous-chef once about each command that still runs long; `kitchn stop` stops
+//! one, and only one of that task's own.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
+use kitchn_core::{ActivityKind, Config, Home, RexCli, Role, TaskId, TaskMeta, TaskState, observe};
+use serde::Serialize;
+
+use crate::activity::note;
+use crate::hook::{RunStart, run_starts};
+use crate::repo::run;
+use crate::util::{now_utc, unix_from_utc};
+
+/// One process.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    /// Running for, in seconds.
+    pub secs: u64,
+    /// CPU, in percent of one core.
+    pub cpu: f32,
+    /// Resident memory, in MiB.
+    pub mem_mib: u64,
+    /// The command line.
+    pub command: String,
+}
+
+impl Proc {
+    /// The program's file name.
+    #[must_use]
+    pub fn program(&self) -> &str {
+        let first = self.command.split_whitespace().next().unwrap_or_default();
+        first.rsplit('/').next().unwrap_or(first)
+    }
+
+    /// One of the agents kitchn launches: `kitchn stop` refuses it (close
+    /// the tab instead).
+    #[must_use]
+    pub fn is_agent(&self) -> bool {
+        matches!(self.program(), "claude" | "codex")
+    }
+
+    /// "1h 05m", "12m", "40s".
+    #[must_use]
+    pub fn running_for(&self) -> String {
+        let (h, m) = (self.secs / 3600, self.secs / 60 % 60);
+        match (h, m) {
+            (0, 0) => format!("{}s", self.secs),
+            (0, m) => format!("{m}m"),
+            (h, m) => format!("{h}h {m:02}m"),
+        }
+    }
+}
+
+/// `ps` elapsed time (`[[dd-]hh:]mm:ss`) in seconds.
+fn etime_secs(etime: &str) -> Option<u64> {
+    let (days, rest) = match etime.trim().split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, etime.trim()),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let (h, m, s) = match parts.as_slice() {
+        [m, s] => (0, *m, *s),
+        [h, m, s] => (*h, *m, *s),
+        _ => return None,
+    };
+    Some(((days * 24 + h) * 60 + m) * 60 + s)
+}
+
+/// `ps -axo pid=,ppid=,etime=,pcpu=,rss=,stat=,command=` output, without
+/// zombies (state `Z`): they have exited and only wait for their parent.
+fn parse_ps(ps: &str) -> Vec<Proc> {
+    ps.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let pid = w.next()?.parse().ok()?;
+            let parent = w.next()?.parse().ok()?;
+            let secs = etime_secs(w.next()?)?;
+            let cpu = w.next()?.parse().ok()?;
+            let rss_kib: u64 = w.next()?.parse().ok()?;
+            if w.next()?.starts_with('Z') {
+                return None;
+            }
+            let command = w.collect::<Vec<_>>().join(" ");
+            Some(Proc {
+                pid,
+                ppid: parent,
+                secs,
+                cpu,
+                mem_mib: rss_kib / 1024,
+                command,
+            })
+        })
+        .collect()
+}
+
+/// `lsof -d cwd -Fpn` output: each pid's working directory.
+fn parse_cwds(lsof: &str) -> BTreeMap<u32, PathBuf> {
+    let mut out = BTreeMap::new();
+    let mut pid = None;
+    for l in lsof.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.trim().parse().ok();
+        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid) {
+            out.insert(p, PathBuf::from(n));
+        }
+    }
+    out
+}
+
+/// The processes of a worktree: started in it, and all their descendants.
+fn owned(procs: &[Proc], cwds: &BTreeMap<u32, PathBuf>, worktree: &Path) -> Vec<Proc> {
+    let mut mine: BTreeSet<u32> = cwds
+        .iter()
+        .filter(|(_, c)| c.starts_with(worktree))
+        .map(|(p, _)| *p)
+        .collect();
+    // Children of owned processes are owned, whatever their directory.
+    loop {
+        let more: Vec<u32> = procs
+            .iter()
+            .filter(|p| mine.contains(&p.ppid) && !mine.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        mine.extend(more);
+    }
+    procs
+        .iter()
+        .filter(|p| mine.contains(&p.pid))
+        .cloned()
+        .collect()
+}
+
+/// Every process on the machine and every working directory, as read at one
+/// time.
+struct Machine {
+    procs: Vec<Proc>,
+    cwds: BTreeMap<u32, PathBuf>,
+    /// When `ps` answered, in seconds since 1970: [`Proc::secs`] counts back
+    /// from it.
+    at: u64,
+    /// `lsof` exited 0: every working directory was read.
+    complete: bool,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `ps` and `lsof` output read at `at`, `lsof_ok` when lsof exited 0;
+/// `None` when either lists nothing, which no working machine gives: a
+/// failed read is not an empty machine.
+fn inventory(ps: &str, lsof: &[u8], lsof_ok: bool, at: u64) -> Option<Machine> {
+    let procs = parse_ps(ps);
+    let cwds = parse_cwds(&String::from_utf8_lossy(lsof));
+    (!procs.is_empty() && !cwds.is_empty()).then_some(Machine {
+        procs,
+        cwds,
+        at,
+        complete: lsof_ok,
+    })
+}
+
+/// Every process on the machine and every working directory, now.
+fn read_machine() -> Result<Machine> {
+    let ps = run(
+        "ps",
+        &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,stat=,command="],
+        None,
+    )?;
+    let at = unix_now();
+    // lsof exits 1 when some processes cannot be read: for listing, its
+    // output still counts; the watchdog wants it complete.
+    let lsof = std::process::Command::new("lsof")
+        .args(["-d", "cwd", "-Fpn"])
+        .output()?;
+    inventory(&ps, &lsof.stdout, lsof.status.success(), at)
+        .ok_or_else(|| anyhow!("ps or lsof listed nothing; the processes are unknown"))
+}
+
+/// What `meta` launched, now.
+pub fn of_task(meta: &TaskMeta) -> Result<Vec<Proc>> {
+    let Some(wt) = meta.worktree.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let m = read_machine()?;
+    Ok(owned(&m.procs, &m.cwds, wt))
+}
+
+/// The work `meta` has running now: what it launched but its agents and
+/// their helpers ([`work`]). An error when the processes cannot all be
+/// read: a partial read could miss the one that matters.
+pub fn work_of(meta: &TaskMeta) -> Result<Vec<Proc>> {
+    let Some(wt) = meta.worktree.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let m = read_machine()?;
+    if !m.complete {
+        bail!("lsof could not read every process");
+    }
+    let mine = owned(&m.procs, &m.cwds, wt);
+    Ok(work(&mine).into_iter().cloned().collect())
+}
+
+/// The tasks that own a worktree's processes: one per worktree, a cook ahead
+/// of the inspections that run in its worktree.
+fn owners(open: &[TaskMeta]) -> Vec<&TaskMeta> {
+    let mut by_tree: BTreeMap<&Path, &TaskMeta> = BTreeMap::new();
+    for m in open {
+        let Some(wt) = m.worktree.as_deref() else {
+            continue;
+        };
+        let better = by_tree
+            .get(wt)
+            .is_none_or(|cur| cur.role != Role::Cook && m.role == Role::Cook);
+        if better {
+            by_tree.insert(wt, m);
+        }
+    }
+    by_tree.into_values().collect()
+}
+
+fn label(m: &TaskMeta) -> String {
+    m.issue
+        .map_or_else(|| m.id.to_string(), |i| format!("cook #{i}"))
+}
+
+/// A process as `kitchn procs --json` lists it.
+#[derive(Serialize)]
+struct Listed<'a> {
+    #[serde(flatten)]
+    proc: &'a Proc,
+    kind: ProcKind,
+}
+
+/// `kitchn procs [ID] [--json]`.
+pub fn run_procs(id: Option<&str>, json: bool) -> Result<()> {
+    let home = Home::from_env()?;
+    let (open, _) = home.open_tasks()?;
+    let Machine { procs, cwds, .. } = read_machine()?;
+    let mut all = BTreeMap::new();
+    for m in owners(&open)
+        .into_iter()
+        .filter(|m| id.is_none_or(|i| m.id.as_str() == i))
+    {
+        if let Some(wt) = m.worktree.as_deref() {
+            let mine = owned(&procs, &cwds, wt);
+            if !mine.is_empty() {
+                all.insert(m.id.to_string(), (label(m), mine));
+            }
+        }
+    }
+    if json {
+        let v: BTreeMap<_, Vec<Listed<'_>>> = all
+            .iter()
+            .map(|(k, (_, mine))| {
+                let listed = mine
+                    .iter()
+                    .map(|p| Listed {
+                        proc: p,
+                        kind: kind_of(p, mine),
+                    })
+                    .collect();
+                (k, listed)
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    if all.is_empty() {
+        println!("no task has anything running");
+    }
+    for (task, (what, mine)) in &all {
+        println!("{what} ({task})");
+        for p in mine {
+            let tag = match kind_of(p, mine) {
+                ProcKind::Agent => "◆",
+                ProcKind::Helper => "·",
+                ProcKind::Work => " ",
+            };
+            let cmd: String = p.command.chars().take(110).collect();
+            println!(
+                "  {tag} {:>6} {:>8} {:>6.0}% {:>6}M  {cmd}",
+                p.pid,
+                p.running_for(),
+                p.cpu,
+                p.mem_mib
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The tasks the watchdog watches: open, in a known state that is neither
+/// done nor failed, one per worktree as [`owners`] picks them. `state` is
+/// `None` when the state cannot be read.
+fn watched(open: &[TaskMeta], state: impl Fn(&TaskMeta) -> Option<TaskState>) -> Vec<&TaskMeta> {
+    let live: Vec<TaskMeta> = open
+        .iter()
+        .filter(|m| {
+            m.is_open()
+                && match state(m) {
+                    Some(TaskState::Starting | TaskState::Working | TaskState::Blocked(_)) => true,
+                    Some(TaskState::Done | TaskState::Failed) | None => false,
+                }
+        })
+        .cloned()
+        .collect();
+    let ids: BTreeSet<&TaskId> = owners(&live).into_iter().map(|m| &m.id).collect();
+    open.iter().filter(|m| ids.contains(&m.id)).collect()
+}
+
+/// Shells wait on what they run: the watchdog names what they run instead.
+const SHELLS: &[&str] = &["bash", "dash", "fish", "ksh", "sh", "zsh"];
+
+fn is_shell(p: &Proc) -> bool {
+    SHELLS.contains(&p.program().trim_start_matches('-'))
+}
+
+/// `p` and its ancestors among `mine`, nearest first.
+fn lineage<'a>(p: &'a Proc, mine: &'a [Proc]) -> Vec<&'a Proc> {
+    let mut chain = vec![p];
+    let mut seen = BTreeSet::from([p.pid]);
+    let mut cur = p;
+    while let Some(up) = mine.iter().find(|q| q.pid == cur.ppid) {
+        if !seen.insert(up.pid) {
+            break;
+        }
+        chain.push(up);
+        cur = up;
+    }
+    chain
+}
+
+/// Programs the agents run for themselves, not as a command.
+const AGENT_TOOLS: &[&str] = &["caffeinate", "rg"];
+
+/// The settings that mark the agent harness's own git watcher: a long-lived
+/// `git -c protocol.ext.allow=never -c core.alternateRefsCommand=…` it keeps
+/// on the checkout, and the `sh -c 'exec 3<&0; "$@" & …' sh git …` shells
+/// that run and stop it. An agent's commands set neither.
+const HARNESS_GIT_SAFE: &str = "protocol.ext.allow=never";
+const HARNESS_GIT_REFS: &str = "core.alternateRefsCommand=";
+
+/// Whether `p` is the agent harness's git watcher or one of its shells, by
+/// their arguments: they run git with both settings.
+fn is_harness_git(p: &Proc) -> bool {
+    let words = || p.command.split_whitespace();
+    words().any(|w| w == "git" || w.ends_with("/git"))
+        && words().any(|w| w == HARNESS_GIT_SAFE)
+        && words().any(|w| w.starts_with(HARNESS_GIT_REFS))
+}
+
+/// Runtimes and launchers whose program is the script or package they run
+/// (`node …/mcp-server.js`, `npx @modelcontextprotocol/server-git`).
+const RUNNERS: &[&str] = &[
+    "node", "npx", "npm", "pnpm", "yarn", "bun", "bunx", "deno", "python", "python3", "uv", "uvx",
+    "pipx",
+];
+
+/// The program a process runs, by name: its executable's, or for a runtime
+/// the script or package it runs (its first word that is not a flag or a
+/// launcher's `exec`/`dlx`/`run`/`x`). Never any other word of its arguments.
+fn program_names(p: &Proc) -> Vec<&str> {
+    let mut words = p.command.split_whitespace();
+    let exe = words.next().unwrap_or_default();
+    let exe = exe.rsplit('/').next().unwrap_or(exe);
+    let mut names = vec![exe];
+    if RUNNERS.contains(&exe)
+        && let Some(script) =
+            words.find(|w| !w.starts_with('-') && !matches!(*w, "exec" | "dlx" | "run" | "x"))
+    {
+        names.push(script.rsplit('/').next().unwrap_or(script));
+        // A scoped package names its scope before the slash.
+        if let Some(scope) = script.strip_prefix('@') {
+            names.push(scope.split('/').next().unwrap_or(scope));
+        }
+    }
+    names
+}
+
+/// Whether a program's name is a tool server's (MCP), such as
+/// `github-mcp-server`, `mcp-proxy` or `@modelcontextprotocol/…`.
+fn names_mcp(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "modelcontextprotocol" || name.split(['-', '_', '.']).any(|part| part == "mcp")
+}
+
+/// One of an agent's own helpers, decided by the program itself (its name,
+/// or the harness git watcher's settings), never by words in its
+/// arguments: `python train.py /data/mcp` is work. Only the agent's direct
+/// children are read this way ([`kind_of`]), except the git watcher, and a
+/// launcher the agent started that runs a tool server ([`launches_mcp`]);
+/// what runs under a helper is a helper too, and what runs under a shell the
+/// agent started (`mcp-sync.py` from its Bash tool) is work.
+fn is_agent_helper(p: &Proc) -> bool {
+    AGENT_TOOLS.contains(&p.program())
+        || is_harness_git(p)
+        || program_names(p).into_iter().any(names_mcp)
+}
+
+/// How many launchers deep a tool server is looked for under the agent.
+const LAUNCHER_DEPTH: u8 = 4;
+
+/// Whether `p` is a runtime launcher (`node launcher.js`, `uvx …`) that runs
+/// a tool server: a child whose program names MCP, directly or through more
+/// launchers, never through a shell.
+fn launches_mcp(p: &Proc, mine: &[Proc], depth: u8) -> bool {
+    depth > 0
+        && RUNNERS.contains(&p.program())
+        && mine
+            .iter()
+            .filter(|q| q.ppid == p.pid && q.pid != p.pid)
+            .any(|q| {
+                program_names(q).into_iter().any(names_mcp)
+                    || launches_mcp(q, mine, depth.saturating_sub(1))
+            })
+}
+
+/// What one of a task's processes is. `kitchn procs`, the watchdog and
+/// tidy all go by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcKind {
+    /// An agent kitchn launched, or what runs it (the pane's shell).
+    Agent,
+    /// An agent's own helper or what runs under one: a tool server, a tool,
+    /// the harness's git watcher.
+    Helper,
+    /// Work the task started: a command, or what it left running.
+    Work,
+}
+
+/// What `p` is among `mine`, the processes of its task.
+pub fn kind_of(p: &Proc, mine: &[Proc]) -> ProcKind {
+    let runs_an_agent = mine
+        .iter()
+        .filter(|a| a.is_agent())
+        .any(|a| lineage(a, mine).iter().any(|q| q.pid == p.pid));
+    if runs_an_agent {
+        return ProcKind::Agent;
+    }
+    // The harness's git watcher can outlive its shell; other helpers are
+    // known by being the agent's own children (below).
+    if is_harness_git(p) {
+        return ProcKind::Helper;
+    }
+    match origin(p, mine) {
+        Origin::AgentHelper => ProcKind::Helper,
+        Origin::Command(_) | Origin::NoAgent => ProcKind::Work,
+    }
+}
+
+/// The task's work among `mine`: every process but its agents and their
+/// helpers.
+pub fn work(mine: &[Proc]) -> Vec<&Proc> {
+    mine.iter()
+        .filter(|p| kind_of(p, mine) == ProcKind::Work)
+        .collect()
+}
+
+/// How a process came to run, as its lineage shows.
+enum Origin<'a> {
+    /// An agent ran a command in this process, its child: a shell, or the
+    /// command itself when it replaced its shell (`exec`).
+    Command(&'a Proc),
+    /// Under an agent's own helper, or the agent itself.
+    AgentHelper,
+    /// No agent is above it.
+    NoAgent,
+}
+
+fn origin<'a>(p: &'a Proc, mine: &'a [Proc]) -> Origin<'a> {
+    let chain = lineage(p, mine);
+    let Some(at) = chain.iter().position(|q| q.is_agent()) else {
+        return Origin::NoAgent;
+    };
+    match at.checked_sub(1).and_then(|i| chain.get(i)) {
+        Some(child) if !is_agent_helper(child) && !launches_mcp(child, mine, LAUNCHER_DEPTH) => {
+            Origin::Command(child)
+        }
+        Some(_) | None => Origin::AgentHelper,
+    }
+}
+
+/// The processes the watchdog may alert about, running longer than `limit`
+/// seconds: neither an agent nor its ancestor (the pane's shell), nor a
+/// shell, nor an agent's helper; and only the top one of each such tree (a
+/// hung `cargo test`, not also its test binary).
+fn long_running(mine: &[Proc], limit: u64) -> Vec<&Proc> {
+    let long: BTreeSet<u32> = work(mine)
+        .into_iter()
+        .filter(|p| p.secs > limit && !is_shell(p))
+        .map(|p| p.pid)
+        .collect();
+    mine.iter()
+        .filter(|p| long.contains(&p.pid))
+        .filter(|p| {
+            !lineage(p, mine)
+                .iter()
+                .skip(1)
+                .any(|q| long.contains(&q.pid))
+        })
+        .collect()
+}
+
+/// A process's key in `alerted_procs`: its pid and when it started, in
+/// seconds since 1970 (a reused pid is another process).
+fn proc_key(p: &Proc, now: u64) -> String {
+    format!("{}@{}", p.pid, now.saturating_sub(p.secs))
+}
+
+/// `ps` gives whole seconds, so a start read twice can differ by one.
+const START_SLACK_SECS: u64 = 2;
+
+/// Whether `key` (from [`proc_key`]) is `p`, read at `now`.
+fn same_proc(key: &str, p: &Proc, now: u64) -> bool {
+    let Some((pid, start)) = key.split_once('@') else {
+        return false;
+    };
+    let began = now.saturating_sub(p.secs);
+    pid.parse() == Ok(p.pid)
+        && start
+            .parse::<u64>()
+            .is_ok_and(|s| s.abs_diff(began) <= START_SLACK_SECS)
+}
+
+/// Words that run the program after them.
+const WRAPPERS: &[&str] = &[
+    "command", "env", "eval", "exec", "nice", "nohup", "sudo", "time",
+];
+
+/// Whether `command` runs `program`: the first word of one of its pieces
+/// (`a && b | c`), past wrappers and `VAR=value`.
+fn runs_program(command: &str, program: &str) -> bool {
+    command
+        .split(['\n', ';', '&', '|', '(', ')', '`'])
+        .filter_map(|piece| {
+            piece
+                .split_whitespace()
+                .find(|w| !w.contains('=') && !WRAPPERS.contains(w))
+        })
+        .any(|first| {
+            let first = first.trim_matches(['\'', '"']);
+            first.rsplit('/').next().unwrap_or(first) == program
+        })
+}
+
+/// The agent's command that launched `p`, from the task's run `log`: the one
+/// command that started when `p`'s launching process did and runs `p`'s
+/// program. `None` when no agent command launched it or the log does not
+/// single one out.
+fn launched_by(p: &Proc, mine: &[Proc], log: &str, now: u64) -> Option<RunStart> {
+    let launcher = match origin(p, mine) {
+        Origin::Command(launcher) => launcher,
+        Origin::AgentHelper | Origin::NoAgent => return None,
+    };
+    let began = now.saturating_sub(launcher.secs);
+    let mut at_launch = run_starts(log).into_iter().filter(|r| {
+        runs_program(&r.command, p.program())
+            && unix_from_utc(&r.at).is_some_and(|at| {
+                at <= began.saturating_add(START_SLACK_SECS)
+                    && began <= at.saturating_add(START_SLACK_SECS)
+            })
+    });
+    match (at_launch.next(), at_launch.next()) {
+        (Some(run), None) => Some(run),
+        (Some(_), Some(_)) | (None, _) => None,
+    }
+}
+
+/// One alert to send.
+#[derive(Debug)]
+struct Alert {
+    key: String,
+    /// For the sous-chef.
+    text: String,
+    /// For the task's activity feed.
+    note: String,
+}
+
+/// Whitespace runs as one space, at most `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// The alerts due for task `m`: one per long-running process not in
+/// `alerted`, among `mine` (read at `now`).
+fn alerts(
+    m: &TaskMeta,
+    alerted: &[String],
+    mine: &[Proc],
+    log: &str,
+    now: u64,
+    limit: u64,
+) -> Vec<Alert> {
+    let id = &m.id;
+    long_running(mine, limit)
+        .into_iter()
+        .filter(|p| !alerted.iter().any(|k| same_proc(k, p, now)))
+        .map(|p| {
+            let cmd = one_line(&p.command, 160);
+            let pid = p.pid;
+            let launch = launched_by(p, mine, log, now).map_or_else(String::new, |r| {
+                format!(
+                    ", launched by the agent's {}command `{}` at {}",
+                    if r.background { "background " } else { "" },
+                    one_line(&r.command, 160),
+                    r.at
+                )
+            });
+            Alert {
+                key: proc_key(p, now),
+                text: format!(
+                    "kitchn watchdog: {} ({id}) has `{cmd}` (pid {pid}) running for {}{launch}. Choose: kitchn stop {id} {pid}; or kitchn tell {id} \"<order>\"; or leave it. kitchn peek {id} shows the cook's screen.",
+                    label(m),
+                    p.running_for()
+                ),
+                note: format!(
+                    "long run for {}: `{cmd}` (pid {pid}); sous-chef alerted",
+                    p.running_for()
+                ),
+            }
+        })
+        .collect()
+}
+
+/// A confirmed sweep's hold on the house (`watchdog.lock`), so two sweeps
+/// never send the same alert: an exclusive lock the operating system holds
+/// on the open file and frees when the sweep ends, however it ends, so a
+/// live sweep keeps it however long it runs. The file stays; it names the
+/// holder's pid and start for whoever looks.
+struct SweepLock {
+    _file: std::fs::File,
+}
+
+impl SweepLock {
+    /// Takes the lock for this process; `None` when a live sweep holds it.
+    fn take(home: &Home) -> Result<Option<Self>> {
+        let path = home.root().join("watchdog.lock");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| anyhow!("opening {}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(anyhow!("locking {}: {e}", path.display()));
+            }
+        }
+        file.set_len(0)
+            .and_then(|()| writeln!(file, "{} {}", std::process::id(), unix_now()))
+            .map_err(|e| anyhow!("writing {}: {e}", path.display()))?;
+        Ok(Some(Self { _file: file }))
+    }
+}
+
+/// One watchdog sweep over the `watched` tasks against `machine`. With
+/// `confirm`, holds the house's sweep lock (skipping the sweep when another
+/// holds it), sends each alert through `tell` and records the ones sent;
+/// without, prints them and writes nothing. An incomplete `machine` skips
+/// the sweep.
+fn sweep(
+    home: &Home,
+    watched: &[&TaskMeta],
+    machine: &Machine,
+    limit: u64,
+    confirm: bool,
+    tell: &mut impl FnMut(&TaskMeta, &str) -> Result<()>,
+) -> Result<()> {
+    if !machine.complete {
+        eprintln!("kitchn watchdog: sweep skipped: lsof could not read every process");
+        return Ok(());
+    }
+    let _lock = if confirm {
+        let Some(lock) = SweepLock::take(home)? else {
+            eprintln!(
+                "kitchn watchdog: sweep skipped: another holds {}",
+                home.root().join("watchdog.lock").display()
+            );
+            return Ok(());
+        };
+        Some(lock)
+    } else {
+        None
+    };
+    for m in watched {
+        let Some(wt) = m.worktree.as_deref() else {
+            continue;
+        };
+        // As recorded now, under the lock: an earlier sweep may have saved.
+        let m = &home.load(&m.id)?;
+        let alerted: Vec<String> = m
+            .extra
+            .get("alerted_procs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let mine = owned(&machine.procs, &machine.cwds, wt);
+        let log = crate::hook::task_log(home, &m.id);
+        let due = alerts(m, &alerted, &mine, &log, machine.at, limit);
+        if !confirm {
+            for a in &due {
+                println!("would alert: {}", a.text);
+            }
+            continue;
+        }
+        // Keep the keys of processes still running, so the list stays short.
+        let mut keep: Vec<String> = alerted
+            .iter()
+            .filter(|k| mine.iter().any(|p| same_proc(k, p, machine.at)))
+            .cloned()
+            .collect();
+        for a in due {
+            // Recorded only once sent: an alert that failed stays due.
+            match tell(m, &a.text) {
+                Ok(()) => {
+                    note(home, m, ActivityKind::Guard, &a.note);
+                    keep.push(a.key);
+                }
+                Err(e) => eprintln!("kitchn watchdog: {}: alert not sent: {e}", m.id),
+            }
+        }
+        if keep != alerted {
+            // Only the alert keys, over the record as it is now.
+            home.update(&m.id, |current| {
+                current
+                    .extra
+                    .insert("alerted_procs".into(), serde_json::json!(keep));
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// `kitchn watchdog [--confirm]`: one alert to its task's sous-chef per
+/// process of the task's worktree that runs long, with the choices; nothing
+/// is stopped. Skips done, failed and released tasks and those whose state
+/// cannot be read; when the processes cannot all be read, or another sweep
+/// is under way, skips the sweep.
+pub fn run_watchdog(confirm: bool) -> Result<()> {
+    let home = Home::from_env()?;
+    let limit = u64::from(Config::load(&home)?.process_alert_minutes) * 60;
+    if limit == 0 {
+        return Ok(());
+    }
+    let rex = RexCli::from_env();
+    let (open, _) = home.open_tasks()?;
+    let tasks = watched(&open, |m| match observe(&home, m, &rex) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("kitchn watchdog: {}: state unknown, skipped: {e}", m.id);
+            None
+        }
+    });
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let machine = match read_machine() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("kitchn watchdog: sweep skipped: {e}");
+            return Ok(());
+        }
+    };
+    sweep(&home, &tasks, &machine, limit, confirm, &mut |m, text| {
+        crate::sous::tell(&m.root, text)
+    })
+}
+
+/// `kitchn stop TASK PID`: stops one process `TASK` launched, never another.
+pub fn run_stop(task: &str, pid: u32) -> Result<()> {
+    let home = Home::from_env()?;
+    let meta = home.load(&TaskId::new(task)?)?;
+    let Some(p) = of_task(&meta)?.into_iter().find(|p| p.pid == pid) else {
+        bail!("pid {pid} is not running for {task}: kitchn procs {task} lists what is");
+    };
+    if p.is_agent() {
+        bail!(
+            "pid {pid} is the agent ({}); close its tab instead",
+            p.program()
+        );
+    }
+    run("kill", &["-TERM", &pid.to_string()], None)?;
+    note(
+        &home,
+        &meta,
+        ActivityKind::Guard,
+        &format!(
+            "stopped {} (pid {pid}) after {}",
+            p.program(),
+            p.running_for()
+        ),
+    );
+    if let Ok(mut log) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.root().join("stops.log"))
+    {
+        let _ = writeln!(
+            log,
+            "{}\t{task}\t{pid}\t{}\t{}",
+            now_utc(),
+            p.running_for(),
+            p.command
+        );
+    }
+    println!("stopped {} (pid {pid}) of {task}", p.program());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PS: &str = "  100     1 17:49:39   0.0  20480 Ss   /bin/zsh
+  200   100 17:49:30   1.2 102400 S+   claude --resume
+  300   200    45:00 339.3 512000 R+   /w/i103/target/debug/deps/fstp_api_testkit-e16 --quiet
+  301   300    44:59  10.0   1024 S    /usr/bin/some-child
+  302   300    44:00   0.0      0 Z+   <defunct>
+  400     1    01:00   0.0   1024 S    /elsewhere/prog";
+
+    fn cwds() -> BTreeMap<u32, PathBuf> {
+        parse_cwds("p100\nn/w/i103\np200\nn/w/i103/sub\np300\nn/tmp\np301\nn/tmp\np400\nn/w/i89\n")
+    }
+
+    #[test]
+    fn a_worktree_owns_what_started_in_it_and_their_children() {
+        let procs = parse_ps(PS);
+        let mine: Vec<u32> = owned(&procs, &cwds(), Path::new("/w/i103"))
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(mine, [100, 200, 300, 301]);
+        assert!(owned(&procs, &cwds(), Path::new("/w/none")).is_empty());
+    }
+
+    #[test]
+    fn agents_are_told_apart() {
+        let procs = parse_ps(PS);
+        let agents: Vec<bool> = procs.iter().map(Proc::is_agent).collect();
+        assert_eq!(agents, [false, true, false, false, false]);
+        let test = procs.get(2).cloned().unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            (test.running_for(), test.mem_mib, test.program()),
+            ("45m".to_owned(), 500, "fstp_api_testkit-e16")
+        );
+    }
+
+    #[test]
+    fn a_cook_owns_its_worktree_ahead_of_its_inspections() {
+        let task = |id: &str, role: &str, wt: &str| -> TaskMeta {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "role": role, "repo": "o/r", "root": "/r", "agent": "codex", "worktree": wt,
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let open = [
+            task("i9-inspect-1", "inspector", "/w/i9"),
+            task("i9", "cook", "/w/i9"),
+            task("i8", "cook", "/w/i8"),
+        ];
+        let ids: Vec<&str> = owners(&open).iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["i8", "i9"]);
+        assert!(owners(&[]).is_empty());
+    }
+
+    const NOW: u64 = 1_766_066_709;
+    const LIMIT: u64 = 20 * 60;
+    const WT: &str = "/w/t1";
+
+    fn proc(pid: u32, parent: u32, secs: u64, command: &str) -> Proc {
+        Proc {
+            pid,
+            ppid: parent,
+            secs,
+            cpu: 0.0,
+            mem_mib: 1,
+            command: command.into(),
+        }
+    }
+
+    fn start(secs_ago: u64, command: &str) -> String {
+        serde_json::json!({
+            "event": "start", "id": format!("t{secs_ago}"),
+            "at": crate::util::utc_from_unix(NOW - secs_ago), "command": command,
+        })
+        .to_string()
+    }
+
+    /// The pane's shell, the agent and its tool server, started two hours
+    /// ago in the worktree, plus `more`.
+    fn machine(more: &[Proc]) -> Machine {
+        let mut procs = vec![
+            proc(100, 1, 7_200, "-zsh"),
+            proc(200, 100, 7_100, "claude --resume"),
+            proc(250, 200, 7_100, "node /opt/tools/mcp-server.js"),
+        ];
+        procs.extend_from_slice(more);
+        Machine {
+            procs,
+            cwds: parse_cwds(&format!("p100\nn{WT}\np999\nn/elsewhere\n")),
+            at: NOW,
+            complete: true,
+        }
+    }
+
+    /// A hung `cargo test`: the agent's shell, cargo, and the test binary
+    /// cargo started later.
+    fn hung_test() -> Vec<Proc> {
+        vec![
+            proc(
+                300,
+                200,
+                2_401,
+                "/bin/zsh -c -l source snap.sh && eval 'cargo test'",
+            ),
+            proc(301, 300, 2_400, "cargo test"),
+            proc(
+                302,
+                301,
+                1_300,
+                "/w/t1/target/debug/deps/kitchn-0a1b --quiet",
+            ),
+        ]
+    }
+
+    fn setup(log: &[String]) -> (tempfile::TempDir, Home, TaskMeta) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let m: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "t1", "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude",
+            "worktree": WT, "issue": 7,
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(home.task_dir(&m.id).join("runs.jsonl"), log.join("\n"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        (tmp, home, m)
+    }
+
+    /// Sweeps once over the task's current record; the alerts sent.
+    fn sweep_once(home: &Home, id: &str, machine: &Machine, confirm: bool) -> Vec<String> {
+        let m = home
+            .load(&TaskId::new(id).unwrap_or_else(|e| unreachable!("{e}")))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut sent = Vec::new();
+        sweep(home, &[&m], machine, LIMIT, confirm, &mut |_, t| {
+            sent.push(t.to_owned());
+            Ok(())
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        sent
+    }
+
+    /// Every file under `dir`, with its bytes.
+    fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                out.extend(files(&path));
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                out.insert(path, bytes);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_hung_child_is_alerted_once() {
+        let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
+        let m = machine(&hung_test());
+        let sent = sweep_once(&home, "t1", &m, true);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let text = sent.first().map_or("", String::as_str);
+        assert!(
+            text.contains("has `cargo test` (pid 301) running for 40m"),
+            "{text}"
+        );
+        assert!(
+            text.contains("launched by the agent's command `cargo test`"),
+            "{text}"
+        );
+        assert!(text.contains("kitchn stop t1 301"), "{text}");
+        // Read a second later, it is the same process: no second alert.
+        let later = Machine {
+            at: NOW + 1,
+            procs: m
+                .procs
+                .iter()
+                .map(|p| Proc {
+                    secs: p.secs + 1,
+                    ..p.clone()
+                })
+                .collect(),
+            cwds: m.cwds.clone(),
+            complete: true,
+        };
+        assert!(sweep_once(&home, "t1", &later, true).is_empty());
+    }
+
+    #[test]
+    fn the_watchdogs_alert_save_keeps_a_protection_made_meanwhile() {
+        let (_t, home, m) = setup(&[start(2_401, "cargo test")]);
+        let mut sent = 0;
+        sweep(
+            &home,
+            &[&m],
+            &machine(&hung_test()),
+            LIMIT,
+            true,
+            &mut |t, _| {
+                // Protected while the alert went out.
+                home.update(&t.id, |r| {
+                    r.extra
+                        .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+                })?;
+                sent += 1;
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home.load(&m.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(sent, 1);
+        assert!(back.extra_str("protected_at").is_some());
+        assert!(
+            back.extra
+                .get("alerted_procs")
+                .is_some_and(|v| v.as_array().is_some_and(|a| a.len() == 1))
+        );
+    }
+
+    #[test]
+    fn an_old_command_with_no_live_process_is_never_alerted() {
+        // The symptom: a sed and a heredoc whose end hooks never fired.
+        let (_t, home, _) = setup(&[
+            start(3_600, "sed -n 1p f"),
+            start(3_500, "cat > f <<'EOF'\nx\nEOF"),
+        ]);
+        assert!(sweep_once(&home, "t1", &machine(&[]), true).is_empty());
+        // The agent, its pane shell and its tool server run long, but are not
+        // commands.
+        assert!(long_running(&machine(&[]).procs, LIMIT).is_empty());
+    }
+
+    #[test]
+    fn a_later_unrelated_process_is_not_attributed_to_an_old_command() {
+        let (_t, home, _) = setup(&[start(3_600, "cargo build")]);
+        let m = machine(&[
+            proc(300, 200, 1_500, "/bin/zsh -c ./serve"),
+            proc(301, 300, 1_500, "serve --port 8740"),
+        ]);
+        let sent = sweep_once(&home, "t1", &m, true);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let text = sent.first().map_or("", String::as_str);
+        assert!(text.contains("`serve --port 8740` (pid 301)"), "{text}");
+        assert!(!text.contains("launched by"), "{text}");
+    }
+
+    #[test]
+    fn an_argument_path_naming_cargo_does_not_matter() {
+        // A cargo build started at the same time does not name it.
+        let (_t, home, _) = setup(&[start(1_500, "cargo build")]);
+        let run = machine(&[
+            proc(300, 200, 1_500, "/bin/zsh -c node /opt/cargo/server.js"),
+            proc(301, 300, 1_500, "node /opt/cargo/server.js"),
+        ]);
+        let sent = sweep_once(&home, "t1", &run, true);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let text = sent.first().map_or("", String::as_str);
+        assert!(
+            text.contains("has `node /opt/cargo/server.js` (pid 301)"),
+            "{text}"
+        );
+        assert!(!text.contains("launched by"), "{text}");
+    }
+
+    #[test]
+    fn only_one_matching_command_names_the_launcher() {
+        // An ls started alongside does not run cargo: cargo test is named.
+        let (_t, home, _) = setup(&[start(2_401, "cargo test"), start(2_400, "ls")]);
+        let sent = sweep_once(&home, "t1", &machine(&hung_test()), true);
+        assert!(
+            sent.first()
+                .is_some_and(|t| t.contains("launched by the agent's command `cargo test`")),
+            "{sent:?}"
+        );
+        // Two cargo commands started together: neither is named.
+        let (_t, home, _) = setup(&[start(2_401, "cargo test"), start(2_400, "cargo build")]);
+        let sent = sweep_once(&home, "t1", &machine(&hung_test()), true);
+        assert!(
+            sent.first().is_some_and(|t| !t.contains("launched by")),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_runs_the_programs_of_its_pieces() {
+        assert!(runs_program(
+            "cd x && FOO=1 time cargo test | tee out",
+            "cargo"
+        ));
+        assert!(runs_program(
+            "cd x && FOO=1 time cargo test | tee out",
+            "tee"
+        ));
+        assert!(runs_program("eval 'cargo test'", "cargo"));
+        assert!(runs_program("/usr/bin/sed -n 1p f", "sed"));
+        assert!(!runs_program("node /opt/cargo/server.js", "cargo"));
+        assert!(!runs_program("", "cargo"));
+    }
+
+    #[test]
+    fn a_preview_leaves_the_task_files_byte_identical() {
+        let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
+        let before = files(home.root());
+        assert!(sweep_once(&home, "t1", &machine(&hung_test()), false).is_empty());
+        assert_eq!(files(home.root()), before);
+        // The preview recorded nothing: the confirmed sweep still alerts.
+        assert_eq!(
+            sweep_once(&home, "t1", &machine(&hung_test()), true).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_failed_process_read_is_no_inventory() {
+        let lsof = format!("p100\nn{WT}\n");
+        let ps = "  100     1 02:00:00   0.0  1024 Ss -zsh";
+        assert!(inventory(ps, lsof.as_bytes(), true, NOW).is_some_and(|m| m.complete));
+        assert!(inventory(ps, lsof.as_bytes(), false, NOW).is_some_and(|m| !m.complete));
+        assert!(inventory(ps, b"", true, NOW).is_none());
+        assert!(inventory("", lsof.as_bytes(), true, NOW).is_none());
+    }
+
+    #[test]
+    fn an_incomplete_lsof_read_changes_nothing() {
+        let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
+        let before = files(home.root());
+        let partial = Machine {
+            complete: false,
+            ..machine(&hung_test())
+        };
+        assert!(sweep_once(&home, "t1", &partial, true).is_empty());
+        assert_eq!(files(home.root()), before);
+    }
+
+    #[test]
+    fn an_exited_unreaped_child_is_not_running() {
+        let ps = "  300   200    45:00   0.0      0 Z+   <defunct>\n  301   200    45:00   0.0   1024 S+   cargo test";
+        let pids: Vec<u32> = parse_ps(ps).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [301]);
+    }
+
+    #[test]
+    fn a_command_that_replaced_its_shell_is_watched() {
+        // zsh -c 'exec cargo test': cargo is the agent's direct child.
+        // The hook logs the agent's command; zsh runs it as `zsh -c '…'`.
+        let (_t, home, _) = setup(&[start(2_401, "exec cargo test")]);
+        let m = machine(&[
+            proc(300, 200, 2_401, "cargo test"),
+            proc(
+                301,
+                300,
+                1_300,
+                "/w/t1/target/debug/deps/kitchn-0a1b --quiet",
+            ),
+        ]);
+        let sent = sweep_once(&home, "t1", &m, true);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let text = sent.first().map_or("", String::as_str);
+        assert!(text.contains("has `cargo test` (pid 300)"), "{text}");
+        assert!(
+            text.contains("launched by the agent's command `exec cargo test`"),
+            "{text}"
+        );
+        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    /// The harness's git watcher and the shell that runs it, as `ps` shows
+    /// them.
+    const HARNESS_GIT: &str = "/Applications/Xcode.app/Contents/Developer/usr/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f -c submodule.recurse=false -c gc.auto=0";
+    const HARNESS_SH: &str = "/bin/sh -c exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /usr/bin/git -c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref; }; f -c gc.auto=0";
+
+    #[test]
+    fn the_harness_git_watcher_is_an_agent_helper_wherever_it_runs() {
+        let (_t, home, _) = setup(&[]);
+        // Under the agent, and left over without one: never task work.
+        let m = machine(&[
+            proc(259, 200, 7_000, HARNESS_SH),
+            proc(260, 259, 7_000, HARNESS_GIT),
+            proc(262, 259, 7_000, HARNESS_SH),
+            proc(261, 1, 7_000, HARNESS_GIT),
+        ]);
+        let mut cwds = m.cwds.clone();
+        cwds.insert(261, PathBuf::from(WT));
+        let mine = owned(&m.procs, &cwds, Path::new(WT));
+        let kinds: Vec<(u32, ProcKind)> = mine.iter().map(|p| (p.pid, kind_of(p, &mine))).collect();
+        assert_eq!(
+            kinds,
+            [
+                (100, ProcKind::Agent),
+                (200, ProcKind::Agent),
+                (250, ProcKind::Helper),
+                (259, ProcKind::Helper),
+                (260, ProcKind::Helper),
+                (262, ProcKind::Helper),
+                (261, ProcKind::Helper),
+            ]
+        );
+        assert!(work(&mine).is_empty());
+        let m = Machine { cwds, ..m };
+        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    #[test]
+    fn a_command_that_only_mentions_mcp_is_work() {
+        let m = machine(&[
+            proc(300, 200, 9_000, "python train.py /data/mcp"),
+            proc(301, 200, 9_000, "/w/t1/post.py --to mcp"),
+            // A tool server left without its agent is not the agent's.
+            proc(302, 1, 9_000, "node /opt/tools/mcp-server.js"),
+            // Its own: by the package the launcher runs.
+            proc(303, 200, 9_000, "npx -y @modelcontextprotocol/server-git"),
+        ]);
+        let mut cwds = m.cwds.clone();
+        cwds.insert(302, PathBuf::from(WT));
+        let mine = owned(&m.procs, &cwds, Path::new(WT));
+        let pids: Vec<u32> = work(&mine).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [300, 301, 302]);
+        assert!(names_mcp("github-mcp-server") && names_mcp("mcp"));
+        assert!(!names_mcp("train.py") && !names_mcp("mcpx"));
+    }
+
+    #[test]
+    fn a_user_script_named_like_a_tool_server_from_a_shell_is_work() {
+        let m = machine(&[
+            proc(300, 200, 9_000, "/bin/zsh -c python3 mcp-sync.py"),
+            proc(301, 300, 9_000, "python3 mcp-sync.py"),
+            proc(302, 200, 9_000, "/bin/bash -c ./mcp-sync.py --all"),
+            proc(303, 302, 9_000, "/w/t1/mcp-sync.py --all"),
+        ]);
+        let mine = owned(&m.procs, &m.cwds, Path::new(WT));
+        let kinds: Vec<(u32, ProcKind)> = mine.iter().map(|p| (p.pid, kind_of(p, &mine))).collect();
+        assert_eq!(
+            kinds,
+            [
+                (100, ProcKind::Agent),
+                (200, ProcKind::Agent),
+                (250, ProcKind::Helper),
+                (300, ProcKind::Work),
+                (301, ProcKind::Work),
+                (302, ProcKind::Work),
+                (303, ProcKind::Work),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_server_behind_a_generic_launcher_is_a_helper() {
+        let m = machine(&[
+            // claude → node launcher.js → mcp-server, and what it runs.
+            proc(300, 200, 9_000, "node /opt/tools/launcher.js"),
+            proc(301, 300, 9_000, "/opt/tools/bin/mcp-server --stdio"),
+            proc(302, 301, 9_000, "git status"),
+            // Through two launchers.
+            proc(310, 200, 9_000, "uvx --from tools run"),
+            proc(311, 310, 9_000, "python3 -m serve"),
+            proc(312, 311, 9_000, "python3 /opt/tools/mcp_fetch.py"),
+            // A launcher whose child names no tool server: work.
+            proc(320, 200, 9_000, "node build.js"),
+            proc(321, 320, 9_000, "esbuild --watch"),
+            // A shell between agent and script: work.
+            proc(330, 200, 9_000, "/bin/zsh -c node run.js"),
+            proc(331, 330, 9_000, "node run.js"),
+            proc(332, 331, 9_000, "mcp-server --stdio"),
+        ]);
+        let mine = owned(&m.procs, &m.cwds, Path::new(WT));
+        let kinds: Vec<(u32, ProcKind)> = mine
+            .iter()
+            .filter(|p| p.pid >= 300)
+            .map(|p| (p.pid, kind_of(p, &mine)))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (300, ProcKind::Helper),
+                (301, ProcKind::Helper),
+                (302, ProcKind::Helper),
+                (310, ProcKind::Helper),
+                (311, ProcKind::Helper),
+                (312, ProcKind::Helper),
+                (320, ProcKind::Work),
+                (321, ProcKind::Work),
+                (330, ProcKind::Work),
+                (331, ProcKind::Work),
+                (332, ProcKind::Work),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_git_the_agent_runs_and_a_long_background_child_are_work() {
+        let fetch = proc(300, 200, 9_000, "git fetch origin");
+        let alias = proc(
+            301,
+            200,
+            9_000,
+            "git -c core.alternateRefsCommand=true fetch",
+        );
+        let script = proc(302, 200, 25_200, "/bin/bash ./long-backfill.sh");
+        let m = machine(&[fetch, alias, script]);
+        let mine = owned(&m.procs, &m.cwds, Path::new(WT));
+        let pids: Vec<u32> = work(&mine).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [300, 301, 302]);
+        let named = proc(
+            1,
+            0,
+            1,
+            "/usr/bin/gitx -c protocol.ext.allow=never -c core.alternateRefsCommand=x",
+        );
+        assert!(!is_harness_git(&named), "it runs git");
+    }
+
+    #[test]
+    fn an_agents_tool_server_and_tools_are_not_watched() {
+        let (_t, home, _) = setup(&[]);
+        let m = machine(&[
+            proc(
+                260,
+                200,
+                7_000,
+                "npm exec @modelcontextprotocol/server-github",
+            ),
+            proc(261, 260, 7_000, "node /n/server-github/dist/index.js"),
+            proc(270, 200, 7_000, "caffeinate -i -w 200"),
+        ]);
+        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    #[test]
+    fn a_failed_alert_stays_due_until_one_is_sent() {
+        let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
+        let m = machine(&hung_test());
+        let task = home
+            .load(&TaskId::new("t1").unwrap_or_else(|e| unreachable!("{e}")))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // The sweep's lock file names its holder; records are the rest.
+        let records = |home: &Home| {
+            let mut all = files(home.root());
+            all.remove(&home.root().join("watchdog.lock"));
+            all
+        };
+        let before = records(&home);
+        let mut tries = 0;
+        sweep(&home, &[&task], &m, LIMIT, true, &mut |_, _| {
+            tries += 1;
+            Err(anyhow!("rex is down"))
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(tries, 1);
+        assert_eq!(records(&home), before, "nothing recorded");
+        assert_eq!(sweep_once(&home, "t1", &m, true).len(), 1);
+        assert!(sweep_once(&home, "t1", &m, true).is_empty());
+    }
+
+    #[test]
+    fn a_live_sweep_keeps_its_lock_however_old_its_record() {
+        let (_t, home, _) = setup(&[]);
+        let path = home.root().join("watchdog.lock");
+        let held = SweepLock::take(&home)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!("the lock is free"));
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|c| c.split_whitespace().next().map(str::to_owned)),
+            Some(std::process::id().to_string())
+        );
+        // Its record says it started long ago: a live holder keeps it anyway.
+        std::fs::write(&path, "4242 0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(SweepLock::take(&home).ok().flatten().is_none());
+        // Its sweep ends: the operating system frees it for the next.
+        drop(held);
+        assert!(SweepLock::take(&home).ok().flatten().is_some());
+    }
+
+    #[test]
+    fn a_lock_file_left_by_a_sweep_that_died_is_taken() {
+        let (_t, home, _) = setup(&[]);
+        let path = home.root().join("watchdog.lock");
+        std::fs::write(&path, "garbage").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(SweepLock::take(&home).ok().flatten().is_some());
+        assert!(
+            std::fs::read_to_string(&path)
+                .is_ok_and(|c| c.starts_with(&std::process::id().to_string()))
+        );
+    }
+
+    #[test]
+    fn a_held_lock_skips_the_confirmed_sweep() {
+        let (_t, home, _) = setup(&[start(2_401, "cargo test")]);
+        let held = SweepLock::take(&home).ok().flatten();
+        assert!(held.is_some());
+        assert!(sweep_once(&home, "t1", &machine(&hung_test()), true).is_empty());
+        drop(held);
+        assert_eq!(
+            sweep_once(&home, "t1", &machine(&hung_test()), true).len(),
+            1
+        );
+        assert!(
+            SweepLock::take(&home).ok().flatten().is_some(),
+            "the sweep frees its lock"
+        );
+    }
+
+    #[test]
+    fn done_failed_unknown_and_released_tasks_are_not_watched() {
+        let task = |id: &str, released: bool| -> TaskMeta {
+            let mut v = serde_json::json!({
+                "id": id, "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude",
+                "worktree": format!("/w/{id}"),
+            });
+            if released {
+                v["released_at"] = serde_json::json!("2026-12-18T00:00:00Z");
+            }
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let open = [
+            task("done", false),
+            task("failed", false),
+            task("unknown", false),
+            task("blocked", false),
+            task("working", false),
+            task("released", true),
+        ];
+        let state = |m: &TaskMeta| match m.id.as_str() {
+            "done" => Some(TaskState::Done),
+            "failed" => Some(TaskState::Failed),
+            "blocked" => Some(TaskState::Blocked("permission".into())),
+            "unknown" => None,
+            _ => Some(TaskState::Working),
+        };
+        let ids: Vec<&str> = watched(&open, state)
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["blocked", "working"]);
+        assert!(watched(&[], state).is_empty());
+    }
+
+    #[test]
+    fn an_inspection_is_watched_once_its_cook_is_done() {
+        let task = |id: &str, role: &str| -> TaskMeta {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "role": role, "repo": "o/r", "root": "/r", "agent": "codex", "worktree": "/w/i9",
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let open = [task("i9-inspect-1", "inspector"), task("i9", "cook")];
+        let state = |m: &TaskMeta| {
+            Some(if m.id.as_str() == "i9" {
+                TaskState::Done
+            } else {
+                TaskState::Working
+            })
+        };
+        let ids: Vec<&str> = watched(&open, state)
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["i9-inspect-1"]);
+    }
+
+    #[test]
+    fn a_reused_pid_is_another_process() {
+        let p = proc(301, 300, 100, "cargo test");
+        assert!(same_proc(&proc_key(&p, NOW), &p, NOW + 1));
+        assert!(!same_proc(&proc_key(&p, NOW - 600), &p, NOW));
+        assert!(!same_proc("301", &p, NOW));
+        assert!(!same_proc("x@1", &p, NOW));
+    }
+
+    #[test]
+    fn odd_lines_and_times_are_skipped() {
+        assert!(parse_ps("garbage\n  1 x 00:01 0 0 a").is_empty());
+        assert_eq!(etime_secs("01-02:04:53"), Some(26 * 3600 + 4 * 60 + 53));
+        assert_eq!(etime_secs("bad"), None);
+        assert!(parse_cwds("").is_empty());
+    }
+}

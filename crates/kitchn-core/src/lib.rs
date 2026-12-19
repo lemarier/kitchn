@@ -1,0 +1,55 @@
+//! The library behind the `kitchn` CLI: task records in kitchn's home folder,
+//! the state rules that say what a worker is doing, and the Rex client those
+//! rules read.
+//!
+//! Records written by kitchn's earlier shell version still read.
+
+mod activity;
+mod assets;
+mod brief;
+mod config;
+mod error;
+mod home;
+mod memory;
+mod question;
+mod rex;
+mod state;
+mod task;
+mod time;
+
+pub use activity::{
+    Activity, Kind as ActivityKind, recent as recent_activity,
+    recent_matching as recent_activity_matching, record as record_activity,
+};
+pub use assets::{Card, Reader, install_standards, role_card, standards_for};
+pub use brief::{
+    Briefs, ContextBrief, CookBrief, ExpediteBrief, Finding, FixBrief, InspectBrief,
+    IssueDraftBrief, Notes, PlanBrief, ResearchBrief, SousBrief, StackInfo, demote_headings,
+    without_memory,
+};
+pub use config::{
+    AGENT_DEFAULT, Config, Post, ProjectConfig, Station, Stations, valid_login, valid_model,
+};
+pub use error::{Error, Result};
+pub use home::{Home, HouseLock};
+pub use memory::{
+    AcceptedContext, Busy as ContextBusy, ContextDraft, ContextRun, DiffLine,
+    DraftKey as ContextDraftKey, Fact, FileState as MemoryFileState, MAX_FACT_CHARS, Memory,
+    MemoryFile, Proposal, ProposalId, RunStart as ContextRunStart, RunState as ContextRunState,
+    entry_line, line_diff,
+};
+pub use question::{
+    AskAction, Asking, Pick, Question, answer, answer_open as answer_open_questions, ask,
+    claim as claim_answer, delivered as answer_delivered, not_answered, open_questions, questions,
+    record as record_question,
+};
+pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
+pub use state::{
+    COOK_REPORT, Cause, Mark, ORDER_AT, Observation, PLAN_DIR, RESUME_GRACE_SECS, RESUMED_AT,
+    Staged, TaskState, collect, modified_secs, new_work_at, observe, observe_why, output_path,
+    stage, state_of, state_why,
+};
+pub use task::{Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, TaskId, TaskMeta};
+pub use time::{
+    now_utc, now_utc_millis, now_utc_precise, unix_from_utc, unix_nanos_from_utc, utc_from_unix,
+};

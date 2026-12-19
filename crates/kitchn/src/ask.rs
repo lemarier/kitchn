@@ -1,0 +1,1007 @@
+//! `kitchn ask` and `kitchn answer`: workers' questions go through the
+//! repository's sous-chef, so the owner manages one tab per project (and the
+//! board's Questions tab) instead of every worker's terminal.
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
+
+use crate::util::now_utc;
+
+/// The owner's name, from the settings.
+fn owner(home: &Home) -> String {
+    kitchn_core::Config::load(home).map_or_else(|_| "the owner".into(), |c| c.owner)
+}
+
+/// One line: Rex types text as keys, and a newline would send it early.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// An order without a signature the sender added itself ("Message from the
+/// sous-chef, …"): `tell` signs it once.
+fn unsigned(text: &str) -> &str {
+    ["Order from the sous-chef", "Message from the sous-chef"]
+        .iter()
+        .find_map(|sig| text.strip_prefix(sig))
+        .map_or(text, |rest| rest.trim_start_matches([':', ',', '.', ' ']))
+}
+
+/// A short label for a task: `cook #100`, else its id.
+pub fn label(meta: &TaskMeta) -> String {
+    meta.issue
+        .map_or_else(|| meta.id.to_string(), |n| format!("{} #{n}", meta.role))
+}
+
+/// Types a line into the repository's sous-chef (reopening it if closed).
+fn tell_sous(meta: &TaskMeta, text: &str) -> Result<()> {
+    crate::sous::tell(&meta.root, text).context("the sous-chef did not get it")
+}
+
+/// `kitchn ask`: records the question, marks the task as waiting, and hands
+/// the question to the sous-chef. The task is `--task`, else `KR_TASK`.
+/// The offered answers, each on one line, checked: at most nine, each short,
+/// and a recommendation that names one of them.
+fn checked_options(options: &[String], recommend: Option<u32>) -> Result<Vec<String>> {
+    let options: Vec<String> = options.iter().map(|o| one_line(o)).collect();
+    if options.iter().any(String::is_empty) {
+        bail!("an --option is empty");
+    }
+    if options.len() > 9 {
+        bail!("at most 9 options (one key each); got {}", options.len());
+    }
+    if let Some(long) = options.iter().find(|o| o.chars().count() > 120) {
+        bail!("an option is longer than 120 characters; keep the detail in the question: {long}");
+    }
+    if let Some(n) = recommend {
+        let count = u32::try_from(options.len()).unwrap_or(u32::MAX);
+        if n == 0 || n > count {
+            bail!("--recommend {n} names no option (there are {count})");
+        }
+    }
+    Ok(options)
+}
+
+/// "1) push it (recommended) · 2) not yet", for the sous-chef's message.
+fn options_line(options: &[String], recommend: Option<u32>) -> String {
+    options
+        .iter()
+        .zip(1..)
+        .map(|(o, n)| {
+            if recommend == Some(n) {
+                format!("{n}) {o} (recommended)")
+            } else {
+                format!("{n}) {o}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// What a question offers beside its text.
+#[derive(Debug, Default)]
+pub struct Offer {
+    /// The answers offered.
+    pub options: Vec<String>,
+    /// Which one is recommended, from 1.
+    pub recommend: Option<u32>,
+    /// What a yes would do.
+    pub action: Option<kitchn_core::AskAction>,
+    /// The task it is about, when not the asker.
+    pub about: Option<String>,
+}
+
+pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
+    let (options, recommend) = (&offer.options, offer.recommend);
+    let home = Home::from_env()?;
+    let raw = task
+        .map(str::to_owned)
+        .or_else(|| std::env::var("KR_TASK").ok().filter(|v| !v.is_empty()))
+        .context("no task: run it from a worker's tab (KR_TASK) or pass --task")?;
+    let text = one_line(text);
+    if text.is_empty() {
+        bail!("the question is empty");
+    }
+    let options = checked_options(options, recommend)?;
+    if let Some(about) = &offer.about {
+        home.load(&TaskId::new(about)?)
+            .with_context(|| format!("--about {about}: no such task"))?;
+    }
+    let asking = kitchn_core::Asking {
+        text: &text,
+        options: &options,
+        recommended: recommend,
+        action: offer.action,
+        about: offer.about.as_deref(),
+    };
+    if crate::sous::of_task(&home, &raw).is_some() {
+        // The sous-chef asks the owner: on the board, not in its terminal.
+        let q = kitchn_core::record_question(&home, &TaskId::new(&raw)?, asking, &now_utc())?;
+        let to = format!("{} as Q{}, on the board's Questions tab", owner(&home), q.n);
+        print!("{}", asked(&crate::human::Look::stdout(), &to));
+        return Ok(());
+    }
+    let mut meta = home.load(&TaskId::new(&raw)?)?;
+    let q = ask(&home, &mut meta, asking, &now_utc())?;
+    crate::activity::note(
+        &home,
+        &meta,
+        kitchn_core::ActivityKind::Question,
+        &format!("asked Q{}: {}", q.n, q.text),
+    );
+    tell_sous(
+        &meta,
+        &format!(
+            "kitchn question from {} ({}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {} \"<answer>\"",
+            label(&meta),
+            meta.id,
+            q.n,
+            q.text,
+            if options.is_empty() {
+                String::new()
+            } else {
+                format!(" | options: {}", options_line(&options, recommend))
+            },
+            owner(&home),
+            meta.id
+        ),
+    )?;
+    let to = format!("the sous-chef as Q{}", q.n);
+    print!("{}", asked(&crate::human::Look::stdout(), &to));
+    Ok(())
+}
+
+/// What `kitchn ask` prints: who was asked, then on a line of its own what
+/// the asking agent must do.
+fn asked(look: &crate::human::Look, to: &str) -> String {
+    format!(
+        "{}\n  stop here: the answer arrives in this terminal\n",
+        look.summary(crate::human::Glyph::Asks, &format!("asked {to}"))
+    )
+}
+
+/// What `kitchn answer` prints once delivered, with what became of the
+/// sous-chef's copy. Its first line starts with "answered " in a pipe: the
+/// board reads it so.
+fn answer_said(
+    look: &crate::human::Look,
+    whom: &str,
+    qs: &str,
+    text: &str,
+    told: Option<crate::sous::Delivery>,
+) -> String {
+    use crate::sous::Delivery;
+    let told = match told {
+        Some(Delivery::Told) => "\n  its sous-chef was told",
+        Some(Delivery::Queued) => "\n  its sous-chef is told once it can take it",
+        Some(Delivery::Off) => {
+            "\n  recorded; the sous-chef is off, so it was not told (kitchn souschef on)"
+        }
+        None => "",
+    };
+    format!(
+        "{}{told}\n",
+        look.summary(
+            crate::human::Glyph::Done,
+            &format!("answered {qs} of {whom}: {text}")
+        )
+    )
+}
+
+/// `kitchn tell TASK TEXT`: an order typed into a worker's tab as "Order
+/// from the sous-chef: …", and recorded in its feed.
+pub fn run_tell(task: &str, text: &str) -> Result<()> {
+    tell_in(&Home::from_env()?, &RexCli::from_env(), task, text)
+}
+
+/// [`run_tell`] in `home`. Under the house lock, so a dishwash pass never
+/// closes a pane between this order and its own last look at the worker; an
+/// earlier `kitchn done` no longer stands once the worker has new work.
+fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
+    let text = unsigned(&one_line(text)).to_owned();
+    if text.is_empty() {
+        bail!("an empty order says nothing");
+    }
+    let lock = home.lock()?;
+    let meta = home.load(&TaskId::new(task)?)?;
+    let block = meta
+        .block
+        .clone()
+        .with_context(|| format!("{task} has no tab"))?;
+    if !rex.pane_exists(&block)? {
+        bail!("{task}'s tab is closed: kitchn reopen {task}, then tell it again");
+    }
+    rex.send_line(&block, &format!("Order from the sous-chef: {text}"))?;
+    // Stamped, so tidy leaves the pane to the order and the state reads
+    // working while it lands.
+    let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
+        m.done = None;
+        m.extra.insert(
+            kitchn_core::ORDER_AT.into(),
+            kitchn_core::now_utc_precise().into(),
+        );
+    })?;
+    crate::activity::note(
+        home,
+        &meta,
+        kitchn_core::ActivityKind::Event,
+        &format!("order: {text}"),
+    );
+    println!("told {task}");
+    Ok(())
+}
+
+/// Who answers a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerBy {
+    /// The sous-chef, within its authority.
+    SousChef,
+    /// The owner, on the board or from a terminal.
+    Owner,
+    /// The owner, in the sous-chef's tab; the sous-chef records it.
+    OwnerInChat,
+}
+
+impl AnswerBy {
+    /// From `--by` and `--relayed`.
+    ///
+    /// # Errors
+    /// When `--relayed` comes with anyone but the owner.
+    pub fn from_cli(by: &str, relayed: bool) -> Result<Self> {
+        match (by, relayed) {
+            ("owner", false) => Ok(Self::Owner),
+            ("owner", true) => Ok(Self::OwnerInChat),
+            ("sous-chef", false) => Ok(Self::SousChef),
+            (other, true) => {
+                bail!("--relayed records the owner's words, not {other}'s: use --by owner")
+            }
+            (other, false) => bail!("--by is sous-chef or owner, not {other}"),
+        }
+    }
+
+    /// What the question record keeps as its answerer.
+    const fn recorded(self) -> &'static str {
+        match self {
+            Self::SousChef => "sous-chef",
+            Self::Owner | Self::OwnerInChat => "owner",
+        }
+    }
+}
+
+/// Whether to type the answer into the tab of the sous-chef that asked: not
+/// when the sous-chef itself is answering (it knows), nor when it relays
+/// the owner's words from its own tab.
+fn echo_to_sous(asker: &str, by: AnswerBy, caller: Option<&str>) -> bool {
+    match by {
+        AnswerBy::Owner => true,
+        AnswerBy::OwnerInChat => false,
+        AnswerBy::SousChef => caller != Some(asker),
+    }
+}
+
+/// Refuses an owner-only answer unless the owner gives it: the caller is
+/// read from `KR_TASK` ([`crate::memory::Caller::of`]), not from `--by`, so
+/// a worker cannot answer as the owner. The owner answers from a terminal
+/// or the board; the project's own sous-chef may relay the owner's words
+/// from its tab (`--relayed`), as it does for every owner answer.
+fn owner_answers(home: &Home, sous: &str, caller: Option<&str>, by: AnswerBy) -> Result<()> {
+    use crate::memory::Caller;
+    let allowed = match (Caller::of(home, caller)?, by) {
+        (Caller::Owner, AnswerBy::Owner | AnswerBy::OwnerInChat) => true,
+        (Caller::SousChef { project }, AnswerBy::OwnerInChat) => project == sous,
+        (Caller::Owner | Caller::SousChef { .. }, AnswerBy::SousChef | AnswerBy::Owner)
+        | (Caller::Worker(_), AnswerBy::SousChef | AnswerBy::Owner | AnswerBy::OwnerInChat) => {
+            false
+        }
+    };
+    if !allowed {
+        bail!("kitchn answer --by owner, from the owner's terminal or the board");
+    }
+    Ok(())
+}
+
+/// `kitchn answer`: records the answer, then types it into the asker's tab.
+/// `--by owner` (the board) also tells the sous-chef, so its journal keeps up.
+pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
+    let caller = std::env::var("KR_TASK").ok();
+    answer_in(
+        &Home::from_env()?,
+        &RexCli::from_env(),
+        id,
+        only,
+        text,
+        by,
+        caller.as_deref(),
+    )
+}
+
+/// [`run_answer`] in `home`, for `caller` (`KR_TASK`). A question whose
+/// answer was delivered is refused first, with its answer, and nothing is
+/// typed. Otherwise the answer is claimed (marked as being delivered),
+/// typed, and marked delivered, all in one hold of the house lock: of two
+/// answers to one question exactly one is delivered, and a delivery that
+/// failed is delivered by the next try.
+fn answer_in(
+    home: &Home,
+    rex: &RexCli,
+    id: &str,
+    only: Option<u32>,
+    text: &str,
+    by: AnswerBy,
+    caller: Option<&str>,
+) -> Result<()> {
+    let text = one_line(text);
+    if text.is_empty() {
+        bail!("the answer is empty");
+    }
+    let task = TaskId::new(id)?;
+    if let Some(n) = only {
+        kitchn_core::not_answered(home, &task, n)?;
+    }
+    let who = match by {
+        AnswerBy::Owner => owner(home),
+        AnswerBy::OwnerInChat => format!("{} (in the sous-chef's tab)", owner(home)),
+        AnswerBy::SousChef => "the sous-chef".to_owned(),
+    };
+    if let Some(sous) = crate::sous::of_task(home, id) {
+        // The keeps-closing notice: the owner's answer reopens it or turns it off.
+        if let Some(n) = crate::keepalive::notice_answered(home, &sous.name, only) {
+            owner_answers(home, &sous.name, caller, by).with_context(|| {
+                format!("only the owner answers Q{n}, the keeps-closing notice")
+            })?;
+            return crate::keepalive::answer_notice(
+                home,
+                &sous.name,
+                &sous.root,
+                n,
+                &text,
+                by.recorded(),
+            );
+        }
+        let echo = if echo_to_sous(id, by, caller) {
+            let block = sous.block.context("the sous-chef has no tab")?;
+            if !rex.pane_exists(&block)? {
+                bail!("the sous-chef's tab is closed: kitchn souschef, then answer again");
+            }
+            Some(block)
+        } else {
+            None
+        };
+        let held = home.lock()?;
+        let pick = crate::keepalive::pick_others(home, &sous.name, only);
+        let answered =
+            kitchn_core::claim_answer(home, &held, &task, pick, &text, by.recorded(), &now_utc())?;
+        let qs = numbered(&answered);
+        if let Some(block) = echo {
+            rex.send_line(&block, &format!("Answer from {who} ({qs}): {text}"))
+                .with_context(|| undelivered(&qs, "the sous-chef's tab"))?;
+        }
+        kitchn_core::answer_delivered(home, &held, &task, &answered)?;
+        print!(
+            "{}",
+            answer_said(
+                &crate::human::Look::stdout(),
+                "the sous-chef",
+                &qs,
+                &text,
+                None
+            )
+        );
+        return Ok(());
+    }
+    let mut meta = home.load(&task)?;
+    let block = meta.block.clone().context("the task has no tab")?;
+    if !rex.pane_exists(&block)? {
+        bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
+    }
+    let held = home.lock()?;
+    let pick = only.map_or(Pick::Open { except: None }, Pick::One);
+    let answered = answer(
+        home,
+        &held,
+        &mut meta,
+        pick,
+        &text,
+        by.recorded(),
+        &now_utc(),
+    )?;
+    let qs = numbered(&answered);
+    rex.send_line(&block, &format!("Answer from {who} ({qs}): {text}"))
+        .with_context(|| undelivered(&qs, &format!("{id}'s tab")))?;
+    kitchn_core::answer_delivered(home, &held, &task, &answered)?;
+    drop(held);
+    crate::activity::note(
+        home,
+        &meta,
+        kitchn_core::ActivityKind::Question,
+        &format!("{who} answered {qs}: {text}"),
+    );
+    let told = if by == AnswerBy::Owner {
+        told_sous(home, &meta, &qs, &text)
+    } else {
+        None
+    };
+    let whom = crate::human::id_named(&meta);
+    print!(
+        "{}",
+        answer_said(&crate::human::Look::stdout(), &whom, &qs, &text, told)
+    );
+    Ok(())
+}
+
+/// Tells the sous-chef the owner's answer to a worker (relayed answers
+/// come from the sous-chef's tab, so it knows already) and says what became
+/// of it. The answer is delivered either way: a failure is a warning.
+fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> Option<crate::sous::Delivery> {
+    let line = format!(
+        "kitchn: {} answered {} ({}) {qs}: {text}",
+        owner(home),
+        label(meta),
+        meta.id,
+    );
+    match crate::sous::tell_how(&meta.root, &line).context("the sous-chef did not get it") {
+        Ok(how) => Some(how),
+        Err(e) => {
+            eprintln!("warning: {}", crate::human::short(&e));
+            None
+        }
+    }
+}
+
+/// "Q3, Q4".
+fn numbered(ns: &[u32]) -> String {
+    ns.iter()
+        .map(|n| format!("Q{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// An answer claimed but not typed: it stays open, and the next try
+/// delivers it.
+fn undelivered(qs: &str, tab: &str) -> String {
+    format!("{qs} was not delivered: typing it into {tab} failed; answer again to retry")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_or_its_relaying_sous_chef_answers_an_owner_only_choice() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        crate::sous::Sous::new(&home, "eu")
+            .save(&crate::sous::SousMeta {
+                name: "eu".into(),
+                root: "/r/eu".into(),
+                ..crate::sous::SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let worker = marked_cook(&home);
+        let worker = Some(worker.id.as_str());
+        let ok = |caller, by| owner_answers(&home, "eu", caller, by).is_ok();
+        // A worker, whatever --by it passes.
+        assert!(!ok(worker, AnswerBy::Owner), "a worker passing --by owner");
+        assert!(!ok(worker, AnswerBy::OwnerInChat));
+        assert!(!ok(worker, AnswerBy::SousChef));
+        // The owner's terminal or board.
+        assert!(ok(None, AnswerBy::Owner));
+        assert!(ok(Some("eu-board"), AnswerBy::Owner));
+        assert!(!ok(None, AnswerBy::SousChef));
+        // The sous-chef relays the owner's words; it never answers as owner.
+        assert!(ok(Some("eu-sous"), AnswerBy::OwnerInChat));
+        assert!(!ok(Some("eu-sous"), AnswerBy::Owner));
+        assert!(!ok(Some("eu-sous"), AnswerBy::SousChef));
+        // A KR_TASK kitchn does not know is no one's authority.
+        assert!(!ok(Some("nobody-i1"), AnswerBy::Owner));
+    }
+
+    fn marked_cook(home: &Home) -> TaskMeta {
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "r-c1", "role": "cook", "repo": "acme/app", "root": "/r",
+            "agent": "claude", "block": "block:1",
+            "done": {"at": "2026-12-18T00:00:00Z", "why": "finished"}
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        meta
+    }
+
+    /// A house with the `eu` sous-chef in `block:9` holding Q1 and Q2, and a
+    /// fake `rex` where every pane is there.
+    fn sous_with_questions(dir: &std::path::Path) -> (Home, RexCli, TaskId) {
+        let home = Home::new(dir.join("home"));
+        crate::sous::Sous::new(&home, "eu")
+            .save(&crate::sous::SousMeta {
+                name: "eu".into(),
+                root: "/r/eu".into(),
+                block: kitchn_core::BlockId::new("block:9").ok(),
+                ..crate::sous::SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let options = [
+            "yes, after the switch-over".to_owned(),
+            "not now".to_owned(),
+        ];
+        for text in ["Make it part of kitchn?", "Which base?"] {
+            let asking = kitchn_core::Asking {
+                options: &options,
+                ..kitchn_core::Asking::text(text)
+            };
+            kitchn_core::record_question(&home, &id, asking, "t1")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        (home, crate::test_rex::script(dir, "  *) exit 0 ;;"), id)
+    }
+
+    /// The lines typed into tabs, from the fake `rex`'s log.
+    fn typed(dir: &std::path::Path) -> Vec<String> {
+        crate::test_rex::calls(dir)
+            .lines()
+            .filter(|l| l.starts_with("send "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_second_board_answer_to_one_question_is_refused_and_not_typed() {
+        // Q33: the board sent the same choice twice before its next refresh.
+        // The answer used to be typed before it was recorded, so the second
+        // call typed it again and only then found nothing open.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = sous_with_questions(tmp.path());
+        let send = || {
+            let choice = "yes, after the switch-over";
+            answer_in(
+                &home,
+                &rex,
+                "eu-sous",
+                Some(1),
+                choice,
+                AnswerBy::Owner,
+                None,
+            )
+        };
+        assert!(send().is_ok());
+        let again = send().map_err(|e| e.to_string());
+        assert_eq!(
+            again,
+            Err("Q1 is already answered: yes, after the switch-over".to_owned())
+        );
+        assert_eq!(
+            typed(tmp.path()),
+            [format!(
+                "send -s block:9 -b block:9 Answer from {} (Q1): yes, after the switch-over",
+                owner(&home)
+            )]
+        );
+        let open: Vec<u32> = kitchn_core::questions(&home, &id)
+            .iter()
+            .filter(|q| q.is_open())
+            .map(|q| q.n)
+            .collect();
+        assert_eq!(open, [2], "Q2 is untouched");
+    }
+
+    #[test]
+    fn of_concurrent_answers_to_one_question_exactly_one_is_typed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = sous_with_questions(tmp.path());
+        let oks = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..6)
+                .map(|i| {
+                    let (home, rex) = (home.clone(), rex.clone());
+                    s.spawn(move || {
+                        let text = format!("choice {i}");
+                        answer_in(
+                            &home,
+                            &rex,
+                            "eu-sous",
+                            Some(1),
+                            &text,
+                            AnswerBy::Owner,
+                            None,
+                        )
+                        .is_ok()
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|r| r.join().unwrap_or(false))
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(oks, 1);
+        let lines = typed(tmp.path());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let stored = kitchn_core::questions(&home, &id)
+            .first()
+            .and_then(|q| q.answer.clone())
+            .unwrap_or_default();
+        assert!(
+            lines
+                .first()
+                .is_some_and(|l| l.ends_with(&format!(": {stored}"))),
+            "the typed answer is the recorded one: {lines:?} / {stored}"
+        );
+    }
+
+    #[test]
+    fn a_relayed_answer_is_recorded_once_and_typed_nowhere() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, _) = sous_with_questions(tmp.path());
+        let relay = |n| {
+            let by = AnswerBy::OwnerInChat;
+            answer_in(&home, &rex, "eu-sous", n, "not now", by, Some("eu-sous"))
+        };
+        assert!(relay(Some(2)).is_ok());
+        let again = relay(Some(2)).map_err(|e| e.to_string());
+        assert_eq!(again, Err("Q2 is already answered: not now".to_owned()));
+        // Without a number it takes what is still open, once.
+        assert!(relay(None).is_ok());
+        let none = relay(None).map_err(|e| e.to_string());
+        assert_eq!(none, Err("eu-sous has no open question".to_owned()));
+        assert!(typed(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn an_unnumbered_answer_to_a_worker_is_typed_once() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut meta = marked_cook(&home);
+        kitchn_core::ask(&home, &mut meta, kitchn_core::Asking::text("Rebase?"), "t1")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let by = AnswerBy::SousChef;
+        let send = || answer_in(&home, &rex, "r-c1", None, "yes", by, Some("eu-sous"));
+        assert!(send().is_ok());
+        let again = send().map_err(|e| e.to_string());
+        assert_eq!(again, Err("r-c1 has no open question".to_owned()));
+        assert_eq!(
+            typed(tmp.path()),
+            ["send -s block:1 -b block:1 Answer from the sous-chef (Q1): yes"]
+        );
+        assert!(
+            home.load(&meta.id)
+                .is_ok_and(|m| m.extra_str("question_at").is_none())
+        );
+    }
+
+    #[test]
+    fn a_numbered_answer_to_a_worker_leaves_its_other_questions_open() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut meta = marked_cook(&home);
+        for text in ["Rebase?", "Squash?"] {
+            kitchn_core::ask(&home, &mut meta, kitchn_core::Asking::text(text), "t1")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let by = AnswerBy::SousChef;
+        assert!(answer_in(&home, &rex, "r-c1", Some(2), "no", by, None).is_ok());
+        let open: Vec<u32> = kitchn_core::questions(&home, &meta.id)
+            .iter()
+            .filter(|q| q.is_open())
+            .map(|q| q.n)
+            .collect();
+        assert_eq!(open, [1]);
+        assert!(
+            home.load(&meta.id)
+                .is_ok_and(|m| m.extra_str("question_at").is_some()),
+            "still waiting on Q1"
+        );
+        let missing = answer_in(&home, &rex, "r-c1", Some(7), "no", by, None);
+        assert_eq!(
+            missing.map_err(|e| e.to_string()),
+            Err("r-c1 has no Q7".to_owned())
+        );
+        assert_eq!(typed(tmp.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_delivery_is_retried_and_then_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _, id) = sous_with_questions(tmp.path());
+        let failing = crate::test_rex::script(tmp.path(), "  send\\ *) exit 1 ;;\n  *) exit 0 ;;");
+        std::fs::create_dir_all(tmp.path().join("ok")).unwrap_or_else(|e| unreachable!("{e}"));
+        let ok = crate::test_rex::script(&tmp.path().join("ok"), "  *) exit 0 ;;");
+        let send = |rex: &RexCli| {
+            answer_in(&home, rex, "eu-sous", Some(1), "yes", AnswerBy::Owner, None)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let failed = send(&failing);
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|e| e.contains("Q1 was not delivered")),
+            "{failed:?}"
+        );
+        assert!(
+            kitchn_core::questions(&home, &id)
+                .first()
+                .is_some_and(|q| q.is_open() && q.delivering),
+            "claimed, still open"
+        );
+        assert!(send(&ok).is_ok(), "the retry delivers it");
+        assert_eq!(
+            send(&ok),
+            Err("Q1 is already answered: yes".to_owned()),
+            "then it is refused"
+        );
+        let typed_ok = crate::test_rex::calls(&tmp.path().join("ok"));
+        assert_eq!(
+            typed_ok.lines().filter(|l| l.starts_with("send ")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_answered_question_is_refused_even_with_its_tab_closed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, _) = sous_with_questions(tmp.path());
+        assert!(
+            answer_in(
+                &home,
+                &rex,
+                "eu-sous",
+                Some(1),
+                "yes",
+                AnswerBy::Owner,
+                None
+            )
+            .is_ok()
+        );
+        let dir = tmp.path().join("closed");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let closed = crate::test_rex::script(&dir, "  'block inspect'*) exit 3 ;;");
+        let again = answer_in(
+            &home,
+            &closed,
+            "eu-sous",
+            Some(1),
+            "yes",
+            AnswerBy::Owner,
+            None,
+        );
+        assert_eq!(
+            again.map_err(|e| e.to_string()),
+            Err("Q1 is already answered: yes".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_answer_to_a_closed_tab_records_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _, id) = sous_with_questions(tmp.path());
+        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
+        let sent = answer_in(
+            &home,
+            &rex,
+            "eu-sous",
+            Some(1),
+            "yes",
+            AnswerBy::Owner,
+            None,
+        );
+        assert!(sent.is_err());
+        assert!(
+            kitchn_core::questions(&home, &id)
+                .iter()
+                .all(kitchn_core::Question::is_open)
+        );
+        assert!(typed(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn an_order_clears_an_earlier_done_marker() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let meta = marked_cook(&home);
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        tell_in(&home, &rex, "r-c1", "one more thing").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(home.load(&meta.id).is_ok_and(|m| m.done.is_none()));
+        assert!(
+            crate::test_rex::calls(tmp.path())
+                .contains("send -s block:1 -b block:1 Order from the sous-chef: one more thing")
+        );
+    }
+
+    #[test]
+    fn an_order_to_a_closed_tab_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let meta = marked_cook(&home);
+        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
+        assert!(tell_in(&home, &rex, "r-c1", "hello").is_err());
+        assert!(tell_in(&home, &rex, "r-c1", "  ").is_err());
+        assert!(home.load(&meta.id).is_ok_and(|m| m.done.is_some()));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+    }
+
+    #[test]
+    fn an_order_waits_for_the_house_lock() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        marked_cook(&home);
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let lock = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let (h, r) = (home.clone(), rex.clone());
+        let told = std::thread::spawn(move || tell_in(&h, &r, "r-c1", "go").is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+        drop(lock);
+        assert!(told.join().unwrap_or(false));
+    }
+
+    #[test]
+    fn answerers_read_from_the_command_line() {
+        assert_eq!(
+            AnswerBy::from_cli("owner", true).ok(),
+            Some(AnswerBy::OwnerInChat)
+        );
+        assert_eq!(
+            AnswerBy::from_cli("owner", false).ok(),
+            Some(AnswerBy::Owner)
+        );
+        assert_eq!(
+            AnswerBy::from_cli("sous-chef", false).ok(),
+            Some(AnswerBy::SousChef)
+        );
+        assert!(AnswerBy::from_cli("sous-chef", true).is_err());
+        assert_eq!(AnswerBy::OwnerInChat.recorded(), "owner");
+    }
+
+    #[test]
+    fn the_sous_chef_is_not_told_what_it_said_itself() {
+        assert!(!echo_to_sous(
+            "acme-sous",
+            AnswerBy::SousChef,
+            Some("acme-sous")
+        ));
+        assert!(!echo_to_sous(
+            "acme-sous",
+            AnswerBy::OwnerInChat,
+            Some("acme-sous")
+        ));
+        assert!(!echo_to_sous("acme-sous", AnswerBy::OwnerInChat, None));
+    }
+
+    #[test]
+    fn the_sous_chef_hears_answers_from_elsewhere() {
+        assert!(
+            echo_to_sous("acme-sous", AnswerBy::Owner, None),
+            "the board"
+        );
+        assert!(echo_to_sous("acme-sous", AnswerBy::Owner, Some("acme-i3")));
+        assert!(
+            echo_to_sous("acme-sous", AnswerBy::Owner, Some("acme-sous")),
+            "the board may run under the sous-chef's task"
+        );
+    }
+
+    fn opts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|o| (*o).to_owned()).collect()
+    }
+
+    #[test]
+    fn options_are_kept_on_one_line_with_their_recommendation() {
+        let o = checked_options(&opts(&["push\n it", "not yet"]), Some(1))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(o, ["push it", "not yet"]);
+        assert_eq!(
+            options_line(&o, Some(1)),
+            "1) push it (recommended) · 2) not yet"
+        );
+        assert_eq!(
+            checked_options(&[], None).unwrap_or_else(|e| unreachable!("{e}")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn bad_options_are_refused() {
+        assert!(checked_options(&opts(&["a", " "]), None).is_err());
+        assert!(checked_options(&opts(&["a", "b"]), Some(3)).is_err());
+        assert!(checked_options(&opts(&["a", "b"]), Some(0)).is_err());
+        assert!(checked_options(&opts(&["a"; 10]), None).is_err());
+        assert!(checked_options(&["x".repeat(121)], None).is_err());
+    }
+
+    #[test]
+    fn one_line_joins_lines_and_spaces() {
+        assert_eq!(one_line("Push\n the fix?\t now"), "Push the fix? now");
+    }
+
+    #[test]
+    fn an_order_is_signed_once() {
+        assert_eq!(
+            unsigned("Message from the sous-chef, finding 1 decided"),
+            "finding 1 decided"
+        );
+        assert_eq!(unsigned("Order from the sous-chef: stop"), "stop");
+        assert_eq!(unsigned("Narrow your tests."), "Narrow your tests.");
+        assert_eq!(unsigned("Message from the sous-chef"), "");
+    }
+
+    #[test]
+    fn one_line_of_blank_is_empty() {
+        assert_eq!(one_line(" \n\t "), "");
+    }
+
+    #[test]
+    fn label_prefers_the_issue() {
+        let mut m = TaskMeta {
+            id: TaskId::new("r-i7").unwrap_or_else(|e| unreachable!("{e}")),
+            role: kitchn_core::Role::Cook,
+            repo: "o/r".into(),
+            root: "/r".into(),
+            worktree: None,
+            agent: kitchn_core::Agent::Claude,
+            window: None,
+            block: None,
+            issue: Some(7),
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(label(&m), "cook #7");
+        m.issue = None;
+        assert_eq!(label(&m), "r-i7");
+    }
+
+    #[test]
+    fn asking_says_whom_and_to_stop_on_its_own_line() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
+        assert_eq!(
+            asked(&look, "the sous-chef as Q1"),
+            "asked the sous-chef as Q1\n  stop here: the answer arrives in this terminal\n"
+        );
+        let fancy = crate::human::Look {
+            fancy: true,
+            ..look
+        };
+        assert!(asked(&fancy, "x").starts_with("\x1b[35m?\x1b[0m asked x\n"));
+    }
+
+    #[test]
+    fn an_answer_echoes_what_was_sent_and_starts_as_the_board_reads_it() {
+        let look = crate::human::Look::plain("2026-12-18T15:00:00Z", "/h");
+        let said = answer_said(
+            &look,
+            "shop-i8 (#8 cart total)",
+            "Q1",
+            "with tax",
+            Some(crate::sous::Delivery::Told),
+        );
+        assert_eq!(
+            said,
+            "answered Q1 of shop-i8 (#8 cart total): with tax\n  its sous-chef was told\n"
+        );
+        assert_eq!(
+            answer_said(&look, "the sous-chef", "Q3, Q4", "yes", None),
+            "answered Q3, Q4 of the sous-chef: yes\n"
+        );
+        let off = answer_said(
+            &look,
+            "shop-i8 (x)",
+            "Q1",
+            "no",
+            Some(crate::sous::Delivery::Off),
+        );
+        assert!(off.ends_with(
+            "\n  recorded; the sous-chef is off, so it was not told (kitchn souschef on)\n"
+        ));
+        let queued = answer_said(
+            &look,
+            "shop-i8 (x)",
+            "Q1",
+            "no",
+            Some(crate::sous::Delivery::Queued),
+        );
+        assert!(queued.ends_with("\n  its sous-chef is told once it can take it\n"));
+    }
+}

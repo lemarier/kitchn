@@ -9,8 +9,7 @@ import {
 } from "simple-icons";
 import RoleAvatar from "../components/RoleAvatar.astro";
 import ToolChip from "../components/ToolChip.astro";
-import { brigadeFor, orcaAgents } from "../data/agents";
-import { nightShift } from "../data/autopilot";
+import { agents, brigadeFor, codeHosts } from "../data/agents";
 import { glossary } from "../data/glossary";
 import { commands } from "../data/terminal";
 import { roles } from "../lib/roles";
@@ -18,100 +17,121 @@ import { roles } from "../lib/roles";
 const repository = "https://github.com/lemarier/kitchn";
 const installs = [
   {
-    id: "shell",
-    label: "macOS / Linux",
-    command: "curl -fsSL https://getkitchn.com/install.sh | sh",
+    id: "script",
+    label: "Install script",
+    command: "curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh",
   },
-  { id: "cargo", label: "Cargo", command: "cargo install kitchn --locked" },
+  {
+    id: "source",
+    label: "From source",
+    command: "git clone https://github.com/lemarier/kitchn && cd kitchn && just install",
+  },
 ] as const;
 
-// The pass board: stations an issue moves through, and what runs each one.
+// The pass board: stations a task moves through, and what runs each one.
 const lamps = [
-  { name: "Order in", runs: "GitHub issue", avatar: undefined },
-  { name: "Sous-chef", runs: "Orca + Claude Code", avatar: "sous-chef" },
-  { name: "Station cook", runs: "Orca + Codex", avatar: "station-cook" },
-  { name: "Expediter", runs: "Orca + Claude Code", avatar: "expediter" },
-  { name: "Chef-owner", runs: "You", avatar: "chef-owner" },
+  { name: "Order in", runs: "Issue or your words", avatar: undefined },
+  { name: "Sous-chef", runs: "Claude Code", avatar: "sous-chef" },
+  { name: "Cook", runs: "Claude Code or Codex", avatar: "station-cook" },
+  { name: "Inspector", runs: "The other agent", avatar: "inspector" },
+  { name: "Owner", runs: "You", avatar: "chef-owner" },
 ] as const;
 
+// An illustrative run on the example repository acme/app, not a captured log.
 type Line = { lamp: number; time: string; who: string; text: string; flag?: true };
 const service: Line[] = [
-  {
-    lamp: 0,
-    time: "09:12",
-    who: "Order in",
-    text: "#58 Add a retry budget to pickup. Blocked by #57, which is done.",
-  },
+  { lamp: 0, time: "09:12", who: "Order in", text: "#58 Export orders as CSV." },
   {
     lamp: 1,
     time: "09:12",
     who: "Sous-chef",
-    text: "Claimed #58. Capacity 2 of 3. Sole writer on kitchn/58.",
+    text: "Start a cook on #58 with Claude Code? You said yes.",
   },
   {
     lamp: 2,
     time: "09:13",
     who: "Cook",
-    text: "Working in an isolated worktree on Orca with Codex.",
-  },
-  { lamp: 2, time: "09:39", who: "Cook", text: "Tests pass. Evidence attached. Opened PR #61." },
-  {
-    lamp: 3,
-    time: "09:41",
-    who: "Expediter",
-    text: "Checking exact head 7c1e9a2 with Claude Code.",
+    text: "New worktree, new branch, its own Rex tab. Sole writer.",
   },
   {
-    lamp: 3,
-    time: "09:44",
-    who: "Expediter",
-    text: "Sent back: retry count can overflow. Round 1 of 3.",
+    lamp: 2,
+    time: "09:31",
+    who: "Cook",
+    text: "Asks: include cancelled orders? Question on the board.",
     flag: true,
   },
-  { lamp: 2, time: "09:52", who: "Cook", text: "Fixed. New head 3b04d17." },
+  { lamp: 4, time: "09:33", who: "Owner", text: "No, only active ones. Typed into its tab." },
+  {
+    lamp: 2,
+    time: "09:48",
+    who: "Cook",
+    text: "Tests pass. Draft report. Asked for an inspection.",
+  },
   {
     lamp: 3,
-    time: "09:53",
-    who: "Expediter",
-    text: "Head moved, old approval void. Rechecking 3b04d17.",
+    time: "09:55",
+    who: "Inspector",
+    text: "Codex, read only: revise. An empty order list writes no header.",
     flag: true,
   },
+  { lamp: 2, time: "10:02", who: "Cook", text: "Fixed with a test. Second inspection: sound." },
   {
-    lamp: 3,
-    time: "09:57",
-    who: "Expediter",
-    text: "Checks green, reviewer approved, no open findings.",
-  },
-  {
-    lamp: 4,
-    time: "09:58",
-    who: "Chef-owner",
-    text: "House rule: merges need your sign-off. Approved 3b04d17.",
-  },
-  {
-    lamp: 4,
+    lamp: 1,
     time: "10:03",
-    who: "Order up",
-    text: "Merged. Worktree kept until cleanup can prove it's done.",
+    who: "Sous-chef",
+    text: "Read the report and the diff. Push the branch?",
+  },
+  {
+    lamp: 4,
+    time: "10:04",
+    who: "Owner",
+    text: "Yes to the push. Opening the pull request is a separate yes.",
   },
 ];
 
 const steps = [
   {
-    title: "Watch",
-    body: "Run a station next to you from your worktree. Nothing runs on a schedule until you turn it on.",
+    title: "Cook",
+    body: "Each task gets a fresh worktree, a new branch and an agent in its own tab, briefed with the issue or your words.",
   },
   {
-    title: "Correct",
-    body: "Fix what's off and write it into house guidance, pinned by revision.",
+    title: "Inspect",
+    body: "The other agent checks the finished work read only and tries to break it. The cook fixes or declines each finding.",
   },
   {
-    title: "Record",
-    body: "Each outcome links station, project, model, rules revision, PR and evidence.",
+    title: "Ask",
+    body: "Questions go to the sous-chef. What it can't answer lands on the board for you, and your answer goes back to the tab that asked.",
   },
   {
-    title: "Hand over",
-    body: "Grant autonomy per station, project and kind of work. Never silently, never across houses.",
+    title: "Send",
+    body: "Push, pull request, comment, label: the sous-chef names the exact action and waits for your yes. It never merges.",
+  },
+] as const;
+
+const rules = [
+  {
+    title: "Installing starts nothing",
+    body: "No agent runs until `kitchn new`, and the sous-chef asks before every launch.",
+  },
+  {
+    title: "One yes, one action",
+    body: "A yes covers the push it was asked for, never the pull request after it.",
+  },
+  {
+    title: "Approvals cover one commit",
+    body: "When a pull request's head moves, earlier reviews no longer count.",
+  },
+  {
+    title: "One writer per branch",
+    body: "A cook never shares a branch with another.",
+  },
+  {
+    title: "Cleanup only with proof",
+    body: "Worktrees with unpushed work are kept until you decide on them.",
+  },
+  {
+    title: "Missing evidence is failure",
+    body: "A cook that ended without a report failed. A check nobody saw did not pass.",
   },
 ] as const;
 
@@ -153,144 +173,96 @@ const lookedAt = [
       { name: "Copilot review", icon: siGithubcopilot },
     ],
     good: "A second opinion on a pull request.",
-    missing: "It doesn't hold the merge until the exact head passes your checks and approvals.",
+    missing: "They review what was pushed. Nothing checks the work before it leaves your machine.",
   },
   {
     what: "Governance layers",
     examples: [{ name: "Early projects" }],
     good: "Policy and evidence around agent work.",
     missing:
-      "Worth watching. None we found combined portable roles, per-house isolation and earned autonomy across orchestrators.",
+      "Worth watching. None we found combined one owner per task, an independent check and a yes per outward action.",
   },
 ];
 
 const guests = [
   {
     title: "You run more agents than you can watch",
-    body: "An expediter takes the first pass on every pull request and sends back what fails, with the evidence.",
+    body: "The other agent inspects every finished task before you look, and questions come to one place instead of six terminals.",
   },
   {
-    title: "You work for more than one house",
-    body: "A day job, a client, an open-source project. Each gets its own rules, keys and history, and none of them leak into the others.",
+    title: "Your code lives in several places",
+    body: "GitHub, a self-hosted GitLab, Azure DevOps, or a plain git repository. A folder of repositories starts as one workspace with one board.",
   },
   {
-    title: "Your team wants one bar for everyone",
-    body: "Agent pull requests meet the same checks, reviewers and approvals as a person's, on the exact revision that merges.",
+    title: "You want to stay the one who ships",
+    body: "Agents commit locally. Nothing is pushed, posted, merged or deleted without your yes for that one action.",
   },
   {
-    title: "You want to hand off more over time",
-    body: "Start supervised. Widen a station when its record says it's ready, and not before.",
+    title: "You want to see the work, not trust it",
+    body: "Every cook hands over a report with the exact commit, the checks it ran, its inspections and what's still unverified.",
   },
 ] as const;
 
-// The complete product, from issue #1 and its sub-issues.
 const menu = [
   {
-    course: "In your session",
+    course: "With the sous-chef",
     items: [
       [
-        "Work an issue",
-        "Hand it an issue from any worktree; it coordinates or implements under your house's rules.",
+        "Plain words",
+        "Ask for a cook, what to do next, or what's blocked. It runs kitchn for you.",
       ],
-      [
-        "Review a pull request",
-        "Review, follow up, repair conflicts or give a verdict on one PR at its exact head.",
-      ],
-      [
-        "Draft and refine issues",
-        "Turn a rough idea into outcome, ownership, acceptance criteria and dependencies.",
-      ],
-      [
-        "Split big projects",
-        "Propose dependency-linked sub-issues; nothing is written until you approve the preview.",
-      ],
-      [
-        "Deliberation threads",
-        "Several role agents discuss a task and leave one decision record the cook reads.",
-      ],
+      ["What to cook next", "On GitHub, open issues ranked: ready, stackable, blocked, and why."],
+      ["A journal", "Your decisions and what each worker waits on, kept across restarts."],
     ],
   },
   {
     course: "On the line",
     items: [
-      ["Pickup", "Ready issues are claimed with capacity, dependencies and one writer per branch."],
+      ["Cooks", "One worktree, branch, brief and tab per task, from an issue or your words."],
+      ["Agent per station", "Claude Code or Codex, and a model, set globally or per project."],
       [
-        "Supervision",
-        "Workers ask questions, you answer once, and answers stay bound to the task and revision.",
+        "Activity feed",
+        "Cooks ping at each milestone; `kitchn peek` shows the latest screen without switching tabs.",
       ],
       [
-        "PR follow-up",
-        "Review findings, conflict repair and stacked branches, with bounded rounds.",
+        "Heartbeat",
+        "Quiet cooks are asked for a status; the sous-chef hears when they stay quiet.",
       ],
-      [
-        "Schedules and events",
-        "Run on a timer or on forge events, with per-house intervals and usage budgets.",
-      ],
-      ["Model per station", "Pick the agent, model and effort for each role and kind of work."],
-      [
-        "Live verification",
-        "Cooks can run what they changed on declared targets, and say so in the evidence.",
-      ],
+      ["Process watch", "Long-running processes are reported, never stopped on their own."],
     ],
   },
   {
     course: "At the pass",
     items: [
       [
-        "Exact-head merge gate",
-        "Checks, reviewers, findings and approvals evaluated for one revision.",
+        "Inspections",
+        "The other agent checks a finished result read only: sound, revise or blocked.",
       ],
       [
-        "Independent review",
-        "The reviewer is never the author. A green build or model agreement is not a review.",
+        "Fix rounds",
+        "A fresh agent fixes the branch from inspections, a review or your note. Two rounds, then you decide.",
       ],
+      ["Reports", "Outcome, head commit, acceptance evidence, checks run and what's unverified."],
       [
-        "Inspector sampling",
-        "Merged work is sampled, and sampling rises again after a confirmed regression.",
-      ],
-      [
-        "Readiness reports",
-        "Know whether a repository's checks can support autonomous merge before you grant it.",
-      ],
-    ],
-  },
-  {
-    course: "Earned trust",
-    items: [
-      [
-        "Trust ledger",
-        "Outcomes per station, project, work type and model, linked to their evidence.",
-      ],
-      [
-        "Graduation",
-        "Move a station from supervised to unattended runs when its record meets your bar.",
-      ],
-      [
-        "Brigade audit",
-        "Regular reports on repeated findings, idle schedules and stations that need a split.",
+        "One yes per action",
+        "The board shows the commits and files a push or pull request would send.",
       ],
     ],
   },
   {
     course: "Upkeep",
     items: [
-      [
-        "Triage and gardener",
-        "Specs resolved from evidence, dependencies and issue hygiene kept up.",
-      ],
-      ["Report intake", "Outside reports grouped into deduplicated issue proposals."],
-      ["Dishwasher", "Cleanup only with proof a resource is finished; anything uncertain is kept."],
-      [
-        "House isolation",
-        "Credentials, repositories, posting limits and history never cross houses.",
-      ],
-      [
-        "Invisible in your repos",
-        "No kitchn files in working trees; teammates keep working their own way.",
-      ],
+      ["The board", "Tasks, stages and questions, live, above the sous-chef."],
+      ["Workspaces", "Several repositories, one sous-chef and one board."],
+      ["Code hosts", "GitHub, GitLab, Azure DevOps, or none."],
+      ["Disk", "Free space per cook, and build output cleared from idle worktrees."],
+      ["Tidy", "Finished panes closed; worktrees kept until you decide."],
     ],
   },
 ] as const;
+
+/** Splits `code` spans out of a sentence so they render as <code>. */
+const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 === 1, part }));
 ---
 
 <!doctype html>
@@ -301,7 +273,7 @@ const menu = [
     <title>kitchn: run your coding agents like a kitchen</title>
     <meta
       name="description"
-      content="kitchn is the workflow layer for coding agents: who picks up an issue, who builds it, who checks it and what may ship. It runs on top of the orchestrator you already use."
+      content="kitchn runs your coding agents as a brigade in Rex: a sous-chef per repository, one cook per task in its own worktree, an independent inspection, and your yes before anything leaves your machine."
     />
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -346,12 +318,12 @@ const menu = [
           <span>Open a kitchen.</span>
         </h1>
         <p class="lede">
-          kitchn is the workflow layer for your coding agents: who picks up an issue, who builds it, who
-          checks it and what's allowed to ship. Work with it in your session or put it on autopilot, on
-          top of the orchestrator you already use.
+          kitchn turns your coding agents into a brigade. Each task goes to one cook with its own
+          worktree, the other agent checks the result, and nothing leaves your machine until you say yes.
+          The agents run in Rex terminal tabs beside you.
         </p>
         <div class="cta">
-          <a class="button primary big" href="/docs/start/install/">Install kitchn</a>
+          <a class="button primary big" href="/docs/start/quickstart/">Two-minute setup</a>
           <a class="button big" href={repository}>View on GitHub</a>
         </div>
         <div class="installer" data-installer>
@@ -374,9 +346,9 @@ const menu = [
           }
         </div>
         <p class="setup-note">
-          Both arrive with the first release (<a href="https://github.com/lemarier/kitchn/issues/18">#18</a>).
-          Until then, <a href="/docs/start/install/#from-source">build from source</a>, then{" "}
-          <a href="/docs/start/quickstart/">set up your first house</a>.
+          macOS with Rex, Apple Silicon or Intel. Then link the skill, run{" "}
+          <code>kitchn setup</code> and <code>kitchn new</code>:{" "}
+          <a href="/docs/start/quickstart/">the two-minute setup</a>.
         </p>
       </section>
 
@@ -403,7 +375,7 @@ const menu = [
           <h2 id="brigade-title">Meet the brigade</h2>
           <p class="section-lede">
             Eight stations, each with one job. Every station owes evidence and has a line it can't cross.
-            Stations open only when there's work for them.
+            On Rex today, the sous-chef, cooks and inspectors run as agents in their own tabs.
           </p>
         </div>
         {
@@ -445,7 +417,7 @@ const menu = [
                   <dd>{role.boundary}</dd>
                 </dl>
                 <p class="contract-foot">
-                  Installing this station starts no worker or schedule and grants no authority.
+                  Installing this station starts no agent and grants no authority.
                 </p>
               </div>
             </dialog>
@@ -456,8 +428,8 @@ const menu = [
       <section class="pass wrap" aria-labelledby="pass-title">
         <h2 id="pass-title">Follow one order</h2>
         <p class="section-lede">
-          Here's issue #58 going through the kitchen. Every station hands over evidence, and nothing
-          moves on without it.
+          Here's an example: issue #58 going through the kitchen. Every station hands over evidence,
+          and nothing leaves without your yes.
         </p>
         <div class="board" data-board>
           <ol class="lamps">
@@ -483,8 +455,8 @@ const menu = [
           </div>
           <div class="printout">
             <div class="printout-head">
-              <span>Table you/app</span>
-              <span class="printout-order">#58 Add a retry budget to pickup</span>
+              <span>Table acme/app</span>
+              <span class="printout-order">#58 Export orders as CSV</span>
             </div>
             <ol class="log" aria-live="polite">
               {
@@ -499,20 +471,17 @@ const menu = [
             </ol>
           </div>
           <div class="board-foot">
-            <p>
-              Each station runs on the orchestrator and model you chose for it.
-            </p>
+            <p>Each station runs in its own Rex tab, with the agent and model you set for it.</p>
             <button class="refire" type="button" data-refire>Fire it again</button>
           </div>
         </div>
       </section>
 
       <section class="explorer wrap" aria-labelledby="explorer-title">
-        <h2 id="explorer-title">Start from your session</h2>
+        <h2 id="explorer-title">Talk to the sous-chef</h2>
         <p class="section-lede center">
-          Open an Orca workspace, type <code>/kitchn</code> and point it at an issue. It reads the
-          sub-issues and their dependencies, then runs the whole tree through Orca's worktrees,
-          terminals and messaging while you watch and answer.
+          Run <code>kitchn new</code> in a repository. A sous-chef opens in its own Rex tab with a live
+          board above it. Tell it what you want in plain words; it asks before it starts anything.
         </p>
         <div class="term" data-term>
           <svg class="doodle" viewBox="0 0 96 72" aria-hidden="true">
@@ -525,7 +494,7 @@ const menu = [
             <path d="M8 72c0-7 12-7 12 0M76 72c0-7 12-7 12 0" />
           </svg>
           <div class="term-list">
-            <div class="term-segments" role="group" aria-label="Kind of command">
+            <div class="term-segments" role="group" aria-label="Where you type">
               {
                 [...new Set(commands.map((c) => c.group))].map((group, i) => (
                   <button type="button" class="term-seg" aria-pressed={i === 0 ? "true" : "false"} data-seg={group}>
@@ -534,7 +503,7 @@ const menu = [
                 ))
               }
             </div>
-            <div class="term-tabs" role="tablist" aria-label="Commands" aria-orientation="vertical">
+            <div class="term-tabs" role="tablist" aria-label="Examples" aria-orientation="vertical">
             {
               commands.map((c, i) => (
                 <button type="button" role="tab" id={`term-tab-${c.id}`} aria-controls="term-screen" aria-selected={i === 0 ? "true" : "false"} tabindex={i === 0 ? 0 : -1} data-term-tab={c.id} data-group={c.group} hidden={c.group !== commands[0]?.group}>
@@ -554,7 +523,7 @@ const menu = [
               commands.map((c, i) => (
                 <pre class="term-out" data-term-out={c.id} data-summary={c.summary} data-docs={c.docs} hidden={i !== 0} aria-hidden={i !== 0 ? "true" : undefined}>
                   {c.lines.map((l) => (
-                    <span class:list={["tl", l.tone]}>{(l.tone === "cmd" || l.tone === "you") && <span class="prompt">{l.tone === "you" || l.text.startsWith("/") ? "› " : "$ "}</span>}{l.text}</span>
+                    <span class:list={["tl", l.tone]}>{(l.tone === "cmd" || l.tone === "you") && <span class="prompt">{l.tone === "you" ? "› " : "$ "}</span>}{l.text}</span>
                   ))}
                 </pre>
               ))
@@ -565,33 +534,31 @@ const menu = [
           <div class="beyond-card">
             <h3>Don't memorize any of this</h3>
             <p>
-              The <code>/kitchn</code> skill knows every command. Ask in plain words and it runs the right
-              one, shows you the preview and asks before anything changes.
+              The sous-chef runs <code>kitchn</code> for you. Ask in plain words; it names the exact
+              action and asks before anything starts or leaves your machine.
             </p>
             <div class="chat">
-              <p class="chat-you">what's still missing for this repo?</p>
+              <p class="chat-you">what's waiting on me?</p>
               <p class="chat-kitchn">
-                Repository access for acme isn't observed yet, and the gate needs a backend with
-                scheduling. Want me to walk you through both?
+                Two things. Cook #61 asks whether to keep the old export flag; it's on the board. And
+                #58 passed its inspection: want me to push the branch?
               </p>
             </div>
           </div>
           <div class="beyond-side">
-            <div class="beyond-card soon">
-              <p class="stamp">Coming soon</p>
-              <h3>The dashboard</h3>
+            <div class="beyond-card">
+              <h3>The board</h3>
               <p>
-                Every order on the line, what's waiting on you, and what each station has earned, for
-                your whole house in one place.
+                Every task and its stage, live, above the sous-chef. Press <code>n</code> to start a
+                cook, Enter for a task's report and activity, <code>o</code> to jump to its tab.
               </p>
             </div>
-            <div class="beyond-card soon">
-              <p class="stamp">Coming soon</p>
-              <h3>Roger</h3>
+            <div class="beyond-card">
+              <h3>Questions come to you</h3>
               <p>
-                When a station needs a decision, Roger brings the question to you wherever you are. Your
-                answer goes straight back to the task and revision that asked, once, and never to
-                another house.
+                Cooks ask the sous-chef, never their own terminal. What it can't answer lands on the
+                board's Questions tab with one-key answers, and your answer goes back to the tab that
+                asked.
               </p>
             </div>
           </div>
@@ -600,11 +567,9 @@ const menu = [
 
       <section class="autopilot" aria-labelledby="autopilot-title">
         <div class="wrap">
-          <h2 id="autopilot-title">Put it on autopilot</h2>
+          <h2 id="autopilot-title">Nothing leaves without you</h2>
           <p class="section-lede">
-            Once a station has earned it, close the laptop. The brigade keeps cooking on the stations
-            you've trusted, stays inside the house budget, and leaves the calls that need you on the
-            pass for the morning.
+            The agents do the cooking. You stay the one who decides what ships, one action at a time.
           </p>
           <ol class="steps">
             {
@@ -616,130 +581,90 @@ const menu = [
               ))
             }
           </ol>
-          <div class="shift">
-            <ol class="shift-log">
-              {
-                nightShift.log.map((e) => (
-                  <li class:list={[e.tone]}>
-                    <span class="shift-time">{e.time}</span>
-                    <span class="shift-who">{e.who}</span>
-                    <span class="shift-text">{e.text}</span>
-                  </li>
-                ))
-              }
-            </ol>
-            <div class="report">
-              <p class="report-head">
-                <span>Service report</span>
-                <span>07:30</span>
-              </p>
-              <p class="report-title">Good morning. Here's last night at {nightShift.house}.</p>
-              <dl>
-                {
-                  nightShift.report.map((r) => (
-                    <div class:list={[r.tone]}>
-                      <dt>{r.label}</dt>
-                      <dd>{r.value}</dd>
-                    </div>
-                  ))
-                }
-              </dl>
-            </div>
-          </div>
           <ul class="guardrails">
-            <li>
-              <h3>One house at a time</h3>
-              <p>Trust earned in one house is never authority in another. Keys never cross.</p>
-            </li>
-            <li>
-              <h3>Bounded</h3>
-              <p>Minimum intervals, weekly budgets, one consumer per repository, capped retries.</p>
-            </li>
-            <li>
-              <h3>Stops cleanly</h3>
-              <p>Pause any schedule at any time. Uncertain work and human-only issues wait for you.</p>
-            </li>
+            {
+              rules.map((rule) => (
+                <li>
+                  <h3>{rule.title}</h3>
+                  <p>{spans(rule.body).map((p) => (p.code ? <code>{p.part}</code> : p.part))}</p>
+                </li>
+              ))
+            }
           </ul>
         </div>
       </section>
 
-      <section class="feature wrap" aria-labelledby="feature-house-title">
+      <section class="feature wrap" aria-labelledby="feature-hosts-title">
         <div class="feature-copy">
-          <h2 id="feature-house-title">Your house in one file</h2>
+          <h2 id="feature-hosts-title">Wherever your code lives</h2>
           <p>
-            A house is the organization kitchn works for. Its policy says which repositories it may touch,
-            where it may post, and which reviewers and checks every change needs.
+            <code>kitchn new</code> reads the remote and says where the repository is hosted. Agents
+            reach it through its own CLI, and their briefs use its words: merge requests on GitLab, work
+            items on Azure DevOps.
           </p>
           <p>
-            kitchn writes nothing into your repositories. Bindings, grants and state live in your
-            private registry, so teammates running their own agents never find a kitchn file. Doctor
-            treats anything it can't observe as unknown, never as fine.
+            No code host? Plain git works too. Cooks take your written tasks, and a push sends only the
+            branch, after your yes.
           </p>
-          <a class="button" href="/docs/concepts/houses/">How houses work</a>
+          <a class="button" href="/docs/guides/code-hosts/">Code hosts and workspaces</a>
         </div>
         <div class="feature-art">
           <div class="window">
-            <div class="window-bar"><span class="dots" aria-hidden="true"></span>house.json</div>
+            <div class="window-bar"><span class="dots" aria-hidden="true"></span>~/.kitchn-rex/config.json</div>
             <pre><code><span class="p">{"{"}</span>
-  <span class="k">"house"</span>: <span class="s">"acme"</span>,
-  <span class="k">"repositories"</span>: [<span class="s">"acme/app"</span>],
-  <span class="k">"postingDestinations"</span>: [<span class="s">"acme/app"</span>],
-  <span class="k">"requiredReviewers"</span>: [<span class="s">"desktop-reviewer"</span>],
-  <span class="k">"requiredChecks"</span>: [<span class="s">"tauri-check"</span>, <span class="s">"specta-types"</span>],
-  <span class="k">"grants"</span>: [],
-  <span class="k">"policyLimits"</span>: []
+  <span class="k">"owner"</span>: <span class="s">"Dana"</span>,
+  <span class="k">"branchPrefix"</span>: <span class="s">"dana/"</span>,
+  <span class="k">"stations"</span>: <span class="p">{"{"}</span>
+    <span class="k">"cook"</span>: <span class="p">{"{"}</span> <span class="k">"agent"</span>: <span class="s">"claude"</span> <span class="p">{"}"}</span>
+  <span class="p">{"}"}</span>,
+  <span class="k">"quietMinutes"</span>: <span class="n">30</span>
 <span class="p">{"}"}</span></code></pre>
           </div>
           <div class="card">
-            <p class="card-title">kitchn house doctor</p>
-            <p class="card-sub">acme/app: setup incomplete</p>
+            <p class="card-title">kitchn new</p>
+            <p class="card-sub">Where each repository lives</p>
             <ul class="checks">
-              <li class="unknown"><span>House-scoped repository access</span><span>Unobserved</span></li>
-              <li class="unknown"><span>Label agent-ready</span><span>Unobserved</span></li>
-              <li class="unknown"><span>Scheduled gate capabilities</span><span>5 required</span></li>
-              <li class="good"><span>Pinned instructions</span><span>Verified</span></li>
-              <li class="good"><span>Workers, schedules, labels</span><span>None activated</span></li>
+              {
+                codeHosts.map((h) => (
+                  <li class="good">
+                    <span>{h.name}</span>
+                    <span>{h.cli}</span>
+                  </li>
+                ))
+              }
             </ul>
           </div>
         </div>
       </section>
 
-      <section class="feature flip wrap" aria-labelledby="feature-template-title">
+      <section class="feature flip wrap" aria-labelledby="feature-workspace-title">
         <div class="feature-copy">
-          <h2 id="feature-template-title">Templates that never clobber</h2>
+          <h2 id="feature-workspace-title">One board for many repositories</h2>
           <p>
-            Each house can define what a repository should look like. kitchn previews every file first,
-            adds only what's missing and leaves your edits alone, even with <code>--yes</code>.
+            Start a folder of checkouts and it runs as one workspace: one sous-chef, one board, and cooks
+            in whichever repository a task names.
           </p>
           <p>
-            Template variables are validated before they reach TOML, Rust or a shell command, and every
-            managed file records which guidance revision produced it.
+            A cook reads across the workspace but writes only in its own repository, on its own branch.
           </p>
-          <a class="button" href="/docs/guides/templates/">Templates guide</a>
+          <a class="button" href="/docs/guides/code-hosts/#workspaces">Workspaces</a>
         </div>
         <div class="feature-art">
           <div class="window">
-            <div class="window-bar"><span class="dots" aria-hidden="true"></span>templates/example/template.toml</div>
-            <pre><code><span class="k">schema</span> = <span class="n">1</span>
-<span class="k">name</span> = <span class="s">"example"</span>
-<span class="k">house</span> = <span class="s">"acme"</span>
-<span class="k">revision</span> = <span class="n">1</span>
+            <div class="window-bar"><span class="dots" aria-hidden="true"></span>~/dev/acme</div>
+            <pre><code><span class="k">acme-api/</span>    <span class="s">GitHub</span>
+<span class="k">acme-web/</span>    <span class="s">GitHub</span>
+<span class="k">acme-docs/</span>   <span class="s">git.example.org/team/docs</span>
 
-<span class="p">[variables.project_name]</span>
-<span class="k">description</span> = <span class="s">"Human-readable project name"</span>
-
-<span class="p">[[files]]</span>
-<span class="k">source</span> = <span class="s">"AGENTS.md.tera"</span>
-<span class="k">provenance</span> = <span class="s">"html-comment"</span></code></pre>
+<span class="p">$</span> cd ~/dev/acme && kitchn new</code></pre>
           </div>
           <div class="card">
-            <p class="card-title">kitchn adopt . --template example</p>
-            <p class="card-sub">Existing directory, preview only</p>
+            <p class="card-title">Board · n</p>
+            <p class="card-sub">Start a cook in a workspace</p>
             <ul class="checks">
-              <li class="conflict"><span>README.md</span><span>Differs, left untouched</span></li>
-              <li class="good"><span>AGENTS.md</span><span>Add</span></li>
-              <li class="good"><span>CLAUDE.md</span><span>Add</span></li>
-              <li class="good"><span>.gitignore</span><span>Add</span></li>
+              <li class="good"><span>acme-web: fix the footer</span><span>acme-web</span></li>
+              <li class="good"><span>acme-api: 42</span><span>acme-api</span></li>
+              <li class="unknown"><span>fix the footer</span><span>Name the repository</span></li>
             </ul>
           </div>
         </div>
@@ -753,50 +678,34 @@ const menu = [
           </span>
         </h2>
         <p class="section-lede">
-          kitchn doesn't launch agents itself. It sits on top of the orchestrators you already run and
-          asks each one for the capabilities a workflow needs. If a backend can't provide one, the workflow
-          refuses to start instead of guessing. Pick the orchestrator and model per station or per use
-          case: one to cook, another to check.
+          kitchn runs the agents you already use, each in its own Rex tab. Pick the agent and model per
+          station, globally or per project: one to cook, the other to check.
         </p>
         <div class="stack">
           <div class="layer">
-            <span class="layer-name">Your house</span>
-            <span class="layer-body">Rules, allowlists, reviewers, credentials, posting limits</span>
+            <span class="layer-name">You</span>
+            <span class="layer-body">The owner: what gets cooked, answers, and a yes per outward action</span>
           </div>
           <div class="layer own">
             <span class="layer-name">kitchn</span>
-            <span class="layer-body">Roles, workflow policy, the pass, evidence, trust</span>
+            <span class="layer-body">Stations, briefs, the board, questions, inspections, evidence</span>
           </div>
           <div class="layer">
-            <span class="layer-name">Orchestrators</span>
-            <span class="layer-body chips">
-              <span class="chip">Orca</span>
-              <span class="chip ghost">More adapters next</span>
-            </span>
+            <span class="layer-name">Rex</span>
+            <span class="layer-body">One tab per agent, beside you</span>
           </div>
           <div class="layer">
             <span class="layer-name">Agents</span>
-            <span class="layer-body">
-              {orcaAgents.length} coding agents through Orca today, from Claude Code and Codex to Gemini,
-              Cursor and Devin.
+            <span class="layer-body chips">
+              {agents.map((a) => <ToolChip name={a.name} icon={a.icon} />)}
             </span>
           </div>
-        </div>
-        <div class="agent-wall">
-          <p class="agent-count">
-            <span>{orcaAgents.length}</span>
-            coding agents, one brigade
-          </p>
-          <p class="agent-note">
-            Anything Orca can launch can take a station. Put Codex on the line and Claude Code at the
-            pass, or pick per project and kind of work.
-          </p>
-          <div class="chips agent-chips">
-            {orcaAgents.map((agent) => <ToolChip name={agent.name} icon={agent.icon} />)}
+          <div class="layer">
+            <span class="layer-name">Code hosts</span>
+            <span class="layer-body chips">
+              {codeHosts.map((h) => <ToolChip name={h.name} icon={h.icon} />)}
+            </span>
           </div>
-          <p class="agent-source">
-            Source: <a href="https://www.onorca.dev/docs/agents/supported">Orca's supported agents</a>
-          </p>
         </div>
       </section>
 
@@ -848,8 +757,8 @@ const menu = [
 
       <section class="menu wrap" aria-labelledby="menu-title">
         <div class="menu-card">
-          <h2 id="menu-title">The full menu</h2>
-          <p class="menu-note">Everything kitchn does, course by course.</p>
+          <h2 id="menu-title">The menu</h2>
+          <p class="menu-note">What kitchn does today, course by course.</p>
           <div class="courses">
             {
               menu.map((c) => (
@@ -859,7 +768,7 @@ const menu = [
                     {c.items.map(([dish, desc]) => (
                       <div class="dish">
                         <dt>{dish}</dt>
-                        <dd>{desc}</dd>
+                        <dd>{spans(desc).map((p) => (p.code ? <code>{p.part}</code> : p.part))}</dd>
                       </div>
                     ))}
                   </dl>
@@ -890,11 +799,10 @@ const menu = [
 
       <section class="final wrap" aria-labelledby="final-title">
         <p class="final-kicker">Always dreamed of running a kitchen?</p>
-        <h2 id="final-title">Now you're the chef-owner.</h2>
+        <h2 id="final-title">Now you're the owner.</h2>
         <p class="section-lede">
-          Install the CLI, register your house and adopt a repository. About two minutes. The script
-          and crate arrive with the first release; until then,
-          <a href="/docs/start/install/#from-source">build from source</a>.
+          Install kitchn, link its skill, run <code>kitchn setup</code> in a Rex tab, then{" "}
+          <code>kitchn new</code> in a repository. About two minutes.
         </p>
         <div class="installer" data-installer data-second>
           <div class="installer-tabs" role="tablist" aria-label="Install method">
@@ -1775,38 +1683,6 @@ const menu = [
     transform: translateY(-0.6em);
   }
 
-  /* Agent wall. */
-  .agent-wall {
-    margin-top: clamp(3rem, 6vw, 4.5rem);
-    text-align: center;
-  }
-  .agent-count {
-    margin: 0;
-    font: 900 clamp(2rem, 4vw, 3rem)/1 var(--display);
-    text-transform: uppercase;
-  }
-  .agent-count span {
-    display: block;
-    font-size: clamp(5rem, 14vw, 10rem);
-    line-height: 0.85;
-    color: var(--red);
-  }
-  .agent-note {
-    max-width: 36rem;
-    margin: 1.25rem auto 0;
-    color: var(--ink-soft);
-  }
-  .agent-chips {
-    justify-content: center;
-    max-width: 60rem;
-    margin: 2rem auto 0;
-  }
-  .agent-source {
-    margin: 1.25rem 0 0;
-    font-size: 0.8125rem;
-    color: var(--ink-soft);
-  }
-
   /* Brigade: tickets hanging from a rail, one per station. */
   section.brigade {
     padding-top: clamp(5rem, 11vw, 8.5rem);
@@ -2320,7 +2196,6 @@ const menu = [
   }
   .beyond-card h3 {
     font-size: 1.45rem;
-    padding-right: 7rem;
   }
   .beyond-card > p {
     margin: 0.6rem 0 0;
@@ -2354,27 +2229,12 @@ const menu = [
     background: var(--paper);
     color: var(--print);
   }
-  .beyond-card.soon {
-    border-style: dashed;
-    background: none;
-  }
-  .beyond-card .stamp {
-    position: absolute;
-    top: 1.25rem;
-    right: 1.25rem;
-    margin: 0;
-    font: 600 0.75rem/1 var(--mono);
-    color: var(--red);
-    border: 2px solid var(--red);
-    padding: 0.35rem 0.5rem;
-    transform: rotate(4deg);
-  }
   .term-tabs button:focus-visible,
   .term-seg:focus-visible {
     outline-offset: -3px;
   }
 
-  /* Autopilot: the night shift and the morning report. */
+  /* What stays true: the flow and the rules. */
   section.autopilot {
     margin-top: clamp(5rem, 11vw, 8.5rem);
     padding: clamp(4rem, 9vw, 7rem) 0;
@@ -2384,105 +2244,6 @@ const menu = [
   .autopilot h2 {
     font-size: clamp(2.6rem, 5.5vw, 4.5rem);
     max-width: none;
-  }
-  .shift {
-    display: grid;
-    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.9fr);
-    gap: 2.5rem clamp(2rem, 5vw, 4rem);
-    align-items: start;
-    margin-top: clamp(2.5rem, 5vw, 3.5rem);
-  }
-  .shift-log {
-    list-style: none;
-    margin: 0;
-    padding: 0 0 0 1.25rem;
-    border-left: 2px solid var(--steel-edge);
-  }
-  .shift-log li {
-    position: relative;
-    display: grid;
-    grid-template-columns: 3.5rem 6.5rem minmax(0, 1fr);
-    gap: 0 1rem;
-    padding: 0.7rem 0;
-    font-size: 0.9375rem;
-  }
-  .shift-log li::before {
-    content: "";
-    position: absolute;
-    left: calc(-1.25rem - 6px);
-    top: 1.05rem;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: var(--steel-edge);
-  }
-  .shift-log li.good::before {
-    background: #8fd694;
-  }
-  .shift-log li.flag::before {
-    background: var(--lamp);
-  }
-  .shift-time {
-    font: 400 0.875rem/1.6 var(--mono);
-    color: var(--ink-soft);
-  }
-  .shift-who {
-    font-weight: 700;
-  }
-  .shift-text {
-    color: var(--ink-soft);
-  }
-  .shift-log li.flag .shift-text {
-    color: var(--lamp);
-  }
-  .shift-log li.good .shift-text {
-    color: #8fd694;
-  }
-  .report {
-    background: var(--paper);
-    color: var(--print);
-    padding: 1.5rem 1.5rem 2rem;
-    transform: rotate(1.2deg);
-    mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% / 12px 100%;
-    box-shadow: 0 24px 40px -18px rgb(0 0 0 / 80%);
-  }
-  .report-head {
-    display: flex;
-    justify-content: space-between;
-    margin: 0;
-    padding-bottom: 0.6rem;
-    border-bottom: 2px dashed var(--print);
-    font: 600 0.8125rem/1 var(--mono);
-  }
-  .report-title {
-    margin: 1rem 0 0.75rem;
-    font: 900 1.6rem/1.05 var(--display);
-    text-transform: uppercase;
-  }
-  .report dl {
-    margin: 0;
-  }
-  .report dl div {
-    display: grid;
-    grid-template-columns: 9.5rem minmax(0, 1fr);
-    gap: 1rem;
-    padding: 0.55rem 0;
-    border-top: 1px solid #e3ddcb;
-    font-size: 0.9375rem;
-  }
-  .report dt {
-    font-weight: 700;
-  }
-  .report dd {
-    margin: 0;
-  }
-  .report .good dd {
-    color: #2b7a38;
-    font-weight: 600;
-  }
-  .report .flag dd {
-    color: var(--print-red);
-    font-weight: 600;
   }
   .guardrails {
     list-style: none;
@@ -2502,6 +2263,11 @@ const menu = [
   .guardrails p {
     margin: 0.6rem 0 0;
     color: var(--ink-soft);
+  }
+  .guardrails code,
+  .setup-note code,
+  .dish code {
+    font: 400 0.9em var(--mono);
   }
 
   /* Feature rows: a file window with a result card laid over it. */
@@ -2643,7 +2409,6 @@ const menu = [
   @media (max-width: 60rem) {
     .beyond,
     .factory-split,
-    .shift,
     .guardrails {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -2675,16 +2440,6 @@ const menu = [
   }
 
   @media (max-width: 40rem) {
-    .shift-log li {
-      grid-template-columns: 3.25rem minmax(0, 1fr);
-    }
-    .shift-text {
-      grid-column: 2;
-    }
-    .report dl div {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 0.1rem;
-    }
     .printout-head span:first-child {
       display: none;
     }

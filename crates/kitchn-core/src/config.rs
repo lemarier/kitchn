@@ -1,0 +1,970 @@
+//! kitchn's settings: `<home>/config.json`, written by `kitchn setup` and
+//! edited with `kitchn config edit`. Environment variables override them.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::home::Home;
+use crate::task::Agent;
+
+/// kitchn's settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
+pub struct Config {
+    /// The owner's name, as briefs and messages use it ("ask Dana").
+    pub owner: String,
+    /// New branches start with this (`dana/`). `KR_BRANCH_PREFIX` overrides.
+    pub branch_prefix: String,
+    /// Which agent and model work each post.
+    #[serde(skip_serializing_if = "Stations::is_unset")]
+    pub stations: Stations,
+    /// Warn and clean below this many GB free. `KR_MIN_FREE_GB` overrides.
+    pub min_free_gb: u64,
+    /// Line tables instead of full debug info in cooks' Rust builds.
+    /// `KR_LEAN_DEBUG` overrides.
+    pub lean_debug: bool,
+    /// The board's share of a sous-chef tab, in percent (the agent gets the
+    /// rest, below it).
+    pub board_share: u8,
+    /// Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`); 0: half the cores.
+    pub build_jobs: u16,
+    /// Parallel tests per test binary (`RUST_TEST_THREADS`); 0: a quarter of the cores.
+    pub test_threads: u16,
+    /// A process a task launched that runs longer than this is reported to
+    /// its sous-chef (once); 0: never. Nothing is stopped automatically.
+    pub process_alert_minutes: u32,
+    /// A working cook with no ping, screen change or question for this long
+    /// is asked for a status; still quiet after as long again, its sous-chef
+    /// is told. 0: never.
+    pub quiet_minutes: u32,
+    /// When an agent kitchn launched ends a turn by asking something in its
+    /// terminal without `kitchn ask`, its stop hook sends it back once to
+    /// ask through kitchn. Off: never sent back.
+    pub ask_guard: bool,
+    /// Each project memory file's size cap, in bytes: over it, accepting an
+    /// entry is refused and briefs include only this much.
+    pub memory_max_bytes: u64,
+    /// Whether the heartbeat starts a commis to refresh a project's accepted
+    /// context once it is stale. Off: only `kitchn context` makes one.
+    pub context_refresh: bool,
+    /// The accepted context is stale this many commits behind its branch.
+    pub context_refresh_commits: u32,
+    /// Or this many days old with any new commit on its branch.
+    pub context_refresh_days: u32,
+    /// The GitHub account (`gh auth status`) kitchn and its agents use;
+    /// none: gh's active account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gh_user: Option<String>,
+    /// Skills the briefs tell agents to use (`drafting`, …); a project's list
+    /// replaces this one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// Per-project overrides, by the checkout's folder name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectConfig>,
+}
+
+/// Who works one post: an agent and, optionally, its model. Unset fields
+/// fall back (project → global → kitchn's default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
+pub struct Station {
+    /// claude or codex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+    /// Passed to the agent as `--model`, as written; [`AGENT_DEFAULT`]
+    /// passes none, without taking a model from the global station.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// The `model` a project stores for "the agent's own default": unlike an
+/// unset model it does not take the global station's, and no `--model` is
+/// passed.
+pub const AGENT_DEFAULT: &str = "default";
+
+impl Station {
+    /// `self`, with `over`'s fields where set.
+    #[must_use]
+    pub fn overridden_by(&self, over: &Self) -> Self {
+        Self {
+            agent: over.agent.or(self.agent),
+            model: over.model.clone().or_else(|| self.model.clone()),
+        }
+    }
+
+    fn is_unset(&self) -> bool {
+        self.agent.is_none() && self.model.is_none()
+    }
+}
+
+/// A post in the brigade, each with its [`Station`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Post {
+    /// The project's coordinator.
+    SousChef,
+    /// Writes code for an issue (and its fix rounds).
+    Cook,
+    /// Checks a finished result, read only.
+    Inspector,
+    /// Reviews pull requests.
+    Expediter,
+    /// Researches a question.
+    Commis,
+    /// Plans and keeps issues tidy.
+    Gardener,
+}
+
+impl Post {
+    /// Every post, in the brigade's order.
+    pub const ALL: [Self; 6] = [
+        Self::SousChef,
+        Self::Cook,
+        Self::Inspector,
+        Self::Expediter,
+        Self::Commis,
+        Self::Gardener,
+    ];
+
+    /// Its name on screen.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SousChef => "Sous-chef",
+            Self::Cook => "Cook",
+            Self::Inspector => "Inspector",
+            Self::Expediter => "Expediter",
+            Self::Commis => "Commis",
+            Self::Gardener => "Gardener",
+        }
+    }
+
+    /// What it does, in one line.
+    #[must_use]
+    pub const fn what(self) -> &'static str {
+        match self {
+            Self::SousChef => "Coordinates the project in its tab, under the board.",
+            Self::Cook => "Writes the code for a task, and its fix rounds.",
+            Self::Inspector => "Checks a finished result, read only.",
+            Self::Expediter => "Reviews pull requests.",
+            Self::Commis => "Researches a question.",
+            Self::Gardener => "Plans and keeps issues tidy.",
+        }
+    }
+
+    /// kitchn's agent for it when no station sets one: `None` for the
+    /// inspector, which takes the agent that did not write the result.
+    #[must_use]
+    pub const fn default_agent(self) -> Option<Agent> {
+        match self {
+            Self::Inspector => None,
+            Self::Expediter => Some(Agent::Codex),
+            Self::SousChef | Self::Cook | Self::Commis | Self::Gardener => Some(Agent::Claude),
+        }
+    }
+}
+
+/// Every post's station.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
+pub struct Stations {
+    /// The sous-chef. Claude resumes it by the session id kitchn gives it;
+    /// Codex by the session kitchn finds in `~/.codex/sessions`.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub sous_chef: Station,
+    /// Cooks and their fix rounds.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub cook: Station,
+    /// Inspectors (default: the agent that did not write the result).
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub inspector: Station,
+    /// PR reviewers.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub expediter: Station,
+    /// Researchers.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub commis: Station,
+    /// Issue upkeep.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub gardener: Station,
+}
+
+impl Stations {
+    /// The station of `post`.
+    #[must_use]
+    pub const fn get(&self, post: Post) -> &Station {
+        match post {
+            Post::SousChef => &self.sous_chef,
+            Post::Cook => &self.cook,
+            Post::Inspector => &self.inspector,
+            Post::Expediter => &self.expediter,
+            Post::Commis => &self.commis,
+            Post::Gardener => &self.gardener,
+        }
+    }
+
+    /// The station of `post`, to edit.
+    pub const fn get_mut(&mut self, post: Post) -> &mut Station {
+        match post {
+            Post::SousChef => &mut self.sous_chef,
+            Post::Cook => &mut self.cook,
+            Post::Inspector => &mut self.inspector,
+            Post::Expediter => &mut self.expediter,
+            Post::Commis => &mut self.commis,
+            Post::Gardener => &mut self.gardener,
+        }
+    }
+
+    /// `self`, each station overridden by `over`'s where set.
+    #[must_use]
+    pub fn overridden_by(&self, over: &Self) -> Self {
+        Self {
+            sous_chef: self.sous_chef.overridden_by(&over.sous_chef),
+            cook: self.cook.overridden_by(&over.cook),
+            inspector: self.inspector.overridden_by(&over.inspector),
+            expediter: self.expediter.overridden_by(&over.expediter),
+            commis: self.commis.overridden_by(&over.commis),
+            gardener: self.gardener.overridden_by(&over.gardener),
+        }
+    }
+
+    /// What `self` sets that `base` does not already have: a project's
+    /// overrides, from its effective stations and the global ones.
+    #[must_use]
+    pub fn beyond(&self, base: &Self) -> Self {
+        let d = |a: &Station, b: &Station| Station {
+            agent: a.agent.filter(|x| Some(*x) != b.agent),
+            model: a.model.clone().filter(|x| Some(x) != b.model.as_ref()),
+        };
+        Self {
+            sous_chef: d(&self.sous_chef, &base.sous_chef),
+            cook: d(&self.cook, &base.cook),
+            inspector: d(&self.inspector, &base.inspector),
+            expediter: d(&self.expediter, &base.expediter),
+            commis: d(&self.commis, &base.commis),
+            gardener: d(&self.gardener, &base.gardener),
+        }
+    }
+
+    /// Whether nothing is set.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One project's overrides of [`Config`]; unset fields keep the global value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
+pub struct ProjectConfig {
+    /// The GitHub account for this project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gh_user: Option<String>,
+    /// Branch prefix for this project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_prefix: Option<String>,
+    /// This project's stations, over the global ones.
+    #[serde(skip_serializing_if = "Stations::is_unset")]
+    pub stations: Stations,
+    /// Skills for this project's agents, instead of the global list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+}
+
+/// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
+/// `opus`): it is passed to the agent as one argument.
+#[must_use]
+pub fn valid_model(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':' | '[' | ']'))
+}
+
+/// Whether `login` can be a GitHub login: letters, digits and single inner
+/// dashes, at most 39 characters. kitchn writes it into a script.
+#[must_use]
+pub fn valid_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 39
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            owner: "the owner".into(),
+            branch_prefix: "kitchn/".into(),
+            stations: Stations::default(),
+            min_free_gb: 30,
+            lean_debug: false,
+            board_share: 80,
+            build_jobs: 0,
+            test_threads: 0,
+            process_alert_minutes: 30,
+            quiet_minutes: 30,
+            ask_guard: true,
+            memory_max_bytes: 4096,
+            context_refresh: true,
+            context_refresh_commits: 50,
+            context_refresh_days: 14,
+            gh_user: None,
+            skills: Vec::new(),
+            projects: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Defaults from git's identity: the first name, and `<name>/` branches.
+    #[must_use]
+    pub fn from_git() -> Self {
+        Self::for_name(&git_user_name())
+    }
+
+    /// Defaults for an owner called `name` (empty: generic ones).
+    #[must_use]
+    pub fn for_name(name: &str) -> Self {
+        let first = name.split_whitespace().next().unwrap_or_default();
+        if first.is_empty() {
+            return Self::default();
+        }
+        let prefix: String = first
+            .to_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        Self {
+            owner: first.to_owned(),
+            branch_prefix: if prefix.is_empty() {
+                "kitchn/".into()
+            } else {
+                format!("{prefix}/")
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The settings for `project` (a checkout's folder name): its overrides
+    /// on top of the global ones.
+    #[must_use]
+    pub fn for_project(&self, project: &str) -> Self {
+        let mut c = self.clone();
+        if let Some(p) = self.projects.get(project) {
+            if p.gh_user.is_some() {
+                c.gh_user.clone_from(&p.gh_user);
+            }
+            if let Some(b) = &p.branch_prefix {
+                c.branch_prefix.clone_from(b);
+            }
+            c.stations = c.stations.overridden_by(&p.stations);
+            if let Some(s) = &p.skills {
+                c.skills.clone_from(s);
+            }
+        }
+        c
+    }
+
+    /// The agent and model for `post`: the station's, else kitchn's default
+    /// agent for that post (`None` for the inspector: the agent that did not
+    /// write the result, so each checks the other).
+    #[must_use]
+    pub fn station(&self, post: Post) -> (Option<Agent>, Option<String>) {
+        let s = self.stations.get(post);
+        let model = s.model.clone().filter(|m| m != AGENT_DEFAULT);
+        (s.agent.or(post.default_agent()), model)
+    }
+
+    /// The cook's agent: its station's, else claude.
+    #[must_use]
+    pub fn cook_agent(&self) -> Agent {
+        self.station(Post::Cook).0.unwrap_or(Agent::Claude)
+    }
+
+    /// Compile jobs per tab: the setting, else half of `cores` (at least 2).
+    #[must_use]
+    pub fn jobs(&self, cores: u16) -> u16 {
+        if self.build_jobs > 0 {
+            self.build_jobs
+        } else {
+            (cores / 2).max(2)
+        }
+    }
+
+    /// Test threads per test binary: the setting, else a quarter of `cores`
+    /// (at least 2).
+    #[must_use]
+    pub fn threads(&self, cores: u16) -> u16 {
+        if self.test_threads > 0 {
+            self.test_threads
+        } else {
+            (cores / 4).max(2)
+        }
+    }
+
+    /// Refuses settings kitchn cannot use safely.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] naming the bad value.
+    pub fn validate(&self) -> Result<()> {
+        let all =
+            std::iter::once(&self.stations).chain(self.projects.values().map(|p| &p.stations));
+        for st in all {
+            if let Some(m) = Post::ALL
+                .iter()
+                .filter_map(|p| st.get(*p).model.as_deref())
+                .find(|m| !valid_model(m))
+            {
+                return Err(Error::Invalid(format!("{m:?} is not a model name")));
+            }
+        }
+        if self.memory_max_bytes == 0 {
+            return Err(Error::Invalid(
+                "memoryMaxBytes is 0: project memory needs room (default 4096)".into(),
+            ));
+        }
+        if self.context_refresh_commits == 0 || self.context_refresh_days == 0 {
+            return Err(Error::Invalid(
+                "contextRefreshCommits and contextRefreshDays must be at least 1; set contextRefresh to false to stop refreshes".into(),
+            ));
+        }
+        let users = self
+            .gh_user
+            .iter()
+            .chain(self.projects.values().filter_map(|p| p.gh_user.as_ref()));
+        for u in users {
+            if !valid_login(u) {
+                return Err(Error::Invalid(format!("{u:?} is not a GitHub login")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings file.
+    #[must_use]
+    pub fn path(home: &Home) -> PathBuf {
+        home.root().join("config.json")
+    }
+
+    /// The settings: the file, else git's defaults; then the environment.
+    ///
+    /// # Errors
+    /// [`Error::Record`] when the file exists but is not valid JSON.
+    pub fn load(home: &Home) -> Result<Self> {
+        let mut c = Self::read(home)?;
+        c.apply_env(|k| std::env::var(k).ok());
+        Ok(c)
+    }
+
+    /// The settings as stored (the file, else git's defaults), without
+    /// environment overrides: what an editor of the file starts from. An
+    /// `owner` or `branchPrefix` the file leaves out comes from git, as it
+    /// does when there is no file, so `{}` and no file agree.
+    ///
+    /// # Errors
+    /// [`Error::Record`] when the file exists but is not valid JSON;
+    /// [`Error::Invalid`] when a value is unusable.
+    pub fn read(home: &Home) -> Result<Self> {
+        Self::read_with(home, git_user_name)
+    }
+
+    /// [`Config::read`], with git's `user.name` from `git_name`, asked only
+    /// when a default needs it.
+    fn read_with(home: &Home, git_name: impl FnOnce() -> String) -> Result<Self> {
+        let path = Self::path(home);
+        let c = match fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text, git_name).map_err(|source| Error::Record {
+                path: path.clone(),
+                source,
+            })?,
+            Err(_) => Self::for_name(&git_name()),
+        };
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// The settings in `text`, with an `owner` or `branchPrefix` it leaves
+    /// out taken from `git_name`'s defaults.
+    fn parse(text: &str, git_name: impl FnOnce() -> String) -> serde_json::Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        let has_owner = value.get("owner").is_some();
+        let has_prefix = value.get("branchPrefix").is_some();
+        let mut c: Self = serde_json::from_value(value)?;
+        if !(has_owner && has_prefix) {
+            let git = Self::for_name(&git_name());
+            if !has_owner {
+                c.owner = git.owner;
+            }
+            if !has_prefix {
+                c.branch_prefix = git.branch_prefix;
+            }
+        }
+        Ok(c)
+    }
+
+    /// Environment overrides, read through `var`.
+    pub fn apply_env(&mut self, var: impl Fn(&str) -> Option<String>) {
+        if let Some(p) = var("KR_BRANCH_PREFIX").filter(|v| !v.is_empty()) {
+            self.branch_prefix = p;
+        }
+        if let Some(gb) = var("KR_MIN_FREE_GB").and_then(|v| v.parse().ok()) {
+            self.min_free_gb = gb;
+        }
+        if var("KR_LEAN_DEBUG").is_some_and(|v| !v.is_empty()) {
+            self.lean_debug = true;
+        }
+    }
+
+    /// Writes the settings, readable and stable for an editor.
+    ///
+    /// # Errors
+    /// [`Error::Write`] when the file cannot be written.
+    pub fn save(&self, home: &Home) -> Result<PathBuf> {
+        let path = Self::path(home);
+        write_json(&path, self)?;
+        Ok(path)
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|source| Error::Write {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|source| Error::Record {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text + "\n").map_err(|source| Error::Write {
+        path: tmp.clone(),
+        source,
+    })?;
+    fs::rename(&tmp, path).map_err(|source| Error::Write {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// git's global `user.name`; empty when git has none or cannot run.
+fn git_user_name() -> String {
+    Command::new("git")
+        .args(["config", "--global", "user.name"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A house in a temporary folder, with `text` as its settings file
+    /// (none when `None`).
+    fn house(text: Option<&str>) -> (tempfile::TempDir, Home) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        if let Some(text) = text {
+            fs::write(Config::path(&home), text).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        (tmp, home)
+    }
+
+    #[test]
+    fn an_empty_file_gives_the_same_defaults_as_no_file() {
+        let (_a, none) = house(None);
+        let (_b, empty) = house(Some("{}"));
+        let missing = Config::read_with(&none, || "Dana Q. Smith".into());
+        let blank = Config::read_with(&empty, || "Dana Q. Smith".into());
+        let (missing, blank) = (
+            missing.unwrap_or_else(|e| unreachable!("{e}")),
+            blank.unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        assert_eq!(blank, missing);
+        assert_eq!(
+            (blank.owner.as_str(), blank.branch_prefix.as_str()),
+            ("Dana", "dana/")
+        );
+    }
+
+    #[test]
+    fn a_partial_file_takes_only_what_it_leaves_out_from_git() {
+        let (_t, home) = house(Some(r#"{"owner":"Sam"}"#));
+        let c = Config::read_with(&home, || "Dana".into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.owner.as_str(), c.branch_prefix.as_str()),
+            ("Sam", "dana/")
+        );
+        let (_u, home) = house(Some(r#"{"branchPrefix":"acme/"}"#));
+        let c = Config::read_with(&home, || "Dana".into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.owner.as_str(), c.branch_prefix.as_str()),
+            ("Dana", "acme/")
+        );
+    }
+
+    #[test]
+    fn a_file_with_both_never_asks_git() {
+        let (_t, home) = house(Some(r#"{"owner":"Sam","branchPrefix":"sam/"}"#));
+        let c = Config::read_with(&home, || unreachable!("git asked"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.owner.as_str(), c.branch_prefix.as_str()),
+            ("Sam", "sam/")
+        );
+    }
+
+    #[test]
+    fn without_a_git_name_an_empty_file_keeps_generic_defaults() {
+        let (_t, home) = house(Some("{}"));
+        let c = Config::read_with(&home, String::new).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn a_broken_or_mistyped_file_is_still_refused() {
+        for text in ["{", r#"{"owner": 3}"#, r#"{"branchPrefix": null}"#] {
+            let (_t, home) = house(Some(text));
+            assert!(
+                matches!(
+                    Config::read_with(&home, || "Dana".into()),
+                    Err(Error::Record { .. })
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_skills_list_replaces_the_global_one() {
+        let c: Config = serde_json::from_value(serde_json::json!({
+            "skills": ["writing"],
+            "projects": { "specs": { "skills": ["drafting"] }, "eu": {} }
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.for_project("specs").skills, ["drafting"]);
+        assert_eq!(c.for_project("eu").skills, ["writing"]);
+        assert!(Config::default().for_project("x").skills.is_empty());
+    }
+
+    #[test]
+    fn the_ask_guard_is_on_unless_turned_off() {
+        let parse = |v: serde_json::Value| {
+            serde_json::from_value::<Config>(v).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        assert!(Config::default().ask_guard);
+        assert!(parse(serde_json::json!({ "owner": "Dana" })).ask_guard);
+        assert!(!parse(serde_json::json!({ "askGuard": false })).ask_guard);
+        assert!(serde_json::from_value::<Config>(serde_json::json!({ "askGuard": "no" })).is_err());
+    }
+
+    #[test]
+    fn defaults_from_a_name() {
+        let c = Config::for_name("Dana Q. Smith");
+        assert_eq!(
+            (c.owner.as_str(), c.branch_prefix.as_str()),
+            ("Dana", "dana/")
+        );
+        assert_eq!(Config::for_name("  "), Config::default());
+        assert_eq!(Config::for_name("Zoë").branch_prefix, "zo/");
+    }
+
+    #[test]
+    fn file_round_trips_and_fills_missing_fields() {
+        let (_t, home) = house(Some(r#"{"owner":"Dana","minFreeGb":50}"#));
+        let c = Config::read_with(&home, String::new).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (c.owner.as_str(), c.min_free_gb, c.branch_prefix.as_str()),
+            ("Dana", 50, "kitchn/")
+        );
+        c.save(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            fs::read_to_string(Config::path(&home))
+                .unwrap_or_default()
+                .contains("\"branchPrefix\": \"kitchn/\"")
+        );
+    }
+
+    #[test]
+    fn a_project_agent_default_takes_no_global_model() {
+        let mut c = Config::for_name("Dana");
+        c.stations.cook.model = Some("sonnet".into());
+        let mut eu = ProjectConfig::default();
+        eu.stations.cook = Station {
+            agent: Some(Agent::Codex),
+            model: Some(AGENT_DEFAULT.into()),
+        };
+        c.projects.insert("eu".into(), eu);
+        c.validate().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            c.for_project("eu").station(Post::Cook),
+            (Some(Agent::Codex), None)
+        );
+        // Unset instead: the global model is still taken.
+        if let Some(eu) = c.projects.get_mut("eu") {
+            eu.stations.cook.model = None;
+        }
+        assert_eq!(
+            c.for_project("eu").station(Post::Cook).1.as_deref(),
+            Some("sonnet")
+        );
+        // Globally it is the same as unset.
+        c.stations.cook.model = Some(AGENT_DEFAULT.into());
+        assert_eq!(c.station(Post::Cook).1, None);
+    }
+
+    #[test]
+    fn stations_fall_back_project_then_global_then_default() {
+        let mut c = Config::for_name("Dana");
+        c.stations.cook = Station {
+            agent: Some(Agent::Claude),
+            model: Some("claude-opus-5-5".into()),
+        };
+        c.stations.inspector.agent = Some(Agent::Codex);
+        c.projects.insert(
+            "eu".into(),
+            ProjectConfig {
+                stations: Stations {
+                    cook: Station {
+                        agent: None,
+                        model: Some("claude-fable-5-2".into()),
+                    },
+                    ..Stations::default()
+                },
+                ..ProjectConfig::default()
+            },
+        );
+        let eu = c.for_project("eu");
+        assert_eq!(
+            eu.station(Post::Cook),
+            (Some(Agent::Claude), Some("claude-fable-5-2".into()))
+        );
+        assert_eq!(eu.station(Post::Inspector), (Some(Agent::Codex), None));
+        assert_eq!(
+            c.for_project("x").station(Post::Cook).1.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            Config::for_name("Dana").station(Post::Inspector),
+            (None, None)
+        );
+        assert_eq!(
+            Config::for_name("Dana").station(Post::Expediter).0,
+            Some(Agent::Codex)
+        );
+    }
+
+    #[test]
+    fn every_post_has_its_station_and_default() {
+        let mut s = Stations::default();
+        for (i, p) in Post::ALL.iter().enumerate() {
+            s.get_mut(*p).model = Some(format!("m{i}"));
+        }
+        assert_eq!(s.sous_chef.model.as_deref(), Some("m0"));
+        assert_eq!(s.gardener.model.as_deref(), Some("m5"));
+        assert_eq!(
+            Post::ALL.map(|p| s.get(p).model.clone().unwrap_or_default()),
+            ["m0", "m1", "m2", "m3", "m4", "m5"]
+        );
+        assert_eq!(
+            Post::ALL.map(Post::default_agent),
+            [
+                Some(Agent::Claude),
+                Some(Agent::Claude),
+                None,
+                Some(Agent::Codex),
+                Some(Agent::Claude),
+                Some(Agent::Claude)
+            ]
+        );
+    }
+
+    #[test]
+    fn beyond_keeps_only_what_differs() {
+        let global = Stations {
+            cook: Station {
+                agent: Some(Agent::Claude),
+                model: Some("a".into()),
+            },
+            ..Stations::default()
+        };
+        let eff = Stations {
+            cook: Station {
+                agent: Some(Agent::Claude),
+                model: Some("b".into()),
+            },
+            ..Stations::default()
+        };
+        assert_eq!(
+            eff.beyond(&global).cook,
+            Station {
+                agent: None,
+                model: Some("b".into())
+            }
+        );
+        assert!(global.beyond(&global).is_unset());
+    }
+
+    #[test]
+    fn a_codex_sous_chef_is_accepted_and_odd_models_are_refused() {
+        let mut c = Config::for_name("Dana");
+        c.stations.sous_chef.agent = Some(Agent::Codex);
+        assert!(c.validate().is_ok());
+        c.projects.insert("eu".into(), ProjectConfig::default());
+        if let Some(p) = c.projects.get_mut("eu") {
+            p.stations.gardener.model = Some("luna sol".into());
+        }
+        assert!(
+            c.validate()
+                .is_err_and(|e| e.to_string().contains("luna sol")),
+            "a project's model is checked too"
+        );
+        let mut c = Config::for_name("Dana");
+        c.stations.cook.model = Some("opus; rm -rf".into());
+        assert!(c.validate().is_err());
+        c.stations.cook.model = Some("claude-opus-5-5[1m]".into());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn project_overrides_only_what_they_set() {
+        let mut c = Config::for_name("Dana");
+        c.projects.insert(
+            "eu".into(),
+            ProjectConfig {
+                gh_user: Some("dana-work".into()),
+                stations: Stations {
+                    cook: Station {
+                        agent: Some(Agent::Codex),
+                        model: None,
+                    },
+                    ..Stations::default()
+                },
+                ..ProjectConfig::default()
+            },
+        );
+        let eu = c.for_project("eu");
+        assert_eq!(
+            (
+                eu.gh_user.as_deref(),
+                eu.cook_agent(),
+                eu.branch_prefix.as_str()
+            ),
+            (Some("dana-work"), Agent::Codex, "dana/")
+        );
+        assert_eq!(c.for_project("other").gh_user, None);
+        let text = serde_json::to_string(&c).unwrap_or_default();
+        assert!(
+            text.contains(
+                r#""projects":{"eu":{"ghUser":"dana-work","stations":{"cook":{"agent":"codex"}}}}"#
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn job_limits_follow_the_cores_unless_set() {
+        let mut c = Config::default();
+        assert_eq!((c.jobs(12), c.threads(12)), (6, 3));
+        assert_eq!((c.jobs(1), c.threads(1)), (2, 2));
+        c.build_jobs = 3;
+        c.test_threads = 1;
+        assert_eq!((c.jobs(12), c.threads(12)), (3, 1));
+    }
+
+    #[test]
+    fn logins_are_checked() {
+        for ok in ["lemarier", "david-crabnebula", "a1"] {
+            assert!(valid_login(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            "a--b",
+            "a b",
+            "a;rm",
+            "a\"b",
+            &"x".repeat(40),
+        ] {
+            assert!(!valid_login(bad), "{bad}");
+        }
+        let mut c = Config::default();
+        c.projects.insert(
+            "p".into(),
+            ProjectConfig {
+                gh_user: Some("x$(id)".into()),
+                ..ProjectConfig::default()
+            },
+        );
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn context_refresh_reads_its_settings_and_refuses_a_zero_bound() {
+        let c: Config = serde_json::from_str(
+            r#"{"contextRefresh":false,"contextRefreshCommits":10,"contextRefreshDays":3}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (
+                c.context_refresh,
+                c.context_refresh_commits,
+                c.context_refresh_days
+            ),
+            (false, 10, 3)
+        );
+        let d = Config::default();
+        assert_eq!(
+            (
+                d.context_refresh,
+                d.context_refresh_commits,
+                d.context_refresh_days
+            ),
+            (true, 50, 14)
+        );
+        for (commits, days) in [(0, 14), (50, 0)] {
+            let c = Config {
+                context_refresh_commits: commits,
+                context_refresh_days: days,
+                ..Config::default()
+            };
+            assert!(c.validate().is_err(), "{commits} {days}");
+        }
+    }
+
+    #[test]
+    fn bad_file_is_an_error_and_env_overrides() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        fs::write(Config::path(&home), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(Config::load(&home).is_err() && Config::read(&home).is_err());
+        let mut c = Config::default();
+        c.apply_env(|k| match k {
+            "KR_BRANCH_PREFIX" => Some("x/".into()),
+            "KR_MIN_FREE_GB" => Some("12".into()),
+            "KR_LEAN_DEBUG" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(
+            (c.branch_prefix.as_str(), c.min_free_gb, c.lean_debug),
+            ("x/", 12, true)
+        );
+    }
+}

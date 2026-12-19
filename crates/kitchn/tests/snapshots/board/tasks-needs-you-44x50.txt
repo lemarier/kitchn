@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Q 2  Mem 2  Setup
+ kitchn acme               sous ●     182Gi
+────────────────────────────────────────────
+ NEEDS YOU                                3
+ ▌? Q3  cook #35 is sound. Push dana…   24m
+  ✗ #39   dark mode for the settings…    2h
+  ↑ #35   paginate the audit log end…   25m
+
+ SETTLED  f shows                         2
+────────────────────────────────────────────
+ Q3  sous-chef · a…  to you · asked 24m ago
+
+ cook #35 is sound. Push
+ dana/paginate-the-audit-log-endpoint (3
+ commits) and open its pull request?
+
+ ── what a yes sends
+ cook #35 · dana/paginate-the-audit-log-en…
+ 3 commits on a branch never pushed  ·  3
+ files +246 −37
+   9c1e2a4 test(audit): cover cursor edges
+   51ab0f3 feat(audit): paginate with a cu…
+   e07d6c2 refactor(audit): split the query
+      +84  −31 src/audit/query.rs
+      +22   −6 src/audit/routes.rs
+     +140   −0 tests/audit_pages.rs
+
+ ── your answer
+ ❯ 1. push and open the PR  recommended
+   2. not yet
+   3. type your own answer
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ⏎ answer   n new cook   / search   f filter
+ ↑↓ move   [ ] views   r refresh   q quit
+ 1-3 choose

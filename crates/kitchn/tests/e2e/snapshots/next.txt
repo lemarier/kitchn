@@ -1,0 +1,9 @@
+1 ready to cook · 2 waiting
+
+READY
+  #3  Show the cart total in the header  part of #5
+WAITING
+  #4  Email the receipt  blocked by #3
+  #5  Checkout  tracking issue: 0/2 done
+
+next: kitchn cook 3

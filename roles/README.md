@@ -4,6 +4,11 @@ The eight cards in this directory are generic responsibility and evidence
 contracts. They start no processes and grant no authority. House specializations
 and repository instructions are loaded separately from task-pinned revisions.
 
+[`standards/`](standards/README.md) holds the engineering standards workers read
+with their card: how to work, write, research, plan, test, commit, stack and
+review, plus Rust, TypeScript and embedded rules. kitchn lists the ones each
+brief needs. They are not role cards and are not part of the role-card digest.
+
 ## Adopt a repository
 
 A house owner supplies a reviewed `HouseConfig` JSON document and a verified

@@ -1,0 +1,36 @@
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ READY TO COOK                                3 │ #45 Retry failed webhook deliveries from the dashboard
+ ▌#45    Retry failed webhook deliveries from…  │
+  #48    Show the API key's rate limit in the…  │ state     ready to cook
+  #50    Document the export formats for fina…  │ why       ready · part of #40
+                                                │
+ WAITING                                      4 │ ⏎ starts a cook on #45
+  #46    Alert when the webhook queue backs up  │
+  #49    Audit log: filter by actor             │
+  #43    Remove the legacy session store        │
+  #40    Billing reliability                    │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ ⏎ cook   ↑↓ select   r refresh   [ ] views   q quit

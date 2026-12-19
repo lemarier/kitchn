@@ -1,0 +1,850 @@
+//! `kitchn expedite`: a read-only expediter reviews a pull or merge request at
+//! its exact head, in a detached worktree.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{
+    Agent, Briefs, Card, ExpediteBrief, Home, Reader, RexCli, Role, TaskId, TaskMeta, TaskState,
+    install_standards, output_path, role_card, standards_for, state_of,
+};
+
+use crate::change_head::{ChangeHead, ChangeState, CommitSha};
+use crate::launch::{Headless, repo_place};
+use crate::repo::Repo;
+use crate::util::{now_utc, say};
+
+/// The options of `kitchn expedite`.
+pub struct ExpediteArgs<'a> {
+    /// A folder inside the repository.
+    pub dir: &'a Path,
+    /// The repository the request was picked from, when the caller knows it.
+    pub repo: Option<&'a str>,
+    /// The pull or merge request.
+    pub number: u64,
+    /// The reviewing agent (default: the expediter station's, else Codex).
+    pub agent: Option<Agent>,
+    /// `--model` for the agent.
+    pub model: Option<String>,
+    /// Review again at a head already reviewed.
+    pub again: bool,
+}
+
+/// Refuses a review when the request was picked from another repository
+/// than the one origin resolves to: the same number there is another change.
+fn same_repo(have: &str, picked: Option<&str>) -> Result<()> {
+    match picked {
+        Some(want) if want != have => bail!(
+            "origin resolves to {have}, not {want}: no review started; pick the request in {have}"
+        ),
+        Some(_) | None => Ok(()),
+    }
+}
+
+/// A review's task id: `<repo>-pr<N>-<sha7>`, one per head.
+///
+/// # Errors
+/// When the repository's name makes no valid id.
+pub fn task_id(repo_name: &str, number: u64, head: &CommitSha) -> Result<TaskId> {
+    Ok(TaskId::fresh(&format!(
+        "{repo_name}-pr{number}-{}",
+        head.short()
+    ))?)
+}
+
+/// Refuses a change that is merged or closed.
+fn require_open(change: &ChangeHead) -> Result<()> {
+    match change.state {
+        ChangeState::Open => Ok(()),
+        ChangeState::Merged | ChangeState::Closed => {
+            bail!("#{} is not open ({})", change.number, change.state)
+        }
+    }
+}
+
+/// Whether a review may start at a head: once per head without `--again`, and
+/// never beside a review of that head that still runs.
+fn check_rerun(id: &TaskId, earlier: Option<&TaskState>, again: bool, out: &Path) -> Result<()> {
+    match earlier {
+        Some(state) if !again => bail!(
+            "an expediter already ran at this head ({id}, {state}): {}; pass --again to rerun",
+            out.display()
+        ),
+        Some(state @ (TaskState::Starting | TaskState::Working | TaskState::Blocked(_))) => {
+            bail!("the review {id} is still {state}; wait for it before --again")
+        }
+        Some(TaskState::Done | TaskState::Failed) | None => Ok(()),
+    }
+}
+
+/// The reviewing agent and model: the flags, else the Expediter station's,
+/// else Codex and the agent's own model. The station's model
+/// goes only with the station's agent: a Claude model means nothing to Codex.
+fn pick_agent(
+    flag_agent: Option<Agent>,
+    flag_model: Option<String>,
+    (station_agent, station_model): (Option<Agent>, Option<String>),
+) -> (Agent, Option<String>) {
+    let chosen = flag_agent.or(station_agent).unwrap_or(Agent::Codex);
+    let model =
+        flag_model.or_else(|| station_model.filter(|_| station_agent.is_none_or(|s| s == chosen)));
+    (chosen, model)
+}
+
+/// The commit `origin` serves now at the change's head ref; empty when none.
+///
+/// # Errors
+/// When there is no `origin` or it cannot be asked.
+pub fn served_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
+    if !repo.has_origin() {
+        bail!("the checkout has no origin remote to check the head against");
+    }
+    let head_ref = repo.host.change_ref(change)?;
+    let serves = repo.git(&["ls-remote", "origin", &head_ref])?;
+    Ok(serves
+        .lines()
+        .find_map(|l| l.split_whitespace().next())
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// Why `served` (what `origin` serves) is not the head the code host
+/// reported, if it is not: the head moved, or the host's report trails a push.
+#[must_use]
+pub fn moved(change: &ChangeHead, served: &str) -> Option<String> {
+    (served != change.head.as_str()).then(|| {
+        format!(
+            "#{} head is moving: the code host reports {}, origin serves {}; rerun",
+            change.number,
+            change.head.short(),
+            served.get(..7).filter(|s| !s.is_empty()).unwrap_or("none")
+        )
+    })
+}
+
+/// The review recorded as `id`, if any; an unreadable record is an error,
+/// not an absence.
+///
+/// # Errors
+/// When the record exists but cannot be read.
+pub fn load_review(home: &Home, id: &TaskId) -> Result<Option<TaskMeta>> {
+    match home.load(id) {
+        Ok(m) => Ok(Some(m)),
+        Err(kitchn_core::Error::NoTask(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether a record is a review of `repo`'s change `number` (two checkouts
+/// can share a folder name).
+#[must_use]
+pub fn reviews_change(meta: &TaskMeta, repo: &str, number: u64) -> bool {
+    meta.role == Role::Expediter && meta.repo == repo && meta.pr == Some(number)
+}
+
+/// Whether a record is the review of `repo`'s change `number` at exactly
+/// `head` (a seven-digit id can be shared by two heads).
+#[must_use]
+pub fn reviews(meta: &TaskMeta, repo: &str, number: u64, head: &CommitSha) -> bool {
+    reviews_change(meta, repo, number) && meta.extra_str("head").as_deref() == Some(head.as_str())
+}
+
+/// A claim on starting one review, so two `kitchn expedite` calls never
+/// start two writers: a file made only if absent, removed when dropped.
+#[derive(Debug)]
+struct Claim(PathBuf);
+
+impl Claim {
+    fn take(tdir: &Path) -> Result<Self> {
+        fs::create_dir_all(tdir).with_context(|| format!("creating {}", tdir.display()))?;
+        let path = tdir.join("starting.lock");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(Self(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
+                "another kitchn expedite is starting this review; if none is, remove {}",
+                path.display()
+            ),
+            Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // Best effort: a leftover claim names itself in the next refusal.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Fetches the change's head and its target branch; returns the merge base.
+/// Refuses when the head the code host gave is not the one it serves now.
+fn fetch_head(repo: &Repo, change: &ChangeHead) -> Result<String> {
+    if !repo.has_origin() {
+        bail!("the checkout has no origin remote to fetch the head from");
+    }
+    let head_ref = repo.host.change_ref(change)?;
+    repo.git(&["fetch", "-q", "origin", &head_ref])
+        .with_context(|| format!("fetching {head_ref}"))?;
+    if let Some(why) = moved(change, &served_head(repo, change)?) {
+        bail!(why);
+    }
+    repo.git(&[
+        "cat-file",
+        "-e",
+        &format!("{}^{{commit}}", change.head.as_str()),
+    ])
+    .with_context(|| format!("commit {} did not arrive", change.head.short()))?;
+    let base = &change.base_branch;
+    repo.git(&[
+        "fetch",
+        "-q",
+        "origin",
+        &format!("+refs/heads/{base}:refs/remotes/origin/{base}"),
+    ])
+    .with_context(|| format!("fetching the target branch {base}"))?;
+    Ok(repo
+        .git(&[
+            "merge-base",
+            change.head.as_str(),
+            &format!("refs/remotes/origin/{base}"),
+        ])?
+        .trim()
+        .to_owned())
+}
+
+/// Refuses a kept checkout that is not detached, clean, at exactly the head.
+/// Changes nothing in it.
+fn check_checkout(wt: &Path, head: &CommitSha) -> Result<()> {
+    let at = |args: &[&str]| crate::repo::run("git", args, Some(wt));
+    let now = at(&["rev-parse", "HEAD"])
+        .with_context(|| format!("{} is not a git checkout", wt.display()))?;
+    if now.trim() != head.as_str() {
+        bail!(
+            "{} is at {}, not {}: move it away to review again",
+            wt.display(),
+            now.trim(),
+            head.short()
+        );
+    }
+    if at(&["symbolic-ref", "-q", "HEAD"]).is_ok() {
+        bail!("{} is on a branch, not detached at the head", wt.display());
+    }
+    if !at(&["status", "--porcelain"])?.trim().is_empty() {
+        bail!(
+            "{} has local changes: move them away to review again",
+            wt.display()
+        );
+    }
+    Ok(())
+}
+
+/// A detached checkout at the head; a kept one must still be exactly that.
+fn detached_worktree(repo: &Repo, wt: &Path, head: &CommitSha) -> Result<()> {
+    if wt.exists() {
+        return check_checkout(wt, head);
+    }
+    if let Some(parent) = wt.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        &wt.display().to_string(),
+        head.as_str(),
+    ])
+    .map(drop)
+}
+
+fn render_brief(
+    home: &Home,
+    repo: &Repo,
+    change: &ChangeHead,
+    base: &str,
+    wt: &Path,
+) -> Result<String> {
+    let standards_dir = install_standards(home.root())?;
+    let memory =
+        crate::memory::for_project_brief(home, &repo.project, kitchn_core::MemoryFile::Expediter);
+    Ok(Briefs::new()?.render(
+        "expedite.md",
+        &ExpediteBrief {
+            slug: repo.slug.clone(),
+            host: repo.host.kind().to_owned(),
+            number: change.number,
+            base: base.to_owned(),
+            head: change.head.to_string(),
+            worktree: wt.display().to_string(),
+            role_card: role_card(Card::Expediter),
+            standards_dir: standards_dir.display().to_string(),
+            standards: standards_for(Reader::Reviewer, wt)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            title: change.title.clone(),
+            url: change.url.clone(),
+            body: change.body.clone(),
+        },
+        &memory,
+    )?)
+}
+
+fn record(
+    id: &TaskId,
+    repo: &Repo,
+    change: &ChangeHead,
+    base: &str,
+    wt: PathBuf,
+    agent: Agent,
+) -> TaskMeta {
+    let mut extra = BTreeMap::new();
+    extra.insert("head".into(), change.head.as_str().into());
+    extra.insert("base".into(), base.into());
+    TaskMeta {
+        id: id.clone(),
+        role: Role::Expediter,
+        repo: repo.slug.clone(),
+        root: repo.root.clone(),
+        worktree: Some(wt),
+        agent,
+        window: None,
+        block: None,
+        issue: None,
+        pr: Some(change.number),
+        branch: None,
+        subject: None,
+        created_at: Some(now_utc()),
+        released_at: None,
+        done: None,
+        extra,
+    }
+}
+
+/// The record under `id`, refused unless it is this review; with its state.
+fn earlier_review(
+    home: &Home,
+    rex: &RexCli,
+    id: &TaskId,
+    repo: &Repo,
+    change: &ChangeHead,
+) -> Result<Option<(TaskMeta, TaskState)>> {
+    match load_review(home, id)? {
+        Some(m) if !reviews(&m, &repo.slug, change.number, &change.head) => bail!(
+            "task {id} is not the review of {} #{} at {}: refusing to replace it",
+            repo.slug,
+            change.number,
+            change.head
+        ),
+        Some(m) => {
+            let state = state_of(home, &m, rex)?;
+            Ok(Some((m, state)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Puts the records right after a review's pane did not open. Headless kept
+/// the last result, so the `earlier` record that goes with it is put back,
+/// keeping a release or protection made since it was read; a first review's
+/// record is marked launch failed, so it reads failed and `--again` may
+/// retry it.
+fn unopened(home: &Home, earlier: Option<&TaskMeta>, meta: &mut TaskMeta) -> Result<()> {
+    if let Some(prev) = earlier {
+        // The earlier record again, with a release or protection made
+        // meanwhile; a release it had stays (the rerun's record had none).
+        home.update(&prev.id, |now| {
+            let released = now.released_at.take().or_else(|| prev.released_at.clone());
+            let protected = now.extra.get("protected_at").cloned();
+            *now = prev.clone();
+            now.released_at = released;
+            match protected {
+                Some(at) => now.extra.insert("protected_at".into(), at),
+                None => now.extra.remove("protected_at"),
+            };
+        })?;
+        Ok(())
+    } else {
+        meta.extra.insert(
+            kitchn_core::LAUNCH_FAILED.into(),
+            serde_json::Value::Bool(true),
+        );
+        crate::launch::save_launched_locked(home, meta)
+    }
+}
+
+/// `kitchn expedite`.
+pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let repo = Repo::resolve(args.dir)?;
+    same_repo(&repo.host.repo(), args.repo)?;
+    let change = repo.host.change_head(args.number)?;
+    require_open(&change)?;
+    let id = task_id(&repo.name, change.number, &change.head)?;
+    let tdir = home.task_dir(&id);
+    // Held until the pane and its record are saved.
+    let _claim = Claim::take(&tdir)?;
+    let earlier = earlier_review(&home, &rex, &id, &repo, &change)?;
+    let review = tdir.join(Role::Expediter.output_file());
+    check_rerun(&id, earlier.as_ref().map(|(_, s)| s), args.again, &review)?;
+
+    let (agent, model) = pick_agent(
+        args.agent,
+        args.model.clone(),
+        crate::launch::station(&home, &repo.root, kitchn_core::Post::Expediter)?,
+    );
+    // Before anything is replaced: a missing agent must not cost the last review.
+    crate::launch::agent_bin(agent)?;
+    let base = fetch_head(&repo, &change)?;
+    let wt = home.root().join("worktrees").join(&repo.name).join(format!(
+        "pr{}-{}",
+        change.number,
+        change.head.short()
+    ));
+    detached_worktree(&repo, &wt, &change.head)?;
+    let brief = render_brief(&home, &repo, &change, &base, &wt)?;
+    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+
+    // Placed before the record is replaced, so a refusal here leaves none.
+    let place = repo_place(&rex, &repo.project)?;
+    let mut meta = record(&id, &repo, &change, &base, wt.clone(), agent);
+    crate::launch::save_new_in_worktree(&home, &meta)?;
+    let out = output_path(&home, &meta);
+    let opened = Headless {
+        title: format!("expedite #{}", change.number),
+        cwd: &wt,
+        task_id: id.as_str(),
+        task_dir: &tdir,
+        agent,
+        args: crate::launch::model_args(model),
+        prompt: brief,
+        out: &out,
+        place,
+    }
+    .open(&rex, &home);
+    let pane = match opened {
+        Ok(pane) => pane,
+        // Its pane may run: the new record stays starting.
+        Err(e) if crate::launch::open_unconfirmed(&e) => {
+            return Err(crate::launch::left_starting(&e, &id));
+        }
+        Err(e) => {
+            unopened(&home, earlier.as_ref().map(|(m, _)| m), &mut meta)?;
+            return Err(e);
+        }
+    };
+    meta.window = Some(pane.window);
+    meta.block = Some(pane.block.clone());
+    crate::launch::save_launched_locked(&home, &meta)?;
+    println!("{id}\t{}\t{}", pane.block, out.display());
+    say(&format!(
+        "Review of #{} started with {agent} in {}",
+        change.number, repo.name
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_host::CodeHost;
+
+    #[test]
+    fn a_request_picked_from_another_repository_is_refused() {
+        let err = same_repo("acme/app", Some("acme/other"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.starts_with("origin resolves to acme/app, not acme/other"),
+            "{err}"
+        );
+        assert!(same_repo("acme/app", Some("acme/app")).is_ok());
+        assert!(same_repo("acme/app", None).is_ok());
+    }
+
+    fn sha() -> CommitSha {
+        CommitSha::new("abcdef0123456789abcdef0123456789abcdef01")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn change(state: ChangeState) -> ChangeHead {
+        ChangeHead {
+            number: 12,
+            title: "t".into(),
+            body: String::new(),
+            url: String::new(),
+            state,
+            head: sha(),
+            head_branch: "ana/export".into(),
+            base_branch: "main".into(),
+        }
+    }
+
+    #[test]
+    fn the_task_id_names_the_head() {
+        let id = task_id("app", 12, &sha()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(id.as_str(), "app-pr12-abcdef0");
+        assert!(task_id("App Name", 12, &sha()).is_err());
+    }
+
+    #[test]
+    fn only_an_open_change_is_reviewed() {
+        assert!(require_open(&change(ChangeState::Open)).is_ok());
+        let merged = require_open(&change(ChangeState::Merged)).map_err(|e| e.to_string());
+        assert_eq!(merged, Err("#12 is not open (merged)".to_owned()));
+        assert!(require_open(&change(ChangeState::Closed)).is_err());
+    }
+
+    #[test]
+    fn a_head_is_reviewed_once_unless_again() {
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/k/tasks/app-pr12-abcdef0/review.md");
+        assert!(check_rerun(&id, None, false, out).is_ok());
+        let refused = check_rerun(&id, Some(&TaskState::Done), false, out)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(refused.contains("already ran") && refused.contains("--again"));
+        assert!(check_rerun(&id, Some(&TaskState::Done), true, out).is_ok());
+        assert!(check_rerun(&id, Some(&TaskState::Failed), true, out).is_ok());
+    }
+
+    #[test]
+    fn again_never_runs_beside_a_live_review() {
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/r.md");
+        assert!(check_rerun(&id, Some(&TaskState::Working), true, out).is_err());
+        assert!(check_rerun(&id, Some(&TaskState::Blocked("owner".into())), true, out).is_err());
+    }
+
+    #[test]
+    fn a_first_review_that_did_not_open_may_run_again() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut meta = TaskMeta {
+            id: id.clone(),
+            role: Role::Expediter,
+            repo: "o/app".into(),
+            root: "/r".into(),
+            worktree: Some(tmp.path().to_path_buf()),
+            agent: Agent::Codex,
+            window: None,
+            block: None,
+            issue: None,
+            pr: Some(12),
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: BTreeMap::new(),
+        };
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/r.md");
+        let state = |home: &Home| {
+            state_of(
+                home,
+                &home.load(&id).unwrap_or_else(|e| unreachable!("{e}")),
+                &rex,
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        // Saved, its pane not yet open: --again waits.
+        assert!(check_rerun(&id, Some(&state(&home)), true, out).is_err());
+        unopened(&home, None, &mut meta).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&home), TaskState::Failed);
+        assert!(check_rerun(&id, Some(&state(&home)), true, out).is_ok());
+    }
+
+    #[test]
+    fn a_rerun_that_did_not_open_puts_the_earlier_record_back() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut earlier = TaskMeta {
+            id,
+            role: Role::Expediter,
+            repo: "o/app".into(),
+            root: "/r".into(),
+            worktree: None,
+            agent: Agent::Codex,
+            window: None,
+            block: None,
+            issue: None,
+            pr: Some(12),
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: BTreeMap::new(),
+        };
+        earlier.extra.insert("head".into(), "abcdef0".into());
+        home.save(&earlier).unwrap_or_else(|e| unreachable!("{e}"));
+        // Protected after the rerun read `earlier`, while it prepared.
+        home.update(&earlier.id, |m| {
+            m.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        // The rerun's new record, built without it, replaces the old one.
+        let mut fresh = earlier.clone();
+        fresh.extra.insert("head".into(), "new".into());
+        crate::launch::save_new_in_worktree(&home, &fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        unopened(&home, Some(&earlier), &mut fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        let saved = home
+            .load(&earlier.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str("head").as_deref(), Some("abcdef0"));
+        assert!(!saved.launch_failed());
+        assert_eq!(
+            saved.extra_str("protected_at").as_deref(),
+            Some("2026-12-18T00:00:00Z"),
+            "the rerun and its rollback keep a protection made meanwhile"
+        );
+    }
+
+    #[test]
+    fn a_failed_rerun_of_a_released_review_leaves_it_released() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut earlier: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "app-pr12-abcdef0", "role": "expediter", "repo": "o/app", "root": "/r",
+            "agent": "codex", "pr": 12, "released_at": "2026-12-17T00:00:00Z",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        earlier.extra.insert("head".into(), "abcdef0".into());
+        home.save(&earlier).unwrap_or_else(|e| unreachable!("{e}"));
+        // The rerun's record is open.
+        let mut fresh = earlier.clone();
+        fresh.released_at = None;
+        crate::launch::save_new_in_worktree(&home, &fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        unopened(&home, Some(&earlier), &mut fresh).unwrap_or_else(|e| unreachable!("{e}"));
+        let back = home
+            .load(&earlier.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.released_at.as_deref(), Some("2026-12-17T00:00:00Z"));
+        assert!(!back.is_open());
+    }
+
+    #[test]
+    fn again_waits_for_a_review_still_starting() {
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let out = Path::new("/r.md");
+        let refused = check_rerun(&id, Some(&TaskState::Starting), true, out)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(refused.contains("still") && refused.contains("wait for it"));
+    }
+
+    #[test]
+    fn the_expediter_station_sets_the_default_agent_and_model() {
+        let station = (Some(Agent::Claude), Some("opus".to_owned()));
+        assert_eq!(
+            pick_agent(None, None, station),
+            (Agent::Claude, Some("opus".to_owned()))
+        );
+        assert_eq!(pick_agent(None, None, (None, None)), (Agent::Codex, None));
+    }
+
+    #[test]
+    fn flags_override_the_expediter_station() {
+        let station = (Some(Agent::Claude), Some("opus".to_owned()));
+        assert_eq!(
+            pick_agent(Some(Agent::Codex), Some("m2".into()), station.clone()),
+            (Agent::Codex, Some("m2".to_owned()))
+        );
+        // Another agent drops the station's model; the same agent keeps it.
+        assert_eq!(
+            pick_agent(Some(Agent::Codex), None, station.clone()),
+            (Agent::Codex, None)
+        );
+        assert_eq!(
+            pick_agent(Some(Agent::Claude), None, station),
+            (Agent::Claude, Some("opus".to_owned()))
+        );
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        crate::repo::run("git", args, Some(dir)).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// A repository with one commit, and that commit.
+    fn one_commit() -> (tempfile::TempDir, CommitSha) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = tmp.path();
+        git_in(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("a.txt"), "a").unwrap_or_else(|e| unreachable!("{e}"));
+        git_in(p, &["add", "a.txt"]);
+        git_in(
+            p,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "a",
+            ],
+        );
+        let head = CommitSha::new(&git_in(p, &["rev-parse", "HEAD"]))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        (tmp, head)
+    }
+
+    #[test]
+    fn a_kept_checkout_must_be_detached_clean_and_at_the_head() {
+        let (tmp, head) = one_commit();
+        let p = tmp.path();
+        assert!(check_checkout(p, &head).is_err(), "on a branch");
+        git_in(p, &["checkout", "-q", "--detach", head.as_str()]);
+        assert!(check_checkout(p, &head).is_ok());
+        assert!(check_checkout(p, &sha()).is_err(), "another head");
+        std::fs::write(p.join("a.txt"), "changed").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(check_checkout(p, &head).is_err(), "local changes");
+        assert_eq!(
+            std::fs::read_to_string(p.join("a.txt")).ok().as_deref(),
+            Some("changed"),
+            "the check changes nothing"
+        );
+        let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(check_checkout(empty.path(), &head).is_err());
+    }
+
+    #[test]
+    fn a_record_counts_only_for_its_change_and_full_head() {
+        let repo = Repo {
+            root: PathBuf::from("/r/app"),
+            name: "app".into(),
+            project: "app".into(),
+            slug: "acme/app".into(),
+            host: CodeHost::from_repo("acme/app", PathBuf::from("gh")),
+        };
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let m = record(
+            &id,
+            &repo,
+            &change(ChangeState::Open),
+            "f",
+            PathBuf::from("/w"),
+            Agent::Codex,
+        );
+        assert!(reviews(&m, "acme/app", 12, &sha()));
+        assert!(
+            !reviews(&m, "other/app", 12, &sha()),
+            "another repository checked out as app"
+        );
+        let twin = CommitSha::new("abcdef0000000000000000000000000000000000")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            !reviews(&m, "acme/app", 12, &twin),
+            "same seven digits, other head"
+        );
+        assert!(!reviews(&m, "acme/app", 13, &sha()));
+        let mut inspection = m;
+        inspection.role = Role::Inspector;
+        assert!(!reviews(&inspection, "acme/app", 12, &sha()));
+    }
+
+    #[test]
+    fn one_start_at_a_time_per_review() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let tdir = tmp.path().join("app-pr12-abcdef0");
+        let first = Claim::take(&tdir).unwrap_or_else(|e| unreachable!("{e}"));
+        let second = Claim::take(&tdir).map_err(|e| e.to_string());
+        assert!(
+            second
+                .as_ref()
+                .is_err_and(|e| e.contains("another kitchn expedite")),
+            "{second:?}"
+        );
+        drop(first);
+        assert!(!tdir.join("starting.lock").exists());
+        assert!(Claim::take(&tdir).is_ok());
+    }
+
+    #[test]
+    fn a_head_origin_does_not_serve_has_moved() {
+        let c = change(ChangeState::Open);
+        assert_eq!(moved(&c, sha().as_str()), None);
+        let why = moved(&c, "1234567890123456789012345678901234567890").unwrap_or_default();
+        assert!(
+            why.contains("reports abcdef0, origin serves 1234567"),
+            "{why}"
+        );
+        assert!(moved(&c, "").is_some_and(|w| w.contains("serves none")));
+    }
+
+    #[test]
+    fn an_unreadable_record_is_not_an_absent_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(load_review(&home, &id), Ok(None)));
+        let dir = home.task_dir(&id);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(dir.join("meta.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(load_review(&home, &id).is_err());
+    }
+
+    #[test]
+    fn each_host_names_where_the_head_is_fetched() {
+        let c = change(ChangeState::Open);
+        let gh = CodeHost::from_repo("acme/app", PathBuf::from("gh"));
+        let lab = CodeHost::from_repo("git.example.org/team/app", PathBuf::from("gh"));
+        let az = CodeHost::from_repo("dev.azure.com/acme/Shop/shop-api", PathBuf::from("gh"));
+        let local = CodeHost::from_repo("local/notes", PathBuf::from("gh"));
+        assert_eq!(gh.change_ref(&c).ok().as_deref(), Some("refs/pull/12/head"));
+        assert_eq!(
+            lab.change_ref(&c).ok().as_deref(),
+            Some("refs/merge-requests/12/head")
+        );
+        assert_eq!(
+            az.change_ref(&c).ok().as_deref(),
+            Some("refs/heads/ana/export")
+        );
+        assert!(local.change_ref(&c).is_err());
+        assert!(local.change_head(12).is_err());
+    }
+
+    #[test]
+    fn the_record_keeps_head_and_base_for_inspection() {
+        let repo = Repo {
+            root: PathBuf::from("/r/app"),
+            name: "app".into(),
+            project: "app".into(),
+            slug: "acme/app".into(),
+            host: CodeHost::from_repo("acme/app", PathBuf::from("gh")),
+        };
+        let id = TaskId::new("app-pr12-abcdef0").unwrap_or_else(|e| unreachable!("{e}"));
+        let m = record(
+            &id,
+            &repo,
+            &change(ChangeState::Open),
+            "f00d",
+            PathBuf::from("/w"),
+            Agent::Codex,
+        );
+        assert_eq!((m.role, m.pr), (Role::Expediter, Some(12)));
+        assert_eq!(m.extra_str("head").as_deref(), Some(sha().as_str()));
+        assert_eq!(m.extra_str("base").as_deref(), Some("f00d"));
+        assert_eq!(m.issue, None);
+    }
+}

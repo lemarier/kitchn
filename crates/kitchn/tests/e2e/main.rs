@@ -1,0 +1,17 @@
+//! End-to-end tests: the real `kitchn` binary through whole workflows, with
+//! fake `rex`, agents and `gh` and no network (see README.md).
+
+mod harness;
+
+mod ask_guard;
+mod closed_stdout;
+mod context;
+mod cook_to_done;
+mod fix_race;
+mod github;
+mod human_output;
+mod memory;
+mod new_project;
+mod questions;
+mod safety;
+mod whats_new;

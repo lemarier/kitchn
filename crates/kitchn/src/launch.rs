@@ -1,0 +1,733 @@
+//! Starting agents in Rex tabs and panes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli, TaskMeta};
+
+/// The agent's program: `KR_CLAUDE_BIN` / `KR_CODEX_BIN`, else the first on
+/// `PATH`. Tabs start from Rex's login environment, whose `PATH` can find
+/// another install, so agents are launched by absolute path.
+pub fn agent_bin(agent: Agent) -> Result<String> {
+    let var = match agent {
+        Agent::Claude => "KR_CLAUDE_BIN",
+        Agent::Codex => "KR_CODEX_BIN",
+    };
+    if let Some(bin) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
+        return Ok(bin);
+    }
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(agent.as_str()))
+                .find(|p| p.is_file())
+        })
+        .map(|p| p.display().to_string())
+        .with_context(|| format!("{agent} not found on PATH (or set {var})"))
+}
+
+/// This program, by absolute path, for briefs and background calls.
+pub fn kitchn_exe() -> String {
+    std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string())
+}
+
+/// `script` with a first line setting `KITCHN_SELF` to `exe`. kitchn's Lua
+/// scripts call `KITCHN_BIN` when set, else `KITCHN_SELF`, else `kitchn` on
+/// `PATH`, so they run the binary that wrote them wherever it is installed.
+pub fn with_kitchn_self(script: &str, exe: &str) -> String {
+    format!("local KITCHN_SELF = {}\n{script}", lua_string(exe))
+}
+
+/// `s` as a double-quoted Lua string literal. Bytes outside printable ASCII
+/// become decimal escapes, so any path survives byte for byte.
+fn lua_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(char::from(b));
+            }
+            0x20..=0x7e => out.push(char::from(b)),
+            0..=0x1f | 0x7f..=0xff => {
+                out.push('\\');
+                for digit in [b / 100, b / 10 % 10, b % 10] {
+                    out.push(char::from(b'0' + digit));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Environment every worker tab gets.
+/// PATH for tabs: this one, after the project's gh wrapper when it has one.
+fn kr_path() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    match crate::account::current_dir() {
+        Some(dir) => format!("{}:{path}", dir.display()),
+        None => path,
+    }
+}
+
+pub fn tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("KR_TASK".to_owned(), task_id.to_owned()),
+        ("KR_PATH".to_owned(), kr_path()),
+        ("KR_HOME".to_owned(), home.root().display().to_string()),
+    ];
+    if let Some(dir) = crate::account::current_dir() {
+        env.extend(crate::account::tab_env(&dir));
+    }
+
+    // lean debug (settings, or KR_LEAN_DEBUG=1): line tables instead of full debug info, the bulk of a dev
+    // target/. Opt-in: a profile different from the main checkout's makes Cargo
+    // rebuild every dependency, which undoes git-cow's warm start.
+    let config = kitchn_core::Config::load(home).unwrap_or_default();
+    // Several agents build and test at once: cap each one's share of the cores.
+    let cores = std::thread::available_parallelism()
+        .ok()
+        .and_then(|n| u16::try_from(n.get()).ok())
+        .unwrap_or(8);
+    env.push(("CARGO_BUILD_JOBS".into(), config.jobs(cores).to_string()));
+    env.push((
+        "RUST_TEST_THREADS".into(),
+        config.threads(cores).to_string(),
+    ));
+    let lean = config.lean_debug;
+    if cwd.join("Cargo.toml").is_file() && lean {
+        env.push(("CARGO_PROFILE_DEV_DEBUG".into(), "line-tables-only".into()));
+        env.push(("CARGO_PROFILE_TEST_DEBUG".into(), "line-tables-only".into()));
+    }
+    env
+}
+
+/// A new tab in the repository's session, or a new session named after it.
+pub fn repo_place(rex: &RexCli, repo_name: &str) -> Result<Place> {
+    Ok(match rex.session_by_label(repo_name)? {
+        Some(session) => Place::Tab { session },
+        None => Place::NewSession {
+            name: repo_name.to_owned(),
+        },
+    })
+}
+
+/// macOS's tool to run a program at a lower priority.
+const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
+
+/// The command a tab runs: the program, with the user's `PATH` restored, at
+/// "utility" priority where macOS has it, so agents' builds and tests yield to
+/// the apps you are using (children inherit it).
+pub fn tab_command(program: &str, args: &[String]) -> Vec<String> {
+    let mut cmd: Vec<String> = if Path::new(TASKPOLICY).is_file() {
+        vec![TASKPOLICY.into(), "-c".into(), "utility".into()]
+    } else {
+        Vec::new()
+    };
+    cmd.extend([
+        "/bin/bash".into(),
+        "-c".into(),
+        r#"PATH="$KR_PATH:$PATH"; exec "$@""#.into(),
+        "kr-tab".into(),
+    ]);
+    cmd.push(program.to_owned());
+    cmd.extend(args.iter().cloned());
+    cmd
+}
+
+/// Opens an interactive agent with its brief as the first message.
+pub struct Interactive<'a> {
+    /// Tab or pane label.
+    pub title: String,
+    /// Working directory.
+    pub cwd: &'a Path,
+    /// The task id, for `KR_TASK`.
+    pub task_id: &'a str,
+    /// Which agent.
+    pub agent: Agent,
+    /// Extra agent arguments, such as `--model x`.
+    pub args: Vec<String>,
+    /// The brief.
+    pub prompt: String,
+    /// Where it opens.
+    pub place: Place,
+}
+
+/// Claude Code settings for kitchn's tabs, as JSON:
+/// - no end-of-turn "next:" suggestions and no recap after time away: nobody
+///   reads them in an agent's tab (the board and feed say what is next), and
+///   suggestions cost tokens;
+/// - hooks that log every command the agent launches and when it ends
+///   (`kitchn hook`), so kitchn knows what a task runs, and one at the end
+///   of each turn, so kitchn knows it is idle and what it said last;
+/// - a status line (`kitchn statusline`) that saves Claude's rate limits for
+///   the board and prints the user's own status line.
+#[must_use]
+pub fn claude_settings(kitchn: &str) -> String {
+    let hook = |phase: &str| {
+        serde_json::json!([{ "hooks": [{
+            "type": "command",
+            "command": hook_command(kitchn, phase),
+            "timeout": 5
+        }]}])
+    };
+    serde_json::json!({
+        "promptSuggestionEnabled": false,
+        "awaySummaryEnabled": false,
+        // The next-steps plugin draws a "next:" list and asks the model for it
+        // after every turn: tokens spent on a list nobody reads in a tab.
+        "enabledPlugins": { "next-steps@claude-community": false },
+        "hooks": {
+            "PreToolUse": hook("pre"),
+            "PostToolUse": hook("post"),
+            "Stop": hook("stop")
+        },
+        "statusLine": {
+            "type": "command",
+            "command": format!("'{}' statusline", kitchn.replace('\'', r"'\''")),
+            "padding": 0
+        }
+    })
+    .to_string()
+}
+
+/// The hook command for `phase`, quoted for a POSIX shell.
+fn hook_command(kitchn: &str, phase: &str) -> String {
+    format!("'{}' hook {phase}", kitchn.replace('\'', r"'\''"))
+}
+
+/// Codex flags that add kitchn's hooks for one run. Codex runs only hooks
+/// the user trusted, so the run skips that check: the hooks are kitchn's own
+/// and the user's own `~/.codex` hooks are trusted already.
+#[must_use]
+pub fn codex_hook_args(kitchn: &str) -> Vec<String> {
+    let toml = |phase: &str| {
+        let cmd = hook_command(kitchn, phase)
+            .replace('\\', r"\\")
+            .replace('"', "\\\"");
+        format!(r#"[{{hooks=[{{type="command",command="{cmd}",timeout=5}}]}}]"#)
+    };
+    vec![
+        "--dangerously-bypass-hook-trust".to_owned(),
+        "-c".to_owned(),
+        format!("hooks.PreToolUse={}", toml("pre")),
+        "-c".to_owned(),
+        format!("hooks.PostToolUse={}", toml("post")),
+        "-c".to_owned(),
+        format!("hooks.Stop={}", toml("stop")),
+    ]
+}
+
+/// `args` with kitchn's agent settings first: Claude's settings (quiet tab,
+/// hooks), or Codex's hooks.
+#[must_use]
+pub fn agent_args(agent: Agent, args: Vec<String>) -> Vec<String> {
+    match agent {
+        Agent::Claude => ["--settings".to_owned(), claude_settings(&kitchn_exe())]
+            .into_iter()
+            .chain(args)
+            .collect(),
+        Agent::Codex => codex_hook_args(&kitchn_exe())
+            .into_iter()
+            .chain(args)
+            .collect(),
+    }
+}
+
+/// The agent and model of `post` for the project at `root`, from kitchn's
+/// settings (project over global).
+pub fn station(
+    home: &Home,
+    root: &Path,
+    post: kitchn_core::Post,
+) -> Result<(Option<Agent>, Option<String>)> {
+    let name = crate::workspace::project_of(home, root);
+    Ok(kitchn_core::Config::load(home)?
+        .for_project(&name)
+        .station(post))
+}
+
+/// `--model M` for an agent's command line, or nothing.
+#[must_use]
+pub fn model_args(model: Option<String>) -> Vec<String> {
+    model
+        .into_iter()
+        .flat_map(|m| ["--model".to_owned(), m])
+        .collect()
+}
+
+impl Interactive<'_> {
+    /// Starts it.
+    pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
+        let mut args = agent_args(self.agent, self.args);
+        args.push("--".into());
+        args.push(self.prompt);
+        let spec = Launch {
+            title: self.title,
+            cwd: self.cwd.to_path_buf(),
+            env: tab_env(home, self.task_id, self.cwd),
+            command: tab_command(&agent_bin(self.agent)?, &args),
+            place: self.place,
+        };
+        Ok(rex.open(&spec)?)
+    }
+}
+
+/// Opens a read-only worker that runs to completion and writes `out`.
+pub struct Headless<'a> {
+    /// Tab or pane label.
+    pub title: String,
+    /// The checkout it reads.
+    pub cwd: &'a Path,
+    /// The task id, for `KR_TASK`.
+    pub task_id: &'a str,
+    /// Its task folder (for `exit.code` and `agent.log`).
+    pub task_dir: &'a Path,
+    /// Which agent.
+    pub agent: Agent,
+    /// Extra agent arguments, such as `--model x`.
+    pub args: Vec<String>,
+    /// The brief.
+    pub prompt: String,
+    /// Where the final message goes.
+    pub out: &'a Path,
+    /// Where it opens.
+    pub place: Place,
+}
+
+/// A previous run's files, moved to `<file>.prev` while a new run starts:
+/// put back when it does not start, removed when it does.
+#[derive(Debug)]
+struct SetAside(Vec<(PathBuf, PathBuf)>);
+
+impl SetAside {
+    /// Moves the files that exist; on a failure, puts back those moved.
+    fn new(files: &[&Path]) -> Result<Self> {
+        let mut moved = Self(Vec::with_capacity(files.len()));
+        for file in files.iter().filter(|f| f.exists()) {
+            let mut prev = file.as_os_str().to_owned();
+            prev.push(".prev");
+            let prev = PathBuf::from(prev);
+            if let Err(e) = std::fs::rename(file, &prev) {
+                moved.restore();
+                return Err(e).with_context(|| format!("setting aside {}", file.display()));
+            }
+            moved.0.push((file.to_path_buf(), prev));
+        }
+        Ok(moved)
+    }
+
+    /// Puts the files back (best effort: each one that can be).
+    fn restore(self) {
+        for (file, prev) in self.0 {
+            let _ = std::fs::rename(prev, file);
+        }
+    }
+
+    /// Removes the set-aside copies (best effort: a leftover is overwritten next time).
+    fn discard(self) {
+        for (_, prev) in self.0 {
+            let _ = std::fs::remove_file(prev);
+        }
+    }
+}
+
+impl Headless<'_> {
+    /// Starts it. A previous run's result, exit code, `agent.used` and the
+    /// watcher's settled state would read as this run's, so they go; but only
+    /// once the pane has opened, so a run that does not start keeps the last
+    /// result.
+    pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
+        let exit_file = self.task_dir.join("exit.code");
+        let bin = agent_bin(self.agent)?;
+        let used = self.task_dir.join("agent.used");
+        let observed = self.task_dir.join(crate::status::OBSERVED);
+        let previous = SetAside::new(&[&exit_file, self.out, &used, &observed])?;
+        let run = crate::headless::Run {
+            agent: self.agent,
+            worktree: self.cwd.to_path_buf(),
+            out: self.out.to_path_buf(),
+            prompt: self.prompt,
+            exit_file,
+            bin,
+            label: self.title.clone(),
+            extra: self.args,
+        };
+        let spec = Launch {
+            env: tab_env(home, self.task_id, self.cwd),
+            command: tab_command(&kitchn_exe(), &run.to_args()),
+            title: self.title,
+            cwd: self.cwd.to_path_buf(),
+            place: self.place,
+        };
+        match rex.open(&spec) {
+            Ok(pane) => {
+                previous.discard();
+                Ok(pane)
+            }
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                // A pane that may be running writes its own result.
+                if open_unconfirmed(&e) {
+                    previous.discard();
+                } else {
+                    previous.restore();
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Whether an open failed without Rex saying whether the pane opened: it ran
+/// the open, but named no pane and none was found. Such a pane may be running.
+#[must_use]
+pub fn open_unconfirmed(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<kitchn_core::Error>(),
+            Some(kitchn_core::Error::RexUnconfirmed { .. })
+        )
+    })
+}
+
+/// A task whose open Rex did not confirm: its pane may be running, so its
+/// record stays starting and cleanup must leave it open.
+#[derive(Debug)]
+pub struct MayBeRunning {
+    /// The task.
+    pub id: kitchn_core::TaskId,
+}
+
+impl std::fmt::Display for MayBeRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{id} stays starting: if no pane opened for it, settle it with `kitchn done {id}`",
+            id = self.id
+        )
+    }
+}
+
+impl std::error::Error for MayBeRunning {}
+
+/// The error for a task whose pane may be running though its open failed
+/// (see [`open_unconfirmed`]): Rex's answer, then what to check.
+#[must_use]
+pub fn left_starting(e: &anyhow::Error, id: &kitchn_core::TaskId) -> anyhow::Error {
+    anyhow::Error::new(MayBeRunning { id: id.clone() }).context(format!("{e:#}"))
+}
+
+/// The task a failure left starting with a pane that may run, if any.
+#[must_use]
+pub fn may_be_running(e: &anyhow::Error) -> Option<&MayBeRunning> {
+    e.chain().find_map(|c| c.downcast_ref::<MayBeRunning>())
+}
+
+/// Starts a program in the background and forgets it (refreshes, follow-ups).
+/// Saves a new task's record under the house lock ([`Home::lock`]), as every
+/// launcher does.
+pub fn save_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
+    let _lock = home.lock()?;
+    Ok(home.save(meta)?)
+}
+
+/// Saves a launcher's first record of a task in a checkout under the house
+/// lock, refusing when the checkout is gone: a dishwash may have moved it
+/// between the launcher's checks and this save. A record it replaces (a
+/// rerun) keeps its protection: the owner has not decided on it yet.
+pub fn save_new_in_worktree(home: &Home, meta: &TaskMeta) -> Result<()> {
+    let _lock = home.lock()?;
+    if let Some(wt) = meta.worktree.as_deref()
+        && !wt.is_dir()
+    {
+        bail!("its worktree is gone: {}", wt.display());
+    }
+    let kept = match home.load(&meta.id) {
+        Ok(stored) => stored.extra.get(PROTECTED_AT).cloned(),
+        Err(kitchn_core::Error::NoTask(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut meta = meta.clone();
+    if let Some(at) = kept {
+        meta.extra.insert(PROTECTED_AT.into(), at);
+    }
+    Ok(home.save(&meta)?)
+}
+
+/// A record's protection from dishwash and clean.
+const PROTECTED_AT: &str = "protected_at";
+
+/// [`Home::save_launched`] under the house lock.
+pub fn save_launched_locked(home: &Home, meta: &TaskMeta) -> Result<()> {
+    let _lock = home.lock()?;
+    Ok(home.save_launched(meta)?)
+}
+
+pub fn spawn_detached(program: &Path, args: &[&str]) {
+    // Best effort: a refresh that does not start only makes a list older.
+    let _ = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lua_string_keeps_a_plain_path() {
+        assert_eq!(
+            lua_string("/Users/dana/.local/bin/kitchn"),
+            "\"/Users/dana/.local/bin/kitchn\""
+        );
+    }
+
+    #[test]
+    fn lua_string_escapes_quotes_backslashes_and_other_bytes() {
+        assert_eq!(lua_string(r#"/a "b"\c"#), r#""/a \"b\"\\c""#);
+        assert_eq!(lua_string("/tab\there\n"), r#""/tab\009here\010""#);
+        assert_eq!(lua_string("/é"), r#""/\195\169""#);
+        assert_eq!(lua_string(""), "\"\"");
+    }
+
+    #[test]
+    fn kitchn_self_line_comes_first_and_the_script_is_unchanged() {
+        let out = with_kitchn_self("local KITCHN = KITCHN_SELF\n", "/h/.local/bin/kitchn");
+        assert_eq!(
+            out,
+            "local KITCHN_SELF = \"/h/.local/bin/kitchn\"\nlocal KITCHN = KITCHN_SELF\n"
+        );
+    }
+
+    fn record(wt: Option<PathBuf>) -> TaskMeta {
+        TaskMeta {
+            id: kitchn_core::TaskId::new("app-research-x").unwrap_or_else(|e| unreachable!("{e}")),
+            role: kitchn_core::Role::Commis,
+            repo: "o/app".into(),
+            root: "/r".into(),
+            worktree: wt,
+            agent: Agent::Claude,
+            window: None,
+            block: None,
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: None,
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn only_an_open_rex_did_not_confirm_may_be_running() {
+        let id = kitchn_core::TaskId::new("app-research-x").unwrap_or_else(|e| unreachable!("{e}"));
+        let unconfirmed = anyhow::Error::from(kitchn_core::Error::RexUnconfirmed {
+            command: "window new".into(),
+            message: "no pane in {}".into(),
+            session: "app".into(),
+        })
+        .context("opening research");
+        assert!(open_unconfirmed(&unconfirmed));
+        let refused = anyhow::Error::from(kitchn_core::Error::Rex {
+            command: "window new".into(),
+            message: "failed".into(),
+        });
+        assert!(!open_unconfirmed(&refused));
+        assert!(!open_unconfirmed(&anyhow::anyhow!(
+            "claude not found on PATH"
+        )));
+
+        let left = left_starting(&unconfirmed, &id);
+        assert_eq!(may_be_running(&left).map(|m| &m.id), Some(&id));
+        assert!(may_be_running(&refused).is_none());
+        assert!(format!("{left:#}").contains("kitchn done app-research-x"));
+    }
+
+    #[test]
+    fn a_first_record_is_saved_while_its_checkout_exists() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let m = record(Some(tmp.path().to_path_buf()));
+        assert!(save_new_in_worktree(&home, &m).is_ok());
+        assert!(home.load(&m.id).is_ok());
+        // A rerun's record keeps the protection of the one it replaces,
+        // made while the rerun prepared.
+        home.update(&m.id, |s| {
+            s.extra
+                .insert("protected_at".into(), "2026-12-18T00:00:00Z".into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(save_new_in_worktree(&home, &m).is_ok());
+        assert!(
+            home.load(&m.id)
+                .is_ok_and(|s| s.extra_str("protected_at").is_some())
+        );
+        // A record with no checkout has nothing to check.
+        assert!(save_new_in_worktree(&home, &record(None)).is_ok());
+    }
+
+    #[test]
+    fn a_first_record_whose_checkout_was_moved_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let m = record(Some(tmp.path().join("moved")));
+        let err = save_new_in_worktree(&home, &m)
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("worktree is gone"));
+        assert!(home.load(&m.id).is_err());
+    }
+
+    #[test]
+    fn a_run_that_does_not_start_keeps_the_last_result() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (out, code, used) = (
+            tmp.path().join("review.md"),
+            tmp.path().join("exit.code"),
+            tmp.path().join("agent.used"),
+        );
+        std::fs::write(&out, "Verdict: approve\n").unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&code, "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let aside = SetAside::new(&[&code, &out, &used]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!out.exists() && !code.exists(), "set aside while starting");
+        aside.restore();
+        assert_eq!(
+            std::fs::read_to_string(&out).ok().as_deref(),
+            Some("Verdict: approve\n")
+        );
+        assert!(code.exists() && !used.exists());
+    }
+
+    #[test]
+    fn a_run_that_starts_drops_the_previous_files() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (out, used) = (tmp.path().join("review.md"), tmp.path().join("agent.used"));
+        std::fs::write(&out, "old").unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&used, "claude\n").unwrap_or_else(|e| unreachable!("{e}"));
+        SetAside::new(&[&out, &used])
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .discard();
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .map(|d| d.filter_map(std::result::Result::ok).collect())
+            .unwrap_or_default();
+        assert!(
+            left.is_empty(),
+            "an earlier fallback must not label this run"
+        );
+    }
+
+    #[test]
+    fn a_failed_set_aside_puts_back_what_it_moved() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (code, out) = (tmp.path().join("exit.code"), tmp.path().join("review.md"));
+        std::fs::write(&code, "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&out, "old").unwrap_or_else(|e| unreachable!("{e}"));
+        // A non-empty folder in the way: the second move fails.
+        let blocker = tmp.path().join("review.md.prev");
+        std::fs::create_dir_all(blocker.join("x")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(SetAside::new(&[&code, &out]).is_err());
+        assert!(code.is_file() && out.is_file(), "both stay where they were");
+    }
+
+    #[test]
+    fn nothing_to_set_aside_is_fine() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let missing = tmp.path().join("review.md");
+        let aside = SetAside::new(&[&missing]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(aside.0.is_empty());
+        aside.restore();
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn tab_command_restores_path_and_keeps_arguments() {
+        let cmd = tab_command("/bin/claude", &["--".into(), "brief with spaces".into()]);
+        let bash = cmd
+            .iter()
+            .position(|a| a == "/bin/bash")
+            .unwrap_or(usize::MAX);
+        if Path::new(TASKPOLICY).is_file() {
+            assert_eq!(
+                cmd.get(..3),
+                Some(&[TASKPOLICY.to_owned(), "-c".into(), "utility".into()][..])
+            );
+        }
+        assert_eq!(cmd.get(bash + 4).map(String::as_str), Some("/bin/claude"));
+        assert_eq!(cmd.last().map(String::as_str), Some("brief with spaces"));
+    }
+
+    #[test]
+    fn claude_gets_quiet_settings_codex_is_untouched() {
+        let a = agent_args(Agent::Claude, vec!["--continue".into()]);
+        assert_eq!(a.first().map(String::as_str), Some("--settings"));
+        assert_eq!(a.last().map(String::as_str), Some("--continue"));
+        let v: serde_json::Value =
+            serde_json::from_str(&claude_settings("/k it/kitchn")).unwrap_or_default();
+        let pre = v
+            .pointer("/hooks/PreToolUse/0/hooks/0/command")
+            .and_then(|c| c.as_str());
+        assert_eq!(pre, Some("'/k it/kitchn' hook pre"));
+        assert_eq!(
+            v.pointer("/statusLine/command").and_then(|c| c.as_str()),
+            Some("'/k it/kitchn' statusline")
+        );
+        assert_eq!(
+            v.get("promptSuggestionEnabled"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        let codex = agent_args(Agent::Codex, vec!["resume".into()]);
+        assert_eq!(
+            codex.first().map(String::as_str),
+            Some("--dangerously-bypass-hook-trust")
+        );
+        assert_eq!(codex.last().map(String::as_str), Some("resume"));
+    }
+
+    #[test]
+    fn codex_hooks_are_valid_toml_with_the_quoted_path() {
+        let a = codex_hook_args(r#"/k "it"/kitchn"#);
+        let pre = a
+            .get(2)
+            .and_then(|s| s.strip_prefix("hooks.PreToolUse="))
+            .unwrap_or_default();
+        let v: toml::Value =
+            toml::from_str(&format!("x = {pre}")).unwrap_or_else(|e| unreachable!("{e}"));
+        let cmd = v
+            .get("x")
+            .and_then(|x| x.get(0))
+            .and_then(|x| x.get("hooks"))
+            .and_then(|x| x.get(0))
+            .and_then(|x| x.get("command"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(cmd, Some(r#"'/k "it"/kitchn' hook pre"#));
+        let args = codex_hook_args("");
+        assert_eq!(args.len(), 7);
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("hooks.Stop=") && a.contains("hook stop"))
+        );
+    }
+
+    #[test]
+    fn tab_env_sets_the_task_and_home() {
+        let home = Home::new("/h");
+        let env = tab_env(&home, "r-i1", Path::new("/nowhere"));
+        assert!(env.contains(&("KR_TASK".into(), "r-i1".into())));
+        assert!(env.contains(&("KR_HOME".into(), "/h".into())));
+        assert!(!env.iter().any(|(k, _)| k.starts_with("CARGO_PROFILE")));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "CARGO_BUILD_JOBS" && v.parse::<u16>().is_ok_and(|n| n >= 2))
+        );
+    }
+}

@@ -1,0 +1,1020 @@
+//! Where a repository is hosted: GitHub (through `gh`), any GitLab host
+//! `glab` is logged in to (gitlab.com or a self-hosted GitLab), Azure DevOps
+//! (through `az`), or nowhere (plain git: cooks work from written tasks and
+//! push only a branch).
+//!
+//! A task's `repo` names its code host without a network call: `owner/name` on
+//! GitHub, `host/group/name` on GitLab, `dev.azure.com/org/project/name` on
+//! Azure DevOps, `local/<folder>` for plain git.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// The host a [`CodeHost::GitHub`] repository is on: kitchn names it to `gh`
+/// so `GH_HOST` cannot send a call to another host.
+pub const GITHUB_HOST: &str = "github.com";
+
+/// Where a repository is hosted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeHost {
+    /// github.com, through `gh` (the project's account wrapper, if any).
+    GitHub {
+        /// `owner/name`.
+        slug: String,
+        /// The `gh` to run.
+        gh: PathBuf,
+    },
+    /// A GitLab host `glab` is logged in to.
+    GitLab {
+        /// `gitlab.com`, `git.example.org`.
+        host: String,
+        /// `group/name` (groups may nest).
+        path: String,
+    },
+    /// Azure DevOps, through `az` and its `azure-devops` extension.
+    Azure(crate::azure::AzureRepo),
+    /// No code host: git only.
+    Local {
+        /// The checkout's folder name.
+        name: String,
+    },
+}
+
+/// An issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    /// Its number (GitLab: its iid).
+    pub number: u64,
+    /// Its title.
+    pub title: String,
+    /// Its text.
+    pub body: String,
+    /// Whether it is open.
+    pub open: bool,
+    /// Its page.
+    pub url: String,
+}
+
+/// A pull or merge request as kitchn keeps it (the board's panel, the CI
+/// watch), whatever the code host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    /// Its number.
+    pub number: u64,
+    /// Its title.
+    pub title: String,
+    /// Its page.
+    pub url: String,
+    /// OPEN, MERGED, CLOSED; "draft" when an open draft.
+    pub state: String,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty.
+    pub review: String,
+    /// MERGEABLE, CONFLICTING, UNKNOWN.
+    pub mergeable: String,
+    /// Lines added, removed (0 when the host does not say), files changed.
+    pub size: (u64, u64, u64),
+    /// Checks that passed.
+    pub passed: usize,
+    /// Checks still running.
+    pub running: usize,
+    /// Failed checks: (name, link).
+    pub failed: Vec<(String, String)>,
+    /// Each reviewer's latest review: (login, state).
+    pub reviews: Vec<(String, String)>,
+    /// The commit it is at.
+    #[serde(default)]
+    pub head: String,
+    /// When the copy was taken (ISO UTC).
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+impl Change {
+    /// Whether it is still open (a draft counts).
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        matches!(self.state.as_str(), "OPEN" | "draft")
+    }
+}
+
+/// The host and path in a git remote URL: `git@h:p.git`,
+/// `ssh://git@h:29419/p.git`, `https://h/p`.
+#[must_use]
+pub fn parse_remote(url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+        let (host, path) = rest.split_once('/')?;
+        (host.split(':').next()?.to_owned(), path.to_owned())
+    } else {
+        let rest = url.rsplit_once('@').map_or(url, |(_, r)| r);
+        let (host, path) = rest.split_once(':')?;
+        (host.to_owned(), path.to_owned())
+    };
+    let path = path
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_owned();
+    (!host.is_empty() && path.contains('/')).then_some((host, path))
+}
+
+pub(crate) fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let out = cmd
+        .output()
+        .with_context(|| format!("running {}", program.display()))?;
+    if !out.status.success() {
+        bail!(
+            "{} {}: {}",
+            program.display(),
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `projects/<path>` with the path URL-encoded, as GitLab's API wants it.
+fn project(path: &str) -> String {
+    format!("projects/{}", path.replace('/', "%2F"))
+}
+
+impl CodeHost {
+    /// The code host of the checkout at `root`, from its `origin`: github.com is
+    /// GitHub, a host `glab` is logged in to is GitLab, anything else is git
+    /// only. `gh` is the program GitHub calls run.
+    pub fn detect(root: &Path, gh: PathBuf) -> Self {
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let remote = output(
+            Path::new("git"),
+            &["remote", "get-url", "origin"],
+            Some(root),
+        )
+        .ok();
+        let parsed = remote.as_deref().and_then(parse_remote);
+        if let Some(az) = parsed
+            .as_ref()
+            .and_then(|(host, path)| crate::azure::AzureRepo::from_remote(host, path))
+        {
+            return Self::Azure(az);
+        }
+        match parsed {
+            Some((host, slug)) if host == GITHUB_HOST => Self::GitHub { slug, gh },
+            Some((host, path)) if glab_knows(&host) => Self::GitLab { host, path },
+            _ => Self::Local { name },
+        }
+    }
+
+    /// The code host a task's `repo` names (see the module docs).
+    #[must_use]
+    pub fn from_repo(repo: &str, gh: PathBuf) -> Self {
+        if let Some(name) = repo
+            .strip_prefix("local/")
+            .or_else(|| repo.strip_prefix(crate::workspace::PREFIX))
+        {
+            return Self::Local {
+                name: name.to_owned(),
+            };
+        }
+        if let Some(az) = crate::azure::AzureRepo::from_slug(repo) {
+            return Self::Azure(az);
+        }
+        match repo.split_once('/') {
+            Some((host, path)) if host.contains('.') => Self::GitLab {
+                host: host.to_owned(),
+                path: path.to_owned(),
+            },
+            _ => Self::GitHub {
+                slug: repo.to_owned(),
+                gh,
+            },
+        }
+    }
+
+    /// What a task's `repo` keeps (see the module docs).
+    #[must_use]
+    pub fn repo(&self) -> String {
+        match self {
+            Self::GitHub { slug, .. } => slug.clone(),
+            Self::GitLab { host, path } => format!("{host}/{path}"),
+            Self::Azure(az) => az.slug(),
+            Self::Local { name } => format!("local/{name}"),
+        }
+    }
+
+    /// Its kind as the briefs name it: github, gitlab, azure or local.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::GitHub { .. } => "github",
+            Self::GitLab { .. } => "gitlab",
+            Self::Azure(_) => "azure",
+            Self::Local { .. } => "local",
+        }
+    }
+
+    /// Its name for people: `GitHub crabnebula-dev/eu-fstp`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::GitHub { slug, .. } => format!("GitHub {slug} · gh"),
+            Self::GitLab { host, path } => format!("GitLab {host}/{path} · glab"),
+            Self::Azure(az) => format!("Azure DevOps {}/{}/{} · az", az.org, az.project, az.repo),
+            Self::Local { name } => format!("{name} · git only (no issues, pull requests or CI)"),
+        }
+    }
+
+    fn gh(&self, args: &[&str]) -> Result<String> {
+        match self {
+            Self::GitHub { gh, .. } => output(gh, args, None),
+            Self::GitLab { .. } | Self::Azure(_) | Self::Local { .. } => {
+                bail!("not a GitHub repository")
+            }
+        }
+    }
+
+    fn gitlab(&self, endpoint: &str) -> Result<serde_json::Value> {
+        let Self::GitLab { host, path } = self else {
+            bail!("not a GitLab repository");
+        };
+        let url = format!("{}/{endpoint}", project(path));
+        let text = output(Path::new("glab"), &["api", "--hostname", host, &url], None)?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("reading GitLab's answer to {endpoint}"))
+    }
+
+    /// An issue.
+    ///
+    /// # Errors
+    /// When there is no code host or it does not answer.
+    pub fn issue(&self, number: u64) -> Result<Issue> {
+        match self {
+            Self::GitHub { slug, .. } => {
+                let json = self.gh(&[
+                    "issue",
+                    "view",
+                    &number.to_string(),
+                    "-R",
+                    slug,
+                    "--json",
+                    "number,title,body,state,url",
+                ])?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&json).context("reading the issue")?;
+                Ok(Issue {
+                    number,
+                    title: text(&v, "title"),
+                    body: text(&v, "body"),
+                    open: text(&v, "state") == "OPEN",
+                    url: text(&v, "url"),
+                })
+            }
+            Self::GitLab { .. } => {
+                let v = self.gitlab(&format!("issues/{number}"))?;
+                Ok(Issue {
+                    number,
+                    title: text(&v, "title"),
+                    body: text(&v, "description"),
+                    open: text(&v, "state") == "opened",
+                    url: text(&v, "web_url"),
+                })
+            }
+            Self::Azure(az) => az.issue(number),
+            Self::Local { .. } => {
+                bail!("this repository has no issues: cook a written task instead")
+            }
+        }
+    }
+
+    /// Open issues `number` waits on, as the code host links them.
+    #[must_use]
+    pub fn blocked_by(&self, number: u64) -> Vec<u64> {
+        match self {
+            Self::GitHub { slug, .. } => self
+                .gh(&[
+                    "api",
+                    &format!("repos/{slug}/issues/{number}/dependencies/blocked_by"),
+                    "--jq",
+                    ".[] | select(.state == \"open\") | .number",
+                ])
+                .map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect())
+                .unwrap_or_default(),
+            Self::GitLab { .. } => self
+                .gitlab(&format!("issues/{number}/links"))
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter(|l| text(l, "link_type") == "is_blocked_by" && text(l, "state") == "opened")
+                .filter_map(|l| l.get("iid")?.as_u64())
+                .collect(),
+            Self::Azure(az) => az.blocked_by(number),
+            Self::Local { .. } => Vec::new(),
+        }
+    }
+
+    /// Whether issue `number` is open; None when unknown.
+    #[must_use]
+    pub fn issue_open(&self, number: u64) -> Option<bool> {
+        self.issue(number).ok().map(|i| i.open)
+    }
+
+    /// The branch of an open change request that closes issue `number`.
+    #[must_use]
+    pub fn closing_branch(&self, number: u64) -> Option<String> {
+        match self {
+            Self::GitHub { slug, .. } => {
+                let pr = self
+                    .gh(&[
+                        "issue",
+                        "view",
+                        &number.to_string(),
+                        "-R",
+                        slug,
+                        "--json",
+                        "closedByPullRequestsReferences",
+                        "--jq",
+                        "[.closedByPullRequestsReferences[] | .number][0] // empty",
+                    ])
+                    .ok()?;
+                let pr = pr.trim();
+                if pr.is_empty() {
+                    return None;
+                }
+                self.gh(&[
+                    "pr",
+                    "view",
+                    pr,
+                    "-R",
+                    slug,
+                    "--json",
+                    "state,headRefName",
+                    "--jq",
+                    "select(.state == \"OPEN\") | .headRefName",
+                ])
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            }
+            Self::GitLab { .. } => self
+                .gitlab(&format!("issues/{number}/closed_by"))
+                .ok()?
+                .as_array()?
+                .iter()
+                .find(|m| text(m, "state") == "opened")
+                .map(|m| text(m, "source_branch"))
+                .filter(|b| !b.is_empty()),
+            Self::Azure(az) => az.closing_branch(number),
+            Self::Local { .. } => None,
+        }
+    }
+
+    /// The change request whose source is `branch`: the open one, or with
+    /// `any_state` the latest whatever its state.
+    #[must_use]
+    pub fn change_for_branch(&self, branch: &str, any_state: bool) -> Option<u64> {
+        match self {
+            Self::GitHub { slug, .. } => self
+                .gh(&[
+                    "pr",
+                    "list",
+                    "-R",
+                    slug,
+                    "--head",
+                    branch,
+                    "--state",
+                    if any_state { "all" } else { "open" },
+                    "--json",
+                    "number",
+                    "--jq",
+                    ".[0].number // empty",
+                ])
+                .ok()?
+                .trim()
+                .parse()
+                .ok(),
+            Self::GitLab { .. } => {
+                let branch = branch.replace('/', "%2F");
+                let state = if any_state { "all" } else { "opened" };
+                self.gitlab(&format!(
+                    "merge_requests?source_branch={branch}&state={state}&per_page=1"
+                ))
+                .ok()?
+                .as_array()?
+                .first()?
+                .get("iid")?
+                .as_u64()
+            }
+            Self::Azure(az) => az.change_for_branch(branch, any_state),
+            Self::Local { .. } => None,
+        }
+    }
+
+    /// A change request now: its state, review and checks.
+    ///
+    /// # Errors
+    /// When there is no code host or it does not answer.
+    pub fn change(&self, number: u64, checked_at: &str) -> Result<Change> {
+        match self {
+            Self::GitHub { slug, .. } => {
+                let json = self.gh(&[
+                    "pr",
+                    "view",
+                    &number.to_string(),
+                    "-R",
+                    slug,
+                    "--json",
+                    crate::ci::FIELDS,
+                ])?;
+                Ok(crate::ci::from_github(&json, checked_at)?)
+            }
+            Self::GitLab { .. } => self.gitlab_change(number, checked_at),
+            Self::Azure(az) => az.change(number, checked_at),
+            Self::Local { .. } => bail!("this repository has no pull requests"),
+        }
+    }
+
+    fn gitlab_change(&self, number: u64, checked_at: &str) -> Result<Change> {
+        let mr = self.gitlab(&format!("merge_requests/{number}"))?;
+        let jobs = mr
+            .pointer("/head_pipeline/id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|id| {
+                self.gitlab(&format!("pipelines/{id}/jobs?per_page=100"))
+                    .ok()
+            })
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let approvals = self
+            .gitlab(&format!("merge_requests/{number}/approvals"))
+            .ok();
+        Ok(gitlab_change(&mr, &jobs, approvals.as_ref(), checked_at))
+    }
+
+    /// A change request's unresolved review threads, as Markdown.
+    ///
+    /// # Errors
+    /// When there is no code host or it does not answer.
+    pub fn review_threads(&self, number: u64) -> Result<String> {
+        match self {
+            Self::GitHub { slug, .. } => crate::fix::github_threads(self, slug, number),
+            Self::GitLab { .. } => {
+                let all =
+                    self.gitlab(&format!("merge_requests/{number}/discussions?per_page=100"))?;
+                Ok(gitlab_threads(&all))
+            }
+            Self::Azure(az) => az.review_threads(number),
+            Self::Local { .. } => bail!("this repository has no pull requests"),
+        }
+    }
+
+    /// Creates an issue (Azure DevOps: a work item) and returns its number
+    /// and page. Outward-facing: run it only once the owner approved it.
+    ///
+    /// # Errors
+    /// When there is no code host, it refuses, or its answer does not name
+    /// the new issue.
+    pub fn create_issue(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<(u64, String)> {
+        match self {
+            Self::GitHub { slug, .. } => {
+                let mut args = vec![
+                    "issue".to_owned(),
+                    "create".to_owned(),
+                    "-R".to_owned(),
+                    // With the host named, GH_HOST cannot send it to another one.
+                    format!("{GITHUB_HOST}/{slug}"),
+                    format!("--title={title}"),
+                    format!("--body={body}"),
+                ];
+                args.extend(labels.iter().map(|l| format!("--label={l}")));
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                github_created(&self.gh(&args)?)
+            }
+            Self::GitLab { host, path } => {
+                let url = format!("{}/issues", project(path));
+                let mut fields = vec![format!("title={title}"), format!("description={body}")];
+                if !labels.is_empty() {
+                    fields.push(format!("labels={}", labels.join(",")));
+                }
+                let mut args = vec!["api", "--hostname", host, "--method", "POST", &url];
+                for f in &fields {
+                    args.extend(["--raw-field", f.as_str()]);
+                }
+                let text = output(Path::new("glab"), &args, None)?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&text).context("reading GitLab's answer")?;
+                gitlab_created(&v)
+            }
+            Self::Azure(az) => az.create_issue(title, body, labels),
+            Self::Local { .. } => {
+                bail!("this repository has no code host: there is nowhere to create an issue")
+            }
+        }
+    }
+
+    /// A change request's text, state and exact head, for a review.
+    ///
+    /// # Errors
+    /// When there is no code host, it does not answer, or its answer does not read.
+    pub fn change_head(&self, number: u64) -> Result<crate::change_head::ChangeHead> {
+        match self {
+            Self::GitHub { slug, .. } => crate::change_head::from_github(&self.gh(&[
+                "pr",
+                "view",
+                &number.to_string(),
+                "-R",
+                slug,
+                "--json",
+                crate::change_head::GITHUB_FIELDS,
+            ])?),
+            Self::GitLab { .. } => {
+                crate::change_head::from_gitlab(&self.gitlab(&format!("merge_requests/{number}"))?)
+            }
+            Self::Azure(az) => crate::change_head::from_azure(&az.pr_json(number)?, az),
+            Self::Local { .. } => bail!("this repository has no code host, so no pull requests"),
+        }
+    }
+
+    /// What `git fetch origin <ref>` names to get a change request's head:
+    /// GitHub's and GitLab's own refs (which forks reach too); on Azure DevOps,
+    /// which keeps none, its source branch.
+    ///
+    /// # Errors
+    /// When there is no code host.
+    pub fn change_ref(&self, change: &crate::change_head::ChangeHead) -> Result<String> {
+        match self {
+            Self::GitHub { .. } => Ok(format!("refs/pull/{}/head", change.number)),
+            Self::GitLab { .. } => Ok(format!("refs/merge-requests/{}/head", change.number)),
+            Self::Azure(_) => Ok(format!("refs/heads/{}", change.head_branch)),
+            Self::Local { .. } => bail!("this repository has no code host, so no pull requests"),
+        }
+    }
+
+    /// Runs `gh` with `args` (GitHub only), for queries kept beside their parser.
+    ///
+    /// # Errors
+    /// When this is not GitHub or `gh` fails.
+    pub fn gh_run(&self, args: &[&str]) -> Result<String> {
+        self.gh(args)
+    }
+
+    /// Runs `gh api --hostname github.com` with `args` (GitHub only): the
+    /// same host issues are created on, whatever `GH_HOST` says.
+    ///
+    /// # Errors
+    /// When this is not GitHub or `gh` fails.
+    pub fn gh_api(&self, args: &[&str]) -> Result<String> {
+        let mut all = Vec::with_capacity(args.len() + 3);
+        all.extend(["api", "--hostname", GITHUB_HOST]);
+        all.extend_from_slice(args);
+        self.gh(&all)
+    }
+}
+
+/// A fake `gh` for tests: it runs as if `GH_HOST` named another host
+/// (ghe.example.com), picks its host as `gh` does (`--hostname` wins), logs
+/// `<host> <args>` per call to the returned log, and prints `77`.
+#[cfg(all(test, unix))]
+pub fn fake_gh_elsewhere(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join("gh.log");
+    let gh = dir.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\nGH_HOST=ghe.example.com\nhost=$GH_HOST\nprev=\n\
+             for a in \"$@\"; do [ \"$prev\" = --hostname ] && host=$a; prev=$a; done\n\
+             echo \"$host $*\" >> '{}'\necho 77\n",
+            log.display()
+        ),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    (gh, log)
+}
+
+/// Whether `glab` is logged in to `host`.
+fn glab_knows(host: &str) -> bool {
+    Command::new("glab")
+        .args(["auth", "status", "--hostname", host])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn text(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The number and page of the issue `gh issue create` printed (its URL is
+/// the last line).
+fn github_created(out: &str) -> Result<(u64, String)> {
+    let url = out
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .context("gh issue create printed nothing")?;
+    let number = url
+        .rsplit_once("/issues/")
+        .and_then(|(_, n)| n.parse().ok())
+        .with_context(|| format!("gh issue create printed no issue URL: {url}"))?;
+    Ok((number, url.to_owned()))
+}
+
+/// The iid and page of the issue GitLab created.
+fn gitlab_created(v: &serde_json::Value) -> Result<(u64, String)> {
+    let iid = v
+        .get("iid")
+        .and_then(serde_json::Value::as_u64)
+        .context("GitLab's answer has no issue iid")?;
+    let url = text(v, "web_url");
+    if url.is_empty() {
+        bail!("GitLab's answer has no issue URL");
+    }
+    Ok((iid, url))
+}
+
+/// A GitLab merge request, its pipeline's jobs and its approvals as a [`Change`].
+fn gitlab_change(
+    mr: &serde_json::Value,
+    jobs: &[serde_json::Value],
+    approvals: Option<&serde_json::Value>,
+    checked_at: &str,
+) -> Change {
+    let state = match text(mr, "state").as_str() {
+        "opened" if mr.get("draft").and_then(serde_json::Value::as_bool) == Some(true) => {
+            "draft".to_owned()
+        }
+        "opened" => "OPEN".to_owned(),
+        "merged" => "MERGED".to_owned(),
+        _ => "CLOSED".to_owned(),
+    };
+    // A job retried keeps its old runs: the latest of each name counts.
+    let mut latest: Vec<&serde_json::Value> = Vec::new();
+    for job in jobs {
+        let name = text(job, "name");
+        if !latest.iter().any(|j| text(j, "name") == name) {
+            latest.push(job);
+        }
+    }
+    let status = |j: &&serde_json::Value| text(j, "status");
+    let failed: Vec<(String, String)> = latest
+        .iter()
+        .filter(|j| {
+            status(j) == "failed"
+                && j.get("allow_failure").and_then(serde_json::Value::as_bool) != Some(true)
+        })
+        .map(|j| (text(j, "name"), text(j, "web_url")))
+        .collect();
+    let running = latest
+        .iter()
+        .filter(|j| {
+            matches!(
+                status(j).as_str(),
+                "running" | "pending" | "created" | "preparing" | "waiting_for_resource"
+            )
+        })
+        .count();
+    let passed = latest.iter().filter(|j| status(j) == "success").count();
+    let approved_by: Vec<(String, String)> = approvals
+        .and_then(|a| a.get("approved_by"))
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|u| u.pointer("/user/username")?.as_str())
+                .map(|u| (u.to_owned(), "APPROVED".to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    // GitLab calls a merge request "approved" when none is required: only
+    // someone's approval, with none left to give, counts.
+    let left = approvals
+        .and_then(|a| a.get("approvals_left"))
+        .and_then(serde_json::Value::as_u64);
+    let review = match left {
+        Some(n) if n > 0 => "REVIEW_REQUIRED",
+        Some(_) if !approved_by.is_empty() => "APPROVED",
+        _ => "",
+    };
+    let conflicts = mr.get("has_conflicts").and_then(serde_json::Value::as_bool);
+    Change {
+        number: mr
+            .get("iid")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default(),
+        title: text(mr, "title"),
+        url: text(mr, "web_url"),
+        state,
+        review: review.to_owned(),
+        mergeable: match conflicts {
+            Some(true) => "CONFLICTING",
+            Some(false) => "MERGEABLE",
+            None => "UNKNOWN",
+        }
+        .to_owned(),
+        size: (
+            0,
+            0,
+            text(mr, "changes_count")
+                .trim_end_matches('+')
+                .parse()
+                .unwrap_or(0),
+        ),
+        passed,
+        running,
+        failed,
+        reviews: approved_by,
+        head: text(mr, "sha"),
+        checked_at: checked_at.to_owned(),
+    }
+}
+
+/// GitLab discussions with an unresolved note, as Markdown.
+fn gitlab_threads(all: &serde_json::Value) -> String {
+    all.as_array()
+        .map(|threads| {
+            threads
+                .iter()
+                .filter_map(|d| d.get("notes")?.as_array())
+                .filter(|notes| {
+                    notes.iter().any(|n| {
+                        n.get("resolvable").and_then(serde_json::Value::as_bool) == Some(true)
+                            && n.get("resolved").and_then(serde_json::Value::as_bool) != Some(true)
+                    })
+                })
+                .map(|notes| {
+                    let place = notes.first().and_then(|n| n.get("position")).map_or_else(
+                        || "general".to_owned(),
+                        |p| {
+                            let line = p
+                                .get("new_line")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or_default();
+                            format!("{}:{line}", text(p, "new_path"))
+                        },
+                    );
+                    let said = notes
+                        .iter()
+                        .map(|n| {
+                            format!(
+                                "- {}: {}",
+                                n.pointer("/author/username")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("?"),
+                                text(n, "body")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("### {place}\n{said}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn remotes_of_every_form_are_read() {
+        let r = |u: &str| parse_remote(u);
+        assert_eq!(
+            r("git@github.com:crabnebula-dev/eu-fstp.git"),
+            Some(("github.com".into(), "crabnebula-dev/eu-fstp".into()))
+        );
+        assert_eq!(
+            r("ssh://git@git.example.org:29419/team/specs.git"),
+            Some(("git.example.org".into(), "team/specs".into()))
+        );
+        assert_eq!(
+            r("https://gitlab.com/a/b/c"),
+            Some(("gitlab.com".into(), "a/b/c".into()))
+        );
+        assert_eq!(
+            r("https://user@github.com/o/n.git/"),
+            Some(("github.com".into(), "o/n".into()))
+        );
+        assert_eq!(r("/srv/repo.git"), None);
+        assert_eq!(r(""), None);
+    }
+
+    #[test]
+    fn a_task_repo_names_its_code_host() {
+        let gh = PathBuf::from("gh");
+        let lab = CodeHost::from_repo("git.example.org/team/specs", gh.clone());
+        assert_eq!(
+            lab,
+            CodeHost::GitLab {
+                host: "git.example.org".into(),
+                path: "team/specs".into()
+            }
+        );
+        assert_eq!(lab.repo(), "git.example.org/team/specs");
+        let hub = CodeHost::from_repo("crabnebula-dev/eu-fstp", gh.clone());
+        assert!(matches!(&hub, CodeHost::GitHub { slug, .. } if slug == "crabnebula-dev/eu-fstp"));
+        let local = CodeHost::from_repo("local/notes", gh);
+        assert_eq!(local.repo(), "local/notes");
+        assert!(local.issue(1).is_err());
+    }
+
+    #[test]
+    fn a_created_github_issue_is_read_from_its_page() {
+        let out = "Creating issue in acme/app\n\nhttps://github.com/acme/app/issues/42\n";
+        let (n, url) = github_created(out).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (n, url.as_str()),
+            (42, "https://github.com/acme/app/issues/42")
+        );
+        assert!(github_created("").is_err());
+        assert!(github_created("https://github.com/acme/app/pull/3").is_err());
+    }
+
+    #[test]
+    fn a_created_gitlab_issue_is_read_from_its_json() {
+        let v =
+            json!({"id": 9001, "iid": 7, "web_url": "https://git.example.org/team/app/-/issues/7"});
+        let (n, url) = gitlab_created(&v).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (n, url.as_str()),
+            (7, "https://git.example.org/team/app/-/issues/7")
+        );
+        assert!(gitlab_created(&json!({"message": "403 Forbidden"})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_api_names_github_com_over_gh_host() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (gh, log) = fake_gh_elsewhere(tmp.path());
+        let hub = CodeHost::GitHub {
+            slug: "acme/app".into(),
+            gh,
+        };
+        assert_eq!(
+            hub.gh_api(&["repos/acme/app"]).ok().as_deref(),
+            Some("77\n")
+        );
+        // Without --hostname, the fake's GH_HOST decides: the case gh_api avoids.
+        assert!(hub.gh_run(&["api", "repos/acme/app"]).is_ok());
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                "github.com api --hostname github.com repos/acme/app",
+                "ghe.example.com api repos/acme/app",
+            ]
+        );
+        let local = CodeHost::from_repo("local/notes", PathBuf::from("gh"));
+        assert!(local.gh_api(&["user"]).is_err());
+    }
+
+    #[test]
+    fn a_local_repository_refuses_to_create_issues() {
+        let local = CodeHost::from_repo("local/notes", PathBuf::from("gh"));
+        let err = local
+            .create_issue("t", "b", &[])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("no code host"), "{err}");
+    }
+
+    #[test]
+    fn a_gitlab_merge_request_reads_as_a_change() {
+        let mr = json!({
+            "iid": 12, "title": "fix: export page", "web_url": "u", "state": "opened", "draft": false,
+            "sha": "abc", "has_conflicts": false, "changes_count": "3"
+        });
+        let jobs = [
+            json!({"name": "lint", "status": "failed", "web_url": "j3"}),
+            json!({"name": "lint", "status": "success", "web_url": "j1"}),
+            json!({"name": "build", "status": "running"}),
+            json!({"name": "docs", "status": "success"}),
+            json!({"name": "spell", "status": "failed", "allow_failure": true}),
+        ];
+        let approvals = json!({"approved": true, "approvals_left": 0, "approved_by": [{"user": {"username": "ana"}}]});
+        let c = gitlab_change(&mr, &jobs, Some(&approvals), "t");
+        assert_eq!(
+            (c.number, c.state.as_str(), c.head.as_str()),
+            (12, "OPEN", "abc")
+        );
+        assert_eq!(c.failed, [("lint".to_owned(), "j3".to_owned())]);
+        assert_eq!((c.running, c.passed, c.size.2), (1, 1, 3));
+        assert_eq!(
+            (c.review.as_str(), c.mergeable.as_str()),
+            ("APPROVED", "MERGEABLE")
+        );
+        assert_eq!(c.reviews, [("ana".to_owned(), "APPROVED".to_owned())]);
+        assert!(c.is_open());
+    }
+
+    #[test]
+    fn gitlab_approval_counts_only_with_an_approver() {
+        let mr = json!({"iid": 3, "state": "opened"});
+        let none_needed = json!({"approved": true, "approvals_left": 0, "approved_by": []});
+        assert_eq!(gitlab_change(&mr, &[], Some(&none_needed), "t").review, "");
+        let waiting = json!({"approved": false, "approvals_left": 1, "approved_by": []});
+        assert_eq!(
+            gitlab_change(&mr, &[], Some(&waiting), "t").review,
+            "REVIEW_REQUIRED"
+        );
+    }
+
+    #[test]
+    fn a_gitlab_change_without_pipeline_or_approvals_still_reads() {
+        let c = gitlab_change(&json!({"iid": 1, "state": "merged"}), &[], None, "t");
+        assert_eq!(
+            (c.state.as_str(), c.review.as_str(), c.mergeable.as_str()),
+            ("MERGED", "", "UNKNOWN")
+        );
+        assert!(!c.is_open());
+        let draft = gitlab_change(&json!({"state": "opened", "draft": true}), &[], None, "t");
+        assert_eq!(draft.state, "draft");
+        assert!(draft.is_open());
+    }
+
+    #[test]
+    fn a_created_github_issue_is_read_from_its_url() {
+        let (n, url) =
+            github_created("Creating issue in acme/app\n\nhttps://github.com/acme/app/issues/42\n")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (n, url.as_str()),
+            (42, "https://github.com/acme/app/issues/42")
+        );
+    }
+
+    #[test]
+    fn gh_output_without_an_issue_url_is_an_error() {
+        assert!(github_created("").is_err());
+        assert!(github_created("  \n").is_err());
+        assert!(github_created("https://github.com/acme/app/pull/3").is_err());
+        assert!(github_created("https://github.com/acme/app/issues/new").is_err());
+    }
+
+    #[test]
+    fn a_created_gitlab_issue_gives_its_iid_not_its_id() {
+        let v = json!({"id": 90210, "iid": 7, "title": "t",
+                       "web_url": "https://git.example.org/team/app/-/issues/7"});
+        assert_eq!(
+            gitlab_created(&v).ok(),
+            Some((7, "https://git.example.org/team/app/-/issues/7".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_gitlab_answer_without_iid_or_url_is_an_error() {
+        assert!(gitlab_created(&json!({"message": "403 Forbidden"})).is_err());
+        assert!(gitlab_created(&json!({"iid": 7})).is_err());
+        assert!(gitlab_created(&json!({"iid": "7", "web_url": "u"})).is_err());
+    }
+
+    #[test]
+    fn a_git_only_repository_refuses_to_create_an_issue() {
+        let local = CodeHost::Local {
+            name: "notes".into(),
+        };
+        let err = local
+            .create_issue("t", "b", &[])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("no code host"), "{err}");
+    }
+
+    #[test]
+    fn unresolved_gitlab_threads_become_markdown() {
+        let all = json!([
+            {"notes": [{"resolvable": true, "resolved": false, "body": "Say why.", "author": {"username": "ana"},
+                        "position": {"new_path": "clauses/6.md", "new_line": 4}}]},
+            {"notes": [{"resolvable": true, "resolved": true, "body": "done", "author": {"username": "bo"}}]},
+            {"notes": [{"resolvable": false, "body": "merged", "author": {"username": "bot"}}]}
+        ]);
+        assert_eq!(gitlab_threads(&all), "### clauses/6.md:4\n- ana: Say why.");
+        assert_eq!(gitlab_threads(&json!([])), "");
+    }
+}

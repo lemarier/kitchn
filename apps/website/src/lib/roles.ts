@@ -1,5 +1,5 @@
 // Role cards are read from the repository's roles/ directory at build time so
-// the site cannot drift from the contracts Kitchen embeds.
+// the site cannot drift from the contracts kitchn puts in its briefs.
 const sources = import.meta.glob<string>("../../../../roles/*.md", {
   query: "?raw",
   import: "default",
@@ -8,14 +8,34 @@ const sources = import.meta.glob<string>("../../../../roles/*.md", {
 
 /** Brigade order, kitchen names and one-line jobs, keyed by role card file name. */
 const BRIGADE = [
-  ["chef-owner", "Chef-owner", "You. Sets the house rules and makes the calls evidence can't."],
-  ["sous-chef", "Sous-chef", "Runs the line: picks up ready work, hands it out, keeps count."],
-  ["station-cook", "Station cook", "Builds one task in its own worktree, with proof it works."],
-  ["commis", "Commis", "Preps research and small subtasks for a named station."],
-  ["expediter", "Expediter", "Checks every plate at the pass before it leaves the kitchen."],
-  ["inspector", "Inspector", "Tastes what already shipped and reports what's off."],
-  ["gardener", "Gardener", "Keeps the backlog clean: specs, dependencies, duplicates."],
-  ["dishwasher", "Dishwasher", "Clears finished worktrees, and only finished ones."],
+  [
+    "chef-owner",
+    "Owner",
+    "You. Decide what gets cooked and say yes to each action that leaves your machine.",
+  ],
+  [
+    "sous-chef",
+    "Sous-chef",
+    "Starts cooks with your yes, supervises them, and brings you what it can't answer.",
+  ],
+  [
+    "station-cook",
+    "Station cook",
+    "Builds one task in its own worktree and branch, with proof it works.",
+  ],
+  ["commis", "Commis", "Bounded prep and research for a station."],
+  ["expediter", "Expediter", "Checks the exact head against checks, reviewers and findings."],
+  [
+    "inspector",
+    "Inspector",
+    "The other agent: checks a finished result, read only, and tries to break it.",
+  ],
+  ["gardener", "Gardener", "Keeps issues specified, deduplicated and ready."],
+  [
+    "dishwasher",
+    "Dishwasher",
+    "Reclaims worktrees only with proof they're finished; keeps anything uncertain.",
+  ],
 ] as const;
 
 export interface Role {

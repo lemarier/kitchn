@@ -1,0 +1,30 @@
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
+──────────────────────────────────────────────────────────────────────────────────────────
+ WAITING                                                                                2
+ ▌? Q3 sous-chef · acme                                                         → you 24m
+     cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open i…
+  ? Q1 cook #44                                                                → sous 12m
+     Which format does the invoice export need?
+
+ ANSWERED  ⌃a shows                                                                     2
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Q3  sous-chef · acme                                              to you · asked 24m ago
+
+ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its
+ pull request?
+
+ ── what a yes sends
+ cook #35 · dana/paginate-the-audit-log-endpoint
+ 3 commits on a branch never pushed  ·  3 files +246 −37
+   9c1e2a4 test(audit): cover cursor edges
+ ↓ more below: ⇧↓ scrolls
+
+ ── your answer
+ ❯ 1. push and open the PR  recommended
+   2. not yet
+   3. type your own answer
+
+
+
+ ⏎ answer   ↑↓ choose   3 type your own answer   ⇧↓↑ scroll   ←→ question   [ ] views

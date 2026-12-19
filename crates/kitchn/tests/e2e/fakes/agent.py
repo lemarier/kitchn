@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""A fake `claude` / `codex` for kitchn's end-to-end tests.
+
+It reads the brief it is given and follows the first rule in `agents.json`
+(next to it) whose `when` text the brief contains; with none, an
+interactive agent goes idle and a headless one answers "Verdict: approve".
+Every run is logged to `agents.jsonl` with its brief, so tests can assert
+what each agent was told.
+
+Steps of a rule's `do` list, in order:
+  {"commit": "<file>"}            write the file and commit it
+  {"report": "done"}              write .kr-report.md naming the head
+  {"kitchn": ["ping", "..."]}     run kitchn (KR_TASK comes from the tab)
+  {"kitchn": [...], "hooked": true}  the same as a tool call, between
+                                  `kitchn hook pre` and `kitchn hook post`
+  {"stop": "<message>"}           end a turn with this last message: run
+                                  `kitchn hook stop` and log its answer to
+                                  `stops.jsonl`; "continuing": true passes
+                                  stop_hook_active, as on the stop after a
+                                  hook sent the agent back
+  {"child": <seconds>}            leave a `sleep` running in the worktree
+  {"status": "idle"}              report a program status (OSC 7501)
+  {"result": "<text>"}            a headless agent's final message
+  {"exit": 0}                     stop now
+An interactive agent that has not exited reports idle and stays until its
+pane closes, as a `sleep` whose argv[0] is the agent's name.
+"""
+
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import shutil
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Its wrapper (`claude` or `codex`) names it.
+NAME = os.environ["FAKE_AGENT"]
+
+
+def log(entry, name="agents.jsonl"):
+    with open(os.path.join(HERE, "agents.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(os.path.join(HERE, name), "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+def hook(phase, payload):
+    """Runs `kitchn hook <phase>` as the agent would, with `payload` on
+    stdin; its stdout."""
+    return subprocess.run(
+        [os.environ["E2E_KITCHN"], "hook", phase],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def run_kitchn(args, hooked):
+    """Runs kitchn; `hooked`, as a tool call the agent's hooks log."""
+    argv = [os.environ["E2E_KITCHN"], *args]
+    call = {"tool_use_id": f"toolu_{os.getpid()}_{time.monotonic_ns()}",
+            "tool_input": {"command": shlex.join(argv)}}
+    if hooked:
+        hook("pre", call)
+    subprocess.run(argv, check=True)
+    if hooked:
+        hook("post", call)
+
+
+def rules():
+    try:
+        with open(os.path.join(HERE, "agents.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+
+
+def git(*args):
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def status(state):
+    sys.stdout.write(f"\x1b]7501;state={state}\x1b\\")
+    sys.stdout.flush()
+
+
+def parse(argv):
+    """(mode, brief, cwd, out) from the agent's command line."""
+    if NAME == "codex" and argv[:1] == ["exec"]:
+        cwd = argv[argv.index("-C") + 1]
+        out = argv[argv.index("-o") + 1]
+        return "headless", argv[-1], cwd, out
+    if NAME == "claude" and "-p" in argv:
+        return "headless", argv[-1], os.getcwd(), None
+    brief = argv[argv.index("--") + 1] if "--" in argv else ""
+    return "interactive", brief, os.getcwd(), None
+
+
+def step(action, cwd, result):
+    if "commit" in action:
+        path = os.path.join(cwd, action["commit"])
+        with open(path, "a") as f:
+            f.write(f"{NAME} was here\n")
+        git("-C", cwd, "add", action["commit"])
+        git("-C", cwd, "commit", "-q", "-m", f"feat: add {action['commit']}")
+    elif "report" in action:
+        head = git("-C", cwd, "rev-parse", "HEAD")
+        with open(os.path.join(cwd, ".kr-report.md"), "w") as f:
+            f.write(
+                f"Outcome: {action['report']}\nHead: {head}\n"
+                "Acceptance: met\nChecks: none (fake agent)\n"
+            )
+    elif "kitchn" in action:
+        run_kitchn(action["kitchn"], action.get("hooked", False))
+    elif "stop" in action:
+        continuing = action.get("continuing", False)
+        out = hook("stop", {"hook_event_name": "Stop",
+                            "stop_hook_active": continuing,
+                            "last_assistant_message": action["stop"]})
+        log({"task": os.environ.get("KR_TASK", ""), "message": action["stop"],
+             "continuing": continuing, "output": out}, "stops.jsonl")
+    elif "child" in action:
+        # Left running in the background, as `cmd &` from a shell: the shell
+        # ends at once and the child's parent becomes init, which reaps it.
+        subprocess.run(
+            ["sh", "-c", f"sleep {int(action['child'])} &"],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    elif "status" in action:
+        status(action["status"])
+    elif "result" in action:
+        result.append(action["result"])
+    elif "exit" in action:
+        return action["exit"]
+    return None
+
+
+def finish_headless(result, out):
+    text = "\n".join(result) or "Verdict: approve\nNo findings."
+    if out:
+        with open(out, "w") as f:
+            f.write(text + "\n")
+        return
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
+    print(json.dumps({"type": "result", "result": text}))
+    sys.stdout.flush()
+
+
+def main():
+    mode, brief, cwd, out = parse(sys.argv[1:])
+    rule = next((r for r in rules() if r["when"] in brief), None)
+    log(
+        {
+            "agent": NAME,
+            "argv": sys.argv[1:],
+            "mode": mode,
+            "task": os.environ.get("KR_TASK", ""),
+            "cwd": cwd,
+            "rule": rule["when"] if rule else None,
+            "brief": brief,
+        }
+    )
+    result = []
+    for action in rule["do"] if rule else []:
+        code = step(action, cwd, result)
+        if code is not None:
+            if mode == "headless":
+                finish_headless(result, out)
+            return code
+    if mode == "headless":
+        finish_headless(result, out)
+        return 0
+    status("idle")
+    # Idle until its pane closes, as a process `ps` names like the agent:
+    # kitchn tells an agent from what it launched by its program's name.
+    os.execv(shutil.which("sleep"), [NAME, "86400"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

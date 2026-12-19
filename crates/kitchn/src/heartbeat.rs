@@ -1,0 +1,542 @@
+//! `kitchn heartbeat`: keeps every working cook's activity feed current and
+//! makes sure a cook never goes silent for long.
+//!
+//! - Its latest message is read from its tab and added to the feed when it
+//!   changed (no tokens, no cooperation needed).
+//! - Quiet past the settings' `quietMinutes` (no ping, no new message, no
+//!   question): it is asked for a status in its tab, on the sous-chef's behalf.
+//! - Still quiet as long again after that: its sous-chef is told, and decides.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use kitchn_core::{
+    ActivityKind, Config, Home, Rex, RexCli, Role, TaskMeta, TaskState, recent_activity, state_of,
+};
+
+use crate::activity::note;
+use crate::push::Upstream;
+use crate::tidy::last_message;
+use crate::util::{now_utc, utc_from_unix};
+
+/// What to do about one cook.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Nothing,
+    /// Ask it for a status in its tab.
+    Request,
+    /// Tell its sous-chef.
+    Escalate,
+}
+
+/// Times are ISO UTC strings, which compare in time order. `cutoff` is now
+/// minus the quiet limit.
+fn decide(
+    last_heard: &str,
+    requested: Option<&str>,
+    escalated: Option<&str>,
+    cutoff: &str,
+) -> Step {
+    if last_heard >= cutoff {
+        return Step::Nothing;
+    }
+    match requested.filter(|r| *r > last_heard) {
+        None => Step::Request,
+        Some(r) if r < cutoff && escalated.is_none_or(|e| e < r) => Step::Escalate,
+        Some(_) => Step::Nothing,
+    }
+}
+
+/// The agent's latest message as one line, or `None` on a screen without one.
+fn latest_message(tail: &str) -> Option<String> {
+    let lines = last_message(tail)?;
+    let text = lines
+        .iter()
+        .map(|l| l.trim_start_matches("⏺ ").trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+fn extra<'a>(m: &'a TaskMeta, key: &str) -> Option<&'a str> {
+    m.extra.get(key).and_then(|v| v.as_str())
+}
+
+/// One cook: record a new message, then act on silence.
+fn beat(
+    home: &Home,
+    rex: &RexCli,
+    meta: &TaskMeta,
+    cutoff: &str,
+    quiet: u32,
+    confirm: bool,
+) -> Result<()> {
+    let Some(block) = &meta.block else {
+        return Ok(());
+    };
+    let feed = recent_activity(home, &meta.id, 50);
+    if let Some(msg) = rex
+        .screen_tail(block, 200)?
+        .as_deref()
+        .and_then(latest_message)
+    {
+        let last_screen = feed
+            .iter()
+            .rev()
+            .find(|a| a.kind == ActivityKind::Screen)
+            .map(|a| a.text.as_str());
+        let cut: String = msg.chars().take(600).collect();
+        if last_screen.is_none_or(|t| {
+            t.trim_end_matches('…') != cut.as_str() && !cut.starts_with(t.trim_end_matches('…'))
+        }) {
+            if confirm {
+                note(home, meta, ActivityKind::Screen, &msg);
+            }
+            return Ok(()); // something new: not quiet
+        }
+    }
+    let heard = feed
+        .iter()
+        .rev()
+        .find(|a| a.kind != ActivityKind::Guard)
+        .map(|a| a.at.clone())
+        .or_else(|| meta.created_at.clone())
+        .unwrap_or_default();
+    let label = meta
+        .issue
+        .map_or_else(|| meta.id.to_string(), |i| format!("cook #{i}"));
+    match decide(
+        &heard,
+        extra(meta, "status_requested_at"),
+        extra(meta, "quiet_escalated_at"),
+        cutoff,
+    ) {
+        Step::Nothing => return Ok(()),
+        Step::Request if !confirm => {
+            println!("would ask {label} for a status (quiet since {heard})");
+        }
+        Step::Escalate if !confirm => println!("would tell the sous-chef {label} is still quiet"),
+        Step::Request => {
+            rex.send_line(
+                block,
+                &format!(
+                    "Status check from the sous-chef: nothing from you in {quiet} min. Run kitchn ping \"<one line: where you are>\" --next \"<what you do next>\" now, then carry on. If you are stuck, say so with kitchn ask."
+                ),
+            )?;
+            note(
+                home,
+                meta,
+                ActivityKind::Guard,
+                &format!("quiet {quiet} min: asked for a status"),
+            );
+            home.update(&meta.id, |m| {
+                m.extra
+                    .insert("status_requested_at".into(), now_utc().into());
+            })?;
+        }
+        Step::Escalate => {
+            let id = &meta.id;
+            let text = format!(
+                "kitchn heartbeat: {label} ({id}) has been quiet since {heard} and did not answer a status request. Look at it with kitchn peek {id}, then nudge it, stop a stuck test, or bring it to the owner.",
+            );
+            note(
+                home,
+                meta,
+                ActivityKind::Guard,
+                "still quiet after a status request: sous-chef told",
+            );
+            let _ = crate::sous::tell(&meta.root, &text);
+            home.update(&meta.id, |m| {
+                m.extra
+                    .insert("quiet_escalated_at".into(), now_utc().into());
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The commit `origin/<branch>` points at, as git knows it locally (no
+/// network): set once the branch was pushed from any checkout of the repo.
+fn pushed_head(root: &std::path::Path, branch: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/origin/{branch}"),
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|h| !h.is_empty())
+}
+
+/// Whether to look for a pull request: only for a pushed branch, and again
+/// only when it moved or half an hour passed.
+fn worth_looking(
+    pushed: Option<&str>,
+    last_pushed: Option<&str>,
+    last_at: Option<&str>,
+    now: &str,
+) -> bool {
+    let Some(pushed) = pushed else { return false };
+    if last_pushed != Some(pushed) {
+        return true;
+    }
+    last_at
+        .and_then(|at| crate::board_questions::minutes_between(at, now))
+        .is_none_or(|m| m >= 30)
+}
+
+/// Records the pull request of each cook whose branch has one but whose task
+/// does not know it (someone else pushed and opened it: the sous-chef, the
+/// owner). Read-only on GitHub, with each project's own `gh` account, and
+/// only for pushed branches (see [`worth_looking`]).
+fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
+    let now = now_utc();
+    for meta in open
+        .iter()
+        .filter(|m| m.role == Role::Cook && m.pr.is_none())
+    {
+        let Some(branch) = meta.branch.as_deref() else {
+            continue;
+        };
+        let pushed = pushed_head(&meta.root, branch);
+        if !worth_looking(
+            pushed.as_deref(),
+            meta.extra_str("pr_looked_head").as_deref(),
+            meta.extra_str("pr_looked_at").as_deref(),
+            &now,
+        ) {
+            continue;
+        }
+        let found = crate::ci::host_for(home, meta).change_for_branch(branch, true);
+        if !confirm {
+            match found {
+                Some(n) => println!("{}: PR #{n} found for {branch}", meta.id),
+                None => println!("{}: no PR yet for {branch}", meta.id),
+            }
+            continue;
+        }
+        // Only these fields, over the record as it is now.
+        let saved = home.update(&meta.id, |m| {
+            m.extra
+                .insert("pr_looked_head".into(), pushed.unwrap_or_default().into());
+            m.extra.insert("pr_looked_at".into(), now.clone().into());
+            // Not over one attached by hand during the lookup.
+            match found {
+                Some(n) if m.pr.is_none() => {
+                    m.pr = Some(n);
+                    Some(n)
+                }
+                _ => None,
+            }
+        });
+        match saved {
+            Ok((_, attached)) => {
+                if let Some(n) = attached {
+                    note(
+                        home,
+                        meta,
+                        ActivityKind::Event,
+                        &format!("PR #{n} found for its branch"),
+                    );
+                }
+            }
+            Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
+        }
+    }
+}
+
+/// Minutes a worker may sit idle after its turn before its sous-chef looks.
+const IDLE_MINUTES: i64 = 5;
+
+/// How long a worker has been idle: its last turn ended `turn_at` and it ran
+/// nothing after (`last_run_at`). None when it ran something since,
+/// compared to the millisecond (a time in whole seconds reads as its
+/// second's start).
+fn idle_for(turn_at: &str, last_run_at: Option<&str>, now: &str) -> Option<i64> {
+    let at = kitchn_core::unix_nanos_from_utc;
+    if last_run_at
+        .and_then(at)
+        .zip(at(turn_at))
+        .is_some_and(|(run, turn)| run > turn)
+    {
+        return None;
+    }
+    crate::board_questions::minutes_between(turn_at, now)
+}
+
+/// What the sous-chef is told about an idle cook.
+fn idle_message(
+    meta: &TaskMeta,
+    minutes: i64,
+    said: &str,
+    unpushed: Option<(usize, Upstream)>,
+    no_remote: bool,
+) -> String {
+    let label = crate::ask::label(meta);
+    let id = &meta.id;
+    let said =
+        crate::board_detail::clip(&said.split_whitespace().collect::<Vec<_>>().join(" "), 400);
+    let work = match (unpushed, meta.pr) {
+        (Some((n, Upstream::NoRemote)), _) => {
+            format!("No remote: {n} commits of its own on its branch.")
+        }
+        (Some((0, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => {
+            format!("Everything is pushed to PR #{pr}.")
+        }
+        (Some((0, Upstream::Pushed | Upstream::NeverPushed)), None) => {
+            "Nothing to push, and no pull request.".to_owned()
+        }
+        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => {
+            format!("{n} commits not on PR #{pr} yet.")
+        }
+        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), None) => {
+            format!("{n} commits not pushed, no pull request.")
+        }
+        (None, _) if no_remote => "No remote, and no base to count its commits against.".to_owned(),
+        (None, _) => "Its branch could not be read.".to_owned(),
+    };
+    format!(
+        "kitchn heartbeat: {label} ({id}) has been idle {minutes} min since its last turn. It said: \"{said}\" {work} If its work is finished, mark it done with kitchn done {id} \"<why>\" and kitchn tidy closes its tab. If it waits on something, give the order with kitchn tell or bring it to the owner with kitchn ask."
+    )
+}
+
+/// Cooks idle past [`IDLE_MINUTES`] since their last turn (from the stop
+/// hook), with no open question: their sous-chef is told once per turn.
+fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
+    let now = now_utc();
+    for meta in open.iter().filter(|m| {
+        m.role == Role::Cook
+            && m.block.is_some()
+            && m.done.is_none()
+            && m.extra_str("closed_at").is_none()
+    }) {
+        let Some(turn) = crate::hook::last_turn(home, &meta.id) else {
+            continue;
+        };
+        if meta.extra_str("idle_told").as_deref() == Some(turn.at.as_str())
+            || kitchn_core::questions(home, &meta.id)
+                .iter()
+                .any(|q| q.answered_at.is_none())
+        {
+            continue;
+        }
+        let last_run = crate::hook::last_run_at(home, &meta.id);
+        let Some(minutes) =
+            idle_for(&turn.at, last_run.as_deref(), &now).filter(|m| *m >= IDLE_MINUTES)
+        else {
+            continue;
+        };
+        let unpushed =
+            crate::push::preview(meta, String::new()).map(|p| (p.commits.len(), p.upstream));
+        let no_remote = unpushed.is_none() && crate::push::remote_absent(meta);
+        let text = idle_message(meta, minutes, &turn.message, unpushed, no_remote);
+        if !confirm {
+            println!("would tell the sous-chef: {text}");
+            continue;
+        }
+        if crate::sous::tell(&meta.root, &text).is_ok() {
+            if let Err(e) = home.update(&meta.id, |m| {
+                m.extra.insert("idle_told".into(), turn.at.clone().into());
+            }) {
+                eprintln!("kitchn heartbeat: {}: {e}", meta.id);
+            }
+            crate::activity::note(
+                home,
+                meta,
+                kitchn_core::ActivityKind::Guard,
+                &format!("idle {minutes} min after its turn: sous-chef told"),
+            );
+        }
+    }
+}
+
+pub fn run_heartbeat(confirm: bool) -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let quiet = Config::load(&home)?.quiet_minutes;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let cutoff = utc_from_unix(now.saturating_sub(u64::from(quiet) * 60));
+    let (open, _) = home.open_tasks()?;
+    link_prs(&home, &open, confirm);
+    // Read again: PRs found above count for the CI watch.
+    let (open, _) = home.open_tasks()?;
+    crate::ci::watch(&home, &open, confirm);
+    let (open, _) = home.open_tasks()?;
+    check_idle(&home, &open, confirm);
+    crate::context::heartbeat(&home, &rex, confirm);
+    let (open, _) = home.open_tasks()?;
+    for meta in open
+        .iter()
+        .filter(|m| m.role == Role::Cook && m.block.is_some())
+    {
+        if !matches!(state_of(&home, meta, &rex), Ok(TaskState::Working)) {
+            continue;
+        }
+        if quiet == 0 {
+            // Still keep the feed current.
+            beat(&home, &rex, meta, "", quiet, confirm)?;
+            continue;
+        }
+        if let Err(e) = beat(&home, &rex, meta, &cutoff, quiet, confirm) {
+            eprintln!("kitchn heartbeat: {}: {e}", meta.id);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CUT: &str = "2026-12-17T10:00:00Z";
+
+    #[test]
+    fn prs_are_looked_for_only_on_pushed_branches_that_moved_or_after_a_while() {
+        let now = "2026-12-17T10:40:00Z";
+        assert!(!worth_looking(None, None, None, now));
+        assert!(worth_looking(Some("abc"), None, None, now));
+        assert!(worth_looking(
+            Some("def"),
+            Some("abc"),
+            Some("2026-12-17T10:39:00Z"),
+            now
+        ));
+        assert!(!worth_looking(
+            Some("abc"),
+            Some("abc"),
+            Some("2026-12-17T10:20:00Z"),
+            now
+        ));
+        assert!(worth_looking(
+            Some("abc"),
+            Some("abc"),
+            Some("2026-12-17T10:05:00Z"),
+            now
+        ));
+    }
+
+    #[test]
+    fn idle_counts_from_the_turn_unless_it_ran_something_since() {
+        let now = "2026-12-17T12:10:00Z";
+        assert_eq!(idle_for("2026-12-17T12:00:00Z", None, now), Some(10));
+        assert_eq!(
+            idle_for("2026-12-17T12:00:00Z", Some("2026-12-17T11:59:00Z"), now),
+            Some(10)
+        );
+        assert_eq!(
+            idle_for("2026-12-17T12:00:00Z", Some("2026-12-17T12:01:00Z"), now),
+            None
+        );
+        assert_eq!(idle_for("garbage", None, now), None);
+        // To the millisecond; an older whole-second run is its second's start.
+        let turn = "2026-12-17T12:00:00.700Z";
+        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:00Z"), now), Some(10));
+        assert_eq!(
+            idle_for(turn, Some("2026-12-17T12:00:00.600Z"), now),
+            Some(10)
+        );
+        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:00.900Z"), now), None);
+        assert_eq!(idle_for(turn, Some("2026-12-17T12:00:01Z"), now), None);
+    }
+
+    #[test]
+    fn the_idle_message_says_what_is_left_to_push() {
+        let mut m: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "eu-i105", "role": "cook", "repo": "x/eu", "root": "/r", "agent": "claude"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        m.issue = Some(105);
+        m.pr = Some(113);
+        let text = idle_message(
+            &m,
+            7,
+            "Should I push\n the fix?",
+            Some((0, Upstream::Pushed)),
+            false,
+        );
+        assert!(
+            text.contains("cook #105 (eu-i105) has been idle 7 min"),
+            "{text}"
+        );
+        assert!(text.contains("\"Should I push the fix?\""));
+        assert!(text.contains("Everything is pushed to PR #113."));
+        assert!(
+            idle_message(&m, 7, "", Some((2, Upstream::Pushed)), false)
+                .contains("2 commits not on PR #113 yet.")
+        );
+        let none = idle_message(&m, 7, "", Some((3, Upstream::NoRemote)), false);
+        assert!(none.contains("No remote: 3 commits of its own"), "{none}");
+        assert!(!none.contains("could not be read"));
+        assert!(idle_message(&m, 7, "", None, false).contains("could not be read"));
+        let bare = idle_message(&m, 7, "", None, true);
+        assert!(bare.contains("No remote, and no base"), "{bare}");
+    }
+
+    #[test]
+    fn recent_activity_needs_nothing() {
+        assert_eq!(
+            decide("2026-12-17T10:05:00Z", None, None, CUT),
+            Step::Nothing
+        );
+    }
+
+    #[test]
+    fn quiet_asks_then_escalates_once() {
+        let heard = "2026-12-17T09:00:00Z";
+        assert_eq!(decide(heard, None, None, CUT), Step::Request);
+        // Asked 10 minutes ago: wait.
+        assert_eq!(
+            decide(heard, Some("2026-12-17T10:20:00Z"), None, CUT),
+            Step::Nothing
+        );
+        // Asked before the cutoff and still quiet: tell the sous-chef, once.
+        assert_eq!(
+            decide(heard, Some("2026-12-17T09:30:00Z"), None, CUT),
+            Step::Escalate
+        );
+        assert_eq!(
+            decide(
+                heard,
+                Some("2026-12-17T09:30:00Z"),
+                Some("2026-12-17T09:31:00Z"),
+                CUT
+            ),
+            Step::Nothing
+        );
+    }
+
+    #[test]
+    fn hearing_back_resets_the_ladder() {
+        // A request older than the last activity no longer counts.
+        assert_eq!(
+            decide(
+                "2026-12-17T09:40:00Z",
+                Some("2026-12-17T09:30:00Z"),
+                Some("2026-12-17T09:35:00Z"),
+                CUT
+            ),
+            Step::Request
+        );
+    }
+
+    #[test]
+    fn latest_message_is_one_line() {
+        let screen =
+            "⏺ Bash(cargo test)\n  ⎿ ok\n⏺ Tests are green.\n  Next I commit.\n✻ Worked for 3m\n❯ ";
+        assert_eq!(
+            latest_message(screen).as_deref(),
+            Some("Tests are green. Next I commit.")
+        );
+        assert_eq!(latest_message("plain shell $"), None);
+    }
+}

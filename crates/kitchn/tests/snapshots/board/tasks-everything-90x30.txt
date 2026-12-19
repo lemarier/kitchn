@@ -1,0 +1,30 @@
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
+──────────────────────────────────────────────────────────────────────────────────────────
+ NEEDS YOU                                                                              3
+ ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) a…   24m
+  ✗ #39   dark mode for the settings page                                              2h
+  ↑ #35   paginate the audit log endpoint                                             25m
+
+ WORKING                                                                                6
+  ? #44   export invoices as csv                                                      12m
+  ● rename the export settings page                                                   38m
+  ● #37   fix the flaky login redirect test                                            2m
+  ● #41   add rate limiter to the api gateway                                          1m
+  ● #42   move billing webhooks onto the job queue                                     6m
+  ● PR #118 review                                                                     3m
+
+──────────────────────────────────────────────────────────────────────────────────────────
+ Q3  sous-chef · acme                                              to you · asked 24m ago
+
+ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its
+ pull request?
+ ↓ more below: ⇧↓ scrolls · what a yes sends:
+ cook #35 · dana/paginate-the-audit-log-endpoint
+ 3 commits on a branch never pushed  ·  3 files +246 −37
+
+ ── your answer
+ ❯ 1. push and open the PR  recommended
+   2. not yet
+   3. type your own answer
+
+ ⏎ answer   1-3 choose   ⇧↓↑ scroll   n new cook   / search   ↑↓ move   [ ] views

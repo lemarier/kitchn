@@ -566,6 +566,9 @@ impl Headless<'_> {
             bin,
             label: self.title.clone(),
             subagent_cap: w.subagent_cap(home, self.cwd),
+            budget: project_config(home, self.cwd)
+                .ok()
+                .and_then(|c| c.headless_budget_usd),
             extra: self.args.into_iter().chain(w.model_args()).collect(),
         };
         let spec = Launch {

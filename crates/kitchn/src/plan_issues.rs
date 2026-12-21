@@ -742,6 +742,9 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
         agent: worker.agent,
         id: Some(worker.run.clone()),
         subagent_cap: worker.subagent_cap(home, &wt),
+        budget: crate::launch::project_config(home, &wt)
+            .ok()
+            .and_then(|c| c.headless_budget_usd),
         worktree: wt,
         out: out.clone(),
         prompt: extract_prompt(&plan_md),

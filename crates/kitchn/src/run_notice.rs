@@ -194,6 +194,7 @@ mod tests {
             bin: "codex".into(),
             label: "l".into(),
             subagent_cap: kitchn_core::DEFAULT_SUBAGENT_CAP,
+            budget: None,
             extra: Vec::new(),
         }
     }

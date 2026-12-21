@@ -85,6 +85,10 @@ pub struct Config {
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gh_user: Option<String>,
+    /// The most a headless Claude run (expediter, commis, inspector) may
+    /// spend, in US dollars, passed as `--max-budget-usd`; none: no cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headless_budget_usd: Option<UsdBudget>,
     /// Skills the briefs tell agents to use (`drafting`, …); a project's list
     /// replaces this one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -549,6 +553,51 @@ impl From<ReviewGuide> for String {
     }
 }
 
+/// A spending cap in US dollars, as written in the settings (`"2.50"`):
+/// digits, then at most two decimals, above zero. Kept as text, the form
+/// `--max-budget-usd` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct UsdBudget(String);
+
+impl UsdBudget {
+    /// The amount as the agent's flag takes it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for UsdBudget {
+    type Error = String;
+
+    fn try_from(s: String) -> std::result::Result<Self, Self::Error> {
+        let (whole, cents) = s.split_once('.').unwrap_or((&s, ""));
+        let digits = |p: &str| p.chars().all(|c| c.is_ascii_digit());
+        let shaped = !whole.is_empty()
+            && whole.len() <= 6
+            && digits(whole)
+            && cents.len() <= 2
+            && digits(cents)
+            // A dot needs cents after it: "2." is no amount.
+            && (!s.contains('.') || !cents.is_empty());
+        let above_zero = s.chars().any(|c| c.is_ascii_digit() && c != '0');
+        if shaped && above_zero {
+            Ok(Self(s))
+        } else {
+            Err(format!(
+                "{s:?} is not a dollar amount above zero, such as \"2.50\""
+            ))
+        }
+    }
+}
+
+impl From<UsdBudget> for String {
+    fn from(b: UsdBudget) -> Self {
+        b.0
+    }
+}
+
 /// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
 /// `opus`): it is passed to the agent as one argument.
 #[must_use]
@@ -596,6 +645,7 @@ impl Default for Config {
             context_refresh_commits: 50,
             context_refresh_days: 14,
             gh_user: None,
+            headless_budget_usd: None,
             skills: Vec::new(),
             deny_names: Vec::new(),
             check_command: None,
@@ -975,6 +1025,33 @@ mod tests {
         }
         let (_t, home) = house(Some(r#"{"stations":{"commis":{"subagentCap":16}}}"#));
         assert!(Config::read_with(&home, String::new).is_ok());
+    }
+
+    #[test]
+    fn a_headless_budget_is_unset_by_default_and_read_as_written() {
+        assert_eq!(Config::default().headless_budget_usd, None);
+        let (_t, home) = house(Some(r#"{"headlessBudgetUsd":"2.50"}"#));
+        let c = Config::read_with(&home, String::new).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            c.headless_budget_usd.as_ref().map(UsdBudget::as_str),
+            Some("2.50")
+        );
+        let saved = serde_json::to_value(&c).unwrap_or_default();
+        assert_eq!(saved.get("headlessBudgetUsd"), Some(&"2.50".into()));
+    }
+
+    #[test]
+    fn only_a_dollar_amount_above_zero_is_a_budget() {
+        for good in ["1", "2.5", "2.50", "0.01", "100000"] {
+            assert!(UsdBudget::try_from(good.to_owned()).is_ok(), "{good}");
+        }
+        for bad in [
+            "", "0", "0.00", "2.", ".5", "2.505", "-1", "1e3", "2,50", "1000000", " 2",
+        ] {
+            assert!(UsdBudget::try_from(bad.to_owned()).is_err(), "{bad}");
+        }
+        let (_t, home) = house(Some(r#"{"headlessBudgetUsd":"lots"}"#));
+        assert!(Config::read_with(&home, String::new).is_err());
     }
 
     #[test]

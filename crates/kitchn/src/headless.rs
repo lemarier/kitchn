@@ -36,6 +36,8 @@ pub struct Run {
     pub label: String,
     /// How many subagents the agent may run at once.
     pub subagent_cap: u8,
+    /// What a Claude run may spend (`--max-budget-usd`); none: no cap.
+    pub budget: Option<kitchn_core::UsdBudget>,
     /// Extra agent arguments, such as `--model x`.
     pub extra: Vec<String>,
 }
@@ -49,6 +51,9 @@ impl Run {
             args.extend(["--run".to_owned(), run.to_string()]);
         }
         args.extend(["--subagent-cap".to_owned(), self.subagent_cap.to_string()]);
+        if let Some(budget) = &self.budget {
+            args.extend(["--max-budget-usd".to_owned(), budget.as_str().to_owned()]);
+        }
         args.extend([
             self.agent.to_string(),
             self.worktree.display().to_string(),
@@ -485,6 +490,10 @@ fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started
         .with_context(|| format!("creating {}", log_path.display()))?;
     let jsonl = run.jsonl();
     let (cap_var, cap) = crate::launch::subagent_env(run.subagent_cap);
+    let budget = run
+        .budget
+        .iter()
+        .flat_map(|b| ["--max-budget-usd".to_owned(), b.as_str().to_owned()]);
     let mut child = match agent {
         Agent::Codex => Command::new(bin)
             .args(["exec", "-s", "read-only", "--json"])
@@ -508,6 +517,7 @@ fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started
                 "stream-json",
                 "--verbose",
             ])
+            .args(budget)
             .args(extra)
             .arg(&run.prompt)
             .env(&cap_var, &cap)
@@ -888,6 +898,7 @@ mod tests {
             bin: "/bin/codex".into(),
             label: "expedite #3".into(),
             subagent_cap: 3,
+            budget: None,
             extra: vec!["--model".into(), "m".into()],
         };
         let tail = [
@@ -983,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn a_runs_cap_goes_before_its_positional_arguments() {
+    fn a_runs_cap_and_budget_go_before_its_positional_arguments() {
         let run = Run {
             agent: Agent::Claude,
             id: None,
@@ -994,14 +1005,22 @@ mod tests {
             bin: "claude".into(),
             label: "l".into(),
             subagent_cap: 2,
+            budget: kitchn_core::UsdBudget::try_from("1.25".to_owned()).ok(),
             extra: Vec::new(),
         };
         assert_eq!(
-            run.to_args().get(..4).map(<[String]>::to_vec),
+            run.to_args().get(..6).map(<[String]>::to_vec),
             Some(
-                ["headless", "--subagent-cap", "2", "claude"]
-                    .map(str::to_owned)
-                    .to_vec()
+                [
+                    "headless",
+                    "--subagent-cap",
+                    "2",
+                    "--max-budget-usd",
+                    "1.25",
+                    "claude"
+                ]
+                .map(str::to_owned)
+                .to_vec()
             )
         );
     }
@@ -1090,6 +1109,7 @@ mod tests {
             bin: "claude".into(),
             label: "inspect".into(),
             subagent_cap: 3,
+            budget: None,
             extra: vec!["--model".into(), "opus".into()],
         };
         (tmp, home, run)

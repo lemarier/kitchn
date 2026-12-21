@@ -202,6 +202,7 @@ default.
 | `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale (against the local `origin/<default>`; it fetches and starts nothing); `false`: it says nothing. |
 | `contextRefreshCommits` | `50` | The accepted context is stale this many commits behind its branch. |
 | `contextRefreshDays` | `14` | Or this many days old with any new commit. |
+| `headlessBudgetUsd` | none | The most a headless Claude run (expediter, commis, inspector) may spend, as `"2.50"`; passed as `--max-budget-usd`. None: no cap. |
 | `ghUser` | none | The GitHub account kitchn and its agents use; none: gh's active account. |
 | `skills` | none | Skills the briefs tell agents to use. |
 | `projects` | none | Per-project overrides (stations, skills, `warmTarget`: a worktree whose build output is never trimmed), by the checkout's folder name. |

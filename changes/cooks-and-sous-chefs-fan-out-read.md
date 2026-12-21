@@ -3,3 +3,5 @@
   their commands are logged under their own id.
 - Each station caps its agent's own subagents, 3 at once by default
   (`subagentCap`).
+- `headlessBudgetUsd` caps what a headless Claude run may spend; unset,
+  nothing is capped.

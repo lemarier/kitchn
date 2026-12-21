@@ -716,6 +716,9 @@ enum Command {
         #[arg(long, default_value_t = kitchn_core::DEFAULT_SUBAGENT_CAP,
               value_parser = clap::value_parser!(u8).range(1..=i64::from(kitchn_core::MAX_SUBAGENT_CAP)))]
         subagent_cap: u8,
+        /// What a Claude run may spend, in US dollars.
+        #[arg(long, value_parser = |s: &str| kitchn_core::UsdBudget::try_from(s.to_owned()))]
+        max_budget_usd: Option<kitchn_core::UsdBudget>,
         /// claude or codex.
         agent: kitchn_core::Agent,
         /// The checkout it reads.
@@ -1503,6 +1506,7 @@ fn run_headless(cmd: Command) -> Result<()> {
     let Command::Headless {
         run,
         subagent_cap,
+        max_budget_usd,
         agent,
         worktree,
         out,
@@ -1525,6 +1529,7 @@ fn run_headless(cmd: Command) -> Result<()> {
         bin,
         label,
         subagent_cap,
+        budget: max_budget_usd,
         extra,
     })
 }
@@ -1765,20 +1770,25 @@ mod tests {
     use super::*;
 
     /// The headless run `args` start, as `kitchn headless` reads them.
-    fn headless_of(args: Vec<String>) -> Option<(u8, Vec<String>)> {
+    fn headless_of(args: Vec<String>) -> Option<(u8, Option<String>, Vec<String>)> {
         match Cli::try_parse_from(std::iter::once("kitchn".to_owned()).chain(args))
             .map(|c| c.command)
         {
             Ok(Command::Headless {
                 subagent_cap,
+                max_budget_usd,
                 extra,
                 ..
-            }) => Some((subagent_cap, extra)),
+            }) => Some((
+                subagent_cap,
+                max_budget_usd.map(|b| b.as_str().to_owned()),
+                extra,
+            )),
             _ => None,
         }
     }
 
-    fn headless_run(cap: u8) -> headless::Run {
+    fn headless_run(cap: u8, budget: Option<&str>) -> headless::Run {
         headless::Run {
             agent: kitchn_core::Agent::Claude,
             id: None,
@@ -1789,31 +1799,49 @@ mod tests {
             bin: "/bin/claude".into(),
             label: "research".into(),
             subagent_cap: cap,
+            budget: budget.and_then(|b| kitchn_core::UsdBudget::try_from(b.to_owned()).ok()),
             extra: vec!["--model".into(), "sonnet".into()],
         }
     }
 
     #[test]
-    fn a_headless_runs_cap_survives_its_command_line() {
+    fn a_headless_runs_cap_and_budget_survive_its_command_line() {
         assert_eq!(
-            headless_of(headless_run(5).to_args()),
-            Some((5, vec!["--model".into(), "sonnet".into()]))
+            headless_of(headless_run(5, Some("2.50")).to_args()),
+            Some((
+                5,
+                Some("2.50".into()),
+                vec!["--model".into(), "sonnet".into()]
+            ))
         );
+        // No budget set: no flag, and the agent gets none.
+        let args = headless_run(3, None).to_args();
+        assert!(!args.iter().any(|a| a == "--max-budget-usd"));
+        assert_eq!(headless_of(args).map(|h| (h.0, h.1)), Some((3, None)));
     }
 
     #[test]
-    fn a_headless_cap_out_of_range_is_refused() {
-        // `headless --subagent-cap 3 …` with the flag's value replaced.
-        let with = |value: &str| {
-            let mut args = headless_run(3).to_args();
-            if let Some(v) = args.get_mut(2) {
-                *v = value.to_owned();
+    fn a_headless_cap_or_budget_out_of_range_is_refused() {
+        // `headless --subagent-cap 3 …` with the flag's value replaced, or
+        // with a budget flag added.
+        let with = |flag: &str, value: &str| {
+            let mut args = headless_run(3, None).to_args();
+            if flag == "--subagent-cap" {
+                if let Some(v) = args.get_mut(2) {
+                    *v = value.to_owned();
+                }
+            } else {
+                args.insert(1, flag.to_owned());
+                args.insert(2, value.to_owned());
             }
             headless_of(args)
         };
-        assert!(with("0").is_none());
-        assert!(with("17").is_none());
-        assert!(with("16").is_some());
+        assert!(with("--subagent-cap", "0").is_none());
+        assert!(with("--subagent-cap", "17").is_none());
+        assert!(with("--max-budget-usd", "0").is_none());
+        assert!(with("--max-budget-usd", "lots").is_none());
+        assert!(with("--subagent-cap", "16").is_some());
+        assert!(with("--max-budget-usd", "0.50").is_some());
     }
 
     #[test]

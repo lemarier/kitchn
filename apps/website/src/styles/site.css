@@ -157,7 +157,15 @@ main > section + section::before {
 .mark {
   width: 1.6rem;
   height: 1.6rem;
-  fill: var(--accent);
+}
+
+/* The mark is the same in both schemes: a saffron tile, the hat cut in dark. */
+.mark-tile {
+  fill: #e9a23b;
+}
+
+.mark-hat {
+  fill: #1d1b18;
 }
 
 .top nav {

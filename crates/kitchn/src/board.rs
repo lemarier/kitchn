@@ -5168,18 +5168,15 @@ mod tests {
         }
         let dir = tmp.path().display().to_string();
         let script = tmp.path().join("rex");
-        fs::write(
+        crate::test_exe::write(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$*\" >> '{dir}/calls'\necho $$ >> '{dir}/pids'\ni=0\n\
                  while [ ! -e '{dir}/release' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n\
                  case \"$*\" in *program_status*) echo '{{\"records\":[{{\"state\":\"working\"}}]}}';; \
                  *) echo '{{}}';; esac\n"
             ),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        );
         (tmp, home, RexCli::with_bin(script))
     }
 

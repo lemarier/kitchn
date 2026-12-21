@@ -51,19 +51,13 @@ fn an_idle_protected_cooks_build_output_is_trimmed_and_its_source_kept() {
     fs::write(wt.join("notes.txt"), "mine\n").unwrap_or_else(|e| unreachable!("{e}"));
     let log = k.fakes().join("cargo.log");
     let cargo = k.fakes().join("cargo");
-    fs::write(
+    crate::test_exe::write(
         &cargo,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \"$1\" in\nmetadata) printf '{{\"target_directory\":\"%s/target\"}}' \"$PWD\" ;;\nclean) echo \"$PWD $*\" >> '{}'; rm -rf \"$3\" ;;\nesac\n",
             log.display()
         ),
-    )
-    .unwrap_or_else(|e| unreachable!("{e}"));
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-    }
+    );
 
     // Recently changed: kept, and `kitchn disk` says when it goes.
     let shown = k.kitchn(&["disk"]).ok("kitchn disk").stdout;

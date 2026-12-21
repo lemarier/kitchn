@@ -81,6 +81,9 @@ mod stats;
 mod status;
 mod sync;
 #[cfg(test)]
+#[path = "../../kitchn-core/src/test_exe.rs"]
+mod test_exe;
+#[cfg(test)]
 mod test_rex;
 mod tidy;
 mod time_use;

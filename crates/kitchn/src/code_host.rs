@@ -791,21 +791,17 @@ impl CodeHost {
 /// `<host> <args>` per call to the returned log, and prints `77`.
 #[cfg(all(test, unix))]
 pub fn fake_gh_elsewhere(dir: &Path) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let log = dir.join("gh.log");
     let gh = dir.join("gh");
-    kitchn_core::private::write(
+    crate::test_exe::write(
         &gh,
-        format!(
+        &format!(
             "#!/bin/sh\nGH_HOST=ghe.example.com\nhost=$GH_HOST\nprev=\n\
              for a in \"$@\"; do [ \"$prev\" = --hostname ] && host=$a; prev=$a; done\n\
              echo \"$host $*\" >> '{}'\necho 77\n",
             log.display()
         ),
-    )
-    .unwrap_or_else(|e| unreachable!("{e}"));
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| unreachable!("{e}"));
+    );
     (gh, log)
 }
 

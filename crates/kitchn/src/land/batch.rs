@@ -950,17 +950,11 @@ mod tests {
         let pushes = h.k.remote.join("pushes");
         let hook = h.k.remote.join("hooks/post-receive");
         fs::create_dir_all(h.k.remote.join("hooks")).unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(
+        crate::test_exe::write(
             &hook,
-            format!("#!/bin/sh\necho push >> '{}'\n", pushes.display()),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
+            &format!("#!/bin/sh\necho push >> '{}'\n", pushes.display()),
+        );
         sh(&h.k.wt, &["config", "core.hooksPath", "/dev/null"]);
-        std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&hook)
-            .status()
-            .unwrap_or_else(|e| unreachable!("{e}"));
         let out = h.land(&format!("echo run >> '{}'", count.display()));
         let [lamp, rug, sofa] = out.as_slice() else {
             unreachable!("{out:?}")
@@ -1252,13 +1246,7 @@ mod tests {
         let h = House::new(THREE);
         let hook = h.k.remote.join("hooks/pre-receive");
         fs::create_dir_all(h.k.remote.join("hooks")).unwrap_or_else(|e| unreachable!("{e}"));
-        fs::write(&hook, "#!/bin/sh\necho NOT-TODAY >&2\nexit 1\n")
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        std::process::Command::new("chmod")
-            .arg("+x")
-            .arg(&hook)
-            .status()
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_exe::write(&hook, "#!/bin/sh\necho NOT-TODAY >&2\nexit 1\n");
         let before = h.k.remote_main();
         let r = h
             .land_with("true", false, &|_, _, _| Ok("Verdict: pass".into()))

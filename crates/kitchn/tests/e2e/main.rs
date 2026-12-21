@@ -2,6 +2,8 @@
 //! fake `rex`, agents and `gh` and no network (see README.md).
 
 mod harness;
+#[path = "../../../kitchn-core/src/test_exe.rs"]
+mod test_exe;
 
 mod adopt;
 mod approvals;

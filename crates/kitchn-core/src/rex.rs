@@ -1000,6 +1000,34 @@ mod tests {
     }
 
     #[test]
+    fn a_fake_program_runs_while_another_thread_starts_processes() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let bin = tmp.path().join("rex");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::process::Command::new("/usr/bin/true").status();
+                }
+            });
+            let ran: Vec<_> = (0..10)
+                .map(|n| {
+                    crate::test_exe::write(&bin, &format!("#!/bin/sh\nprintf %s '{n} %s'\n"));
+                    std::process::Command::new(&bin)
+                        .output()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .map_err(|e| e.to_string())
+                })
+                .collect();
+            // Before any assertion: a panic would leave the thread running.
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            for (n, out) in ran.into_iter().enumerate() {
+                assert_eq!(out, Ok(format!("{n} %s")), "run {n}");
+            }
+        });
+    }
+
+    #[test]
     fn a_gone_pane_is_none_and_a_refusal_or_junk_an_error() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let gone = fake_rex(tmp.path(), PANE_NOT_FOUND, "");
@@ -1016,15 +1044,11 @@ mod tests {
     /// A `rex` that answers `program_status` and `block close` with `exit`,
     /// printing `out` on success.
     fn fake_rex(dir: &std::path::Path, exit: i32, out: &str) -> RexCli {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("rex");
-        std::fs::write(
+        crate::test_exe::write(
             &bin,
-            format!("#!/bin/sh\nprintf '%s' '{out}'\necho 'refused' >&2\nexit {exit}\n"),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+            &format!("#!/bin/sh\nprintf '%s' '{out}'\necho 'refused' >&2\nexit {exit}\n"),
+        );
         RexCli::with_bin(bin)
     }
 
@@ -1036,14 +1060,13 @@ mod tests {
     /// a tab unread in the clients named in `working` (space-separated),
     /// refusing elsewhere; each call is appended to `calls`.
     fn clients_rex(dir: &std::path::Path, working: &str) -> RexCli {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("rex");
         let calls = dir.join("calls");
         let list = r#"{"clients":[{"client_id":"client:cli"},{"client_id":"client:mac","info":{"kind":"app"},"connection_state":"connected"},{"client_id":"client:phone","info":{"kind":"app"}},{"client_id":"client:gone","info":{"kind":"app"},"connection_state":"lost"}]}"#;
         let inspect = r#"{"client":{},"actions":[{"name":"client.window.new"},{"name":"client.tab.unread"}]}"#;
-        std::fs::write(
+        crate::test_exe::write(
             &bin,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$*\" >> '{calls}'\n\
                  if [ \"$1 $2\" = 'client ls' ]; then printf '%s' '{list}'; exit 0; fi\n\
                  if [ \"$1 $2 $3\" = 'client inspect client:mac' ]; then printf '%s' '{inspect}'; exit 0; fi\n\
@@ -1052,10 +1075,7 @@ mod tests {
                  printf 'Error: client target default is ambiguous\\n  client:mac\\n' >&2\nexit 1\n",
                 calls = calls.display()
             ),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        );
         RexCli::with_bin(bin)
     }
 
@@ -1203,7 +1223,6 @@ mod tests {
         before: &str,
         after: &str,
     ) -> RexCli {
-        use std::os::unix::fs::PermissionsExt;
         let row = |b: &str| {
             let (id, label, window) = {
                 let mut p = b.split('|');
@@ -1231,9 +1250,7 @@ mod tests {
             before = list(before),
             after = list(after),
         );
-        std::fs::write(&bin, script).unwrap_or_else(|e| unreachable!("{e}"));
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_exe::write(&bin, &script);
         RexCli::with_bin(bin)
     }
 

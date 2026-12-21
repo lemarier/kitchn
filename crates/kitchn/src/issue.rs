@@ -692,19 +692,15 @@ mod tests {
     /// A fake `gh` that leaves a mark when run and prints a new issue's URL.
     #[cfg(unix)]
     fn fake_gh(dir: &Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let mark = dir.join("gh-ran");
         let gh = dir.join("gh");
-        fs::write(
+        crate::test_exe::write(
             &gh,
-            format!(
+            &format!(
                 "#!/bin/sh\ntouch '{}'\necho https://github.com/acme/app/issues/5\n",
                 mark.display()
             ),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        );
         (gh, mark)
     }
 

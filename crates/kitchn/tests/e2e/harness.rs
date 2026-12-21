@@ -4,13 +4,14 @@
 
 use std::cell::Cell;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::test_exe;
 
 const REX: &str = include_str!("fakes/rex.py");
 const AGENT: &str = include_str!("fakes/agent.py");
@@ -259,12 +260,6 @@ fn which(program: &str) -> PathBuf {
         .unwrap_or_else(|| unreachable!("{program} is needed on PATH for the e2e tests"))
 }
 
-fn write_exe(path: &Path, text: &str) {
-    fs::write(path, text).unwrap_or_else(|e| unreachable!("writing {}: {e}", path.display()));
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| unreachable!("{e}"));
-}
-
 fn write(path: &Path, text: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap_or_else(|e| unreachable!("{e}"));
@@ -470,7 +465,7 @@ impl Kitchen {
 
     /// Puts the shell script `body` first on every `PATH` as `name`.
     pub fn fake_program(&self, name: &str, body: &str) {
-        write_exe(&self.fakes().join(name), &format!("#!/bin/sh\n{body}\n"));
+        test_exe::write(&self.fakes().join(name), &format!("#!/bin/sh\n{body}\n"));
     }
 
     /// What the fake agents do: rules matched against their briefs.
@@ -966,10 +961,10 @@ fn write_fakes(fakes: &Path) {
     let python = which("python3");
     let shebang = format!("#!{}\n", python.display());
     let script = |text: &str| format!("{shebang}{}", text.trim_start_matches(|c| c != '\n'));
-    write_exe(&fakes.join("rex"), &script(REX));
+    test_exe::write(&fakes.join("rex"), &script(REX));
     write(&fakes.join("agent.py"), AGENT);
     for agent in ["claude", "codex"] {
-        write_exe(
+        test_exe::write(
             &fakes.join(agent),
             &format!(
                 "#!/bin/sh\nFAKE_AGENT={agent} exec '{}' '{}' \"$@\"\n",
@@ -978,8 +973,8 @@ fn write_fakes(fakes: &Path) {
             ),
         );
     }
-    write_exe(&fakes.join("gh"), &script(GH));
-    write_exe(&fakes.join("df"), FAKE_DF);
+    test_exe::write(&fakes.join("gh"), &script(GH));
+    test_exe::write(&fakes.join("df"), FAKE_DF);
 }
 
 /// A `df` for a disk of 1 TB with 500 GB free, whatever is asked: kitchn's
@@ -1025,7 +1020,7 @@ fn make_named_repo(root: &Path, name: &str, github: bool) -> PathBuf {
     git(&repo, &["remote", "set-head", "origin", "main"]);
     if github {
         let ssh = fakes.join("ssh");
-        write_exe(&ssh, &FAKE_SSH.replace("BARE", &bare_url));
+        test_exe::write(&ssh, &FAKE_SSH.replace("BARE", &bare_url));
         git(
             &repo,
             &["config", "core.sshCommand", &ssh.display().to_string()],

@@ -116,7 +116,6 @@ struct House {
 
 impl House {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let base = fs::canonicalize(tmp.path()).unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(base.join("home"));
@@ -137,16 +136,13 @@ impl House {
         git(&root, &["commit", "-qm", "first"]);
         let log = base.join("cargo.log");
         let cargo = base.join("cargo");
-        fs::write(
+        crate::test_exe::write(
             &cargo,
-            format!(
+            &format!(
                 "#!/bin/sh\ncase \"$1\" in\nmetadata) printf '{{\"target_directory\":\"%s/target\"}}' \"$PWD\" ;;\nclean) echo \"$PWD $*\" >> '{}'; rm -rf \"$3\" ;;\nesac\n",
                 log.display()
             ),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        );
         Self {
             _tmp: tmp,
             home,

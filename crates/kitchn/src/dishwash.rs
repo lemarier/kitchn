@@ -2760,7 +2760,6 @@ mod tests {
     /// printing the agent state in `dir/state` (default idle), `block close`
     /// exits `close`. Every call is appended to `calls`.
     fn fake_rex(dir: &Path, status: i32, close: i32) -> RexCli {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("rex");
         let calls = dir.join("calls");
         let state = dir.join("state");
@@ -2770,9 +2769,7 @@ mod tests {
             state.display(),
             state.display()
         );
-        fs::write(&bin, script).unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_exe::write(&bin, &script);
         RexCli::with_bin(bin)
     }
 
@@ -3374,7 +3371,6 @@ mod tests {
     /// Gives the kitchen's repository a bare origin whose every answer
     /// first runs `hook` (shell): something happening while dishwash asks.
     fn hooked_origin(k: &Kitchen, hook: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let bare = k.dir.join("origin.git");
         sh(
             &k.dir,
@@ -3386,13 +3382,10 @@ mod tests {
         );
         sh(&k.root, &["push", "-q", "origin", "main", "cook"]);
         let pack = k.dir.join("upload-pack");
-        fs::write(
+        crate::test_exe::write(
             &pack,
-            format!("#!/bin/sh\n{hook}\nexec git-upload-pack \"$@\"\n"),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&pack, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+            &format!("#!/bin/sh\n{hook}\nexec git-upload-pack \"$@\"\n"),
+        );
         sh(
             &k.root,
             &[

@@ -20,6 +20,8 @@ mod runs;
 mod self_check;
 mod state;
 mod task;
+#[cfg(test)]
+mod test_exe;
 mod time;
 
 pub use activity::{

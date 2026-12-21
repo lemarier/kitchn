@@ -582,13 +582,12 @@ mod tests {
     /// a tab unread only for the clients in `working`; every call goes to
     /// `calls`.
     fn clients_rex(dir: &std::path::Path, apps: &str, working: &str) -> RexCli {
-        use std::os::unix::fs::PermissionsExt as _;
         let bin = dir.join("rex");
         let calls = dir.join("calls");
         let list = format!(r#"{{"clients":[{{"client_id":"client:cli"}}{apps}]}}"#);
-        fs::write(
+        crate::test_exe::write(
             &bin,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$*\" >> '{calls}'\n\
                  if [ \"$1 $2\" = 'client ls' ]; then printf '%s' '{list}'; exit 0; fi\n\
                  if [ \"$1 $2 $3\" = 'client inspect client:phone' ]; then printf '%s' '{{\"actions\":[]}}'; exit 0; fi\n\
@@ -598,10 +597,7 @@ mod tests {
                 calls = calls.display(),
                 offers = r#"{"actions":[{"name":"client.tab.unread"}]}"#,
             ),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        );
         RexCli::with_bin(bin)
     }
 
@@ -851,23 +847,19 @@ mod tests {
 
     #[test]
     fn a_background_watchers_own_output_never_reaches_watch_log() {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, exe) = dead_watcher(tmp.path());
         // A kitchn whose run prints what a command might: a token.
         let noisy = format!("{exe}-noisy");
-        fs::write(
-            &noisy,
-            format!(
+        crate::test_exe::write(
+            std::path::Path::new(&noisy),
+            &format!(
                 "#!/bin/sh
 echo token=s3cret-tok
 echo token=s3cret-tok >&2
 exec '{exe}' \"$@\"\n"
             ),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&noisy, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        );
         assert!(start_with(&home, &noisy).is_ok());
         assert_eq!(starts(tmp.path(), 1).len(), 1, "it ran");
         let log = fs::read_to_string(home.root().join("watch.log")).unwrap_or_default();
@@ -952,23 +944,19 @@ exec '{exe}' \"$@\"\n"
 #[cfg(test)]
 pub(crate) mod test_kitchn {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// A `kitchn` in `dir` that logs each run (its arguments, `KR_HOME`
     /// and `REX_BLOCK`) to `dir/starts` and exits.
     pub fn stand_in(dir: &Path) -> String {
         let exe = dir.join("kitchn");
-        fs::write(
+        crate::test_exe::write(
             &exe,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$* $KR_HOME ${{REX_BLOCK:-none}}\" >> '{}'\n",
                 dir.join("starts").display()
             ),
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        );
         exe.display().to_string()
     }
 

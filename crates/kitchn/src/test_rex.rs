@@ -1,7 +1,6 @@
 //! A fake `rex` binary for tests: a shell script in a temporary folder.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use kitchn_core::RexCli;
@@ -14,14 +13,8 @@ pub fn script(dir: &Path, cases: &str) -> RexCli {
         "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n{cases}\nesac\nexit 1\n",
         dir.join("calls").display()
     );
-    executable(&bin, &body);
+    crate::test_exe::write(&bin, &body);
     RexCli::with_bin(bin)
-}
-
-fn executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap_or_else(|e| unreachable!("{e}"));
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| unreachable!("{e}"));
 }
 
 /// Records, as `project`'s agent's own hooks do, that its agent runs as

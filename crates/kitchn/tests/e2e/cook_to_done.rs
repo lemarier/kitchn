@@ -451,16 +451,13 @@ fn trim_then_empty(k: &Kitchen, cook: &Cook) {
     // cargo as kitchn finds it on PATH: it logs where it ran and cleans.
     let log = k.root().join("cargo.log");
     let cargo = k.fakes().join("cargo");
-    fs::write(
+    crate::test_exe::write(
         &cargo,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \"$1\" in\nmetadata) printf '{{\"target_directory\":\"%s/target\"}}' \"$PWD\" ;;\nclean) echo \"$PWD $*\" >> '{}'; rm -rf \"$3\" ;;\nesac\n",
             log.display()
         ),
-    )
-    .unwrap_or_else(|e| unreachable!("{e}"));
-    fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .unwrap_or_else(|e| unreachable!("{e}"));
+    );
     let preview = k
         .kitchn(&["dishwash", "--trim"])
         .ok("kitchn dishwash --trim");

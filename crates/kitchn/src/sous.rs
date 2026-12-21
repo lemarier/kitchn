@@ -2364,7 +2364,7 @@ mod tests {
                 &format!("case \"$*\" in\n{first_arms}"),
                 1,
             );
-        fs::write(dir.join("rex"), script).unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_exe::write(&dir.join("rex"), &script);
         crate::test_rex::script_at(dir)
     }
 

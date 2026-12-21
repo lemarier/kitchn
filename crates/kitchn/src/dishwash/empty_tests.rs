@@ -229,11 +229,8 @@ fn rex(dir: &Path) -> RexCli {
 
 /// A program `name` in `dir` that runs `body`.
 fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join(name);
-    fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap_or_else(|e| unreachable!("{e}"));
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| unreachable!("{e}"));
+    crate::test_exe::write(&bin, &format!("#!/bin/sh\n{body}\n"));
     bin
 }
 

@@ -172,12 +172,17 @@ fn question(home: &Home, task: &TaskId, n: u32) -> Option<Question> {
 
 /// The number of `task`'s approval question while it waits for its answer
 /// (none recorded, or one not yet delivered): only the owner answers it.
-#[must_use]
-pub fn open_question(home: &Home, task: &TaskId) -> Option<u32> {
-    let request = load(home, task).ok().flatten()?;
-    question(home, task, request.question)
+///
+/// # Errors
+/// When the request cannot be read: whether a question is an approval is
+/// then unknown, and no answer may be taken for it.
+pub fn open_question(home: &Home, task: &TaskId) -> Result<Option<u32>> {
+    let Some(request) = load(home, task)? else {
+        return Ok(None);
+    };
+    Ok(question(home, task, request.question)
         .filter(Question::is_open)
-        .map(|q| q.n)
+        .map(|q| q.n))
 }
 
 /// The changes `task`'s latest request asked about.
@@ -231,6 +236,35 @@ pub fn request(
     Ok(q)
 }
 
+/// Withdraws `task`'s waiting approval question, if any, as `why`: it is
+/// closed with that note from kitchn (kept as history, never delivered as
+/// an answer), so no answer can reach a later run of the task. Called when
+/// the task is launched again, before its request is retired.
+///
+/// # Errors
+/// When the request or the questions cannot be read or written.
+pub fn withdraw(home: &Home, task: &TaskId, why: &str) -> Result<Option<u32>> {
+    let held = home.lock()?;
+    let Some(n) = open_question(home, task)? else {
+        return Ok(None);
+    };
+    let note = format!("withdrawn: {why}");
+    let ns = kitchn_core::claim_answer(
+        home,
+        &held,
+        task,
+        kitchn_core::Pick::One(n),
+        &note,
+        WITHDRAWN_BY,
+        &now_utc(),
+    )?;
+    kitchn_core::answer_delivered(home, &held, task, &ns)?;
+    Ok(Some(n))
+}
+
+/// Who a withdrawn approval question is recorded as answered by.
+pub const WITHDRAWN_BY: &str = "kitchn";
+
 /// Registers a request and its question in one step under the house lock:
 /// refuses a second request while one waits, takes the next number, keeps
 /// the request, then records the question. An answer claims under the same
@@ -256,7 +290,7 @@ fn register(
         about: Some(id.as_str()),
     };
     let held = home.lock()?;
-    if let Some(n) = open_question(home, &id) {
+    if let Some(n) = open_question(home, &id)? {
         bail!(
             "already waiting on Q{n} for {}'s answer: nothing asked",
             crate::ask::owner(home)
@@ -473,6 +507,35 @@ mod tests {
     }
 
     #[test]
+    fn a_relaunch_withdraws_the_waiting_approval() {
+        let (_tmp, home, mut meta) = house();
+        let (changes, payload) = list();
+        let n = asked(&home, &mut meta, &changes, payload.clone());
+        assert_eq!(withdraw(&home, &meta.id, "relaunched").ok(), Some(Some(n)));
+        let q = question(&home, &meta.id, n).unwrap_or_else(|| unreachable!("asked"));
+        assert!(!q.is_open(), "closed, so no answer reaches the new run");
+        assert_eq!(q.answer.as_deref(), Some("withdrawn: relaunched"));
+        assert_eq!(q.answered_by.as_deref(), Some(WITHDRAWN_BY));
+        // Nothing to withdraw now, and the withdrawal approves nothing.
+        assert_eq!(withdraw(&home, &meta.id, "again").ok(), Some(None));
+        assert!(err(consume(&home, &meta, &dest(), &payload)).contains("only the owner approves"));
+        // No request at all: nothing withdrawn.
+        let (_t2, other_home, other) = house();
+        assert_eq!(withdraw(&other_home, &other.id, "x").ok(), Some(None));
+    }
+
+    #[test]
+    fn an_unreadable_request_refuses_rather_than_reads_as_none() {
+        let (_tmp, home, mut meta) = house();
+        let (changes, payload) = list();
+        asked(&home, &mut meta, &changes, payload);
+        std::fs::write(request_path(&home, &meta.id), "{ not json")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(open_question(&home, &meta.id).is_err());
+        assert!(withdraw(&home, &meta.id, "x").is_err());
+    }
+
+    #[test]
     fn a_second_request_waits_for_the_first_answer() {
         let (_tmp, home, mut meta) = house();
         let (changes, payload) = list();
@@ -492,7 +555,7 @@ mod tests {
             "nothing asked"
         );
         // Kept before the question: the request names it.
-        assert_eq!(open_question(&home, &meta.id), Some(n));
+        assert_eq!(open_question(&home, &meta.id).ok(), Some(Some(n)));
     }
 
     #[test]
@@ -538,9 +601,9 @@ mod tests {
         let (_tmp, home, mut meta) = house();
         let (changes, payload) = list();
         let n = asked(&home, &mut meta, &changes, payload.clone());
-        assert_eq!(open_question(&home, &meta.id), Some(n));
+        assert_eq!(open_question(&home, &meta.id).ok(), Some(Some(n)));
         answer(&home, &mut meta, n, "do all of it", "owner");
-        assert_eq!(open_question(&home, &meta.id), None);
+        assert_eq!(open_question(&home, &meta.id).ok(), Some(None));
         assert_eq!(consume(&home, &meta, &dest(), &payload).ok(), Some(n));
         assert!(
             err(consume(&home, &meta, &dest(), &payload)).contains("was used already"),

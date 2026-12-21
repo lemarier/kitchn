@@ -69,6 +69,9 @@ pub struct Created {
     pub depends_on: Vec<String>,
 }
 
+/// The creation record's file name in the task folder.
+const CREATED: &str = "issues-created.json";
+
 /// `issues-created.json`: what was created, kept as soon as each issue is,
 /// so a run that stops part way is never repeated into duplicates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +333,14 @@ impl Plan {
                 path.display()
             ));
         }
+        let created = self.tdir.join(CREATED);
+        if created.exists() {
+            return Some(format!(
+                "{id}'s creation was interrupted: {} lists what was created, with no outcome; \
+                 the owner settles it from that record, never with another approval",
+                created.display()
+            ));
+        }
         if !pane_runs {
             return Some(format!(
                 "{id}'s gardener is not running, so no answer would reach it: \
@@ -374,10 +385,16 @@ pub fn current_list(current: &Path, collected: &Path, id: &TaskId) -> Result<Vec
     parse_issues(&text).with_context(|| format!("reading {}", current.display()))
 }
 
-/// Whether `meta`'s pane is open in Rex.
+/// Whether `meta`'s pane is open in Rex: `false` only when it has none or
+/// Rex confirms it is gone.
+///
+/// # Errors
+/// When Rex cannot tell (no server, a timeout): never read as gone.
 fn pane_runs(rex: &RexCli, meta: &TaskMeta) -> Result<bool> {
     match &meta.block {
-        Some(block) => Ok(rex.pane_exists(block)?),
+        Some(block) => rex
+            .pane_confirmed(block)
+            .with_context(|| format!("cannot tell whether {}'s pane runs", meta.id)),
         None => Ok(false),
     }
 }
@@ -395,12 +412,19 @@ struct Waiting {
 pub fn run_waiting() -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    let (tasks, _unreadable) = home.open_tasks()?;
+    // Any task that cannot be read may be a waiting plan: an error, never
+    // an empty list.
+    let (tasks, unreadable) = home.open_tasks()?;
+    if let Some(e) = unreadable.first() {
+        bail!(
+            "{} task record(s) cannot be read, so the waiting plans are unknown: {e}",
+            unreadable.len()
+        );
+    }
     let mut waiting = Vec::new();
     for meta in tasks.iter().filter(|m| m.role == Role::Gardener) {
-        let Ok(plan) = Plan::load(&home, meta.id.as_str()) else {
-            continue;
-        };
+        let plan = Plan::load(&home, meta.id.as_str())
+            .with_context(|| format!("reading the plan {}", meta.id))?;
         if plan.not_askable(pane_runs(&rex, &plan.meta)?).is_none() {
             waiting.push(Waiting {
                 id: plan.meta.id.to_string(),
@@ -827,7 +851,7 @@ fn create(home: &Home, plan: &Plan) -> Result<()> {
     let (_, payload) = changes(plan, &picked, github);
     crate::approval::consume(home, &plan.meta, &destination(home, plan), &payload)?;
 
-    let record_path = plan.tdir.join("issues-created.json");
+    let record_path = plan.tdir.join(CREATED);
     reserve(&record_path, &plan.meta.id)?;
     let mut record = Record::default();
     for item in picked {
@@ -1044,6 +1068,14 @@ mod tests {
             );
             fs::remove_file(dir.join("outcome.md")).unwrap_or_else(|e| unreachable!("{e}"));
         }
+        // An interrupted creation: settled by the owner, never re-asked.
+        fs::create_dir_all(&plan.tdir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(plan.tdir.join(CREATED), "{}").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            plan.not_askable(true)
+                .is_some_and(|w| w.contains("creation was interrupted"))
+        );
+        fs::remove_file(plan.tdir.join(CREATED)).unwrap_or_else(|e| unreachable!("{e}"));
         // Released.
         plan.meta.released_at = Some("2026-12-21T10:00:00Z".into());
         assert!(

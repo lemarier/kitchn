@@ -244,6 +244,17 @@ fn none_of_it_leaves_github_untouched() {
 fn the_owners_palette_pick_asks_on_the_board_like_the_gardener() {
     let k = Kitchen::on_github();
     let id = gardener(&k, false);
+    // Rex cannot tell whether the gardener runs: an error, never an empty
+    // list that reads as "no plan waits".
+    k.refuse("block inspect");
+    let outage = k.kitchn(&["plan", "waiting"]);
+    assert_ne!(outage.code, Some(0), "{}", outage.stdout);
+    assert!(
+        outage.stderr.contains("cannot tell whether"),
+        "{}",
+        outage.stderr
+    );
+    k.refuse("never-a-rex-command");
     // The palette offers the plan: its gardener runs, no outcome yet.
     let waiting = k.kitchn(&["plan", "waiting"]).ok("plans waiting");
     assert!(

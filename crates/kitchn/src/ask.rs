@@ -340,7 +340,13 @@ fn pick_under_lock(
     caller: Option<&str>,
     by: AnswerBy,
 ) -> Result<Pick> {
-    let gate = crate::approval::open_question(home, &meta.id);
+    // Unreadable, it may be an approval: nothing is taken.
+    let gate = crate::approval::open_question(home, &meta.id).with_context(|| {
+        format!(
+            "cannot tell whether {}'s questions include an approval; nothing answered",
+            meta.id
+        )
+    })?;
     match (only, gate) {
         (Some(n), Some(g)) if n == g => {
             let project = crate::workspace::project_of(home, &meta.root);
@@ -794,6 +800,40 @@ mod tests {
             .unwrap_or_else(|| unreachable!("asked"));
         assert_eq!(q2.answered_by.as_deref(), Some("owner"));
         assert_eq!(typed(tmp.path()).len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_approval_request_refuses_every_answer() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, meta) = gardener_asking(tmp.path());
+        std::fs::write(home.task_dir(&meta.id).join(crate::approval::REQUEST), "{")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // Numbered or not, the owner's or the sous-chef's: nothing taken.
+        for (only, by, caller) in [
+            (Some(2), AnswerBy::Owner, Some("eu-board")),
+            (Some(1), AnswerBy::SousChef, Some("eu-sous")),
+            (None, AnswerBy::SousChef, Some("eu-sous")),
+        ] {
+            let e = answer_in(
+                &home,
+                &rex,
+                meta.id.as_str(),
+                only,
+                "do all of it",
+                by,
+                caller,
+            )
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(e.contains("cannot tell whether"), "{e}");
+        }
+        assert!(typed(tmp.path()).is_empty(), "nothing typed");
+        assert!(
+            kitchn_core::questions(&home, &meta.id)
+                .iter()
+                .all(kitchn_core::Question::is_open)
+        );
     }
 
     #[test]

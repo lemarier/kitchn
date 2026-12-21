@@ -575,6 +575,8 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     let pdir = wt.join(PLAN_DIR);
     own_dir(&pdir)?;
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    // The previous run's waiting approval can no longer be answered.
+    crate::approval::withdraw(&home, &id, &format!("{id} was planned again"))?;
     if let Some(to) = archive_previous(&tdir, &pdir, &now_utc())? {
         eprintln!("kitchn: the previous plan's files are in {}", to.display());
     }

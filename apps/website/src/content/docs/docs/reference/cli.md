@@ -278,7 +278,7 @@ Create an issue on the repository's code host, or draft one with an agent
 first.
 
 ```sh
-kitchn issue new [-C <dir>] --title <title> [--body-file <file>] [--label <label>]... [--repo <repo>]
+kitchn issue new [-C <dir>] --title <title> [--body-file <file>] [--label <label>]... [--repo <repo>] [--ask]
 kitchn issue draft [-C <dir>] <title>...
 ```
 
@@ -289,8 +289,15 @@ the repository it was approved for (`owner/name`, `host/group/name` or
 `dev.azure.com/org/project/repo`): refused when origin no longer resolves to
 it.
 
-`issue draft` opens a Claude tab that drafts the issue with you and creates it
-once you approve it.
+`--ask` is the issue drafter's: instead of creating the issue, it asks you on
+the board's Questions tab to approve exactly this title, labels and body. The
+drafter then runs the same command without `--ask`, which creates the issue
+only after your "do all of it" to that question, once, and only in the
+drafter's own repository.
+
+`issue draft` opens a Claude tab, an issue drafter, that drafts the issue
+with you, asks for your approval on the board and creates it once you approve
+it. Starting a cook on it is a separate question.
 
 ## Memory and context
 

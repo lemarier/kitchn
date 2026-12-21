@@ -338,7 +338,8 @@ fn answered_questions(home: &Home, open: &[TaskMeta], sous: &[SousRow]) -> Vec<Q
 /// sous-chef.
 fn worker_row(home: &Home, q: &kitchn_core::Question, who: String) -> QuestionRow {
     let mut row = QuestionRow::new(q, who);
-    row.to_owner = crate::approval::open_question(home, &q.task) == Some(q.n);
+    // Unreadable, it may be an approval: shown as the owner's.
+    row.to_owner = crate::approval::open_question(home, &q.task).map_or(true, |n| n == Some(q.n));
     row
 }
 

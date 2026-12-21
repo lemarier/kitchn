@@ -621,9 +621,6 @@ enum IssueAction {
         /// of creating it (an issue drafter, from its tab).
         #[arg(long)]
         ask: bool,
-        /// Start a cook on it once it is created.
-        #[arg(long)]
-        cook: bool,
     },
     /// Open a Claude tab that drafts the issue with you, asks for your
     /// approval on the board, and creates it once you approve it.
@@ -965,7 +962,6 @@ fn run_issue(action: IssueAction) -> Result<()> {
             labels,
             repo,
             ask,
-            cook,
         } => issue::run_new(&issue::NewArgs {
             dir: &dir,
             title: &title,
@@ -973,7 +969,6 @@ fn run_issue(action: IssueAction) -> Result<()> {
             labels: &labels,
             repo: repo.as_deref(),
             ask,
-            cook,
         }),
         IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
     }
@@ -1085,7 +1080,6 @@ fn run_cook(cmd: Command) -> Result<()> {
     else {
         anyhow::bail!("not a cook command");
     };
-    cook::refuse_drafter()?;
     let (dir, order) = cook::Order::in_dir(&dir, repo.as_deref(), what, from.as_deref())?;
     cook::run_cook(&cook::CookArgs {
         dir: &dir,

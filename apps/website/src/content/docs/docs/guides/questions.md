@@ -62,16 +62,21 @@ matters is dropped.
 ## The ask guard
 
 Agents sometimes end a turn with a question in their own terminal anyway. When
-the sous-chef or a cook does that without a `kitchn ask` during the turn, its
-stop hook sends it back once:
+the sous-chef, a cook, a gardener or an issue drafter does that without a
+`kitchn ask` during the turn, its stop hook sends it back once:
 
-- a cook is told to ask the sous-chef with `kitchn ask`, then carry on or wait;
+- a cook, gardener or issue drafter is told to ask with `kitchn ask`, then
+  carry on or wait;
 - the sous-chef is told to put the question on the board with `kitchn ask`.
 
-It sends the agent back once per turn, never in a loop. The gardener and the
-issue drafter talk to you in their own tabs by design, and the one-shot
+It sends the agent back once per turn, never in a loop. The one-shot
 expediter, commis and inspector can't be answered mid-run (their briefs say
 to put open decisions in their output), so the guard leaves them alone.
+
+The gardener and the issue drafter ask for your approval on the board too:
+kitchn writes the question, listing exactly what will be posted, with the
+options "do all of it" and "none of it". Only you answer it, by its number;
+they create issues only after "do all of it", once.
 
 Turn it off with `"askGuard": false` in your
 [settings](/docs/reference/settings/).

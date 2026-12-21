@@ -185,25 +185,6 @@ fn written_issue(text: &str) -> IssueView {
 }
 
 /// Refuses when the task id is open already: one live task per id.
-/// Refuses `kitchn cook` from an issue drafter's tab: it starts a cook only
-/// with `kitchn issue new --cook`, once the owner approved that.
-///
-/// # Errors
-/// When `KR_TASK` names an issue drafter, or names nothing kitchn knows.
-pub fn refuse_drafter() -> Result<()> {
-    let home = Home::from_env()?;
-    let kr_task = std::env::var("KR_TASK").ok();
-    if let crate::memory::Caller::Worker(meta) =
-        crate::memory::Caller::of(&home, kr_task.as_deref())?
-        && meta.role == kitchn_core::Role::Drafter
-    {
-        bail!(
-            "an issue drafter starts a cook only with kitchn issue new --cook, once the owner approved it"
-        );
-    }
-    Ok(())
-}
-
 pub fn refuse_open(home: &Home, rex: &impl Rex, id: &TaskId) -> Result<()> {
     if let Ok(m) = home.load(id)
         && m.is_open()

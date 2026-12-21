@@ -850,9 +850,11 @@ mod tests {
             "/bin/kitchn issue new -C /r/app --repo acme/app --title \"...\" --body-file /h/tasks/app-issue-export/body.md --ask",
             "on the board, never in this terminal",
             "\"do all of it\" and \"none of it\"",
-            "Any other answer is not approval.",
+            "Any other answer to step 3 is not approval.",
             "to /h/tasks/app-issue-export/draft.md",
-            "Never run `kitchn cook` yourself.",
+            "/bin/kitchn ask --action decision --about app-issue-export \"Start a cook on #<number>?\"",
+            "Only on a yes, run `/bin/kitchn cook -C /r/app <number>`.",
+            "covers the issue alone, never the cook.",
             "No AI attribution",
         ] {
             assert!(text.contains(want), "missing {want:?}");

@@ -38,16 +38,25 @@ local ENV = {
 }
 local SWEEP = 30
 
--- Each event goes to Rex's log, its detail (a command's output) included,
--- and its own words alone to watch.log through `kitchn watch-log`, which
--- redacts, keeps the file private and caps it; the board's System view
--- reads it.
+-- Text on one line, at most 300 characters: a command's output can run
+-- to many.
+local function one_line(text)
+  local flat = (text or ""):gsub("%s+", " ")
+  return flat:sub(1, 300)
+end
+
+-- Each event, on one line with its detail (a failed command's first
+-- words), goes to Rex's log and to watch.log through `kitchn watch-log`,
+-- which redacts, keeps the file private and caps it; the board's System
+-- view reads it. Rex echoes the first on rex do's stderr as "info: …";
+-- kitchn's relay drops that echo, so each event is kept once.
 log = function(level, msg, detail)
   if msg == nil then level, msg = "info", level end
-  local full = detail and (msg .. ": " .. detail) or msg
+  detail = one_line(detail)
+  local full = detail ~= "" and (msg .. ": " .. detail) or msg
   if level == "info" then rex.log(full) else rex.log(level, full) end
   if installed(KITCHN) then
-    rex.exec({ KITCHN, "watch-log", level, msg }, { env = ENV, timeout = 5 })
+    rex.exec({ KITCHN, "watch-log", level, full }, { env = ENV, timeout = 5 })
   end
 end
 

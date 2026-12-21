@@ -339,7 +339,8 @@ const RELAY_LINE: u64 = 4096;
 
 /// The detached watcher: runs `rex do <script> --all` as its child, in its
 /// process group (stopping the group stops both), and relays each line it
-/// prints, redacted, into watch.log, stdout as info and stderr as warn.
+/// prints, redacted, into watch.log: stdout as information, stderr as
+/// [`stderr_level`] says (the script's own log echoes dropped).
 /// watch.pid names the child, which is the watcher: the System view and
 /// every start check follow it, so a relay stopped alone never leaves a
 /// second watcher to be started beside it.
@@ -377,12 +378,12 @@ fn relay(home: &Home, script: &std::path::Path) -> Result<()> {
         let home = home.clone();
         move || {
             if let Some(e) = err {
-                relay_lines(&home, e, EventLevel::Warn);
+                relay_lines(&home, e, stderr_level);
             }
         }
     });
     if let Some(out) = child.stdout.take() {
-        relay_lines(home, out, EventLevel::Info);
+        relay_lines(home, out, |_| Some(EventLevel::Info));
     }
     let _ = errs.join();
     let status = child.wait().context("waiting for rex do")?;
@@ -398,10 +399,28 @@ fn relay(home: &Home, script: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// The level a line `rex do` printed on stderr is kept at, or `None` to
+/// drop it. The script's own `rex.log` lines come back there as `info: …`
+/// or `warn: …`; the script wrote each to watch.log already, so the echo is
+/// dropped. A handler that failed prints `Error: …`: a warning. The rest
+/// (`listening: …`) is Rex saying what it does: information.
+fn stderr_level(line: &str) -> Option<EventLevel> {
+    const ECHOES: [&str; 5] = ["trace: ", "debug: ", "info: ", "warn: ", "error: "];
+    if ECHOES.iter().any(|p| line.starts_with(p)) {
+        return None;
+    }
+    Some(if line.starts_with("Error: ") {
+        EventLevel::Warn
+    } else {
+        EventLevel::Info
+    })
+}
+
 /// Each line read from `from`, in pieces of at most [`RELAY_LINE`] bytes,
-/// into watch.log at `level`, redacted. Stops at the end or a read error;
-/// a log that cannot be written does not stop the watcher.
-fn relay_lines(home: &Home, from: impl std::io::Read, level: EventLevel) {
+/// into watch.log at the level `level` gives it, redacted, unless it gives
+/// none. Stops at the end or a read error; a log that cannot be written
+/// does not stop the watcher.
+fn relay_lines(home: &Home, from: impl std::io::Read, level: impl Fn(&str) -> Option<EventLevel>) {
     use std::io::{BufRead as _, Read as _};
     let mut reader = std::io::BufReader::new(from);
     let mut buf = Vec::new();
@@ -412,7 +431,7 @@ fn relay_lines(home: &Home, from: impl std::io::Read, level: EventLevel) {
             Ok(_) => {
                 let line = String::from_utf8_lossy(&buf);
                 let line = line.trim_end();
-                if !line.is_empty() {
+                if let Some(level) = level(line).filter(|_| !line.is_empty()) {
                     let _ = append_event(home, level, line);
                 }
             }
@@ -453,7 +472,7 @@ mod tests {
         let out = format!(
             "lua: watch.lua:12: token ghp_0123456789abcdefABCDEF0123456789abcd refused\n\n{overlong}\nlast line without end"
         );
-        relay_lines(&home, out.as_bytes(), EventLevel::Warn);
+        relay_lines(&home, out.as_bytes(), |_| Some(EventLevel::Warn));
         let path = tmp.path().join("watch.log");
         let log = fs::read_to_string(&path).unwrap_or_default();
         assert!(!log.contains("ghp_0123"), "{log}");
@@ -468,8 +487,49 @@ mod tests {
         assert_eq!(mode, 0o600);
         // Nothing to read: nothing written.
         let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        relay_lines(&Home::new(empty.path()), &b""[..], EventLevel::Info);
+        relay_lines(&Home::new(empty.path()), &b""[..], |_| {
+            Some(EventLevel::Info)
+        });
         assert!(!empty.path().join("watch.log").exists());
+    }
+
+    #[test]
+    fn the_scripts_own_log_lines_are_kept_once_and_only_a_failure_warns() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        // What `rex do watch.lua` prints on stderr: the echo of each event
+        // the script logged (and wrote to watch.log itself), Rex's own
+        // status line, and a handler that failed.
+        let stderr = "info: kitchn: inspection of acme-i3 done\n\
+                      warn: cannot mark tabs unread: refused\n\
+                      listening: 2 handlers, every session; Ctrl-C to stop\n\
+                      Error: watch.lua:88: attempt to index a nil value\n";
+        relay_lines(&home, stderr.as_bytes(), stderr_level);
+        let log = fs::read_to_string(tmp.path().join("watch.log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(
+            lines.first().is_some_and(
+                |l| l.ends_with(" info listening: 2 handlers, every session; Ctrl-C to stop")
+            ),
+            "{log}"
+        );
+        assert!(
+            lines.get(1).is_some_and(
+                |l| l.ends_with(" warn Error: watch.lua:88: attempt to index a nil value")
+            ),
+            "{log}"
+        );
+        assert!(
+            !log.contains("inspection of"),
+            "an echo is not kept twice: {log}"
+        );
+        // The levels, one by one.
+        assert_eq!(stderr_level("info: x"), None);
+        assert_eq!(stderr_level("error: x"), None);
+        assert_eq!(stderr_level("Error: x"), Some(EventLevel::Warn));
+        assert_eq!(stderr_level("running: 1 timer"), Some(EventLevel::Info));
+        assert_eq!(stderr_level("information"), Some(EventLevel::Info));
     }
 
     #[test]

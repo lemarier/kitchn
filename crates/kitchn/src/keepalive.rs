@@ -920,6 +920,39 @@ mod tests {
         );
     }
 
+    /// What Rex shows once it resumed the agent after a restart: the agent
+    /// as a job of the login shell, with a new pid (as seen on a scratch Rex
+    /// server).
+    const RESUMED: &str = r#"{"last_exit":null,"child":{"pid":7,"name":"login","path":"/usr/bin/login"},"foreground":{"pid":9,"name":"claude","path":"/u/.local/bin/claude","argv0":"/u/.local/bin/claude"},"ancestors":[{"pid":8,"name":"zsh","argv0":"-zsh"},{"pid":7,"name":"login"}]}"#;
+
+    #[test]
+    fn an_agent_rex_resumed_is_not_launched_again_and_its_board_is_re_added() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = recorded_home(tmp.path());
+        // Rex resumed the agent (pid 9, not the 5 its last beat names) and
+        // restored the board's pane as a shell.
+        let rex = panes_running(tmp.path(), RESUMED, RESTORED);
+        let found = scanned(&home, &rex, None);
+        assert!(
+            matches!(found.as_slice(), [(_, Ok((_, Keep::Board)))]),
+            "the agent is left alone, only the board comes back: {found:?}"
+        );
+        let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            crate::board_keep::agent(&rex, &home, "eu", Some(&block)),
+            crate::board_keep::Running::Unidentified
+        );
+        // Its first hook says it is the sous-chef again.
+        let beat = serde_json::json!({ "block": "block:1", "task": "eu-sous", "pid": 9, "at": 0 });
+        fs::write(home.root().join("beats/eu-sous.json"), beat.to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            crate::board_keep::agent(&rex, &home, "eu", Some(&block)),
+            crate::board_keep::Running::Ours
+        );
+        assert!(opening_calls(&crate::test_rex::calls(tmp.path())).is_empty());
+    }
+
     #[test]
     fn a_gone_pane_is_reopened_and_a_gone_board_re_added() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));

@@ -27,7 +27,7 @@ use kitchn_core::{
     Agent, Home, Launch, Rex, RexCli, Role, TaskMeta, TaskState, output_path, state_of,
 };
 
-use crate::launch::{agent_bin, repo_place, tab_command, tab_env};
+use crate::launch::{agent_bin, repo_place, tab_env};
 use crate::repo;
 use crate::util::{now_utc, say};
 
@@ -607,6 +607,22 @@ fn cook_session(wt: &Path) -> Option<String> {
         .and_then(|(_, p)| p.file_stem()?.to_str().map(str::to_owned))
 }
 
+/// The id of the Codex session cook `id` started in `wt` (Codex's
+/// `sessions` folder): the one whose
+/// first message holds its brief's tag, as kitchn found it at launch. Named
+/// by id, the reopened Codex can be resumed by Rex too (`resume --last`
+/// cannot).
+fn codex_cook_session(
+    home: &Home,
+    id: &kitchn_core::TaskId,
+    wt: &Path,
+    sessions: &Path,
+) -> Option<String> {
+    let brief = std::fs::read_to_string(home.task_dir(id).join("brief.md")).ok()?;
+    let tag = crate::resume::brief_tag(&brief)?;
+    crate::codex_session::find(sessions, wt, &tag, std::time::UNIX_EPOCH)
+}
+
 /// The record of a cook reopened in a new pane: a running worker again, so
 /// an earlier `kitchn done` no longer stands (as for a fix round).
 fn reopened(meta: &mut TaskMeta, window: String, block: kitchn_core::BlockId) {
@@ -689,7 +705,12 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     let mut resume: Vec<String> = match meta.agent {
         Agent::Claude => cook_session(&wt)
             .map_or_else(|| vec!["--continue".into()], |s| vec!["--resume".into(), s]),
-        Agent::Codex => vec!["resume".into(), "--last".into()],
+        Agent::Codex => crate::codex_session::sessions_dir()
+            .and_then(|sessions| codex_cook_session(&home, &meta.id, &wt, &sessions))
+            .map_or_else(
+                || vec!["resume".into(), "--last".into()],
+                |s| vec!["resume".into(), s],
+            ),
     };
     // A run of its own, on the cook station's model for the cook's agent.
     let worker = crate::launch::Worker::at_post(
@@ -707,6 +728,8 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         resume.push(text.to_owned());
     }
     let resume = crate::launch::agent_args(meta.agent, resume);
+    let bin = agent_bin(meta.agent)?;
+    let plan = crate::launch::resume_plan(&home, meta.agent, &bin, &resume);
     let name = crate::workspace::project_of_root(&meta.root);
     let title = meta
         .issue
@@ -715,7 +738,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         title,
         cwd: wt.clone(),
         env: tab_env(&home, id, &wt),
-        command: tab_command(&agent_bin(meta.agent)?, &resume),
+        command: crate::launch::agent_command(&bin, &resume, plan.as_ref()),
         place: repo_place(&rex, &name)?,
     })?;
     worker.note_started(&home);
@@ -1635,6 +1658,58 @@ mod tests {
             cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Keep(_))
         ));
+    }
+
+    /// A Codex rollout of an interactive session `sid` in `cwd` whose first
+    /// message is `message`, under `sessions`.
+    fn codex_rollout(sessions: &Path, sid: &str, cwd: &Path, message: &str) {
+        let day = sessions.join("2026/12/21");
+        fs::create_dir_all(&day).unwrap_or_else(|e| unreachable!("{e}"));
+        let meta = serde_json::json!({"type": "session_meta",
+            "payload": {"id": sid, "cwd": cwd, "source": "cli"}});
+        let item = serde_json::json!({"type": "event_msg",
+            "payload": {"type": "item_completed", "item": {"type": "UserMessage",
+                "content": [{"type": "text", "text": message}]}}});
+        fs::write(
+            day.join(format!("rollout-2026-12-21T00-00-00-{sid}.jsonl")),
+            format!("{meta}\n{item}\n"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_reopened_codex_resumes_its_own_session_by_id() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let (wt, sessions) = (tmp.path().join("wt"), tmp.path().join("sessions"));
+        let id = kitchn_core::TaskId::new("r-c1").unwrap_or_else(|e| unreachable!("{e}"));
+        let ours = "01a288c0-9a5f-7230-a261-ac4276efc766";
+        let other = "01a288c0-9e0e-7512-a4ab-b4dc368cb8f7";
+        // No brief yet: kitchn cannot name it.
+        assert_eq!(codex_cook_session(&home, &id, &wt, &sessions), None);
+        fs::create_dir_all(home.task_dir(&id)).unwrap_or_else(|e| unreachable!("{e}"));
+        let brief = "# Cook brief: r-c1 #4\n\nbody\n";
+        fs::write(home.task_dir(&id).join("brief.md"), brief)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        codex_rollout(&sessions, ours, &wt, brief);
+        codex_rollout(&sessions, other, &wt, "# Inspection of r-c1");
+        assert_eq!(
+            codex_cook_session(&home, &id, &wt, &sessions).as_deref(),
+            Some(ours)
+        );
+        // Elsewhere, or with two sessions holding the brief, it is not known.
+        assert_eq!(codex_cook_session(&home, &id, tmp.path(), &sessions), None);
+        codex_rollout(
+            &sessions,
+            "01a288c0-0000-7000-8000-000000000003",
+            &wt,
+            brief,
+        );
+        assert_eq!(codex_cook_session(&home, &id, &wt, &sessions), None);
+        // A session it names gives the reopened Codex a resume plan.
+        let args = vec!["resume".to_owned(), ours.to_owned()];
+        let plan = crate::resume::Plan::of(Agent::Codex, "/b/codex", &args, None, 0);
+        assert!(plan.is_some());
     }
 
     #[test]

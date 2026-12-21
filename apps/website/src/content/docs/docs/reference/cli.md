@@ -26,7 +26,7 @@ kitchn's skill, and its palette in Rex. It asks before linking the skill for
 Claude and Codex and before changing Rex.
 
 ```sh
-kitchn setup [--yes | --check] [<project>]
+kitchn setup [--yes | --check | --rex-resume] [<project>]
 ```
 
 | Option | Does |
@@ -34,6 +34,7 @@ kitchn setup [--yes | --check] [<project>]
 | `<project>` | A project, by its checkout's folder name as on the board: set its GitHub account, branch prefix and agent. |
 | `--yes` | Keep current settings and answer yes, for scripts. |
 | `--check` | Only report: the tools, the installed skill next to this kitchn's version, its links and the palette. |
+| `--rex-resume` | Show the trust rules that let Rex bring kitchn's agents back after it restarts, and the change to Rex's `init.lua`; Rex checks them, and they are added, with a backup, only on a yes. |
 
 ### `kitchn config`
 

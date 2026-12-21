@@ -23,6 +23,7 @@ ratatui.workspace = true
 reflink-copy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 toml = "1.2.3"
 unicode-width.workspace = true

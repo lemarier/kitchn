@@ -36,10 +36,13 @@ fn ask(
     })
 }
 
+/// A yes-or-no question whose default is no: only `y` or `yes` is a yes.
 fn yes(input: &mut impl BufRead, out: &mut impl Write, question: &str) -> Result<bool> {
-    Ok(ask(input, out, question, "y/N")?
-        .to_ascii_lowercase()
-        .starts_with('y'))
+    let answer = ask(input, out, question, "y/N")?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 /// The settings, asked one by one with the current values as defaults.
@@ -249,6 +252,229 @@ fn init_change(init: &str, updated: &str) -> Vec<String> {
                 .map(|l| format!("+ {l}")),
         )
         .collect()
+}
+
+/// Rex's config file: `REX_CONFIG`, else `~/.config/rex/init.lua`.
+fn rex_config() -> PathBuf {
+    std::env::var_os("REX_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map_or_else(rex_init, PathBuf::from)
+}
+
+/// The directories kitchn's agents run in: its worktrees, and each
+/// project's checkout (a sous-chef's, an open task's), sorted, once each.
+fn agent_dirs(home: &Home) -> Vec<PathBuf> {
+    let mut dirs = vec![home.root().join("worktrees")];
+    if let Ok((open, _)) = home.open_tasks() {
+        dirs.extend(open.into_iter().map(|m| m.root));
+    }
+    if let Ok(entries) = fs::read_dir(home.root().join("sous")) {
+        dirs.extend(
+            entries
+                .filter_map(std::result::Result::ok)
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .filter_map(|name| crate::sous::Sous::new(home, &name).meta())
+                .map(|m| m.root),
+        );
+    }
+    let mut dirs: Vec<PathBuf> = dirs
+        .into_iter()
+        .filter(|d| d.is_absolute() && !d.as_os_str().is_empty())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// What `rex config check` says of `file`: `Ok` when kitchn's rules are in
+/// force, else why not.
+fn check_rules(rex: &Path, file: &Path, agents: &[crate::resume::RuleFor]) -> Result<()> {
+    let out = Command::new(rex)
+        .args(["config", "check", "--json"])
+        .arg(file)
+        .output()
+        .with_context(|| format!("running {} config check", rex.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        let start: String = text.trim().chars().take(200).collect();
+        bail!(
+            "Rex does not take the rules: rex config check failed ({}): {start}; nothing changed",
+            out.status
+        );
+    }
+    // The file's own `print` calls come first: the report is the object
+    // that starts a line.
+    let json = text
+        .find("\n{")
+        .map_or(text.as_ref(), |at| text.get(at + 1..).unwrap_or_default());
+    let json = if text.starts_with('{') {
+        text.as_ref()
+    } else {
+        json
+    };
+    let v: serde_json::Value = serde_json::from_str(json).with_context(|| {
+        let start: String = text.chars().take(200).collect();
+        format!("rex config check did not answer with its report: {start}")
+    })?;
+    let listed = |name: &str| {
+        v.get("resume_rules")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|rules| rules.iter().any(|r| r["name"] == name))
+    };
+    let warnings: Vec<String> = v
+        .get("diagnostics")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(ToString::to_string)
+        .filter(|d| d.contains("kitchn") || d.contains("--settings"))
+        .collect();
+    let missing: Vec<&str> = agents
+        .iter()
+        .map(|r| match r.agent {
+            Agent::Claude => "kitchn-claude",
+            Agent::Codex => "kitchn-codex",
+        })
+        .filter(|name| !listed(name))
+        .collect();
+    if v["settings_incomplete"] == true || !missing.is_empty() || !warnings.is_empty() {
+        bail!(
+            "Rex does not take the rules (missing: {}; {}); nothing changed",
+            if missing.is_empty() {
+                "none".to_owned()
+            } else {
+                missing.join(", ")
+            },
+            if warnings.is_empty() {
+                "no warning".to_owned()
+            } else {
+                warnings.join("; ")
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `kitchn setup --rex-resume`: prints the trust rules that let Rex bring
+/// kitchn's agents back after it restarts, and what they change in Rex's
+/// config file; checks them with `rex config check`; asks; and only on yes
+/// backs the file up and writes them in (kitchn's block, appended or
+/// replaced).
+pub fn run_rex_resume() -> Result<()> {
+    let bins: Vec<(Agent, String)> = [Agent::Claude, Agent::Codex]
+        .into_iter()
+        .filter_map(|a| crate::launch::agent_bin(a).ok().map(|b| (a, b)))
+        .collect();
+    if bins.is_empty() {
+        bail!("neither claude nor codex is on PATH (or set KR_CLAUDE_BIN / KR_CODEX_BIN)");
+    }
+    let stdin = std::io::stdin();
+    rex_resume(
+        &Home::from_env()?,
+        &kitchn_core::RexCli::from_env(),
+        &bins,
+        &rex_config(),
+        (&mut stdin.lock(), &mut std::io::stdout()),
+    )
+}
+
+/// A new file in `dir` named `prefix` and random letters, created
+/// owner-only and never over an existing file or link; removed when dropped.
+fn beside(dir: &Path, prefix: &str) -> Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a file in {}", dir.display()))
+}
+
+/// Rex's config file at `path`; empty when there is none yet.
+fn read_config(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// [`run_rex_resume`] for the agents at `bins`, Rex's config at `path`.
+fn rex_resume(
+    home: &Home,
+    rex: &kitchn_core::RexCli,
+    bins: &[(Agent, String)],
+    path: &Path,
+    (input, out): (&mut impl BufRead, &mut impl Write),
+) -> Result<()> {
+    let agents: Vec<crate::resume::RuleFor> = bins
+        .iter()
+        .map(|(agent, bin)| crate::resume::RuleFor {
+            agent: *agent,
+            bin: bin.clone(),
+            fixed: crate::launch::agent_args(*agent, Vec::new()),
+        })
+        .collect();
+    let rules = crate::resume::trust_rules(&agents, &agent_dirs(home));
+    // A linked init.lua (dotfiles) is changed where it lives; the link stays.
+    let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if linked {
+        fs::canonicalize(path)
+            .with_context(|| format!("{} is a link to nothing", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    if linked {
+        writeln!(
+            out,
+            "{} links to {}: that file is what changes\n",
+            path.display(),
+            target.display()
+        )?;
+    }
+    let path = target.as_path();
+    let old = read_config(path)?;
+    let new = crate::resume::with_rules(&old, &rules);
+    writeln!(
+        out,
+        "Trust rules for Rex to resume kitchn's agents:\n\n{rules}"
+    )?;
+    if new == old {
+        writeln!(out, "{} has them already; nothing changed", path.display())?;
+        return Ok(());
+    }
+    write!(out, "{}", crate::resume::diff(path, &old, &new))?;
+    // Checked as the file would read, beside it, before anything changes:
+    // in a file of this run's own, created new and removed when dropped.
+    let dir = path.parent().context("Rex's config file has no folder")?;
+    kitchn_core::private::create_dir_all(dir)?;
+    let mut draft = beside(dir, "init.lua.kitchn-check.")?;
+    draft
+        .write_all(new.as_bytes())
+        .context("writing the draft")?;
+    check_rules(rex.bin(), draft.path(), &agents)?;
+    drop(draft);
+    if !yes(input, out, &format!("\nAdd them to {}?", path.display()))? {
+        writeln!(out, "nothing changed")?;
+        return Ok(());
+    }
+    // What was shown and checked is what gets written: a file changed
+    // while the owner decided is left as it is.
+    if read_config(path)? != old {
+        bail!(
+            "{} changed while you decided; nothing changed: run kitchn setup --rex-resume again",
+            path.display()
+        );
+    }
+    if !old.is_empty() {
+        let backup = backup_path(path).context("no free name to back up init.lua")?;
+        kitchn_core::private::write(&backup, &old).context("backing up init.lua")?;
+        writeln!(out, "backed up to {}", backup.display())?;
+    }
+    replace_file(path, &new)?;
+    writeln!(
+        out,
+        "written to {}: run `rex config reload`, then `rex config check` lists kitchn-claude and kitchn-codex",
+        path.display()
+    )?;
+    Ok(())
 }
 
 /// Where setup puts kitchn's skill and who reads it: kitchn's skill root,
@@ -773,6 +999,303 @@ pub fn run_config(edit: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `rex` whose `config check` reports `rules` in force.
+    fn checking_rex(dir: &Path, rules: &str) -> kitchn_core::RexCli {
+        let report =
+            format!(r#"{{"settings_incomplete":false,"resume_rules":[{rules}],"diagnostics":[]}}"#);
+        crate::test_rex::script(
+            dir,
+            &format!(
+                "  'config check --json '*) echo 'printed by init.lua'; echo '{report}'; exit 0 ;;"
+            ),
+        )
+    }
+
+    fn agents() -> Vec<(Agent, String)> {
+        vec![
+            (Agent::Claude, "/u/bin/claude".into()),
+            (Agent::Codex, "/u/bin/codex".into()),
+        ]
+    }
+
+    fn resume_setup(
+        home: &Home,
+        rex: &kitchn_core::RexCli,
+        path: &Path,
+        answer: &str,
+    ) -> (Result<()>, String) {
+        let mut out = Vec::new();
+        let r = rex_resume(
+            home,
+            rex,
+            &agents(),
+            path,
+            (&mut answer.as_bytes(), &mut out),
+        );
+        (r, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[test]
+    fn only_y_or_yes_is_a_yes() {
+        for (answer, said) in [
+            ("y\n", true),
+            ("YES\n", true),
+            ("\n", false),
+            ("", false),
+            ("n\n", false),
+            ("yep\n", false),
+            ("y/N\n", false),
+        ] {
+            let mut out = Vec::new();
+            let got = yes(&mut answer.as_bytes(), &mut out, "Go?").ok();
+            assert_eq!(got, Some(said), "{answer:?}");
+        }
+    }
+
+    const BOTH: &str = r#"{"name":"kitchn-claude"},{"name":"kitchn-codex"}"#;
+
+    #[test]
+    fn rex_resume_shows_the_rules_and_changes_nothing_without_a_yes() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let init = tmp.path().join("init.lua");
+        fs::write(&init, "-- mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = checking_rex(tmp.path(), BOTH);
+        let (r, out) = resume_setup(&home, &rex, &init, "\n");
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            out.contains("rex.set(\"resume.trust.kitchn-claude\", {"),
+            "{out}"
+        );
+        assert!(out.contains("+++ "), "a diff: {out}");
+        assert!(out.ends_with("nothing changed\n"), "{out}");
+        assert_eq!(fs::read_to_string(&init).unwrap_or_default(), "-- mine\n");
+        let left: Vec<String> = fs::read_dir(tmp.path())
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("init.lua."))
+            .collect();
+        assert!(left.is_empty(), "no backup and no draft left: {left:?}");
+    }
+
+    #[test]
+    fn rex_resume_backs_up_and_appends_on_yes_then_has_nothing_to_do() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let init = tmp.path().join("init.lua");
+        fs::write(&init, "-- mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = checking_rex(tmp.path(), BOTH);
+        let (r, out) = resume_setup(&home, &rex, &init, "y\n");
+        assert!(r.is_ok(), "{r:?}");
+        let written = fs::read_to_string(&init).unwrap_or_default();
+        assert!(
+            written.starts_with("-- mine\n\n-- kitchn: resume rules (begin)\n"),
+            "{written}"
+        );
+        assert!(
+            written.contains(
+                r#"command = { "/u/bin/codex", "resume", rex.match.uuid, "--dangerously-bypass-hook-trust", "-c", "hooks.PreToolUse="#
+            ),
+            "kitchn's hooks pinned in the rule: {written}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("init.lua.before-kitchn"))
+                .ok()
+                .as_deref(),
+            Some("-- mine\n"),
+            "{out}"
+        );
+        // The rules were checked on a draft beside it, never on init.lua.
+        let calls = crate::test_rex::calls(tmp.path());
+        assert!(calls.contains("init.lua.kitchn-check"), "{calls}");
+        let (r, out) = resume_setup(&home, &rex, &init, "y\n");
+        assert!(
+            r.is_ok() && out.ends_with("has them already; nothing changed\n"),
+            "{out}"
+        );
+    }
+
+    /// An answer that, as it is read, has `path` changed by someone else.
+    struct EditedMeanwhile<'a> {
+        path: &'a Path,
+        answer: &'a [u8],
+    }
+
+    impl std::io::Read for EditedMeanwhile<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut answer = self.answer;
+            let n = answer.read(buf)?;
+            if n > 0 {
+                fs::write(self.path, "-- edited meanwhile\n")?;
+            }
+            self.answer = answer;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn rex_resume_leaves_a_file_changed_while_the_owner_decided() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let init = tmp.path().join("init.lua");
+        fs::write(&init, "-- mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = checking_rex(tmp.path(), BOTH);
+        let mut input = std::io::BufReader::new(EditedMeanwhile {
+            path: &init,
+            answer: b"y\n",
+        });
+        let mut out = Vec::new();
+        let r = rex_resume(&home, &rex, &agents(), &init, (&mut input, &mut out));
+        let message = r.map_or_else(|e| format!("{e:#}"), |()| String::new());
+        assert!(message.contains("changed while you decided"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&init).unwrap_or_default(),
+            "-- edited meanwhile\n"
+        );
+    }
+
+    /// An answer that, as it is read, makes `dir` read-only.
+    struct LockedMeanwhile<'a> {
+        dir: &'a Path,
+        answer: &'a [u8],
+    }
+
+    impl std::io::Read for LockedMeanwhile<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use std::os::unix::fs::PermissionsExt;
+            let mut answer = self.answer;
+            let n = answer.read(buf)?;
+            if n > 0 {
+                fs::set_permissions(self.dir, fs::Permissions::from_mode(0o500))?;
+            }
+            self.answer = answer;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn rex_resume_keeps_the_file_whole_when_writing_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let conf = tmp.path().join("conf");
+        fs::create_dir(&conf).unwrap_or_else(|e| unreachable!("{e}"));
+        let init = conf.join("init.lua");
+        fs::write(&init, "-- mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = checking_rex(tmp.path(), BOTH);
+        // Nothing can be written beside it once the owner said yes.
+        let mut input = std::io::BufReader::new(LockedMeanwhile {
+            dir: &conf,
+            answer: b"y\n",
+        });
+        let mut out = Vec::new();
+        let r = rex_resume(&home, &rex, &agents(), &init, (&mut input, &mut out));
+        let _ = fs::set_permissions(&conf, fs::Permissions::from_mode(0o700));
+        assert!(r.is_err(), "a failed write is an error");
+        assert_eq!(fs::read_to_string(&init).unwrap_or_default(), "-- mine\n");
+    }
+
+    #[test]
+    fn rex_resume_never_touches_a_file_already_at_a_drafts_name() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let init = tmp.path().join("init.lua");
+        fs::write(&init, "-- mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let theirs = tmp.path().join("init.lua.kitchn-check");
+        fs::write(&theirs, "keep me").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = checking_rex(tmp.path(), BOTH);
+        for answer in ["n\n", "y\n"] {
+            let (r, _) = resume_setup(&home, &rex, &init, answer);
+            assert!(r.is_ok(), "{r:?}");
+            assert_eq!(fs::read_to_string(&theirs).ok().as_deref(), Some("keep me"));
+        }
+        let left: Vec<String> = fs::read_dir(tmp.path())
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("init.lua.kitchn-"))
+            .collect();
+        assert_eq!(left, ["init.lua.kitchn-check"], "only theirs is left");
+    }
+
+    #[test]
+    fn rex_resume_changes_a_linked_init_lua_where_it_lives() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let dots = tmp.path().join("dotfiles");
+        fs::create_dir(&dots).unwrap_or_else(|e| unreachable!("{e}"));
+        let real = dots.join("init.lua");
+        fs::write(&real, "-- mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let link = tmp.path().join("init.lua");
+        std::os::unix::fs::symlink(&real, &link).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = checking_rex(tmp.path(), BOTH);
+        let (r, out) = resume_setup(&home, &rex, &link, "y\n");
+        assert!(r.is_ok(), "{r:?}");
+        assert!(out.contains("that file is what changes"), "{out}");
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+            "the link stays a link"
+        );
+        let written = fs::read_to_string(&real).unwrap_or_default();
+        assert!(written.contains(crate::resume::BEGIN), "{written}");
+        // A link to nothing is refused, and nothing is made.
+        let dangling = tmp.path().join("gone.lua");
+        std::os::unix::fs::symlink(tmp.path().join("nowhere.lua"), &dangling)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let (r, _) = resume_setup(&home, &rex, &dangling, "y\n");
+        assert!(r.is_err());
+        assert!(!tmp.path().join("nowhere.lua").exists());
+    }
+
+    #[test]
+    fn rex_resume_refuses_a_check_that_failed_even_with_a_report() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let init = tmp.path().join("init.lua");
+        let report = format!(
+            r#"{{"settings_incomplete":false,"resume_rules":[{BOTH}],"diagnostics":[{{"message":"bad key"}}]}}"#
+        );
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            &format!("  'config check --json '*) echo '{report}'; exit 1 ;;"),
+        );
+        let (r, _) = resume_setup(&home, &rex, &init, "y\n");
+        let message = r.map_or_else(|e| format!("{e:#}"), |()| String::new());
+        assert!(message.contains("rex config check failed"), "{message}");
+        assert!(!init.exists(), "nothing written");
+    }
+
+    #[test]
+    fn rex_resume_refuses_rules_rex_does_not_take() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let init = tmp.path().join("init.lua");
+        let one = tmp.path().join("one");
+        let junk = tmp.path().join("junk");
+        for d in [&one, &junk] {
+            fs::create_dir_all(d).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        for (rex, why) in [
+            (
+                checking_rex(&one, r#"{"name":"kitchn-claude"}"#),
+                "kitchn-codex",
+            ),
+            (
+                crate::test_rex::script(&junk, "  *) echo 'not json'; exit 0 ;;"),
+                "report",
+            ),
+        ] {
+            let (r, _) = resume_setup(&home, &rex, &init, "y\n");
+            let message = r.map_or_else(|e| format!("{e:#}"), |()| String::new());
+            assert!(message.contains(why), "{message}");
+            assert!(!init.exists(), "nothing written");
+            assert!(!tmp.path().join("init.lua.kitchn-check").exists());
+        }
+    }
 
     #[test]
     fn overrides_keep_only_what_differs() {

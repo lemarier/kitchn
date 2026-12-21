@@ -200,9 +200,11 @@ def launch(state, session, window, label, args):
 
 def program_words(words):
     """The words of the program a pane command runs: from the one kitchn's
-    launcher execs (after `kr-tab`), else all of them."""
-    if "kr-tab" in words:
-        return words[words.index("kr-tab") + 1 :]
+    launcher (`kitchn tab-exec … --`) execs, else all of them."""
+    if "tab-exec" in words:
+        rest = words[words.index("tab-exec") + 1 :]
+        if "--" in rest:
+            return rest[rest.index("--") + 1 :]
     return words
 
 

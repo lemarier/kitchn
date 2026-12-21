@@ -157,6 +157,12 @@ matches the binary and `kitchn setup` updates it.
 kitchn setup
 ```
 
+`kitchn setup --rex-resume` lets Rex bring kitchn's agents back after it
+restarts, with kitchn's settings and hooks. It shows the trust rules and the
+change to `~/.config/rex/init.lua` and writes them, with a backup, only on a
+yes. The rules accept kitchn's own commands, word for word, in its worktrees
+and your projects' folders.
+
 Its Stations section picks who works each post (sous-chef, cook, inspector,
 expediter, commis, gardener): an agent, claude or codex (unset keeps kitchn's
 default), and a model, passed to the agent as `--model` as written.

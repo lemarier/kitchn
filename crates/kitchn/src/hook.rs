@@ -504,6 +504,15 @@ pub fn task_runs(home: &Home, id: &TaskId) -> Vec<OpenRun> {
     open_runs(&task_log(home, id))
 }
 
+/// The session a hook's payload names (`session_id`), if any.
+fn session_of(raw: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Session {
+        session_id: Option<String>,
+    }
+    serde_json::from_str::<Session>(raw).ok()?.session_id
+}
+
 /// `kitchn hook pre|post|stop|prompt`, from Claude Code or Codex. Always
 /// succeeds.
 pub fn run_hook(phase: &str) {
@@ -511,6 +520,10 @@ pub fn run_hook(phase: &str) {
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut raw);
     // A sous-chef's hooks say which pane is its own (`crate::board_keep`).
     crate::board_keep::beat_from_agent();
+    // A Claude Code Rex resumed: its record is kitchn's again.
+    if matches!(phase, "start" | "prompt" | "stop") {
+        crate::resume::report_from_hook(phase, session_of(&raw).as_deref());
+    }
     let (Ok(task), Ok(home)) = (std::env::var("KR_TASK"), Home::from_env()) else {
         return;
     };

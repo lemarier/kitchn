@@ -68,6 +68,7 @@ mod refresh;
 mod remote_host;
 mod repo;
 mod research;
+mod resume;
 mod run_notice;
 mod setup;
 mod setup_tui;
@@ -503,6 +504,10 @@ enum Command {
         /// kitchn's, its links and the palette. Changes nothing.
         #[arg(long, conflicts_with_all = ["project", "yes"])]
         check: bool,
+        /// Show the trust rules that let Rex bring kitchn's agents back after
+        /// it restarts, and add them to Rex's init.lua if you say yes.
+        #[arg(long, conflicts_with_all = ["project", "yes", "check"])]
+        rex_resume: bool,
     },
     /// Show the settings, or open them in your editor.
     Config {
@@ -637,6 +642,37 @@ enum Command {
     /// (the Rex palette's palette.log).
     #[command(hide = true)]
     Redact,
+    /// What an agent's tab runs: puts `KR_PATH` first in `PATH`, reports how Rex
+    /// can resume the agent, and becomes it. Run by Rex, not by hand.
+    #[command(hide = true)]
+    TabExec {
+        /// The resume plan (JSON) its reporter reports.
+        #[arg(long)]
+        resume: Option<String>,
+        /// The program and its arguments.
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Reports an agent's resume record to its terminal once it runs. Run by
+    /// kitchn, not by hand.
+    #[command(hide = true)]
+    ResumeReport {
+        /// The agent's pid.
+        #[arg(long)]
+        pid: u32,
+        /// Its working directory.
+        #[arg(long)]
+        cwd: std::path::PathBuf,
+        /// Its plan (JSON).
+        #[arg(long)]
+        plan: String,
+        /// Milliseconds to wait before reporting.
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+        /// Start in the background and return.
+        #[arg(long)]
+        detach: bool,
+    },
     /// Claude's and Codex's remaining usage: what is left of each window,
     /// as a bar and a percentage, and when it resets.
     Usage {
@@ -1156,6 +1192,31 @@ struct WatchArgs {
     relay: bool,
 }
 
+/// kitchn's launcher in an agent's tab (`tab-exec`), and the resume
+/// reporter it starts (`resume-report`).
+fn run_launcher(cmd: Command) -> Result<()> {
+    if let Command::TabExec { resume, argv } = cmd {
+        return resume::tab_exec(resume.as_deref(), &argv);
+    }
+    let Command::ResumeReport {
+        pid,
+        cwd,
+        plan,
+        wait_ms,
+        detach,
+    } = cmd
+    else {
+        anyhow::bail!("not a launcher command");
+    };
+    resume::run_report(&resume::ReportArgs {
+        pid,
+        cwd,
+        plan,
+        wait_ms,
+        detach,
+    })
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         cmd @ Command::Status { .. } => run_status(cmd),
@@ -1164,6 +1225,7 @@ fn run(cli: Cli) -> Result<()> {
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
         Command::Redact => util::run_redact(),
+        cmd @ (Command::TabExec { .. } | Command::ResumeReport { .. }) => run_launcher(cmd),
         cmd @ (Command::Usage { .. } | Command::Stats { .. }) => run_numbers(&cmd),
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),
@@ -1235,12 +1297,16 @@ fn run_setup(cmd: Command) -> Result<()> {
         project,
         yes,
         check,
+        rex_resume,
     } = cmd
     else {
         anyhow::bail!("not a setup command");
     };
     if check {
         return setup::run_check();
+    }
+    if rex_resume {
+        return setup::run_rex_resume();
     }
     setup::run_setup(yes, project.as_deref())
 }

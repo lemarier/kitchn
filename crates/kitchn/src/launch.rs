@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli, RunId, RunRole, TaskId, TaskMeta};
 
+use crate::resume::Plan;
+
 /// The agent's program: `KR_CLAUDE_BIN` / `KR_CODEX_BIN`, else the first on
 /// `PATH`. Tabs start from Rex's login environment, whose `PATH` can find
 /// another install, so agents are launched by absolute path.
@@ -118,24 +120,77 @@ pub fn repo_place(rex: &RexCli, repo_name: &str) -> Result<Place> {
 /// macOS's tool to run a program at a lower priority.
 const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
 
-/// The command a tab runs: the program, with the user's `PATH` restored, at
-/// "utility" priority where macOS has it, so agents' builds and tests yield to
-/// the apps you are using (children inherit it).
+/// The command a tab runs: kitchn's launcher (`kitchn tab-exec`), which puts
+/// the user's `PATH` back and becomes the program, at "utility" priority
+/// where macOS has it, so agents' builds and tests yield to the apps you are
+/// using (children inherit it).
 pub fn tab_command(program: &str, args: &[String]) -> Vec<String> {
+    launcher(program, args, None)
+}
+
+/// [`tab_command`] for an agent: with `plan`, the launcher also reports how
+/// Rex can resume the agent after a Rex restart ([`crate::resume`]).
+pub fn agent_command(program: &str, args: &[String], plan: Option<&Plan>) -> Vec<String> {
+    launcher(program, args, plan)
+}
+
+fn launcher(program: &str, args: &[String], plan: Option<&Plan>) -> Vec<String> {
     let mut cmd: Vec<String> = if Path::new(TASKPOLICY).is_file() {
         vec![TASKPOLICY.into(), "-c".into(), "utility".into()]
     } else {
         Vec::new()
     };
-    cmd.extend([
-        "/bin/bash".into(),
-        "-c".into(),
-        r#"PATH="$KR_PATH:$PATH"; exec "$@""#.into(),
-        "kr-tab".into(),
-    ]);
+    cmd.extend([kitchn_exe(), "tab-exec".into()]);
+    if let Some(json) = plan.and_then(|p| serde_json::to_string(p).ok()) {
+        cmd.extend(["--resume".into(), json]);
+    }
+    cmd.push("--".into());
     cmd.push(program.to_owned());
     cmd.extend(args.iter().cloned());
     cmd
+}
+
+/// `args` for a Claude Code that starts a session of its own: given a new
+/// `--session-id` when they name none, so kitchn knows which session Rex
+/// brings back. One that continues its last session (`--continue`) is left
+/// as it is.
+#[must_use]
+pub fn with_session(agent: Agent, mut args: Vec<String>) -> Vec<String> {
+    let named = args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| matches!(a.as_str(), "--resume" | "--session-id" | "--continue"));
+    if agent == Agent::Claude && !named {
+        args.splice(
+            0..0,
+            ["--session-id".to_owned(), uuid::Uuid::new_v4().to_string()],
+        );
+    }
+    args
+}
+
+/// The resume plan of `agent` at `bin` started with `args` (kitchn's flags
+/// first; the brief after `--`), saved for its hooks when it is Claude's.
+/// `None` when kitchn cannot know its session. Saving is best effort: the
+/// agent starts and is reported either way, only a resumed one's hooks
+/// cannot report it again.
+pub fn resume_plan(home: &Home, agent: Agent, bin: &str, args: &[String]) -> Option<Plan> {
+    let brief = args
+        .iter()
+        .skip_while(|a| *a != "--")
+        .nth(1)
+        .map(String::as_str)
+        .or_else(|| match agent {
+            // Codex reads a brief without `--` as its prompt too.
+            Agent::Codex => args.last().map(String::as_str),
+            Agent::Claude => None,
+        });
+    let tag = brief.and_then(crate::resume::brief_tag);
+    let plan = Plan::of(agent, bin, args, tag.as_deref(), crate::sous::unix_now())?;
+    if let Err(e) = crate::resume::save_plan(home, &plan) {
+        eprintln!("kitchn: the agent's resume plan is not saved: {e:#}");
+    }
+    Some(plan)
 }
 
 /// Opens an interactive agent with its brief as the first message.
@@ -337,16 +392,18 @@ impl Interactive<'_> {
     /// Starts it.
     pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
         let w = &self.worker;
-        let mut args = self.args;
+        let mut args = with_session(w.agent, self.args);
         args.extend(w.model_args());
         let mut args = agent_args(w.agent, args);
         args.push("--".into());
         args.push(self.prompt);
+        let bin = agent_bin(w.agent)?;
+        let plan = resume_plan(home, w.agent, &bin, &args);
         let spec = Launch {
             title: self.title,
             cwd: self.cwd.to_path_buf(),
             env: tab_env(home, w.task_id(), self.cwd),
-            command: tab_command(&agent_bin(w.agent)?, &args),
+            command: agent_command(&bin, &args, plan.as_ref()),
             place: self.place,
         };
         match rex.open(&spec) {
@@ -742,11 +799,11 @@ mod tests {
     }
 
     #[test]
-    fn tab_command_restores_path_and_keeps_arguments() {
+    fn tab_command_runs_the_launcher_and_keeps_arguments() {
         let cmd = tab_command("/bin/claude", &["--".into(), "brief with spaces".into()]);
-        let bash = cmd
+        let at = cmd
             .iter()
-            .position(|a| a == "/bin/bash")
+            .position(|a| a == "tab-exec")
             .unwrap_or(usize::MAX);
         if Path::new(TASKPOLICY).is_file() {
             assert_eq!(
@@ -754,8 +811,65 @@ mod tests {
                 Some(&[TASKPOLICY.to_owned(), "-c".into(), "utility".into()][..])
             );
         }
-        assert_eq!(cmd.get(bash + 4).map(String::as_str), Some("/bin/claude"));
+        assert_eq!(cmd.get(at - 1), Some(&kitchn_exe()));
+        assert_eq!(cmd.get(at + 1).map(String::as_str), Some("--"));
+        assert_eq!(cmd.get(at + 2).map(String::as_str), Some("/bin/claude"));
         assert_eq!(cmd.last().map(String::as_str), Some("brief with spaces"));
+    }
+
+    #[test]
+    fn an_agent_command_hands_the_launcher_its_plan() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let args = with_session(Agent::Claude, vec!["--model".into(), "m".into()]);
+        let args: Vec<String> = args
+            .into_iter()
+            .chain(["--".into(), "brief".into()])
+            .collect();
+        let plan = resume_plan(&home, Agent::Claude, "/bin/claude", &args)
+            .unwrap_or_else(|| unreachable!("a plan"));
+        let cmd = agent_command("/bin/claude", &args, Some(&plan));
+        let at = cmd
+            .iter()
+            .position(|a| a == "--resume")
+            .unwrap_or(usize::MAX);
+        let json = cmd.get(at + 1).cloned().unwrap_or_default();
+        let read: Plan = serde_json::from_str(&json).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(read, plan);
+        assert_eq!(cmd.get(at + 2).map(String::as_str), Some("--"));
+        // Saved for its hooks, under its session.
+        assert_eq!(fs_count(&tmp.path().join("resume")), 1);
+    }
+
+    fn fs_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn a_claude_without_a_session_gets_one_and_others_keep_theirs() {
+        let fresh = with_session(Agent::Claude, vec!["--model".into(), "m".into()]);
+        assert_eq!(fresh.first().map(String::as_str), Some("--session-id"));
+        assert!(
+            fresh
+                .get(1)
+                .is_some_and(|u| uuid::Uuid::parse_str(u).is_ok())
+        );
+        for named in [["--resume", "u"], ["--session-id", "u"]] {
+            let args: Vec<String> = named.iter().map(|a| (*a).to_owned()).collect();
+            assert_eq!(with_session(Agent::Claude, args.clone()), args);
+        }
+        let cont = vec!["--continue".to_owned()];
+        assert_eq!(with_session(Agent::Claude, cont.clone()), cont);
+        // Words after `--` are the brief, not flags.
+        let brief: Vec<String> = vec!["--".into(), "--resume".into()];
+        assert_eq!(
+            with_session(Agent::Claude, brief)
+                .first()
+                .map(String::as_str),
+            Some("--session-id")
+        );
+        let codex = vec!["resume".to_owned()];
+        assert_eq!(with_session(Agent::Codex, codex.clone()), codex);
     }
 
     #[test]

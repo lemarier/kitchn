@@ -95,6 +95,9 @@ export default defineConfig({
             "docs/guides/sous-chef",
             "docs/guides/board",
             "docs/guides/questions",
+            "docs/guides/land",
+            "docs/guides/adopt",
+            "docs/guides/jobs",
             "docs/guides/memory-and-context",
             "docs/guides/tidy-and-dishwash",
             "docs/guides/updates",
@@ -103,7 +106,12 @@ export default defineConfig({
         },
         {
           label: "Reference",
-          items: ["docs/reference/cli", "docs/reference/settings", "docs/reference/review-desk"],
+          items: [
+            "docs/reference/cli",
+            "docs/reference/settings",
+            "docs/reference/review-desk",
+            "docs/reference/rex",
+          ],
         },
         { label: "Project", items: ["docs/project/status"] },
       ],

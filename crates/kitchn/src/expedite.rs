@@ -12,6 +12,7 @@ use kitchn_core::{
 };
 
 use crate::change_head::{ChangeHead, ChangeState, CommitSha};
+use crate::code_host::CodeHost;
 use crate::launch::{Headless, repo_place};
 use crate::repo::Repo;
 use crate::util::{now_utc, say};
@@ -263,6 +264,24 @@ fn detached_worktree(repo: &Repo, wt: &Path, head: &CommitSha) -> Result<()> {
     .map(drop)
 }
 
+/// How the expediter card's paragraph about a separate GitHub reviewer
+/// identity begins.
+const GITHUB_IDENTITY: &str = "Writer identity:";
+
+/// The expediter's card for a review on `host`: the paragraph about a separate
+/// GitHub identity only when the change is on GitHub.
+fn expediter_card(host: &CodeHost) -> String {
+    let card = role_card(Card::Expediter);
+    match host {
+        CodeHost::GitHub { .. } => card,
+        CodeHost::GitLab { .. } | CodeHost::Azure(_) | CodeHost::Local { .. } => card
+            .split("\n\n")
+            .filter(|p| !p.starts_with(GITHUB_IDENTITY))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
+
 fn render_brief(
     home: &Home,
     repo: &Repo,
@@ -282,7 +301,7 @@ fn render_brief(
             base: base.to_owned(),
             head: change.head.to_string(),
             worktree: wt.display().to_string(),
-            role_card: role_card(Card::Expediter),
+            role_card: expediter_card(&repo.host),
             standards_dir: standards_dir.display().to_string(),
             standards: standards_for(Reader::Reviewer, wt)
                 .into_iter()
@@ -454,7 +473,6 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code_host::CodeHost;
 
     #[test]
     fn a_request_picked_from_another_repository_is_refused() {
@@ -846,5 +864,63 @@ mod tests {
         assert_eq!(m.extra_str("head").as_deref(), Some(sha().as_str()));
         assert_eq!(m.extra_str("base").as_deref(), Some("f00d"));
         assert_eq!(m.issue, None);
+    }
+
+    fn repo_on(slug: &str) -> Repo {
+        Repo {
+            root: PathBuf::from("/r/app"),
+            name: "app".into(),
+            project: "app".into(),
+            slug: slug.into(),
+            host: CodeHost::from_repo(slug, PathBuf::from("gh")),
+        }
+    }
+
+    fn brief_on(home: &Home, slug: &str) -> String {
+        render_brief(
+            home,
+            &repo_on(slug),
+            &change(ChangeState::Open),
+            "f00d",
+            Path::new("/w"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn only_a_github_review_is_told_to_use_another_github_identity() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let github = brief_on(&home, "acme/app");
+        assert!(github.contains("different GitHub identity"), "{github}");
+        for slug in [
+            "git.example.org/team/app",
+            "dev.azure.com/acme/Shop/shop-api",
+            "local/notes",
+        ] {
+            let other = brief_on(&home, slug);
+            assert!(!other.contains("GitHub identity"), "{slug}: {other}");
+            assert!(!other.contains(GITHUB_IDENTITY), "{slug}");
+            assert!(
+                other.contains("Boundary:"),
+                "{slug} keeps the rest of the card"
+            );
+        }
+    }
+
+    #[test]
+    fn the_review_brief_reads_the_installed_standards() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let text = brief_on(&home, "git.example.org/team/app");
+        let dir = tmp.path().join("standards");
+        assert!(dir.join("review.md").is_file());
+        assert!(
+            text.contains(&format!("{}/review.md", dir.display())),
+            "the brief lists the installed standards: {text}"
+        );
+        for gone in ["skills-sync", ".origin89", "origin89-"] {
+            assert!(!text.contains(gone), "brief still names {gone:?}");
+        }
     }
 }

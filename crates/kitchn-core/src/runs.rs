@@ -385,18 +385,19 @@ fn path(home: &Home) -> PathBuf {
     home.root().join("runs.jsonl")
 }
 
-/// Appends `entry` to the house's ledger, as one write.
+/// Appends `entry` to the house's ledger, as one write, with secrets taken
+/// out ([`crate::redact`]).
 ///
 /// # Errors
 /// [`Error::Record`] when it cannot be written as JSON, [`Error::Write`]
 /// when the ledger cannot be written.
 pub fn record(home: &Home, entry: &RunEntry) -> Result<()> {
     let p = path(home);
-    let mut line = serde_json::to_string(entry).map_err(|source| Error::Record {
+    let line = serde_json::to_string(entry).map_err(|source| Error::Record {
         path: p.clone(),
         source,
     })?;
-    line.push('\n');
+    let line = format!("{}\n", crate::redact(&line));
     let mut f = crate::private::options()
         .create(true)
         .append(true)
@@ -522,6 +523,40 @@ mod tests {
         assert_eq!(ledger.unreadable, 0);
         // A failure line names no new run.
         assert_eq!(ledger.latest_run(&id("acme-i1")), None);
+    }
+
+    #[test]
+    fn the_ledger_keeps_counts_and_drops_a_secret_in_a_cause() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let failed = |line: &str| {
+            RunEntry::Failed(Failed {
+                at: "2026-12-21T10:00:00Z".into(),
+                run: run("acme-i1", 7),
+                incident: 1,
+                kind: "auth".into(),
+                line: Some(line.into()),
+            })
+        };
+        record(
+            &home,
+            &failed("401: Authorization: Bearer sk-ant-api03-0123456789abcdefghijkl"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let text = fs::read_to_string(path(&home)).unwrap_or_default();
+        assert!(!text.contains("sk-ant"), "{text}");
+        assert_eq!(
+            parse(&text).entries,
+            [failed("401: Authorization: [redacted]")]
+        );
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            cache_write_tokens: 4,
+        };
+        let line = serde_json::to_string(&usage).unwrap_or_default();
+        assert_eq!(crate::redact(&line), line);
     }
 
     #[test]

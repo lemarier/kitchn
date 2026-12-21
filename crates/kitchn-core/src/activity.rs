@@ -65,9 +65,13 @@ pub struct Activity {
     pub next: Option<String>,
 }
 
-/// `text` on one line, cut to `max` characters.
+/// `text` on one line, secrets out, cut to `max` characters: redacted
+/// before the cut, which could leave too little of a token to know it.
 fn one_line(text: &str, max: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = crate::redact(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     match flat.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", flat.get(..cut).unwrap_or_default()),
         None => flat,
@@ -109,7 +113,8 @@ fn path(home: &Home, id: &TaskId) -> PathBuf {
     home.task_dir(id).join("activity.jsonl")
 }
 
-/// Appends `entry` to the task's feed.
+/// Appends `entry` to the task's feed, with secrets taken out
+/// ([`crate::redact`]).
 ///
 /// # Errors
 /// [`Error::Write`] when the feed cannot be written.
@@ -127,6 +132,7 @@ pub fn record(home: &Home, id: &TaskId, entry: &Activity) -> Result<()> {
             path: p.clone(),
             source,
         })?;
+    let line = crate::redact(&line);
     writeln!(f, "{line}").map_err(|source| Error::Write { path: p, source })
 }
 
@@ -149,7 +155,8 @@ pub fn recent_matching(
     let all: Vec<Activity> = fs::read_to_string(path(home, id))
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
+        // Entries from before kitchn redacted its feed show no secret either.
+        .filter_map(|l| serde_json::from_str(&crate::redact(l)).ok())
         .filter(|a| keep(a))
         .collect();
     let skip = all.len().saturating_sub(limit);
@@ -204,6 +211,46 @@ mod tests {
         assert_eq!(
             recent(&home, &id, 1).first().map(|a| a.at.as_str()),
             Some("t2")
+        );
+    }
+
+    #[test]
+    fn secrets_never_reach_the_feed_even_at_the_cut() {
+        let (_tmp, home, id) = setup();
+        let token = "ghp_0123456789abcdefABCDEF0123456789abcd";
+        let at_the_cut = format!("{} {token}", "x".repeat(MAX_TEXT - 6));
+        record(
+            &home,
+            &id,
+            &Activity::new("t1", Kind::Screen, &at_the_cut).with_next("GITHUB_TOKEN=abc123"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut raw = Activity::new("t2", Kind::Ping, "ok");
+        raw.text = format!("pushed https://u:{token}@github.com/acme/shop");
+        record(&home, &id, &raw).unwrap_or_else(|e| unreachable!("{e}"));
+        let file = fs::read_to_string(path(&home, &id)).unwrap_or_default();
+        assert!(
+            !file.contains("ghp_0") && !file.contains("abc123"),
+            "{file}"
+        );
+        let feed = recent(&home, &id, 5);
+        assert_eq!(
+            feed.first().and_then(|a| a.next.as_deref()),
+            Some("GITHUB_TOKEN=[redacted]")
+        );
+        assert_eq!(
+            feed.get(1).map(|a| a.text.as_str()),
+            Some("pushed https://[redacted]@github.com/acme/shop")
+        );
+        // A line an older kitchn wrote unredacted reads redacted.
+        fs::write(
+            path(&home, &id),
+            "{\"at\":\"t\",\"kind\":\"ping\",\"text\":\"password=hunter2\"}\n",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            recent(&home, &id, 5).first().map(|a| a.text.as_str()),
+            Some("password=[redacted]")
         );
     }
 

@@ -58,10 +58,12 @@ pub struct Turn {
 impl Turn {
     /// A turn ending now, to the millisecond (tidy orders it against a
     /// done mark, the ask guard against the questions asked in it), with
-    /// `message` cut to its last [`Self::KEPT`] characters: the text the
-    /// ask guard reads is the one `turn.json` keeps and tidy reads later.
+    /// `message` without secrets, cut to its last [`Self::KEPT`] characters:
+    /// the text the ask guard reads is the one `turn.json` keeps and tidy
+    /// reads later.
     #[must_use]
     pub fn ended(message: &str) -> Self {
+        let message = kitchn_core::redact(message);
         let skip = message.chars().count().saturating_sub(Self::KEPT);
         Self {
             at: kitchn_core::now_utc_millis(),
@@ -363,10 +365,19 @@ fn event(phase: &str, input: &HookInput, at: &str) -> Option<RunEvent> {
         "pre" => Some(RunEvent::Start {
             id: input.tool_use_id.clone(),
             at: at.to_owned(),
-            command: command.chars().take(2000).collect(),
-            description: input.tool_input.description.chars().take(200).collect(),
+            // Secrets out before the cut, which could hide a token's prefix.
+            command: kitchn_core::redact(&command).chars().take(2000).collect(),
+            description: kitchn_core::redact(&input.tool_input.description)
+                .chars()
+                .take(200)
+                .collect(),
             background: input.tool_input.run_in_background,
-            argv: input.tool_input.argv(),
+            argv: input
+                .tool_input
+                .argv()
+                .iter()
+                .map(|word| kitchn_core::redact(word).into_owned())
+                .collect(),
             turn_id: input.turn_id.clone(),
         }),
         "post" => Some(RunEvent::End {
@@ -878,6 +889,38 @@ mod tests {
         assert!(
             matches!(ev, Some(RunEvent::Start { command, argv, .. }) if command == "bash -lc cargo test" && argv == ["bash", "-lc", "cargo test"])
         );
+    }
+
+    #[test]
+    fn commands_and_last_messages_are_logged_without_secrets() {
+        let raw = r#"{"tool_name":"shell","tool_use_id":"c1","tool_input":{"command":["curl","-H","Authorization: Bearer abc.def","https://u:p@api.acme.test/x?sig=1"]}}"#;
+        let parsed: HookInput = serde_json::from_str(raw).unwrap_or_default();
+        let ev = event("pre", &parsed, "t");
+        assert!(
+            matches!(&ev, Some(RunEvent::Start { command, argv, .. })
+                // A header's value runs to the end of its line.
+                if command == "curl -H Authorization: [redacted]"
+                && argv.get(2).map(String::as_str) == Some("Authorization: [redacted]")
+                && argv.get(3).map(String::as_str)
+                    == Some("https://[redacted]@api.acme.test/x?[redacted]")),
+            "{ev:?}"
+        );
+        // A token at the 2000-character cut is still recognised.
+        let long = format!(
+            "{} ghp_0123456789abcdefABCDEF0123456789abcd",
+            "x".repeat(1990)
+        );
+        let ev = event("pre", &input("Bash", "t1", &long, false), "t");
+        assert!(
+            matches!(&ev, Some(RunEvent::Start { command, .. }) if !command.contains("ghp_")),
+            "{ev:?}"
+        );
+        let turn = Turn::ended("Done. GITHUB_TOKEN=abc123 is set; should I push?");
+        assert_eq!(
+            turn.message,
+            "Done. GITHUB_TOKEN=[redacted] is set; should I push?"
+        );
+        assert!(turn.asks());
     }
 
     #[test]

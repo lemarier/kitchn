@@ -594,9 +594,11 @@ struct Alert {
     note: String,
 }
 
-/// Whitespace runs as one space, at most `max` characters.
+/// Whitespace runs as one space, secrets out, at most `max` characters:
+/// the alert goes to the sous-chef and the feed.
 fn one_line(text: &str, max: usize) -> String {
-    text.split_whitespace()
+    kitchn_core::redact(text)
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
@@ -823,12 +825,13 @@ pub fn run_stop(task: &str, pid: u32) -> Result<()> {
         .append(true)
         .open(home.root().join("stops.log"))
     {
+        // The program only: a command line can carry a brief or a secret.
         let _ = writeln!(
             log,
             "{}\t{task}\t{pid}\t{}\t{}",
             now_utc(),
             p.running_for(),
-            p.command
+            p.program()
         );
     }
     println!("stopped {} (pid {pid}) of {task}", p.program());
@@ -894,6 +897,16 @@ mod tests {
     const NOW: u64 = 1_766_066_709;
     const LIMIT: u64 = 20 * 60;
     const WT: &str = "/w/t1";
+
+    #[test]
+    fn an_alerted_command_line_is_one_line_without_secrets() {
+        assert_eq!(
+            one_line("curl  https://u:p@api.acme.test/x?k=v\n --token abc", 160),
+            "curl https://[redacted]@api.acme.test/x?[redacted] --token [redacted]"
+        );
+        assert_eq!(one_line("cargo   test", 5), "cargo");
+        assert_eq!(one_line("", 160), "");
+    }
 
     fn proc(pid: u32, parent: u32, secs: u64, command: &str) -> Proc {
         Proc {

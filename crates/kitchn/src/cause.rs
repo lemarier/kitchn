@@ -274,30 +274,40 @@ fn plain(line: &str) -> String {
 
 /// `line` cut to [`LINE_CHARS`].
 fn short(line: &str) -> String {
+    // Secrets out before the cut, which could hide a token's prefix: the
+    // line goes to the board, the ledger, the sous-chef and the owner.
+    let line = kitchn_core::redact(line);
     if line.chars().count() <= LINE_CHARS {
-        return line.to_owned();
+        return line.into_owned();
     }
     let mut cut: String = line.chars().take(LINE_CHARS - 1).collect();
     cut.push('…');
     cut
 }
 
-/// The end of the file at `path`, as text; empty when it cannot be read.
+/// The end of the file at `path`, as text, in whole lines: a line the read
+/// starts inside is dropped, since its cut could hide what marks a secret.
+/// Empty when it cannot be read.
 fn tail(path: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = fs::File::open(path) else {
         return String::new();
     };
     let len = file.metadata().map_or(0, |m| m.len());
-    if file
-        .seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
-        .is_err()
-    {
+    let start = len.saturating_sub(TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
         return String::new();
     }
     let mut bytes = Vec::new();
     if file.read_to_end(&mut bytes).is_err() {
         return String::new();
+    }
+    if start > 0 {
+        let whole = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |n| n + 1);
+        bytes.drain(..whole);
     }
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -355,6 +365,44 @@ mod tests {
             kind("There's an issue with the selected model (claude-x). It may not exist."),
             CauseKind::Model
         );
+    }
+
+    #[test]
+    fn the_tail_keeps_whole_lines_only() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let log = tmp.path().join("agent.log");
+        // The read starts inside the secret's line: none of it is kept.
+        let secret = format!("ANTHROPIC_API_KEY={}", "k3y".repeat(30_000));
+        fs::write(&log, format!("{secret}\nError: 401 Unauthorized\n"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(tail(&log), "Error: 401 Unauthorized\n");
+        assert_eq!(
+            read(&tail(&log), "").line.as_deref(),
+            Some("Error: 401 Unauthorized")
+        );
+        // A file inside the window reads whole.
+        fs::write(&log, "a\nb\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(tail(&log), "a\nb\n");
+        assert_eq!(tail(&tmp.path().join("none")), "");
+    }
+
+    #[test]
+    fn a_cause_line_is_shown_without_its_secret() {
+        let log = "Error: 401 Unauthorized for https://x-access-token:ghs_0123456789abcdefABCDEF0123456789abcd@github.com/acme/shop.git\n";
+        let cause = read(log, "");
+        assert_eq!(cause.kind, CauseKind::Auth);
+        assert_eq!(
+            cause.line.as_deref(),
+            Some("Error: 401 Unauthorized for https://[redacted]@github.com/acme/shop.git")
+        );
+        // The token straddles the cut: cut first, its prefix would be left.
+        let straddling = format!(
+            "{} ghp_0123456789abcdefABCDEF0123456789abcd",
+            "x".repeat(LINE_CHARS - 12)
+        );
+        let line = short(&straddling);
+        assert!(!line.contains("ghp_"), "{line}");
+        assert!(line.ends_with(" [redacted]"), "{line}");
     }
 
     #[test]

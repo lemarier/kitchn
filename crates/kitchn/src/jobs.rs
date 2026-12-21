@@ -447,7 +447,11 @@ pub(crate) fn start_in(
         id: JobId(0),
         owner,
         name,
-        command: command.to_vec(),
+        // Shown on the board and in job list: an argument can hold a secret.
+        command: command
+            .iter()
+            .map(|word| kitchn_core::redact(word).into_owned())
+            .collect(),
         pid,
         pgid: pid,
         started,
@@ -523,7 +527,7 @@ fn add_in(
         id: JobId(0),
         owner,
         name: job_name(name, program)?,
-        command: vec![s.command.clone()],
+        command: vec![kitchn_core::redact(&s.command).into_owned()],
         pid,
         pgid: s.pgid,
         started: s.start,
@@ -660,21 +664,39 @@ fn forget_in(home: &Home, id: JobId) -> Result<String> {
     Ok(format!("forgot job {id} ({})", job.name))
 }
 
-/// The last line of a log with something in it, read from its last
-/// [`TAIL_BYTES`] only: escapes and control characters out, at most
-/// [`LINE_CHARS`] characters.
+/// What the board shows for a last line longer than [`TAIL_BYTES`]: only
+/// its end was read, and a secret cut at its start could not be told.
+const LINE_TOO_LONG: &str = "(its last line is too long to show)";
+
+/// The last whole line of a log with something in it, read from its last
+/// [`TAIL_BYTES`] only: escapes, control characters and secrets out, then
+/// cut to [`LINE_CHARS`] characters. A line the read starts inside is not
+/// whole and never shown: its cut could hide what marks a secret.
 fn last_line(path: &Path) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
-        .ok()?;
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
     file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    text.split(['\n', '\r'])
+    let mut lines: Vec<&str> = text.split(['\n', '\r']).collect();
+    let cut = start > 0 && !lines.is_empty();
+    if cut {
+        lines.remove(0);
+    }
+    lines
+        .into_iter()
         .map(plain)
         .rfind(|l| !l.trim().is_empty())
-        .map(|l| l.trim().chars().take(LINE_CHARS).collect())
+        // Redacted whole, then cut: a cut could hide a token's prefix.
+        .map(|l| {
+            kitchn_core::redact(l.trim())
+                .chars()
+                .take(LINE_CHARS)
+                .collect()
+        })
+        .or_else(|| cut.then(|| LINE_TOO_LONG.to_owned()))
 }
 
 /// `line` without terminal escapes (`ESC [ … letter`) and control
@@ -757,7 +779,8 @@ fn row(home: &Home, job: &Job, st: Option<JobState>, now: u64, quiet_after: Opti
             .map(|r| crate::workspace::project_of(home, &r))
             .unwrap_or_default(),
         name: job.name.clone(),
-        command: job.command.join(" "),
+        // Records from before kitchn redacted them show none either.
+        command: kitchn_core::redact(&job.command.join(" ")).into_owned(),
         state: st,
         exit: st.and_then(JobState::exit),
         started_at: job.started_at.clone(),
@@ -1437,6 +1460,54 @@ mod tests {
         assert_eq!(last_line(&log).as_deref(), Some("posted 13/40"));
         fs::write(&log, "y".repeat(500)).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(last_line(&log).map(|l| l.chars().count()), Some(LINE_CHARS));
+    }
+
+    const TAIL_BYTES_USIZE: usize = 8 * 1024;
+
+    #[test]
+    fn a_line_the_tail_starts_inside_is_never_shown() {
+        let (tmp, _) = home();
+        let log = tmp.path().join("l.log");
+        // The window starts inside the secret: what is left of it names
+        // nothing, so it must not be shown at all.
+        let secret = format!("GITHUB_TOKEN={}", "s3cr3t".repeat(2000));
+        fs::write(&log, format!("start\n{secret}\n")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(last_line(&log).as_deref(), Some(LINE_TOO_LONG));
+        fs::write(&log, format!("{secret}\nposted 2/40\n")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(last_line(&log).as_deref(), Some("posted 2/40"));
+        // Exactly the window: read from the start, so whole and redacted.
+        let whole = format!("password={}", "p".repeat(TAIL_BYTES_USIZE - 10));
+        fs::write(&log, format!("{whole}\n")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(last_line(&log).as_deref(), Some("password=[redacted]"));
+    }
+
+    #[test]
+    fn the_board_s_last_line_never_shows_a_secret() {
+        let (tmp, home) = home();
+        let log = tmp.path().join("post.log");
+        // The token straddles the cut: cut first, its prefix would show.
+        let tail = format!(
+            "{} ghp_0123456789abcdefABCDEF0123456789abcd\n",
+            "x".repeat(LINE_CHARS - 12)
+        );
+        fs::write(
+            &log,
+            format!("ok\nretrying https://bot:pw@api.acme.test/v1?sig=9\n{tail}"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let job = record(&home, "acme-i1", &log, now_secs());
+        let shown = row(&home, &job, None, now_secs(), None);
+        let last = shown.last_line.unwrap_or_default();
+        assert!(
+            !last.contains("ghp_") && last.ends_with("[redacted]"),
+            "{last}"
+        );
+        fs::write(&log, "retrying https://bot:pw@api.acme.test/v1?sig=9\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            last_line(&log).as_deref(),
+            Some("retrying https://[redacted]@api.acme.test/v1?[redacted]")
+        );
     }
 
     /// A job record for rows and alerts, never started.

@@ -492,7 +492,8 @@ fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str) -> Result<()> {
     let tmp = folder.join(format!("{key}.json.tmp"));
     let line = Queued {
         from: Some(from.clone()),
-        text: text.to_owned(),
+        // Kept on disk and typed into a pane: never with a secret.
+        text: kitchn_core::redact(text).into_owned(),
         at,
     };
     kitchn_core::private::write(&tmp, serde_json::to_string(&line)?)
@@ -1235,6 +1236,41 @@ mod tests {
         let queued = ok(read_queued(&path)).unwrap_or_else(|| unreachable!("not queued"));
         assert_eq!(queued.from, Some(watcher));
         assert_eq!(queued.text, line);
+    }
+
+    #[test]
+    fn a_queued_line_is_kept_and_typed_without_its_secret() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let watcher = Sender::Kitchn(Source::Watcher);
+        let line = "kitchn jobs: serve failed: GITHUB_TOKEN=abc123 is not valid";
+        let closed = sous_chef(&home, "closed", None);
+        let key = Key::line();
+        assert_eq!(
+            ok(super::tell_sous(&home, &rex, &closed, &key, &watcher, line)),
+            Told::Queued
+        );
+        let path = closed.dir().join(format!("outbox/{key}.json"));
+        let raw = fs::read_to_string(&path).unwrap_or_default();
+        assert!(!raw.contains("abc123"), "{raw}");
+        let open = sous_chef(&home, "shop", Some("block:1"));
+        assert_eq!(
+            ok(super::tell_sous(
+                &home,
+                &rex,
+                &open,
+                &Key::line(),
+                &watcher,
+                line
+            )),
+            Told::Delivered
+        );
+        let sent = calls(tmp.path());
+        assert!(
+            sent.contains("GITHUB_TOKEN=[redacted] is not valid"),
+            "{sent}"
+        );
+        assert!(!sent.contains("abc123"), "{sent}");
     }
 
     #[test]

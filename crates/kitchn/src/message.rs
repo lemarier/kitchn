@@ -322,6 +322,12 @@ impl Ledger {
         text: String,
         reply_to: Option<MessageId>,
     ) -> Result<Message> {
+        // Kept on disk and typed into a pane: never with a secret.
+        let redacted = match kitchn_core::redact(&text) {
+            std::borrow::Cow::Owned(redacted) => Some(redacted),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let text = redacted.unwrap_or(text);
         let _lock = self.lock(LEDGER_PATIENCE)?;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1301,6 +1307,23 @@ mod tests {
         let m = record(&home, &sent.id);
         assert_eq!(state_of(&home, &m), State::Read);
         assert!(m.read_at.is_some());
+    }
+
+    #[test]
+    fn a_message_is_kept_without_its_secret() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _) = house(dir.path(), "");
+        let ledger = ok(Ledger::open(&home));
+        let m = ok(ledger.create(
+            Party::Owner,
+            sous("shop"),
+            "deploy with https://deploy:s3cret@ci.acme.test/hook".into(),
+            None,
+        ));
+        assert_eq!(m.text, "deploy with https://[redacted]@ci.acme.test/hook");
+        let raw = fs::read_to_string(ledger.path(&m.id)).unwrap_or_default();
+        assert!(!raw.contains("s3cret"), "{raw}");
+        assert_eq!(record(&home, &m.id).text, m.text);
     }
 
     #[test]

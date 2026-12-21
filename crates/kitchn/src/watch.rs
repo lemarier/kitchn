@@ -136,93 +136,14 @@ impl std::fmt::Display for EventLevel {
 /// Past this, watch.log moves to watch.log.1 (one kept) and starts again.
 const LOG_MAX: u64 = 1024 * 1024;
 
-/// Words that name a secret in `name=value` or `name: value`.
-const SECRET_NAMES: [&str; 8] = [
-    "token",
-    "key",
-    "secret",
-    "password",
-    "passwd",
-    "auth",
-    "credential",
-    "cookie",
-];
-
-/// Prefixes of well-known tokens.
-const TOKEN_PREFIXES: [&str; 12] = [
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "sk-",
-    "xoxb-",
-    "xoxp-",
-    "AKIA",
-    "ASIA",
-];
-
-/// What stands in for a removed secret.
-const REDACTED: &str = "[redacted]";
-
-/// `text` safe for watch.log: one line; URLs without their user info,
-/// query or fragment; the value of anything named like a secret, a word
-/// after `Bearer`, well-known tokens and long opaque runs replaced.
+/// `text` safe for watch.log: secrets out ([`kitchn_core::redact`]), then
+/// on one line.
 #[must_use]
 pub fn redact(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut bearer = false;
-    for word in text.split_whitespace() {
-        if bearer {
-            bearer = false;
-            out.push(REDACTED.to_owned());
-            continue;
-        }
-        bearer = word.eq_ignore_ascii_case("bearer");
-        out.push(redact_word(word));
-    }
-    out.join(" ")
-}
-
-/// One whitespace-free word of [`redact`].
-fn redact_word(word: &str) -> String {
-    if let Some(at) = word.find("://") {
-        let (scheme, rest) = word.split_at(at + 3);
-        let end = rest.find(['?', '#']).unwrap_or(rest.len());
-        let rest = rest.get(..end).unwrap_or(rest);
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        let (authority, path) = rest.split_at(host_end);
-        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        return format!("{scheme}{host}{path}");
-    }
-    if let Some(at) = word.find(['=', ':']) {
-        let name = word.get(..at).unwrap_or_default().to_ascii_lowercase();
-        let value = word.get(at + 1..).unwrap_or_default();
-        if !value.is_empty() && SECRET_NAMES.iter().any(|s| name.contains(s)) {
-            return format!("{}{REDACTED}", word.get(..=at).unwrap_or_default());
-        }
-    }
-    let bare = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-    if TOKEN_PREFIXES
-        .iter()
-        .any(|p| bare.starts_with(p) && bare.len() > p.len() + 8)
-        || opaque(bare)
-    {
-        return word.replace(bare, REDACTED);
-    }
-    word.to_owned()
-}
-
-/// A long run of letters and digits with no word break: a key or a hash.
-fn opaque(word: &str) -> bool {
-    word.len() >= 32
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_'))
-        && word.chars().any(|c| c.is_ascii_digit())
-        && word.chars().any(|c| c.is_ascii_alphabetic())
+    kitchn_core::redact(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Appends one event, redacted, to `home`'s watch.log: created readable by
@@ -232,17 +153,13 @@ fn opaque(word: &str) -> bool {
 /// When the log cannot be written.
 pub fn append_event(home: &Home, level: EventLevel, text: &str) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
     let path = home.root().join("watch.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
         fs::rename(&path, home.root().join("watch.log.1"))
             .with_context(|| format!("rotating {}", path.display()))?;
     }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
+    let mut file = kitchn_core::private::append(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     // A file made before this rule may be wider.
     file.set_permissions(fs::Permissions::from_mode(0o600))
@@ -395,15 +312,15 @@ mod tests {
         // Synthetic secrets only.
         let line = "push failed: https://dana:hunter2@git.acme.test/acme/api.git?access_token=abc123#x \
                     with ghp_0123456789abcdefABCDEF0123456789abcd and api_key=s3cr3t \
-                    Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 \
-                    blob Zm9vYmFyYmF6cXV4cXV1eDEyMzQ1Njc4OTAxMjM0NTY3";
+                    blob Zm9vYmFyYmF6cXV4cXV1eDEyMzQ1Njc4OTAxMjM0NTY3\n\
+                    Authorization: Bearer eyJhbGciOiJIUzI1NiJ9";
         let got = redact(line);
         assert_eq!(
             got,
-            "push failed: https://git.acme.test/acme/api.git \
+            "push failed: https://[redacted]@git.acme.test/acme/api.git?[redacted] \
              with [redacted] and api_key=[redacted] \
-             Authorization: Bearer [redacted] \
-             blob [redacted]"
+             blob [redacted] \
+             Authorization: [redacted]"
         );
         for secret in ["dana", "hunter2", "abc123", "ghp_", "s3cr3t", "eyJ", "Zm9v"] {
             assert!(!got.contains(secret), "{secret} left in {got}");
@@ -440,7 +357,7 @@ mod tests {
         );
         let text = fs::read_to_string(&log).unwrap_or_default();
         assert!(
-            text.ends_with(" warn token=[redacted] at https://h.test/x\n"),
+            text.ends_with(" warn token=[redacted] at https://[redacted]@h.test/x\n"),
             "{text}"
         );
         let mode = fs::metadata(&log).map_or(0, |m| m.permissions().mode() & 0o777);

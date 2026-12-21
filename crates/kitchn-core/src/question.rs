@@ -218,7 +218,7 @@ fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
             path: p.clone(),
             source,
         })?;
-        text.push_str(&line);
+        text.push_str(&crate::redact(&line));
         text.push('\n');
     }
     let tmp = p.with_extension("jsonl.tmp");
@@ -585,6 +585,45 @@ mod tests {
             .map(|q| q.answer)
             .collect();
         assert_eq!(answers, [Some("no".to_owned()), Some("keep it".to_owned())]);
+    }
+
+    #[test]
+    fn questions_and_answers_are_kept_without_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        record(
+            &home,
+            &id,
+            Asking::text("Use OPENAI_API_KEY=sk-proj-0123456789abcdefghijklmn here?"),
+            "t1",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        answer_open(
+            &home,
+            &id,
+            Pick::Sole { except: None },
+            "yes, password: hunter2",
+            "owner",
+            "t2",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let p = path(&home, &id);
+        let text = fs::read_to_string(&p).unwrap_or_default();
+        assert!(
+            !text.contains("sk-proj") && !text.contains("hunter2"),
+            "{text}"
+        );
+        let q = questions(&home, &id);
+        assert_eq!(
+            q.first().map(|q| q.text.as_str()),
+            Some("Use OPENAI_API_KEY=[redacted] here?")
+        );
+        let mode = fs::metadata(&p)
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok();
+        assert_eq!(mode, Some(0o600));
     }
 
     #[test]

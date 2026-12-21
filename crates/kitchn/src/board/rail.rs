@@ -1005,7 +1005,7 @@ fn task_lines(
     if let Some(cause) = &r.cause {
         lines.push(row(
             "why",
-            vec![Span::from(cause.clone()).fg(BAD)],
+            vec![Span::from(kitchn_core::redact(cause).into_owned()).fg(BAD)],
             Vec::new(),
             room,
         ));
@@ -1094,7 +1094,11 @@ fn doing_lines(d: &Detail, now: &str, room: usize) -> Vec<Line<'static>> {
         } else {
             run.description.clone()
         };
-        let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Records from before kitchn redacted them still show none.
+        let what = kitchn_core::redact(&what)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         lines.push(row(
             if i == 0 { "running" } else { "" },
             vec![Span::from(what)],

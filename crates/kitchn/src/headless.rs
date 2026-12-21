@@ -410,7 +410,7 @@ struct Started {
 }
 
 /// Copies an agent's JSON events to `raw`, and their steps (by `steps_of`)
-/// to `steps_path` and the channel; Claude's rate limits go to kitchn's
+/// to `steps_path` and the channel, all with secrets taken out; Claude's rate limits go to kitchn's
 /// usage readings, as `claude -p` draws no status line.
 fn read_events(
     out: std::process::ChildStdout,
@@ -430,7 +430,7 @@ fn read_events(
         let home = kitchn_core::Home::from_env().ok();
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(f) = raw.as_mut() {
-                let _ = writeln!(f, "{line}");
+                let _ = writeln!(f, "{}", kitchn_core::redact(&line));
             }
             let lines = match agent {
                 Agent::Claude => {
@@ -442,6 +442,7 @@ fn read_events(
                 Agent::Codex => codex_step_line(&line),
             };
             for step in lines {
+                let step = kitchn_core::redact(&step).into_owned();
                 if let Some(f) = steps.as_mut() {
                     let _ = writeln!(f, "{step}");
                 }
@@ -594,7 +595,7 @@ fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))
     }
     if ran.0 == Agent::Claude {
         let result = final_result(&fs::read_to_string(&started.jsonl).unwrap_or_default());
-        kitchn_core::private::write(&run.out, result)
+        kitchn_core::private::write(&run.out, kitchn_core::redact(&result).as_bytes())
             .with_context(|| format!("writing {}", run.out.display()))?;
     }
     Ok((code, ran))

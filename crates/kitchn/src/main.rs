@@ -50,6 +50,7 @@ mod peek;
 mod pipe;
 mod plan;
 mod plan_issues;
+mod proc_env;
 mod procs;
 mod push;
 mod repo;

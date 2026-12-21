@@ -246,8 +246,8 @@ fn the_board_matches_its_snapshots() {
             let text = frame_text(w, h, |f| rail::draw(&app, f));
             let path = dir.join(format!("{}-{w}x{h}.txt", screen.name()));
             if update {
-                std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
-                std::fs::write(&path, &text).unwrap_or_else(|e| unreachable!("{e}"));
+                kitchn_core::private::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+                kitchn_core::private::write(&path, &text).unwrap_or_else(|e| unreachable!("{e}"));
             } else if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
                 stale.push(path.display().to_string());
             }

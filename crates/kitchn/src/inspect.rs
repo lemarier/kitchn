@@ -293,7 +293,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let tdir = home.task_dir(&id);
     // Reserved but not started: a brief that cannot be written marks it
     // failed, so it never reads starting.
-    if let Err(e) = fs::write(tdir.join("brief.md"), &brief) {
+    if let Err(e) = kitchn_core::private::write(tdir.join("brief.md"), &brief) {
         return Err(not_opened(
             &home,
             &mut meta,

@@ -4,7 +4,6 @@
 //! one, and only one of that task's own.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -659,7 +658,7 @@ impl SweepLock {
     /// Takes the lock for this process; `None` when a live sweep holds it.
     fn take(home: &Home) -> Result<Option<Self>> {
         let path = home.root().join("watchdog.lock");
-        let mut file = OpenOptions::new()
+        let mut file = kitchn_core::private::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -819,7 +818,7 @@ pub fn run_stop(task: &str, pid: u32) -> Result<()> {
             p.running_for()
         ),
     );
-    if let Ok(mut log) = OpenOptions::new()
+    if let Ok(mut log) = kitchn_core::private::options()
         .create(true)
         .append(true)
         .open(home.root().join("stops.log"))

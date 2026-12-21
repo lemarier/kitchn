@@ -615,7 +615,7 @@ impl Config {
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|source| Error::Write {
+        crate::private::create_dir_all(dir).map_err(|source| Error::Write {
             path: dir.to_path_buf(),
             source,
         })?;
@@ -625,7 +625,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         source,
     })?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text + "\n").map_err(|source| Error::Write {
+    crate::private::write(&tmp, text + "\n").map_err(|source| Error::Write {
         path: tmp.clone(),
         source,
     })?;

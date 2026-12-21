@@ -333,7 +333,7 @@ struct SaveLock(File);
 impl SaveLock {
     /// Waits for the lock up to `wait`; `None` when it stays taken.
     fn take(dir: &Path, wait: Duration) -> Option<Self> {
-        let file = File::create(dir.join("claude.lock")).ok()?;
+        let file = kitchn_core::private::create(dir.join("claude.lock")).ok()?;
         let began = Instant::now();
         loop {
             match file.try_lock() {
@@ -365,14 +365,15 @@ fn save_claude_within(path: &Path, new: &[Window], wait: Duration) -> Result<()>
         return Ok(());
     }
     let dir = path.parent().context("usage file has no folder")?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    kitchn_core::private::create_dir_all(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let _lock = SaveLock::take(dir, wait).context("another save holds the usage lock")?;
     let Some(windows) = merged(&read_claude_file(path), new) else {
         return Ok(());
     };
     let tmp = dir.join(format!(".claude.json.{}.tmp", std::process::id()));
     let text = serde_json::to_string(&ClaudeFile { windows })?;
-    let written = File::create(&tmp)
+    let written = kitchn_core::private::create(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .and_then(|()| fs::rename(&tmp, path));
     if written.is_err() {

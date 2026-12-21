@@ -459,7 +459,8 @@ fn own_folder(home: &Home, sous: &Sous<'_>) -> Result<PathBuf> {
             Ok(m) if !m.is_dir() => bail!("{} is not a folder", path.display()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(path).with_context(|| format!("creating {}", path.display()))?;
+                kitchn_core::private::create_dir(path)
+                    .with_context(|| format!("creating {}", path.display()))?;
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -483,7 +484,8 @@ fn own_folder(home: &Home, sous: &Sous<'_>) -> Result<PathBuf> {
 
 fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str) -> Result<()> {
     let folder = dir.join(OUTBOX);
-    fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+    kitchn_core::private::create_dir_all(&folder)
+        .with_context(|| format!("creating {}", folder.display()))?;
     let path = folder.join(format!("{key}.json"));
     // Queued again (a retry): it keeps its place.
     let at = read_queued(&path)?.map_or_else(kitchn_core::now_utc_millis, |q| q.at);
@@ -493,7 +495,7 @@ fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str) -> Result<()> {
         text: text.to_owned(),
         at,
     };
-    fs::write(&tmp, serde_json::to_string(&line)?)
+    kitchn_core::private::write(&tmp, serde_json::to_string(&line)?)
         .with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
 }
@@ -638,9 +640,10 @@ fn deliver(
             // Its read receipt counts turns started from here.
             crate::message::typing(home, id)?;
             let marks = dir.join(DELIVERING);
-            fs::create_dir_all(&marks).with_context(|| format!("creating {}", marks.display()))?;
+            kitchn_core::private::create_dir_all(&marks)
+                .with_context(|| format!("creating {}", marks.display()))?;
             let mark = marks.join(key.to_string());
-            fs::write(&mark, format!("{}\n", crate::util::now_utc()))
+            kitchn_core::private::write(&mark, format!("{}\n", crate::util::now_utc()))
                 .with_context(|| format!("writing {}", mark.display()))?;
             Some(mark)
         }
@@ -662,9 +665,10 @@ fn deliver(
         return Err(e.into());
     }
     let marks = dir.join(DELIVERED);
-    fs::create_dir_all(&marks).with_context(|| format!("creating {}", marks.display()))?;
+    kitchn_core::private::create_dir_all(&marks)
+        .with_context(|| format!("creating {}", marks.display()))?;
     let mark = marks.join(key.to_string());
-    fs::write(&mark, format!("{}\n", crate::util::now_utc()))
+    kitchn_core::private::write(&mark, format!("{}\n", crate::util::now_utc()))
         .with_context(|| format!("writing {}", mark.display()))?;
     remove_if_there(&path)?;
     if let Some(mark) = &delivering {

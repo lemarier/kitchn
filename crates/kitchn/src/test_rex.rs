@@ -14,7 +14,7 @@ pub fn script(dir: &Path, cases: &str) -> RexCli {
         "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n{cases}\nesac\nexit 1\n",
         dir.join("calls").display()
     );
-    fs::write(&bin, body).unwrap_or_else(|e| unreachable!("{e}"));
+    kitchn_core::private::write(&bin, body).unwrap_or_else(|e| unreachable!("{e}"));
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
         .unwrap_or_else(|e| unreachable!("{e}"));
     RexCli::with_bin(bin)

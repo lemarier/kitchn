@@ -35,6 +35,22 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
         .create(path)
 }
 
+/// [`fs::create_dir`], creating the folder 0700.
+///
+/// # Errors
+/// When the folder cannot be created, or exists already.
+pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
+    DirBuilder::new().mode(DIR_MODE).create(path)
+}
+
+/// [`File::create`], creating the file 0600.
+///
+/// # Errors
+/// When the file cannot be opened.
+pub fn create(path: impl AsRef<Path>) -> io::Result<File> {
+    options().write(true).create(true).truncate(true).open(path)
+}
+
 /// [`fs::write`], creating the file 0600.
 ///
 /// # Errors
@@ -46,6 +62,17 @@ pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<(
         .truncate(true)
         .open(path)?;
     file.write_all(contents.as_ref())
+}
+
+/// [`fs::copy`], leaving the copy 0600 whatever the source's mode.
+///
+/// # Errors
+/// When the file cannot be copied or its mode set.
+pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
+    let to = to.as_ref();
+    let bytes = fs::copy(from, to)?;
+    fs::set_permissions(to, fs::Permissions::from_mode(FILE_MODE))?;
+    Ok(bytes)
 }
 
 /// Opens `path` for appending, creating it 0600.
@@ -132,6 +159,18 @@ pub fn secure_home(root: &Path) -> Secured {
     done
 }
 
+/// [`secure_home`] for the home's top folder alone.
+pub fn secure_root(root: &Path) -> Secured {
+    let mut done = Secured::default();
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return done;
+    };
+    if meta.is_dir() {
+        secure_entry(root, meta.uid(), &mut done);
+    }
+    done
+}
+
 /// Sets one regular file or folder owned by `owner` to its private mode.
 fn secure_entry(path: &Path, owner: u32, done: &mut Secured) {
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -186,6 +225,12 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(mode(&dir.join("log")), 0o600);
         assert_eq!(fs::read_to_string(dir.join("f")).ok().as_deref(), Some("x"));
+        let shared = tmp.path().join("shared.md");
+        fs::write(&shared, "r").unwrap_or_else(|e| unreachable!("{e}"));
+        set(&shared, 0o644);
+        assert_eq!(copy(&shared, dir.join("copy.md")).ok(), Some(1));
+        assert_eq!(mode(&dir.join("copy.md")), 0o600);
+        assert!(copy(tmp.path().join("none"), dir.join("c")).is_err());
     }
 
     #[test]
@@ -242,6 +287,9 @@ mod tests {
             set(&root.join(dir), 0o755);
         }
 
+        assert_eq!(secure_root(&root).changed, 1);
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join("palette.log")), 0o644);
         let done = secure_home(&root);
 
         assert_eq!(mode(&root), 0o700);
@@ -263,6 +311,7 @@ mod tests {
     fn a_missing_home_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(secure_home(&tmp.path().join("none")), Secured::default());
+        assert_eq!(secure_root(&tmp.path().join("none")), Secured::default());
         assert!(!tmp.path().join("none").exists());
     }
 }

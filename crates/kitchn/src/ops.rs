@@ -379,7 +379,7 @@ pub fn disk(log: bool, guard: bool) -> Result<()> {
     println!("{line}");
     if log {
         let path = home.root().join("disk.log");
-        let mut f = fs::OpenOptions::new()
+        let mut f = kitchn_core::private::options()
             .create(true)
             .append(true)
             .open(&path)

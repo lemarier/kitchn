@@ -585,10 +585,12 @@ fn finish(home: &Home, name: &str, entry: &TrashEntry) -> std::result::Result<()
     let mut done = entry.clone();
     done.emptied_at = Some(now);
     let dir = emptied_dir(home);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    kitchn_core::private::create_dir_all(&dir)
+        .map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(&done).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{name}.json.tmp"));
-    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    kitchn_core::private::write(&tmp, text)
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, dir.join(format!("{name}.json")))
         .map_err(|e| format!("saving the emptied manifest: {e}"))?;
     std::fs::remove_file(manifest_path(home, name))

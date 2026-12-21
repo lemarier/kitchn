@@ -302,7 +302,7 @@ fn record_answer_held(
         record_ci(m, &verdict_of(c), &c.head, at);
         also(m);
         if let Ok(json) = serde_json::to_string(c) {
-            let _ = std::fs::write(saved_path(home, id), json);
+            let _ = kitchn_core::private::write(saved_path(home, id), json);
             let _ = std::fs::remove_file(legacy_path(home, id));
         }
         true

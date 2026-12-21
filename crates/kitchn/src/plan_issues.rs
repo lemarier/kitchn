@@ -726,7 +726,8 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
         .clone()
         .context("the plan has no worktree")?;
     let dir = plan.tdir.join("extract");
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    kitchn_core::private::create_dir_all(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let out = dir.join("issues.txt");
     let _ = fs::remove_file(&out);
     // The gardener's work, on Claude: its stream is what is read back.
@@ -801,7 +802,7 @@ fn notify(title: &str, body: &str) {
 /// there, so two runs (the palette and the gardener) never both create.
 fn reserve(path: &Path, id: &TaskId) -> Result<()> {
     use std::io::Write as _;
-    match fs::OpenOptions::new()
+    match kitchn_core::private::options()
         .write(true)
         .create_new(true)
         .open(path)
@@ -837,7 +838,8 @@ fn reserve(path: &Path, id: &TaskId) -> Result<()> {
 
 fn save_record(path: &Path, record: &Record) -> Result<()> {
     let json = serde_json::to_string_pretty(record)?;
-    fs::write(path, format!("{json}\n")).with_context(|| format!("writing {}", path.display()))
+    kitchn_core::private::write(path, format!("{json}\n"))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// Creates the issues the owner approved, then the tracking issue, then

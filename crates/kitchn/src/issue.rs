@@ -315,7 +315,7 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
     say(&format!("Created #{number} in {}: {title}", repo.name));
     if let Some(meta) = drafter.as_deref_mut() {
         let outcome = home.task_dir(&meta.id).join(Role::Drafter.output_file());
-        std::fs::write(
+        kitchn_core::private::write(
             &outcome,
             format!("Outcome: created #{number}\nIssue: {url}\nTitle: {title}\n"),
         )
@@ -339,7 +339,7 @@ fn begin_creation(home: &Home, task: &TaskId, n: u32, repo: &str, title: &str) -
         "title": title,
         "state": format!("unknown: check {repo} for \"{title}\""),
     });
-    let mut file = fs::OpenOptions::new()
+    let mut file = kitchn_core::private::options()
         .write(true)
         .create_new(true)
         .open(&path)
@@ -469,7 +469,8 @@ fn claim_draft(home: &Home, meta: &mut TaskMeta, now: &str) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     let tdir = home.task_dir(&id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    kitchn_core::private::create_dir_all(&tdir)
+        .with_context(|| format!("creating {}", tdir.display()))?;
     // The previous draft's waiting question is withdrawn and its files
     // retired before this claim is saved: a failure leaves them as they were.
     crate::approval::withdraw_held(home, &lock, &id, &format!("{id} was drafted again"))?;

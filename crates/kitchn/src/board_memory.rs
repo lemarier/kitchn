@@ -870,7 +870,7 @@ fn recovery_copy(
     memory.prepare().map_err(std::io::Error::other)?;
     for n in 1..=999_u32 {
         let path = memory.dir().join(format!(".edit-{n}-{}", file.file_name()));
-        match std::fs::OpenOptions::new()
+        match kitchn_core::private::options()
             .write(true)
             .create_new(true)
             .mode(0o600)

@@ -145,9 +145,10 @@ struct Claim(PathBuf);
 
 impl Claim {
     fn take(tdir: &Path) -> Result<Self> {
-        fs::create_dir_all(tdir).with_context(|| format!("creating {}", tdir.display()))?;
+        kitchn_core::private::create_dir_all(tdir)
+            .with_context(|| format!("creating {}", tdir.display()))?;
         let path = tdir.join("starting.lock");
-        match fs::OpenOptions::new()
+        match kitchn_core::private::options()
             .write(true)
             .create_new(true)
             .open(&path)
@@ -237,7 +238,8 @@ fn detached_worktree(repo: &Repo, wt: &Path, head: &CommitSha) -> Result<()> {
         return check_checkout(wt, head);
     }
     if let Some(parent) = wt.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        kitchn_core::private::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     repo.git(&[
         "worktree",
@@ -416,7 +418,7 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     ));
     detached_worktree(&repo, &wt, &change.head)?;
     let brief = render_brief(&home, &repo, &change, &base, &wt)?;
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+    kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     // Placed before the record is replaced, so a refusal here leaves none.
     let place = repo_place(&rex, &repo.project)?;

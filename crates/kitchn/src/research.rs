@@ -49,7 +49,8 @@ pub fn detached_checkout(repo: &Repo, wt: &Path, base: Option<&str>) -> Result<S
         return Ok(sha);
     }
     if let Some(parent) = wt.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        kitchn_core::private::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     repo.git(&["worktree", "add", "-q", "--detach", &path, &sha])?;
     Ok(sha)
@@ -193,8 +194,9 @@ pub fn prepare_brief(
     mut extra: BTreeMap<String, serde_json::Value>,
 ) -> Result<Prepared> {
     let tdir = home.task_dir(run.id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+    kitchn_core::private::create_dir_all(&tdir)
+        .with_context(|| format!("creating {}", tdir.display()))?;
+    kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
     extra.insert("base".into(), run.base_sha.into());
     let meta = TaskMeta {
         id: run.id.clone(),

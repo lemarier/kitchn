@@ -1009,10 +1009,12 @@ fn manifest_path(home: &Home, name: &str) -> PathBuf {
 /// Writes a manifest through a temporary file.
 fn write_entry(home: &Home, name: &str, entry: &TrashEntry) -> std::result::Result<(), String> {
     let dir = trash_dir(home);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    kitchn_core::private::create_dir_all(&dir)
+        .map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(entry).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{name}.json.tmp"));
-    std::fs::write(&tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    kitchn_core::private::write(&tmp, text)
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, manifest_path(home, name))
         .map_err(|e| format!("saving the manifest: {e}"))
 }

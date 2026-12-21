@@ -596,7 +596,7 @@ pub fn fake_gh_elsewhere(dir: &Path) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let log = dir.join("gh.log");
     let gh = dir.join("gh");
-    std::fs::write(
+    kitchn_core::private::write(
         &gh,
         format!(
             "#!/bin/sh\nGH_HOST=ghe.example.com\nhost=$GH_HOST\nprev=\n\

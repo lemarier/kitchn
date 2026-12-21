@@ -207,7 +207,7 @@ pub fn questions_checked(home: &Home, id: &TaskId) -> Result<Vec<Question>> {
 fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
     let p = path(home, id);
     if let Some(dir) = p.parent() {
-        fs::create_dir_all(dir).map_err(|source| Error::Write {
+        crate::private::create_dir_all(dir).map_err(|source| Error::Write {
             path: dir.to_path_buf(),
             source,
         })?;
@@ -222,7 +222,7 @@ fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
         text.push('\n');
     }
     let tmp = p.with_extension("jsonl.tmp");
-    fs::write(&tmp, text).map_err(|source| Error::Write {
+    crate::private::write(&tmp, text).map_err(|source| Error::Write {
         path: tmp.clone(),
         source,
     })?;

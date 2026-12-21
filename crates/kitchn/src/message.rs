@@ -291,7 +291,8 @@ impl Ledger {
             Ok(m) if !m.is_dir() => bail!("{} is not a folder", dir.display()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+                kitchn_core::private::create_dir_all(&dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
         }
@@ -331,7 +332,7 @@ impl Ledger {
         for n in 0..ID_TRIES {
             let id = MessageId::drawn(seed.wrapping_add(n));
             let path = self.path(&id);
-            match fs::OpenOptions::new()
+            match kitchn_core::private::options()
                 .write(true)
                 .create_new(true)
                 .open(&path)
@@ -373,7 +374,7 @@ impl Ledger {
     fn save(&self, message: &Message) -> Result<()> {
         let path = self.path(&message.id);
         let tmp = self.dir.join(format!("{}.json.tmp", message.id));
-        fs::write(&tmp, serde_json::to_string_pretty(message)?)
+        kitchn_core::private::write(&tmp, serde_json::to_string_pretty(message)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
     }
@@ -550,9 +551,11 @@ fn mark_read(home: &Home, task: &TaskId) -> Result<()> {
     let now = kitchn_core::now_utc_millis();
     let turn = ledger.turn_path(task);
     if let Some(folder) = turn.parent() {
-        fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
+        kitchn_core::private::create_dir_all(folder)
+            .with_context(|| format!("creating {}", folder.display()))?;
     }
-    fs::write(&turn, format!("{now}\n")).with_context(|| format!("writing {}", turn.display()))?;
+    kitchn_core::private::write(&turn, format!("{now}\n"))
+        .with_context(|| format!("writing {}", turn.display()))?;
     for mut m in ledger.all(home, &lock)? {
         let typed_before = m.typed_at.as_deref().is_some_and(|t| turn_after(&now, t));
         if m.read_at.is_none()

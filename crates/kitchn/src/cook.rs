@@ -540,9 +540,11 @@ fn start(
         .context("a cook's record has its worktree")?;
     ensure_new_branch(repo, branch)?;
     let tdir = home.task_dir(&meta.id);
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    kitchn_core::private::create_dir_all(&tdir)
+        .with_context(|| format!("creating {}", tdir.display()))?;
     if let Some(parent) = wt.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        kitchn_core::private::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     disk_check(home);
     cook_worktree(repo, wt, branch, &plan.base)?;
@@ -556,7 +558,7 @@ fn start(
         (branch, &plan.base),
         plan.stack.as_ref(),
     )?;
-    fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+    kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
     Interactive {
         title: plan.order.tab(),
         cwd: wt,

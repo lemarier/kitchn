@@ -90,7 +90,8 @@ pub fn own_dir(path: &Path) -> Result<()> {
             )
         }
         Ok(_) => Ok(()),
-        Err(_) => fs::create_dir(path).with_context(|| format!("creating {}", path.display())),
+        Err(_) => kitchn_core::private::create_dir(path)
+            .with_context(|| format!("creating {}", path.display())),
     }
 }
 
@@ -99,7 +100,7 @@ pub fn write_own(path: &Path, text: &str) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("{} is a link; refusing to write through it", path.display());
     }
-    fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+    kitchn_core::private::write(path, text).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Writes every research run's brief and record; none opens yet.
@@ -403,7 +404,7 @@ pub fn archive_previous(tdir: &Path, pdir: &Path, now: &str) -> Result<Option<Pa
         };
         for (from, dest) in entries {
             if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
+                kitchn_core::private::create_dir_all(parent)
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
             fs::rename(&from, &dest)
@@ -578,7 +579,8 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     exclude_add(&wt, &format!("/{PLAN_DIR}/"))?;
     let pdir = wt.join(PLAN_DIR);
     own_dir(&pdir)?;
-    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    kitchn_core::private::create_dir_all(&tdir)
+        .with_context(|| format!("creating {}", tdir.display()))?;
     // The previous run's waiting approval can no longer be answered.
     crate::approval::withdraw(&home, &id, &format!("{id} was planned again"))?;
     if let Some(to) = archive_previous(&tdir, &pdir, &now_utc())? {
@@ -601,7 +603,7 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
             args.research.agents(),
         )?;
         let brief = render_brief(&home, &repo, (&id, &wt, &pdir, &base_sha), &research, goal)?;
-        fs::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+        kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
         let mut meta = gardener_meta(&repo, &id, &wt, agent, (goal, &base_sha, &research));
         crate::launch::save_new_in_worktree(&home, &meta)?;
         let go = tdir.join(GO_FILE);

@@ -168,7 +168,7 @@ impl Home {
     /// [`Error::Write`] when the folder or file cannot be written.
     pub fn save(&self, meta: &TaskMeta) -> Result<()> {
         let dir = self.task_dir(&meta.id);
-        fs::create_dir_all(&dir).map_err(|source| Error::Write {
+        crate::private::create_dir_all(&dir).map_err(|source| Error::Write {
             path: dir.clone(),
             source,
         })?;
@@ -178,7 +178,7 @@ impl Home {
             path: path.clone(),
             source,
         })?;
-        fs::write(&tmp, text).map_err(|source| Error::Write {
+        crate::private::write(&tmp, text).map_err(|source| Error::Write {
             path: tmp.clone(),
             source,
         })?;
@@ -260,12 +260,12 @@ impl Home {
                 path: self.root.join("house.lock"),
             });
         }
-        fs::create_dir_all(&self.root).map_err(|source| Error::Write {
+        crate::private::create_dir_all(&self.root).map_err(|source| Error::Write {
             path: self.root.clone(),
             source,
         })?;
         let path = self.root.join("house.lock");
-        let file = fs::OpenOptions::new()
+        let file = crate::private::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -295,12 +295,12 @@ impl Home {
                 path: self.root.join("house.lock"),
             });
         }
-        fs::create_dir_all(&self.root).map_err(|source| Error::Write {
+        crate::private::create_dir_all(&self.root).map_err(|source| Error::Write {
             path: self.root.clone(),
             source,
         })?;
         let path = self.root.join("house.lock");
-        let file = fs::OpenOptions::new()
+        let file = crate::private::options()
             .create(true)
             .truncate(false)
             .write(true)

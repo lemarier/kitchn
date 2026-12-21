@@ -134,12 +134,12 @@ pub fn install_standards(home: &Path) -> Result<PathBuf> {
             continue;
         }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| Error::Write {
+            crate::private::create_dir_all(parent).map_err(|source| Error::Write {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        fs::write(&path, text).map_err(|source| Error::Write { path, source })?;
+        crate::private::write(&path, text).map_err(|source| Error::Write { path, source })?;
     }
     Ok(dir)
 }

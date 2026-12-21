@@ -611,13 +611,14 @@ fn read(dir: &Path) -> Result<(std::path::PathBuf, Vec<Item>)> {
 fn save(home: &Home, root: &Path, items: &[Item]) -> Result<()> {
     let cache = cache_path(home, root);
     if let Some(parent) = cache.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        kitchn_core::private::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let tmp = cache.with_extension("json.tmp");
-    fs::write(
+    kitchn_core::private::write(
         &tmp,
         serde_json::to_string(&serde_json::json!({ "at": at, "items": items }))?,
     )

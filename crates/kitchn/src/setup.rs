@@ -234,13 +234,14 @@ fn install_palette(home: &Home, load: bool) -> Result<String> {
         return Ok("skipped".into());
     }
     if let Some(dir) = init_path.parent() {
-        fs::create_dir_all(dir)?;
+        kitchn_core::private::create_dir_all(dir)?;
     }
     if !init.is_empty() {
-        fs::write(init_path.with_extension("lua.before-kitchn"), &init)
+        kitchn_core::private::write(init_path.with_extension("lua.before-kitchn"), &init)
             .context("backing up init.lua")?;
     }
-    fs::write(&init_path, updated).with_context(|| format!("writing {}", init_path.display()))?;
+    kitchn_core::private::write(&init_path, updated)
+        .with_context(|| format!("writing {}", init_path.display()))?;
     Ok(format!(
         "added to {} (reload Rex's config to see it)",
         init_path.display()
@@ -251,9 +252,9 @@ fn install_palette(home: &Home, load: bool) -> Result<String> {
 fn write_palette(home: &Home, exe: &str) -> Result<PathBuf> {
     let palette = home.root().join("rex").join("kitchn.lua");
     if let Some(dir) = palette.parent() {
-        fs::create_dir_all(dir)?;
+        kitchn_core::private::create_dir_all(dir)?;
     }
-    fs::write(&palette, crate::launch::with_kitchn_self(PALETTE_LUA, exe))
+    kitchn_core::private::write(&palette, crate::launch::with_kitchn_self(PALETTE_LUA, exe))
         .with_context(|| format!("writing {}", palette.display()))?;
     Ok(palette)
 }

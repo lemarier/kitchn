@@ -530,7 +530,7 @@ fn prepare(
     )?;
     // The brief first: a brief that cannot be written starts nothing.
     let brief_path = tdir.join(format!("fix-round{round}.md"));
-    fs::write(&brief_path, &brief).context("writing the fix brief")?;
+    kitchn_core::private::write(&brief_path, &brief).context("writing the fix brief")?;
     let what = sources_said(findings.len(), &threads, &note);
     Ok(Prepared {
         meta,

@@ -1355,6 +1355,7 @@ fn main() -> ExitCode {
             usage::run_status_line();
             return ExitCode::SUCCESS;
         }
+        secure_home(&cli.command);
         let verbose = cli.verbose;
         match run(cli) {
             Ok(()) => ExitCode::SUCCESS,
@@ -1371,6 +1372,31 @@ fn main() -> ExitCode {
             }
         }
     })
+}
+
+/// Makes kitchn's home private: the whole of it when the board or the watcher
+/// starts, else only its top folder, which is one look and keeps the rest out
+/// of other users' reach.
+fn secure_home(command: &Command) {
+    let Ok(home) = kitchn_core::Home::from_env() else {
+        return;
+    };
+    let starts = matches!(
+        command,
+        Command::Board { demo: false, .. } | Command::Watch { tab: false }
+    );
+    let done = if starts {
+        kitchn_core::private::secure_home(home.root())
+    } else {
+        kitchn_core::private::secure_root(home.root())
+    };
+    if done.failed > 0 {
+        eprintln!(
+            "kitchn: could not make {} file(s) under {} private (0600, folders 0700)",
+            done.failed,
+            home.root().display()
+        );
+    }
 }
 
 #[cfg(test)]

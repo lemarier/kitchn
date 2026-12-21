@@ -3,7 +3,7 @@
 //! Each task keeps `activity.jsonl`, appended to and never rewritten. An entry
 //! with a `head` is a checkpoint: the commit the worktree was on at that time.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -119,7 +119,7 @@ pub fn record(home: &Home, id: &TaskId, entry: &Activity) -> Result<()> {
         path: p.clone(),
         source,
     })?;
-    let mut f = OpenOptions::new()
+    let mut f = crate::private::options()
         .create(true)
         .append(true)
         .open(&p)

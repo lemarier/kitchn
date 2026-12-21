@@ -47,7 +47,7 @@ pub fn now_utc() -> String {
 pub fn say(msg: &str) {
     if let Some(path) = std::env::var_os("KR_SAY").filter(|v| !v.is_empty()) {
         // Best effort: the summary is a courtesy; the command's own output stands.
-        let _ = std::fs::write(path, format!("{msg}\n"));
+        let _ = kitchn_core::private::write(path, format!("{msg}\n"));
     }
 }
 

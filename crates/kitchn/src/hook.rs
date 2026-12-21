@@ -17,7 +17,7 @@
 //! A hook must never get in the agent's way: it reads its input, appends one
 //! line, prints nothing but the ask guard's answer and always succeeds.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read as _, Write as _};
 
 use kitchn_core::{Home, Role, TaskId};
@@ -508,7 +508,7 @@ pub fn run_hook(phase: &str) {
             return;
         }
         if let Ok(json) = serde_json::to_string(&turn) {
-            let _ = fs::write(home.task_dir(&id).join("turn.json"), json);
+            let _ = kitchn_core::private::write(home.task_dir(&id).join("turn.json"), json);
         }
         return;
     }
@@ -520,7 +520,11 @@ pub fn run_hook(phase: &str) {
         return;
     };
     let path = home.task_dir(&id).join("runs.jsonl");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = kitchn_core::private::options()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(f, "{line}");
     }
 }

@@ -1097,9 +1097,10 @@ struct TaskClaim {
 /// Claims `id` for a recover or an answer, refusing when another holds it.
 fn claim_task(home: &Home, id: &TaskId) -> Result<TaskClaim> {
     let dir = home.task_dir(id);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    kitchn_core::private::create_dir_all(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("recover.lock");
-    let file = std::fs::OpenOptions::new()
+    let file = kitchn_core::private::options()
         .create(true)
         .truncate(false)
         .write(true)

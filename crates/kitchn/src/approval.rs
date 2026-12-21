@@ -159,7 +159,8 @@ fn save(home: &Home, task: &TaskId, request: &Request) -> Result<()> {
     let path = request_path(home, task);
     let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_string_pretty(request)?;
-    fs::write(&tmp, format!("{json}\n")).with_context(|| format!("writing {}", tmp.display()))?;
+    kitchn_core::private::write(&tmp, format!("{json}\n"))
+        .with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
 }
 
@@ -420,7 +421,7 @@ pub fn consume(
         ),
     }
     let used = used_path(home, task, n);
-    match fs::OpenOptions::new()
+    match kitchn_core::private::options()
         .write(true)
         .create_new(true)
         .open(&used)

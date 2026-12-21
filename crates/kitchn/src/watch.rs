@@ -30,10 +30,10 @@ const STARTING_SECS: u64 = 30;
 
 /// The house's watcher lock: one start at a time checks and claims.
 fn lock(home: &Home) -> Result<fs::File> {
-    fs::create_dir_all(home.root())
+    kitchn_core::private::create_dir_all(home.root())
         .with_context(|| format!("creating {}", home.root().display()))?;
     let path = home.root().join("watch.lock");
-    let file = fs::OpenOptions::new()
+    let file = kitchn_core::private::options()
         .create(true)
         .truncate(false)
         .write(true)
@@ -62,7 +62,7 @@ fn claim(home: &Home, pid: u32) -> Result<bool> {
     if watcher_pid(home).is_some() {
         return Ok(false);
     }
-    fs::write(pidfile(home), pid.to_string()).context("writing watch.pid")?;
+    kitchn_core::private::write(pidfile(home), pid.to_string()).context("writing watch.pid")?;
     match fs::remove_file(starting_file(home)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -306,11 +306,13 @@ fn tail_lines(path: &std::path::Path, n: usize) -> Vec<String> {
 /// Writes the script where `rex do` can read it, and returns its path.
 fn install_script(home: &Home, exe: &str) -> Result<PathBuf> {
     let dir = home.root().join("rex");
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    kitchn_core::private::create_dir_all(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("watch.lua");
     let script = with_kitchn_self(WATCH_LUA, exe);
     if fs::read_to_string(&path).ok().as_deref() != Some(script.as_str()) {
-        fs::write(&path, script).with_context(|| format!("writing {}", path.display()))?;
+        kitchn_core::private::write(&path, script)
+            .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(path)
 }
@@ -323,7 +325,8 @@ pub fn start_tab(home: &Home, rex: &RexCli, session: &str) -> Result<()> {
     if watcher_pid(home).is_some() || start_pending(home) {
         return Ok(());
     }
-    fs::write(starting_file(home), now_utc()).context("writing watch.starting")?;
+    kitchn_core::private::write(starting_file(home), now_utc())
+        .context("writing watch.starting")?;
     let opened = rex.open(&kitchn_core::Launch {
         title: "kitchn watch".into(),
         cwd: home.root().to_path_buf(),

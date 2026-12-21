@@ -238,7 +238,8 @@ pub fn exclude_add(worktree: &Path, pattern: &str) -> Result<()> {
     )?;
     let path = PathBuf::from(exclude.trim());
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        kitchn_core::private::create_dir_all(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
     }
     let current = fs::read_to_string(&path).unwrap_or_default();
     if current.lines().any(|l| l == pattern) {
@@ -250,7 +251,7 @@ pub fn exclude_add(worktree: &Path, pattern: &str) -> Result<()> {
     }
     text.push_str(pattern);
     text.push('\n');
-    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+    kitchn_core::private::write(&path, text).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Whether a program is on `PATH`.

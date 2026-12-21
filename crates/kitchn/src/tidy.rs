@@ -496,7 +496,8 @@ fn close_locked(
         && let Some(tail) = rex.screen_tail(&block, 200)?
     {
         let path = home.task_dir(&fresh.id).join("last-screen.txt");
-        fs::write(&path, tail).with_context(|| format!("saving {}", path.display()))?;
+        kitchn_core::private::write(&path, tail)
+            .with_context(|| format!("saving {}", path.display()))?;
     }
     let was_open = rex.close_block(&block)?;
     let (fresh, ()) = home.update_held(&lock, id, |m| {

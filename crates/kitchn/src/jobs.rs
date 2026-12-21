@@ -14,7 +14,7 @@
 //! failed by the exit code kitchn captured, else gone.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -32,8 +32,7 @@ use crate::util::{now_secs, utc_from_unix};
 /// Runs the command (`$1…`) and writes its exit code to `$0` once it ends,
 /// through a temporary file so a reader never sees half of it. Hang-ups are
 /// ignored, by it and so by the command: closing a tab ends neither.
-const WRAPPER: &str =
-    r#"trap '' HUP; "$@"; s=$?; printf '%s\n' "$s" > "$0.part" && mv -f "$0.part" "$0""#;
+const WRAPPER: &str = r#"trap '' HUP; "$@"; s=$?; (umask 077; printf '%s\n' "$s" > "$0.part") && mv -f "$0.part" "$0""#;
 
 /// How long `kitchn job stop` waits after TERM before it sends KILL.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -319,7 +318,7 @@ pub fn load(home: &Home, id: JobId) -> Result<Job> {
 /// Writes `job` over its record, all at once.
 fn save(home: &Home, job: &Job) -> Result<()> {
     let tmp = dir(home).join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&tmp, serde_json::to_string_pretty(job)?)
+    kitchn_core::private::write(&tmp, serde_json::to_string_pretty(job)?)
         .with_context(|| format!("writing {}", tmp.display()))?;
     let path = record_path(home, job.id);
     fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
@@ -329,7 +328,8 @@ fn save(home: &Home, job: &Job) -> Result<()> {
 /// two kitchns recording at once get two numbers.
 fn record_new(home: &Home, job: Job) -> Result<Job> {
     let dir = dir(home);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    kitchn_core::private::create_dir_all(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let result = link_new(home, &dir, &tmp, job);
     let _ = fs::remove_file(&tmp);
@@ -347,7 +347,7 @@ fn link_new(home: &Home, dir: &Path, tmp: &Path, mut job: Job) -> Result<Job> {
             .max()
             .map_or(0, |id| id.0);
         job.id = JobId(highest.checked_add(1).context("no job number left")?);
-        fs::write(tmp, serde_json::to_string_pretty(&job)?)
+        kitchn_core::private::write(tmp, serde_json::to_string_pretty(&job)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         match fs::hard_link(tmp, record_path(home, job.id)) {
             Ok(()) => return Ok(job),
@@ -416,16 +416,18 @@ pub(crate) fn start_in(
     let name = job_name(name, program)?;
     let log = absolute(cwd, log);
     if let Some(parent) = log.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        kitchn_core::private::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let out = OpenOptions::new()
+    let out = kitchn_core::private::options()
         .create(true)
         .append(true)
         .open(&log)
         .with_context(|| format!("opening the log {}", log.display()))?;
     let err = out.try_clone()?;
     let jobs = dir(home);
-    fs::create_dir_all(&jobs).with_context(|| format!("creating {}", jobs.display()))?;
+    kitchn_core::private::create_dir_all(&jobs)
+        .with_context(|| format!("creating {}", jobs.display()))?;
     let exit = jobs.join(format!("{}.exit", uuid::Uuid::new_v4()));
     let child = Command::new("/bin/sh")
         .arg("-c")
@@ -883,7 +885,7 @@ fn sweep_in(
         return Ok(());
     }
     let lock_path = dir(home).join("sweep.lock");
-    let lock = OpenOptions::new()
+    let lock = kitchn_core::private::options()
         .create(true)
         .truncate(false)
         .write(true)

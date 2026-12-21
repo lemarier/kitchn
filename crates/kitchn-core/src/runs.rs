@@ -8,7 +8,7 @@
 //! line: kitchn does not see them end.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -397,7 +397,7 @@ pub fn record(home: &Home, entry: &RunEntry) -> Result<()> {
         source,
     })?;
     line.push('\n');
-    let mut f = OpenOptions::new()
+    let mut f = crate::private::options()
         .create(true)
         .append(true)
         .open(&p)

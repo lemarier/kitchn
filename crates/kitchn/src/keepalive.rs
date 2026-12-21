@@ -9,7 +9,7 @@
 //! "leave it closed" turns the sous-chef off.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -81,9 +81,10 @@ impl SousLock {
     /// Takes the lock in `dir`, trying for up to `patience`; `None` when
     /// another holder keeps it that long.
     pub fn take(dir: &Path, patience: Duration) -> Result<Option<Self>> {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        kitchn_core::private::create_dir_all(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
         let path = dir.join("keep.lock");
-        let mut file = OpenOptions::new()
+        let mut file = kitchn_core::private::options()
             .create(true)
             .truncate(false)
             .write(true)
@@ -367,7 +368,7 @@ fn house_watcher(home: &Home, rex: &RexCli) -> Result<bool> {
 /// the feed is a record, not a step.
 pub fn note(home: &Home, name: &str, kind: ActivityKind, text: &str) {
     let done = task_id(name).and_then(|id| {
-        fs::create_dir_all(home.task_dir(&id))?;
+        kitchn_core::private::create_dir_all(home.task_dir(&id))?;
         Ok(record_activity(
             home,
             &id,

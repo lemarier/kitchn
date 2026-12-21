@@ -281,15 +281,16 @@ impl<'a> Sous<'a> {
     fn keep_other(&self, meta: &SousMeta) -> Result<()> {
         let slug = crate::repo::slugify(&meta.root.display().to_string(), 80);
         let path = self.dir().join(format!("meta.{slug}.json"));
-        fs::write(&path, serde_json::to_string(meta)?)
+        kitchn_core::private::write(&path, serde_json::to_string(meta)?)
             .with_context(|| format!("keeping {}", path.display()))
     }
 
     pub(crate) fn save(&self, meta: &SousMeta) -> Result<()> {
         let dir = self.dir();
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        kitchn_core::private::create_dir_all(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
         let tmp = dir.join("meta.json.tmp");
-        fs::write(&tmp, serde_json::to_string(meta)?)
+        kitchn_core::private::write(&tmp, serde_json::to_string(meta)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         fs::rename(&tmp, dir.join("meta.json")).context("saving the sous-chef record")
     }
@@ -322,7 +323,7 @@ impl<'a> Sous<'a> {
     /// `force`, which allows this one start and keeps the history: the next
     /// start is still counted against the window.
     pub(crate) fn note_start(&self, now: u64, force: bool) -> Result<()> {
-        fs::create_dir_all(self.dir())
+        kitchn_core::private::create_dir_all(self.dir())
             .with_context(|| format!("creating {}", self.dir().display()))?;
         let path = self.dir().join("starts");
         let recent = self.recent_starts(now);
@@ -334,7 +335,7 @@ impl<'a> Sous<'a> {
         }
         let mut lines: Vec<String> = recent.iter().map(u64::to_string).collect();
         lines.push(now.to_string());
-        fs::write(&path, lines.join("\n") + "\n").context("recording the start")
+        kitchn_core::private::write(&path, lines.join("\n") + "\n").context("recording the start")
     }
 }
 
@@ -742,7 +743,7 @@ impl Start<'_> {
             );
         }
         if !sous.journal().is_file() {
-            fs::write(
+            kitchn_core::private::write(
                 sous.journal(),
                 format!("# Sous-chef journal: {}\n\n", self.slug),
             )
@@ -830,7 +831,7 @@ impl Start<'_> {
             return Ok(first.map_or_else(|| text.to_owned(), |f| format!("{text} {f}")));
         }
         let mut text = brief(self.home, self.sous, &self.root, &self.slug)?;
-        fs::write(self.sous.dir().join("brief.md"), &text)
+        kitchn_core::private::write(self.sous.dir().join("brief.md"), &text)
             .context("writing the sous-chef brief")?;
         if let Some(c) = &meta.codex {
             text = format!("{text}\n\n(kitchn tags this session: {})", c.tag);
@@ -951,7 +952,7 @@ fn note_started(home: &Home, name: &str, trigger: Trigger, ensured: Ensured) {
 
 /// Appends `line` to the journal, as an item of its own.
 fn note_in_journal(journal: &Path, line: &str) -> Result<()> {
-    let mut f = fs::OpenOptions::new()
+    let mut f = kitchn_core::private::options()
         .append(true)
         .create(true)
         .open(journal)
@@ -1206,7 +1207,7 @@ pub fn switch(dir: &Path, on: bool) -> Result<()> {
 /// start in progress finishes first, and its panes are the ones closed.
 fn turn_off(rex: &RexCli, sous: &Sous<'_>) -> Result<()> {
     let _lock = SousLock::for_trigger(&sous.dir(), Trigger::Owner)?;
-    fs::write(sous.dir().join("off"), "").context("turning it off")?;
+    kitchn_core::private::write(sous.dir().join("off"), "").context("turning it off")?;
     if let Some(m) = sous.meta() {
         for b in [m.block, m.board_block].into_iter().flatten() {
             rex.close_block(&b)?;

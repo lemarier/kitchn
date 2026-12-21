@@ -5,7 +5,7 @@
 //! result when done. The agent's raw output goes to `agent.log` next to the
 //! exit file.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -422,8 +422,11 @@ fn read_events(
     let raw = raw.to_path_buf();
     let steps_path = steps_path.to_path_buf();
     let reader = std::thread::spawn(move || {
-        let mut raw = File::create(&raw).ok();
-        let mut steps = OpenOptions::new().append(true).open(&steps_path).ok();
+        let mut raw = kitchn_core::private::create(&raw).ok();
+        let mut steps = kitchn_core::private::options()
+            .append(true)
+            .open(&steps_path)
+            .ok();
         let home = kitchn_core::Home::from_env().ok();
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(f) = raw.as_mut() {
@@ -452,8 +455,8 @@ fn read_events(
 
 fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started> {
     let log_path = run.log();
-    let log =
-        File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
+    let log = kitchn_core::private::create(&log_path)
+        .with_context(|| format!("creating {}", log_path.display()))?;
     let jsonl = run.jsonl();
     let mut child = match agent {
         Agent::Codex => Command::new(bin)
@@ -573,7 +576,8 @@ fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))
             "\r\x1b[K\x1b[33mCodex cannot run this (out of credits, rate limited or model unavailable); running it with Claude instead.\x1b[0m\n\n"
         );
         if let Some(dir) = run.exit_file.parent() {
-            fs::write(dir.join("agent.used"), "claude\n").context("writing agent.used")?;
+            kitchn_core::private::write(dir.join("agent.used"), "claude\n")
+                .context("writing agent.used")?;
         }
         let model = kitchn_core::Home::from_env()
             .ok()
@@ -590,7 +594,8 @@ fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))
     }
     if ran.0 == Agent::Claude {
         let result = final_result(&fs::read_to_string(&started.jsonl).unwrap_or_default());
-        fs::write(&run.out, result).with_context(|| format!("writing {}", run.out.display()))?;
+        kitchn_core::private::write(&run.out, result)
+            .with_context(|| format!("writing {}", run.out.display()))?;
     }
     Ok((code, ran))
 }
@@ -613,7 +618,7 @@ pub fn main(run: &Run) -> Result<()> {
         Err(e) => {
             // A run that never ran still ends, with its failure.
             note_ended(run, 1, (run.agent, model_in(&run.extra)));
-            let _ = fs::write(&run.exit_file, "1\n");
+            let _ = kitchn_core::private::write(&run.exit_file, "1\n");
             status("error", &format!("{}: failed to start", run.label));
             return Err(e);
         }
@@ -621,7 +626,8 @@ pub fn main(run: &Run) -> Result<()> {
     // Before the exit code: once it is written the task reads finished, and
     // its run is in the ledger by then.
     note_ended(run, code, ran);
-    fs::write(&run.exit_file, format!("{code}\n")).context("writing the exit code")?;
+    kitchn_core::private::write(&run.exit_file, format!("{code}\n"))
+        .context("writing the exit code")?;
     print!("\r\x1b[K");
     let result = fs::read_to_string(&run.out).unwrap_or_default();
     let t = began.elapsed().as_secs();

@@ -100,11 +100,13 @@ fn ensure_wrapper(home: &Home, login: &str) -> Result<PathBuf> {
     }
     let real = which("gh").context("gh is not on PATH")?;
     let dir = home.root().join("gh").join(login);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    kitchn_core::private::create_dir_all(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("gh");
     let text = wrapper_script(login, &real);
     if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-        fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        kitchn_core::private::write(&path, text)
+            .with_context(|| format!("writing {}", path.display()))?;
     }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
     Ok(dir)

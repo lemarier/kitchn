@@ -170,7 +170,7 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     if fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(link_refused(from));
     }
-    fs::create_dir_all(to).map_err(|source| Error::Write {
+    crate::private::create_dir_all(to).map_err(|source| Error::Write {
         path: to.to_path_buf(),
         source,
     })?;
@@ -195,7 +195,8 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
         if kind.is_dir() {
             copy_dir(&src, &dst)?;
         } else {
-            fs::copy(&src, &dst).map_err(|source| Error::Write { path: dst, source })?;
+            crate::private::copy(&src, &dst)
+                .map_err(|source| Error::Write { path: dst, source })?;
         }
     }
     Ok(())
@@ -235,7 +236,7 @@ pub fn stage(home: &Home, meta: &TaskMeta) -> Result<Staged> {
             .task_dir(&meta.id)
             .join(format!(".collect-{}-{nanos}", std::process::id())),
     };
-    fs::create_dir_all(&staged.dir).map_err(|source| Error::Write {
+    crate::private::create_dir_all(&staged.dir).map_err(|source| Error::Write {
         path: staged.dir.clone(),
         source,
     })?;
@@ -245,7 +246,8 @@ pub fn stage(home: &Home, meta: &TaskMeta) -> Result<Staged> {
                 let report = wt.join(COOK_REPORT);
                 if non_empty(&report) {
                     let dst = staged.dir.join("report.md");
-                    fs::copy(&report, &dst).map_err(|source| Error::Write { path: dst, source })?;
+                    crate::private::copy(&report, &dst)
+                        .map_err(|source| Error::Write { path: dst, source })?;
                 }
             }
             Role::Gardener => {
@@ -341,7 +343,7 @@ fn move_into(from: &Path, to: &Path) -> Result<()> {
             return Err(link_in_the_way(&dst));
         }
         if src.is_dir() {
-            fs::create_dir_all(&dst).map_err(|source| Error::Write {
+            crate::private::create_dir_all(&dst).map_err(|source| Error::Write {
                 path: dst.clone(),
                 source,
             })?;

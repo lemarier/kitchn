@@ -287,7 +287,7 @@ fn read_version(path: &Path) -> Option<Version> {
 /// Writes `version` to `path`, whole or not at all.
 fn write_version(path: &Path, version: Version) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, format!("{version}\n"))
+    kitchn_core::private::write(&tmp, format!("{version}\n"))
         .with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
@@ -390,7 +390,8 @@ impl Notes {
     /// When a record cannot be written.
     pub fn record_given(&self, sous: &Sous<'_>) -> Result<()> {
         let dir = sous.dir();
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        kitchn_core::private::create_dir_all(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
         if let (None, Some(v)) = (&self.news, self.settle) {
             write_version(&dir.join(ANNOUNCED), v)?;
         }
@@ -404,7 +405,7 @@ impl Notes {
         };
         let path = dir.join(GIVEN);
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_string(&given)?)
+        kitchn_core::private::write(&tmp, serde_json::to_string(&given)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
     }
@@ -464,7 +465,7 @@ pub fn settle_given(
     }
     if given.import {
         let asked = sous.dir().join(IMPORT_ASKED);
-        fs::write(&asked, format!("{}\n", crate::util::now_utc()))
+        kitchn_core::private::write(&asked, format!("{}\n", crate::util::now_utc()))
             .with_context(|| format!("writing {}", asked.display()))?;
     }
     remove_if_there(&path)?;
@@ -750,9 +751,10 @@ pub(crate) fn turn_after_the_notes(home: &Home, sous: &Sous<'_>) {
     };
     let id = crate::sous::task_id(sous.name()).unwrap_or_else(|e| unreachable!("{e}"));
     let dir = home.task_dir(&id);
-    fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+    kitchn_core::private::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
     let text = serde_json::to_string(&turn).unwrap_or_else(|e| unreachable!("{e}"));
-    fs::write(dir.join("turn.json"), text).unwrap_or_else(|e| unreachable!("{e}"));
+    kitchn_core::private::write(dir.join("turn.json"), text)
+        .unwrap_or_else(|e| unreachable!("{e}"));
 }
 
 #[cfg(test)]

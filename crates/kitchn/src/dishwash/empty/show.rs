@@ -255,7 +255,7 @@ pub(in crate::dishwash) fn remember(home: &Home, kind: Kind, rows: &[Row]) {
     let tmp = path.with_extension("json.tmp");
     let saved = serde_json::to_string_pretty(&all)
         .map_err(|e| e.to_string())
-        .and_then(|text| std::fs::write(&tmp, text).map_err(|e| e.to_string()))
+        .and_then(|text| kitchn_core::private::write(&tmp, text).map_err(|e| e.to_string()))
         .and_then(|()| std::fs::rename(&tmp, &path).map_err(|e| e.to_string()));
     if let Err(e) = saved {
         eprintln!("kitchn: could not keep the figures for status: {e}");

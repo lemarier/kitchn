@@ -125,7 +125,7 @@ fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskSta
     let settled = settle(prev.as_ref(), &seen, &crate::util::now_utc());
     if let Some(record) = &settled.record {
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string(record)?)
+        kitchn_core::private::write(&tmp, serde_json::to_string(record)?)
             .and_then(|()| fs::rename(&tmp, &path))
             .with_context(|| format!("writing {}", path.display()))?;
     }

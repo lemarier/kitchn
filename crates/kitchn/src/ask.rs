@@ -8,7 +8,7 @@ use kitchn_core::{Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
 use crate::util::now_utc;
 
 /// The owner's name, from the settings.
-fn owner(home: &Home) -> String {
+pub fn owner(home: &Home) -> String {
     kitchn_core::Config::load(home).map_or_else(|_| "the owner".into(), |c| c.owner)
 }
 
@@ -121,19 +121,10 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
         return Ok(());
     }
     let mut meta = home.load(&TaskId::new(&raw)?)?;
-    let q = ask(&home, &mut meta, asking, &now_utc())?;
-    crate::activity::note(
-        &home,
-        &meta,
-        kitchn_core::ActivityKind::Question,
-        &format!("asked Q{}: {}", q.n, q.text),
-    );
-    tell_sous(
-        &meta,
-        &format!(
-            "kitchn question from {} ({}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {} \"<answer>\"",
-            label(&meta),
-            meta.id,
+    let (who, id) = (label(&meta), meta.id.clone());
+    let q = ask_worker(&home, &mut meta, asking, |q| {
+        format!(
+            "kitchn question from {who} ({id}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {id} \"<answer>\"",
             q.n,
             q.text,
             if options.is_empty() {
@@ -142,12 +133,39 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
                 format!(" | options: {}", options_line(&options, recommend))
             },
             owner(&home),
-            meta.id
-        ),
-    )?;
+        )
+    })?;
     let to = format!("the sous-chef as Q{}", q.n);
     print!("{}", asked(&crate::human::Look::stdout(), &to));
     Ok(())
+}
+
+/// Records a worker's question, notes it in its feed and tells its
+/// sous-chef `line(question)`. Returns the question.
+///
+/// # Errors
+/// When the question cannot be recorded or the sous-chef cannot be told.
+pub fn ask_worker(
+    home: &Home,
+    meta: &mut TaskMeta,
+    asking: kitchn_core::Asking<'_>,
+    line: impl FnOnce(&kitchn_core::Question) -> String,
+) -> Result<kitchn_core::Question> {
+    let q = ask(home, meta, asking, &now_utc())?;
+    crate::activity::note(
+        home,
+        meta,
+        kitchn_core::ActivityKind::Question,
+        &format!("asked Q{}: {}", q.n, q.text),
+    );
+    tell_sous(meta, &line(&q))?;
+    Ok(q)
+}
+
+/// What `kitchn ask` and an approval request print.
+#[must_use]
+pub fn asked_line(to: &str) -> String {
+    asked(&crate::human::Look::stdout(), to)
 }
 
 /// What `kitchn ask` prints: who was asked, then on a line of its own what
@@ -299,6 +317,32 @@ fn owner_answers(home: &Home, sous: &str, caller: Option<&str>, by: AnswerBy) ->
     Ok(())
 }
 
+/// Refuses an answer to a worker's open approval request (see
+/// [`crate::approval`]) from anyone but the owner, or the worker's own
+/// sous-chef relaying the owner's words: `only` is the question answered
+/// (none: every open one).
+fn approval_answered_by_owner(
+    home: &Home,
+    meta: &TaskMeta,
+    only: Option<u32>,
+    caller: Option<&str>,
+    by: AnswerBy,
+) -> Result<()> {
+    let Some(n) = crate::approval::open_question(home, &meta.id) else {
+        return Ok(());
+    };
+    if only.is_some_and(|o| o != n) {
+        return Ok(());
+    }
+    let project = crate::workspace::project_of(home, &meta.root);
+    owner_answers(home, &project, caller, by).with_context(|| {
+        format!(
+            "only the owner answers Q{n}, the approval of {}'s outward steps",
+            meta.id
+        )
+    })
+}
+
 /// `kitchn answer`: records the answer, then types it into the asker's tab.
 /// `--by owner` (the board) also tells the sous-chef, so its journal keeps up.
 pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
@@ -389,6 +433,7 @@ fn answer_in(
         return Ok(());
     }
     let mut meta = home.load(&task)?;
+    approval_answered_by_owner(home, &meta, only, caller, by)?;
     let block = meta.block.clone().context("the task has no tab")?;
     if !rex.pane_exists(&block)? {
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
@@ -642,6 +687,98 @@ mod tests {
         let none = relay(None).map_err(|e| e.to_string());
         assert_eq!(none, Err("eu-sous has no open question".to_owned()));
         assert!(typed(tmp.path()).is_empty());
+    }
+
+    /// A house with the `eu` sous-chef and a gardener of `eu` whose
+    /// approval request is Q2 (Q1 an ordinary question), and a fake `rex`.
+    fn gardener_asking(dir: &std::path::Path) -> (Home, RexCli, TaskMeta) {
+        let home = Home::new(dir.join("home"));
+        crate::sous::Sous::new(&home, "eu")
+            .save(&crate::sous::SousMeta {
+                name: "eu".into(),
+                root: "/r/eu".into(),
+                ..crate::sous::SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "eu-plan-x", "role": "gardener", "repo": "acme/eu", "root": "/r/eu",
+            "agent": "claude", "block": "block:2"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::ask(
+            &home,
+            &mut meta,
+            kitchn_core::Asking::text("Which base?"),
+            "t1",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let n = crate::approval::testing::asked(
+            &home,
+            &mut meta,
+            &["create issue \"Export\"".into()],
+            serde_json::json!({"issues": ["Export"]}),
+        );
+        assert_eq!(n, 2);
+        (home, crate::test_rex::script(dir, "  *) exit 0 ;;"), meta)
+    }
+
+    #[test]
+    fn only_the_owner_answers_a_workers_approval_request() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, meta) = gardener_asking(tmp.path());
+        let id = meta.id.as_str();
+        let send = |only, by, caller| answer_in(&home, &rex, id, only, "do all of it", by, caller);
+        let refused = |r: Result<()>| {
+            r.err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+                .contains("only the owner answers Q2")
+        };
+        // The sous-chef within its authority, the worker itself as owner,
+        // another project's sous-chef relaying: refused, with or without --q.
+        assert!(refused(send(Some(2), AnswerBy::SousChef, Some("eu-sous"))));
+        assert!(refused(send(None, AnswerBy::SousChef, Some("eu-sous"))));
+        assert!(refused(send(Some(2), AnswerBy::Owner, Some(id))));
+        assert!(refused(send(
+            Some(2),
+            AnswerBy::OwnerInChat,
+            Some("fr-sous")
+        )));
+        assert!(typed(tmp.path()).is_empty(), "nothing typed");
+        // Its other question is the sous-chef's to answer.
+        assert!(send(Some(1), AnswerBy::SousChef, Some("eu-sous")).is_ok());
+        // The owner, from the board.
+        assert!(send(Some(2), AnswerBy::Owner, Some("eu-board")).is_ok());
+        let q2 = kitchn_core::questions(&home, &meta.id)
+            .into_iter()
+            .find(|q| q.n == 2)
+            .unwrap_or_else(|| unreachable!("asked"));
+        assert_eq!(q2.answered_by.as_deref(), Some("owner"));
+        assert_eq!(typed(tmp.path()).len(), 2);
+    }
+
+    #[test]
+    fn the_sous_chef_relays_the_owners_answer_to_an_approval_request() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, meta) = gardener_asking(tmp.path());
+        let by = AnswerBy::OwnerInChat;
+        let relayed = answer_in(
+            &home,
+            &rex,
+            "eu-plan-x",
+            Some(2),
+            "none of it",
+            by,
+            Some("eu-sous"),
+        );
+        assert!(relayed.is_ok(), "{relayed:?}");
+        let q2 = kitchn_core::questions(&home, &meta.id)
+            .into_iter()
+            .find(|q| q.n == 2)
+            .unwrap_or_else(|| unreachable!("asked"));
+        assert_eq!(q2.answer.as_deref(), Some("none of it"));
+        assert_eq!(q2.answered_by.as_deref(), Some("owner"));
     }
 
     #[test]

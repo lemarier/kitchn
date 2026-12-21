@@ -382,12 +382,13 @@ fn not_its_checkout(meta: &TaskMeta, now: &Checkout) -> Option<Keep> {
 
 /// Where a role that works in a detached checkout records its commit:
 /// research and plans their `base`, a review its `head`. `None` for a cook
-/// (on its branch) and an inspector (in its subject's checkout).
+/// (on its branch), an inspector (in its subject's checkout) and an issue
+/// drafter (no checkout of its own).
 fn detached_commit_key(role: Role) -> Option<&'static str> {
     match role {
         Role::Commis | Role::Gardener => Some("base"),
         Role::Expediter => Some("head"),
-        Role::Cook | Role::Inspector => None,
+        Role::Cook | Role::Inspector | Role::Drafter => None,
     }
 }
 

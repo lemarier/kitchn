@@ -539,7 +539,7 @@ kitchn_action{
     if not title or title:match("^%s*$") then return end
     local how = pick{ title = title, items = with_back({
       { id = "create", title = "Create as is", subtitle = "title only; add the body on GitHub", icon = "plus" },
-      { id = "draft", title = "Draft with Claude", subtitle = "a tab drafts the body with you and creates it when you approve", icon = "person" },
+      { id = "draft", title = "Draft with Claude", subtitle = "a tab drafts the body, asks you on the board, creates it once you approve", icon = "person" },
     }) }
     if not how or how == BACK then return end
     if how == "draft" then

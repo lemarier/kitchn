@@ -134,13 +134,13 @@ fn a_question_from_an_earlier_turn_does_not_count() {
 }
 
 #[test]
-fn the_guard_off_a_gardener_or_an_unknown_task_never_sends_back() {
+fn the_guard_off_an_inspector_or_an_unknown_task_never_sends_back() {
     let (home, id) = home_with("cook");
     fs::write(home.path().join("config.json"), r#"{"askGuard":false}"#)
         .unwrap_or_else(|e| unreachable!("{e}"));
     assert_eq!(stop(home.path(), &id, &input(QUESTION, false)), "");
 
-    let (home, id) = home_with("gardener");
+    let (home, id) = home_with("inspector");
     assert_eq!(stop(home.path(), &id, &input(QUESTION, false)), "");
     assert!(turn_saved(home.path(), &id));
 
@@ -184,11 +184,18 @@ fn a_question_past_the_saved_length_is_still_seen() {
 }
 
 #[test]
-fn a_cook_is_judged_by_its_recorded_role_not_its_id() {
-    // A cook whose id is the issue drafter's is still a cook.
-    let (home, id) = home_with_task("cook", "issue-draft");
-    assert!(stop(home.path(), &id, &input(QUESTION, false)).contains("\"decision\":\"block\""));
-    // The drafter itself has no task record: not covered, never sent back.
+fn a_gardener_or_an_issue_drafter_asking_in_its_terminal_is_sent_back() {
+    // Their approvals go through kitchn ask, like a cook's questions.
+    for role in ["gardener", "drafter"] {
+        let (home, id) = home_with(role);
+        let said = stop(home.path(), &id, &input(QUESTION, false));
+        assert!(said.contains("\"decision\":\"block\""), "{role}: {said}");
+        assert!(said.contains("kitchn ask"), "{role}: {said}");
+    }
+}
+
+#[test]
+fn a_tab_with_no_task_record_is_never_sent_back() {
     let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
     assert_eq!(
         stop(empty.path(), "issue-draft", &input(QUESTION, false)),

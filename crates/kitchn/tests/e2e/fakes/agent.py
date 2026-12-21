@@ -9,8 +9,10 @@ what each agent was told.
 
 Steps of a rule's `do` list, in order:
   {"commit": "<file>"}            write the file and commit it
+  {"write": "<file>", "text": "..."}  write the file (folders made), no commit
   {"report": "done"}              write .kr-report.md naming the head
-  {"kitchn": ["ping", "..."]}     run kitchn (KR_TASK comes from the tab)
+  {"kitchn": ["ping", "..."]}     run kitchn (KR_TASK comes from the tab;
+                                  "{task}" in a word stands for it)
   {"kitchn": [...], "hooked": true}  the same as a tool call, between
                                   `kitchn hook pre` and `kitchn hook post`
   {"stop": "<message>"}           end a turn with this last message: run
@@ -61,7 +63,8 @@ def hook(phase, payload):
 
 def run_kitchn(args, hooked):
     """Runs kitchn; `hooked`, as a tool call the agent's hooks log."""
-    argv = [os.environ["E2E_KITCHN"], *args]
+    task = os.environ.get("KR_TASK", "")
+    argv = [os.environ["E2E_KITCHN"], *(a.replace("{task}", task) for a in args)]
     call = {"tool_use_id": f"toolu_{os.getpid()}_{time.monotonic_ns()}",
             "tool_input": {"command": shlex.join(argv)}}
     if hooked:
@@ -109,6 +112,11 @@ def step(action, cwd, result):
             f.write(f"{NAME} was here\n")
         git("-C", cwd, "add", action["commit"])
         git("-C", cwd, "commit", "-q", "-m", f"feat: add {action['commit']}")
+    elif "write" in action:
+        path = os.path.join(cwd, action["write"])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(action["text"])
     elif "report" in action:
         head = git("-C", cwd, "rev-parse", "HEAD")
         with open(os.path.join(cwd, ".kr-report.md"), "w") as f:

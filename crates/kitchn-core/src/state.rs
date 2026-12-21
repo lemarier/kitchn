@@ -250,7 +250,7 @@ pub fn stage(home: &Home, meta: &TaskMeta) -> Result<Staged> {
                     copy_dir(&plan, &staged.dir.join("plan"))?;
                 }
             }
-            Role::Expediter | Role::Commis | Role::Inspector => {}
+            Role::Expediter | Role::Commis | Role::Inspector | Role::Drafter => {}
         }
     }
     Ok(staged)
@@ -371,7 +371,7 @@ fn in_place(meta: &TaskMeta, file: &str, collected: PathBuf) -> PathBuf {
             .filter(|d| d.is_dir())
             .map(|d| d.join(file))
             .filter(|p| p.exists()),
-        Role::Expediter | Role::Commis | Role::Inspector => None,
+        Role::Expediter | Role::Commis | Role::Inspector | Role::Drafter => None,
     }
     .unwrap_or(collected)
 }
@@ -489,7 +489,7 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
     let out = match meta.role {
         Role::Cook => in_place(meta, COOK_REPORT, collected),
         Role::Gardener => in_place(meta, "plan.md", collected),
-        Role::Expediter | Role::Commis | Role::Inspector => collected,
+        Role::Expediter | Role::Commis | Role::Inspector | Role::Drafter => collected,
     };
     // No pane yet: starting while its launch may still open one; failed once
     // the launch gave up (marked, or the record released).

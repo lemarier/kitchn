@@ -3,6 +3,7 @@
 
 mod harness;
 
+mod approvals;
 mod ask_guard;
 mod closed_stdout;
 mod context;

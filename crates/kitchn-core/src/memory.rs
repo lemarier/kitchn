@@ -86,7 +86,8 @@ impl MemoryFile {
         }
     }
 
-    /// The file a worker of `role` reads beside `all.md`.
+    /// The file a worker of `role` reads beside `all.md` (`all.md` itself
+    /// for a role with no file of its own).
     #[must_use]
     pub const fn of_role(role: crate::task::Role) -> Self {
         use crate::task::Role;
@@ -96,6 +97,8 @@ impl MemoryFile {
             Role::Expediter => Self::Expediter,
             Role::Commis => Self::Commis,
             Role::Gardener => Self::Gardener,
+            // An issue drafter reads only the facts for every role.
+            Role::Drafter => Self::All,
         }
     }
 }

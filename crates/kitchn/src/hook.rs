@@ -157,8 +157,9 @@ pub const WORKER_ASK_RULE: &str = "Ask the sous-chef with kitchn ask instead of 
 
 impl Asker {
     /// The ask guard's line for this tab; `None` when the guard does not
-    /// cover it. Not covered, each for its reason:
-    /// - the gardener gets the owner's approval in its own terminal by design;
+    /// cover it. The cook, the gardener and the issue drafter are: they ask
+    /// with `kitchn ask`, and their outward steps wait on its answer. Not
+    /// covered:
     /// - the expediter, commis and inspector run one-shot (`kitchn headless`)
     ///   without kitchn's hooks, and nobody can answer them during the run:
     ///   their briefs say to put open decisions in their output instead.
@@ -166,15 +167,13 @@ impl Asker {
     pub const fn ask_rule(self) -> Option<&'static str> {
         match self {
             Self::SousChef => Some(SOUS_ASK_RULE),
-            Self::Worker(Role::Cook) => Some(WORKER_ASK_RULE),
-            Self::Worker(Role::Gardener | Role::Expediter | Role::Commis | Role::Inspector) => None,
+            Self::Worker(Role::Cook | Role::Gardener | Role::Drafter) => Some(WORKER_ASK_RULE),
+            Self::Worker(Role::Expediter | Role::Commis | Role::Inspector) => None,
         }
     }
 
     /// The tab running as task `task`, from its record: a worker's task
-    /// record, else a sous-chef's. A tab with neither, such as the issue
-    /// drafter (`kitchn issue draft`, which talks to the owner by design),
-    /// is not covered.
+    /// record, else a sous-chef's. A tab with neither is not covered.
     fn of(home: &Home, task: &TaskId) -> Option<Self> {
         if let Ok(meta) = home.load(task) {
             return Some(Self::Worker(meta.role));
@@ -656,7 +655,9 @@ mod tests {
     fn a_question_without_kitchn_ask_is_sent_back_with_its_roles_line() {
         let guard = |asker| ask_guard(&asking(), false, false, asker, true);
         assert_eq!(guard(Asker::SousChef), Some(SOUS_ASK_RULE));
-        assert_eq!(guard(Asker::Worker(Role::Cook)), Some(WORKER_ASK_RULE));
+        for role in [Role::Cook, Role::Gardener, Role::Drafter] {
+            assert_eq!(guard(Asker::Worker(role)), Some(WORKER_ASK_RULE), "{role}");
+        }
         assert_eq!(
             ask_guard(&asking(), false, false, Asker::Worker(Role::Cook), true),
             Some(WORKER_ASK_RULE)
@@ -668,7 +669,6 @@ mod tests {
     #[test]
     fn tabs_the_guard_does_not_cover_are_never_sent_back() {
         for asker in [
-            Asker::Worker(Role::Gardener),
             Asker::Worker(Role::Expediter),
             Asker::Worker(Role::Commis),
             Asker::Worker(Role::Inspector),

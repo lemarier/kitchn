@@ -191,6 +191,7 @@ fn what(m: &TaskMeta) -> String {
         Role::Inspector => "inspection".into(),
         Role::Gardener => "plan".into(),
         Role::Commis => "research".into(),
+        Role::Drafter => "issue draft".into(),
     }
 }
 
@@ -207,6 +208,7 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
         Role::Expediter => field(&out, "Verdict:"),
         Role::Gardener => m.extra_str("goal"),
         Role::Commis => m.extra_str("question"),
+        Role::Drafter => m.extra_str("title"),
     };
     let base = d.unwrap_or_default();
     match (&m.branch, m.role) {

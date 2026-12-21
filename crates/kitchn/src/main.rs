@@ -2,6 +2,7 @@
 
 mod account;
 mod activity;
+mod approval;
 mod ask;
 mod azure;
 mod board;
@@ -596,7 +597,8 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum IssueAction {
     /// Create one issue (Azure DevOps: a work item) and print
-    /// "<number>\t<url>". Run it only once the owner approved it.
+    /// "<number>\t<url>". From an issue drafter's tab, only once the owner
+    /// answered "do all of it" to its --ask for this very issue.
     New {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -615,9 +617,16 @@ enum IssueAction {
         /// origin no longer resolves to it.
         #[arg(long)]
         repo: Option<String>,
+        /// Ask the owner, on the board's Questions tab, to approve it instead
+        /// of creating it (an issue drafter, from its tab).
+        #[arg(long)]
+        ask: bool,
+        /// Start a cook on it once it is created.
+        #[arg(long)]
+        cook: bool,
     },
-    /// Open a Claude tab that drafts the issue with you and creates it once
-    /// you approve it.
+    /// Open a Claude tab that drafts the issue with you, asks for your
+    /// approval on the board, and creates it once you approve it.
     Draft {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -642,11 +651,17 @@ enum PlanAction {
         /// pane of the plan's tab.
         #[arg(long, group = "mode")]
         extract: bool,
+        /// Ask the owner, on the board's Questions tab, to approve creating
+        /// them (the plan's gardener, from its tab).
+        #[arg(long, group = "mode")]
+        ask: bool,
         /// Create the issues in dependency order, then a tracking issue.
+        /// From a worker's tab, only once the owner answered "do all of it"
+        /// to the --ask for these very issues.
         #[arg(long, group = "mode")]
         create: bool,
-        /// With --create: only these keys, comma separated.
-        #[arg(long, requires = "create")]
+        /// With --ask or --create: only these keys, comma separated.
+        #[arg(long)]
         only: Option<String>,
         /// With --extract: run in this terminal (the pane runs this).
         #[arg(long, requires = "extract", hide = true)]
@@ -944,12 +959,16 @@ fn run_issue(action: IssueAction) -> Result<()> {
             body_file,
             labels,
             repo,
+            ask,
+            cook,
         } => issue::run_new(&issue::NewArgs {
             dir: &dir,
             title: &title,
             body: issue::BodySource::from_cli(body_file),
             labels: &labels,
             repo: repo.as_deref(),
+            ask,
+            cook,
         }),
         IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
     }
@@ -1017,16 +1036,21 @@ fn run_plan(cmd: Command) -> Result<()> {
         id,
         list: _,
         extract,
+        ask,
         create,
         only,
         here,
     }) = action
     {
-        let mode = match (extract, create) {
-            (true, _) => plan_issues::Mode::Extract { here },
-            (false, true) => plan_issues::Mode::Create,
-            (false, false) => plan_issues::Mode::List,
+        let mode = match (extract, ask, create) {
+            (true, _, _) => plan_issues::Mode::Extract { here },
+            (false, true, _) => plan_issues::Mode::Ask,
+            (false, false, true) => plan_issues::Mode::Create,
+            (false, false, false) => plan_issues::Mode::List,
         };
+        if only.is_some() && !matches!(mode, plan_issues::Mode::Ask | plan_issues::Mode::Create) {
+            anyhow::bail!("--only goes with --ask or --create");
+        }
         return plan_issues::run(&id, mode, only.as_deref());
     }
     plan::run(plan::PlanArgs {
@@ -1053,6 +1077,7 @@ fn run_cook(cmd: Command) -> Result<()> {
     else {
         anyhow::bail!("not a cook command");
     };
+    cook::refuse_drafter()?;
     let (dir, order) = cook::Order::in_dir(&dir, repo.as_deref(), what, from.as_deref())?;
     cook::run_cook(&cook::CookArgs {
         dir: &dir,

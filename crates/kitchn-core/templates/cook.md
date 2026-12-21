@@ -48,6 +48,13 @@ run, say so in your report. Write exactly what you ran in the report's Checks
 line. A run past {{ process_alert_minutes }} minutes is reported to the
 sous-chef, who may stop it.
 
+Start any command that keeps running in the background (a server, a script
+that runs for hours, a keep-alive loop) with
+`{{ kitchn }} job start --name <short name> --log <file> -- <command>`, never
+with `nohup` or `&`: the board then shows it, and your tab stays open while it
+runs. `{{ kitchn }} job list` shows it; `{{ kitchn }} job stop <n> --confirm`
+stops it.
+
 ## Progress
 
 At each milestone (plan made, a part working, tests green, committed, blocked)

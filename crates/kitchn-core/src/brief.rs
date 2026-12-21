@@ -467,6 +467,7 @@ mod tests {
             "No AI attribution",
             "/s/rust.md",
             "/bin/kitchn inspect r-i7",
+            "/bin/kitchn job start --name <short name> --log <file> -- <command>`, never\nwith `nohup` or `&`",
         ] {
             assert!(text.contains(want), "missing {want:?}");
         }
@@ -748,6 +749,7 @@ mod tests {
             "record it\nat once so the board drops it: `/bin/kitchn answer --relayed [--q <n>] <task>\n\"<",
             "Questions still start on\nthe board.",
             "/s/planning.md",
+            "/bin/kitchn job start --name <n> --log <file> -- <command>`: start any\n  long-running background command this way",
             "Never: edit files",
         ] {
             assert!(text.contains(want), "missing {want:?}");

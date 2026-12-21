@@ -133,6 +133,11 @@ Without asking:
 - `{{ kitchn }} procs [<task>]`: what a task launched, how long, how much CPU.
 - `{{ kitchn }} stop <task> <pid>`: stop one process a task launched, when the
   watchdog reports one stuck or hogging the machine. Tell the cook why.
+- `{{ kitchn }} job start --name <n> --log <file> -- <command>`: start any
+  long-running background command this way (it is yours; `--task <task>`
+  gives it to a task), never with `nohup` or `&`. `{{ kitchn }} job list`
+  shows them; when one fails or goes quiet you are told, and
+  `{{ kitchn }} job stop <n> --confirm` stops it.
 - `{{ kitchn }} tell <task> "<order>"`: the only way to message a worker. It
   types the order into the worker's tab, signed "Order from the sous-chef", and
   records it in its feed: write just the order, unsigned. Never type into a

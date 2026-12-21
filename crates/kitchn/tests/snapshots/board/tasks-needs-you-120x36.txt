@@ -3,7 +3,7 @@
  NEEDS YOU                                    3 │ Q3  sous-chef · acme                           to you · asked 24m ago
  ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
   ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
-  ↑ #35   paginate the audit log endpoint   25m │ commits) and open its pull request?
+  ↑ #35   Paginate the audit log endpoin…   25m │ commits) and open its pull request?
                                                 │
  SETTLED  f shows                             2 │ ── what a yes sends
                                                 │ cook #35 · dana/paginate-the-audit-log-endpoint

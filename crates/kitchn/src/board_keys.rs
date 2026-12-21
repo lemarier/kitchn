@@ -93,6 +93,8 @@ fn press(glyph: &str) -> Option<KeyEvent> {
         "⏎" => plain(KeyCode::Enter),
         "esc" | "any key" => plain(KeyCode::Esc),
         "⇥" => plain(KeyCode::Tab),
+        "pgdn" => plain(KeyCode::PageDown),
+        "pgup" => plain(KeyCode::PageUp),
         g => {
             let mut chars = g.chars();
             match (chars.next(), chars.next(), chars.next()) {
@@ -143,6 +145,13 @@ pub enum Mode {
         pr: bool,
         /// It is a settled review the owner may post.
         post: bool,
+        /// It has a brief to read.
+        brief: bool,
+    },
+    /// A task's brief, opened with `b`.
+    Brief {
+        /// It is longer than its page.
+        scrolls: bool,
     },
     /// The Issues list.
     Issues {
@@ -225,6 +234,8 @@ pub enum Focus {
         terminal: bool,
         /// It has a pull request to ask the code host about.
         pr: bool,
+        /// It has a brief to read.
+        brief: bool,
     },
 }
 
@@ -274,6 +285,7 @@ impl Mode {
         match self {
             Self::Tasks { .. }
             | Self::Detail { .. }
+            | Self::Brief { .. }
             | Self::Issues { .. }
             | Self::Jobs
             | Self::System
@@ -300,7 +312,7 @@ impl Mode {
     /// takes keys, and it is not already open.
     #[must_use]
     pub const fn opens_system(self) -> bool {
-        !matches!(self, Self::System) && self.views_by_letter()
+        !matches!(self, Self::System | Self::Brief { .. }) && self.views_by_letter()
     }
 }
 
@@ -327,21 +339,14 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(views),
             Some(key("q", "quit", 3)),
         ],
+        Mode::Brief { scrolls } => brief_keys(scrolls, views),
         Mode::System => vec![
             Some(key("esc", "back", 0)),
             Some(key("r", "refresh", 2)),
             Some(views),
             Some(key("q", "quit", 3)),
         ],
-        Mode::Detail { terminal, pr, post } => vec![
-            only(terminal, key("o", "its terminal", 1)),
-            only(pr, key("g", "refresh PR", 2)),
-            only(post, key("p", "post review", 1)),
-            Some(key("r", "refresh", 3)),
-            Some(key("esc", "back", 0)),
-            Some(views),
-            Some(key("q", "quit", 3)),
-        ],
+        Mode::Detail { .. } => detail_keys(mode, views),
         Mode::Issues { .. } => issue_keys(mode, views),
         Mode::Questions { .. } => question_keys(mode, views),
         Mode::Jobs => jobs_keys(views),
@@ -464,6 +469,42 @@ fn only(on: bool, k: Key) -> Option<Key> {
     on.then_some(k)
 }
 
+/// An opened task's keys.
+fn detail_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
+    let Mode::Detail {
+        terminal,
+        pr,
+        post,
+        brief,
+    } = mode
+    else {
+        return Vec::new();
+    };
+    vec![
+        only(brief, key("b", "brief", 1)),
+        only(terminal, key("o", "its terminal", 1)),
+        only(pr, key("g", "refresh PR", 2)),
+        only(post, key("p", "post review", 1)),
+        Some(key("r", "refresh", 3)),
+        Some(key("esc", "back", 0)),
+        Some(views),
+        Some(key("q", "quit", 3)),
+    ]
+}
+
+/// An open brief's keys: back, and the scroll when it is longer than its
+/// page.
+fn brief_keys(scrolls: bool, views: Key) -> Vec<Option<Key>> {
+    vec![
+        Some(key("esc", "back", 0)),
+        only(scrolls, key("↑↓", "scroll", 1)),
+        only(scrolls, key("pgdn", "page", 1)),
+        only(scrolls, key("pgup", "page up", 2)),
+        Some(views),
+        Some(key("q", "quit", 3)),
+    ]
+}
+
 /// The focused item's own keys, first on the bar.
 fn focus_keys(focus: Option<Focus>) -> Vec<Option<Key>> {
     match focus {
@@ -478,8 +519,13 @@ fn focus_keys(focus: Option<Focus>) -> Vec<Option<Key>> {
             only(scrolls, key("⇧↓↑", "scroll", 1)),
             only(terminal, key("o", "its terminal", 3)),
         ],
-        Some(Focus::Task { terminal, pr }) => vec![
+        Some(Focus::Task {
+            terminal,
+            pr,
+            brief,
+        }) => vec![
             Some(key("⏎", "open", 0)),
+            only(brief, key("b", "brief", 1)),
             only(terminal, key("o", "its terminal", 1)),
             only(pr, key("g", "refresh PR", 2)),
         ],
@@ -558,6 +604,7 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
         | Mode::ConfirmAnswer
         | Mode::Tasks { .. }
         | Mode::Detail { .. }
+        | Mode::Brief { .. }
         | Mode::Issues { .. }
         | Mode::Jobs
         | Mode::Memory { .. }
@@ -751,6 +798,7 @@ mod tests {
             focus: Some(Focus::Task {
                 terminal: true,
                 pr: false,
+                brief: false,
             }),
         }
     }
@@ -795,6 +843,7 @@ mod tests {
             focus: Some(Focus::Task {
                 terminal: false,
                 pr: true,
+                brief: false,
             }),
         };
         assert_eq!(
@@ -864,14 +913,16 @@ mod tests {
                 terminal: true,
                 pr: true,
                 post: false,
+                brief: true,
             }),
-            "o its terminal   g refresh PR   r refresh   esc back   [ ] views   u system   q quit"
+            "b brief   o its terminal   g refresh PR   r refresh   esc back   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(Mode::Detail {
                 terminal: false,
                 pr: true,
                 post: true,
+                brief: false,
             }),
             "g refresh PR   p post review   r refresh   esc back   [ ] views   u system   q quit"
         );
@@ -880,9 +931,29 @@ mod tests {
                 terminal: false,
                 pr: false,
                 post: false,
+                brief: false,
             }),
             "r refresh   esc back   [ ] views   u system   q quit"
         );
+    }
+
+    #[test]
+    fn a_brief_offers_paging_only_when_it_scrolls() {
+        assert_eq!(
+            line(Mode::Brief { scrolls: true }),
+            "esc back   ↑↓ scroll   pgdn page   pgup page up   [ ] views   q quit"
+        );
+        assert_eq!(
+            line(Mode::Brief { scrolls: false }),
+            "esc back   [ ] views   q quit"
+        );
+        // Its own keys take `u`: no System from here.
+        assert!(!Mode::Brief { scrolls: true }.opens_system());
+        let k = keys(Mode::Brief { scrolls: true });
+        let pgdn = k.iter().find(|k| k.glyph() == "pgdn").and_then(Key::tap);
+        assert_eq!(pgdn.map(|e| e.code), Some(KeyCode::PageDown));
+        let pgup = k.iter().find(|k| k.glyph() == "pgup").and_then(Key::tap);
+        assert_eq!(pgup.map(|e| e.code), Some(KeyCode::PageUp));
     }
 
     #[test]
@@ -1115,7 +1186,9 @@ mod tests {
                 terminal: true,
                 pr: true,
                 post: true,
+                brief: true,
             },
+            Mode::Brief { scrolls: true },
             issues(4, Some(true), false),
             questions(false, 3, true, true),
             Mode::ConfirmAnswer,

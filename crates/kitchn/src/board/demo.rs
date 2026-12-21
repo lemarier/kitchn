@@ -169,7 +169,11 @@ impl Spec {
             stage,
             stage_color,
             step,
-            title: self.branch.map(super::branch_title).unwrap_or_default(),
+            title: titled(self.id)
+                .map(str::to_owned)
+                .or_else(|| self.branch.map(super::branch_title))
+                .unwrap_or_default(),
+            brief: titled(self.id).map(|t| crate::briefs::Summary::Title(t.to_owned())),
             ping: self
                 .ping
                 .map(|(m, t, n)| (ago(m), t.to_owned(), n.map(str::to_owned))),
@@ -184,6 +188,59 @@ impl Spec {
             read: super::StateRead::Read,
         })
     }
+}
+
+/// The demo tasks with a saved brief, and each brief's title as written;
+/// the others show their branch's words.
+const BRIEFS: [(&str, &str); 4] = [
+    (
+        "acme-i41",
+        "Add a rate limiter to the API gateway (100 req/min per key)",
+    ),
+    (
+        "acme-i37",
+        "Fix the flaky login-redirect test: it races the session cookie",
+    ),
+    (
+        "acme-rename-the-export-settings-page",
+        "Rename the export settings page to \"Exports\"; keep the old URL working",
+    ),
+    ("acme-i35", "Paginate the audit log endpoint, cursor-based"),
+];
+
+/// The title of demo task `id`'s brief, if it has one.
+fn titled(id: &str) -> Option<&'static str> {
+    BRIEFS.iter().find(|(i, _)| *i == id).map(|(_, t)| *t)
+}
+
+/// Demo task `id`'s briefs as `kitchn brief` prints them: headings, lists,
+/// a long link and a code block, under its path.
+pub(super) fn brief(id: &str) -> Option<String> {
+    let title = titled(id)?;
+    let task = match id.rsplit_once("-i").map(|(_, n)| n) {
+        Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("## Issue\n\n{title}\nhttps://github.com/acme-co/acme/issues/{n}\n")
+        }
+        Some(_) | None => format!("## Task (written by Dana; no issue)\n\n{title}\n"),
+    };
+    Some(format!(
+        "── ~/.kitchn-rex/tasks/{id}/brief.md ──\n\n\
+         # Cook brief: acme-co/acme\n\n\
+         - Worktree: ~/.kitchn-rex/worktrees/acme/{id}\n\
+         - Branch: dana/{id} (from origin/main at 4f2a9c1)\n\n\
+         ## Your role\n\n\
+         Implement one owned task within its paths and authority. Read the \
+         repository's instructions before editing.\n\n\
+         ## Tests\n\n\
+         Run format, lint and the tests your change can affect:\n\n\
+         ```\n\
+         cargo test -p gateway --test limiter -- --nocapture\n\
+         ```\n\n\
+         1. Write the failing test first.\n\
+         2. Make it pass, then run the whole package's tests once more before committing.\n\n\
+         {task}\n\
+         The owner wants it done this week; ask with kitchn ask if anything is unclear.\n\n"
+    ))
 }
 
 /// A cook of issue `n` in `project`, the rest blank.

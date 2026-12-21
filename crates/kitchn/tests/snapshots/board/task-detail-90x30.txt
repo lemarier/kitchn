@@ -1,11 +1,12 @@
  Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup     ● sous-chef      182 GB free
  claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
- ● #37  fix the flaky login redirect test                    acme · claude · heard 2m ago
+ ● #37  Fix the flaky login-redirect test: it races the se…  acme · claude · heard 2m ago
  ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
 
  said      fixing finding 2: the redirect waits on the session cookie now              9m
  next      rerun the e2e suite three times
+ brief     Fix the flaky login-redirect test: it races the session cookie               b
  running   Rerun the e2e suite three times                                             2m
 
  report    done                                                    at c0ffee12 · 41 lines
@@ -26,5 +27,4 @@
 
 
 
-
- o its terminal   r refresh   esc back   [ ] views   u system   q quit
+ b brief   o its terminal   r refresh   esc back   [ ] views   u system   q quit

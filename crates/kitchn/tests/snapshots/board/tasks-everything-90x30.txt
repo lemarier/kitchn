@@ -4,13 +4,13 @@
  NEEDS YOU                                                                              3
  ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) a…   24m
   ✗ #39   dark mode for the settings page                                              2h
-  ↑ #35   paginate the audit log endpoint                                             25m
+  ↑ #35   Paginate the audit log endpoint, cursor-based                               25m
 
  WORKING                                                                                6
   ? #44   export invoices as csv                                                      12m
-  ● rename the export settings page                                                   38m
-  ● #37   fix the flaky login redirect test                                            2m
-  ● #41   add rate limiter to the api gateway                                          1m
+  ● Rename the export settings page to "Exports"; keep the old URL working            38m
+  ● #37   Fix the flaky login-redirect test: it races the session cookie               2m
+  ● #41   Add a rate limiter to the API gateway (100 req/min per key)                  1m
   ● #42   move billing webhooks onto the job queue                                     6m
   ● PR #118 review                                                                     3m
 ──────────────────────────────────────────────────────────────────────────────────────────

@@ -4,7 +4,7 @@
  NEEDS YOU                                                                              3
  ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) a…   24m
   ✗ #39   dark mode for the settings page                                              2h
-  ↑ #35   paginate the audit log endpoint                                             25m
+  ↑ #35   Paginate the audit log endpoint, cursor-based                               25m
 
  SETTLED  f shows                                                                       2
 ──────────────────────────────────────────────────────────────────────────────────────────

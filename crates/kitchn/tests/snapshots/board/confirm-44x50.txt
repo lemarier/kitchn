@@ -5,13 +5,13 @@
  NEEDS YOU                                3
  ▌? Q3  cook #35 is sound. Push dana…   24m
   ✗ #39   dark mode for the settings…    2h
-  ↑ #35   paginate the audit log end…   25m
+  ↑ #35   Paginate the audit log end…   25m
 
  WORKING                                  6
   ? #44   export invoices as csv        12m
-  ● rename the export settings page     38m
-  ● #37   fix the flaky login redire…    2m
-  ● #41   add rate limiter to the ap…    1m
+  ● Rename the export settings page …   38m
+  ● #37   Fix the flaky login-redire…    2m
+  ● #41   Add a rate limiter to the …    1m
   ● #42   move billing webhooks onto…    6m
   ● PR #118 review                       3m
 

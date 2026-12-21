@@ -5,13 +5,13 @@
  ▌? demo Q1  The onboarding plan has 6 issues. Start cooks on the 2 that are ready…   48m
   ? acme Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commi…   24m
   ✗ acme #39   dark mode for the settings page                                         2h
-  ↑ acme #35   paginate the audit log endpoint                                        25m
+  ↑ acme #35   Paginate the audit log endpoint, cursor-based                          25m
 
  WORKING                                                                                7
   ? acme #44   export invoices as csv                                                 12m
-  ● acme rename the export settings page                                              38m
-  ● acme #37   fix the flaky login redirect test                                       2m
-  ● acme #41   add rate limiter to the api gateway                                     1m
+  ● acme Rename the export settings page to "Exports"; keep the old URL working       38m
+  ● acme #37   Fix the flaky login-redirect test: it races the session cookie          2m
+  ● acme #41   Add a rate limiter to the API gateway (100 req/min per key)             1m
   ● acme #42   move billing webhooks onto the job queue                                6m
 ──────────────────────────────────────────────────────────────────────────────────────────
  Q1  sous-chef · demo                                              to you · asked 48m ago

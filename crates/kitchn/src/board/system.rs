@@ -68,7 +68,7 @@ pub(super) fn draw_more(app: &App, frame: &mut Frame, area: Rect) {
         let mut spans = vec![Span::from(format!("{n}  ")).fg(ACCENT).bold()];
         spans.extend(match hit {
             Hit::View(view) => super::rail::view_label(app, view),
-            Hit::System | Hit::Back | Hit::More | Hit::Item(_) | Hit::Key(_) => {
+            Hit::System | Hit::Back | Hit::More | Hit::Item(_) | Hit::Key(_) | Hit::Brief(_) => {
                 vec![Span::from("System")]
             }
         });

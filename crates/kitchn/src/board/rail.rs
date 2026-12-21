@@ -882,6 +882,14 @@ fn tasks(app: &App, frame: &mut Frame, body: Rect, now: &str) {
     }
     let items = snap.items(app.show, &app.query);
     let current = items.get(app.selected).copied();
+    // A brief reads best whole: on a phone or a narrow pane it takes the
+    // body, the list hidden.
+    if let Some(b) = &app.brief
+        && body.width < look::NARROW
+    {
+        b.draw(frame, look::inset(body, 1), &mut app.hits.borrow_mut());
+        return;
+    }
     if app.opened && body.width < look::NARROW {
         detail(app, snap, current, frame, look::inset(body, 1), now);
         app.inbox.draw_box(frame, body);
@@ -914,7 +922,10 @@ fn tasks(app: &App, frame: &mut Frame, body: Rect, now: &str) {
         panes.list,
     );
     panes.rule(frame);
-    detail(app, snap, current, frame, panes.detail, now);
+    match &app.brief {
+        Some(b) => b.draw(frame, panes.detail, &mut app.hits.borrow_mut()),
+        None => detail(app, snap, current, frame, panes.detail, now),
+    }
     app.inbox.draw_box(frame, body);
 }
 
@@ -1067,6 +1078,16 @@ fn detail(
         Some(Item::Task(r)) => {
             let read = app.panel.of(&r.id);
             let lines = task_lines(r, read, snap, now, usize::from(area.width));
+            // A tap on the brief's row opens it, as `b` does.
+            if let Some(at) = lines.iter().position(is_brief_row)
+                && let Ok(at) = u16::try_from(at)
+                && at < area.height
+            {
+                app.hits.borrow_mut().push((
+                    Rect::new(area.x, area.y.saturating_add(at), area.width, 1),
+                    Hit::Brief(super::brief::Tap::Open),
+                ));
+            }
             frame.render_widget(Paragraph::new(lines), area);
         }
         None => {
@@ -1081,6 +1102,16 @@ fn detail(
             );
         }
     }
+}
+
+/// The label of the detail's brief row.
+const BRIEF_LABEL: &str = "brief";
+
+/// Whether a detail line is its brief's row.
+fn is_brief_row(line: &Line<'_>) -> bool {
+    line.spans
+        .first()
+        .is_some_and(|s| s.content.trim_end() == BRIEF_LABEL)
 }
 
 /// A labelled row of the detail: the label quiet, the value cut to the
@@ -1154,26 +1185,7 @@ fn task_lines(
             room,
         ));
     }
-    for q in snap
-        .questions
-        .iter()
-        .filter(|q| q.task == r.id || q.about.as_deref() == Some(r.id.as_str()))
-    {
-        let to = if q.to_owner {
-            "to you"
-        } else {
-            "to its sous-chef"
-        };
-        lines.push(row(
-            "asked",
-            vec![
-                Span::from(format!("Q{} ", q.n)).fg(ASK).bold(),
-                Span::from(q.text.lines().next().unwrap_or_default().to_owned()),
-            ],
-            vec![Span::styled(to, quiet())],
-            room,
-        ));
-    }
+    lines.extend(asked_lines(r, snap, room));
     if let Some((at, text, next)) = &r.ping {
         lines.push(row(
             "said",
@@ -1192,6 +1204,20 @@ fn task_lines(
             ));
         }
     }
+    if let Some(brief) = &r.brief {
+        let said = match brief {
+            crate::briefs::Summary::Title(t) => Span::from(t.clone()),
+            crate::briefs::Summary::Unreadable(why) => {
+                Span::from(kitchn_core::redact(why).into_owned()).fg(BAD)
+            }
+        };
+        lines.push(row(
+            BRIEF_LABEL,
+            vec![said],
+            vec![Span::styled("b", quiet())],
+            room,
+        ));
+    }
     if let Some(d) = read {
         lines.extend(doing_lines(d, now, room));
     }
@@ -1203,6 +1229,30 @@ fn task_lines(
         lines.push(Line::from(Span::styled("reading its detail…", quiet())));
     }
     lines
+}
+
+/// Task `r`'s open questions, a row each: to whom, and their first line.
+fn asked_lines(r: &TaskRow, snap: &Snapshot, room: usize) -> Vec<Line<'static>> {
+    snap.questions
+        .iter()
+        .filter(|q| q.task == r.id || q.about.as_deref() == Some(r.id.as_str()))
+        .map(|q| {
+            let to = if q.to_owner {
+                "to you"
+            } else {
+                "to its sous-chef"
+            };
+            row(
+                "asked",
+                vec![
+                    Span::from(format!("Q{} ", q.n)).fg(ASK).bold(),
+                    Span::from(q.text.lines().next().unwrap_or_default().to_owned()),
+                ],
+                vec![Span::styled(to, quiet())],
+                room,
+            )
+        })
+        .collect()
 }
 
 /// `line` cut to `room` columns: its spans kept while they fit, the last

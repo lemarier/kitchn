@@ -55,8 +55,9 @@ The list has three groups, each with its count:
 The Tasks count in the header is the open tasks: settled ones are left
 out. `kitchn status` groups tasks by the same rule.
 
-Each line is a state glyph, the issue or pull request number, the title (a
-written task shows its title) and when it was last heard from. `f` cycles
+Each line is a state glyph, the issue or pull request number, the title and
+when it was last heard from. A cook's title is its brief's first sentence,
+as written; a task without a brief is titled by its branch. `f` cycles
 what shows: needs you and working, needs you only, or everything.
 
 Beside the list is the focused item; below it when the pane is narrower than
@@ -74,6 +75,7 @@ report, inspection, pull request, branch and commits, and its activity.
 | ↑ ↓ or `j` `k` | Move through the list. |
 | Enter | Answer the focused question, or open the focused task. |
 | 1–9 | Pick an answer of the focused question. |
+| `b` | Read the focused task's brief. |
 | `o` | Jump to the focused task's tab, or the tab that asked. |
 | `g` | Ask the code host about the focused task's pull request again. |
 | `/` | Search; Esc clears it. |
@@ -81,8 +83,16 @@ report, inspection, pull request, branch and commits, and its activity.
 | `r` | Refresh. |
 | `q` | Quit the board (the agents keep running). |
 
-An opened task takes its keys: `o`, `g`, `r` refreshes it and Esc goes back
-to the list. On a narrow pane it takes the whole view.
+An opened task takes its keys: `b`, `o`, `g`, `r` refreshes it and Esc goes
+back to the list. On a narrow pane it takes the whole view.
+
+Its brief row shows the brief's first sentence, or in red why a saved brief
+cannot be read. `b`, or a tap on that row, opens the brief: the text
+`kitchn brief` prints, redacted, read only. It takes the opened task's place
+beside the list, or the whole view on a narrow pane or a phone, wrapped at
+the width with headings and lists kept readable. ↑ ↓ and PgDn / PgUp (or
+Space) scroll, a tap on its top or bottom half pages, and Esc or a tap on
+`‹ back` closes it.
 
 A click selects what it lands on and does nothing more: a click on an answer
 chooses it, and Enter opens the confirm box. While you type a new cook or a

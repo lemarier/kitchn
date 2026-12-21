@@ -32,6 +32,8 @@ pub(super) enum Screen {
     Empty,
     /// A task opened with Enter.
     Detail,
+    /// A task's brief, opened with `b`.
+    Brief,
     Issues,
     Questions,
     /// Background jobs: one quiet, one running, one failed.
@@ -55,12 +57,13 @@ pub(super) enum Screen {
 }
 
 impl Screen {
-    const EVERY: [Self; 17] = [
+    const EVERY: [Self; 18] = [
         Self::Active,
         Self::NeedsYou,
         Self::Everything,
         Self::Empty,
         Self::Detail,
+        Self::Brief,
         Self::Issues,
         Self::Questions,
         Self::Jobs,
@@ -90,6 +93,7 @@ impl Screen {
             | Self::Everything
             | Self::Empty
             | Self::Detail
+            | Self::Brief
             | Self::Issues
             | Self::Questions
             | Self::Jobs
@@ -108,6 +112,7 @@ impl Screen {
             Self::Everything => "tasks-everything",
             Self::Empty => "tasks-empty",
             Self::Detail => "task-detail",
+            Self::Brief => "brief",
             Self::Issues => "issues",
             Self::Questions => "questions",
             Self::Jobs => "jobs",
@@ -158,6 +163,11 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
             app.focus = Some(ItemId::Task(DETAIL.into()));
             app.settle_focus();
             press(&mut app, KeyCode::Enter);
+        }
+        Screen::Brief => {
+            app.focus = Some(ItemId::Task(DETAIL.into()));
+            app.settle_focus();
+            press(&mut app, KeyCode::Char('b'));
         }
         Screen::Issues => {
             press(&mut app, KeyCode::Tab);

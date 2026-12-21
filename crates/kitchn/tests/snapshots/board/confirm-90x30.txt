@@ -4,12 +4,12 @@
  NEEDS YOU                                                                              3
  ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) a…   24m
   ✗ #39   dark mode for the settings page                                              2h
-  ↑ #35   paginate the audit log endpoint                                             25m
+  ↑ #35   Paginate the audit log endpoint, cursor-based                               25m
 
  WORKING                                                                                6
   ? #44   export invoices as csv                                                      12m
-  ● rename the export settings page                                                   38m
-  ● #37   fix the flaky login redirect test                                            2m
+  ● Rename the export settings page to "Exports"; keep the old URL working            38m
+  ● #37   Fix the flaky login-redirect test: it races the session cookie               2m
   ╭ Answer Q3? ────────────────────────────────────────────────────────────────────────╮m
   │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open  │m
   │ its pull request?                                                                  │m

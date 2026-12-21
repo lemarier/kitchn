@@ -6,13 +6,13 @@
  ▌? demo Q1  The onboarding plan has…   48m
   ? acme Q3  cook #35 is sound. Push…   24m
   ✗ acme #39   dark mode for the set…    2h
-  ↑ acme #35   paginate the audit lo…   25m
+  ↑ acme #35   Paginate the audit lo…   25m
 
  WORKING                                  7
   ? acme #44   export invoices as csv   12m
-  ● acme rename the export settings …   38m
-  ● acme #37   fix the flaky login r…    2m
-  ● acme #41   add rate limiter to t…    1m
+  ● acme Rename the export settings …   38m
+  ● acme #37   Fix the flaky login-r…    2m
+  ● acme #41   Add a rate limiter to…    1m
   ● acme #42   move billing webhooks…    6m
   ◌ demo #7    onboarding checklist …
   ● acme PR #118 review                  3m

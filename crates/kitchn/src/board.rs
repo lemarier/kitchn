@@ -30,6 +30,7 @@ use crate::board_questions::{Action as InboxAction, Click, Inbox, QuestionRow};
 use crate::board_status::BoardStatus;
 use look::{Lane, Show};
 
+mod brief;
 mod demo;
 mod jobs;
 pub(crate) mod look;
@@ -106,8 +107,11 @@ pub(crate) struct TaskRow {
     stage_color: Color,
     /// A cook's stage, for the pipeline.
     step: Option<crate::board_detail::Stage>,
-    /// What the work is, from its branch: "coordinator board a proposal".
+    /// What the work is: a cook's brief's title as written, else its
+    /// branch's words ("coordinator board a proposal").
     title: String,
+    /// What its brief says, when it has one.
+    brief: Option<crate::briefs::Summary>,
     /// Its latest ping: (when, what, next).
     ping: Option<(String, String, Option<String>)>,
     /// When it was last heard from (ISO UTC).
@@ -540,6 +544,7 @@ fn read_records(home: &Home, project: Option<&str>) -> Records {
 fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
     let state = settled.unwrap_or(TaskState::Starting);
     let (ping, heard) = heard_from(home, &m.id);
+    let brief = crate::briefs::task_summary(home, &m.id);
     TaskRow {
         aside: crate::lane::aside(m),
         cause: crate::incident::shown_cause(m),
@@ -548,9 +553,19 @@ fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
         branch: m.branch.clone(),
         pr: m.pr,
         step: None,
+        // An adopted pull request keeps its own title; a cook is titled by
+        // its brief; other briefs are kitchn's own words about the task.
         title: crate::adopt::board_title(m)
+            .or_else(|| {
+                brief
+                    .as_ref()
+                    .and_then(crate::briefs::Summary::title)
+                    .filter(|_| m.role == Role::Cook)
+                    .map(str::to_owned)
+            })
             .or_else(|| m.branch.as_deref().map(branch_title))
             .unwrap_or_default(),
+        brief,
         ping,
         heard,
         outcome: (m.role == Role::Cook)
@@ -990,6 +1005,8 @@ struct App {
     zone: crate::usage::Zone,
     /// A page shown over the current view: More or System.
     overlay: Overlay,
+    /// The brief open on the Tasks view (`b`).
+    brief: Option<brief::Brief>,
     /// The demo house this board draws, if it is the demo: then nothing is
     /// read from kitchn's home, nothing is written outside the demo's own
     /// folder, and actions only say what they would do.
@@ -1025,6 +1042,8 @@ enum Hit {
     More,
     /// The More page's way back.
     Back,
+    /// The brief's taps: its row in the detail, its way back, a page.
+    Brief(brief::Tap),
 }
 
 /// The focused task's detail: the one read last, the read under way, and
@@ -1143,6 +1162,7 @@ impl App {
             reported: None,
             zone: crate::usage::Zone::local(),
             overlay: Overlay::Shut,
+            brief: None,
             demo: None,
             scope: kitchn_core::child::Scope::new(reader::CHILD_LIMIT),
         }
@@ -1256,6 +1276,9 @@ impl App {
         }
         let confirming = self.inbox.confirming().is_some();
         match self.view {
+            View::Tasks if self.brief.is_some() => Mode::Brief {
+                scrolls: self.brief.as_ref().is_some_and(brief::Brief::scrolls),
+            },
             View::Tasks | View::Questions if confirming => Mode::ConfirmAnswer,
             View::Tasks if self.opened => {
                 let r = self.current_task();
@@ -1263,6 +1286,7 @@ impl App {
                     terminal: r.is_some_and(|r| r.block.is_some()),
                     pr: r.is_some_and(has_pr),
                     post: r.is_some_and(postable),
+                    brief: r.is_some_and(|r| r.brief.is_some()),
                 }
             }
             View::Tasks => Mode::Tasks {
@@ -1273,6 +1297,7 @@ impl App {
                     Some(Item::Task(r)) => Some(Focus::Task {
                         terminal: r.block.is_some(),
                         pr: has_pr(r),
+                        brief: r.brief.is_some(),
                     }),
                     Some(Item::Question(q)) => Some(Focus::Question {
                         send: self.inbox.can_send(q),
@@ -1392,6 +1417,20 @@ impl App {
             Overlay::System => return self.system_key(key, refresh),
             Overlay::Shut => {}
         }
+        if self.view == View::Tasks
+            && let Some(b) = self.brief.as_mut()
+        {
+            let quit = key.code == KeyCode::Char('q')
+                || (key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL));
+            if quit {
+                return Step::Quit;
+            }
+            if !b.key(key) {
+                self.brief = None;
+            }
+            return Step::Continue;
+        }
         if !confirming
             && key.code == KeyCode::Char('u')
             && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1462,6 +1501,7 @@ impl App {
             KeyCode::Char('r') => self.refresh(refresh),
             KeyCode::Char('o') => self.bring_up("no terminal for this item"),
             KeyCode::Char('g') => self.refresh_pr(),
+            KeyCode::Char('b') => self.open_brief(),
             KeyCode::Enter => match self.current() {
                 Some(Item::Task(r)) => {
                     let id = r.id.clone();
@@ -1498,6 +1538,25 @@ impl App {
                 self.inbox.choose(options);
             }
             Some(_) | None => {}
+        }
+    }
+
+    /// Opens the focused task's brief, as `kitchn brief` prints it; says
+    /// so when it has none or it cannot be read.
+    fn open_brief(&mut self) {
+        let Some(id) = self.current_task().map(|r| r.id.clone()) else {
+            return;
+        };
+        let read = match &self.demo {
+            Some(_) => Ok(demo::brief(&id)),
+            None => Home::from_env()
+                .map_err(anyhow::Error::from)
+                .and_then(|home| crate::briefs::text(&home, &id)),
+        };
+        match read {
+            Ok(Some(text)) => self.brief = Some(brief::Brief::new(&id, &text)),
+            Ok(None) => self.message = format!("no brief saved for {id}"),
+            Err(e) => self.message = format!("{e:#}"),
         }
     }
 
@@ -1562,6 +1621,18 @@ impl App {
             Hit::System => self.overlay = Overlay::System,
             Hit::More => self.overlay = Overlay::More,
             Hit::Back => self.overlay = Overlay::Shut,
+            Hit::Brief(brief::Tap::Open) => self.open_brief(),
+            Hit::Brief(brief::Tap::Back) => self.brief = None,
+            Hit::Brief(tap @ (brief::Tap::PageUp | brief::Tap::PageDown)) => {
+                if let Some(b) = self.brief.as_mut() {
+                    let code = if tap == brief::Tap::PageUp {
+                        KeyCode::PageUp
+                    } else {
+                        KeyCode::PageDown
+                    };
+                    b.key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+            }
             // A key bar entry is pressed, not gone to.
             Hit::Key(_) => {}
         }
@@ -1597,6 +1668,7 @@ impl App {
             }
             KeyCode::Char('g') => self.refresh_pr(),
             KeyCode::Char('p') => self.ask_to_post(),
+            KeyCode::Char('b') => self.open_brief(),
             KeyCode::Char('q') => return Step::Quit,
             _ => {}
         }
@@ -2063,6 +2135,7 @@ impl App {
         self.new_cook = None;
         self.opened = false;
         self.overlay = Overlay::Shut;
+        self.brief = None;
         self.inbox.cancel();
         self.memory.cancel();
         self.view = view;
@@ -2803,6 +2876,7 @@ mod tests {
             stage_color: Color::Gray,
             step: None,
             title: String::new(),
+            brief: None,
             ping: None,
             heard: None,
             outcome: None,
@@ -3241,6 +3315,8 @@ mod tests {
             "⏎" => vec![plain(KeyCode::Enter)],
             "esc" => vec![plain(KeyCode::Esc)],
             "⇥" => vec![plain(KeyCode::Tab)],
+            "pgdn" => vec![plain(KeyCode::PageDown)],
+            "pgup" => vec![plain(KeyCode::PageUp)],
             "↑↓" => vec![plain(KeyCode::Down), plain(KeyCode::Up)],
             g if g.starts_with('⌃') => g
                 .chars()
@@ -3267,8 +3343,16 @@ mod tests {
     fn every_key_on_the_bar_acts_on_what_is_focused() {
         // Each state the Tasks view can be in, made afresh for each key.
         type Make = fn(&mut App);
-        let states: [(&str, Make); 7] = [
+        let states: [(&str, Make); 9] = [
             ("a question", |_| {}),
+            ("a task with a brief", |app| focus_task(app, "acme-i41")),
+            // Drawn once so it knows its page, then a row down.
+            ("an open brief", |app| {
+                focus_task(app, "acme-i41");
+                press(app, KeyCode::Char('b'));
+                screen(app, 120, 36);
+                press(app, KeyCode::Down);
+            }),
             ("a task", |app| focus_task(app, "acme-i37")),
             ("a task with a PR", |app| focus_task(app, "acme-pr118")),
             ("an opened task", |app| {
@@ -4529,13 +4613,134 @@ mod tests {
     }
 
     #[test]
+    fn a_task_is_titled_by_its_brief_and_b_opens_the_brief_beside_the_list() {
+        let (_house, mut app) = demo_board(false);
+        // Its brief's words, punctuation kept; no brief, its branch's.
+        let list = screen(&app, 200, 50).join("\n");
+        assert!(
+            list.contains("#41   Add a rate limiter to the API"),
+            "{list}"
+        );
+        assert!(
+            list.contains("#42   move billing webhooks onto the job queue"),
+            "{list}"
+        );
+        // The detail's brief row, and `b` on the bar.
+        focus_task(&mut app, "acme-i41");
+        let detail = screen(&app, 200, 50).join("\n");
+        assert!(detail.contains("brief     Add a rate limiter"), "{detail}");
+        assert!(detail.contains("b brief"), "{detail}");
+        // A task without one offers neither.
+        focus_task(&mut app, "acme-i42");
+        let none = screen(&app, 200, 50).join("\n");
+        assert!(
+            !none.contains("brief     ") && !none.contains("b brief"),
+            "{none}"
+        );
+        // A tap on the row opens it; the list stays beside it.
+        focus_task(&mut app, "acme-i41");
+        screen(&app, 200, 50);
+        let row = drawn(&app, Hit::Brief(brief::Tap::Open)).unwrap_or_else(|| unreachable!());
+        app.mouse(click(row.x, row.y));
+        assert!(app.brief.is_some());
+        let open = screen(&app, 200, 50).join("\n");
+        assert!(
+            open.contains("‹ back") && open.contains("brief · acme-i41"),
+            "{open}"
+        );
+        assert!(open.contains("NEEDS YOU"), "the list stays: {open}");
+        assert!(open.contains("esc back"), "{open}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.brief.is_none());
+        // Switching views closes it.
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Char(']'));
+        assert!(app.brief.is_none());
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_phone_the_brief_takes_the_body_wraps_and_pages_by_tap() {
+        let (_house, mut app) = demo_board(false);
+        focus_task(&mut app, "acme-i37");
+        press(&mut app, KeyCode::Char('b'));
+        let lines = screen(&app, 44, 30);
+        // The list is hidden; the way back is the body's first row.
+        assert!(!lines.iter().any(|l| l.contains("NEEDS YOU")), "{lines:#?}");
+        assert!(
+            lines.get(4).is_some_and(|l| l.starts_with(" ‹ back")),
+            "{lines:#?}"
+        );
+        // Nothing cut off the side.
+        for l in &lines {
+            assert!(l.chars().count() <= 44, "{l}");
+        }
+        let body = lines.join("\n");
+        assert!(
+            !body.contains("brief.md …") && body.contains("Cook brief"),
+            "{body}"
+        );
+        // A tap on the lower half pages down, on the upper half back up.
+        let first = lines.get(6).cloned();
+        let down = drawn(&app, Hit::Brief(brief::Tap::PageDown)).unwrap_or_else(|| unreachable!());
+        app.mouse(click(down.x, down.y));
+        let paged = screen(&app, 44, 30);
+        assert_ne!(paged.get(6).cloned(), first, "{paged:#?}");
+        let up = drawn(&app, Hit::Brief(brief::Tap::PageUp)).unwrap_or_else(|| unreachable!());
+        app.mouse(click(up.x, up.y));
+        assert_eq!(screen(&app, 44, 30).get(6).cloned(), first);
+        // ‹ back closes it.
+        let back = drawn(&app, Hit::Brief(brief::Tap::Back)).unwrap_or_else(|| unreachable!());
+        app.mouse(click(back.x, back.y));
+        assert!(app.brief.is_none());
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn an_unreadable_brief_shows_why_and_keeps_b() {
+        let (_house, mut app) = demo_board(false);
+        if let Some(r) = app
+            .snap
+            .as_mut()
+            .and_then(|s| s.tasks.iter_mut().find(|r| r.id == "acme-i42"))
+        {
+            r.brief = Some(crate::briefs::Summary::Unreadable(
+                "cannot read brief.md: permission denied".into(),
+            ));
+        }
+        focus_task(&mut app, "acme-i42");
+        let detail = screen(&app, 200, 50).join("\n");
+        assert!(
+            detail.contains("brief     cannot read brief.md: permission denied"),
+            "{detail}"
+        );
+        assert!(detail.contains("b brief"), "{detail}");
+        // Its title stays the branch's words: there is no sentence to show.
+        assert!(
+            detail.contains("move billing webhooks onto the job queue"),
+            "{detail}"
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_missing_brief_says_so() {
+        let (_house, mut app) = demo_board(false);
+        focus_task(&mut app, "acme-i42");
+        press(&mut app, KeyCode::Char('b'));
+        assert!(app.brief.is_none());
+        assert_eq!(app.message, "no brief saved for acme-i42");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
     fn a_narrow_pane_puts_the_detail_under_the_list_and_enter_opens_it() {
         let (_house, mut app) = demo_board(false);
         focus_task(&mut app, "acme-i37");
         let lines = screen(&app, 80, 30);
         let list = lines
             .iter()
-            .position(|l| l.contains("#37   fix the flaky login redirect test"))
+            .position(|l| l.contains("#37   Fix the flaky login-redirect test"))
             .unwrap_or_else(|| unreachable!("{lines:#?}"));
         let detail = lines
             .iter()
@@ -4548,7 +4753,7 @@ mod tests {
         assert!(
             opened
                 .get(3)
-                .is_some_and(|l| l.contains("● #37  fix the flaky")),
+                .is_some_and(|l| l.contains("● #37  Fix the flaky")),
             "the detail takes the body: {opened:#?}"
         );
         press(&mut app, KeyCode::Esc);

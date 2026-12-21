@@ -501,6 +501,7 @@ mod tests {
             stage_color: Color::Gray,
             step,
             title: "add a thing".into(),
+            brief: None,
             ping: None,
             heard: None,
             outcome: None,

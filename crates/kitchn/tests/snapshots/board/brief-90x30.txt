@@ -1,0 +1,30 @@
+ Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup     ● sous-chef      182 GB free
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
+──────────────────────────────────────────────────────────────────────────────────────────
+ ‹ back                                                                  brief · acme-i37
+
+ ── ~/.kitchn-rex/tasks/acme-i37/brief.md ──
+
+ Cook brief: acme-co/acme
+
+ - Worktree: ~/.kitchn-rex/worktrees/acme/acme-i37
+ - Branch: dana/acme-i37 (from origin/main at 4f2a9c1)
+
+ Your role
+
+ Implement one owned task within its paths and authority. Read the repository's
+ instructions before editing.
+
+ Tests
+
+ Run format, lint and the tests your change can affect:
+
+ ```
+ cargo test -p gateway --test limiter -- --nocapture
+ ```
+
+ 1. Write the failing test first.
+ 2. Make it pass, then run the whole package's tests once more before committing.
+
+
+ esc back   ↑↓ scroll   pgdn page   pgup page up   [ ] views   q quit

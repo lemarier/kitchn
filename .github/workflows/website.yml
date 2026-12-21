@@ -6,8 +6,9 @@ on:
     paths:
       - apps/website/**
       - roles/**
-      # The site serves install.sh at /install.sh.
+      # The site serves these: /install.sh and /changelog/.
       - install.sh
+      - CHANGES.md
       - package.json
       - pnpm-lock.yaml
       - pnpm-workspace.yaml

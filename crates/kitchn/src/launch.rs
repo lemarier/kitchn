@@ -209,10 +209,17 @@ pub struct Interactive<'a> {
     pub place: Place,
 }
 
+/// Plugins off in kitchn's Claude tabs, whatever the owner's settings: each
+/// adds suggestions to every turn. `next-steps` draws a "next: 1 … 0:
+/// dismiss" menu under each reply and asks the model for it, and a key
+/// puts its line in the prompt as if typed.
+pub const QUIET_PLUGINS: &[&str] = &["next-steps@claude-community"];
+
 /// Claude Code settings for kitchn's tabs, as JSON:
-/// - no end-of-turn "next:" suggestions and no recap after time away: nobody
-///   reads them in an agent's tab (the board and feed say what is next), and
-///   suggestions cost tokens;
+/// - no prompt suggestions (ghost text a key or a click accepts), no spinner
+///   tips, no recap after time away, and the plugins in [`QUIET_PLUGINS`]
+///   off: nobody reads them in an agent's tab (the board and feed say what
+///   is next), and an accepted suggestion sends text nobody wrote;
 /// - hooks that log every command the agent launches and when it ends
 ///   (`kitchn hook`), so kitchn knows what a task runs, and one at the end
 ///   of each turn, so kitchn knows it is idle and what it said last, and
@@ -232,10 +239,12 @@ pub fn claude_settings(kitchn: &str) -> String {
     };
     serde_json::json!({
         "promptSuggestionEnabled": false,
+        "spinnerTipsEnabled": false,
         "awaySummaryEnabled": false,
-        // The next-steps plugin draws a "next:" list and asks the model for it
-        // after every turn: tokens spent on a list nobody reads in a tab.
-        "enabledPlugins": { "next-steps@claude-community": false },
+        "enabledPlugins": QUIET_PLUGINS
+            .iter()
+            .map(|p| ((*p).to_owned(), serde_json::Value::Bool(false)))
+            .collect::<serde_json::Map<_, _>>(),
         "hooks": {
             // Says which pane is the agent's as soon as it starts.
             "SessionStart": hook("start"),
@@ -452,15 +461,23 @@ pub fn model_args(model: Option<String>) -> Vec<String> {
         .collect()
 }
 
+/// The arguments an interactive agent's tab runs it with: a session of its
+/// own (Claude), kitchn's agent settings with its subagent `cap`, `args`,
+/// the worker's model, and the brief.
+fn interactive_args(w: &Worker, cap: u8, args: Vec<String>, prompt: String) -> Vec<String> {
+    let mut args = with_session(w.agent, args);
+    args.extend(w.model_args());
+    let mut args = agent_args(w.agent, cap, args);
+    args.push("--".into());
+    args.push(prompt);
+    args
+}
+
 impl Interactive<'_> {
     /// Starts it.
     pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
         let w = &self.worker;
-        let mut args = with_session(w.agent, self.args);
-        args.extend(w.model_args());
-        let mut args = agent_args(w.agent, w.subagent_cap(home, self.cwd), args);
-        args.push("--".into());
-        args.push(self.prompt);
+        let args = interactive_args(w, w.subagent_cap(home, self.cwd), self.args, self.prompt);
         let bin = agent_bin(w.agent)?;
         let plan = resume_plan(home, w.agent, &bin, &args);
         let spec = Launch {
@@ -960,9 +977,16 @@ mod tests {
             v.pointer("/statusLine/command").and_then(|c| c.as_str()),
             Some("'/k it/kitchn' statusline")
         );
+        for off in [
+            "promptSuggestionEnabled",
+            "spinnerTipsEnabled",
+            "awaySummaryEnabled",
+        ] {
+            assert_eq!(v.get(off), Some(&serde_json::Value::Bool(false)), "{off}");
+        }
         assert_eq!(
-            v.get("promptSuggestionEnabled"),
-            Some(&serde_json::Value::Bool(false))
+            v.get("enabledPlugins"),
+            Some(&serde_json::json!({ "next-steps@claude-community": false }))
         );
         let codex = agent_args(Agent::Codex, 3, vec!["resume".into()]);
         assert_eq!(
@@ -970,6 +994,43 @@ mod tests {
             Some("--dangerously-bypass-hook-trust")
         );
         assert_eq!(codex.last().map(String::as_str), Some("resume"));
+    }
+
+    #[test]
+    fn sous_chef_and_cook_tabs_start_without_suggestions_or_next_steps() {
+        let task = kitchn_core::TaskId::new("r-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        for role in [kitchn_core::RunRole::SousChef, kitchn_core::RunRole::Cook] {
+            let w = Worker::new(&task, role, Agent::Claude, Some("opus".into()));
+            let args = interactive_args(
+                &w,
+                kitchn_core::DEFAULT_SUBAGENT_CAP,
+                vec!["--resume".into()],
+                "go".into(),
+            );
+            let cmd = agent_command("/bin/claude", &args, None);
+            let settings = cmd
+                .iter()
+                .position(|a| a == "--settings")
+                .and_then(|i| cmd.get(i + 1))
+                .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                .unwrap_or_default();
+            assert_eq!(
+                settings.get("promptSuggestionEnabled"),
+                Some(&false.into()),
+                "{role:?}"
+            );
+            assert_eq!(
+                settings.get("spinnerTipsEnabled"),
+                Some(&false.into()),
+                "{role:?}"
+            );
+            assert_eq!(
+                settings.pointer("/enabledPlugins/next-steps@claude-community"),
+                Some(&false.into()),
+                "{role:?}"
+            );
+            assert_eq!(cmd.last().map(String::as_str), Some("go"));
+        }
     }
 
     #[test]

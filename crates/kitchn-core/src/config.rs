@@ -80,15 +80,25 @@ pub struct Station {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<Agent>,
     /// Passed to the agent as `--model`, as written; [`AGENT_DEFAULT`]
-    /// passes none, without taking a model from the global station.
+    /// passes none and [`KITCHN_DEFAULT`] kitchn's default, neither taking
+    /// a model from the global station.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
 
-/// The `model` a project stores for "the agent's own default": unlike an
-/// unset model it does not take the global station's, and no `--model` is
-/// passed.
+/// The `model` stored for "the agent's own default": unlike an unset model
+/// it takes neither the global station's nor kitchn's default, and no
+/// `--model` is passed.
 pub const AGENT_DEFAULT: &str = "default";
+
+/// The `model` stored for "kitchn's default": like an unset model it passes
+/// kitchn's default for the post and the agent that runs it, but it does
+/// not take the global station's. A project stores it to set aside a global
+/// model; it also stands where the agent is not known yet (the inspector).
+pub const KITCHN_DEFAULT: &str = "kitchn";
+
+/// The model kitchn passes to Codex at every post when no setting names one.
+pub const CODEX_DEFAULT_MODEL: &str = "gpt-6-sol";
 
 impl Station {
     /// `self`, with `over`'s fields where set.
@@ -160,6 +170,19 @@ impl Post {
         }
     }
 
+    /// The model kitchn passes to `agent` at this post when no setting
+    /// names one. Haiku is never a default.
+    #[must_use]
+    pub const fn default_model(self, agent: Agent) -> &'static str {
+        match agent {
+            Agent::Codex => CODEX_DEFAULT_MODEL,
+            Agent::Claude => match self {
+                Self::SousChef | Self::Cook | Self::Inspector => "opus",
+                Self::Expediter | Self::Commis | Self::Gardener => "sonnet",
+            },
+        }
+    }
+
     /// kitchn's agent for it when no station sets one: `None` for the
     /// inspector, which takes the agent that did not write the result.
     #[must_use]
@@ -168,6 +191,22 @@ impl Post {
             Self::Inspector => None,
             Self::Expediter => Some(Agent::Codex),
             Self::SousChef | Self::Cook | Self::Commis | Self::Gardener => Some(Agent::Claude),
+        }
+    }
+}
+
+impl Post {
+    /// The station a task's worker works at; `None` for the issue drafter,
+    /// which has none.
+    #[must_use]
+    pub const fn of_role(role: crate::task::Role) -> Option<Self> {
+        match role {
+            crate::task::Role::Cook => Some(Self::Cook),
+            crate::task::Role::Expediter => Some(Self::Expediter),
+            crate::task::Role::Commis => Some(Self::Commis),
+            crate::task::Role::Gardener => Some(Self::Gardener),
+            crate::task::Role::Inspector => Some(Self::Inspector),
+            crate::task::Role::Drafter => None,
         }
     }
 }
@@ -384,8 +423,38 @@ impl Config {
     #[must_use]
     pub fn station(&self, post: Post) -> (Option<Agent>, Option<String>) {
         let s = self.stations.get(post);
-        let model = s.model.clone().filter(|m| m != AGENT_DEFAULT);
+        let model = s
+            .model
+            .clone()
+            .filter(|m| m != AGENT_DEFAULT && m != KITCHN_DEFAULT);
         (s.agent.or(post.default_agent()), model)
+    }
+
+    /// The agent and model a worker at `post` runs: `agent` and `model`
+    /// given on the command line, else the station's, else kitchn's
+    /// defaults (`fallback` when the post has no default agent). The
+    /// station's model is taken only when its agent is the one chosen; a
+    /// model left unset, or one meant for the other agent, is kitchn's
+    /// default for the chosen agent, as is [`KITCHN_DEFAULT`]. `None` only
+    /// when a setting asks for the agent's own default ([`AGENT_DEFAULT`]).
+    #[must_use]
+    pub fn worker(
+        &self,
+        post: Post,
+        agent: Option<Agent>,
+        model: Option<String>,
+        fallback: Agent,
+    ) -> (Agent, Option<String>) {
+        let s = self.stations.get(post);
+        let station_agent = s.agent.or(post.default_agent());
+        let chosen = agent.or(station_agent).unwrap_or(fallback);
+        let fits = station_agent.is_none_or(|a| a == chosen);
+        let model = model.or_else(|| match s.model.as_deref() {
+            Some(AGENT_DEFAULT) if fits => None,
+            Some(m) if fits && m != KITCHN_DEFAULT => Some(m.to_owned()),
+            Some(_) | None => Some(post.default_model(chosen).to_owned()),
+        });
+        (chosen, model)
     }
 
     /// The cook's agent: its station's, else claude.
@@ -698,6 +767,129 @@ mod tests {
             fs::read_to_string(Config::path(&home))
                 .unwrap_or_default()
                 .contains("\"branchPrefix\": \"kitchn/\"")
+        );
+    }
+
+    #[test]
+    fn each_task_role_but_the_drafter_has_a_station() {
+        use crate::task::Role;
+        assert_eq!(Post::of_role(Role::Cook), Some(Post::Cook));
+        assert_eq!(Post::of_role(Role::Inspector), Some(Post::Inspector));
+        assert_eq!(Post::of_role(Role::Gardener), Some(Post::Gardener));
+        assert_eq!(Post::of_role(Role::Drafter), None, "it has no station");
+    }
+
+    #[test]
+    fn with_nothing_set_each_post_gets_kitchns_default_model() {
+        let c = Config::for_name("Dana");
+        let worker = |post| c.worker(post, None, None, Agent::Claude);
+        let sonnet = |a| (a, Some("sonnet".to_owned()));
+        let opus = (Agent::Claude, Some("opus".to_owned()));
+        assert_eq!(worker(Post::SousChef), opus);
+        assert_eq!(worker(Post::Cook), opus);
+        assert_eq!(worker(Post::Inspector), opus, "fallback claude");
+        assert_eq!(worker(Post::Commis), sonnet(Agent::Claude));
+        assert_eq!(worker(Post::Gardener), sonnet(Agent::Claude));
+        assert_eq!(
+            worker(Post::Expediter),
+            (Agent::Codex, Some(CODEX_DEFAULT_MODEL.to_owned())),
+            "the expediter runs on codex"
+        );
+        // Every post on Codex is gpt-6-sol, and haiku is nobody's default.
+        for post in Post::ALL {
+            assert_eq!(post.default_model(Agent::Codex), "gpt-6-sol");
+            assert!(!post.default_model(Agent::Claude).contains("haiku"));
+            assert_eq!(
+                c.worker(post, Some(Agent::Codex), None, Agent::Claude).1,
+                Some("gpt-6-sol".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn a_global_model_wins_over_kitchns_default_and_a_project_over_both() {
+        let mut c = Config::for_name("Dana");
+        c.stations.commis.model = Some("opus".into());
+        c.stations.cook = Station {
+            agent: Some(Agent::Codex),
+            model: None,
+        };
+        assert_eq!(
+            c.worker(Post::Commis, None, None, Agent::Claude),
+            (Agent::Claude, Some("opus".into()))
+        );
+        assert_eq!(
+            c.worker(Post::Cook, None, None, Agent::Claude),
+            (Agent::Codex, Some("gpt-6-sol".into())),
+            "an agent set with no model takes that agent's default"
+        );
+        let mut eu = ProjectConfig::default();
+        eu.stations.commis.model = Some("fable".into());
+        c.projects.insert("eu".into(), eu);
+        assert_eq!(
+            c.for_project("eu")
+                .worker(Post::Commis, None, None, Agent::Claude)
+                .1
+                .as_deref(),
+            Some("fable")
+        );
+        assert_eq!(
+            c.for_project("other")
+                .worker(Post::Commis, None, None, Agent::Claude)
+                .1
+                .as_deref(),
+            Some("opus"),
+            "another project keeps the global model"
+        );
+        // A flag wins over all of them.
+        assert_eq!(
+            c.for_project("eu")
+                .worker(Post::Commis, None, Some("m".into()), Agent::Claude)
+                .1
+                .as_deref(),
+            Some("m")
+        );
+    }
+
+    #[test]
+    fn a_model_for_another_agent_or_the_agent_default_is_not_passed_as_is() {
+        let mut c = Config::for_name("Dana");
+        c.stations.expediter = Station {
+            agent: Some(Agent::Codex),
+            model: Some("nova-3".into()),
+        };
+        // Claude asked for on the command line: nova-3 is Codex's.
+        assert_eq!(
+            c.worker(Post::Expediter, Some(Agent::Claude), None, Agent::Codex),
+            (Agent::Claude, Some("sonnet".into()))
+        );
+        c.stations.expediter.model = Some(AGENT_DEFAULT.into());
+        assert_eq!(
+            c.worker(Post::Expediter, None, None, Agent::Codex),
+            (Agent::Codex, None),
+            "the agent's own default passes no model"
+        );
+        // kitchn's default stored: the chosen agent's, whichever it is.
+        c.stations.expediter.model = Some(KITCHN_DEFAULT.into());
+        assert_eq!(
+            c.worker(Post::Expediter, None, None, Agent::Codex)
+                .1
+                .as_deref(),
+            Some("gpt-6-sol")
+        );
+        assert_eq!(c.station(Post::Expediter).1, None, "not a model to show");
+        c.stations.inspector.model = Some(KITCHN_DEFAULT.into());
+        for (agent, want) in [(Agent::Claude, "opus"), (Agent::Codex, "gpt-6-sol")] {
+            assert_eq!(
+                c.worker(Post::Inspector, None, None, agent).1.as_deref(),
+                Some(want)
+            );
+        }
+        // The inspector has no agent of its own: the fallback is the one run.
+        c.stations.inspector.model = Some("vega-2".into());
+        assert_eq!(
+            c.worker(Post::Inspector, None, None, Agent::Codex),
+            (Agent::Codex, Some("vega-2".into()))
         );
     }
 

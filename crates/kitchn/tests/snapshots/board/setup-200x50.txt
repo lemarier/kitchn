@@ -5,13 +5,13 @@
     Branch prefix   dana/                                                                                                                                                                       global
 
   STATIONS            agent     model
-    Sous-chef         claude    —                                                                                                                                                       kitchn default
+    Sous-chef         claude    — opus                                                                                                                                           kitchn default (opus)
     Cook              codex     gpt-6-sol                                                                                                                                 acme (global: claude sonnet)
-    Inspector         codex     — nova-3 (agent default)                                                                                                                                        global
-    Expediter         codex     — nova-3 (agent default)                                                                                                                                kitchn default
-    Commis            claude    —                                                                                                                                                       kitchn default
-    Gardener          claude    —                                                                                                                                                       kitchn default
-    — the agent's own default model; the inspector takes the agent that did not write it
+    Inspector         codex     — gpt-6-sol                                                                                                                                                     global
+    Expediter         codex     — gpt-6-sol                                                                                                                                 kitchn default (gpt-6-sol)
+    Commis            claude    — sonnet                                                                                                                                       kitchn default (sonnet)
+    Gardener          claude    — sonnet                                                                                                                                       kitchn default (sonnet)
+    — a default, not set here; the inspector takes the agent that did not write it
 
   TOOLS  all found
     ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex

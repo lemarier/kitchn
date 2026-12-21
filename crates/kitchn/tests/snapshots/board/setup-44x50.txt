@@ -12,7 +12,7 @@
     Expediter         codex     kitchn defau
     Commis            claude    kitchn defau
     Gardener          claude    kitchn defau
-    — the agent's own default model; the …
+    — a default, not set here; the inspec…
 
   TOOLS  all found
     ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex

@@ -10,7 +10,8 @@
     Cook              codex     acme (global
     Inspector         codex     —…  global
   ▌ Expediter         codex     kitchn defau
-                                ▸ agent defa
+                                ▸ kitchn def
+                                  agent defa
                                   nova-3
                                   nova-3-…
                                   vega-2
@@ -18,7 +19,7 @@
                                   type a mod
     Commis            claude    kitchn defau
     Gardener          claude    kitchn defau
-    — the agent's own default model; the …
+    — a default, not set here; the inspec…
 
   TOOLS  all found
     ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
@@ -43,8 +44,7 @@
 
 
 
-
-  Expediter's model. agent default passes
-  no --model; the agent picks.
+  Expediter's model. kitchn default:
+  kitchn's pick; agent default: no …
 
  ⏎ pick   ↑↓ choose   esc close   ⇥ views

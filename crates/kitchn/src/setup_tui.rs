@@ -15,7 +15,7 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::account::GhAccount;
 use crate::board::look;
-use crate::model_picker::{PickState, Picked, Picker};
+use crate::model_picker::{Choice, PickState, Picked, Picker};
 use crate::models::Catalog;
 use crate::setup::Tool;
 
@@ -421,37 +421,38 @@ impl Form {
 
     /// What the status line says once `post`'s agent changed.
     fn reset_notice(&self, post: Post) -> String {
-        let agent = self.agent_of(post).map_or("its agent", Agent::as_str);
+        let agent = self.agent_of(post);
         format!(
-            "{}: {agent}, model reset to the agent default",
-            post.label()
+            "{}: {}, model reset to kitchn's default ({})",
+            post.label(),
+            agent.map_or("its agent", Agent::as_str),
+            crate::model_picker::kitchn_default_shown(post, agent)
         )
     }
 
-    /// Sets `post` to its agent's default model. A project that sets the
-    /// station, or whose global station names a model, stores the default
-    /// explicitly: unset, it would take the global model.
+    /// Sets `post` to kitchn's default model for its agent. A project that
+    /// sets the station, or whose global station names a model, stores
+    /// [`kitchn_core::KITCHN_DEFAULT`]: unset, it would take the global model.
     fn reset_to_default(&mut self, post: Post) {
         let explicit = self.project.is_some()
             && (self.own.get(post).agent.is_some() || self.base.get(post).model.is_some());
-        self.own.get_mut(post).model = explicit.then(|| kitchn_core::AGENT_DEFAULT.to_owned());
+        self.own.get_mut(post).model = explicit.then(|| kitchn_core::KITCHN_DEFAULT.to_owned());
     }
 
-    /// The model `post` runs with: its own, else the fallback's; `None` for
-    /// the agent's default.
-    fn model_of(&self, post: Post) -> Option<&str> {
+    /// The model setting `post` has, as stored: its own, else the global
+    /// one; `None` when neither is set (kitchn's default).
+    fn setting_of(&self, post: Post) -> Option<&str> {
         self.own
             .get(post)
             .model
             .as_deref()
             .or(self.base.get(post).model.as_deref())
-            .filter(|m| *m != kitchn_core::AGENT_DEFAULT)
     }
 
     /// Opens the model picker on the focused station.
     fn open_picker(&mut self, post: Post) {
         if let Some(catalog) = &self.catalog {
-            let current = self.model_of(post);
+            let current = self.setting_of(post);
             self.picker = Some(Picker::open(post, self.agent_of(post), catalog, current));
         }
     }
@@ -466,11 +467,15 @@ impl Form {
             Picked::Open => {}
             Picked::Closed => self.picker = None,
             Picked::Refused(e) => self.error = Some(e),
-            Picked::Chose(Some(model)) => {
+            Picked::Chose(Choice::Model(model)) => {
                 self.picker = None;
                 self.own.get_mut(post).model = Some(model);
             }
-            Picked::Chose(None) => {
+            Picked::Chose(Choice::AgentDefault) => {
+                self.picker = None;
+                self.own.get_mut(post).model = Some(kitchn_core::AGENT_DEFAULT.to_owned());
+            }
+            Picked::Chose(Choice::Kitchn) => {
                 self.picker = None;
                 self.reset_to_default(post);
             }
@@ -763,7 +768,7 @@ impl Form {
         let f = self.field();
         if let Some(p) = &self.picker {
             return format!(
-                "{}'s model. agent default passes no --model; the agent picks.",
+                "{}'s model. kitchn default: kitchn's pick; agent default: no --model.",
                 p.post().label()
             );
         }
@@ -984,7 +989,10 @@ impl Form {
                 } else if based {
                     "global".into()
                 } else {
-                    "kitchn default".into()
+                    format!(
+                        "kitchn default ({})",
+                        crate::model_picker::kitchn_default_shown(p, self.agent_of(p))
+                    )
                 }
             }
         }
@@ -1049,16 +1057,20 @@ impl Form {
                     .or(p.default_agent())
                     .map_or("other", Agent::as_str);
                 let agent = format!("{agent:<10}");
-                let model = self.model_of(p).map_or_else(
-                    || match self
+                let model = match self.setting_of(p) {
+                    Some(kitchn_core::AGENT_DEFAULT) => match self
                         .agent_of(p)
                         .and_then(|a| self.catalog.as_ref()?.default_shown(a))
                     {
                         Some(d) => format!("— {d} (agent default)"),
-                        None => "—".into(),
+                        None => "— agent default".into(),
                     },
-                    str::to_owned,
-                );
+                    Some(m) if m != kitchn_core::KITCHN_DEFAULT => m.to_owned(),
+                    Some(_) | None => format!(
+                        "— {}",
+                        crate::model_picker::kitchn_default_shown(p, self.agent_of(p))
+                    ),
+                };
                 let mut spans = vec![
                     if on {
                         Span::styled(agent, Style::new().fg(look::ACCENT).bold())
@@ -1157,7 +1169,7 @@ impl Form {
         if self.fields.iter().any(|f| matches!(f, Field::Station(_))) {
             lines.push(Line::from(Span::styled(
                 look::cut(
-                    "    — the agent's own default model; the inspector takes the agent that did not write it",
+                    "    — a default, not set here; the inspector takes the agent that did not write it",
                     room,
                 ),
                 look::quiet(),
@@ -1912,7 +1924,10 @@ mod tests {
         assert!(cook.contains("codex") && cook.contains("luna"), "{cook}");
         assert!(cook.ends_with("eu (global: claude-opus-5-5)"), "{cook}");
         assert!(row("Expediter").ends_with("global"), "{lines:#?}");
-        assert!(row("Gardener").ends_with("kitchn default"), "{lines:#?}");
+        assert!(
+            row("Gardener").ends_with("kitchn default (sonnet)"),
+            "{lines:#?}"
+        );
         assert!(row("TOOLS").contains("all found"), "{lines:#?}");
         assert!(row("GITHUB ACCOUNTS").contains('2'), "{lines:#?}");
         // A project not on GitHub names its host instead of gh's accounts.
@@ -2027,8 +2042,9 @@ mod tests {
         assert_eq!(f.pick_state(), PickState::Shut);
         assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Continue);
         assert_eq!(f.pick_state(), PickState::List);
-        press(&mut f, KeyCode::Down);
-        press(&mut f, KeyCode::Down);
+        for _ in 0..3 {
+            press(&mut f, KeyCode::Down);
+        }
         press(&mut f, KeyCode::Enter);
         assert_eq!(f.pick_state(), PickState::Shut, "Enter confirms and closes");
         let (c, _) = f
@@ -2036,7 +2052,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(c.stations.expediter.model.as_deref(), Some("nova-3-mini"));
         assert_eq!(f.origin(Field::Station(Post::Expediter)), "global");
-        // Back to the agent default: unset again.
+        // The agent default is stored as such.
         press(&mut f, KeyCode::Enter);
         press(&mut f, KeyCode::Up);
         press(&mut f, KeyCode::Up);
@@ -2044,7 +2060,22 @@ mod tests {
         let (c, _) = f
             .result(&Config::for_name("Dana"))
             .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            c.stations.expediter.model.as_deref(),
+            Some(kitchn_core::AGENT_DEFAULT)
+        );
+        // Back to kitchn's default: unset again.
+        press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Up);
+        press(&mut f, KeyCode::Enter);
+        let (c, _) = f
+            .result(&Config::for_name("Dana"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(c.stations.expediter.model, None);
+        assert_eq!(
+            f.origin(Field::Station(Post::Expediter)),
+            "kitchn default (gpt-6-sol)"
+        );
     }
 
     #[test]
@@ -2082,8 +2113,9 @@ mod tests {
     fn switching_the_agent_resets_the_model_and_says_so() {
         let mut f = board_at(Post::Cook);
         press(&mut f, KeyCode::Enter);
-        press(&mut f, KeyCode::Down);
-        press(&mut f, KeyCode::Down);
+        for _ in 0..3 {
+            press(&mut f, KeyCode::Down);
+        }
         press(&mut f, KeyCode::Enter);
         assert_eq!(f.own.cook.model.as_deref(), Some("opus"));
         // Unset is claude already: setting claude keeps the model.
@@ -2097,7 +2129,7 @@ mod tests {
         assert_eq!(f.own.cook.model, None);
         assert_eq!(
             f.take_notice().as_deref(),
-            Some("Cook: codex, model reset to the agent default")
+            Some("Cook: codex, model reset to kitchn's default (gpt-6-sol)")
         );
         assert_eq!(f.take_notice(), None, "said once");
         let lines = board_screen(&f, 120, 36);
@@ -2106,7 +2138,7 @@ mod tests {
             .find(|l| l.contains("Cook "))
             .cloned()
             .unwrap_or_default();
-        assert!(cook.contains("— nova-3 (agent default)"), "{cook}");
+        assert!(cook.contains("— gpt-6-sol"), "{cook}");
     }
 
     #[test]
@@ -2119,26 +2151,84 @@ mod tests {
         press(&mut f, KeyCode::Left);
         assert_eq!(
             f.own.cook.model.as_deref(),
-            Some(kitchn_core::AGENT_DEFAULT)
+            Some(kitchn_core::KITCHN_DEFAULT)
         );
         assert_eq!(
             f.take_notice().as_deref(),
-            Some("Cook: claude, model reset to the agent default")
+            Some("Cook: claude, model reset to kitchn's default (opus)")
         );
         let cook = board_screen(&f, 120, 36)
             .into_iter()
             .find(|l| l.contains("Cook "))
             .unwrap_or_default();
-        assert!(cook.contains("claude    —"), "not the global model: {cook}");
+        assert!(
+            cook.contains("claude    — opus"),
+            "not the global model: {cook}"
+        );
         assert!(
             cook.trim_end().ends_with("eu (global: claude-opus-5-5)"),
             "{cook}"
         );
         save_eu(&f, &mut global);
+        let eu = global.for_project("eu");
         assert_eq!(
-            global.for_project("eu").station(Post::Cook),
-            (Some(Agent::Claude), None),
+            eu.worker(Post::Cook, None, None, Agent::Claude),
+            (Agent::Claude, Some("opus".into())),
             "the global claude-opus-5-5 is not taken"
+        );
+    }
+
+    #[test]
+    fn kitchn_default_and_agent_default_are_stored_apart_for_an_unknown_agent() {
+        // A global inspector model, the inspector's agent left to the
+        // subject: a project picks each default in turn.
+        let mut global = Config::for_name("Dana");
+        global.stations.inspector.model = Some("vega-2".into());
+        let mut f = project_form(&global).models(catalog()).embedded();
+        while f.field() != Field::Station(Post::Inspector) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        for _ in 0..9 {
+            press(&mut f, KeyCode::Up);
+        }
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(
+            f.own.inspector.model.as_deref(),
+            Some(kitchn_core::KITCHN_DEFAULT),
+            "kitchn default, not the agent's"
+        );
+        save_eu(&f, &mut global);
+        let eu = global.for_project("eu");
+        for (agent, want) in [(Agent::Claude, "opus"), (Agent::Codex, "gpt-6-sol")] {
+            assert_eq!(
+                eu.worker(Post::Inspector, None, None, agent).1.as_deref(),
+                Some(want),
+                "the inspector's kitchn default once its agent is known"
+            );
+        }
+        let mut f = project_form(&global).models(catalog()).embedded();
+        while f.field() != Field::Station(Post::Inspector) {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Enter);
+        for _ in 0..9 {
+            press(&mut f, KeyCode::Up);
+        }
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Enter);
+        assert_eq!(
+            f.own.inspector.model.as_deref(),
+            Some(kitchn_core::AGENT_DEFAULT)
+        );
+        save_eu(&f, &mut global);
+        assert_eq!(
+            global
+                .for_project("eu")
+                .worker(Post::Inspector, None, None, Agent::Codex)
+                .1,
+            None,
+            "the agent default passes no model"
         );
     }
 
@@ -2160,6 +2250,7 @@ mod tests {
         for _ in 0..9 {
             press(&mut f, KeyCode::Up);
         }
+        press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Enter);
         save_eu(&f, &mut global);
         assert_eq!(
@@ -2181,8 +2272,10 @@ mod tests {
         }
         press(&mut f, KeyCode::Enter);
         press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Enter);
         press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Up);
         press(&mut f, KeyCode::Up);
         press(&mut f, KeyCode::Enter);
         assert_eq!(f.own.gardener.model, None);
@@ -2210,10 +2303,11 @@ mod tests {
                 .unwrap_or_default()
         };
         assert!(
-            selected(&f).contains("agent default"),
+            selected(&f).contains("kitchn default"),
             "{:#?}",
             board_screen(&f, 90, 30)
         );
+        press(&mut f, KeyCode::Down);
         for i in 0..31 {
             press(&mut f, KeyCode::Down);
             let want = if i < 30 {
@@ -2227,11 +2321,11 @@ mod tests {
                 board_screen(&f, 90, 30)
             );
         }
-        for _ in 0..31 {
+        for _ in 0..32 {
             press(&mut f, KeyCode::Up);
         }
         assert!(
-            selected(&f).contains("agent default"),
+            selected(&f).contains("kitchn default"),
             "{:#?}",
             board_screen(&f, 90, 30)
         );
@@ -2248,6 +2342,7 @@ mod tests {
         while f.field() != Field::Station(Post::Gardener) {
             press(&mut f, KeyCode::Down);
         }
+        f.own.gardener.model = Some(kitchn_core::AGENT_DEFAULT.into());
         let lines = board_screen(&f, 120, 36);
         let row = lines
             .iter()
@@ -2278,6 +2373,7 @@ mod tests {
         press(&mut f, KeyCode::Right);
         press(&mut f, KeyCode::Right);
         press(&mut f, KeyCode::Enter);
+        press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Enter);
         save_eu(&f, &mut global);

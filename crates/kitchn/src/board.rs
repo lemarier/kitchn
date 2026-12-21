@@ -2808,7 +2808,7 @@ mod tests {
         press(&mut app, KeyCode::Left);
         assert_eq!(
             app.message,
-            "Expediter: claude, model reset to the agent default"
+            "Expediter: claude, model reset to kitchn's default (sonnet)"
         );
         let lines = screen(&app, 120, 36);
         assert!(

@@ -424,16 +424,23 @@ fn editor() -> Vec<String> {
 fn stations_summary(c: &Config) -> Vec<String> {
     let mut lines = vec!["# stations (agent · model):".to_owned()];
     for post in Post::ALL {
-        let (agent, model) = c.station(post);
+        let (agent, _) = c.station(post);
+        let model = match c.stations.get(post).model.as_deref() {
+            Some(kitchn_core::AGENT_DEFAULT) => "the agent's default model".to_owned(),
+            Some(m) if m != kitchn_core::KITCHN_DEFAULT => m.to_owned(),
+            Some(_) | None => format!(
+                "{} (default)",
+                crate::model_picker::kitchn_default_shown(post, agent)
+            ),
+        };
         let agent = match (agent, c.stations.get(post).agent) {
             (None, _) => "the other agent".to_owned(),
             (Some(a), None) => format!("{a} (default)"),
             (Some(a), Some(_)) => a.to_string(),
         };
         lines.push(format!(
-            "#   {:<10} {agent} · {}",
-            post.label().to_lowercase(),
-            model.as_deref().unwrap_or("default model")
+            "#   {:<10} {agent} · {model}",
+            post.label().to_lowercase()
         ));
     }
     for (name, p) in &c.projects {
@@ -532,9 +539,9 @@ mod tests {
             lines.get(..4).map(<[String]>::to_vec),
             Some(vec![
                 "# stations (agent · model):".to_owned(),
-                "#   sous-chef  codex · default model".to_owned(),
+                "#   sous-chef  codex · gpt-6-sol (default)".to_owned(),
                 "#   cook       claude (default) · claude-fable-5-2".to_owned(),
-                "#   inspector  the other agent · default model".to_owned(),
+                "#   inspector  the other agent · opus or gpt-6-sol (default)".to_owned(),
             ])
         );
         assert_eq!(

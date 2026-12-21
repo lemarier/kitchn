@@ -1,5 +1,6 @@
 //! Setup's model picker: the small list that opens under a station's row.
-//! "agent default" first, the agent's models, "type a model…" last.
+//! "kitchn default" and "agent default" first, the agent's models, "type a
+//! model…" last.
 
 use kitchn_core::{Agent, Post};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -12,6 +13,8 @@ use crate::models::{Catalog, Model};
 /// One entry of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pick {
+    /// kitchn's default model for the post.
+    Kitchn,
     /// No `--model`: the agent's own default.
     Default,
     /// A model from the catalog.
@@ -27,10 +30,37 @@ pub enum Picked {
     Open,
     /// Closed, nothing chosen.
     Closed,
-    /// Closed with this model (`None`: the agent default).
-    Chose(Option<String>),
+    /// Closed with this choice.
+    Chose(Choice),
     /// Still open: the typed model is refused, for this reason.
     Refused(String),
+}
+
+/// What the owner chose for a station's model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// kitchn's default for the post and agent.
+    Kitchn,
+    /// No `--model`: the agent's own default.
+    AgentDefault,
+    /// This model.
+    Model(String),
+}
+
+/// kitchn's default model for `post` as Setup shows it; for an agent not
+/// known yet (the inspector), both agents' defaults.
+#[must_use]
+pub fn kitchn_default_shown(post: Post, agent: Option<Agent>) -> String {
+    agent.map_or_else(
+        || {
+            format!(
+                "{} or {}",
+                post.default_model(Agent::Claude),
+                post.default_model(Agent::Codex)
+            )
+        },
+        |a| post.default_model(a).to_owned(),
+    )
 }
 
 /// Whether the picker is open, and what it takes.
@@ -58,13 +88,16 @@ pub struct Picker {
     editing: bool,
     /// What the agent default resolves to, when known.
     default: Option<String>,
+    /// kitchn's default for the post, as shown.
+    kitchn: String,
     /// A one-line note above the list: why it has no models.
     note: Option<String>,
 }
 
 impl Picker {
     /// The picker for `post`, run by `agent` (`None`: not known until a
-    /// task runs), whose model is now `current`.
+    /// task runs), whose model setting is now `current` (`None`: unset,
+    /// kitchn's default; [`kitchn_core::AGENT_DEFAULT`]: the agent's).
     #[must_use]
     pub fn open(
         post: Post,
@@ -80,7 +113,8 @@ impl Picker {
                 Some("its agent is the one that did not write the result: choose an agent to list models".to_owned()),
             ),
         };
-        let mut items = Vec::with_capacity(models.len() + 2);
+        let mut items = Vec::with_capacity(models.len() + 3);
+        items.push(Pick::Kitchn);
         items.push(Pick::Default);
         items.extend(models.into_iter().map(Pick::Model));
         items.push(Pick::Type);
@@ -88,7 +122,8 @@ impl Picker {
         // No list: free text. A model not in the list: free text, with it.
         let at = match current {
             _ if note.is_some() => last,
-            None => 0,
+            None | Some(kitchn_core::KITCHN_DEFAULT) => 0,
+            Some(kitchn_core::AGENT_DEFAULT) => 1,
             Some(m) => items
                 .iter()
                 .position(|p| matches!(p, Pick::Model(x) if x.id == m))
@@ -106,6 +141,7 @@ impl Picker {
             },
             editing: typed_here,
             default: agent.and_then(|a| catalog.default_shown(a)),
+            kitchn: kitchn_default_shown(post, agent),
             note,
         }
     }
@@ -160,14 +196,15 @@ impl Picker {
     /// Enter on the selected entry.
     fn take(&mut self) -> Picked {
         match self.items.get(self.at) {
-            Some(Pick::Default) | None => Picked::Chose(None),
-            Some(Pick::Model(m)) => Picked::Chose(Some(m.id.clone())),
+            Some(Pick::Kitchn) | None => Picked::Chose(Choice::Kitchn),
+            Some(Pick::Default) => Picked::Chose(Choice::AgentDefault),
+            Some(Pick::Model(m)) => Picked::Chose(Choice::Model(m.id.clone())),
             Some(Pick::Type) if !self.editing => {
                 self.editing = true;
                 Picked::Open
             }
             Some(Pick::Type) => match typed_model(&self.typed) {
-                Ok(m) => Picked::Chose(Some(m)),
+                Ok(m) => Picked::Chose(Choice::Model(m)),
                 Err(e) => Picked::Refused(e),
             },
         }
@@ -184,7 +221,7 @@ impl Picker {
             .iter()
             .map(|p| match p {
                 Pick::Model(m) => look::width(&m.id),
-                Pick::Default | Pick::Type => 0,
+                Pick::Kitchn | Pick::Default | Pick::Type => 0,
             })
             .max()
             .unwrap_or(0)
@@ -215,6 +252,10 @@ impl Picker {
             };
             let mut row = vec![mark];
             match pick {
+                Pick::Kitchn => {
+                    row.push(strong("kitchn default".into()));
+                    row.push(Span::styled(format!("  {}", self.kitchn), look::quiet()));
+                }
                 Pick::Default => {
                     row.push(strong("agent default".into()));
                     if let Some(d) = &self.default {
@@ -250,7 +291,7 @@ impl Picker {
 pub fn typed_model(text: &str) -> Result<String, String> {
     let m = text.trim();
     if m.is_empty() {
-        return Err("Type a model name, or pick agent default.".into());
+        return Err("Type a model name, or pick a default.".into());
     }
     if m.contains(char::is_whitespace) {
         return Err("A model name has no spaces.".into());
@@ -293,14 +334,18 @@ mod tests {
     fn codex_lists_the_cache_between_default_and_typing() {
         let p = Picker::open(Post::Cook, Some(Agent::Codex), &catalog(), None);
         let lines = text(&p);
-        assert_eq!(lines.len(), 6, "{lines:#?}");
+        assert_eq!(lines.len(), 7, "{lines:#?}");
         assert_eq!(
             lines.first().map(|l| l.trim_end()),
-            Some("  ▸ agent default  nova-3")
+            Some("  ▸ kitchn default  gpt-6-sol")
+        );
+        assert_eq!(
+            lines.get(1).map(|l| l.trim()),
+            Some("agent default  nova-3")
         );
         assert!(
             lines
-                .get(1)
+                .get(2)
                 .is_some_and(|l| l.contains("nova-3") && l.contains("Nova 3"))
         );
         assert_eq!(lines.last().map(|l| l.trim()), Some("type a model…"));
@@ -309,31 +354,51 @@ mod tests {
     #[test]
     fn arrows_and_enter_choose_a_model_or_the_default() {
         let mut p = Picker::open(Post::Cook, Some(Agent::Codex), &catalog(), None);
-        press(&mut p, KeyCode::Down);
-        press(&mut p, KeyCode::Down);
+        for _ in 0..3 {
+            press(&mut p, KeyCode::Down);
+        }
         assert_eq!(
             press(&mut p, KeyCode::Enter),
-            Picked::Chose(Some("nova-3-mini".into()))
+            Picked::Chose(Choice::Model("nova-3-mini".into()))
         );
         let mut p = Picker::open(Post::Cook, Some(Agent::Codex), &catalog(), Some("vega-2"));
-        assert_eq!(p.at, 3, "opens on the current model");
+        assert_eq!(p.at, 4, "opens on the current model");
         for _ in 0..9 {
             press(&mut p, KeyCode::Up);
         }
-        assert_eq!(press(&mut p, KeyCode::Enter), Picked::Chose(None));
+        assert_eq!(press(&mut p, KeyCode::Enter), Picked::Chose(Choice::Kitchn));
+        press(&mut p, KeyCode::Down);
+        assert_eq!(
+            press(&mut p, KeyCode::Enter),
+            Picked::Chose(Choice::AgentDefault)
+        );
+        let mut p = Picker::open(
+            Post::Cook,
+            Some(Agent::Codex),
+            &catalog(),
+            Some(kitchn_core::AGENT_DEFAULT),
+        );
+        assert_eq!(p.at, 1, "opens on the agent default when it is set");
+        let stored = Picker::open(
+            Post::Cook,
+            Some(Agent::Codex),
+            &catalog(),
+            Some(kitchn_core::KITCHN_DEFAULT),
+        );
+        assert_eq!(stored.at, 0, "kitchn's default stored opens on it");
         assert_eq!(press(&mut p, KeyCode::Esc), Picked::Closed);
     }
 
     #[test]
     fn a_click_selects_and_only_enter_takes_it() {
         let mut p = Picker::open(Post::Cook, Some(Agent::Codex), &catalog(), None);
-        p.select(4);
+        p.select(5);
         assert_eq!(p.state(), PickState::List);
         p.select(99);
-        assert_eq!(p.at, 4, "a click past the list changes nothing");
+        assert_eq!(p.at, 5, "a click past the list changes nothing");
         assert_eq!(
             press(&mut p, KeyCode::Enter),
-            Picked::Chose(Some("orion-1".into()))
+            Picked::Chose(Choice::Model("orion-1".into()))
         );
     }
 
@@ -362,26 +427,30 @@ mod tests {
         }
         assert_eq!(
             press(&mut p, KeyCode::Enter),
-            Picked::Chose(Some("my-x".into()))
+            Picked::Chose(Choice::Model("my-x".into()))
         );
         assert!(typed_model("a;b").is_err_and(|e| e.contains("not a model name")));
     }
 
     #[test]
     fn claude_shows_its_aliases_and_what_they_resolve_to() {
-        let p = Picker::open(Post::Cook, Some(Agent::Claude), &catalog(), Some("opus"));
+        let p = Picker::open(Post::Commis, Some(Agent::Claude), &catalog(), Some("opus"));
         let lines = text(&p);
-        assert_eq!(lines.len(), 6, "{lines:#?}");
-        let opus = lines.get(2).cloned().unwrap_or_default();
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        let opus = lines.get(3).cloned().unwrap_or_default();
         assert!(
             opus.contains("▸ opus") && opus.contains("claude-opus-5-5"),
             "{opus}"
         );
-        assert_eq!(lines.get(3).map(|l| l.trim()), Some("sonnet"));
+        assert_eq!(lines.get(4).map(|l| l.trim()), Some("sonnet"));
         assert_eq!(
             lines.first().map(|l| l.trim()),
+            Some("kitchn default  sonnet")
+        );
+        assert_eq!(
+            lines.get(1).map(|l| l.trim()),
             Some("agent default"),
-            "default unknown"
+            "the agent's own default unknown"
         );
     }
 
@@ -391,7 +460,7 @@ mod tests {
         c.codex = Err(CacheProblem::Missing);
         let mut p = Picker::open(Post::Expediter, Some(Agent::Codex), &c, Some("old-1"));
         let lines = text(&p);
-        assert_eq!(lines.len(), 3, "a note, the default, typing: {lines:#?}");
+        assert_eq!(lines.len(), 4, "a note, the defaults, typing: {lines:#?}");
         assert!(
             lines
                 .first()
@@ -405,7 +474,7 @@ mod tests {
         press(&mut p, KeyCode::Char('b'));
         assert_eq!(
             press(&mut p, KeyCode::Enter),
-            Picked::Chose(Some("old-1b".into()))
+            Picked::Chose(Choice::Model("old-1b".into()))
         );
         c.codex = Err(CacheProblem::Malformed("expected a map".into()));
         let lines = text(&Picker::open(Post::Expediter, Some(Agent::Codex), &c, None));
@@ -419,7 +488,11 @@ mod tests {
     fn an_unknown_agent_offers_only_default_and_typing() {
         let p = Picker::open(Post::Inspector, None, &catalog(), None);
         let lines = text(&p);
-        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert_eq!(lines.len(), 4, "{lines:#?}");
         assert!(lines.first().is_some_and(|l| l.contains("choose an agent")));
+        assert_eq!(
+            lines.get(1).map(|l| l.trim()),
+            Some("kitchn default  opus or gpt-6-sol")
+        );
     }
 }

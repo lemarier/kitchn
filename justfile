@@ -69,6 +69,26 @@ recordings *scenes:
     PYTHONDONTWRITEBYTECODE=1 python3 apps/website/recordings/record.py \
         "$target/debug/kitchn" apps/website/recordings {{scenes}}
 
+# Records the website's scenes (apps/website/scenes/<name>.json): real
+# terminal panes on a scratch Rex server, then their posters. No names: all.
+website-scene *names:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/website/scenes
+    cargo build -p kitchn --bin kitchn --locked --offline
+    target=$(cargo metadata --format-version 1 --no-deps --locked --offline \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+    names="{{names}}"
+    if [ -z "$names" ]; then
+        names=$(cd apps/website/scenes && ls *.json | sed 's/\.json$//' | tr '\n' ' ')
+    fi
+    # shellcheck disable=SC2086 # one word per scene
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/website/scenes/record.py "$target/debug/kitchn" $names
+    # shellcheck disable=SC2086
+    (cd apps/website && node scenes/poster.mjs $names)
+    # The recordings in the site's JSON format, as `just check` expects.
+    (cd apps/website && pnpm exec biome format --write src/data/scenes >/dev/null)
+
 # Publishes getkitchn.com. Needs Cloudflare access; never part of checks.
 website-deploy:
     pnpm --filter website run deploy

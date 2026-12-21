@@ -11,6 +11,8 @@ local HOME = os.getenv("HOME")
 -- one that wrote this file (KITCHN_SELF, on the first line), else kitchn on
 -- PATH.
 local KITCHN = os.getenv("KITCHN_BIN") or KITCHN_SELF or "kitchn"
+-- Logs an event; set below, once ENV is known.
+local log
 -- Whether the binary is there; the first miss is logged, once. A bare name
 -- is left to PATH.
 local missing_logged = false
@@ -20,7 +22,7 @@ local function installed(path)
   if ok and f then f:close() return true end
   if not missing_logged then
     missing_logged = true
-    rex.log("warn", "kitchn not found at " .. path .. " (set KITCHN_BIN); the watcher does nothing until it is there")
+    log("warn", "kitchn not found at " .. path .. " (set KITCHN_BIN); the watcher does nothing until it is there")
   end
   return false
 end
@@ -36,6 +38,19 @@ local ENV = {
 }
 local SWEEP = 30
 
+-- Each event goes to Rex's log, its detail (a command's output) included,
+-- and its own words alone to watch.log through `kitchn watch-log`, which
+-- redacts, keeps the file private and caps it; the board's System view
+-- reads it.
+log = function(level, msg, detail)
+  if msg == nil then level, msg = "info", level end
+  local full = detail and (msg .. ": " .. detail) or msg
+  if level == "info" then rex.log(full) else rex.log(level, full) end
+  if installed(KITCHN) then
+    rex.exec({ KITCHN, "watch-log", level, msg }, { env = ENV, timeout = 5 })
+  end
+end
+
 local known = {}  -- task id -> last state seen
 local blocks = {} -- block id -> task id
 
@@ -49,7 +64,7 @@ local function status(ids)
   for _, id in ipairs(ids or {}) do argv[#argv + 1] = id end
   local r = rex.exec(argv, { env = ENV, timeout = 30 })
   if not r or not r.ok then
-    rex.log("warn", "kitchn status failed: " .. (r and r.stderr or "could not start kitchn"))
+    log("warn", "kitchn status failed", r and r.stderr or "could not start kitchn")
     return {}
   end
   return rex.json.decode(r.stdout) or {}
@@ -81,10 +96,10 @@ local function tell(t)
       { env = ENV, timeout = 5 })
     if not (r and r.ok) then
       unread_ok = false
-      rex.log("warn", "cannot mark tabs unread (turn on Remote Control in Rex.app): " .. (r and r.stderr or ""))
+      log("warn", "cannot mark tabs unread (turn on Remote Control in Rex.app)", r and r.stderr or "")
     end
   end
-  rex.log(title)
+  log(title)
 end
 
 -- Long kitchn commands run detached so the watcher keeps reacting to events.

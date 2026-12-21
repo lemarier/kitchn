@@ -88,6 +88,153 @@ pub fn watcher_pid(home: &Home) -> Option<String> {
     running(&pid).then_some(pid)
 }
 
+/// How serious a watcher event is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum EventLevel {
+    /// Something happened.
+    Info,
+    /// Something did not work.
+    Warn,
+    /// Something broke.
+    Error,
+}
+
+impl std::fmt::Display for EventLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        })
+    }
+}
+
+/// Past this, watch.log moves to watch.log.1 (one kept) and starts again.
+const LOG_MAX: u64 = 1024 * 1024;
+
+/// Words that name a secret in `name=value` or `name: value`.
+const SECRET_NAMES: [&str; 8] = [
+    "token",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "auth",
+    "credential",
+    "cookie",
+];
+
+/// Prefixes of well-known tokens.
+const TOKEN_PREFIXES: [&str; 12] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "ASIA",
+];
+
+/// What stands in for a removed secret.
+const REDACTED: &str = "[redacted]";
+
+/// `text` safe for watch.log: one line; URLs without their user info,
+/// query or fragment; the value of anything named like a secret, a word
+/// after `Bearer`, well-known tokens and long opaque runs replaced.
+#[must_use]
+pub fn redact(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut bearer = false;
+    for word in text.split_whitespace() {
+        if bearer {
+            bearer = false;
+            out.push(REDACTED.to_owned());
+            continue;
+        }
+        bearer = word.eq_ignore_ascii_case("bearer");
+        out.push(redact_word(word));
+    }
+    out.join(" ")
+}
+
+/// One whitespace-free word of [`redact`].
+fn redact_word(word: &str) -> String {
+    if let Some(at) = word.find("://") {
+        let (scheme, rest) = word.split_at(at + 3);
+        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        let rest = rest.get(..end).unwrap_or(rest);
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(host_end);
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        return format!("{scheme}{host}{path}");
+    }
+    if let Some(at) = word.find(['=', ':']) {
+        let name = word.get(..at).unwrap_or_default().to_ascii_lowercase();
+        let value = word.get(at + 1..).unwrap_or_default();
+        if !value.is_empty() && SECRET_NAMES.iter().any(|s| name.contains(s)) {
+            return format!("{}{REDACTED}", word.get(..=at).unwrap_or_default());
+        }
+    }
+    let bare = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+    if TOKEN_PREFIXES
+        .iter()
+        .any(|p| bare.starts_with(p) && bare.len() > p.len() + 8)
+        || opaque(bare)
+    {
+        return word.replace(bare, REDACTED);
+    }
+    word.to_owned()
+}
+
+/// A long run of letters and digits with no word break: a key or a hash.
+fn opaque(word: &str) -> bool {
+    word.len() >= 32
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_'))
+        && word.chars().any(|c| c.is_ascii_digit())
+        && word.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Appends one event, redacted, to `home`'s watch.log: created readable by
+/// the owner only, moved to watch.log.1 once past [`LOG_MAX`].
+///
+/// # Errors
+/// When the log cannot be written.
+pub fn append_event(home: &Home, level: EventLevel, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let path = home.root().join("watch.log");
+    if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
+        fs::rename(&path, home.root().join("watch.log.1"))
+            .with_context(|| format!("rotating {}", path.display()))?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    // A file made before this rule may be wider.
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restricting {}", path.display()))?;
+    writeln!(file, "{} {level} {}", now_utc(), redact(text))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// `kitchn watch-log <level> <text>`: the watcher's event, into watch.log.
+///
+/// # Errors
+/// When kitchn's home cannot be found or the log cannot be written.
+pub fn run_log(level: EventLevel, text: &str) -> Result<()> {
+    append_event(&Home::from_env()?, level, text)
+}
+
 /// Writes the script where `rex do` can read it, and returns its path.
 fn install_script(home: &Home, exe: &str) -> Result<PathBuf> {
     let dir = home.root().join("rex");
@@ -171,6 +318,78 @@ pub fn run(tab: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_strips_credentials_from_urls_and_tokens() {
+        // Synthetic secrets only.
+        let line = "push failed: https://dana:hunter2@git.acme.test/acme/api.git?access_token=abc123#x \
+                    with ghp_0123456789abcdefABCDEF0123456789abcd and api_key=s3cr3t \
+                    Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 \
+                    blob Zm9vYmFyYmF6cXV4cXV1eDEyMzQ1Njc4OTAxMjM0NTY3";
+        let got = redact(line);
+        assert_eq!(
+            got,
+            "push failed: https://git.acme.test/acme/api.git \
+             with [redacted] and api_key=[redacted] \
+             Authorization: Bearer [redacted] \
+             blob [redacted]"
+        );
+        for secret in ["dana", "hunter2", "abc123", "ghp_", "s3cr3t", "eyJ", "Zm9v"] {
+            assert!(!got.contains(secret), "{secret} left in {got}");
+        }
+    }
+
+    #[test]
+    fn redaction_keeps_kitchns_own_words() {
+        let line =
+            "kitchn: cook #37 done kitchen-usage-per-provider-on-the-inspect-1 state=blocked";
+        assert_eq!(redact(line), line);
+        assert_eq!(redact("a\nb\tc"), "a b c");
+        assert_eq!(redact(""), "");
+        assert_eq!(
+            redact("https://git.acme.test/acme"),
+            "https://git.acme.test/acme"
+        );
+        assert_eq!(redact("sk-short"), "sk-short");
+    }
+
+    #[test]
+    fn events_are_written_redacted_private_and_capped() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let log = tmp.path().join("watch.log");
+        assert!(
+            append_event(
+                &home,
+                EventLevel::Warn,
+                "token=abc123 at https://u:p@h.test/x"
+            )
+            .is_ok()
+        );
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            text.ends_with(" warn token=[redacted] at https://h.test/x\n"),
+            "{text}"
+        );
+        let mode = fs::metadata(&log).map_or(0, |m| m.permissions().mode() & 0o777);
+        assert_eq!(mode, 0o600);
+        // A wider file is narrowed.
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(append_event(&home, EventLevel::Info, "again").is_ok());
+        let mode = fs::metadata(&log).map_or(0, |m| m.permissions().mode() & 0o777);
+        assert_eq!(mode, 0o600);
+        // Past the cap it rotates, keeping one.
+        let big = "x".repeat(usize::try_from(LOG_MAX).unwrap_or(0) + 1);
+        fs::write(&log, big).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(append_event(&home, EventLevel::Info, "fresh").is_ok());
+        assert!(fs::read_to_string(&log).is_ok_and(|t| t.ends_with(
+            " info fresh
+"
+        )));
+        assert!(fs::metadata(tmp.path().join("watch.log.1")).is_ok_and(|m| m.len() > LOG_MAX));
+    }
 
     #[test]
     fn running_rejects_junk_and_dead_ids() {

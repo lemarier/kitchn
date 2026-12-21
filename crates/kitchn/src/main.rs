@@ -392,6 +392,15 @@ enum Command {
         #[arg(long)]
         since: Option<String>,
     },
+    /// Append one of the watcher's events, redacted, to watch.log. Run by
+    /// the watcher, not by hand.
+    #[command(hide = true)]
+    WatchLog {
+        /// How serious it is.
+        level: watch::EventLevel,
+        /// The event, in kitchn's own words.
+        text: String,
+    },
     /// Run kitchn's Rex watcher (events, hand-backs, tidy, disk).
     Watch {
         /// Start it in its own tab instead of this terminal.
@@ -1015,6 +1024,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Watch { tab } => watch::run(tab),
+        Command::WatchLog { level, text } => watch::run_log(level, &text),
         Command::Sous { action, dir, force } => souschef(action, &dir, force),
         Command::Ask {
             task,

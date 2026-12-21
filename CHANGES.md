@@ -9,7 +9,8 @@ them.
 
 - Cooks answer a self-check and run `kitchn rebase` before reporting;
   inspections start on the current base. `kitchn tell --quick` runs a
-  mechanical order on a fast model.
+  mechanical order on a fast model. `kitchn souschef refresh` restarts a
+  long sous-chef with a handoff, on the owner's yes.
 - `kitchn adopt <pr>` takes an open pull request on as a task, a stack
   with `--stack`; pushes go only to its branch. Also in the palette and `a`
   on Issues.

@@ -350,7 +350,7 @@ impl<'a> Sous<'a> {
         self.dir().join("off").exists()
     }
 
-    fn journal(&self) -> PathBuf {
+    pub(crate) fn journal(&self) -> PathBuf {
         self.dir().join("journal.md")
     }
 
@@ -411,7 +411,7 @@ fn session_in(projects: &Path, uuid: &str) -> bool {
 
 /// The project behind a folder: its checkout, name, and GitHub name (from the
 /// sous-chef's record when there is one, to spare a `gh` call).
-fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
+pub(crate) fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
     // A workspace folder, or a checkout inside one kitchn new ran on: the workspace.
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if !crate::workspace::members(&dir).is_empty() {
@@ -1207,7 +1207,7 @@ fn admit(home: &Home, sous: &Sous<'_>, now: u64, force: bool, trigger: Trigger) 
                 keepalive::raise_notice(home, sous.name())?;
                 return Ok(false);
             }
-            Trigger::Owner | Trigger::Answer => {}
+            Trigger::Owner | Trigger::Answer | Trigger::Refresh => {}
         }
     }
     sous.note_start(now, force)?;

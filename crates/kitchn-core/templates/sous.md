@@ -155,6 +155,10 @@ Without asking:
 - `{{ kitchn }} rebase <task>`: put a cook's branch on its target's current
   head when that rebases cleanly; `kitchn inspect` does it before every cook
   inspection.
+- `{{ kitchn }} souschef refresh`: when your conversation has grown long (the
+  board shows your context size), ask {{ owner }} for a fresh one. kitchn
+  writes your handoff and asks on the board; only a yes restarts you, with
+  the handoff as your first message. Keep your journal current first.
 - `{{ kitchn }} done <task> "<why>"`: mark a cook finished when its work is
   settled (pushed, or nothing left to do) but it sits idle: the heartbeat tells
   you when one has been idle five minutes. `{{ kitchn }} tidy` then closes its tab.

@@ -43,6 +43,9 @@ pub enum Trigger {
     Auto(Cause),
     /// The owner answered the notice "reopen it": one start past the cap.
     Answer,
+    /// The owner said yes to a fresh conversation (`kitchn souschef
+    /// refresh`): one start past the cap, without its old session.
+    Refresh,
 }
 
 impl fmt::Display for Trigger {
@@ -53,6 +56,7 @@ impl fmt::Display for Trigger {
             Self::Auto(Cause::RexEvent) => "Rex reporting its pane closed",
             Self::Auto(Cause::Sweep) => "the keep-alive sweep",
             Self::Answer => "the owner's answer to the keeps-closing notice",
+            Self::Refresh => "the owner's yes to a fresh conversation",
         })
     }
 }
@@ -64,7 +68,9 @@ impl Trigger {
     fn patience(self) -> Duration {
         match self {
             Self::Auto(Cause::RexEvent | Cause::Sweep) => Duration::ZERO,
-            Self::Owner | Self::Answer | Self::Auto(Cause::PaneGone) => Duration::from_secs(60),
+            Self::Owner | Self::Answer | Self::Refresh | Self::Auto(Cause::PaneGone) => {
+                Duration::from_secs(60)
+            }
         }
     }
 }

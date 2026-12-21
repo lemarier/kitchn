@@ -536,6 +536,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
             read: true,
             block: None,
             fresh,
+            context: None,
         })
         .collect();
     Snapshot {

@@ -240,6 +240,8 @@ pub enum Source {
     Job,
     /// The pass sent a landing's history back.
     Pass,
+    /// A fresh conversation's handoff (`kitchn souschef refresh`).
+    Refresh,
 }
 
 impl fmt::Display for Source {
@@ -255,6 +257,7 @@ impl fmt::Display for Source {
             Self::Incident => "incident",
             Self::Job => "job",
             Self::Pass => "pass",
+            Self::Refresh => "refresh",
         })
     }
 }
@@ -273,6 +276,7 @@ impl FromStr for Source {
             "incident" => Ok(Self::Incident),
             "job" => Ok(Self::Job),
             "pass" => Ok(Self::Pass),
+            "refresh" => Ok(Self::Refresh),
             _ => bail!("{s:?} is not a kitchn source"),
         }
     }
@@ -1244,6 +1248,7 @@ mod tests {
             Source::Incident,
             Source::Job,
             Source::Pass,
+            Source::Refresh,
         ] {
             let kitchn = Sender::Kitchn(source);
             ok(kitchn.check(&Key::line()));

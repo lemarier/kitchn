@@ -74,6 +74,7 @@ kitchn souschef ensure [-C <dir>] [--force] [--all [--closed <pane>]]
 kitchn souschef tell <text> [-C <dir>] [--json]
 kitchn souschef reply <id> <text> [--json]
 kitchn souschef messages [-C <dir>] [--json]
+kitchn souschef refresh [-C <dir>]
 kitchn souschef on [-C <dir>]
 kitchn souschef off [-C <dir>]
 kitchn souschef list
@@ -94,6 +95,7 @@ while typing it, so it may have arrived; it is never typed twice).
 | --- | --- |
 | `ensure` | Start or reopen it, with its board. |
 | `tell <text>` | Type a line into it. A closed one is reopened with the line. |
+| `refresh` | Write its handoff (journal tail, open tasks, pending questions, decisions) to `$KR_HOME/sous/<project>/refresh-handoff.md` and ask you on the board. `refresh it` closes its tab and starts a fresh conversation, through its usual launch, with the handoff written again as its first message; `keep it` changes nothing. Asked by the sous-chef or you, never a worker. |
 | `on` | Turn it on again. |
 | `off` | Turn it off and close its tab. |
 | `list` | Every project's sous-chef, as JSON. |

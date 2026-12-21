@@ -177,6 +177,8 @@ struct SousRow {
     block: Option<kitchn_core::BlockId>,
     /// It last started fresh: its session could not be resumed.
     fresh: bool,
+    /// How full its context is, when Claude reported it.
+    context: Option<crate::refresh::SousContext>,
 }
 
 /// Everything on screen, read in one pass.
@@ -285,12 +287,14 @@ fn sous(home: &Home, project: Option<&str>) -> Vec<SousRow> {
                 .and_then(|b| kitchn_core::BlockId::new(b).ok());
             let off = d.path().join("off").exists();
             let fresh = v.get("fresh_start").is_some_and(|f| !f.is_null());
+            let context = crate::refresh::load_context(&crate::sous::Sous::new(home, &name));
             (!off && project.is_none_or(|p| p == name)).then_some(SousRow {
                 name,
                 alive: None,
                 read: false,
                 block,
                 fresh,
+                context,
             })
         })
         .collect();
@@ -4701,6 +4705,7 @@ mod tests {
             read: true,
             block: None,
             fresh: false,
+            context: None,
         };
         assert!(stuck_questions_of_off_sous(&home, None, &[shown]).is_empty());
     }

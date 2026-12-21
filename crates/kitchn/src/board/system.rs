@@ -28,7 +28,14 @@ pub(super) fn sous_label(snap: &Snapshot, named: bool) -> String {
     let fresh = |f| if f { " fresh" } else { "" };
     match snap.sous.as_slice() {
         [] => String::new(),
-        [one] => format!("{} sous-chef{}", dot(one), fresh(one.fresh)),
+        [one] => format!(
+            "{} sous-chef{}{}",
+            dot(one),
+            fresh(one.fresh),
+            one.context
+                .as_ref()
+                .map_or_else(String::new, |c| format!(" {}", c.short()))
+        ),
         many if named => many
             .iter()
             .map(|s| format!("{} {}{}", dot(s), s.name, fresh(s.fresh)))
@@ -156,6 +163,9 @@ pub(super) fn system_lines(
         if s.fresh {
             row.push(Span::styled(" · started fresh", quiet()));
         }
+        if let Some(c) = &s.context {
+            row.push(Span::styled(format!(" · context {}", c.said()), quiet()));
+        }
         lines.push(Line::from(row));
     }
     lines.push(Line::from(vec![
@@ -185,6 +195,7 @@ mod tests {
             read: true,
             block: None,
             fresh: false,
+            context: None,
         };
         let snap = Snapshot {
             sous: vec![
@@ -210,5 +221,26 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(sous_label(&unread, false), "… sous-chef");
+        // Its context, when Claude reported it.
+        let mut full = row("shop", Some(true));
+        full.context = Some(crate::refresh::SousContext {
+            tokens: Some(120_000),
+            size: Some(200_000),
+            percent: Some(61.6),
+        });
+        let one = Snapshot {
+            sous: vec![full],
+            ..Snapshot::default()
+        };
+        assert_eq!(sous_label(&one, false), "● sous-chef 62%");
+        let text: String = system_lines(&one, 80, crate::usage::Zone::utc())
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("● shop running · context 62% of 200k"),
+            "{text}"
+        );
     }
 }

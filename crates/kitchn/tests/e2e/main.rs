@@ -20,6 +20,7 @@ mod memory;
 mod messages;
 mod new_project;
 mod questions;
+mod refresh;
 mod restart;
 mod safety;
 mod secrets;

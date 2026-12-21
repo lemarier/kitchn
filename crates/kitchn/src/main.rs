@@ -58,6 +58,7 @@ mod proc_env;
 mod procs;
 mod push;
 mod rebase;
+mod refresh;
 mod remote_host;
 mod repo;
 mod research;
@@ -993,6 +994,14 @@ enum SousAction {
         #[arg(long)]
         json: bool,
     },
+    /// Ask the owner (a board question) to restart it with a fresh
+    /// conversation; kitchn writes its handoff (journal tail, open tasks,
+    /// pending questions, decisions) and, on a yes, starts it with that.
+    Refresh {
+        /// Apply the owner's yes to this question (kitchn runs it).
+        #[arg(long, hide = true)]
+        apply: Option<u32>,
+    },
     /// Turn it on again.
     On,
     /// Turn it off and close its tab.
@@ -1019,6 +1028,8 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
         SousAction::Notice { source, text } => sous::run_notice(dir, source, &text),
         SousAction::Reply { id, text, json } => message::run_reply(&id, &text, json),
         SousAction::Messages { json } => message::run_messages(dir, json),
+        SousAction::Refresh { apply: None } => refresh::run_ask(dir),
+        SousAction::Refresh { apply: Some(n) } => refresh::run_apply(dir, n),
         SousAction::On => sous::switch(dir, true),
         SousAction::Off => sous::switch(dir, false),
         SousAction::List => sous::list(),

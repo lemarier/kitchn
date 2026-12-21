@@ -540,6 +540,10 @@ pub fn run_status_line() {
     let windows = claude_payload_windows(&String::from_utf8_lossy(&payload), now_secs());
     if let Ok(home) = Home::from_env() {
         let _ = save_claude(&claude_path(&home), &windows);
+        // A sous-chef's context size, for the board.
+        if let Ok(task) = std::env::var("KR_TASK") {
+            crate::refresh::save_context(&home, &task, &String::from_utf8_lossy(&payload));
+        }
     }
     let out = claude_dir()
         .and_then(|d| user_status_command(&d))

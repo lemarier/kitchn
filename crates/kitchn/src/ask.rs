@@ -592,6 +592,14 @@ fn answer_kitchn_asked(
         crate::sync::answer(home, sous, &sous_meta.root, n, text, by.recorded())?;
         return Ok(true);
     }
+    // A fresh conversation: the owner's answer refreshes it or keeps it.
+    if let Some(n) = crate::refresh::answered(home, sous, only) {
+        owner_answers(home, sous, caller, by).with_context(|| {
+            format!("only the owner answers Q{n}, the refresh of its conversation")
+        })?;
+        crate::refresh::answer(home, rex, sous_meta, n, text, by.recorded(), caller)?;
+        return Ok(true);
+    }
     if let Some((n, about)) = crate::incident::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about {about} being stuck"))?;
@@ -603,6 +611,15 @@ fn answer_kitchn_asked(
             .with_context(|| format!("only the owner answers Q{n}, which cooks to release"))?;
         crate::disk::answer_release(home, sous, n, text, by.recorded())?;
         return Ok(true);
+    }
+    if only.is_none()
+        && let Some(n) = crate::refresh::open_request(home, sous)
+    {
+        bail!(
+            "name the question with --q: Q{n} asks to refresh the sous-chef's conversation and takes {} or {}",
+            crate::refresh::REFRESH,
+            crate::refresh::KEEP
+        );
     }
     if only.is_none() {
         if let Some(n) = crate::disk::open_release(home, sous) {

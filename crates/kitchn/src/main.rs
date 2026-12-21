@@ -74,6 +74,7 @@ mod sync;
 #[cfg(test)]
 mod test_rex;
 mod tidy;
+mod time_use;
 mod trust;
 mod usage;
 mod util;
@@ -813,6 +814,15 @@ enum StatsWhat {
         #[arg(long)]
         json: bool,
     },
+    /// Where each task's time went: build, test, think, wait, other and
+    /// idle, from its hooks, its questions and its inspections.
+    Time {
+        /// Only this task, with the programs that ran longest.
+        task: Option<String>,
+        /// The rows as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1196,6 +1206,9 @@ fn run_numbers(cmd: &Command) -> Result<()> {
         Command::Stats {
             what: StatsWhat::Models { json },
         } => stats::run_models(*json),
+        Command::Stats {
+            what: StatsWhat::Time { task, json },
+        } => time_use::run(task.as_deref(), *json),
         // As the other runners' let-else: `run` passes only these.
         _ => anyhow::bail!("not a usage or stats command"),
     }

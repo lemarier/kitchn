@@ -487,6 +487,13 @@ pub fn run_hook(phase: &str) {
     let Ok(id) = TaskId::new(&task) else { return };
     // A turn starts: what was typed into the pane before is read.
     if phase == "prompt" {
+        crate::time_use::log_turn(
+            &home,
+            &id,
+            &crate::time_use::TurnMark::Prompt {
+                at: kitchn_core::now_utc_millis(),
+            },
+        );
         crate::message::turn_started(&home, &id);
         return;
     }
@@ -520,6 +527,13 @@ pub fn run_hook(phase: &str) {
             );
             return;
         }
+        crate::time_use::log_turn(
+            &home,
+            &id,
+            &crate::time_use::TurnMark::Stop {
+                at: turn.at.clone(),
+            },
+        );
         if let Ok(json) = serde_json::to_string(&turn) {
             let _ = kitchn_core::private::write(home.task_dir(&id).join("turn.json"), json);
         }

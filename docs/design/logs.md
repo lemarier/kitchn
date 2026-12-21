@@ -55,6 +55,7 @@ are never deleted.
 | `tasks/<id>/activity.jsonl` | pings, events, guard notes, the agent's last message (heartbeat) | redacted on write and on read | forever; 600 characters an entry |
 | `runs.jsonl` | the run ledger: role, agent, model, usage, verdict, a failure's cause line | redacted | forever |
 | `tasks/<id>/runs.jsonl` | every command the agent runs (hook), its description and words | redacted | forever; command cut to 2000 characters |
+| `tasks/<id>/turns.jsonl` | when each turn started and ended (prompt and stop hooks), for `kitchn stats time` | times only | forever; stops growing at 1 MiB |
 | `tasks/<id>/turn.json` | the agent's last message | redacted | replaced each turn; last 4000 characters |
 | `tasks/<id>/questions.jsonl` | questions, options, answers | redacted | forever |
 | `messages/<id>.json` | messages between owner, sous-chefs and tasks | redacted | 30 days once settled |

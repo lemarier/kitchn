@@ -18,6 +18,8 @@ them.
 - `kitchn setup` installs kitchn's skill from the binary and links it for
   Claude and Codex; no hand-made link. `kitchn setup --check` says when it
   needs updating.
+- `kitchn stats time` and the board show where a task's time went: build,
+  test, think, wait, idle.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

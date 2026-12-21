@@ -1201,6 +1201,7 @@ impl Demo {
             pr: extra.and_then(|e| e.pr.clone()),
             commits: extra.map(|e| e.commits.clone()).unwrap_or_default(),
             diff: extra.and_then(|e| e.diff),
+            time: None,
         })
     }
 }

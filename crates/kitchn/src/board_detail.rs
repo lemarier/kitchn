@@ -228,6 +228,9 @@ pub struct Detail {
     /// Their size: lines added, lines removed, files changed. None when
     /// git could not read the branch.
     pub diff: Option<(u64, u64, usize)>,
+    /// Where its time went (`build 41m · test 52m · think 18m`), when its
+    /// hooks logged any.
+    pub time: Option<String>,
 }
 
 impl Detail {
@@ -253,7 +256,13 @@ impl Detail {
             .then(|| crate::push::branch_work(&meta))
             .flatten();
         let diff = work.as_ref().map(crate::push::BranchWork::size);
+        let entries = kitchn_core::read_runs(home)
+            .map(|ledger| ledger.entries)
+            .unwrap_or_default();
+        let time = crate::time_use::of_task(home, &meta, &entries, crate::time_use::now_millis())
+            .and_then(|t| crate::time_use::line(&t.totals));
         Self {
+            time,
             commits: work.map(|w| w.commits).unwrap_or_default(),
             diff,
             pr: crate::ci::saved(home, &meta),

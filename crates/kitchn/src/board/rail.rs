@@ -1160,6 +1160,14 @@ fn doing_lines(d: &Detail, now: &str, room: usize) -> Vec<Line<'static>> {
             room,
         ));
     }
+    if let Some(time) = &d.time {
+        lines.push(row(
+            "time",
+            vec![Span::from(time.clone())],
+            Vec::new(),
+            room,
+        ));
+    }
     lines
 }
 

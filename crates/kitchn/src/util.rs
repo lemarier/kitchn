@@ -84,6 +84,13 @@ pub fn human_kb(kb: u64) -> String {
     }
 }
 
+/// A GitHub token's shape for redaction tests, built at run time so no
+/// token-shaped literal sits in the source.
+#[cfg(test)]
+pub(crate) fn fake_github_token() -> String {
+    format!("gh{}_{}", 'p', "a".repeat(36))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -36,7 +36,7 @@ consent: nothing that needed the answer goes ahead.
 On the board, select the question, pick a quick answer or type your own, and
 confirm it in the [confirm box](/docs/guides/board/#the-confirm-box). Or tell
 the sous-chef in its tab: it records your words as your answer with
-`kitchn answer --by owner --relayed`, so the board closes the question too.
+`kitchn answer --relayed`, so the board drops the question too.
 
 The sous-chef answers its cooks with `kitchn answer <task> "<text>"`. Either
 way, the answer is recorded first, then typed into the asking tab.

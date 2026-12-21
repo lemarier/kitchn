@@ -739,6 +739,8 @@ mod tests {
             "# Sous-chef brief: o/eu",
             "/bin/kitchn board eu",
             "/bin/kitchn answer <task>",
+            "record it\nat once so the board drops it: `/bin/kitchn answer --relayed [--q <n>] <task>\n\"<",
+            "Questions still start on\nthe board.",
             "/s/planning.md",
             "Never: edit files",
         ] {

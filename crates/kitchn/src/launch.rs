@@ -242,6 +242,7 @@ pub const QUIET_PLUGINS: &[&str] = &["next-steps@claude-community"];
 ///   the board and prints the user's own status line.
 #[must_use]
 pub fn claude_settings(kitchn: &str) -> String {
+    let mut settings = quiet_settings();
     let hook = |phase: &str| {
         serde_json::json!([{ "hooks": [{
             "type": "command",
@@ -249,15 +250,9 @@ pub fn claude_settings(kitchn: &str) -> String {
             "timeout": 5
         }]}])
     };
-    serde_json::json!({
-        "promptSuggestionEnabled": false,
-        "spinnerTipsEnabled": false,
-        "awaySummaryEnabled": false,
-        "enabledPlugins": QUIET_PLUGINS
-            .iter()
-            .map(|p| ((*p).to_owned(), serde_json::Value::Bool(false)))
-            .collect::<serde_json::Map<_, _>>(),
-        "hooks": {
+    settings.insert(
+        "hooks".into(),
+        serde_json::json!({
             // Says which pane is the agent's as soon as it starts.
             "SessionStart": hook("start"),
             "PreToolUse": hook("pre"),
@@ -266,14 +261,35 @@ pub fn claude_settings(kitchn: &str) -> String {
             "UserPromptSubmit": hook("prompt"),
             "SubagentStart": hook("subagent-start"),
             "SubagentStop": hook("subagent-stop")
-        },
-        "statusLine": {
+        }),
+    );
+    settings.insert(
+        "statusLine".into(),
+        serde_json::json!({
             "type": "command",
             "command": format!("'{}' statusline", kitchn.replace('\'', r"'\''")),
             "padding": 0
-        }
-    })
-    .to_string()
+        }),
+    );
+    serde_json::Value::Object(settings).to_string()
+}
+
+/// The settings that keep any Claude run kitchn starts free of suggestions:
+/// no prompt suggestions, spinner tips or recaps, and [`QUIET_PLUGINS`] off.
+/// Headless runs (`claude -p`) take these alone: they have no tab for hooks
+/// or a status line.
+#[must_use]
+pub fn quiet_settings() -> serde_json::Map<String, serde_json::Value> {
+    let plugins: serde_json::Map<_, _> = QUIET_PLUGINS
+        .iter()
+        .map(|p| ((*p).to_owned(), serde_json::Value::Bool(false)))
+        .collect();
+    serde_json::Map::from_iter([
+        ("promptSuggestionEnabled".to_owned(), false.into()),
+        ("spinnerTipsEnabled".to_owned(), false.into()),
+        ("awaySummaryEnabled".to_owned(), false.into()),
+        ("enabledPlugins".to_owned(), plugins.into()),
+    ])
 }
 
 /// The hook command for `phase`, quoted for a POSIX shell.

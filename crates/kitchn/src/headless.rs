@@ -502,6 +502,29 @@ fn read_events(
     (rx, reader)
 }
 
+/// A headless Claude run's arguments before its prompt: print mode, plan
+/// permissions, streamed events, and kitchn's quiet settings (the owner's
+/// suggestion plugins off), then `budget`'s flags and `extra`. The run it
+/// falls back to from Codex takes the same.
+fn claude_args(budget: impl IntoIterator<Item = String>, extra: &[String]) -> Vec<String> {
+    let quiet = serde_json::Value::Object(crate::launch::quiet_settings()).to_string();
+    [
+        "-p",
+        "--permission-mode",
+        "plan",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--settings",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain([quiet])
+    .chain(budget)
+    .chain(extra.iter().cloned())
+    .collect()
+}
+
 fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started> {
     let log_path = run.log();
     let log = kitchn_core::private::create(&log_path)
@@ -527,16 +550,7 @@ fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started
             .stderr(log)
             .spawn(),
         Agent::Claude => Command::new(bin)
-            .args([
-                "-p",
-                "--permission-mode",
-                "plan",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ])
-            .args(budget)
-            .args(extra)
+            .args(claude_args(budget, extra))
             .arg(&run.prompt)
             .env(&cap_var, &cap)
             .current_dir(&run.worktree)
@@ -788,6 +802,37 @@ pub fn main(run: &Run) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_headless_claude_run_starts_quiet() {
+        let args = claude_args(
+            ["--max-budget-usd".to_owned(), "2".to_owned()],
+            &["--model".into(), "opus".into()],
+        );
+        let settings = args
+            .iter()
+            .position(|a| a == "--settings")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .unwrap_or_default();
+        assert_eq!(settings.get("promptSuggestionEnabled"), Some(&false.into()));
+        assert_eq!(
+            settings.pointer("/enabledPlugins/next-steps@claude-community"),
+            Some(&false.into())
+        );
+        // No hooks or status line: a print-mode run has no tab for them.
+        assert!(settings.get("hooks").is_none() && settings.get("statusLine").is_none());
+        assert_eq!(args.first().map(String::as_str), Some("-p"));
+        assert_eq!(
+            args.get(args.len().saturating_sub(2)).map(String::as_str),
+            Some("--model")
+        );
+        // Its budget stays with it, after the settings.
+        let at = |w: &str| args.iter().position(|a| a == w);
+        assert!(
+            at("--settings") < at("--max-budget-usd") && at("--max-budget-usd") < at("--model")
+        );
+    }
 
     #[test]
     fn a_run_reports_as_the_agent_it_runs() {

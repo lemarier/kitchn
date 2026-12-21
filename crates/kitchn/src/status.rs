@@ -142,6 +142,9 @@ fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskSta
     crate::incident::follow(home, rex, meta, &seen, &settled.state);
     // A question in the worker's own dialog reaches its sous-chef.
     crate::dialog::follow(home, rex, meta, &seen, &settled.state);
+    if settled.state == TaskState::Done {
+        crate::tidy::close_finished_research(home, rex, meta);
+    }
     Ok((settled.state, seen.to_string()))
 }
 

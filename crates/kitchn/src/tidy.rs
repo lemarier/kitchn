@@ -26,10 +26,11 @@
 //! A record that settles a task (marked done) settles it whatever state was
 //! last read, as the board's lanes read it ([`crate::lane::record_settles`]).
 //!
-//! A landed cook's tab and its inspections' panes close as `kitchn land`
-//! ends, with no `kitchn tidy` ([`close_landed`]). Whoever closes, a tab
-//! with an open question, a running job or uncommitted changes in its own
-//! worktree stays.
+//! Two closes need no `kitchn tidy`: a landed cook's tab and its
+//! inspections' panes close as `kitchn land` ends ([`close_landed`]), and a
+//! research's tab closes once the watcher reads its result saved
+//! ([`close_finished_research`]). Whoever closes, a tab with an open
+//! question, a running job or uncommitted changes in its own worktree stays.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -619,6 +620,28 @@ fn close_locked(
         m.extra.insert("closed_at".into(), now_utc().into());
     })?;
     Ok(Closing::Closed(Box::new(fresh), was_open))
+}
+
+/// Closes a research's tab once its result is saved and recorded (its
+/// runner writes the run ledger's line, then its exit code, then the
+/// watcher reads it done), as tidy would, rechecked under the house lock.
+/// Best effort: a failure is said on stderr and the next look tries again.
+pub fn close_finished_research(home: &Home, rex: &RexCli, meta: &TaskMeta) {
+    if meta.role != Role::Commis || meta.extra_str("closed_at").is_some() || meta.block.is_none() {
+        return;
+    }
+    match close_locked(home, rex, &meta.id, &|m| tidy_check(home, rex, m)) {
+        Ok(Closing::Closed(fresh, true)) => crate::activity::note(
+            home,
+            &fresh,
+            kitchn_core::ActivityKind::Event,
+            "tab closed: its result is saved",
+        ),
+        // Gone already, or kept for now (`kitchn tidy` says why; the next
+        // look tries again).
+        Ok(Closing::Closed(_, false) | Closing::Kept(_)) => {}
+        Err(e) => eprintln!("kitchn: {}'s tab could not be closed: {e:#}", meta.id),
+    }
 }
 
 /// What closing a landed cook's panes did, one line each, for its feed.

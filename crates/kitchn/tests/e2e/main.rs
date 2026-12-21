@@ -24,6 +24,7 @@ mod messages;
 mod new_project;
 mod questions;
 mod refresh;
+mod research;
 mod restart;
 mod review_desk;
 mod run_ends;

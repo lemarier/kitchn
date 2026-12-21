@@ -194,7 +194,12 @@ fast-forwards `origin/<branch>`; no commit already pushed was rewritten; and
 the repository's checks pass, run by kitchn in a clean checkout of the head
 without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile has it, else `checkCommand`; with neither,
 or a justfile `just` cannot read, nothing lands). Report text is never taken for a result. Each refusal names
-the commit and the line.
+the commit and the line. The checks' output goes to a log in the task's
+folder, and a failure shows the end of it.
+
+A landing is over within `landMinutes` (120 by default): what still runs then
+is stopped and nothing is pushed. Checks that passed are kept, so the next
+run takes up from there.
 
 kitchn runs the checks once per content. A passing run it executed itself is
 kept in the house under the workspace's stamp, the tree hash of its files

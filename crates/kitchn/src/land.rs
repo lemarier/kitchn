@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
@@ -61,7 +61,7 @@ pub const REVIEWED_BY: &str = "reviewed_by";
 pub const BY_SOUS: &str = "sous-chef";
 
 /// What a landing holds the branch to, from the project's settings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Policy {
     /// Names no commit may carry (`denyNames`).
     pub deny_names: Vec<String>,
@@ -73,6 +73,9 @@ pub struct Policy {
     /// The sous-chef's reason to land over the pass (`--decided`), once the
     /// pass has spent its send backs on the task.
     pub decided: Option<String>,
+    /// When the landing must be over (`landMinutes`): what still runs then
+    /// is stopped, and nothing is pushed.
+    pub until: Instant,
 }
 
 /// `ambient` without what kitchn and its panes set: every `KR_*`, `REX_*`
@@ -259,13 +262,37 @@ pub struct Landing {
 type Env = [(String, String)];
 
 fn git(wt: &Path, env: &Env, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(wt)
         .args(args)
-        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .output()
-        .context("running git")?;
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let out = kitchn_core::child::output(&mut cmd, crate::repo::RUN_LIMIT)
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// [`git`] for a command that talks to origin, stopped at the deadline
+/// `until`.
+fn git_remote(wt: &Path, env: &Env, until: Instant, args: &[&str]) -> Result<String> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        bail!("git {}: not started, out of time", args.join(" "));
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(wt)
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let out = kitchn_core::child::output(&mut cmd, left)
+        .with_context(|| format!("running git {}", args.join(" ")))?;
     if !out.status.success() {
         bail!(
             "git {}: {}",
@@ -278,13 +305,13 @@ fn git(wt: &Path, env: &Env, args: &[&str]) -> Result<String> {
 
 /// Whether `a` is an ancestor of `b` (or the same commit).
 fn is_ancestor(wt: &Path, a: &str, b: &str) -> Result<bool> {
-    let status = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(wt)
-        .args(["merge-base", "--is-ancestor", a, b])
-        .status()
+        .args(["merge-base", "--is-ancestor", a, b]);
+    let out = kitchn_core::child::output(&mut cmd, crate::repo::RUN_LIMIT)
         .context("running git merge-base")?;
-    match status.code() {
+    match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
         Some(_) | None => bail!("git merge-base --is-ancestor {a} {b} failed"),
@@ -325,11 +352,16 @@ fn default_onto(cook: &TaskMeta) -> Option<String> {
 }
 
 /// The heads origin serves for these branches, by branch (absent: none).
-fn remote_heads(wt: &Path, env: &Env, branches: &[&str]) -> Result<Vec<Option<String>>> {
+fn remote_heads(
+    wt: &Path,
+    env: &Env,
+    until: Instant,
+    branches: &[&str],
+) -> Result<Vec<Option<String>>> {
     let mut args = vec!["ls-remote".to_owned(), "origin".to_owned()];
     args.extend(branches.iter().map(|b| format!("refs/heads/{b}")));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = git(wt, env, &refs).context("asking origin for its branches")?;
+    let out = git_remote(wt, env, until, &refs).context("asking origin for its branches")?;
     Ok(branches
         .iter()
         .map(|b| {
@@ -344,7 +376,7 @@ fn remote_heads(wt: &Path, env: &Env, branches: &[&str]) -> Result<Vec<Option<St
 
 /// Fetches `onto`, and `branch` when origin has it, into their
 /// remote-tracking refs.
-fn fetch(wt: &Path, env: &Env, onto: &str, branch: Option<&str>) -> Result<()> {
+fn fetch(wt: &Path, env: &Env, until: Instant, onto: &str, branch: Option<&str>) -> Result<()> {
     let mut args = vec![
         "fetch".to_owned(),
         "-q".to_owned(),
@@ -355,7 +387,7 @@ fn fetch(wt: &Path, env: &Env, onto: &str, branch: Option<&str>) -> Result<()> {
         args.push(format!("+refs/heads/{b}:refs/remotes/origin/{b}"));
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    git(wt, env, &args).context("fetching from origin")?;
+    git_remote(wt, env, until, &args).context("fetching from origin")?;
     Ok(())
 }
 
@@ -417,25 +449,48 @@ fn has_justfile(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Why checks did not pass: only a [`Failed`]
+/// run says something about the commits.
+///
+/// [`Failed`]: NotPassed::Failed
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotPassed {
+    /// They ran, or read the checkout, and it does not pass.
+    Failed(String),
+    /// They could not run to their end: nothing is known.
+    Unknown(String),
+}
+
+impl std::fmt::Display for NotPassed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(why) | Self::Unknown(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The recipes of the justfile in `dir`: empty when it has none. `Err`
 /// says why they could not be read (no `just`, a justfile it rejects):
 /// that is never taken for "no recipes".
-fn just_recipes(dir: &Path) -> std::result::Result<Vec<String>, String> {
-    if !has_justfile(dir).map_err(|e| format!("{e:#}"))? {
+fn just_recipes(dir: &Path, limit: Duration) -> std::result::Result<Vec<String>, NotPassed> {
+    if !has_justfile(dir).map_err(|e| NotPassed::Unknown(format!("{e:#}")))? {
         return Ok(Vec::new());
     }
-    let out = Command::new("just")
-        .arg("--summary")
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("the justfile could not be read: just did not start ({e})"))?;
+    let out = kitchn_core::child::output(
+        Command::new("just").arg("--summary").current_dir(dir),
+        limit,
+    )
+    .map_err(|e| {
+        NotPassed::Unknown(format!(
+            "the justfile could not be read: just did not run ({e})"
+        ))
+    })?;
     if !out.status.success() {
-        return Err(format!(
+        return Err(NotPassed::Failed(format!(
             "the justfile could not be read: just --summary failed ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        )));
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
@@ -485,46 +540,41 @@ impl Drop for Scratch {
 
 /// `rustc -V` in `dir` with the checks' environment, or why it gave
 /// nothing: part of what a passing run is kept under.
-fn rustc_version(dir: &Path, env: &[(OsString, OsString)]) -> String {
-    match Command::new("rustc")
-        .arg("-V")
+fn rustc_version(dir: &Path, env: &[(OsString, OsString)], limit: Duration) -> String {
+    let mut cmd = Command::new("rustc");
+    cmd.arg("-V")
         .env_clear()
         .envs(env.iter().cloned())
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
+        .current_dir(dir);
+    match kitchn_core::child::output(&mut cmd, limit) {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
         Ok(out) => format!("rustc -V failed ({})", out.status),
         Err(e) => format!("no rustc ({})", e.kind()),
     }
 }
 
-/// What a run of `command` in the checkout `scratch` of `head` depends
-/// on: its workspace stamp ([`crate::check_runs::stamp`]), the command,
-/// `rustc -V` there, `Cargo.lock`'s blob and the environment it runs with.
+/// What a run of `command` in the checkout `scratch` depends on: its
+/// workspace stamp ([`crate::check_runs::stamp`]), the command, `rustc -V`
+/// there, `Cargo.lock`'s blob and the environment it runs with.
 fn check_inputs(
     scratch: &Path,
-    head: &str,
     command: String,
     env: &[(OsString, OsString)],
-) -> std::result::Result<crate::check_runs::CheckInputs, String> {
-    let tree = crate::check_runs::stamp(scratch)
-        .map_err(|e| format!("the checks could not run on {}: {e:#}", short(head)))?;
+    limit: Duration,
+) -> Result<crate::check_runs::CheckInputs> {
+    let tree = crate::check_runs::stamp(scratch)?;
     let lockfile = crate::repo::probe(
         "git",
         &["rev-parse", "--verify", "-q", &format!("{tree}:Cargo.lock")],
         Some(scratch),
     )
     .filter(|b| !b.is_empty());
-    let hashed = crate::check_runs::env_hash(scratch, env)
-        .map_err(|e| format!("the checks could not run on {}: {e:#}", short(head)))?;
     Ok(crate::check_runs::CheckInputs {
         tree,
         command,
-        rustc: rustc_version(scratch, env),
+        rustc: rustc_version(scratch, env, limit),
         lockfile,
-        env: hashed,
+        env: crate::check_runs::env_hash(scratch, env)?,
     })
 }
 
@@ -537,80 +587,135 @@ enum ChecksPassed {
     Cached(crate::check_runs::CheckRun),
 }
 
-/// Runs the repository's checks on `head` in a clean checkout at `dir`:
-/// `just check` when its justfile has the recipe, else `command` with
-/// `sh -c`. A pass kitchn recorded for the same tree, command, `rustc -V`
-/// and lockfile counts instead, and a pass now is recorded for `task`;
-/// a failure never is. `Err` says why they did not pass, and any failure
-/// to find or run them is one; report text is never taken for a result.
-fn run_checks(
-    home: &Home,
-    task: &TaskId,
-    wt: &Path,
-    dir: &Path,
-    head: &str,
-    command: Option<&str>,
-    env: &[(OsString, OsString)],
-) -> std::result::Result<ChecksPassed, String> {
-    let scratch = Scratch::new(wt, dir, head)
-        .map_err(|e| format!("the checks could not run on {}: {e:#}", short(head)))?;
-    let recipes = just_recipes(&scratch.dir)
-        .map_err(|e| format!("the checks could not run on {}: {e}", short(head)))?;
-    let (mut cmd, said) = if recipes.iter().any(|r| r == "check") {
-        let mut c = Command::new("just");
-        c.arg("check");
-        (c, "just check".to_owned())
-    } else if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        (c, format!("sh -c {command}"))
-    } else {
-        return Err(format!(
-            "no check to run on {}: the justfile has no `check` recipe and no checkCommand is set (kitchn config edit: \"checkCommand\": \"<command>\", globally or under projects.<name>)",
-            short(head)
-        ));
-    };
-    let clean_env = check_env(env);
-    let inputs = check_inputs(&scratch.dir, head, said, &clean_env)?;
-    if let Some(run) = crate::check_runs::passed(home, &inputs) {
-        eprintln!("kitchn: {}", run.said());
-        return Ok(ChecksPassed::Cached(run));
+/// What a task's check runs share: where they run and are kept, what they
+/// run with, and until when.
+struct Checks<'a> {
+    home: &'a Home,
+    /// The task they are run for.
+    task: &'a TaskId,
+    /// A worktree of its repository.
+    wt: &'a Path,
+    /// The caller's environment; the checks get [`check_env`] of it.
+    env: &'a [(OsString, OsString)],
+    until: Instant,
+}
+
+impl Checks<'_> {
+    /// What is left of the landing's time.
+    fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
     }
-    eprintln!(
-        "kitchn: running the checks on {} in {}",
-        short(head),
-        scratch.dir.display()
-    );
-    let status = cmd
-        .env_clear()
-        .envs(clean_env.iter().cloned())
-        .current_dir(&scratch.dir)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("the checks could not start on {}: {e}", short(head)))?;
-    if !status.success() {
-        return Err(format!("the checks failed on {} ({status})", short(head)));
+
+    /// Runs the repository's checks on `head` in a clean checkout: `just
+    /// check` when its justfile has the recipe, else `command` with `sh
+    /// -c`. A pass kitchn recorded for the same tree, command, `rustc -V`
+    /// and lockfile counts instead, and a pass now is recorded; a failure
+    /// never is. `Err` says why they did not pass, and any failure to find
+    /// or run them is one; report text is never taken for a result.
+    fn repository(
+        &self,
+        head: &str,
+        command: Option<&str>,
+    ) -> std::result::Result<ChecksPassed, NotPassed> {
+        let could_not = |e: String| {
+            NotPassed::Unknown(format!("the checks could not run on {}: {e}", short(head)))
+        };
+        let dir = self.home.task_dir(self.task).join("land-check");
+        let scratch = Scratch::new(self.wt, &dir, head).map_err(|e| could_not(format!("{e:#}")))?;
+        let recipes = just_recipes(&scratch.dir, self.left()).map_err(|e| match e {
+            NotPassed::Unknown(why) => could_not(why),
+            NotPassed::Failed(why) => NotPassed::Failed(format!(
+                "the checks could not run on {}: {why}",
+                short(head)
+            )),
+        })?;
+        let (cmd, said) = if recipes.iter().any(|r| r == "check") {
+            let mut c = Command::new("just");
+            c.arg("check");
+            (c, "just check".to_owned())
+        } else if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
+            shell(command)
+        } else {
+            return Err(NotPassed::Unknown(format!(
+                "no check to run on {}: the justfile has no `check` recipe and no checkCommand is set (kitchn config edit: \"checkCommand\": \"<command>\", globally or under projects.<name>)",
+                short(head)
+            )));
+        };
+        self.run_in(&scratch, head, "the checks", cmd, said)
     }
-    // A run that changed what it checked proves nothing about the head.
-    let after = crate::check_runs::stamp(&scratch.dir).map_err(|e| {
-        format!(
-            "the checks could not be confirmed on {}: {e:#}",
-            short(head)
-        )
-    })?;
-    if after != inputs.tree {
-        return Err(format!(
-            "the checks changed files outside .gitignore while they ran on {}, so their result is discarded: have them write only ignored files",
-            short(head)
-        ));
-    }
-    {
-        let run = crate::check_runs::CheckRun::now(inputs, task.as_str());
-        if let Err(e) = crate::check_runs::record(home, &run) {
+
+    /// Runs `cmd`, called `said` in the records and `what` in what is
+    /// said, in the clean checkout `scratch` of `head`; see
+    /// [`Checks::repository`] for what counts as a pass.
+    fn run_in(
+        &self,
+        scratch: &Scratch,
+        head: &str,
+        what: &str,
+        mut cmd: Command,
+        said: String,
+    ) -> std::result::Result<ChecksPassed, NotPassed> {
+        let unknown = |did: &str, e: &anyhow::Error| {
+            NotPassed::Unknown(format!("{what} {did} on {}: {e:#}", short(head)))
+        };
+        let clean_env = check_env(self.env);
+        let inputs = check_inputs(&scratch.dir, said, &clean_env, self.left())
+            .map_err(|e| unknown("could not run", &e))?;
+        if let Some(run) = crate::check_runs::passed(self.home, &inputs) {
+            eprintln!("kitchn: {}: {}", short(head), run.said());
+            return Ok(ChecksPassed::Cached(run));
+        }
+        let log = scratch.dir.with_extension("log");
+        eprintln!(
+            "kitchn: running {what} on {} in {}; output: {}",
+            short(head),
+            scratch.dir.display(),
+            log.display()
+        );
+        cmd.env_clear()
+            .envs(clean_env.iter().cloned())
+            .current_dir(&scratch.dir);
+        let ended = crate::bounded::logged(&mut cmd, &log, self.until)
+            .map_err(|e| unknown("could not run", &e))?;
+        match ended {
+            crate::bounded::Ended::Exited(status) if status.success() => {}
+            crate::bounded::Ended::Exited(status) => {
+                let end = crate::bounded::tail(&log);
+                return Err(NotPassed::Failed(format!(
+                    "{what} failed on {} ({status}); the end of the output, all of it in {}:\n{end}",
+                    short(head),
+                    log.display()
+                )));
+            }
+            crate::bounded::Ended::OutOfTime => {
+                return Err(NotPassed::Unknown(format!(
+                    "{what} still ran on {} when the landing's time was up (landMinutes), and were stopped: nothing is known about it",
+                    short(head)
+                )));
+            }
+        }
+        // A run that changed what it checked proves nothing about the head.
+        let after = crate::check_runs::stamp(&scratch.dir)
+            .map_err(|e| unknown("could not be confirmed", &e))?;
+        if after != inputs.tree {
+            return Err(NotPassed::Failed(format!(
+                "{what} changed files outside .gitignore while running on {}, so the result is discarded: have them write only ignored files",
+                short(head)
+            )));
+        }
+        let run = crate::check_runs::CheckRun::now(inputs, self.task.as_str());
+        if let Err(e) = crate::check_runs::record(self.home, &run) {
             crate::human::warn(&format!("the passing checks were not recorded: {e:#}"));
         }
         Ok(ChecksPassed::Ran)
     }
+}
+
+/// `command` run with `sh -c`, and what the records call it.
+fn shell(command: &str) -> (Command, String) {
+    let mut c = Command::new("sh");
+    c.args(["-c", command]);
+    (c, format!("sh -c {command}"))
 }
 
 /// The pass's run for one head: its folder, and its verdict file there.
@@ -666,8 +771,15 @@ fn pass_brief(
     })
 }
 
-/// Runs the pass's agent, read only, to the end; its final message.
-fn run_pass(home: &Home, cook: &TaskMeta, brief: &PassBrief, dir: &Path) -> Result<String> {
+/// Runs the pass's agent, read only, to the end; its final message. An
+/// agent stopped at the deadline `until` is an error, never a send back.
+fn run_pass(
+    home: &Home,
+    cook: &TaskMeta,
+    brief: &PassBrief,
+    dir: &Path,
+    until: Instant,
+) -> Result<String> {
     let prompt = Briefs::new()?.render(
         "pass.md",
         brief,
@@ -691,7 +803,11 @@ fn run_pass(home: &Home, cook: &TaskMeta, brief: &PassBrief, dir: &Path) -> Resu
         extra: worker.model_args(),
     };
     worker.note_started(home);
-    let (code, ran) = match crate::headless::run_agent(&run, Instant::now()) {
+    let how = crate::headless::Watch {
+        show: true,
+        until: Some(until),
+    };
+    let (code, ran) = match crate::headless::run_agent(&run, Instant::now(), how) {
         Ok(done) => done,
         Err(e) => {
             crate::headless::note_ended(&run, 1, (worker.agent, worker.model.clone()));
@@ -901,14 +1017,20 @@ fn fixed_layer(
         Ok(r) => r,
         Err(why) => return Ok(Err(why)),
     };
-    let heads = remote_heads(&wt, env, &[&onto, &branch])?;
+    let heads = remote_heads(&wt, env, policy.until, &[&onto, &branch])?;
     let Some(Some(target)) = heads.first().cloned() else {
         return Ok(Err(vec![format!(
             "origin has no branch {onto}: landing creates no branch"
         )]));
     };
     let pushed = heads.get(1).cloned().flatten();
-    fetch(&wt, env, &onto, pushed.is_some().then_some(branch.as_str()))?;
+    fetch(
+        &wt,
+        env,
+        policy.until,
+        &onto,
+        pushed.is_some().then_some(branch.as_str()),
+    )?;
 
     let mut refused = Vec::new();
     if tree_of(&wt, &head)? != tree_of(&wt, &reviewed)? {
@@ -959,17 +1081,15 @@ fn fixed_layer(
             .map(ToString::to_string),
     );
     if refused.is_empty() {
-        let dir = home.task_dir(&cook.id).join("land-check");
-        if let Err(why) = run_checks(
+        let checks = Checks {
             home,
-            &cook.id,
-            &wt,
-            &dir,
-            &head,
-            policy.check_command.as_deref(),
-            &policy.env,
-        ) {
-            refused.push(why);
+            task: &cook.id,
+            wt: &wt,
+            env: &policy.env,
+            until: policy.until,
+        };
+        if let Err(why) = checks.repository(&head, policy.check_command.as_deref()) {
+            refused.push(why.to_string());
         }
     }
     if !refused.is_empty() {
@@ -1019,16 +1139,17 @@ fn pass_verdict(
 }
 
 /// Pushes `c` without force, checks origin serves it, and records it.
-fn push(home: &Home, cook: &TaskMeta, c: &Checked, env: &Env) -> Result<()> {
+fn push(home: &Home, cook: &TaskMeta, c: &Checked, env: &Env, until: Instant) -> Result<()> {
     let (head, onto) = (&c.head, &c.onto);
     // No force: a target that moved since the fetch refuses the push.
-    git(
+    git_remote(
         &c.wt,
         env,
+        until,
         &["push", "-q", "origin", &format!("{head}:refs/heads/{onto}")],
     )
     .with_context(|| format!("pushing {} to origin/{onto}", short(head)))?;
-    let served = remote_heads(&c.wt, env, &[onto])?
+    let served = remote_heads(&c.wt, env, until, &[onto])?
         .first()
         .cloned()
         .flatten();
@@ -1123,13 +1244,13 @@ pub fn land_in(
     if dry_run {
         return Ok(Outcome::Ready(landing));
     }
-    push(home, cook, &c, env)?;
+    push(home, cook, &c, env, policy.until)?;
     Ok(Outcome::Landed(landing))
 }
 
 /// What to install from the landed commit, as commands for the owner.
 fn install_hint(wt: &Path) -> Vec<String> {
-    if just_recipes(wt).is_ok_and(|r| r.iter().any(|r| r == "install")) {
+    if just_recipes(wt, crate::repo::RUN_LIMIT).is_ok_and(|r| r.iter().any(|r| r == "install")) {
         return vec!["just install".to_owned()];
     }
     let Ok(crates) = fs::read_dir(wt.join("crates")) else {
@@ -1264,6 +1385,7 @@ pub fn run(args: &LandArgs) -> Result<()> {
         check_command: config.check_command.clone(),
         env: std::env::vars_os().collect(),
         decided: args.decided.clone(),
+        until: Instant::now() + Duration::from_secs(u64::from(config.land_minutes) * 60),
     };
     let outcome = land_in(
         &home,
@@ -1272,7 +1394,7 @@ pub fn run(args: &LandArgs) -> Result<()> {
         args.dry_run,
         &policy,
         &env,
-        |brief, dir| run_pass(&home, &cook, brief, dir),
+        |brief, dir| run_pass(&home, &cook, brief, dir, policy.until),
     )?;
     match outcome {
         Outcome::Refused(why) => {
@@ -1359,7 +1481,13 @@ mod tests {
             check_command: Some("test -f basket.txt".into()),
             env: plain_env(),
             decided: None,
+            until: later(),
         }
+    }
+
+    /// A deadline no test reaches.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
     }
 
     /// `PATH` and `HOME` from the test's own environment, and nothing else.
@@ -2012,17 +2140,90 @@ mod tests {
 
     /// Runs the checks on the head with `command`, which counts its runs
     /// in `count` outside the checkout.
-    fn checks_at(k: &Kit, command: &str) -> std::result::Result<ChecksPassed, String> {
-        let dir = k.home.task_dir(&k.cook.id).join("land-check");
-        run_checks(
+    fn checks_at(k: &Kit, command: &str) -> std::result::Result<ChecksPassed, NotPassed> {
+        checks_with(k, command, &[], later())
+    }
+
+    fn checks_with(
+        k: &Kit,
+        command: &str,
+        env: &[(OsString, OsString)],
+        until: Instant,
+    ) -> std::result::Result<ChecksPassed, NotPassed> {
+        Checks {
+            home: &k.home,
+            task: &k.cook.id,
+            wt: &k.wt,
+            env,
+            until,
+        }
+        .repository(&k.head(), Some(command))
+    }
+
+    /// Why checks failed on what they ran on.
+    fn failed(r: std::result::Result<ChecksPassed, NotPassed>) -> String {
+        match r {
+            Err(NotPassed::Failed(why)) => why,
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_shows_the_end_of_the_output_and_lateness_is_not_one() {
+        let k = Kit::new();
+        let why = failed(checks_at(&k, "echo first; echo BROKEN-HERE >&2; exit 3"));
+        assert!(why.contains("the checks failed on"), "{why}");
+        assert!(why.ends_with("first\nBROKEN-HERE"), "{why}");
+        // The time is up before they start: nothing is known, nothing kept.
+        let late = checks_with(&k, "sleep 600", &[], Instant::now());
+        assert!(
+            matches!(&late, Err(NotPassed::Unknown(w)) if w.contains("time was up")),
+            "{late:?}"
+        );
+        assert!(!k.home.root().join("checks").exists());
+    }
+
+    #[test]
+    fn looking_for_the_checks_ends_with_the_landing() {
+        let k = Kit::new();
+        std::fs::write(k.wt.join("justfile"), "check:\n    true\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let late = just_recipes(&k.wt, Duration::ZERO);
+        assert!(
+            matches!(&late, Err(NotPassed::Unknown(w)) if w.contains("just did not run")),
+            "{late:?}"
+        );
+        assert!(rustc_version(&k.wt, &plain_env(), Duration::ZERO).starts_with("no rustc"));
+    }
+
+    #[test]
+    fn nothing_talks_to_origin_once_the_time_is_up() {
+        let k = Kit::new();
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let before = k.remote_main();
+        let late = Policy {
+            until: Instant::now(),
+            ..policy()
+        };
+        let out = land_in(
             &k.home,
-            &k.cook.id,
-            &k.wt,
-            &dir,
-            &k.head(),
-            Some(command),
+            &cook,
+            None,
+            false,
+            &late,
             &[],
-        )
+            |_, _| unreachable!(),
+        );
+        assert!(
+            out.as_ref()
+                .err()
+                .is_some_and(|e| format!("{e:#}").contains("out of time")),
+            "{out:?}"
+        );
+        assert_eq!(k.remote_main(), before);
     }
 
     fn counted(k: &Kit) -> (String, PathBuf) {
@@ -2092,7 +2293,7 @@ mod tests {
         let k = Kit::new();
         let (command, count) = counted(&k);
         let writes = format!("{command}; echo out > made.txt");
-        let err = checks_at(&k, &writes).err().unwrap_or_default();
+        let err = failed(checks_at(&k, &writes));
         assert!(err.contains("result is discarded"), "{err}");
         assert!(!k.home.root().join("checks").exists(), "nothing recorded");
         // Output git ignores leaves the stamp as it was.
@@ -2110,19 +2311,7 @@ mod tests {
     fn a_changed_check_environment_runs_the_checks_again() {
         let k = Kit::new();
         let (command, count) = counted(&k);
-        let dir = k.home.task_dir(&k.cook.id).join("land-check");
-        let run = |keep: &str| {
-            let env = pairs(&[("KEEP_ME", keep)]);
-            run_checks(
-                &k.home,
-                &k.cook.id,
-                &k.wt,
-                &dir,
-                &k.head(),
-                Some(&command),
-                &env,
-            )
-        };
+        let run = |keep: &str| checks_with(&k, &command, &pairs(&[("KEEP_ME", keep)]), later());
         assert_eq!(run("yes"), Ok(ChecksPassed::Ran));
         assert!(matches!(run("yes"), Ok(ChecksPassed::Cached(_))));
         assert_eq!(run("no"), Ok(ChecksPassed::Ran), "another value");
@@ -2135,7 +2324,7 @@ mod tests {
         let (command, count) = counted(&k);
         let failing = format!("{command}; exit 3");
         for _ in 0..2 {
-            let err = checks_at(&k, &failing).err().unwrap_or_default();
+            let err = failed(checks_at(&k, &failing));
             assert!(err.contains("the checks failed on"), "{err}");
         }
         assert_eq!(runs_in(&count), 2, "the failure ran again");
@@ -2306,7 +2495,7 @@ mod tests {
         fs::write(tmp.path().join("justfile"), "check:\n    exit 1\n")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(!has_justfile(&inner).unwrap_or_else(|e| unreachable!("{e}")));
-        assert_eq!(just_recipes(&inner), Ok(Vec::new()));
+        assert_eq!(just_recipes(&inner, Duration::MAX), Ok(Vec::new()));
         fs::write(inner.join("Justfile"), "").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(has_justfile(&inner).unwrap_or_else(|e| unreachable!("{e}")));
         assert!(has_justfile(&tmp.path().join("gone")).is_err());

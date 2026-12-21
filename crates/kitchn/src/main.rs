@@ -14,6 +14,7 @@ mod board_keys;
 mod board_memory;
 mod board_questions;
 mod board_status;
+mod bounded;
 mod briefs;
 mod cause;
 mod change_head;

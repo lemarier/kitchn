@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use kitchn_core::{Agent, Role, RunId, TaskMeta};
 
 /// What one headless run needs; the order of `kitchn headless`'s arguments.
@@ -507,7 +507,7 @@ fn columns() -> usize {
 /// Waits for the agent, showing each step and a spinner line. Returns its
 /// exit code once the agent has exited and its events are copied (or
 /// [`READER_GRACE`] has passed: a child that kept its output open).
-fn watch(started: &mut Started, began: Instant) -> Result<i32> {
+fn watch(started: &mut Started, began: Instant, how: Watch) -> Result<i32> {
     const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     let cols = columns();
     let mut tick = 0usize;
@@ -515,7 +515,9 @@ fn watch(started: &mut Started, began: Instant) -> Result<i32> {
     loop {
         while let Ok(step) = started.steps.try_recv() {
             let shown: String = step.chars().take(cols.saturating_sub(3)).collect();
-            print!("\r\x1b[K\x1b[2m· \x1b[0m{shown}\n");
+            if how.show {
+                print!("\r\x1b[K\x1b[2m· \x1b[0m{shown}\n");
+            }
             last_step = step;
         }
         if let Some(code) = started.child.try_wait()? {
@@ -524,9 +526,19 @@ fn watch(started: &mut Started, began: Instant) -> Result<i32> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             while let Ok(step) = started.steps.try_recv() {
-                print!("\r\x1b[K\x1b[2m· \x1b[0m{step}\n");
+                if how.show {
+                    print!("\r\x1b[K\x1b[2m· \x1b[0m{step}\n");
+                }
             }
             return Ok(code.code().unwrap_or(1));
+        }
+        if how.until.is_some_and(|u| Instant::now() >= u) {
+            crate::bounded::stop(&mut started.child);
+            bail!("the agent was stopped: out of time");
+        }
+        if !how.show {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
         }
         let t = began.elapsed().as_secs();
         let line = format!(
@@ -550,11 +562,28 @@ fn watch(started: &mut Started, began: Instant) -> Result<i32> {
 /// How long the events of an agent that exited may take to be copied.
 const READER_GRACE: Duration = Duration::from_secs(2);
 
+/// How a run is waited for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Watch {
+    /// Its steps and a spinner on stdout, and its state for the pane.
+    pub(crate) show: bool,
+    /// When it is stopped if it still runs.
+    pub(crate) until: Option<Instant>,
+}
+
 /// Runs the agent to the end; returns its exit code, and the agent and
 /// model that ran it.
-pub(crate) fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))> {
+///
+/// # Errors
+/// When it cannot start, its files cannot be written, or it was stopped at
+/// `how`'s deadline.
+pub(crate) fn run_agent(
+    run: &Run,
+    began: Instant,
+    how: Watch,
+) -> Result<(i32, (Agent, Option<String>))> {
     let mut started = start(run, run.agent, &run.bin, &run.extra)?;
-    let mut code = watch(&mut started, began)?;
+    let mut code = watch(&mut started, began, how)?;
     let mut ran = (run.agent, model_in(&run.extra));
     let said = || {
         [run.log(), run.jsonl()]
@@ -573,9 +602,11 @@ pub(crate) fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Optio
         )
         && let Ok(claude) = crate::launch::agent_bin(Agent::Claude)
     {
-        print!(
-            "\r\x1b[K\x1b[33mCodex cannot run this (out of credits, rate limited or model unavailable); running it with Claude instead.\x1b[0m\n\n"
-        );
+        if how.show {
+            print!(
+                "\r\x1b[K\x1b[33mCodex cannot run this (out of credits, rate limited or model unavailable); running it with Claude instead.\x1b[0m\n\n"
+            );
+        }
         if let Some(dir) = run.exit_file.parent() {
             kitchn_core::private::write(dir.join("agent.used"), "claude\n")
                 .context("writing agent.used")?;
@@ -583,7 +614,9 @@ pub(crate) fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Optio
         let model = kitchn_core::Home::from_env()
             .ok()
             .and_then(|home| fallback_model(&home, run));
-        status("working", &format!("{} → claude: working", run.label));
+        if how.show {
+            status("working", &format!("{} → claude: working", run.label));
+        }
         started = start(
             run,
             Agent::Claude,
@@ -591,7 +624,7 @@ pub(crate) fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Optio
             &crate::launch::model_args(model.clone()),
         )?;
         ran = (Agent::Claude, model);
-        code = watch(&mut started, began)?;
+        code = watch(&mut started, began, how)?;
     }
     if ran.0 == Agent::Claude {
         let result = final_result(&fs::read_to_string(&started.jsonl).unwrap_or_default());
@@ -614,7 +647,11 @@ pub fn main(run: &Run) -> Result<()> {
         run.log().display()
     );
     let began = Instant::now();
-    let (code, ran) = match run_agent(run, began) {
+    let how = Watch {
+        show: true,
+        until: None,
+    };
+    let (code, ran) = match run_agent(run, began, how) {
         Ok(done) => done,
         Err(e) => {
             // A run that never ran still ends, with its failure.

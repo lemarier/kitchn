@@ -94,6 +94,9 @@ pub struct Config {
     /// none: such a repository does not land.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_command: Option<String>,
+    /// The longest one `kitchn land` runs, checks and pass included: past
+    /// it, what still runs is stopped and nothing is pushed. At least 1.
+    pub land_minutes: u32,
     /// Per-project overrides, by the checkout's folder name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectConfig>,
@@ -566,6 +569,7 @@ impl Default for Config {
             skills: Vec::new(),
             deny_names: Vec::new(),
             check_command: None,
+            land_minutes: 120,
             projects: BTreeMap::new(),
         }
     }
@@ -718,6 +722,11 @@ impl Config {
         if self.context_refresh_commits == 0 || self.context_refresh_days == 0 {
             return Err(Error::Invalid(
                 "contextRefreshCommits and contextRefreshDays must be at least 1; set contextRefresh to false to stop refreshes".into(),
+            ));
+        }
+        if self.land_minutes == 0 {
+            return Err(Error::Invalid(
+                "landMinutes is 0: a landing needs time (default 120)".into(),
             ));
         }
         let users = self
@@ -1286,6 +1295,18 @@ mod tests {
                 "Read the file `/g/review.md` where it is, before you read the diff. Do not copy it."
             );
         }
+    }
+
+    #[test]
+    fn a_landing_has_a_deadline_of_at_least_a_minute() {
+        assert_eq!(Config::default().land_minutes, 120);
+        let read = |text: &str| -> Config {
+            serde_json::from_str(text).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let one = read(r#"{"landMinutes":1}"#);
+        assert_eq!(one.land_minutes, 1);
+        assert!(one.validate().is_ok());
+        assert!(read(r#"{"landMinutes":0}"#).validate().is_err());
     }
 
     #[test]

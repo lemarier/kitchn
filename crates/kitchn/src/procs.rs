@@ -149,6 +149,29 @@ fn descendants(procs: &[Proc], mut mine: BTreeSet<u32>) -> Vec<Proc> {
         .collect()
 }
 
+/// Kills process `pid` and everything it started, found by parent as `ps`
+/// lists them now. Best effort: a list that does not read leaves the
+/// caller its own child to kill.
+pub fn kill_tree(pid: u32) {
+    let Ok(ps) = run(
+        "ps",
+        &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,stat=,command="],
+        None,
+    ) else {
+        return;
+    };
+    let mut kill = std::process::Command::new("kill");
+    kill.arg("-KILL")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let tree = descendants(&parse_ps(&ps), BTreeSet::from([pid]));
+    if tree.is_empty() {
+        return;
+    }
+    // One that ended meanwhile fails the command and changes nothing.
+    let _ = kill.args(tree.iter().map(|p| p.pid.to_string())).status();
+}
+
 /// Every process on the machine and every working directory, as read at one
 /// time.
 struct Machine {

@@ -11,11 +11,12 @@
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, Role, TaskId, TaskMeta};
 
-use crate::repo::{probe, run};
+use crate::repo::{probe, run, run_within};
 
 /// Where a branch stands against its target, once [`sync_cook`] is done.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,17 +267,20 @@ fn settle(
     if !git(wt, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
         return done(Err(NotSynced::Dirty));
     }
-    done(replay(wt, &head, &target)?.map(|to| Synced::Rebased {
-        target,
-        from: head,
-        to,
-    }))
+    done(
+        replay(wt, &head, &target, Duration::MAX)?.map(|to| Synced::Rebased {
+            target,
+            from: head,
+            to,
+        }),
+    )
 }
 
 /// Rebases what is checked out in `wt`, a clean checkout at `head` (on a
 /// branch or detached), onto `target`: the new head. Signed commits are
 /// signed again with the repository's own identity, or the rebase is
-/// undone; a conflict is aborted. Either way `wt` is back at `head`.
+/// undone; a conflict is aborted. Either way `wt` is back at `head`. The
+/// rebase is stopped after `limit`, or git's usual limit if that is sooner.
 ///
 /// # Errors
 /// When git fails without a file in conflict (it ran out of time, or could
@@ -285,6 +289,7 @@ pub(crate) fn replay(
     wt: &Path,
     head: &str,
     target: &str,
+    limit: Duration,
 ) -> Result<std::result::Result<String, NotSynced>> {
     let mut was_signed = false;
     for c in commits(wt, &format!("{target}..{head}"))? {
@@ -295,7 +300,7 @@ pub(crate) fn replay(
         args.push("--gpg-sign");
     }
     args.push(target);
-    if let Err(e) = run("git", &args, Some(wt)) {
+    if let Err(e) = run_within("git", &args, Some(wt), limit) {
         let files: Vec<String> =
             probe("git", &["diff", "--name-only", "--diff-filter=U"], Some(wt))
                 .unwrap_or_default()
@@ -828,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rebase_that_cannot_sign_is_not_a_conflict() {
+    fn a_rebase_that_cannot_sign_or_runs_out_of_time_is_not_a_conflict() {
         let tmp = ok(tempfile::tempdir().map_err(Into::into));
         let (r, wt) = repo(tmp.path());
         write(&r, "c.txt", "theirs\n");
@@ -840,13 +845,18 @@ mod tests {
         );
         g(&r, &["config", "commit.gpgsign", "true"]);
         g(&r, &["config", "gpg.format", "openpgp"]);
-        g(&r, &["config", "gpg.program", "/usr/bin/false"]);
-        let e = replay(&wt, &head, &target)
-            .err()
-            .map(|e| format!("{e:#}"))
-            .unwrap_or_default();
-        assert!(e.contains("no file conflicts"), "{e}");
-        assert_eq!(g(&wt, &["rev-parse", "feat"]), head, "put back");
+        for (signer, limit) in [
+            ("/usr/bin/false", Duration::MAX),
+            ("/bin/cat", Duration::ZERO),
+        ] {
+            g(&r, &["config", "gpg.program", signer]);
+            let e = replay(&wt, &head, &target, limit)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+            assert!(e.contains("no file conflicts"), "{signer}: {e}");
+            assert_eq!(g(&wt, &["rev-parse", "feat"]), head, "put back");
+        }
     }
 
     #[test]

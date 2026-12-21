@@ -12,10 +12,23 @@ use crate::code_host::CodeHost;
 /// The longest a program [`run`] starts may take: a push or a pull request
 /// included. Past it, it is killed; the board's reads cap it far lower
 /// ([`kitchn_core::child::Scope`]).
-const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Runs a program and returns its standard output.
 pub fn run(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    run_within(program, args, cwd, RUN_LIMIT)
+}
+
+/// [`run`], stopped after `limit` when that is sooner than usual.
+///
+/// # Errors
+/// As [`run`]'s.
+pub fn run_within(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    limit: std::time::Duration,
+) -> Result<String> {
     // gh runs as the project's account once one is chosen (account::use_project).
     let mut cmd = if program == "gh" {
         Command::new(crate::account::gh_program())
@@ -26,7 +39,7 @@ pub fn run(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = kitchn_core::child::output(&mut cmd, RUN_LIMIT)
+    let out = kitchn_core::child::output(&mut cmd, limit.min(RUN_LIMIT))
         .with_context(|| format!("running {program}"))?;
     if !out.status.success() {
         bail!(

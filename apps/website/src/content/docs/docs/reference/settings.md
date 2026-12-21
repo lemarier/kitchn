@@ -65,6 +65,7 @@ its default. The board's Setup view edits the same file.
 | `contextRefreshDays` | `14` | Or this many days old with any new commit on its branch. At least `1`. |
 | `denyNames` | none | Names that must never leave the house, such as clients: `kitchn land` refuses a commit whose message or added lines contain one, case ignored. Example: `["Acme Corp"]`. |
 | `checkCommand` | none | The command `kitchn land` runs with `sh -c` in a clean checkout of the head when the repository's justfile has no `check` recipe. Without either, nothing lands. A project can set its own. |
+| `landMinutes` | `120` | The longest one `kitchn land` runs, checks and pass included. Past it, what still runs is stopped and nothing is pushed. At least `1`. |
 | `projects` | none | Per-project overrides, keyed by the checkout's folder name (below). |
 
 ## Stations

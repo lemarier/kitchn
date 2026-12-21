@@ -92,12 +92,11 @@ pub fn stamp(dir: &Path) -> Result<String> {
     let tmp = tempfile::tempdir().context("making a temporary index")?;
     let index = tmp.path().join("index");
     let git = |args: &[&str]| -> Result<String> {
-        let out = Command::new("git")
-            .args(args)
+        let mut cmd = Command::new("git");
+        cmd.args(args)
             .env("GIT_INDEX_FILE", &index)
-            .current_dir(dir)
-            .stdin(std::process::Stdio::null())
-            .output()
+            .current_dir(dir);
+        let out = kitchn_core::child::output(&mut cmd, crate::repo::RUN_LIMIT)
             .with_context(|| format!("running git {}", args.join(" ")))?;
         if !out.status.success() {
             bail!(

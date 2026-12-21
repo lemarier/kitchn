@@ -708,7 +708,7 @@ fn last_line(path: &Path) -> Option<String> {
 
 /// `line` without terminal escapes (`ESC [ … letter`) and control
 /// characters.
-fn plain(line: &str) -> String {
+pub(crate) fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {

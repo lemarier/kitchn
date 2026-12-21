@@ -992,42 +992,67 @@ pub fn tell_how(dir: &Path, text: &str) -> Result<Delivery> {
     let rex = RexCli::from_env();
     let (_, name, _) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
+    let delivery = tell_keyed(&home, &rex, &sous, dir, &crate::outbox::Key::line(), text)?;
+    if delivery == Delivery::Queued {
+        told(&name, crate::outbox::Told::Queued);
+    }
+    Ok(delivery)
+}
+
+/// Tells `sous`, whose checkout is `dir`, the line `text` under `key`
+/// through its outbox; a closed one is reopened with the line in its
+/// opening message.
+///
+/// # Errors
+/// As [`tell`].
+pub fn tell_keyed(
+    home: &Home,
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    dir: &Path,
+    key: &crate::outbox::Key,
+    text: &str,
+) -> Result<Delivery> {
     if sous.is_off() {
         return Ok(Delivery::Off);
     }
-    let key = crate::outbox::Key::line();
-    let open = || -> Result<bool> {
-        match sous.meta().and_then(|m| m.block) {
-            Some(b) => Ok(present(&rex, Some(&b))?),
-            None => Ok(false),
-        }
+    let name = sous.name();
+    let open = match sous.meta().and_then(|m| m.block) {
+        Some(b) => present(rex, Some(&b))?,
+        None => false,
     };
     let typed = |t: crate::outbox::Told| {
-        let reached = t.reached();
-        told(&name, t);
-        if reached {
+        if t.reached() {
             Delivery::Told
         } else {
             Delivery::Queued
         }
     };
-    if open()? {
-        return crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(typed);
+    if open {
+        return crate::outbox::tell_sous(home, rex, sous, key, text).map(typed);
     }
     match ensure_by(dir, Some(text), false, Trigger::Auto(Cause::PaneGone))? {
         Ensured::Off => Ok(Delivery::Off),
         Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(Delivery::Told),
         // Another kitchn opened it meanwhile: the line was not in its start.
         Ensured::Open | Ensured::BoardAdded => {
-            crate::outbox::tell_sous(&home, &rex, &sous, &key, text).map(typed)
+            crate::outbox::tell_sous(home, rex, sous, key, text).map(typed)
         }
         Ensured::Capped => {
             bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
         }
         Ensured::Busy | Ensured::Waiting => {
-            bail!("another kitchn is starting the {name} sous-chef")
+            bail!("another kitchn is starting the {name} sous-chef: try again in a moment")
         }
     }
+}
+
+/// The name kitchn knows the project holding `dir` by.
+///
+/// # Errors
+/// When `dir` is in no project.
+pub fn project_name(home: &Home, dir: &Path) -> Result<String> {
+    project(home, dir).map(|(_, name, _)| name)
 }
 
 /// Puts `text` under `key` in the outbox of `dir`'s sous-chef without

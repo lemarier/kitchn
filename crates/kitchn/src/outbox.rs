@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::changes::{Receipt, Version};
 use crate::keepalive::{SousLock, present};
+use crate::message::MessageId;
 use crate::sous::Sous;
 
 /// The folder of lines waiting to be delivered.
@@ -31,6 +32,11 @@ const OUTBOX: &str = "outbox";
 
 /// The folder of delivered keys.
 const DELIVERED: &str = "delivered";
+
+/// The folder of messages being typed: a mark here without one in
+/// [`DELIVERED`] means kitchn stopped between typing and recording, so the
+/// message may have been typed and is never typed again.
+const DELIVERING: &str = "delivering";
 
 /// How long a teller waits for another kitchn holding the sous-chef; past
 /// it, the line waits in the outbox for the next drain.
@@ -57,6 +63,9 @@ pub enum Key {
     /// A one-off line (`kitchn souschef tell` and kitchn's own notices),
     /// unique to its call.
     Line(String),
+    /// A message in the house's ledger (`kitchn souschef tell` and
+    /// `reply`): typed once, whenever it can be.
+    Message(MessageId),
     /// Checks failed on a task's pull request at a head: said once, and
     /// only while the task still names that pull request and head.
     CiFailed {
@@ -137,6 +146,7 @@ impl fmt::Display for Key {
             Self::ContextStale(c) => write!(f, "context-stale.{c}"),
             Self::ContextDraft(d) => write!(f, "context-draft.{d}"),
             Self::Line(id) => write!(f, "line.{id}"),
+            Self::Message(id) => write!(f, "message.{id}"),
             Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
         }
     }
@@ -154,6 +164,7 @@ impl FromStr for Key {
             "context-stale" => Ok(Self::ContextStale(checked(value)?)),
             "context-draft" => Ok(Self::ContextDraft(checked(value)?)),
             "line" => Ok(Self::Line(checked(value)?)),
+            "message" => Ok(Self::Message(MessageId::new(value)?)),
             "ci-failed" => {
                 let mut parts = value.splitn(3, '@');
                 match (parts.next(), parts.next(), parts.next()) {
@@ -243,6 +254,12 @@ pub fn tell_sous(
         return Ok(told);
     }
     deliver(home, rex, sous, &dir, &block, key, &held)
+}
+
+/// Whether `key` waits in `sous`'s outbox.
+#[must_use]
+pub fn waiting(sous: &Sous<'_>, key: &Key) -> bool {
+    sous.dir().join(OUTBOX).join(format!("{key}.json")).exists()
 }
 
 /// Keeps `text` under `key` in `sous`'s outbox without delivering it.
@@ -405,9 +422,20 @@ fn settled(
     key: &Key,
     _held: &Held<'_>,
 ) -> Result<Option<Told>> {
+    let delivering = dir.join(DELIVERING).join(key.to_string());
     let told = if dir.join(DELIVERED).join(key.to_string()).exists() {
         record(home, sous, key)?;
+        remove_if_there(&delivering)?;
         Told::Already
+    } else if let Key::Message(id) = key
+        && delivering.exists()
+    {
+        // Typed or not, unknown: said in the ledger, never typed again. The
+        // queued line goes before the mark that keeps it from retyping.
+        crate::message::uncertain(home, id)?;
+        remove_if_there(&dir.join(OUTBOX).join(format!("{key}.json")))?;
+        remove_if_there(&delivering)?;
+        return Ok(Some(Told::Already));
     } else if obsolete(home, sous, key)? {
         Told::Already
     } else {
@@ -463,21 +491,53 @@ fn deliver(
         | Key::Proposal(_)
         | Key::ContextStale(_)
         | Key::ContextDraft(_)
-        | Key::Line(_) => None,
+        | Key::Line(_)
+        | Key::Message(_) => None,
     };
     let Some(line) = read_queued(&path)? else {
         // Unreadable: dropped rather than typed half-known.
         remove_if_there(&path)?;
         return Ok(Told::Already);
     };
-    rex.clear_input(block)?;
-    rex.send_line(block, &line.text)?;
+    // A message is marked as being typed first: a run that stops before
+    // the delivered mark leaves it uncertain, never typed twice.
+    let delivering = match key {
+        Key::Message(id) => {
+            // Its read receipt counts turns started from here.
+            crate::message::typing(home, id)?;
+            let marks = dir.join(DELIVERING);
+            fs::create_dir_all(&marks).with_context(|| format!("creating {}", marks.display()))?;
+            let mark = marks.join(key.to_string());
+            fs::write(&mark, format!("{}\n", crate::util::now_utc()))
+                .with_context(|| format!("writing {}", mark.display()))?;
+            Some(mark)
+        }
+        Key::News(_)
+        | Key::Proposal(_)
+        | Key::ContextStale(_)
+        | Key::ContextDraft(_)
+        | Key::Line(_)
+        | Key::CiFailed { .. } => None,
+    };
+    let typed = rex
+        .clear_input(block)
+        .and_then(|()| rex.send_line(block, &line.text));
+    if let Err(e) = typed {
+        // Refused: not typed, so it may go again.
+        if let Some(mark) = &delivering {
+            remove_if_there(mark)?;
+        }
+        return Err(e.into());
+    }
     let marks = dir.join(DELIVERED);
     fs::create_dir_all(&marks).with_context(|| format!("creating {}", marks.display()))?;
     let mark = marks.join(key.to_string());
     fs::write(&mark, format!("{}\n", crate::util::now_utc()))
         .with_context(|| format!("writing {}", mark.display()))?;
     remove_if_there(&path)?;
+    if let Some(mark) = &delivering {
+        remove_if_there(mark)?;
+    }
     record(home, sous, key)?;
     Ok(Told::Delivered)
 }
@@ -497,6 +557,12 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
         Key::News(v) => crate::changes::mark_announced(sous, *v),
         Key::Proposal(id) => {
             crate::memory::mark_told_ids(home, sous.name(), std::slice::from_ref(id))
+        }
+        // Typed already: a ledger it cannot update leaves the outbox's own
+        // mark, which the listing reads.
+        Key::Message(id) => {
+            crate::message::record_delivered(home, id);
+            Ok(())
         }
         // The heartbeat records these when it finds the key delivered.
         Key::ContextStale(_) | Key::ContextDraft(_) | Key::Line(_) | Key::CiFailed { .. } => Ok(()),
@@ -522,7 +588,7 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
                 || run.told_stale.as_deref() == Some(commit))
         }
         // Said once, whenever it can be.
-        Key::Line(_) => Ok(false),
+        Key::Line(_) | Key::Message(_) => Ok(false),
         // Superseded once the task names another pull request or head, or
         // is gone. A record that cannot be read keeps the line queued.
         Key::CiFailed { task, pr, head } => match home.load(task) {

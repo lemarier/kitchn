@@ -34,6 +34,7 @@ mod keepalive;
 mod lane;
 mod launch;
 mod memory;
+mod message;
 mod model_picker;
 mod models;
 mod new;
@@ -522,8 +523,8 @@ enum Command {
     /// that ended (post). Run by the agents, not by hand; always succeeds.
     #[command(hide = true)]
     Hook {
-        /// pre, post or stop.
-        #[arg(value_parser = ["pre", "post", "stop"])]
+        /// pre, post, stop or prompt.
+        #[arg(value_parser = ["pre", "post", "stop", "prompt"])]
         phase: String,
     },
     /// Claude Code status line in kitchn's sessions: saves the rate limits
@@ -781,10 +782,31 @@ enum SousAction {
         #[arg(long, value_enum, hide = true)]
         cause: Option<keepalive::Cause>,
     },
-    /// Type a line into it (a closed one is reopened with the line).
+    /// Send it a message (a closed one is reopened with it); says whether
+    /// it was delivered or queued, and its id.
     Tell {
-        /// The line.
+        /// The message.
         text: String,
+        /// Print {id, project, state} as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a message you received, back to its sender.
+    Reply {
+        /// The message's id.
+        id: String,
+        /// The answer.
+        text: String,
+        /// Print {id, to, state, replyTo} as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The messages it sent and received: queued, delivered or read, and
+    /// their replies.
+    Messages {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Turn it on again.
     On,
@@ -808,7 +830,9 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
             cause: Some(cause), ..
         } => sous::ensure_by(dir, None, force, keepalive::Trigger::Auto(cause)).map(drop),
         SousAction::Ensure { .. } => sous::ensure(dir, None, force).map(drop),
-        SousAction::Tell { text } => sous::tell(dir, &text),
+        SousAction::Tell { text, json } => message::run_tell(dir, &text, json),
+        SousAction::Reply { id, text, json } => message::run_reply(&id, &text, json),
+        SousAction::Messages { json } => message::run_messages(dir, json),
         SousAction::On => sous::switch(dir, true),
         SousAction::Off => sous::switch(dir, false),
         SousAction::List => sous::list(),

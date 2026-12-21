@@ -1,4 +1,4 @@
-//! `kitchn hook pre|post|stop`: the agent's hooks in kitchn's tabs (Claude
+//! `kitchn hook pre|post|stop|prompt`: the agent's hooks in kitchn's tabs (Claude
 //! Code and Codex). pre and post log every command the agent launches and
 //! when it ends, in `tasks/<id>/runs.jsonl`, so kitchn knows what a task is
 //! running without guessing from process names: a run with a start and no end
@@ -463,7 +463,8 @@ pub fn task_runs(home: &Home, id: &TaskId) -> Vec<OpenRun> {
     open_runs(&task_log(home, id))
 }
 
-/// `kitchn hook pre|post`, from Claude Code. Always succeeds.
+/// `kitchn hook pre|post|stop|prompt`, from Claude Code or Codex. Always
+/// succeeds.
 pub fn run_hook(phase: &str) {
     let mut raw = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut raw);
@@ -471,6 +472,11 @@ pub fn run_hook(phase: &str) {
         return;
     };
     let Ok(id) = TaskId::new(&task) else { return };
+    // A turn starts: what was typed into the pane before is read.
+    if phase == "prompt" {
+        crate::message::turn_started(&home, &id);
+        return;
+    }
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
     if phase == "stop" {
         let message = input

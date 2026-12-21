@@ -160,7 +160,9 @@ pub struct Interactive<'a> {
 ///   suggestions cost tokens;
 /// - hooks that log every command the agent launches and when it ends
 ///   (`kitchn hook`), so kitchn knows what a task runs, and one at the end
-///   of each turn, so kitchn knows it is idle and what it said last;
+///   of each turn, so kitchn knows it is idle and what it said last, and
+///   one at the start of each turn, so a message typed before it counts as
+///   read;
 /// - a status line (`kitchn statusline`) that saves Claude's rate limits for
 ///   the board and prints the user's own status line.
 #[must_use]
@@ -181,7 +183,8 @@ pub fn claude_settings(kitchn: &str) -> String {
         "hooks": {
             "PreToolUse": hook("pre"),
             "PostToolUse": hook("post"),
-            "Stop": hook("stop")
+            "Stop": hook("stop"),
+            "UserPromptSubmit": hook("prompt")
         },
         "statusLine": {
             "type": "command",
@@ -216,6 +219,8 @@ pub fn codex_hook_args(kitchn: &str) -> Vec<String> {
         format!("hooks.PostToolUse={}", toml("post")),
         "-c".to_owned(),
         format!("hooks.Stop={}", toml("stop")),
+        "-c".to_owned(),
+        format!("hooks.UserPromptSubmit={}", toml("prompt")),
     ]
 }
 
@@ -763,6 +768,11 @@ mod tests {
             .and_then(|c| c.as_str());
         assert_eq!(pre, Some("'/k it/kitchn' hook pre"));
         assert_eq!(
+            v.pointer("/hooks/UserPromptSubmit/0/hooks/0/command")
+                .and_then(|c| c.as_str()),
+            Some("'/k it/kitchn' hook prompt")
+        );
+        assert_eq!(
             v.pointer("/statusLine/command").and_then(|c| c.as_str()),
             Some("'/k it/kitchn' statusline")
         );
@@ -796,10 +806,14 @@ mod tests {
             .and_then(toml::Value::as_str);
         assert_eq!(cmd, Some(r#"'/k "it"/kitchn' hook pre"#));
         let args = codex_hook_args("");
-        assert_eq!(args.len(), 7);
+        assert_eq!(args.len(), 9);
         assert!(
             args.iter()
                 .any(|a| a.starts_with("hooks.Stop=") && a.contains("hook stop"))
+        );
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("hooks.UserPromptSubmit=") && a.contains("hook prompt"))
         );
     }
 

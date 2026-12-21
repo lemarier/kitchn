@@ -292,20 +292,59 @@ pub fn codex_hook_args(kitchn: &str) -> Vec<String> {
     ]
 }
 
-/// `args` with kitchn's agent settings first: Claude's settings (quiet tab,
-/// hooks), or Codex's hooks.
+/// The variable Claude Code reads for how many subagents may run at once.
+pub const CLAUDE_SUBAGENT_CAP: &str = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS";
+
+/// The Codex setting for how many subagents may run at once.
+const CODEX_SUBAGENT_CAP: &str = "agents.max_concurrent_threads_per_session";
+
+/// The environment that caps an agent's subagents at `cap` at once. Set for
+/// both agents: a Codex run that falls back to Claude keeps it.
 #[must_use]
-pub fn agent_args(agent: Agent, args: Vec<String>) -> Vec<String> {
+pub fn subagent_env(cap: u8) -> (String, String) {
+    (CLAUDE_SUBAGENT_CAP.to_owned(), cap.to_string())
+}
+
+/// Codex's flags that cap its subagents at `cap` at once.
+#[must_use]
+pub fn codex_cap_args(cap: u8) -> Vec<String> {
+    vec!["-c".to_owned(), format!("{CODEX_SUBAGENT_CAP}={cap}")]
+}
+
+/// How many subagents a run as `role` in `cwd` may have at once: its
+/// station's cap in the project's settings, else kitchn's default.
+#[must_use]
+pub fn subagent_cap(home: &Home, cwd: &Path, role: RunRole) -> u8 {
+    project_config(home, cwd).map_or(kitchn_core::DEFAULT_SUBAGENT_CAP, |c| {
+        c.subagent_cap(role.post())
+    })
+}
+
+/// The arguments kitchn starts every `agent` with: Claude's settings (quiet
+/// tab, hooks), or Codex's hooks. Rex's resume rules pin them word for word.
+#[must_use]
+pub fn fixed_args(agent: Agent) -> Vec<String> {
     match agent {
-        Agent::Claude => ["--settings".to_owned(), claude_settings(&kitchn_exe())]
-            .into_iter()
-            .chain(args)
-            .collect(),
-        Agent::Codex => codex_hook_args(&kitchn_exe())
-            .into_iter()
-            .chain(args)
-            .collect(),
+        Agent::Claude => vec!["--settings".to_owned(), claude_settings(&kitchn_exe())],
+        Agent::Codex => codex_hook_args(&kitchn_exe()),
     }
+}
+
+/// `args` with kitchn's agent settings first ([`fixed_args`]), then, for
+/// Codex, its subagent cap (Claude's is in the environment,
+/// [`subagent_env`]). The cap follows the fixed part, since it differs from
+/// one station to the next.
+#[must_use]
+pub fn agent_args(agent: Agent, cap: u8, args: Vec<String>) -> Vec<String> {
+    let cap = match agent {
+        Agent::Claude => Vec::new(),
+        Agent::Codex => codex_cap_args(cap),
+    };
+    fixed_args(agent)
+        .into_iter()
+        .chain(cap)
+        .chain(args)
+        .collect()
 }
 
 /// kitchn's settings for the project at `root` (project over global): ask
@@ -372,6 +411,20 @@ impl Worker {
         model_args(self.model.clone())
     }
 
+    /// How many subagents it may run at once (see [`subagent_cap`]).
+    #[must_use]
+    pub fn subagent_cap(&self, home: &Home, cwd: &Path) -> u8 {
+        subagent_cap(home, cwd, self.role)
+    }
+
+    /// The environment of its tab: [`tab_env`] and its subagent cap.
+    #[must_use]
+    pub fn env(&self, home: &Home, cwd: &Path) -> Vec<(String, String)> {
+        let mut env = tab_env(home, self.task_id(), cwd);
+        env.push(subagent_env(self.subagent_cap(home, cwd)));
+        env
+    }
+
     /// Notes in the house's run ledger that the run began. Best effort: the
     /// run has started whether or not the ledger takes the line, so a
     /// failure is only reported.
@@ -405,7 +458,7 @@ impl Interactive<'_> {
         let w = &self.worker;
         let mut args = with_session(w.agent, self.args);
         args.extend(w.model_args());
-        let mut args = agent_args(w.agent, args);
+        let mut args = agent_args(w.agent, w.subagent_cap(home, self.cwd), args);
         args.push("--".into());
         args.push(self.prompt);
         let bin = agent_bin(w.agent)?;
@@ -413,7 +466,7 @@ impl Interactive<'_> {
         let spec = Launch {
             title: self.title,
             cwd: self.cwd.to_path_buf(),
-            env: tab_env(home, w.task_id(), self.cwd),
+            env: w.env(home, self.cwd),
             command: agent_command(&bin, &args, plan.as_ref()),
             place: self.place,
         };
@@ -512,10 +565,11 @@ impl Headless<'_> {
             exit_file,
             bin,
             label: self.title.clone(),
+            subagent_cap: w.subagent_cap(home, self.cwd),
             extra: self.args.into_iter().chain(w.model_args()).collect(),
         };
         let spec = Launch {
-            env: tab_env(home, w.task_id(), self.cwd),
+            env: w.env(home, self.cwd),
             command: tab_command(&kitchn_exe(), &run.to_args()),
             title: self.title,
             cwd: self.cwd.to_path_buf(),
@@ -885,7 +939,7 @@ mod tests {
 
     #[test]
     fn claude_gets_quiet_settings_codex_is_untouched() {
-        let a = agent_args(Agent::Claude, vec!["--continue".into()]);
+        let a = agent_args(Agent::Claude, 3, vec!["--continue".into()]);
         assert_eq!(a.first().map(String::as_str), Some("--settings"));
         assert_eq!(a.last().map(String::as_str), Some("--continue"));
         let v: serde_json::Value =
@@ -907,7 +961,7 @@ mod tests {
             v.get("promptSuggestionEnabled"),
             Some(&serde_json::Value::Bool(false))
         );
-        let codex = agent_args(Agent::Codex, vec!["resume".into()]);
+        let codex = agent_args(Agent::Codex, 3, vec!["resume".into()]);
         assert_eq!(
             codex.first().map(String::as_str),
             Some("--dangerously-bypass-hook-trust")
@@ -969,6 +1023,53 @@ mod tests {
                 "{event}"
             );
         }
+    }
+
+    #[test]
+    fn codex_gets_its_subagent_cap_and_claude_its_environment() {
+        let codex = agent_args(Agent::Codex, 2, vec!["resume".into()]);
+        let at = codex
+            .iter()
+            .position(|a| a == "agents.max_concurrent_threads_per_session=2");
+        assert!(at.is_some_and(|i| codex.get(i - 1).map(String::as_str) == Some("-c")));
+        assert_eq!(codex.last().map(String::as_str), Some("resume"));
+        let claude = agent_args(Agent::Claude, 2, Vec::new());
+        assert!(!claude.iter().any(|a| a.contains("max_concurrent")));
+        assert_eq!(
+            subagent_env(2),
+            ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS".into(), "2".into())
+        );
+    }
+
+    #[test]
+    fn each_station_gets_its_own_subagent_cap() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        std::fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(
+            kitchn_core::Config::path(&home),
+            r#"{"stations":{"cook":{"subagentCap":5},"inspector":{"subagentCap":1}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let cwd = tmp.path().join("acme");
+        let cap = |role| subagent_cap(&home, &cwd, role);
+        assert_eq!(cap(RunRole::Cook), 5);
+        assert_eq!(cap(RunRole::Inspector), 1);
+        assert_eq!(cap(RunRole::SousChef), kitchn_core::DEFAULT_SUBAGENT_CAP);
+        assert_eq!(
+            cap(RunRole::IssueDrafter),
+            kitchn_core::DEFAULT_SUBAGENT_CAP
+        );
+        let task = TaskId::new("acme-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        let cook = Worker::new(&task, RunRole::Cook, Agent::Claude, None);
+        assert!(
+            cook.env(&home, &cwd)
+                .contains(&("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS".into(), "5".into()))
+        );
+        // Settings kitchn cannot read: kitchn's default, not a failed launch.
+        std::fs::write(kitchn_core::Config::path(&home), "{not json")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(cap(RunRole::Cook), kitchn_core::DEFAULT_SUBAGENT_CAP);
     }
 
     #[test]

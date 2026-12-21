@@ -128,7 +128,19 @@ pub struct Station {
     /// a model from the global station.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How many subagents the post's agent may run at once (Claude's
+    /// `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`, Codex's
+    /// `agents.max_concurrent_threads_per_session`); unset:
+    /// [`DEFAULT_SUBAGENT_CAP`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_cap: Option<u8>,
 }
+
+/// How many subagents an agent may run at once when no station sets it.
+pub const DEFAULT_SUBAGENT_CAP: u8 = 3;
+
+/// The most subagents a station may allow at once.
+pub const MAX_SUBAGENT_CAP: u8 = 16;
 
 /// The `model` stored for "the agent's own default": unlike an unset model
 /// it takes neither the global station's nor kitchn's default, and no
@@ -155,11 +167,12 @@ impl Station {
         Self {
             agent: over.agent.or(self.agent),
             model: over.model.clone().or_else(|| self.model.clone()),
+            subagent_cap: over.subagent_cap.or(self.subagent_cap),
         }
     }
 
     fn is_unset(&self) -> bool {
-        self.agent.is_none() && self.model.is_none()
+        self.agent.is_none() && self.model.is_none() && self.subagent_cap.is_none()
     }
 }
 
@@ -405,6 +418,7 @@ impl Stations {
         let d = |a: &Station, b: &Station| Station {
             agent: a.agent.filter(|x| Some(*x) != b.agent),
             model: a.model.clone().filter(|x| Some(x) != b.model.as_ref()),
+            subagent_cap: a.subagent_cap.filter(|x| Some(*x) != b.subagent_cap),
         };
         Self {
             sous_chef: d(&self.sous_chef, &base.sous_chef),
@@ -698,6 +712,15 @@ impl Config {
         self.station(Post::Cook).0.unwrap_or(Agent::Claude)
     }
 
+    /// How many subagents an agent at `post` may run at once: its
+    /// station's cap, else [`DEFAULT_SUBAGENT_CAP`]. `None` (the issue
+    /// drafter, which has no station) takes the default.
+    #[must_use]
+    pub fn subagent_cap(&self, post: Option<Post>) -> u8 {
+        post.and_then(|p| self.stations.get(p).subagent_cap)
+            .unwrap_or(DEFAULT_SUBAGENT_CAP)
+    }
+
     /// Compile jobs per tab: the setting, else half of `cores` (at least 2).
     #[must_use]
     pub fn jobs(&self, cores: u16) -> u16 {
@@ -733,6 +756,19 @@ impl Config {
                 .find(|m| !valid_model(m))
             {
                 return Err(Error::Invalid(format!("{m:?} is not a model name")));
+            }
+        }
+        let all =
+            std::iter::once(&self.stations).chain(self.projects.values().map(|p| &p.stations));
+        for st in all {
+            if let Some(cap) = Post::ALL
+                .iter()
+                .filter_map(|p| st.get(*p).subagent_cap)
+                .find(|c| !(1..=MAX_SUBAGENT_CAP).contains(c))
+            {
+                return Err(Error::Invalid(format!(
+                    "subagentCap {cap} is out of range: 1 to {MAX_SUBAGENT_CAP}"
+                )));
             }
         }
         if self.memory_max_bytes == 0 {
@@ -907,6 +943,38 @@ mod tests {
             fs::write(Config::path(&home), text).unwrap_or_else(|e| unreachable!("{e}"));
         }
         (tmp, home)
+    }
+
+    #[test]
+    fn subagent_cap_defaults_to_three_and_follows_the_station() {
+        let (_t, home) = house(Some(
+            r#"{"stations":{"cook":{"subagentCap":5}},"projects":{"acme":{"stations":{"cook":{"subagentCap":2}}}}}"#,
+        ));
+        let c = Config::read_with(&home, String::new).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.subagent_cap(Some(Post::Cook)), 5);
+        assert_eq!(c.subagent_cap(Some(Post::SousChef)), DEFAULT_SUBAGENT_CAP);
+        assert_eq!(c.subagent_cap(None), DEFAULT_SUBAGENT_CAP);
+        assert_eq!(c.for_project("acme").subagent_cap(Some(Post::Cook)), 2);
+        assert_eq!(c.for_project("other").subagent_cap(Some(Post::Cook)), 5);
+        // A project that repeats the global cap stores nothing of its own.
+        let same = c.stations.beyond(&c.stations);
+        assert!(same.is_unset());
+    }
+
+    #[test]
+    fn a_subagent_cap_out_of_range_is_refused() {
+        for bad in ["0", "17"] {
+            let (_t, home) = house(Some(&format!(
+                r#"{{"stations":{{"commis":{{"subagentCap":{bad}}}}}}}"#
+            )));
+            let err = Config::read_with(&home, String::new)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains("subagentCap"), "{bad}: {err}");
+        }
+        let (_t, home) = house(Some(r#"{"stations":{"commis":{"subagentCap":16}}}"#));
+        assert!(Config::read_with(&home, String::new).is_ok());
     }
 
     #[test]
@@ -1097,6 +1165,7 @@ mod tests {
         c.stations.cook = Station {
             agent: Some(Agent::Codex),
             model: None,
+            subagent_cap: None,
         };
         assert_eq!(
             c.worker(Post::Commis, None, None, Agent::Claude),
@@ -1141,6 +1210,7 @@ mod tests {
         c.stations.expediter = Station {
             agent: Some(Agent::Codex),
             model: Some("nova-3".into()),
+            subagent_cap: None,
         };
         // Claude asked for on the command line: nova-3 is Codex's.
         assert_eq!(
@@ -1185,6 +1255,7 @@ mod tests {
         eu.stations.cook = Station {
             agent: Some(Agent::Codex),
             model: Some(AGENT_DEFAULT.into()),
+            subagent_cap: None,
         };
         c.projects.insert("eu".into(), eu);
         c.validate().unwrap_or_else(|e| unreachable!("{e}"));
@@ -1211,6 +1282,7 @@ mod tests {
         c.stations.cook = Station {
             agent: Some(Agent::Claude),
             model: Some("claude-opus-5-5".into()),
+            subagent_cap: None,
         };
         c.stations.inspector.agent = Some(Agent::Codex);
         c.projects.insert(
@@ -1220,6 +1292,7 @@ mod tests {
                     cook: Station {
                         agent: None,
                         model: Some("claude-fable-5-2".into()),
+                        subagent_cap: None,
                     },
                     ..Stations::default()
                 },
@@ -1430,6 +1503,7 @@ mod tests {
             cook: Station {
                 agent: Some(Agent::Claude),
                 model: Some("a".into()),
+                subagent_cap: None,
             },
             ..Stations::default()
         };
@@ -1437,6 +1511,7 @@ mod tests {
             cook: Station {
                 agent: Some(Agent::Claude),
                 model: Some("b".into()),
+                subagent_cap: None,
             },
             ..Stations::default()
         };
@@ -1444,7 +1519,8 @@ mod tests {
             eff.beyond(&global).cook,
             Station {
                 agent: None,
-                model: Some("b".into())
+                model: Some("b".into()),
+                subagent_cap: None,
             }
         );
         assert!(global.beyond(&global).is_unset());
@@ -1482,6 +1558,7 @@ mod tests {
                     cook: Station {
                         agent: Some(Agent::Codex),
                         model: None,
+                        subagent_cap: None,
                     },
                     ..Stations::default()
                 },

@@ -712,6 +712,10 @@ enum Command {
         /// Its run in the house's run ledger.
         #[arg(long)]
         run: Option<kitchn_core::RunId>,
+        /// How many subagents the agent may run at once.
+        #[arg(long, default_value_t = kitchn_core::DEFAULT_SUBAGENT_CAP,
+              value_parser = clap::value_parser!(u8).range(1..=i64::from(kitchn_core::MAX_SUBAGENT_CAP)))]
+        subagent_cap: u8,
         /// claude or codex.
         agent: kitchn_core::Agent,
         /// The checkout it reads.
@@ -1498,6 +1502,7 @@ fn run_memory(cmd: Command) -> Result<()> {
 fn run_headless(cmd: Command) -> Result<()> {
     let Command::Headless {
         run,
+        subagent_cap,
         agent,
         worktree,
         out,
@@ -1519,6 +1524,7 @@ fn run_headless(cmd: Command) -> Result<()> {
         exit_file,
         bin,
         label,
+        subagent_cap,
         extra,
     })
 }
@@ -1757,6 +1763,58 @@ fn secure_home(command: &Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The headless run `args` start, as `kitchn headless` reads them.
+    fn headless_of(args: Vec<String>) -> Option<(u8, Vec<String>)> {
+        match Cli::try_parse_from(std::iter::once("kitchn".to_owned()).chain(args))
+            .map(|c| c.command)
+        {
+            Ok(Command::Headless {
+                subagent_cap,
+                extra,
+                ..
+            }) => Some((subagent_cap, extra)),
+            _ => None,
+        }
+    }
+
+    fn headless_run(cap: u8) -> headless::Run {
+        headless::Run {
+            agent: kitchn_core::Agent::Claude,
+            id: None,
+            worktree: "/w".into(),
+            out: "/t/research.md".into(),
+            prompt: "brief".into(),
+            exit_file: "/t/exit.code".into(),
+            bin: "/bin/claude".into(),
+            label: "research".into(),
+            subagent_cap: cap,
+            extra: vec!["--model".into(), "sonnet".into()],
+        }
+    }
+
+    #[test]
+    fn a_headless_runs_cap_survives_its_command_line() {
+        assert_eq!(
+            headless_of(headless_run(5).to_args()),
+            Some((5, vec!["--model".into(), "sonnet".into()]))
+        );
+    }
+
+    #[test]
+    fn a_headless_cap_out_of_range_is_refused() {
+        // `headless --subagent-cap 3 …` with the flag's value replaced.
+        let with = |value: &str| {
+            let mut args = headless_run(3).to_args();
+            if let Some(v) = args.get_mut(2) {
+                *v = value.to_owned();
+            }
+            headless_of(args)
+        };
+        assert!(with("0").is_none());
+        assert!(with("17").is_none());
+        assert!(with("16").is_some());
+    }
 
     #[test]
     fn only_picks_the_keys_of_an_ask_and_never_of_a_create() {

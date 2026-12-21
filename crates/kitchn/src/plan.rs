@@ -15,7 +15,7 @@ use kitchn_core::{
 };
 
 use crate::cook::refuse_open;
-use crate::launch::{agent_args, agent_bin, kitchn_exe, repo_place, tab_command, tab_env};
+use crate::launch::{agent_args, agent_bin, kitchn_exe, repo_place, tab_command};
 use crate::repo::{Repo, exclude_add};
 use crate::research::{Prepared, Start, detached_checkout, slug_or_time};
 use crate::util::{now_utc, say};
@@ -252,14 +252,18 @@ impl TabOps for RexTab<'_> {
 
     fn open_gardener(&self, place: Place) -> Result<Pane> {
         let g = &self.gardener;
-        let mut args = agent_args(g.worker.agent, g.worker.model_args());
+        let mut args = agent_args(
+            g.worker.agent,
+            g.worker.subagent_cap(self.home, g.wt),
+            g.worker.model_args(),
+        );
         args.push("--".into());
         args.push(g.brief.clone());
         let program = agent_bin(g.worker.agent)?;
         let pane = self.rex.open(&Launch {
             title: format!("plan: {}", g.slug),
             cwd: g.wt.to_path_buf(),
-            env: tab_env(self.home, g.worker.task_id(), g.wt),
+            env: g.worker.env(self.home, g.wt),
             command: tab_command("/bin/sh", &gated(&g.go, GATE_TENTHS, &program, &args)),
             place,
         })?;

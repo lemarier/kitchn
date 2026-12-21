@@ -55,8 +55,9 @@ const CODEX_PATIENCE: Duration = Duration::from_mins(5);
 /// The variables a resumed agent keeps (Rex runs it in a new terminal's
 /// environment): its task, kitchn's home and its `PATH` (the project's `gh`
 /// account wrapper first), git's credential helper for that account, and
-/// kitchn's build limits. Rex keeps a listed variable only when the agent
-/// had it.
+/// kitchn's build limits and Claude's subagent cap
+/// ([`crate::launch::CLAUDE_SUBAGENT_CAP`]). Rex keeps a listed variable
+/// only when the agent had it.
 pub const KEPT_ENV: &[&str] = &[
     "KR_TASK",
     "KR_HOME",
@@ -72,6 +73,7 @@ pub const KEPT_ENV: &[&str] = &[
     "RUST_TEST_THREADS",
     "CARGO_PROFILE_DEV_DEBUG",
     "CARGO_PROFILE_TEST_DEBUG",
+    "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
 ];
 
 /// What a flag of an agent's command line does on a resume.
@@ -1131,8 +1133,8 @@ rex.set(\"resume.trust.kitchn-claude\", {{
             (Agent::Codex, strings(&["--model", "m"])),
             (Agent::Codex, strings(&["resume", U])),
         ] {
-            let fixed = crate::launch::agent_args(agent, Vec::new());
-            let args = crate::launch::agent_args(agent, args);
+            let fixed = crate::launch::fixed_args(agent);
+            let args = crate::launch::agent_args(agent, 3, args);
             let plan = Plan::of(agent, "/b/agent", &args, Some("tag"), 0)
                 .unwrap_or_else(|| unreachable!("{agent}: no plan"));
             let command = plan.command(U);
@@ -1142,8 +1144,15 @@ rex.set(\"resume.trust.kitchn-claude\", {{
                 .chain(fixed.iter().cloned())
                 .collect();
             assert_eq!(command.get(..rule.len()), Some(&rule[..]), "{agent}");
-            // What follows is only flags the rule keeps.
+            // What follows is only flags the rule knows: Codex's subagent cap
+            // (a `-c`, which a resume drops) and the model.
             let rest = command.get(rule.len()..).unwrap_or_default();
+            let rest = match agent {
+                Agent::Claude => rest,
+                Agent::Codex => rest
+                    .strip_prefix(crate::launch::codex_cap_args(3).as_slice())
+                    .unwrap_or_else(|| unreachable!("no cap: {rest:?}")),
+            };
             assert!(
                 rest.is_empty() || rest == ["--model", "m"],
                 "{agent}: {rest:?}"
@@ -1178,10 +1187,11 @@ rex.set(\"resume.trust.kitchn-claude\", {{
     fn every_flag_kitchn_starts_an_agent_with_is_in_its_rule() {
         let claude = crate::launch::agent_args(
             Agent::Claude,
+            3,
             strings(&["--session-id", U, "--name", "n", "--model", "m"]),
         );
         let codex =
-            crate::launch::agent_args(Agent::Codex, strings(&["resume", U, "--model", "m"]));
+            crate::launch::agent_args(Agent::Codex, 3, strings(&["resume", U, "--model", "m"]));
         for (agent, args) in [(Agent::Claude, claude), (Agent::Codex, codex)] {
             for a in args.iter().filter(|a| a.starts_with('-')) {
                 assert!(

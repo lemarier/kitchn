@@ -27,7 +27,7 @@ use kitchn_core::{
     Agent, Home, Launch, Rex, RexCli, Role, TaskMeta, TaskState, output_path, state_of,
 };
 
-use crate::launch::{agent_bin, repo_place, tab_env};
+use crate::launch::{agent_bin, repo_place};
 use crate::repo;
 use crate::util::{now_utc, say};
 
@@ -727,7 +727,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         }
         resume.push(text.to_owned());
     }
-    let resume = crate::launch::agent_args(meta.agent, resume);
+    let resume = crate::launch::agent_args(meta.agent, worker.subagent_cap(&home, &wt), resume);
     let bin = agent_bin(meta.agent)?;
     let plan = crate::launch::resume_plan(&home, meta.agent, &bin, &resume);
     let name = crate::workspace::project_of_root(&meta.root);
@@ -737,7 +737,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     let pane = rex.open(&Launch {
         title,
         cwd: wt.clone(),
-        env: tab_env(&home, id, &wt),
+        env: worker.env(&home, &wt),
         command: crate::launch::agent_command(&bin, &resume, plan.as_ref()),
         place: repo_place(&rex, &name)?,
     })?;

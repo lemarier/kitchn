@@ -220,6 +220,7 @@ def main():
             "task": os.environ.get("KR_TASK", ""),
             "cwd": cwd,
             "rule": rule["when"] if rule else None,
+            "subagent_cap": os.environ.get("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"),
             "brief": brief,
         }
     )

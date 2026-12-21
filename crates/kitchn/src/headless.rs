@@ -34,6 +34,8 @@ pub struct Run {
     pub bin: String,
     /// The pane's label.
     pub label: String,
+    /// How many subagents the agent may run at once.
+    pub subagent_cap: u8,
     /// Extra agent arguments, such as `--model x`.
     pub extra: Vec<String>,
 }
@@ -46,6 +48,7 @@ impl Run {
         if let Some(run) = &self.id {
             args.extend(["--run".to_owned(), run.to_string()]);
         }
+        args.extend(["--subagent-cap".to_owned(), self.subagent_cap.to_string()]);
         args.extend([
             self.agent.to_string(),
             self.worktree.display().to_string(),
@@ -481,9 +484,11 @@ fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started
     let log = kitchn_core::private::create(&log_path)
         .with_context(|| format!("creating {}", log_path.display()))?;
     let jsonl = run.jsonl();
+    let (cap_var, cap) = crate::launch::subagent_env(run.subagent_cap);
     let mut child = match agent {
         Agent::Codex => Command::new(bin)
             .args(["exec", "-s", "read-only", "--json"])
+            .args(crate::launch::codex_cap_args(run.subagent_cap))
             .args(extra)
             .arg("-C")
             .arg(&run.worktree)
@@ -505,6 +510,7 @@ fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started
             ])
             .args(extra)
             .arg(&run.prompt)
+            .env(&cap_var, &cap)
             .current_dir(&run.worktree)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -881,6 +887,7 @@ mod tests {
             exit_file: "/t/exit.code".into(),
             bin: "/bin/codex".into(),
             label: "expedite #3".into(),
+            subagent_cap: 3,
             extra: vec!["--model".into(), "m".into()],
         };
         let tail = [
@@ -894,7 +901,7 @@ mod tests {
             "--model",
             "m",
         ];
-        assert_eq!(run.to_args().get(1..), Some(&tail.map(str::to_owned)[..]));
+        assert_eq!(run.to_args().get(3..), Some(&tail.map(str::to_owned)[..]));
         run.id = Some(run_id("acme-pr3-abc#9"));
         assert_eq!(
             run.to_args().get(..3).map(<[String]>::to_vec),
@@ -902,7 +909,8 @@ mod tests {
                 "headless".into(),
                 "--run".into(),
                 "acme-pr3-abc#9".into()
-            ])
+            ]),
+            "the run comes first"
         );
         assert_eq!(run.log(), PathBuf::from("/t/agent.log"));
     }
@@ -972,6 +980,30 @@ mod tests {
         let half = r#"{"type":"result","modelUsage":{"a":{"outputTokens":2}},"usage":{"input_tokens":7,"output_tokens":9}}"#;
         assert_eq!(claude_usage(half).map(|u| u.input_tokens), Some(7));
         assert_eq!(claude_usage(r#"{"type":"result","modelUsage":{}}"#), None);
+    }
+
+    #[test]
+    fn a_runs_cap_goes_before_its_positional_arguments() {
+        let run = Run {
+            agent: Agent::Claude,
+            id: None,
+            worktree: "/w".into(),
+            out: "/t/o.md".into(),
+            prompt: "brief".into(),
+            exit_file: "/t/exit.code".into(),
+            bin: "claude".into(),
+            label: "l".into(),
+            subagent_cap: 2,
+            extra: Vec::new(),
+        };
+        assert_eq!(
+            run.to_args().get(..4).map(<[String]>::to_vec),
+            Some(
+                ["headless", "--subagent-cap", "2", "claude"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
     }
 
     #[test]
@@ -1057,6 +1089,7 @@ mod tests {
             exit_file: dir.join("exit.code"),
             bin: "claude".into(),
             label: "inspect".into(),
+            subagent_cap: 3,
             extra: vec!["--model".into(), "opus".into()],
         };
         (tmp, home, run)

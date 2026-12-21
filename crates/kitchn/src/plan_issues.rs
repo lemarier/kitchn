@@ -741,6 +741,7 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
     let run = crate::headless::Run {
         agent: worker.agent,
         id: Some(worker.run.clone()),
+        subagent_cap: worker.subagent_cap(home, &wt),
         worktree: wt,
         out: out.clone(),
         prompt: extract_prompt(&plan_md),

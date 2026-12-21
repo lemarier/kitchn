@@ -58,7 +58,8 @@ the record kitchn's board writes. The watcher (`kitchn watch`) runs in no
 pane; dropping a `Kitchen` stops it too.
 
 **`claude` and `codex`** are one script (`agent.py`). It logs each run (agent,
-mode, task, working folder, arguments and brief) to `agents.jsonl` and follows
+mode, task, working folder, arguments, brief and the subagent cap in its
+environment) to `agents.jsonl` and follows
 the first rule in `agents.json` whose `when` text is in its brief and, when
 the rule has `args`, whose text is in its arguments. A rule's steps can print
 a line, exit with a code (an interactive agent's exit code is what Rex's

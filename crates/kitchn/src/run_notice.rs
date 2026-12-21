@@ -193,6 +193,7 @@ mod tests {
             exit_file: exit.into(),
             bin: "codex".into(),
             label: "l".into(),
+            subagent_cap: kitchn_core::DEFAULT_SUBAGENT_CAP,
             extra: Vec::new(),
         }
     }

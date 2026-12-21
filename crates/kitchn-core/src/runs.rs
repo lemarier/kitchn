@@ -66,6 +66,23 @@ impl fmt::Display for RunRole {
     }
 }
 
+impl RunRole {
+    /// The station it works at; `None` for the issue drafter, which has none.
+    #[must_use]
+    pub const fn post(self) -> Option<Post> {
+        match self {
+            Self::SousChef => Some(Post::SousChef),
+            Self::Cook => Some(Post::Cook),
+            Self::Inspector => Some(Post::Inspector),
+            Self::Expediter => Some(Post::Expediter),
+            Self::Commis => Some(Post::Commis),
+            Self::Gardener => Some(Post::Gardener),
+            Self::Pass => Some(Post::Pass),
+            Self::IssueDrafter => None,
+        }
+    }
+}
+
 impl From<Post> for RunRole {
     fn from(post: Post) -> Self {
         match post {
@@ -451,6 +468,25 @@ mod tests {
 
     fn run(task: &str, nanos: u128) -> RunId {
         RunId::new(id(task), nanos)
+    }
+
+    #[test]
+    fn every_post_maps_back_to_its_role_and_the_drafter_has_none() {
+        for post in Post::ALL {
+            let back = match post {
+                // A quick step runs as the cook it serves, under its station.
+                Post::Quick => Post::Cook,
+                Post::SousChef
+                | Post::Cook
+                | Post::Inspector
+                | Post::Expediter
+                | Post::Commis
+                | Post::Gardener
+                | Post::Pass => post,
+            };
+            assert_eq!(RunRole::from(post).post(), Some(back), "{post:?}");
+        }
+        assert_eq!(RunRole::IssueDrafter.post(), None);
     }
 
     #[test]

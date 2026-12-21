@@ -33,8 +33,9 @@ pub use brief::{
     ResearchBrief, SousBrief, StackInfo, demote_headings, quoted, without_memory,
 };
 pub use config::{
-    AGENT_DEFAULT, CODEX_DEFAULT_MODEL, CODEX_QUICK_MODEL, Config, KITCHN_DEFAULT, Post,
-    ProjectConfig, ReviewGuide, Station, Stations, valid_login, valid_model,
+    AGENT_DEFAULT, CODEX_DEFAULT_MODEL, CODEX_QUICK_MODEL, Config, DEFAULT_SUBAGENT_CAP,
+    KITCHN_DEFAULT, MAX_SUBAGENT_CAP, Post, ProjectConfig, ReviewGuide, Station, Stations,
+    valid_login, valid_model,
 };
 pub use error::{Error, Result};
 pub use home::{Home, HouseLock};

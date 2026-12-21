@@ -409,7 +409,7 @@ fn rex_resume(
         .map(|(agent, bin)| crate::resume::RuleFor {
             agent: *agent,
             bin: bin.clone(),
-            fixed: crate::launch::agent_args(*agent, Vec::new()),
+            fixed: crate::launch::fixed_args(*agent),
         })
         .collect();
     let rules = crate::resume::trust_rules(&agents, &agent_dirs(home));

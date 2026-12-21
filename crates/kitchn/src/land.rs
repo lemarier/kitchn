@@ -827,6 +827,7 @@ fn run_pass(
         exit_file: dir.join("exit.code"),
         bin: crate::launch::agent_bin(worker.agent)?,
         label: format!("pass {}", cook.id),
+        subagent_cap: config.subagent_cap(Some(Post::Pass)),
         extra: worker.model_args(),
     };
     worker.note_started(home);

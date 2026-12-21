@@ -1,12 +1,34 @@
-//! A cook's own subagents: a subagent's start, commands and stop land in
-//! the task's run log under its id, and a subagent's question is never sent
-//! back by the ask guard (it goes to its parent, not the owner).
+//! A cook's own subagents: each station's cap reaches the agent (Claude's
+//! environment, Codex's flag), a subagent's start, commands and stop land
+//! in the task's run log under its id, and a subagent's question is never
+//! sent back by the ask guard (it goes to its parent, not the owner).
 
 use std::fs;
 
 use serde_json::{Value, json};
 
 use crate::harness::{Kitchen, wait_for};
+
+/// Merges `extra` into the kitchen's settings.
+fn set(k: &Kitchen, extra: &Value) {
+    let config = k.kr_home().join("config.json");
+    let mut settings: Value = fs::read_to_string(&config)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}));
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        settings[key] = value.clone();
+    }
+    fs::write(&config, settings.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+/// The cook's run of its agent.
+fn cook_run(k: &Kitchen, id: &str) -> Value {
+    k.agent_runs()
+        .into_iter()
+        .find(|r| r["task"] == id && r["mode"] == "interactive")
+        .unwrap_or_else(|| unreachable!("no agent run for {id}: {:?}", k.agent_runs()))
+}
 
 #[test]
 fn a_cooks_subagent_is_logged_under_its_id_and_its_question_not_sent_back() {
@@ -63,4 +85,48 @@ fn a_cooks_subagent_is_logged_under_its_id_and_its_question_not_sent_back() {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     assert_eq!(turn["message"], "Prices shown.");
+    // kitchn's default cap reached the agent.
+    assert_eq!(cook_run(&k, &id)["subagent_cap"], "3");
+}
+
+#[test]
+fn each_stations_cap_reaches_its_agent_claude_by_environment_codex_by_flag() {
+    let k = Kitchen::new();
+    k.start();
+    set(
+        &k,
+        &json!({"stations": {"cook": {"agent": "codex", "subagentCap": 2}}}),
+    );
+    let (id, _, _) = k.cook("Show the shop's prices on the page");
+    let run = cook_run(&k, &id);
+    assert_eq!(run["agent"], "codex", "{run}");
+    let argv: Vec<&str> = run["argv"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let at = argv
+        .iter()
+        .position(|a| *a == "agents.max_concurrent_threads_per_session=2");
+    assert!(
+        at.is_some_and(|i| argv.get(i - 1) == Some(&"-c")),
+        "{argv:?}"
+    );
+    // Codex's hooks include the subagent pair.
+    assert!(
+        argv.iter().any(|a| a.starts_with("hooks.SubagentStop=")),
+        "{argv:?}"
+    );
+    assert_eq!(run["subagent_cap"], "2");
+
+    let k = Kitchen::new();
+    k.start();
+    set(&k, &json!({"stations": {"cook": {"subagentCap": 5}}}));
+    let (id, _, _) = k.cook("Show the shop's prices on the page");
+    let run = cook_run(&k, &id);
+    assert_eq!(run["agent"], "claude", "{run}");
+    assert_eq!(run["subagent_cap"], "5");
+    let settings = run["argv"][1].as_str().unwrap_or_default();
+    assert!(settings.contains("subagent-stop"), "{settings}");
 }

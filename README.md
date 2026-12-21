@@ -166,6 +166,10 @@ and your projects' folders.
 Its Stations section picks who works each post (sous-chef, cook, inspector,
 expediter, commis, gardener): an agent, claude or codex (unset keeps kitchn's
 default), and a model, passed to the agent as `--model` as written.
+A station's `subagentCap` (1 to 16, default 3) is how many subagents of its
+own the post's agent may run at once: kitchn sets Claude's
+`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` and Codex's
+`agents.max_concurrent_threads_per_session` to it.
 `kitchn setup <project>` sets a project's own stations, which override the
 global ones field by field; `kitchn config` lists who works each post. A Codex
 sous-chef reopens its Codex session (`codex resume`) once kitchn has found it

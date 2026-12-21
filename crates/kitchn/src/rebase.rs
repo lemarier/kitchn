@@ -279,8 +279,8 @@ fn settle(
 /// undone; a conflict is aborted. Either way `wt` is back at `head`.
 ///
 /// # Errors
-/// When git fails in a way that says nothing about the commits, or `wt`
-/// could not be put back.
+/// When git fails without a file in conflict (it ran out of time, or could
+/// not sign), or `wt` could not be put back.
 pub(crate) fn replay(
     wt: &Path,
     head: &str,
@@ -303,6 +303,9 @@ pub(crate) fn replay(
                 .map(str::to_owned)
                 .collect();
         abort(wt, head).with_context(|| format!("after a failed rebase ({e:#})"))?;
+        if files.is_empty() {
+            return Err(e.context("no file conflicts, yet the rebase did not finish"));
+        }
         return Ok(Err(NotSynced::Conflict {
             target: target.to_owned(),
             files,
@@ -822,6 +825,28 @@ mod tests {
             "{:?}",
             out.synced
         );
+    }
+
+    #[test]
+    fn a_rebase_that_cannot_sign_is_not_a_conflict() {
+        let tmp = ok(tempfile::tempdir().map_err(Into::into));
+        let (r, wt) = repo(tmp.path());
+        write(&r, "c.txt", "theirs\n");
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "base moves"]);
+        let (head, target) = (
+            g(&wt, &["rev-parse", "HEAD"]),
+            g(&r, &["rev-parse", "main"]),
+        );
+        g(&r, &["config", "commit.gpgsign", "true"]);
+        g(&r, &["config", "gpg.format", "openpgp"]);
+        g(&r, &["config", "gpg.program", "/usr/bin/false"]);
+        let e = replay(&wt, &head, &target)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e.contains("no file conflicts"), "{e}");
+        assert_eq!(g(&wt, &["rev-parse", "feat"]), head, "put back");
     }
 
     #[test]

@@ -1134,3 +1134,42 @@ fn a_held_pane_that_fails_trades_its_question_for_the_failures() {
     let incident = open(&load(&home, &m.id)).unwrap_or_else(|| unreachable!());
     assert_eq!((incident.n, incident.on), (2, Stuck::Failed));
 }
+
+#[test]
+fn a_turn_a_lost_connection_cut_gets_continue_once_then_the_owner() {
+    let (tmp, home) = house();
+    let m = task(
+        &home,
+        "acme-i9",
+        "cook",
+        &serde_json::json!({ "agent": "claude" }),
+    );
+    let rex = crate::test_rex::script(
+        tmp.path(),
+        "  'block inspect'*) exit 0 ;;\n  'send '*|'send-key '*) exit 0 ;;",
+    );
+    let calls = || std::fs::read_to_string(tmp.path().join("calls")).unwrap_or_default();
+    let interrupted = TaskState::Blocked(kitchn_core::INTERRUPTED.into());
+    assert_eq!(resume_interrupted(&home, &rex, &m).ok(), Some(true));
+    assert!(
+        calls().contains("send -s block:1 -b block:1 continue"),
+        "{}",
+        calls()
+    );
+    // Once per run: still cut, kitchn types nothing more and the owner is
+    // asked once its patience runs out.
+    let again = load(&home, &m.id);
+    assert_eq!(resume_interrupted(&home, &rex, &again).ok(), Some(false));
+    assert_eq!(calls().matches(" continue").count(), 1);
+    assert!(Stuck::held(&interrupted).is_some());
+    assert!(
+        asked(&home).is_empty(),
+        "nobody asked for a lost connection"
+    );
+    // A new run is owed its own continue.
+    let mut later = again;
+    later
+        .extra
+        .insert(RUN_STARTED_AT.into(), "2026-12-21T12:00:00Z".into());
+    assert!(continue_due(&later, &run_of(&home, &later)));
+}

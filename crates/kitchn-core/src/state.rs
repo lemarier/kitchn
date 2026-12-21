@@ -64,6 +64,10 @@ impl fmt::Display for TaskState {
 /// neither known to work nor known to have ended, so someone looks.
 pub const UNKNOWN: &str = "unknown";
 
+/// The blocked kind of a Claude worker whose turn a lost API connection
+/// cut, its prompt empty: one `continue` resumes it.
+pub const INTERRUPTED: &str = "interrupted";
+
 /// How long a worker given new work counts as working again, whatever its
 /// pane says, unless it writes its final result after the new work came.
 pub const RESUME_GRACE_SECS: u64 = 600;
@@ -409,6 +413,9 @@ pub enum Cause {
     /// Claude's screen shows it at work (a spinner, a command running, or
     /// "esc to interrupt") though its status says otherwise.
     WorkingScreen,
+    /// Claude's screen shows its turn cut by a lost API connection, its
+    /// prompt empty.
+    ConnectionLost,
 }
 
 impl fmt::Display for Cause {
@@ -425,6 +432,7 @@ impl fmt::Display for Cause {
             Self::AgentExited(code) => write!(f, "agent exited with code {code}"),
             Self::ProcessUnknown(why) => write!(f, "agent process unknown: {why}"),
             Self::WorkingScreen => f.write_str("its screen shows it working"),
+            Self::ConnectionLost => f.write_str("API connection lost mid-turn"),
         }
     }
 }
@@ -663,7 +671,7 @@ fn observe_headless(
     Ok(seen(state, Cause::Runner { open }))
 }
 
-/// How much of Claude's screen [`claude_working`] reads: the prompt box,
+/// How much of Claude's screen [`claude_screen`] reads: the prompt box,
 /// the status lines under it and the spinner and tool lines above it.
 const CLAUDE_BOTTOM_LINES: usize = 20;
 
@@ -686,18 +694,46 @@ fn claude_screen_state(
     let screen = rex
         .screen_tail(block, CLAUDE_BOTTOM_LINES)?
         .unwrap_or_default();
-    Ok(claude_working(&screen).then_some((TaskState::Working, Cause::WorkingScreen)))
+    Ok(claude_screen(&screen).map(|says| match says {
+        ClaudeScreen::Working => (TaskState::Working, Cause::WorkingScreen),
+        ClaudeScreen::ConnectionLost => (
+            TaskState::Blocked(INTERRUPTED.into()),
+            Cause::ConnectionLost,
+        ),
+    }))
 }
 
-/// Whether Claude's `screen` (its bottom block) shows it at work: a
-/// spinner line (`· Cogitating… (47s · ↓ 4.7k tokens)`), a command running
-/// (`⎿ Running 1 shell command…`), or "esc to interrupt" in its status line.
-fn claude_working(screen: &str) -> bool {
-    screen.lines().any(|l| {
+/// What the bottom block of Claude's screen says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeScreen {
+    /// At work: a spinner line (`· Cogitating… (47s · ↓ 4.7k tokens)`), a
+    /// command running (`⎿ Running 1 shell command…`), or "esc to
+    /// interrupt" in its status line.
+    Working,
+    /// "API Error: Connection lost" (or a connection error) above an empty
+    /// prompt.
+    ConnectionLost,
+}
+
+/// What Claude's `screen` (its bottom block) shows, if it shows either.
+/// Working wins: a spinner means the turn goes on whatever is above it.
+fn claude_screen(screen: &str) -> Option<ClaudeScreen> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let working = lines.iter().any(|l| {
         spinner_line(l)
             || l.trim_start_matches(['⎿', ' ']).starts_with("Running ")
             || l.contains("esc to interrupt")
-    })
+    });
+    if working {
+        return Some(ClaudeScreen::Working);
+    }
+    let lost = lines.iter().any(|l| {
+        l.contains("API Error") && (l.contains("Connection lost") || l.contains("Connection error"))
+    });
+    let empty_prompt = lines
+        .iter()
+        .any(|l| matches!(l.trim().trim_matches(['│', '|']).trim(), ">" | "❯"));
+    (lost && empty_prompt).then_some(ClaudeScreen::ConnectionLost)
 }
 
 /// Whether `line` is Claude's spinner: a glyph, a capitalized word ending
@@ -918,6 +954,15 @@ mod tests {
 ╰──────────────────────────────────────────╯
   ⏵⏵ auto mode on (shift+tab to cycle)";
 
+    /// A turn cut by a lost connection, its prompt empty.
+    const LOST_SCREEN: &str = "⏺ I'll run the checks now.
+  ⎿  API Error: Connection lost. Please try again.
+
+╭──────────────────────────────────────────╮
+│ >                                        │
+╰──────────────────────────────────────────╯
+  ⏵⏵ auto mode on (shift+tab to cycle)";
+
     fn claude_says(state: &str, screen: &'static str) -> FakeRex {
         FakeRex {
             status: Some(ProgramStatus {
@@ -945,12 +990,44 @@ mod tests {
             );
         }
         // Only the spinner, or only the status line's hint, is enough.
-        assert!(claude_working("✻ Thinking… (3s · esc to interrupt)"));
-        assert!(claude_working("│ > │\n  esc to interrupt"));
+        assert_eq!(
+            claude_screen("✻ Thinking… (3s · esc to interrupt)"),
+            Some(ClaudeScreen::Working)
+        );
+        assert_eq!(
+            claude_screen("│ > │\n  esc to interrupt"),
+            Some(ClaudeScreen::Working)
+        );
         // Words that only look like one are not a spinner.
         assert!(!spinner_line("Thinking… (a note)"));
         assert!(!spinner_line("· thinking… (lowercase)"));
         assert!(!spinner_line("· Cogitating… done"));
+    }
+
+    #[test]
+    fn claude_cut_by_a_lost_connection_is_interrupted() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        let seen = observe_why(&home, &m, &claude_says("error", LOST_SCREEN)).ok();
+        assert_eq!(
+            seen.map(|o| (o.state, o.cause)),
+            Some((
+                TaskState::Blocked(INTERRUPTED.into()),
+                Cause::ConnectionLost
+            ))
+        );
+        // Something typed in the prompt: someone is at it, not interrupted.
+        let typed = LOST_SCREEN.replace(
+            "│ >                                        │",
+            "│ > continue │",
+        );
+        assert_eq!(claude_screen(&typed), None);
+        // A finished cook's result stands.
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            observe(&home, &m, &claude_says("none", LOST_SCREEN)).ok(),
+            Some(TaskState::Done)
+        );
     }
 
     #[test]

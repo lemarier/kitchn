@@ -65,9 +65,9 @@ pub use runs::{
 };
 pub use self_check::{SELF_CHECK_FIELD, self_check_labels, self_check_missing};
 pub use state::{
-    COOK_REPORT, Cause, Mark, ORDER_AT, Observation, PLAN_DIR, RESUME_GRACE_SECS, RESUMED_AT,
-    Staged, TaskState, collect, modified_secs, new_work_at, observe, observe_why, output_path,
-    stage, state_of, state_why,
+    COOK_REPORT, Cause, INTERRUPTED, Mark, ORDER_AT, Observation, PLAN_DIR, RESUME_GRACE_SECS,
+    RESUMED_AT, Staged, TaskState, collect, modified_secs, new_work_at, observe, observe_why,
+    output_path, stage, state_of, state_why,
 };
 pub use task::{
     AWAITING_START, Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, START, TaskId, TaskMeta,

@@ -156,6 +156,7 @@ fn held_at(prompt: &str) -> String {
         "trust" => "a folder-trust dialog".into(),
         "stalled" => "Codex's command center, with no task running".into(),
         "unknown" => "a state Rex cannot read".into(),
+        "interrupted" => "a turn a lost API connection cut, `continue` already resent".into(),
         other => format!("a {other} prompt"),
     }
 }
@@ -877,6 +878,13 @@ fn follow_in(
 ) -> Result<()> {
     if *state != TaskState::Failed {
         if open(meta).and_then(|i| ending_of(&i, state)).is_none() {
+            // A turn cut by a lost connection: kitchn says `continue` once
+            // itself; the owner is asked only if it stays cut.
+            if *state == TaskState::Blocked(kitchn_core::INTERRUPTED.into())
+                && resume_interrupted(home, rex, meta)?
+            {
+                return Ok(());
+            }
             return match Stuck::held(state) {
                 Some(on) => hold(home, meta, state, on, &now_utc()),
                 None => Ok(()),
@@ -975,6 +983,52 @@ fn hold(home: &Home, meta: &TaskMeta, state: &TaskState, on: Stuck, now: &str) -
     Ok(())
 }
 
+/// The record key: the run in which kitchn resent `continue` to a turn a
+/// lost connection cut.
+const CONTINUED_RUN: &str = "continued_run";
+
+/// Whether kitchn still owes `meta`'s `run` its one `continue`.
+fn continue_due(meta: &TaskMeta, run: &str) -> bool {
+    meta.extra_str(CONTINUED_RUN).as_deref() != Some(run)
+}
+
+/// Types `continue` into `meta`'s pane, once per run, under the house lock;
+/// `true` when it was typed now. Stamped as an order, so the state reads
+/// working while it lands, and noted in its feed.
+fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool> {
+    let run = run_of(home, meta);
+    if !continue_due(meta, &run) {
+        return Ok(false);
+    }
+    let Some(held) = home.try_lock(FOLLOW_PATIENCE)? else {
+        return Ok(false);
+    };
+    let fresh = home.load(&meta.id)?;
+    let Some(block) = fresh.block.clone() else {
+        return Ok(false);
+    };
+    if !continue_due(&fresh, &run) || !rex.pane_exists(&block)? {
+        return Ok(false);
+    }
+    // Saved before it is typed: a crash between the two never types it twice.
+    let (fresh, ()) = home.update_held(&held, &meta.id, |m| {
+        m.extra.insert(CONTINUED_RUN.into(), run.clone().into());
+        m.extra.insert(
+            kitchn_core::ORDER_AT.into(),
+            kitchn_core::now_utc_precise().into(),
+        );
+    })?;
+    rex.send_line(&block, "continue")?;
+    drop(held);
+    crate::activity::note(
+        home,
+        &fresh,
+        kitchn_core::ActivityKind::Event,
+        "API connection lost mid-turn: kitchn typed continue",
+    );
+    Ok(true)
+}
+
 /// Reads why `meta` failed and whether on start.
 fn read_failure(home: &Home, rex: &RexCli, meta: &TaskMeta, seen: &Observation) -> Failure {
     let cause = crate::cause::of_task(home, meta, rex);
@@ -1001,7 +1055,8 @@ fn read_failure(home: &Home, rex: &RexCli, meta: &TaskMeta, seen: &Observation) 
         | kitchn_core::Cause::CommandCenter
         | kitchn_core::Cause::RexStatus(_)
         | kitchn_core::Cause::ProcessUnknown(_)
-        | kitchn_core::Cause::WorkingScreen => None,
+        | kitchn_core::Cause::WorkingScreen
+        | kitchn_core::Cause::ConnectionLost => None,
     };
     // A turn the agent finished in this run (its stop hook), if any.
     let turned = crate::hook::last_turn(home, &meta.id).is_some_and(|t| {

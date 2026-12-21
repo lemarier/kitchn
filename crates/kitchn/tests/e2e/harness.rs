@@ -468,6 +468,11 @@ impl Kitchen {
         ))
     }
 
+    /// Puts the shell script `body` first on every `PATH` as `name`.
+    pub fn fake_program(&self, name: &str, body: &str) {
+        write_exe(&self.fakes().join(name), &format!("#!/bin/sh\n{body}\n"));
+    }
+
     /// What the fake agents do: rules matched against their briefs.
     pub fn agents(&self, rules: &Value) {
         write(&self.fakes().join("agents.json"), &rules.to_string());

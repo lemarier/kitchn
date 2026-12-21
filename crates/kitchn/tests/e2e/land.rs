@@ -179,3 +179,48 @@ fn a_send_back_blocks_the_push_and_tells_the_sous_chef() {
             .filter(|i| i.contains("the pass sent back") && i.contains("PASS-REASON"))
     });
 }
+
+#[test]
+fn a_commit_that_is_not_formatted_is_named_before_the_pass() {
+    let k = Kitchen::new();
+    k.start();
+    // A Rust project needs no setting: kitchn's own check runs `cargo`.
+    k.fake_program(
+        "cargo",
+        "case \"$1\" in\n  fmt) test ! -f ugly.rs || { echo 'Diff in ugly.rs'; exit 1; } ;;\n  check) ;;\n  *) exit 9 ;;\nesac",
+    );
+    k.agents(&json!([
+        {"when": "# Pass brief", "do": [{"result": "Verdict: pass"}]},
+        {"when": TASK, "do": [
+            {"commit": "Cargo.toml"},
+            {"commit": "basket.txt"},
+            {"commit": "ugly.rs"},
+            {"commit": "lamp.txt"},
+            {"report": "done"},
+            {"status": "idle"}
+        ]}
+    ]));
+    let (id, head) = cooked(&k);
+    let before = origin_main(&k);
+    review(&k, &id, &head);
+    let ugly = k.git(
+        &k.root().join("src/shop"),
+        &["rev-parse", "--short=12", &format!("{head}~1")],
+    );
+
+    // The cook's own run of the check says the same as the landing's.
+    for run in [
+        k.kitchn_as(&id, &["land", &id, "--commits"]),
+        k.kitchn(&["land", &id]),
+    ] {
+        assert_eq!(run.code, Some(1), "{}", run.stdout);
+        assert!(
+            run.stderr.contains(&format!("{ugly} feat: add ugly.rs: ")),
+            "{}",
+            run.stderr
+        );
+        assert!(run.stderr.contains("Diff in ugly.rs"), "{}", run.stderr);
+    }
+    assert!(pass_runs(&k).is_empty(), "no agent ran");
+    assert_eq!(origin_main(&k), before);
+}

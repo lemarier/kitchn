@@ -65,6 +65,7 @@ its default. The board's Setup view edits the same file.
 | `contextRefreshDays` | `14` | Or this many days old with any new commit on its branch. At least `1`. |
 | `denyNames` | none | Names that must never leave the house, such as clients: `kitchn land` refuses a commit whose message or added lines contain one, case ignored. Example: `["Acme Corp"]`. |
 | `checkCommand` | none | The command `kitchn land` runs with `sh -c` in a clean checkout of the head when the repository's justfile has no `check` recipe. Without either, nothing lands. A project can set its own. |
+| `commitCheckCommand` | none | The fast check `kitchn land` runs with `sh -c` on every commit before the pass, in a clean checkout. Unset, a repository with a `Cargo.toml` gets `cargo fmt --all --check && cargo check --all-targets -q`, and others get none. An empty string turns it off. A project can set its own. |
 | `landMinutes` | `120` | The longest one `kitchn land` runs, checks and pass included. Past it, what still runs is stopped and nothing is pushed. At least `1`. |
 | `projects` | none | Per-project overrides, keyed by the checkout's folder name (below). |
 
@@ -129,7 +130,7 @@ is passed and no global model is taken. Setup only reads those files.
 
 `projects` overrides settings for one project, keyed by its checkout's folder
 name the name the board shows. A project can set `ghUser`, `branchPrefix`,
-`stations`, `skills` and `checkCommand`; anything it leaves out keeps the global value.
+`stations`, `skills`, `checkCommand` and `commitCheckCommand`; anything it leaves out keeps the global value.
 `kitchn setup <project>` sets a project's GitHub account, branch prefix,
 review guide and agents for you. `warmTarget` names one of the project's
 worktrees whose build output the disk pass never trims, kept warm as a seed for

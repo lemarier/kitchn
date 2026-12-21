@@ -1,0 +1,352 @@
+//! The per-commit check: a fast command `kitchn land` runs on every commit
+//! of a branch before the pass, so a commit that is not formatted or does
+//! not build is named by a machine, not looked for in diffs. A cook runs
+//! the same one with `kitchn land <task> --commits`.
+
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{Home, TaskMeta};
+
+use super::{Checks, ChecksPassed, NotPassed, Scratch, git, shell, short};
+
+/// The check of a Rust repository that sets none.
+pub const RUST: &str = "cargo fmt --all --check && cargo check --all-targets -q";
+
+/// The command for the checkout `dir`: the project's `setting` (a blank one
+/// turns the check off), else [`RUST`] when it has a `Cargo.toml`.
+fn command_for(dir: &Path, setting: Option<&str>) -> Option<String> {
+    match setting.map(str::trim) {
+        Some("") => None,
+        Some(set) => Some(set.to_owned()),
+        None => dir.join("Cargo.toml").is_file().then(|| RUST.to_owned()),
+    }
+}
+
+/// How many commits [`Checks::commits`] checked, and how.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Passed {
+    /// It ran on these now.
+    pub(super) ran: usize,
+    /// It had passed on these trees before.
+    pub(super) cached: usize,
+    /// These have none: no setting, and no `Cargo.toml`.
+    pub(super) without: usize,
+}
+
+impl Passed {
+    /// Whether every commit was checked, and there was one.
+    pub(super) const fn all(self) -> bool {
+        self.without == 0 && (self.ran > 0 || self.cached > 0)
+    }
+}
+
+impl Checks<'_> {
+    /// Runs the per-commit check on each of `commits` (full hashes, oldest
+    /// first) in one clean checkout that moves from commit to commit, its
+    /// ignored build output kept between them. A pass is kept by the
+    /// commit's tree, as [`Checks::repository`]'s is. Stops at the first
+    /// commit that does not pass, naming it.
+    pub(super) fn commits(
+        &self,
+        commits: &[&str],
+        setting: Option<&str>,
+    ) -> std::result::Result<Passed, NotPassed> {
+        let mut passed = Passed::default();
+        let Some(first) = commits.first() else {
+            return Ok(passed);
+        };
+        let could_not = |sha: &str, e: &anyhow::Error| {
+            NotPassed::Unknown(format!(
+                "the commit check could not run on {}: {e:#}",
+                short(sha)
+            ))
+        };
+        let dir = self.home.task_dir(self.task).join("commit-check");
+        let scratch = Scratch::new(self.wt, &dir, first).map_err(|e| could_not(first, &e))?;
+        for sha in commits {
+            let subject = move_to(&scratch.dir, sha).map_err(|e| could_not(sha, &e))?;
+            let Some(command) = command_for(&scratch.dir, setting) else {
+                passed.without = passed.without.saturating_add(1);
+                continue;
+            };
+            let what = format!("the commit check ({command})");
+            let (cmd, said) = shell(&command);
+            match self.run_in(&scratch, sha, &what, cmd, said) {
+                Ok(ChecksPassed::Ran) => passed.ran = passed.ran.saturating_add(1),
+                Ok(ChecksPassed::Cached(_)) => passed.cached = passed.cached.saturating_add(1),
+                Err(NotPassed::Failed(why)) => {
+                    return Err(NotPassed::Failed(format!(
+                        "{} {subject}: {why}",
+                        short(sha)
+                    )));
+                }
+                Err(e @ NotPassed::Unknown(_)) => return Err(e),
+            }
+        }
+        Ok(passed)
+    }
+}
+
+/// Moves the checkout `dir` to `sha`, with no file left that the commit
+/// neither holds nor ignores; the commit's subject.
+fn move_to(dir: &Path, sha: &str) -> Result<String> {
+    git(dir, &[], &["checkout", "-q", "--detach", "--force", sha])?;
+    git(dir, &[], &["clean", "-ffdq"])?;
+    Ok(git(dir, &[], &["log", "-1", "--format=%s", sha])?
+        .trim()
+        .to_owned())
+}
+
+/// `kitchn land <task> --commits`: the per-commit check on `cook`'s branch,
+/// from where it left `onto` (origin's branch, as last fetched) or its
+/// base. Pushes and records nothing but the passes. The line to print;
+/// `Err` inside names the commit that does not pass.
+///
+/// # Errors
+/// When the branch cannot be read or the check cannot run.
+pub(super) fn check_branch(
+    home: &Home,
+    cook: &TaskMeta,
+    onto: Option<&str>,
+    setting: Option<&str>,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    until: Instant,
+) -> Result<std::result::Result<String, String>> {
+    let id = &cook.id;
+    let wt = cook
+        .worktree
+        .as_deref()
+        .with_context(|| format!("{id} has no worktree"))?;
+    let branch = cook
+        .branch
+        .as_deref()
+        .with_context(|| format!("{id} has no branch"))?;
+    let base = match onto {
+        Some(o) => format!("origin/{o}"),
+        None => cook
+            .extra_str("base")
+            .with_context(|| format!("{id} has no base recorded: name one with --onto"))?,
+    };
+    let head = super::commit_of(wt, &format!("refs/heads/{branch}"))?;
+    let fork = git(wt, &[], &["merge-base", &base, &head])
+        .with_context(|| format!("finding where {branch} left {base}"))?;
+    let list = git(
+        wt,
+        &[],
+        &["rev-list", "--reverse", &format!("{}..{head}", fork.trim())],
+    )?;
+    let commits: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
+    let checks = Checks {
+        home,
+        task: id,
+        wt,
+        env,
+        until,
+    };
+    let passed = match checks.commits(&commits, setting) {
+        Ok(passed) => passed,
+        Err(NotPassed::Failed(why)) => return Ok(Err(why)),
+        Err(NotPassed::Unknown(why)) => bail!(why),
+    };
+    let checked = passed.ran.saturating_add(passed.cached);
+    Ok(Ok(if commits.is_empty() {
+        format!("{id}: no commits since {base}")
+    } else if checked == 0 {
+        format!(
+            "{id}: no commit check to run: set commitCheckCommand (kitchn config edit), or have a Cargo.toml"
+        )
+    } else {
+        format!(
+            "{id}: {checked} of {} commits checked since {base}, all passing ({} already known)",
+            commits.len(),
+            passed.cached
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{Kit, counted, later, plain_env, policy, runs_in};
+    use super::super::{Outcome, Policy, land_in};
+    use super::*;
+
+    const WHY: &str = "\n\nShoppers asked for it.";
+
+    /// A kit whose branch has three commits, the second one broken: it
+    /// holds a file the check refuses, and the third removes it again.
+    fn broken_in_the_middle() -> (Kit, String) {
+        let k = Kit::new();
+        let bad = k.commit("bad.txt", "bad\n", &format!("feat(shop): add a shelf{WHY}"));
+        super::super::tests::sh(&k.wt, &["rm", "-q", "bad.txt"]);
+        k.commit(
+            "good.txt",
+            "good\n",
+            &format!("feat(shop): add a lamp{WHY}"),
+        );
+        k.reviewed();
+        (k, bad)
+    }
+
+    fn land(k: &Kit, commit_check: Option<&str>) -> (Outcome, bool) {
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut judged = false;
+        let out = land_in(
+            &k.home,
+            &cook,
+            None,
+            false,
+            &Policy {
+                commit_check: commit_check.map(str::to_owned),
+                ..policy()
+            },
+            &[],
+            |_, _| {
+                judged = true;
+                Ok("Verdict: pass".into())
+            },
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        (out, judged)
+    }
+
+    #[test]
+    fn a_broken_commit_is_named_before_the_pass_though_the_tip_is_fine() {
+        let (k, bad) = broken_in_the_middle();
+        let before = k.remote_main();
+        let (out, judged) = land(
+            &k,
+            Some("test ! -f bad.txt || { echo SHELF-BROKEN; exit 1; }"),
+        );
+        let Outcome::Refused(why) = &out else {
+            unreachable!("{out:?}")
+        };
+        let [why] = why.as_slice() else {
+            unreachable!("{why:?}")
+        };
+        assert!(
+            why.starts_with(&format!("{} feat(shop): add a shelf: ", short(&bad))),
+            "{why}"
+        );
+        assert!(why.ends_with("\nSHELF-BROKEN"), "{why}");
+        assert!(!judged, "the pass never ran");
+        assert_eq!(k.remote_main(), before);
+        // Its control: a check every commit passes lands the branch.
+        let (out, judged) = land(&k, Some("test -f basket.txt"));
+        assert!(matches!(out, Outcome::Landed(_)), "{out:?}");
+        assert!(judged);
+    }
+
+    #[test]
+    fn a_check_that_cannot_run_is_an_error_not_a_refusal() {
+        let (k, _) = broken_in_the_middle();
+        let before = k.remote_main();
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // A file where its checkout goes: git cannot make one.
+        let dir = k.home.task_dir(&k.cook.id).join("commit-check");
+        std::fs::write(&dir, "").unwrap_or_else(|e| unreachable!("{e}"));
+        let r = land_in(
+            &k.home,
+            &cook,
+            None,
+            false,
+            &Policy {
+                commit_check: Some("true".into()),
+                ..policy()
+            },
+            &[],
+            |_, _| unreachable!("the pass never runs"),
+        );
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.to_string().contains("the commit check could not run")),
+            "{r:?}"
+        );
+        assert_eq!(k.remote_main(), before);
+    }
+
+    #[test]
+    fn each_tree_is_checked_once() {
+        let (k, _) = broken_in_the_middle();
+        let (command, count) = counted(&k);
+        let list = super::super::tests::sh(&k.wt, &["rev-list", "--reverse", "main..cook"]);
+        let commits: Vec<&str> = list.lines().collect();
+        let env = plain_env();
+        let checks = Checks {
+            home: &k.home,
+            task: &k.cook.id,
+            wt: &k.wt,
+            env: &env,
+            until: later(),
+        };
+        assert_eq!(
+            checks.commits(&commits, Some(&command)),
+            Ok(Passed {
+                ran: 3,
+                ..Passed::default()
+            })
+        );
+        assert_eq!(
+            checks.commits(&commits, Some(&command)),
+            Ok(Passed {
+                cached: 3,
+                ..Passed::default()
+            })
+        );
+        assert_eq!(runs_in(&count), 3);
+        assert_eq!(checks.commits(&[], Some(&command)), Ok(Passed::default()));
+        assert!(!k.home.task_dir(&k.cook.id).join("commit-check").exists());
+    }
+
+    #[test]
+    fn a_project_without_cargo_or_a_setting_has_no_commit_check() {
+        let d = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(command_for(d.path(), None), None);
+        assert_eq!(
+            command_for(d.path(), Some(" make fast ")).as_deref(),
+            Some("make fast")
+        );
+        std::fs::write(d.path().join("Cargo.toml"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(command_for(d.path(), None).as_deref(), Some(RUST));
+        assert_eq!(command_for(d.path(), Some("")), None, "turned off");
+        assert!(!Passed::default().all());
+        let some = Passed {
+            ran: 1,
+            without: 1,
+            ..Passed::default()
+        };
+        assert!(!some.all(), "one commit went unchecked");
+    }
+
+    #[test]
+    fn a_cook_checks_its_own_commits_without_landing() {
+        let (k, bad) = broken_in_the_middle();
+        let before = k.remote_main();
+        let env = plain_env();
+        let run = |setting: Option<&str>| {
+            check_branch(&k.home, &k.cook, None, setting, &env, later())
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        let said = run(Some("true")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            said.contains("3 of 3 commits checked since origin/main"),
+            "{said}"
+        );
+        let why = run(Some("test ! -f bad.txt")).err().unwrap_or_default();
+        assert!(why.starts_with(short(&bad)), "{why}");
+        let none = run(None).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(none.contains("no commit check to run"), "{none}");
+        assert_eq!(k.remote_main(), before);
+        assert!(
+            check_branch(&k.home, &k.cook, Some("gone"), None, &env, later()).is_err(),
+            "a branch origin does not have"
+        );
+    }
+}

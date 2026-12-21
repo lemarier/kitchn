@@ -2,8 +2,8 @@
 //! through the pass. First the fixed checks (each commit's subject,
 //! attribution, deny-listed names, secrets and body; the reviewed tree; a
 //! fast-forward; nothing pushed rewritten; the repository's checks, run here
-//! in a clean checkout of the head), then
-//! a read-only agent judges the history, its earlier verdicts on the task
+//! in a clean checkout of the head) and the per-commit check
+//! ([`commits`]), then a read-only agent judges the history, its earlier verdicts on the task
 //! in hand. A send back blocks the push and tells the sous-chef; after two,
 //! the sous-chef decides (`--decided`). Nothing is installed here: kitchn
 //! prints what to install.
@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::land_checks::{self, Commit, Verdict};
 
+mod commits;
+
 /// The options of `kitchn land`.
 #[derive(Debug, clap::Args)]
 pub struct LandArgs {
@@ -43,6 +45,10 @@ pub struct LandArgs {
     /// twice: before that the pass decides.
     #[arg(long, value_name = "WHY", conflicts_with = "reviewed")]
     pub decided: Option<String>,
+    /// Only run the per-commit check on the branch's commits, as landing
+    /// does before the pass; push nothing.
+    #[arg(long, conflicts_with_all = ["dry_run", "reviewed", "decided"])]
+    pub commits: bool,
     /// The cook.
     pub task: String,
 }
@@ -67,6 +73,9 @@ pub struct Policy {
     pub deny_names: Vec<String>,
     /// The check command when the justfile has no `check` (`checkCommand`).
     pub check_command: Option<String>,
+    /// The check every commit passes before the pass
+    /// (`commitCheckCommand`; see [`commits`]).
+    pub commit_check: Option<String>,
     /// The environment the checks start from: `kitchn land`'s own. The
     /// checks get it without kitchn's variables (see [`check_env`]).
     pub env: Vec<(OsString, OsString)>,
@@ -725,16 +734,9 @@ fn pass_dir(home: &Home, cook: &TaskId, target: &str, head: &str) -> PathBuf {
         .join(format!("{}-{}", short(target), short(head)))
 }
 
-/// The pass's brief for `target..head`.
-fn pass_brief(
-    cook: &TaskMeta,
-    wt: &Path,
-    onto: &str,
-    target: &str,
-    head: &str,
-    count: usize,
-    earlier: Vec<EarlierVerdict>,
-) -> Result<PassBrief> {
+/// The pass's brief for `c`'s commits.
+fn pass_brief(cook: &TaskMeta, c: &Checked, earlier: Vec<EarlierVerdict>) -> Result<PassBrief> {
+    let (wt, onto, target, head) = (&c.wt, &c.onto, &c.target, &c.head);
     let mut log = git(
         wt,
         &[],
@@ -761,10 +763,11 @@ fn pass_brief(
     Ok(PassBrief {
         subject: cook.id.to_string(),
         worktree: wt.display().to_string(),
-        onto: onto.to_owned(),
-        target: target.to_owned(),
-        head: head.to_owned(),
-        count,
+        onto: onto.clone(),
+        target: target.clone(),
+        head: head.clone(),
+        count: c.commits.len(),
+        commits_checked: c.machine_passed,
         role_card: role_card(Card::Pass),
         log,
         earlier,
@@ -992,6 +995,43 @@ struct Checked {
     head: String,
     target: String,
     commits: Vec<Commit>,
+    /// The per-commit check passed on each of them.
+    machine_passed: bool,
+}
+
+/// The checks that run the project's own commands: the per-commit one on
+/// each of `commits`, then the repository's on the last. Whether every
+/// commit had a per-commit check; `Err` inside says what did not pass.
+///
+/// # Errors
+/// When the per-commit check cannot run: nothing is known of the commits.
+fn machine_checks(
+    home: &Home,
+    task: &TaskId,
+    wt: &Path,
+    commits: &[Commit],
+    policy: &Policy,
+) -> Result<std::result::Result<bool, String>> {
+    let checks = Checks {
+        home,
+        task,
+        wt,
+        env: &policy.env,
+        until: policy.until,
+    };
+    let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
+    let passed = match checks.commits(&shas, policy.commit_check.as_deref()) {
+        Ok(passed) => passed,
+        Err(NotPassed::Failed(why)) => return Ok(Err(why)),
+        // Nothing is known of the commits: not a refusal of them.
+        Err(NotPassed::Unknown(why)) => bail!(why),
+    };
+    if let Some(head) = shas.last()
+        && let Err(why) = checks.repository(head, policy.check_command.as_deref())
+    {
+        return Ok(Err(why.to_string()));
+    }
+    Ok(Ok(passed.all()))
 }
 
 /// The fixed layer: everything kitchn checks itself before the pass. `Err`
@@ -1080,16 +1120,11 @@ fn fixed_layer(
             .iter()
             .map(ToString::to_string),
     );
+    let mut machine_passed = false;
     if refused.is_empty() {
-        let checks = Checks {
-            home,
-            task: &cook.id,
-            wt: &wt,
-            env: &policy.env,
-            until: policy.until,
-        };
-        if let Err(why) = checks.repository(&head, policy.check_command.as_deref()) {
-            refused.push(why.to_string());
+        match machine_checks(home, &cook.id, &wt, &commits, policy)? {
+            Ok(each) => machine_passed = each,
+            Err(why) => refused.push(why),
         }
     }
     if !refused.is_empty() {
@@ -1101,6 +1136,7 @@ fn fixed_layer(
         head,
         target,
         commits,
+        machine_passed,
     }))
 }
 
@@ -1123,15 +1159,7 @@ fn pass_verdict(
             return Err(e).with_context(|| format!("removing the old {}", kept.display()));
         }
     }
-    let brief = pass_brief(
-        cook,
-        &c.wt,
-        &c.onto,
-        &c.target,
-        &c.head,
-        c.commits.len(),
-        earlier_for_brief(history),
-    )?;
+    let brief = pass_brief(cook, c, earlier_for_brief(history))?;
     let t = pass(&brief, &dir)?;
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     fs::write(&kept, &t).with_context(|| format!("writing {}", kept.display()))?;
@@ -1383,10 +1411,31 @@ pub fn run(args: &LandArgs) -> Result<()> {
     let policy = Policy {
         deny_names: config.deny_names.clone(),
         check_command: config.check_command.clone(),
+        commit_check: config.commit_check_command.clone(),
         env: std::env::vars_os().collect(),
         decided: args.decided.clone(),
         until: Instant::now() + Duration::from_secs(u64::from(config.land_minutes) * 60),
     };
+    if args.commits {
+        let said = commits::check_branch(
+            &home,
+            &cook,
+            args.onto.as_deref(),
+            policy.commit_check.as_deref(),
+            &policy.env,
+            policy.until,
+        )?;
+        return match said {
+            Ok(said) => {
+                println!("{said}");
+                Ok(())
+            }
+            Err(why) => {
+                eprintln!("kitchn: {id}: {why}");
+                Err(crate::util::Exit(1).into())
+            }
+        };
+    }
     let outcome = land_in(
         &home,
         &cook,
@@ -1437,7 +1486,7 @@ mod tests {
 
     use super::*;
 
-    fn sh(dir: &Path, args: &[&str]) -> String {
+    pub(super) fn sh(dir: &Path, args: &[&str]) -> String {
         crate::repo::run(
             "git",
             &[
@@ -1465,20 +1514,21 @@ mod tests {
 
     /// A house with one cook on branch `cook` from `origin/main`, its
     /// remote a bare repository, its work committed and reviewed.
-    struct Kit {
+    pub(super) struct Kit {
         _tmp: tempfile::TempDir,
-        home: Home,
-        wt: PathBuf,
-        remote: PathBuf,
-        cook: TaskMeta,
+        pub(super) home: Home,
+        pub(super) wt: PathBuf,
+        pub(super) remote: PathBuf,
+        pub(super) cook: TaskMeta,
     }
 
     /// The policy every kit lands under: a check that reads the head's
     /// checkout, so it fails on a checkout without the basket.
-    fn policy() -> Policy {
+    pub(super) fn policy() -> Policy {
         Policy {
             deny_names: Vec::new(),
             check_command: Some("test -f basket.txt".into()),
+            commit_check: None,
             env: plain_env(),
             decided: None,
             until: later(),
@@ -1486,12 +1536,12 @@ mod tests {
     }
 
     /// A deadline no test reaches.
-    fn later() -> Instant {
+    pub(super) fn later() -> Instant {
         Instant::now() + Duration::from_secs(3600)
     }
 
     /// `PATH` and `HOME` from the test's own environment, and nothing else.
-    fn plain_env() -> Vec<(OsString, OsString)> {
+    pub(super) fn plain_env() -> Vec<(OsString, OsString)> {
         ["PATH", "HOME"]
             .into_iter()
             .filter_map(|n| std::env::var_os(n).map(|v| (n.into(), v)))
@@ -1508,7 +1558,7 @@ mod tests {
         "feat(shop): add the basket\n\nShoppers keep what they picked between pages.";
 
     impl Kit {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
             let remote = tmp.path().join("remote.git");
             let wt = tmp.path().join("wt");
@@ -1560,24 +1610,24 @@ mod tests {
             kit
         }
 
-        fn commit(&self, file: &str, text: &str, message: &str) -> String {
+        pub(super) fn commit(&self, file: &str, text: &str, message: &str) -> String {
             fs::write(self.wt.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
             sh(&self.wt, &["add", file]);
             sh(&self.wt, &["commit", "-q", "-m", message]);
             self.head()
         }
 
-        fn head(&self) -> String {
+        pub(super) fn head(&self) -> String {
             sh(&self.wt, &["rev-parse", "HEAD"])
         }
 
         /// Records the head as reviewed, as the sous-chef does.
-        fn reviewed(&self) {
+        pub(super) fn reviewed(&self) {
             record_reviewed(&self.home, &self.cook.id, &self.head(), None)
                 .unwrap_or_else(|e| unreachable!("{e:#}"));
         }
 
-        fn remote_main(&self) -> String {
+        pub(super) fn remote_main(&self) -> String {
             sh(&self.remote, &["rev-parse", "main"])
         }
 
@@ -2226,12 +2276,12 @@ mod tests {
         assert_eq!(k.remote_main(), before);
     }
 
-    fn counted(k: &Kit) -> (String, PathBuf) {
+    pub(super) fn counted(k: &Kit) -> (String, PathBuf) {
         let count = k.home.root().join("count");
         (format!("echo run >> '{}'", count.display()), count)
     }
 
-    fn runs_in(count: &Path) -> usize {
+    pub(super) fn runs_in(count: &Path) -> usize {
         fs::read_to_string(count)
             .unwrap_or_default()
             .lines()

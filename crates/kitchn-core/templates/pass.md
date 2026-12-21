@@ -11,7 +11,9 @@
 
 {% include "parts/read-only.md" %}- Read the commits with `git log --reverse -p {{ target }}..{{ head }}`. Judge
   the history, not the code: subjects, attribution, names, secrets and the
-  tree are checked before you.
+  tree are checked before you.{% if commits_checked %} kitchn also ran the project's
+  format and build check on every commit: do not look for such problems in
+  the diffs.{% endif %}
 - Each commit is one logical change: no unrelated changes together, and no
   change split over commits that only make sense together (a fix with the
   commit it fixes).

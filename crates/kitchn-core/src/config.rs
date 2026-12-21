@@ -94,6 +94,11 @@ pub struct Config {
     /// none: such a repository does not land.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_command: Option<String>,
+    /// The fast check `kitchn land` runs, with `sh -c` in a clean checkout,
+    /// on every commit before the pass; none: format and build in a Rust
+    /// repository, nothing elsewhere. Blank turns it off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_check_command: Option<String>,
     /// The longest one `kitchn land` runs, checks and pass included: past
     /// it, what still runs is stopped and nothing is pushed. At least 1.
     pub land_minutes: u32,
@@ -440,6 +445,9 @@ pub struct ProjectConfig {
     /// This project's budget of local checks, in minutes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_check_minutes: Option<u32>,
+    /// This project's per-commit check, over the global one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_check_command: Option<String>,
     /// The guide this project's reviews follow: a skill name or a file's
     /// absolute path. kitchn only names it in review briefs; it never
     /// copies it.
@@ -569,6 +577,7 @@ impl Default for Config {
             skills: Vec::new(),
             deny_names: Vec::new(),
             check_command: None,
+            commit_check_command: None,
             land_minutes: 120,
             projects: BTreeMap::new(),
         }
@@ -626,6 +635,9 @@ impl Config {
             }
             if let Some(m) = p.local_check_minutes {
                 c.local_check_minutes = m;
+            }
+            if p.commit_check_command.is_some() {
+                c.commit_check_command.clone_from(&p.commit_check_command);
             }
         }
         c
@@ -1307,6 +1319,18 @@ mod tests {
         assert_eq!(one.land_minutes, 1);
         assert!(one.validate().is_ok());
         assert!(read(r#"{"landMinutes":0}"#).validate().is_err());
+    }
+
+    #[test]
+    fn a_project_commit_check_overrides_the_global_one_even_when_blank() {
+        let c: Config = serde_json::from_str(
+            r#"{"commitCheckCommand":"make fast","projects":{"shop":{"commitCheckCommand":""},"blog":{}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let of = |p: &str| c.for_project(p).commit_check_command;
+        assert_eq!(of("shop").as_deref(), Some(""), "turned off there");
+        assert_eq!(of("blog").as_deref(), Some("make fast"));
+        assert_eq!(Config::default().commit_check_command, None);
     }
 
     #[test]

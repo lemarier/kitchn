@@ -15,3 +15,4 @@ line under the report's `Self-check:` (`- Base: …`, one line per question):
 - **Tests**: Would each new test fail if the code were wrong, and are invalid input, boundaries and failure paths covered?
 - **Claims**: Does every claim in the report, docs and changelog entry match the commits, and does the diff stay within the task?
 - **History**: Does each commit hold one logical change, with the refactors the feature needs first in their own commits, and each feature's docs and changelog entry in that feature's commit rather than a separate docs commit? Where the repository has a `changes/` folder, the entry is a file `changes/<branch>.md` (the branch's last path part), never an edit to CHANGES.md.
+- **Commits**: Does every commit pass `{{ kitchn }} land {{ task_id }} --commits`, the check landing runs on each one before the pass?

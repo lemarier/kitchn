@@ -180,6 +180,7 @@ Push a cook's reviewed branch onto its target, through the pass.
 ```sh
 kitchn land [--onto <branch>] [--dry-run] [--decided <why>] <task>
 kitchn land --reviewed <sha> [--onto <branch>] <task>
+kitchn land --commits [--onto <branch>] <task>
 ```
 
 First kitchn checks every outgoing commit itself: a Conventional Commit
@@ -209,6 +210,12 @@ squash, reword or re-sign that leaves the files as they were finds the run
 and says "checks passed on this tree at <time> (run <id>)" instead of
 running them again. A failed run is never kept, nor one that changed files
 outside `.gitignore` while it ran, nor a result a cook reports.
+
+Every commit must also pass a fast check of its own, `commitCheckCommand`
+(format and build by default in a Rust repository), run in one clean checkout
+that moves from commit to commit and kept by tree like the others. A failure
+names the commit and shows the output, before any agent runs. A cook runs the
+same check on its branch with `--commits`, which pushes nothing.
 
 Then the pass, a read-only agent, judges the history. A send back blocks
 the push and tells the sous-chef, as does a failed run or a missing

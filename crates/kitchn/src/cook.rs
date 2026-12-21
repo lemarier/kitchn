@@ -159,15 +159,7 @@ impl Order {
     pub fn tab(&self) -> String {
         match self {
             Self::Issue(n) => format!("cook #{n}"),
-            Self::Written(text) => {
-                format!(
-                    "cook: {}",
-                    text.split_whitespace()
-                        .take(4)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-            }
+            Self::Written(text) => crate::launch::tab_label("cook", text),
         }
     }
 }

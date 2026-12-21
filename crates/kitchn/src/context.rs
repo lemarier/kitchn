@@ -149,7 +149,7 @@ fn start(
             question: "",
             agent,
             model,
-            title: format!("context ({agent})"),
+            title: crate::launch::tab_label("context", &repo.name),
         },
         brief,
         extra,

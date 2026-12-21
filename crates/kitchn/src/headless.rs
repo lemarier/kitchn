@@ -420,14 +420,32 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Reports this pane's state to Rex. Each report replaces the last, so it
-/// always carries the app and the message.
-pub fn status(state: &str, msg: &str) {
-    print!(
-        "\x1b]7501;state={state}:id=kitchn:app=kitchn:msg={}\x1b\\",
-        base64(msg.as_bytes())
-    );
+/// The app Rex knows `agent` by: the name the agent reports itself, so a
+/// pane whose runner stands in front of the agent shows the agent's icon.
+const fn app_of(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "claude-code",
+        Agent::Codex => "codex",
+    }
+}
+
+/// Reports a run's state to Rex as the agent running it.
+pub fn agent_status(agent: Agent, state: &str, msg: &str) {
+    report(app_of(agent), state, msg);
+}
+
+/// One OSC 7501 report under kitchn's record id. Each report replaces the
+/// last, so it always carries the app and the message.
+fn report(app: &str, state: &str, msg: &str) {
+    print!("{}", osc_status(app, state, msg));
     let _ = std::io::stdout().flush();
+}
+
+fn osc_status(app: &str, state: &str, msg: &str) -> String {
+    format!(
+        "\x1b]7501;state={state}:id=kitchn:app={app}:msg={}\x1b\\",
+        base64(msg.as_bytes())
+    )
 }
 
 /// A started agent: the process, its step lines as they come, and the
@@ -653,7 +671,11 @@ pub(crate) fn run_agent(
             .ok()
             .and_then(|home| fallback_model(&home, run));
         if how.show {
-            status("working", &format!("{} → claude: working", run.label));
+            agent_status(
+                Agent::Claude,
+                "working",
+                &format!("{} → claude: working", run.label),
+            );
         }
         started = start(
             run,
@@ -677,7 +699,7 @@ pub(crate) fn run_agent(
 /// # Errors
 /// When the agent cannot start or its files cannot be written.
 pub fn main(run: &Run) -> Result<()> {
-    status("working", &format!("{}: working", run.label));
+    agent_status(run.agent, "working", &format!("{}: working", run.label));
     println!(
         "\x1b[1m{}\x1b[0m  {}\n\x1b[2mraw output: {}\x1b[0m\n",
         run.label,
@@ -695,7 +717,11 @@ pub fn main(run: &Run) -> Result<()> {
             // A run that never ran still ends, with its failure.
             note_ended(run, 1, (run.agent, model_in(&run.extra)));
             let _ = kitchn_core::private::write(&run.exit_file, "1\n");
-            status("error", &format!("{}: failed to start", run.label));
+            agent_status(
+                run.agent,
+                "error",
+                &format!("{}: failed to start", run.label),
+            );
             if let Some(meta) = task_of(run) {
                 let why = format!("it could not start: {e:#}");
                 crate::run_notice::tell(run, &meta, &crate::run_notice::Outcome::Failed(why));
@@ -705,6 +731,7 @@ pub fn main(run: &Run) -> Result<()> {
     };
     // Before the exit code: once it is written the task reads finished, and
     // its run is in the ledger by then.
+    let ran_by = ran.0;
     note_ended(run, code, ran);
     kitchn_core::private::write(&run.exit_file, format!("{code}\n"))
         .context("writing the exit code")?;
@@ -720,7 +747,7 @@ pub fn main(run: &Run) -> Result<()> {
     };
     if code == 0 && !result.trim().is_empty() {
         let word = verdict_word(&result).unwrap_or("finished");
-        status("done", &format!("{}: {word}", run.label));
+        agent_status(ran_by, "done", &format!("{}: {word}", run.label));
         println!(
             "\x1b[32m✓ done\x1b[0m in {}m{:02}s  \x1b[2m{}\x1b[0m\n\n{result}",
             t / 60,
@@ -733,7 +760,11 @@ pub fn main(run: &Run) -> Result<()> {
         });
         Ok(())
     } else {
-        status("error", &format!("{}: failed (exit {code})", run.label));
+        agent_status(
+            ran_by,
+            "error",
+            &format!("{}: failed (exit {code})", run.label),
+        );
         println!(
             "\x1b[31m✗ failed\x1b[0m (exit {code}) after {}m{:02}s. Last output:\n",
             t / 60,
@@ -757,6 +788,14 @@ pub fn main(run: &Run) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_reports_as_the_agent_it_runs() {
+        let codex = osc_status(app_of(Agent::Codex), "working", "x");
+        assert!(codex.contains(":id=kitchn:app=codex:"), "{codex}");
+        let claude = osc_status(app_of(Agent::Claude), "done", "x");
+        assert!(claude.contains(":app=claude-code:"), "{claude}");
+    }
 
     #[test]
     fn base64_matches_the_standard_alphabet_and_padding() {

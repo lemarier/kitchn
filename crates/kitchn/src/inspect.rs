@@ -441,7 +441,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         .ok()
         .and_then(|ledger| ledger.latest_run(&subject_id).cloned());
     let opened = Headless {
-        title: format!("inspect ({agent})"),
+        title: crate::launch::tab_label("inspect", &crate::ask::label(&subject)),
         cwd: &wt,
         task_dir: &tdir,
         worker,

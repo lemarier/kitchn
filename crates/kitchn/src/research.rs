@@ -369,14 +369,15 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
             question,
             agent,
             model,
-            title: format!("research ({agent})"),
+            title: crate::launch::tab_label("research", question),
         },
     )?;
+    let title = crate::launch::tab_label("research", question);
     let out = prepared.out.clone();
     let pane = open(&home, &rex, prepared, place)?;
     println!("{id}\t{}\t{}", pane.block, out.display());
     say(&format!(
-        "Research started with {agent}: tab \"research ({agent})\" in {}",
+        "Research started with {agent}: tab \"{title}\" in {}",
         repo.name
     ));
     Ok(())

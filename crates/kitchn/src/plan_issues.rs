@@ -758,7 +758,7 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
     let items = match parse_answer(&fs::read_to_string(&out).unwrap_or_default()) {
         Ok(items) => items,
         Err(e) => {
-            crate::headless::status("error", "issues from plan: no valid list");
+            crate::headless::agent_status(worker.agent, "error", "issues from plan: no valid list");
             return Err(e.context("the extraction did not return a valid issue list"));
         }
     };
@@ -766,7 +766,11 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
     write_plan_file(&plan.pdir, "issues.json", &format!("{json}\n"))?;
     collect(home, &plan.meta)?;
     let n = items.len();
-    crate::headless::status("done", &format!("issues from plan: {n} ready"));
+    crate::headless::agent_status(
+        worker.agent,
+        "done",
+        &format!("issues from plan: {n} ready"),
+    );
     println!(
         "\n\x1b[32m✓ {n} issues ready.\x1b[0m Run kitchn: Plan → issues to choose and create them.\n"
     );

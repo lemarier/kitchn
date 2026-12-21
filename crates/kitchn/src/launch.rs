@@ -117,6 +117,18 @@ pub fn repo_place(rex: &RexCli, repo_name: &str) -> Result<Place> {
     })
 }
 
+/// A tab's label: what runs, then the first words of what it is about, as
+/// `cook: apply the HAS` or `research: why do builds`. The agent is not in
+/// it: Rex shows the agent's icon, and the pane names it.
+#[must_use]
+pub fn tab_label(what: &str, about: &str) -> String {
+    let words: Vec<&str> = about.split_whitespace().take(4).collect();
+    if words.is_empty() {
+        return what.to_owned();
+    }
+    format!("{what}: {}", words.join(" "))
+}
+
 /// macOS's tool to run a program at a lower priority.
 const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
 
@@ -881,6 +893,16 @@ mod tests {
         assert!(aside.0.is_empty());
         aside.restore();
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_tab_label_names_the_work_and_its_first_words_not_the_agent() {
+        assert_eq!(
+            tab_label("research", "Why do  the builds\nfail on Intel?"),
+            "research: Why do the builds"
+        );
+        assert_eq!(tab_label("inspect", "cook #12"), "inspect: cook #12");
+        assert_eq!(tab_label("research", "  "), "research");
     }
 
     #[test]

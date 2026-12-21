@@ -134,7 +134,7 @@ fn prepare_research(
                     title: if n == 0 {
                         format!("plan: {slug}")
                     } else {
-                        format!("research ({agent})")
+                        crate::launch::tab_label("research", goal)
                     },
                 },
             )

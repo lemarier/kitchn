@@ -217,7 +217,8 @@ pub struct Interactive<'a> {
 ///   (`kitchn hook`), so kitchn knows what a task runs, and one at the end
 ///   of each turn, so kitchn knows it is idle and what it said last, and
 ///   one at the start of each turn, so a message typed before it counts as
-///   read;
+///   read, and two for each subagent's start and end, so kitchn counts the
+///   helpers at work (their commands come through pre and post too);
 /// - a status line (`kitchn statusline`) that saves Claude's rate limits for
 ///   the board and prints the user's own status line.
 #[must_use]
@@ -241,7 +242,9 @@ pub fn claude_settings(kitchn: &str) -> String {
             "PreToolUse": hook("pre"),
             "PostToolUse": hook("post"),
             "Stop": hook("stop"),
-            "UserPromptSubmit": hook("prompt")
+            "UserPromptSubmit": hook("prompt"),
+            "SubagentStart": hook("subagent-start"),
+            "SubagentStop": hook("subagent-stop")
         },
         "statusLine": {
             "type": "command",
@@ -270,6 +273,10 @@ pub fn codex_hook_args(kitchn: &str) -> Vec<String> {
     };
     vec![
         "--dangerously-bypass-hook-trust".to_owned(),
+        // Marks a new process in the run log: subagents of an earlier one
+        // are gone, whether or not they said so.
+        "-c".to_owned(),
+        format!("hooks.SessionStart={}", toml("start")),
         "-c".to_owned(),
         format!("hooks.PreToolUse={}", toml("pre")),
         "-c".to_owned(),
@@ -278,6 +285,10 @@ pub fn codex_hook_args(kitchn: &str) -> Vec<String> {
         format!("hooks.Stop={}", toml("stop")),
         "-c".to_owned(),
         format!("hooks.UserPromptSubmit={}", toml("prompt")),
+        "-c".to_owned(),
+        format!("hooks.SubagentStart={}", toml("subagent-start")),
+        "-c".to_owned(),
+        format!("hooks.SubagentStop={}", toml("subagent-stop")),
     ]
 }
 
@@ -908,7 +919,7 @@ mod tests {
     fn codex_hooks_are_valid_toml_with_the_quoted_path() {
         let a = codex_hook_args(r#"/k "it"/kitchn"#);
         let pre = a
-            .get(2)
+            .get(4)
             .and_then(|s| s.strip_prefix("hooks.PreToolUse="))
             .unwrap_or_default();
         let v: toml::Value =
@@ -922,7 +933,11 @@ mod tests {
             .and_then(toml::Value::as_str);
         assert_eq!(cmd, Some(r#"'/k "it"/kitchn' hook pre"#));
         let args = codex_hook_args("");
-        assert_eq!(args.len(), 9);
+        assert_eq!(args.len(), 15);
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("hooks.SessionStart=") && a.contains("hook start"))
+        );
         assert!(
             args.iter()
                 .any(|a| a.starts_with("hooks.Stop=") && a.contains("hook stop"))
@@ -931,6 +946,29 @@ mod tests {
             args.iter()
                 .any(|a| a.starts_with("hooks.UserPromptSubmit=") && a.contains("hook prompt"))
         );
+    }
+
+    #[test]
+    fn both_agents_log_their_subagents_start_and_end() {
+        let v: serde_json::Value =
+            serde_json::from_str(&claude_settings("/k/kitchn")).unwrap_or_default();
+        for (event, phase) in [
+            ("SubagentStart", "subagent-start"),
+            ("SubagentStop", "subagent-stop"),
+        ] {
+            assert_eq!(
+                v.pointer(&format!("/hooks/{event}/0/hooks/0/command"))
+                    .and_then(|c| c.as_str()),
+                Some(format!("'/k/kitchn' hook {phase}").as_str())
+            );
+            assert!(
+                codex_hook_args("/k/kitchn")
+                    .iter()
+                    .any(|a| a.starts_with(&format!("hooks.{event}="))
+                        && a.contains(&format!("hook {phase}"))),
+                "{event}"
+            );
+        }
     }
 
     #[test]

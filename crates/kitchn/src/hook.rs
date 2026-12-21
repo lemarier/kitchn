@@ -2,9 +2,12 @@
 //! and Codex). pre and post log every command the agent launches and when it
 //! ends, in `tasks/<id>/runs.jsonl`, so kitchn knows what a task is running
 //! without guessing from process names: a run with a start and no end is
-//! running. stop saves the end of each turn and its last message in
-//! `tasks/<id>/turn.json`, so kitchn knows a worker is idle and what it said
-//! last without reading its screen.
+//! running. A command one of the agent's own subagents runs carries the
+//! subagent's id, and subagent-start and subagent-stop log each subagent's
+//! life, so kitchn knows how many helpers a task has at work. stop saves the
+//! end of each turn and its last message in `tasks/<id>/turn.json`, so
+//! kitchn knows a worker is idle and what it said last without reading its
+//! screen.
 //!
 //! stop is also the ask guard: when a turn ends by asking something in the
 //! terminal and no `kitchn ask` put a question on the board during it, the
@@ -12,7 +15,9 @@
 //! with the line its role needs (see [`Asker::ask_rule`]), unless the
 //! settings' `askGuard` is off. Claude Code and Codex both take a Stop hook's
 //! `{"decision":"block","reason":…}` and pass `stop_hook_active` on the
-//! stop that follows, which is let through.
+//! stop that follows, which is let through. A subagent's end (subagent-stop)
+//! is not guarded: its last message goes back to the agent that spawned it,
+//! as that agent's tool result, and never reaches the owner.
 //!
 //! pre is the ask guard too, for a question asked in the agent's own
 //! dialog (Claude Code's `AskUserQuestion`): that dialog opens in the middle
@@ -43,9 +48,13 @@ pub enum Phase {
     Stop,
     /// A turn starts.
     Prompt,
+    /// One of the agent's subagents starts.
+    SubagentStart,
+    /// One of the agent's subagents ends.
+    SubagentStop,
 }
 
-/// What Claude Code passes a hook (the parts kitchn reads).
+/// What Claude Code and Codex pass a hook (the parts kitchn reads).
 #[derive(Debug, Default, Deserialize)]
 struct HookInput {
     #[serde(default)]
@@ -67,7 +76,37 @@ struct HookInput {
     /// The turn the hook runs in (Codex; Claude Code passes none).
     #[serde(default)]
     turn_id: Option<String>,
+    /// The subagent the hook runs in or for; none in the main agent.
+    #[serde(default)]
+    agent_id: Option<String>,
+    /// The subagent's kind (`general-purpose`, `Explore`, Codex's `default`).
+    #[serde(default)]
+    agent_type: Option<String>,
+    /// subagent-stop: the subagent's own transcript.
+    #[serde(default)]
+    agent_transcript_path: Option<String>,
+    /// start: why the session starts (`startup`, `resume`, `clear`,
+    /// `compact`).
+    #[serde(default)]
+    source: Option<String>,
 }
+
+impl HookInput {
+    /// The subagent's id, when the hook runs in or for one.
+    fn subagent(&self) -> Option<String> {
+        self.agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| a.chars().take(MAX_ID).collect())
+    }
+}
+
+/// The longest id kept from an agent's input.
+const MAX_ID: usize = 80;
+
+/// The longest transcript path kept.
+const MAX_PATH: usize = 500;
 
 /// The end of an agent's latest turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,7 +354,11 @@ pub fn last_run_at(home: &Home, id: &TaskId) -> Option<String> {
         .lines()
         .rev()
         .find_map(|l| match serde_json::from_str::<RunEvent>(l).ok()? {
-            RunEvent::Start { at, .. } | RunEvent::End { at, .. } => Some(at),
+            RunEvent::Start { at, .. }
+            | RunEvent::End { at, .. }
+            | RunEvent::SubagentStart { at, .. }
+            | RunEvent::SubagentStop { at, .. } => Some(at),
+            RunEvent::Session { .. } => None,
         })
 }
 
@@ -356,9 +399,41 @@ pub enum RunEvent {
         /// The agent's turn, when it says (Codex).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
+        /// The subagent that launched it; none: the main agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
     },
     /// Claude Code got its result (for a background command: it was started).
-    End { id: String, at: String },
+    End {
+        id: String,
+        at: String,
+        /// The subagent whose command it was; none: the main agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
+    },
+    /// One of the agent's subagents started.
+    #[serde(rename = "subagent-start")]
+    SubagentStart {
+        /// The subagent's id.
+        id: String,
+        at: String,
+        /// Its kind, when the agent says.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind: String,
+    },
+    /// One of the agent's subagents ended.
+    #[serde(rename = "subagent-stop")]
+    SubagentStop {
+        /// The subagent's id.
+        id: String,
+        at: String,
+        /// Its own transcript, when the agent says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
+    },
+    /// The agent's process started (or was resumed): every subagent of an
+    /// earlier one is gone, whether or not it said it ended.
+    Session { at: String },
 }
 
 /// A command the agent launched that has not ended.
@@ -402,6 +477,39 @@ impl ToolInput {
 /// The event for a hook `phase` and its input, or `None` to log nothing.
 /// Any tool call that carries a command counts, whatever the tool is named.
 fn event(phase: Phase, input: &HookInput, at: &str) -> Option<RunEvent> {
+    match phase {
+        Phase::SubagentStart => {
+            return Some(RunEvent::SubagentStart {
+                id: input.subagent()?,
+                at: at.to_owned(),
+                kind: input
+                    .agent_type
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(MAX_ID)
+                    .collect(),
+            });
+        }
+        Phase::SubagentStop => {
+            return Some(RunEvent::SubagentStop {
+                id: input.subagent()?,
+                at: at.to_owned(),
+                transcript: input
+                    .agent_transcript_path
+                    .as_deref()
+                    .map(|p| kitchn_core::redact(p).chars().take(MAX_PATH).collect()),
+            });
+        }
+        // A new process, not a cleared or compacted conversation, whose
+        // background subagents may still run.
+        Phase::Start => {
+            return matches!(input.source.as_deref(), Some("startup" | "resume"))
+                .then(|| RunEvent::Session { at: at.to_owned() });
+        }
+        Phase::Pre | Phase::Post => {}
+        Phase::Stop | Phase::Prompt => return None,
+    }
     let command = input.tool_input.command_line();
     if input.tool_use_id.is_empty() || (phase == Phase::Pre && command.trim().is_empty()) {
         return None;
@@ -424,12 +532,16 @@ fn event(phase: Phase, input: &HookInput, at: &str) -> Option<RunEvent> {
                 .map(|word| kitchn_core::redact(word).into_owned())
                 .collect(),
             turn_id: input.turn_id.clone(),
+            subagent: input.subagent(),
         }),
         Phase::Post => Some(RunEvent::End {
             id: input.tool_use_id.clone(),
             at: at.to_owned(),
+            subagent: input.subagent(),
         }),
-        Phase::Start | Phase::Stop | Phase::Prompt => None,
+        Phase::Start | Phase::Stop | Phase::Prompt | Phase::SubagentStart | Phase::SubagentStop => {
+            None
+        }
     }
 }
 
@@ -445,7 +557,10 @@ pub fn open_runs(text: &str) -> Vec<OpenRun> {
         .iter()
         .filter_map(|e| match e {
             RunEvent::End { id, .. } => Some(id.as_str()),
-            RunEvent::Start { .. } => None,
+            RunEvent::Start { .. }
+            | RunEvent::SubagentStart { .. }
+            | RunEvent::SubagentStop { .. }
+            | RunEvent::Session { .. } => None,
         })
         .collect();
     events
@@ -465,7 +580,11 @@ pub fn open_runs(text: &str) -> Vec<OpenRun> {
                 description: description.clone(),
                 background: *background,
             }),
-            RunEvent::Start { .. } | RunEvent::End { .. } => None,
+            RunEvent::Start { .. }
+            | RunEvent::End { .. }
+            | RunEvent::SubagentStart { .. }
+            | RunEvent::SubagentStop { .. }
+            | RunEvent::Session { .. } => None,
         })
         .collect()
 }
@@ -502,9 +621,54 @@ pub fn run_starts(text: &str) -> Vec<RunStart> {
                 argv,
                 turn_id,
             }),
-            RunEvent::End { .. } => None,
+            RunEvent::End { .. }
+            | RunEvent::SubagentStart { .. }
+            | RunEvent::SubagentStop { .. }
+            | RunEvent::Session { .. } => None,
         })
         .collect()
+}
+
+/// A subagent the agent started that has not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Helper {
+    /// Its id, as the agent gave it.
+    pub id: String,
+    /// Its kind, when the agent said.
+    pub kind: String,
+    /// When it started.
+    pub started_at: String,
+}
+
+/// The subagents that started since the agent's process last started and
+/// did not end, in the log's order. A subagent whose agent died before it
+/// ended has no end either: until the agent starts again, read this beside
+/// whether the task's agent is alive.
+#[must_use]
+pub fn live_helpers(text: &str) -> Vec<Helper> {
+    let mut live: Vec<Helper> = Vec::new();
+    for event in text.lines().filter_map(|l| serde_json::from_str(l).ok()) {
+        match event {
+            RunEvent::SubagentStart { id, at, kind } => {
+                live.retain(|h| h.id != id);
+                live.push(Helper {
+                    id,
+                    kind,
+                    started_at: at,
+                });
+            }
+            RunEvent::SubagentStop { id, .. } => live.retain(|h| h.id != id),
+            RunEvent::Session { .. } => live.clear(),
+            RunEvent::Start { .. } | RunEvent::End { .. } => {}
+        }
+    }
+    live
+}
+
+/// A task's subagents at work now (see [`live_helpers`]).
+#[must_use]
+pub fn task_helpers(home: &Home, id: &TaskId) -> Vec<Helper> {
+    live_helpers(&task_log(home, id))
 }
 
 /// A task's run log (`runs.jsonl`); empty when it has none.
@@ -577,6 +741,9 @@ pub fn run_hook(phase: Phase) {
         }
         return;
     }
+    // A subagent's end is logged, not guarded and not a turn's end: its last
+    // message is its parent's tool result, never the owner's to read, and
+    // the main agent's turn goes on.
     if phase == Phase::Stop {
         let message = input
             .last_assistant_message
@@ -1058,5 +1225,186 @@ mod tests {
             None
         );
         assert!(open_runs("garbage\n").is_empty());
+    }
+
+    /// What the live probe saw: Claude Code's and Codex's hook input inside
+    /// a subagent (2.1.353 and 0.177.4), cut to the fields kitchn reads.
+    const CLAUDE_SUB_PRE: &str = r#"{"session_id":"s1","agent_id":"a4d2323b5bcbeaf6b","agent_type":"general-purpose","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo probe-ok","description":"Print probe-ok string"},"tool_use_id":"toolu_01"}"#;
+    const CODEX_SUB_PRE: &str = r#"{"session_id":"s2","turn_id":"t9","agent_id":"01a29942-1da5-7ea3-862d-8afc10f21ae3","agent_type":"default","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo probe-ok"},"tool_use_id":"exec-28f9"}"#;
+    const CLAUDE_SUB_START: &str = r#"{"session_id":"s1","agent_id":"a4d2323b5bcbeaf6b","agent_type":"general-purpose","hook_event_name":"SubagentStart"}"#;
+    const CLAUDE_SUB_STOP: &str = r#"{"session_id":"s1","agent_id":"a4d2323b5bcbeaf6b","agent_type":"general-purpose","hook_event_name":"SubagentStop","stop_hook_active":false,"agent_transcript_path":"/h/.claude/projects/p/s1/subagents/agent-a4d2323b5bcbeaf6b.jsonl","last_assistant_message":"Should I push?"}"#;
+    const CODEX_SUB_STOP: &str = r#"{"session_id":"s2","turn_id":"t9","hook_event_name":"SubagentStop","agent_transcript_path":"/h/.codex/sessions/rollout-x.jsonl","agent_id":"01a29942-1da5-7ea3-862d-8afc10f21ae3","agent_type":"default","last_assistant_message":"probe-ok"}"#;
+
+    fn parse(raw: &str) -> HookInput {
+        serde_json::from_str(raw).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_subagents_command_carries_its_id_and_the_main_agents_none() {
+        for (raw, id) in [
+            (CLAUDE_SUB_PRE, "a4d2323b5bcbeaf6b"),
+            (CODEX_SUB_PRE, "01a29942-1da5-7ea3-862d-8afc10f21ae3"),
+        ] {
+            let ev = event(Phase::Pre, &parse(raw), "t");
+            assert!(
+                matches!(&ev, Some(RunEvent::Start { subagent: Some(s), command, .. }) if s == id && command == "echo probe-ok"),
+                "{ev:?}"
+            );
+            let end = event(Phase::Post, &parse(raw), "t");
+            assert!(
+                matches!(&end, Some(RunEvent::End { subagent: Some(s), .. }) if s == id),
+                "{end:?}"
+            );
+        }
+        let main = event(Phase::Pre, &input("Bash", "t1", "ls", false), "t");
+        assert!(matches!(main, Some(RunEvent::Start { subagent: None, .. })));
+        // An empty id is no subagent.
+        let blank = parse(r#"{"agent_id":"  ","tool_use_id":"t1","tool_input":{"command":"ls"}}"#);
+        assert!(matches!(
+            event(Phase::Pre, &blank, "t"),
+            Some(RunEvent::Start { subagent: None, .. })
+        ));
+    }
+
+    #[test]
+    fn a_main_agent_line_reads_as_before_and_a_subagent_line_keeps_its_id() {
+        let old = r#"{"event":"start","id":"t1","at":"10:00","command":"ls"}"#;
+        assert!(matches!(
+            serde_json::from_str::<RunEvent>(old),
+            Ok(RunEvent::Start { subagent: None, .. })
+        ));
+        let ev = event(Phase::Pre, &parse(CLAUDE_SUB_PRE), "10:00");
+        let line = ev
+            .as_ref()
+            .and_then(|e| serde_json::to_string(e).ok())
+            .unwrap_or_default();
+        assert!(line.contains(r#""subagent":"a4d2323b5bcbeaf6b""#), "{line}");
+        let main = serde_json::to_string(&RunEvent::End {
+            id: "t1".into(),
+            at: "x".into(),
+            subagent: None,
+        })
+        .unwrap_or_default();
+        assert!(!main.contains("subagent"), "{main}");
+    }
+
+    #[test]
+    fn subagents_are_live_from_their_start_to_their_stop() {
+        let codex_start = parse(
+            r#"{"agent_id":"01a29942-1da5-7ea3-862d-8afc10f21ae3","agent_type":"default","hook_event_name":"SubagentStart"}"#,
+        );
+        let all: Vec<RunEvent> = [
+            event(Phase::SubagentStart, &parse(CLAUDE_SUB_START), "10:00"),
+            event(Phase::SubagentStart, &codex_start, "10:01"),
+            event(Phase::Pre, &parse(CLAUDE_SUB_PRE), "10:02"),
+            event(Phase::SubagentStop, &parse(CLAUDE_SUB_STOP), "10:03"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let text = log(&all);
+        let live = live_helpers(&text);
+        assert_eq!(
+            live.iter()
+                .map(|h| (h.id.as_str(), h.kind.as_str(), h.started_at.as_str()))
+                .collect::<Vec<_>>(),
+            [("01a29942-1da5-7ea3-862d-8afc10f21ae3", "default", "10:01")]
+        );
+        let stop = event(Phase::SubagentStop, &parse(CODEX_SUB_STOP), "10:04");
+        assert!(
+            matches!(&stop, Some(RunEvent::SubagentStop { transcript: Some(t), .. }) if t.ends_with("rollout-x.jsonl"))
+        );
+        let ended = format!("{text}\n{}", log(&stop.into_iter().collect::<Vec<_>>()));
+        assert!(live_helpers(&ended).is_empty());
+        // Subagent lines are no commands, and a command's lines no helpers.
+        assert_eq!(open_runs(&text).len(), 1);
+        assert_eq!(run_starts(&text).len(), 1);
+        assert!(live_helpers("").is_empty());
+        assert!(live_helpers("garbage\n").is_empty());
+    }
+
+    #[test]
+    fn a_subagent_event_without_an_id_logs_nothing() {
+        assert_eq!(
+            event(Phase::SubagentStart, &HookInput::default(), "t"),
+            None
+        );
+        assert_eq!(event(Phase::SubagentStop, &HookInput::default(), "t"), None);
+        // Neither phase logs a command, whatever the input carries.
+        assert!(matches!(
+            event(Phase::SubagentStart, &parse(CLAUDE_SUB_PRE), "t"),
+            Some(RunEvent::SubagentStart { .. })
+        ));
+    }
+
+    #[test]
+    fn a_new_agent_process_forgets_subagents_an_earlier_one_never_ended() {
+        let start = |source: &str| {
+            event(
+                Phase::Start,
+                &parse(&format!(
+                    r#"{{"hook_event_name":"SessionStart","source":"{source}"}}"#
+                )),
+                "10:05",
+            )
+        };
+        for source in ["startup", "resume"] {
+            let all: Vec<RunEvent> = [
+                event(Phase::SubagentStart, &parse(CLAUDE_SUB_START), "10:00"),
+                start(source),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert!(live_helpers(&log(&all)).is_empty(), "{source}");
+        }
+        // A cleared or compacted conversation is the same process: its
+        // background subagents may still run.
+        for source in ["clear", "compact"] {
+            assert_eq!(start(source), None, "{source}");
+        }
+        assert_eq!(event(Phase::Start, &HookInput::default(), "t"), None);
+        // A subagent started after the new process counts.
+        let all: Vec<RunEvent> = [
+            start("startup"),
+            event(Phase::SubagentStart, &parse(CLAUDE_SUB_START), "10:06"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(live_helpers(&log(&all)).len(), 1);
+        // The session line is no command and no activity.
+        assert!(run_starts(&log(&all)).is_empty() && open_runs(&log(&all)).is_empty());
+    }
+
+    #[test]
+    fn a_subagents_transcript_path_is_logged_without_secrets() {
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let raw =
+            format!(r#"{{"agent_id":"a1","agent_transcript_path":"/h/{token}/agent-a1.jsonl"}}"#);
+        let ev = event(Phase::SubagentStop, &parse(&raw), "t");
+        assert!(
+            matches!(&ev, Some(RunEvent::SubagentStop { transcript: Some(t), .. })
+                if !t.contains("ghp_") && t.ends_with("agent-a1.jsonl")),
+            "{ev:?}"
+        );
+        let long = format!(
+            r#"{{"agent_id":"a1","agent_transcript_path":"/{}"}}"#,
+            "x".repeat(900)
+        );
+        assert!(matches!(
+            event(Phase::SubagentStop, &parse(&long), "t"),
+            Some(RunEvent::SubagentStop { transcript: Some(t), .. }) if t.chars().count() == 500
+        ));
+    }
+
+    #[test]
+    fn a_subagent_started_twice_counts_once() {
+        let start = event(Phase::SubagentStart, &parse(CLAUDE_SUB_START), "10:00");
+        let again = event(Phase::SubagentStart, &parse(CLAUDE_SUB_START), "10:05");
+        let all: Vec<RunEvent> = [start, again].into_iter().flatten().collect();
+        let live = live_helpers(&log(&all));
+        assert_eq!(live.len(), 1);
+        assert_eq!(live.first().map(|h| h.started_at.as_str()), Some("10:05"));
     }
 }

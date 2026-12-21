@@ -1264,6 +1264,7 @@ impl Demo {
                     background: false,
                 })
                 .collect(),
+            helpers: Vec::new(),
             busy: Vec::new(),
             pr: extra.and_then(|e| e.pr.clone()),
             commits: extra.map(|e| e.commits.clone()).unwrap_or_default(),

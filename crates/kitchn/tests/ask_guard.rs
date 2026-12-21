@@ -303,6 +303,43 @@ fn the_owners_and_sous_chefs_dialogs_and_other_tools_run() {
 }
 
 #[test]
+fn a_subagents_question_is_logged_never_sent_back_and_ends_no_turn() {
+    // Its last message is its parent's tool result: the owner never reads it.
+    let (home, id) = home_with("cook");
+    let start = serde_json::json!({
+        "hook_event_name": "SubagentStart",
+        "agent_id": "a4d2323b5bcbeaf6b",
+        "agent_type": "Explore"
+    });
+    assert_eq!(hook("subagent-start", home.path(), Some(&id), &start), "");
+    let end = serde_json::json!({
+        "hook_event_name": "SubagentStop",
+        "agent_id": "a4d2323b5bcbeaf6b",
+        "agent_type": "Explore",
+        "stop_hook_active": false,
+        "agent_transcript_path": "/h/subagents/agent-a4d2323b5bcbeaf6b.jsonl",
+        "last_assistant_message": QUESTION
+    });
+    assert_eq!(hook("subagent-stop", home.path(), Some(&id), &end), "");
+    assert!(!turn_saved(home.path(), &id));
+    let log = fs::read_to_string(home.path().join("tasks").join(&id).join("runs.jsonl"))
+        .unwrap_or_default();
+    let events: Vec<&str> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v.get("event")?.as_str().map(str::to_owned))
+        .map(|e| {
+            if e == "subagent-start" {
+                "start"
+            } else {
+                "stop"
+            }
+        })
+        .collect();
+    assert_eq!(events, ["start", "stop"], "{log}");
+}
+
+#[test]
 fn an_unknown_hook_phase_is_refused() {
     let home = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
     let out = Command::new(env!("CARGO_BIN_EXE_kitchn"))

@@ -27,6 +27,7 @@ mod run_ends;
 mod safety;
 mod secrets;
 mod ssh_alias;
+mod subagents;
 mod sync;
 mod warm;
 mod whats_new;

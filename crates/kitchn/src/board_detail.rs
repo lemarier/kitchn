@@ -129,6 +129,29 @@ pub fn plain_command(command: &str) -> String {
     }
 }
 
+/// How many subagents an agent has at work, as the detail pane says it
+/// ("2 helpers"), and their kinds; `None` when it has none.
+#[must_use]
+pub fn helpers_line(helpers: &[crate::hook::Helper]) -> Option<(String, String)> {
+    let n = helpers.len();
+    if n == 0 {
+        return None;
+    }
+    let count = if n == 1 {
+        "1 helper".to_owned()
+    } else {
+        format!("{n} helpers")
+    };
+    let mut kinds: Vec<&str> = helpers
+        .iter()
+        .map(|h| h.kind.as_str())
+        .filter(|k| !k.is_empty())
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    Some((count, kinds.join(", ")))
+}
+
 /// A cook's stage from its state, its latest inspection's verdict (or
 /// state), its fix round and its pull request.
 #[must_use]
@@ -219,6 +242,8 @@ pub struct Detail {
     pub mid_turn: bool,
     /// Commands the agent launched that have not ended (from its hooks).
     pub runs: Vec<crate::hook::OpenRun>,
+    /// Its agent's subagents at work (from its hooks).
+    pub helpers: Vec<crate::hook::Helper>,
     /// Its processes using CPU now (the agent itself left out).
     pub busy: Vec<crate::procs::Proc>,
     /// Its pull request, as the heartbeat last saved it.
@@ -267,6 +292,7 @@ impl Detail {
             diff,
             pr: crate::ci::saved(home, &meta),
             runs: crate::hook::task_runs(home, &meta.id),
+            helpers: crate::hook::task_helpers(home, &meta.id),
             busy,
             feed: recent_activity(home, &meta.id, 40),
             meta,
@@ -294,6 +320,31 @@ mod tests {
         );
         assert_eq!(plain_command("cd /w"), "cd /w");
         assert_eq!(plain_command(""), "");
+    }
+
+    fn helper(id: &str, kind: &str) -> crate::hook::Helper {
+        crate::hook::Helper {
+            id: id.into(),
+            kind: kind.into(),
+            started_at: "2026-12-21T10:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn helpers_are_counted_with_their_kinds() {
+        assert_eq!(
+            helpers_line(&[
+                helper("a1", "general-purpose"),
+                helper("a2", "Explore"),
+                helper("a3", "Explore")
+            ]),
+            Some(("3 helpers".into(), "Explore, general-purpose".into()))
+        );
+        assert_eq!(
+            helpers_line(&[helper("a1", "")]),
+            Some(("1 helper".into(), String::new()))
+        );
+        assert_eq!(helpers_line(&[]), None);
     }
 
     #[test]

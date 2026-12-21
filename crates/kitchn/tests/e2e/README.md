@@ -65,7 +65,9 @@ a line, exit with a code (an interactive agent's exit code is what Rex's
 `process` then reports), commit a file, write `.kr-report.md` naming the head, run `kitchn`
 (`ping`, `ask`, `remember`…), optionally as a tool call its hooks log
 (`kitchn hook pre` and `post`), end a turn through the real `kitchn hook stop`
-(its answer goes to `stops.jsonl`, `Kitchen::stops`), leave a `sleep` running
+(its answer goes to `stops.jsonl`, `Kitchen::stops`), run a subagent of its
+own through the subagent hooks (`subagents.jsonl`, `Kitchen::subagents`),
+leave a `sleep` running
 in the worktree, report a status, or give a headless run its result; see the
 script's header. An
 interactive agent then reports idle and waits, as a `sleep` whose name is the

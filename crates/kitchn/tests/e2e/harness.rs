@@ -515,6 +515,12 @@ impl Kitchen {
         read_lines(&self.fakes().join("stops.jsonl"))
     }
 
+    /// Every subagent a fake agent ran with a `subagent` step, in order: its
+    /// task, id, and the outputs of its four hooks.
+    pub fn subagents(&self) -> Vec<Value> {
+        read_lines(&self.fakes().join("subagents.jsonl"))
+    }
+
     /// Makes the fake Rex refuse calls starting with `words` (exit 1).
     pub fn refuse(&self, words: &str) {
         write(&self.fakes().join("refuse"), &format!("{words}\n"));

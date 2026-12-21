@@ -1097,7 +1097,7 @@ mod tests {
         );
         assert!(
             written.contains(
-                r#"command = { "/u/bin/codex", "resume", rex.match.uuid, "--dangerously-bypass-hook-trust", "-c", "hooks.PreToolUse="#
+                r#"command = { "/u/bin/codex", "resume", rex.match.uuid, "--dangerously-bypass-hook-trust", "-c", "hooks.SessionStart="#
             ),
             "kitchn's hooks pinned in the rule: {written}"
         );

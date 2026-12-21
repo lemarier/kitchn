@@ -1300,6 +1300,17 @@ fn doing_lines(d: &Detail, now: &str, room: usize) -> Vec<Line<'static>> {
             room,
         ));
     }
+    // A dead agent's subagents never said they ended: shown only while it lives.
+    if let Some((count, kinds)) =
+        crate::board_detail::helpers_line(&d.helpers).filter(|_| d.state.is_live() && d.tab_open)
+    {
+        lines.push(row(
+            "helpers",
+            vec![Span::from(count)],
+            vec![Span::styled(kinds, quiet())],
+            room,
+        ));
+    }
     if d.runs.is_empty() && d.state.is_live() {
         let doing = if !d.tab_open {
             Span::styled("its tab is closed", quiet())

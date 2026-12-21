@@ -54,7 +54,7 @@ are never deleted.
 | `stops.log` | time, task, pid, run time, program | program only | forever |
 | `tasks/<id>/activity.jsonl` | pings, events, guard notes, the agent's last message (heartbeat) | redacted on write and on read | forever; 600 characters an entry |
 | `runs.jsonl` | the run ledger: role, agent, model, usage, verdict, a failure's cause line | redacted | forever |
-| `tasks/<id>/runs.jsonl` | every command the agent runs (hook), its description and words | redacted | forever; command cut to 2000 characters |
+| `tasks/<id>/runs.jsonl` | every command the agent runs (hook), its description and words, the id of the subagent that ran it, and each subagent's start and end (its kind and transcript path), and each start of the agent's process | redacted | forever; command cut to 2000 characters |
 | `tasks/<id>/turns.jsonl` | when each turn started and ended (prompt and stop hooks), for `kitchn stats time` | times only | forever; stops growing at 1 MiB |
 | `tasks/<id>/waiting.json` | the pid `kitchn wait-proc` waits on, its own pid and its deadline | numbers only | removed when the wait ends |
 | `tasks/<id>/turn.json` | the agent's last message | redacted | replaced each turn; last 4000 characters |

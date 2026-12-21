@@ -570,8 +570,11 @@ fn commands(log: &str, prompts: &[u64], to: u64) -> Vec<Command> {
     let ends: BTreeMap<&str, u64> = events
         .iter()
         .filter_map(|e| match e {
-            RunEvent::End { id, at } => Some((id.as_str(), millis(at)?)),
-            RunEvent::Start { .. } => None,
+            RunEvent::End { id, at, .. } => Some((id.as_str(), millis(at)?)),
+            RunEvent::Start { .. }
+            | RunEvent::SubagentStart { .. }
+            | RunEvent::SubagentStop { .. }
+            | RunEvent::Session { .. } => None,
         })
         .collect();
     events
@@ -599,7 +602,10 @@ fn commands(log: &str, prompts: &[u64], to: u64) -> Vec<Command> {
                     label,
                 })
             }
-            RunEvent::End { .. } => None,
+            RunEvent::End { .. }
+            | RunEvent::SubagentStart { .. }
+            | RunEvent::SubagentStop { .. }
+            | RunEvent::Session { .. } => None,
         })
         .collect()
 }

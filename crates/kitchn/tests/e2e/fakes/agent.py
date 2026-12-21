@@ -21,6 +21,12 @@ Steps of a rule's `do` list, in order:
                                   `stops.jsonl`; "continuing": true passes
                                   stop_hook_active, as on the stop after a
                                   hook sent the agent back
+  {"subagent": "<id>", "kind": "Explore", "command": "<line>",
+   "last": "<message>"}           a subagent of the agent's own: its start,
+                                  one command it runs (pre and post carry its
+                                  id, as Claude Code's and Codex's do) and its
+                                  stop with its last message, each through
+                                  `kitchn hook`; outputs go to `subagents.jsonl`
   {"child": <seconds>}            leave a `sleep` running in the worktree
   {"status": "idle"}              report a program status (OSC 7501)
   {"result": "<text>"}            a headless agent's final message (Codex
@@ -148,6 +154,21 @@ def step(action, cwd, result, brief=""):
                             "last_assistant_message": action["stop"]})
         log({"task": os.environ.get("KR_TASK", ""), "message": action["stop"],
              "continuing": continuing, "output": out}, "stops.jsonl")
+    elif "subagent" in action:
+        sub = {"agent_id": action["subagent"], "agent_type": action.get("kind", "")}
+        call = {**sub, "tool_use_id": f"toolu_{os.getpid()}_{time.monotonic_ns()}",
+                "tool_input": {"command": action.get("command", "true")}}
+        outs = [
+            hook("subagent-start", {"hook_event_name": "SubagentStart", **sub}),
+            hook("pre", call),
+            hook("post", call),
+            hook("subagent-stop", {"hook_event_name": "SubagentStop", **sub,
+                                   "stop_hook_active": False,
+                                   "agent_transcript_path": f"/fake/subagents/{action['subagent']}.jsonl",
+                                   "last_assistant_message": action.get("last", "")}),
+        ]
+        log({"task": os.environ.get("KR_TASK", ""), "id": action["subagent"],
+             "outputs": outs}, "subagents.jsonl")
     elif "child" in action:
         # Left running in the background, as `cmd &` from a shell: the shell
         # ends at once and the child's parent becomes init, which reaps it.

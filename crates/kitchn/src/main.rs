@@ -630,7 +630,8 @@ enum Command {
     /// that ended (post). Run by the agents, not by hand; always succeeds.
     #[command(hide = true)]
     Hook {
-        /// The hook: start, pre, post, stop or prompt.
+        /// The hook: start, pre, post, stop, prompt, subagent-start or
+        /// subagent-stop.
         phase: hook::Phase,
     },
     /// Claude Code status line in kitchn's sessions: saves the rate limits

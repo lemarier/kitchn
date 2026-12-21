@@ -81,6 +81,10 @@ fn told_sous(k: &Kitchen) -> String {
 /// The cook, started and finished with its report.
 fn cooked(k: &Kitchen) -> String {
     let (id, _, _) = k.cook(TASK);
+    // Its agent starts in its pane after kitchn returns: each wait has
+    // its own bound, so a loaded machine's slow start is not counted
+    // against the run.
+    k.brief_of(&id);
     watch_until(k, &id, "done");
     id
 }

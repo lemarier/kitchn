@@ -96,5 +96,11 @@ gh without a network would.
 5. Wait for agents and background work with `wait_for`, which polls with a
    timeout; never sleep a fixed time.
 
+The scenarios share the machine with whatever else runs on it. Each kitchen
+holds one of four places (`SCENARIOS_AT_ONCE`), so at most four scenarios run
+at once whatever `--test-threads` says; and every timeout is `patience()`,
+one minute scaled by the load per core and capped at five, read again as a
+wait goes on and never lowered within one wait.
+
 A scenario that finds a bug fixes it in its own `fix:` commit naming the
 scenario.

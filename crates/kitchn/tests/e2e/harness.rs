@@ -2,10 +2,12 @@
 //! a local bare origin, and fake `rex`, `claude`, `codex` and `gh` (see
 //! README.md). Nothing here reads or writes the owner's files.
 
+use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -17,10 +19,120 @@ const GH: &str = include_str!("fakes/gh.py");
 /// The project every scenario works on (the checkout's folder name).
 pub const PROJECT: &str = "shop";
 
-/// How long a wait for a fake agent or a background kitchn may take: a
-/// bound on waiting for a condition, never a wait in itself, so it is
-/// generous for a machine busy with other builds.
-pub const PATIENCE: Duration = Duration::from_secs(60);
+/// How long a wait for a fake agent or a background kitchn may take on an
+/// idle machine: a bound on waiting for a condition, never a wait in itself.
+/// [`patience`] scales it with the machine's load.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// One wait's bound: [`patience`] at its highest since the wait began, so
+/// a wait the load has stretched does not end early once the load drops.
+#[derive(Default)]
+struct Bound(Duration);
+
+impl Bound {
+    /// The bound now, read again.
+    fn now(&mut self) -> Duration {
+        self.0 = self.0.max(patience());
+        self.0
+    }
+}
+
+/// The longest [`patience`] grows to, however loaded the machine.
+const MOST_PATIENCE: Duration = Duration::from_secs(300);
+
+/// How long a load reading is used before it is read again.
+const LOAD_FRESH: Duration = Duration::from_secs(5);
+
+/// How many scenarios run at once. Each starts kitchn, fake agents and a
+/// fake Rex as real processes; at one scenario per core, a machine already
+/// busy with other builds starves them past any fixed bound.
+const SCENARIOS_AT_ONCE: usize = 4;
+
+/// The bound on every wait in the scenarios: [`PATIENCE`] times the load
+/// per core when that is above one, at most [`MOST_PATIENCE`]. Read again
+/// on each poll, so a wait that started on a quiet machine stretches when
+/// the machine gets busy; a wait keeps the highest bound it saw
+/// ([`Bound`]).
+pub fn patience() -> Duration {
+    static LAST: Mutex<Option<(Instant, f64)>> = Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let per_core = match *last {
+        Some((at, per_core)) if at.elapsed() < LOAD_FRESH => per_core,
+        _ => {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let per_core = load1().unwrap_or(0.0) / f64::from(u32::try_from(cores).unwrap_or(1));
+            *last = Some((Instant::now(), per_core));
+            per_core
+        }
+    };
+    PATIENCE.mul_f64(per_core.max(1.0)).min(MOST_PATIENCE)
+}
+
+/// The one-minute load average: `/proc/loadavg` on Linux, `sysctl
+/// vm.loadavg` (`{ 14.33 15.21 16.86 }`) on macOS; `None` when neither
+/// answers.
+fn load1() -> Option<f64> {
+    let text = fs::read_to_string("/proc/loadavg").ok().or_else(|| {
+        Command::new("sysctl")
+            .args(["-n", "vm.loadavg"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    })?;
+    text.split_whitespace()
+        .find(|w| *w != "{")
+        .and_then(|w| w.parse().ok())
+}
+
+/// One of the [`SCENARIOS_AT_ONCE`] places to run a scenario, held by its
+/// [`Kitchen`] and given back when the kitchen is dropped.
+struct Slot;
+
+/// How many slots are taken, and the signal that one was given back.
+static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+thread_local! {
+    /// Whether this test's thread already holds a slot: a scenario with a
+    /// second kitchen must not wait for a slot it keeps itself.
+    static HOLDS_SLOT: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Slot {
+    /// Waits for a free slot, unless this thread holds one already.
+    fn take() -> Option<Self> {
+        if HOLDS_SLOT.get() {
+            return None;
+        }
+        let (taken, freed) = &SLOTS;
+        let mut n = taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *n >= SCENARIOS_AT_ONCE {
+            n = freed
+                .wait(n)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *n += 1;
+        HOLDS_SLOT.set(true);
+        Some(Self)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let (taken, freed) = &SLOTS;
+        let mut n = taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        HOLDS_SLOT.set(false);
+        freed.notify_one();
+    }
+}
 
 /// A scratch kitchen; dropping it closes every pane it opened.
 pub struct Kitchen {
@@ -29,6 +141,9 @@ pub struct Kitchen {
     pub repo: PathBuf,
     /// The owner's own pane, which `kitchn` commands are run from.
     pub owner_block: String,
+    /// Its place among the scenarios running at once; `None` for a second
+    /// kitchen in the same scenario. Dropped last, once the panes stopped.
+    _slot: Option<Slot>,
 }
 
 /// What a `kitchn` run printed and how it ended.
@@ -111,15 +226,24 @@ fn read_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Waits up to [`PATIENCE`] for `check` to give a value, polling.
+/// Waits up to [`patience`] for `check` to give a value, polling.
 #[track_caller]
-pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+pub fn wait_for<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
+    poll(check).unwrap_or_else(|| unreachable!("timed out waiting for {what}"))
+}
+
+/// Polls `check` until it gives a value, for up to [`patience`]; `None`
+/// past it.
+fn poll<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let start = Instant::now();
+    let mut bound = Bound::default();
     loop {
         if let Some(v) = check() {
-            return v;
+            return Some(v);
         }
-        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
+        if start.elapsed() >= bound.now() {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -165,6 +289,7 @@ impl Kitchen {
     }
 
     fn build(github: bool) -> Self {
+        let slot = Slot::take();
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         // Resolved: macOS's /var is a link, and kitchn compares real paths.
         let root = fs::canonicalize(dir.path()).unwrap_or_else(|e| unreachable!("{e}"));
@@ -179,6 +304,7 @@ impl Kitchen {
             dir,
             repo,
             owner_block: "block:owner".into(),
+            _slot: slot,
         };
         write(
             &fakes.join("pane-env.json"),
@@ -731,7 +857,7 @@ fn path_with(git: &Path, first: &[&Path]) -> String {
         .join(":")
 }
 
-/// Runs `cmd` to its end, its output captured, within [`PATIENCE`]: see
+/// Runs `cmd` to its end, its output captured, within [`patience`]: see
 /// [`run_within`].
 #[track_caller]
 pub fn output_within(cmd: &mut Command) -> Output {
@@ -740,7 +866,7 @@ pub fn output_within(cmd: &mut Command) -> Output {
 
 /// Runs `cmd` in a process group of its own, with `stdout` (`None`:
 /// captured), and fails the test unless it ends and its pipes close within
-/// [`PATIENCE`]: past it, the group is killed and its pipes are no longer
+/// [`patience`]: past it, the group is killed and its pipes are no longer
 /// read, so a stuck command or a child holding a pipe never hangs the suite.
 #[track_caller]
 pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>) -> Output {
@@ -774,20 +900,22 @@ pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>) -> Output {
             let _ = tx.send((n, buf));
         });
     }
+    let mut bounded = Bound::default();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap_or_else(|e| unreachable!("{e}")) {
             break status;
         }
-        if start.elapsed() > PATIENCE {
+        let bound = bounded.now();
+        if start.elapsed() > bound {
             kill_group();
             let _ = child.wait();
-            unreachable!("{cmd:?} ran past {PATIENCE:?}");
+            unreachable!("{cmd:?} ran past {bound:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     let mut out = [Vec::new(), Vec::new()];
     for _ in 0..2 {
-        let left = PATIENCE.saturating_sub(start.elapsed());
+        let left = bounded.now().saturating_sub(start.elapsed());
         let Ok((n, buf)) = rx.recv_timeout(left) else {
             kill_group();
             unreachable!("{cmd:?} ended, but something it started kept its output open");

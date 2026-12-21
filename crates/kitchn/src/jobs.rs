@@ -57,6 +57,12 @@ impl JobId {
     pub const fn of(n: u32) -> Self {
         Self(n)
     }
+
+    /// Its number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
 }
 
 impl fmt::Display for JobId {

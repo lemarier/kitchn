@@ -403,7 +403,9 @@ fn may_rewrite(home: &Home, rex: &impl Rex, meta: &TaskMeta, requester: &str) ->
 /// first, then under the house lock (which `kitchn fix` claims a round
 /// under) the record read again, whether it may be rewritten decided, and
 /// the rebase done, so no fix round starts a writer on the branch while it
-/// is rewritten. Returns the record as read, the base and the outcome.
+/// is rewritten. Never rewritten without `may`: a branch whose checks still
+/// run reads as behind. Returns the record as read, the base and the
+/// outcome.
 ///
 /// # Errors
 /// When it is not a cook with a worktree, branch and base, or git fails.
@@ -412,6 +414,7 @@ pub fn sync_cook(
     rex: &impl Rex,
     id: &TaskId,
     requester: &str,
+    may: bool,
 ) -> Result<(TaskMeta, String, Outcome)> {
     let first = home.load(id)?;
     let (wt, branch, base) = cook_parts(&first)?;
@@ -421,7 +424,7 @@ pub fn sync_cook(
     if cook_parts(&meta)? != (wt, branch, base.clone()) {
         bail!("{id} changed worktree, branch or base meanwhile: run it again");
     }
-    let rewrite = may_rewrite(home, rex, &meta, requester)?;
+    let rewrite = may && may_rewrite(home, rex, &meta, requester)?;
     let outcome = settle(wt, branch, &base, rewrite, fetch_failed.as_deref())?;
     drop(lock);
     Ok((meta, base, outcome))
@@ -459,8 +462,13 @@ pub fn run_rebase(task: Option<&str>) -> Result<()> {
     let id = TaskId::new(task)?;
     may_rebase(&home, &home.load(&id)?, kr_task.as_deref())?;
     let rex = kitchn_core::RexCli::from_env();
-    let (meta, base, outcome) =
-        sync_cook(&home, &rex, &id, kr_task.as_deref().unwrap_or_default())?;
+    let (meta, base, outcome) = sync_cook(
+        &home,
+        &rex,
+        &id,
+        kr_task.as_deref().unwrap_or_default(),
+        true,
+    )?;
     if let Some(e) = &outcome.fetch_failed {
         crate::human::warn(&format!(
             "fetching {base} failed, so it is as last fetched: {e}"
@@ -764,6 +772,36 @@ mod tests {
             crate::test_rex::calls(tmp.path()),
             "",
             "decided without Rex"
+        );
+    }
+
+    #[test]
+    fn a_branch_whose_checks_still_run_is_never_rewritten() {
+        let tmp = ok(tempfile::tempdir().map_err(Into::into));
+        let (r, wt) = repo(tmp.path());
+        write(&r, "c.txt", "theirs\n");
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "base moves"]);
+        let main = g(&r, &["rev-parse", "main"]);
+        let before = g(&wt, &["rev-parse", "HEAD"]);
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let mut cook: TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "r-c1", "role": "cook", "repo": "acme/r", "root": "/r",
+            "agent": "claude", "branch": "feat", "worktree": wt,
+        }))
+        .map_err(Into::into));
+        cook.extra.insert("base".into(), "main".into());
+        ok(home.save(&cook).map_err(Into::into));
+        let (_, _, out) = ok(sync_cook(&home, &rex, &cook.id, "r-c1", false));
+        assert_eq!(out.synced, Err(NotSynced::Behind { target: main }));
+        assert_eq!(g(&wt, &["rev-parse", "HEAD"]), before, "left as it was");
+        // Allowed, the cook's own call rebases it.
+        let (_, _, out) = ok(sync_cook(&home, &rex, &cook.id, "r-c1", true));
+        assert!(
+            matches!(out.synced, Ok(Synced::Rebased { .. })),
+            "{:?}",
+            out.synced
         );
     }
 

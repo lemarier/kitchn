@@ -179,6 +179,9 @@ end)
 -- Finished inspection panes close once their result reached its reader
 -- (delivered to the cook, or the cook reported after it); kitchn tidy.
 rex.every(60, function() kitchn_detached({ "tidy", "--confirm" }) end)
+-- Inspections a cook started beside its running checks (kitchn inspect
+-- --checks) go to it once both have finished.
+rex.every(60, function() kitchn_detached({ "deliver", "--pending" }) end)
 -- Long runs a task launched: one alert each to its sous-chef (nothing stopped).
 rex.every(60, function() kitchn_detached({ "watchdog", "--confirm" }) end)
 -- Background jobs (kitchn job) that failed or went quiet: one line each to

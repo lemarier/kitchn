@@ -24,6 +24,8 @@ them.
   of a sleep loop.
 - A research, review or inspection run that ends tells its sous-chef in one
   line.
+- `kitchn inspect --checks <job>` starts an inspection beside running
+  checks; its findings come with their result.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

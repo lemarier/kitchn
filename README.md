@@ -240,6 +240,10 @@ kitchn context accept <task>@<hash>   # or: kitchn context reject <task>@<hash> 
 A research, review or inspection run that ends tells its sous-chef in one
 line.
 
+A cook whose checks still run in a `kitchn job` when it commits starts its
+inspection at once with `kitchn inspect <task> --checks <job>`: the findings
+reach it with the checks' result once both have finished.
+
 `kitchn --help` lists every command.
 
 ## Repository layout

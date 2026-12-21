@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
@@ -24,6 +24,9 @@ pub struct InspectArgs<'a> {
     /// with exactly `model` (none: the agent's own default, not the
     /// station's), and is not retried itself.
     pub retry_of: Option<&'a TaskId>,
+    /// The cook's job still running its checks (`--checks`): the
+    /// inspection starts now and its findings wait for the job to end.
+    pub checks: Option<crate::jobs::JobId>,
 }
 
 /// Inspections a cook may start itself in one round: its brief allows two.
@@ -216,14 +219,18 @@ fn not_opened(home: &Home, meta: &mut TaskMeta, e: anyhow::Error) -> anyhow::Err
 /// Puts a cook's branch on its target's current head before it is
 /// inspected ([`crate::rebase`]), and returns where it stands. A branch
 /// that cannot be brought up to date is not inspected: the cook gets the
-/// order (in its terminal when it asked, else typed into its tab).
+/// order (in its terminal when it asked, else typed into its tab). With
+/// its checks still running (`pipelined`), a branch behind is not rebased
+/// under them: the cook rebases and runs them again first.
 fn stay_current(
     home: &Home,
     rex: &RexCli,
     subject: &TaskMeta,
     requester: &str,
+    pipelined: bool,
 ) -> Result<crate::rebase::Synced> {
-    let (subject, base, outcome) = crate::rebase::sync_cook(home, rex, &subject.id, requester)?;
+    let (subject, base, outcome) =
+        crate::rebase::sync_cook(home, rex, &subject.id, requester, !pipelined)?;
     let subject = &subject;
     // Its head as last fetched may be stale: not reviewed against it.
     if let Some(e) = &outcome.fetch_failed {
@@ -268,17 +275,17 @@ fn stay_current(
 /// The inspection's brief for `subject` asked by `requester`, its result
 /// `artifact` and its checkout `wt`. A cook's branch is put on its
 /// target's current head first ([`stay_current`]): an inspection never
-/// reviews against a stale base.
+/// reviews against a stale base. Also the commit it inspects.
 fn render_brief(
     home: &Home,
     rex: &RexCli,
     subject: &TaskMeta,
     wt: &Path,
     artifact: String,
-    requester: &str,
-) -> Result<String> {
+    (requester, pipelined): (&str, bool),
+) -> Result<(String, String)> {
     let synced = if subject.role == Role::Cook {
-        Some(stay_current(home, rex, subject, requester)?)
+        Some(stay_current(home, rex, subject, requester, pipelined)?)
     } else {
         None
     };
@@ -300,7 +307,7 @@ fn render_brief(
             base_sha: synced.map(|s| s.diff_base().to_owned()).unwrap_or_default(),
             target_sha: synced.map(|s| s.target().to_owned()).unwrap_or_default(),
             behind: synced.map_or(0, crate::rebase::Synced::behind),
-            head,
+            head: head.clone(),
             report_head,
             role_card: role_card(Card::Inspector),
             standards_dir: standards_dir.display().to_string(),
@@ -312,7 +319,37 @@ fn render_brief(
         },
         &crate::memory::for_brief(home, &subject.root, kitchn_core::MemoryFile::Inspector),
     )?;
-    Ok(brief)
+    Ok((brief, head))
+}
+
+/// The cook's checks job a pipelined inspection waits for (`--checks`):
+/// only a cook's, and only one of its own.
+fn checks_of(
+    home: &Home,
+    subject: &TaskMeta,
+    checks: Option<crate::jobs::JobId>,
+) -> Result<Option<crate::jobs::JobId>> {
+    let Some(n) = checks else { return Ok(None) };
+    if subject.role != Role::Cook {
+        bail!(
+            "--checks is for a cook's checks; {} is a {}",
+            subject.id,
+            subject.role
+        );
+    }
+    Ok(Some(crate::pipeline::job_for(home, subject, n)?.id))
+}
+
+/// The checkout `subject` is inspected in.
+fn checkout_of(subject: &TaskMeta) -> Result<PathBuf> {
+    let wt = subject
+        .worktree
+        .clone()
+        .context("the task has no checkout to inspect")?;
+    if !wt.is_dir() {
+        bail!("its worktree is gone: {}", wt.display());
+    }
+    Ok(wt)
 }
 
 /// `kitchn inspect`.
@@ -329,6 +366,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     if let Some(why) = self_inspection_refused(&home, &subject, &requester) {
         bail!(why);
     }
+    let checks = checks_of(&home, &subject, args.checks)?;
     let (agent, model) = crate::launch::project_config(&home, &subject.root)?.worker(
         kitchn_core::Post::Inspector,
         args.agent,
@@ -342,19 +380,21 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     } else {
         model
     };
-    let wt = subject
-        .worktree
-        .clone()
-        .context("the task has no checkout to inspect")?;
-    if !wt.is_dir() {
-        bail!("its worktree is gone: {}", wt.display());
-    }
+    let wt = checkout_of(&subject)?;
 
     // Before anything is written: a branch with no head, or one that
     // cannot be brought up to date, refuses here.
-    let brief = render_brief(&home, &rex, &subject, &wt, artifact, &requester)?;
+    let (brief, head) = render_brief(
+        &home,
+        &rex,
+        &subject,
+        &wt,
+        artifact,
+        (&requester, args.checks.is_some()),
+    )?;
     let mut extra = BTreeMap::new();
     extra.insert("requested_by".into(), requester.clone().into());
+    extra.extend(crate::pipeline::record(checks, head));
     if let Some(of) = args.retry_of {
         extra.insert(crate::incident::RETRY_OF.into(), of.as_str().into());
     }
@@ -585,7 +625,7 @@ mod tests {
         let wt = cook.worktree.clone().unwrap_or_default();
         let before = git(&wt, &["rev-parse", "HEAD"]);
         let rex = crate::test_rex::script(tmp.path(), "");
-        let err = stay_current(&home, &rex, &cook, "r-c1")
+        let err = stay_current(&home, &rex, &cook, "r-c1", false)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
@@ -612,7 +652,7 @@ mod tests {
         cook.extra.insert("base".into(), "origin/main".into());
         home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
         let rex = crate::test_rex::script(tmp.path(), "");
-        let err = stay_current(&home, &rex, &cook, "r-c1")
+        let err = stay_current(&home, &rex, &cook, "r-c1", false)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();

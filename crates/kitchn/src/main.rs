@@ -53,6 +53,7 @@ mod outbox;
 mod palette;
 mod peek;
 mod pipe;
+mod pipeline;
 mod plan;
 mod plan_issues;
 mod proc_env;
@@ -190,6 +191,11 @@ enum Command {
         model: Option<String>,
         /// The task to inspect.
         subject: String,
+        /// A job still running the cook's checks (kitchn job list): the
+        /// inspection starts now, and its findings reach the cook with the
+        /// checks' result once both have finished.
+        #[arg(long)]
+        checks: Option<jobs::JobId>,
     },
     /// Push a cook's reviewed branch onto its target through the pass: fixed
     /// checks on every commit, then a read-only agent judges the history.
@@ -715,7 +721,12 @@ enum Command {
     /// Type a finished inspection into its cook's tab (the watcher does this).
     Deliver {
         /// The inspection's task id.
-        id: String,
+        #[arg(required_unless_present = "pending")]
+        id: Option<String>,
+        /// Every finished inspection that waited for its cook's checks
+        /// (kitchn inspect --checks) and whose checks have ended.
+        #[arg(long, conflicts_with = "id")]
+        pending: bool,
     },
     /// Free space, and each worktree's build output with when it is
     /// trimmed or why it stays.
@@ -1150,16 +1161,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
         Command::Land(args) => land::run(&args),
-        Command::Inspect {
-            agent,
-            model,
-            subject,
-        } => inspect::run(&inspect::InspectArgs {
-            subject: &subject,
-            agent,
-            model,
-            retry_of: None,
-        }),
+        cmd @ Command::Inspect { .. } => run_inspect(cmd),
         Command::New { dir } => new::run_new(&dir),
         cmd @ Command::Cook { .. } => run_cook(cmd),
         Command::Issue { action } => run_issue(action),
@@ -1168,7 +1170,10 @@ fn run(cli: Cli) -> Result<()> {
         cmd @ Command::Research { .. } => run_research(cmd),
         cmd @ Command::Plan { .. } => run_plan(cmd),
         cmd @ (Command::Wait { .. } | Command::WaitProc { .. }) => run_waits(cmd),
-        Command::Deliver { id } => ops::deliver(&id),
+        Command::Deliver { id, pending } => match id {
+            Some(id) if !pending => ops::deliver(&id),
+            Some(_) | None => ops::deliver_pending(),
+        },
         Command::Disk { tend } => disk::run(tend),
         Command::Clean { confirm } => ops::clean(confirm),
         Command::Job { action } => run_job(action),
@@ -1220,6 +1225,26 @@ fn run_dishwash(cmd: Command) -> Result<()> {
 }
 
 /// `kitchn context`.
+/// `kitchn inspect`.
+fn run_inspect(cmd: Command) -> Result<()> {
+    let Command::Inspect {
+        agent,
+        model,
+        subject,
+        checks,
+    } = cmd
+    else {
+        anyhow::bail!("not an inspect command");
+    };
+    inspect::run(&inspect::InspectArgs {
+        subject: &subject,
+        agent,
+        model,
+        retry_of: None,
+        checks,
+    })
+}
+
 /// `kitchn wait` and `kitchn wait-proc`.
 fn run_waits(cmd: Command) -> Result<()> {
     match cmd {

@@ -1346,6 +1346,7 @@ fn restart(
                 agent: Some(how.map_or(meta.agent, Retry::agent)),
                 model: None,
                 retry_of: Some(&meta.id),
+                checks: crate::pipeline::checks_job(meta),
             })
         }
         Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter => bail!(

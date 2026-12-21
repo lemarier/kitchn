@@ -126,5 +126,4 @@ files use 0644 (regular) or 0755 (executable), subject to umask. Private registr
 files use 0600 and directories use 0700. Create-only reruns preserve existing
 permissions.
 `house::workflow_requirements` and `preview_labels` are the declarations and
-read-only label preview for forge integrations. These library entrypoints do
-not depend on Orca.
+read-only label preview for forge integrations.

@@ -1,12 +1,6 @@
 default:
     @just --list
 
-skills-sync:
-    python3 .origin89/sync-engineering.py
-
-skills-offline:
-    python3 .origin89/sync-engineering.py --offline
-
 fmt:
     cargo fmt --all
 
@@ -23,10 +17,6 @@ test:
 # Whole workflows on the real binary, with fakes and no network (tests/e2e).
 e2e:
     cargo test -p kitchn --test e2e --locked --offline
-
-# Temporary checks for the upstream Python bootstrap only.
-bootstrap-test:
-    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .origin89/tests -v
 
 build:
     cargo build --workspace --locked --offline
@@ -46,7 +36,7 @@ install-test:
 msrv-check:
     cargo +1.98.1 check --workspace --all-targets --locked --offline
 
-check: fmt-check lint test bootstrap-test install-test build docs msrv-check workflow-check
+check: fmt-check lint test install-test build docs msrv-check workflow-check
 
 # Website at apps/website (Node 22.12+, pnpm). Kept out of `check` so Rust
 # work doesn't need Node; CI runs it as its own job.

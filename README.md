@@ -244,11 +244,8 @@ kitchn context accept <task>@<hash>   # or: kitchn context reject <task>@<hash> 
 | `crates/kitchn` | The `kitchn` executable: new, cooks, the board, the watcher, and the GitHub, GitLab and Azure DevOps hosts. |
 | `crates/kitchn-core` | Task records, settings, the Rex client, and the brief templates. |
 | `skills/kitchn-rex/` | The agent skill and kitchn's Rex scripts. |
-| `skills/kitchn/` | The earlier `/kitchn` skill, from before the move to Rex. |
-| `roles/` | The role cards. |
-| `templates/` | The example house template and the template guide. |
+| `roles/` | The role cards and the engineering standards (`roles/standards/`). |
 | `apps/website/` | getkitchn.com (Astro Starlight), deployed from CI on merge to `main`. |
-| `.origin89/` | Temporary engineering bootstrap and its notices. |
 
 ## Development
 
@@ -257,14 +254,12 @@ need rustup, Python 3.11+, just, actionlint and shellcheck; the website also nee
 22.12+ and pnpm.
 
 ```sh
-just skills-sync       # install current engineering guidance into an ignored local cache
 cargo fetch --locked   # checks run offline after this
 just check             # fmt, clippy, tests, install.sh, build, docs, MSRV, workflow lint
 just website-check     # website only; kept out of `just check`
 ```
 
-`just --list` shows every recipe. `skills-sync` needs network access on first
-run; `just skills-offline` reuses the verified cache.
+`just --list` shows every recipe.
 
 ## Security
 
@@ -292,6 +287,6 @@ they come into this repository.
 ## License
 
 Kitchen-authored material is copyright lemarier, licensed under
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The
-development bootstrap keeps its [upstream notices](.origin89/NOTICE.md).
-Downloaded skills keep their own licenses.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Files
+adapted from other projects keep their notices: see [NOTICE.md](NOTICE.md) and
+[roles/standards/NOTICE.md](roles/standards/NOTICE.md).

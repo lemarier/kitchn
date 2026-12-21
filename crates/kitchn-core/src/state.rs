@@ -406,6 +406,9 @@ pub enum Cause {
     AgentExited(i32),
     /// Rex could not say whether the agent's program runs: why.
     ProcessUnknown(String),
+    /// Claude's screen shows it at work (a spinner, a command running, or
+    /// "esc to interrupt") though its status says otherwise.
+    WorkingScreen,
 }
 
 impl fmt::Display for Cause {
@@ -421,6 +424,7 @@ impl fmt::Display for Cause {
             Self::RexStatus(state) => write!(f, "rex status {state}"),
             Self::AgentExited(code) => write!(f, "agent exited with code {code}"),
             Self::ProcessUnknown(why) => write!(f, "agent process unknown: {why}"),
+            Self::WorkingScreen => f.write_str("its screen shows it working"),
         }
     }
 }
@@ -486,6 +490,27 @@ pub fn state_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observa
     observe_why(home, &collect(home, meta)?, rex)
 }
 
+/// The state of a task with no pane yet: starting while its launch may
+/// still open one; failed once the launch gave up (marked, or the record
+/// released).
+fn without_pane(meta: &TaskMeta) -> Observation {
+    let (state, result) = if meta.done.is_some() {
+        (TaskState::Done, Mark::MarkedDone)
+    } else if !meta.is_open() || meta.launch_failed() {
+        (TaskState::Failed, Mark::Missing)
+    } else if meta.awaiting_start() {
+        // Made without a pane on purpose: it waits for the owner.
+        (TaskState::Blocked(crate::START.into()), Mark::Missing)
+    } else {
+        (TaskState::Starting, Mark::Missing)
+    };
+    Observation {
+        state,
+        cause: Cause::NoPane,
+        result,
+    }
+}
+
 /// [`observe`] with what decided the state.
 ///
 /// # Errors
@@ -503,23 +528,8 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
         Role::Gardener => in_place(meta, "plan.md", collected),
         Role::Expediter | Role::Commis | Role::Inspector | Role::Drafter => collected,
     };
-    // No pane yet: starting while its launch may still open one; failed once
-    // the launch gave up (marked, or the record released).
     let Some(block) = &meta.block else {
-        return Ok(if meta.done.is_some() {
-            seen(TaskState::Done, Cause::NoPane, Mark::MarkedDone)
-        } else if !meta.is_open() || meta.launch_failed() {
-            seen(TaskState::Failed, Cause::NoPane, Mark::Missing)
-        } else if meta.awaiting_start() {
-            // Made without a pane on purpose: it waits for the owner.
-            seen(
-                TaskState::Blocked(crate::START.into()),
-                Cause::NoPane,
-                Mark::Missing,
-            )
-        } else {
-            seen(TaskState::Starting, Cause::NoPane, Mark::Missing)
-        });
+        return Ok(without_pane(meta));
     };
 
     if meta.role.is_headless() {
@@ -575,6 +585,12 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
             };
             return Ok(seen(TaskState::Blocked(kind.into()), cause, result));
         }
+    }
+    // Claude's status can lag its screen: read it when it may.
+    if !finished
+        && let Some((state, cause)) = claude_screen_state(meta, rex, block, state, kind.as_deref())?
+    {
+        return Ok(seen(state, cause, result));
     }
     // Its agent reports nothing: it may have ended, its pane kept open.
     // Unfinished, that is a failure, whatever the exit code. When Rex
@@ -645,6 +661,61 @@ fn observe_headless(
         TaskState::Failed
     };
     Ok(seen(state, Cause::Runner { open }))
+}
+
+/// How much of Claude's screen [`claude_working`] reads: the prompt box,
+/// the status lines under it and the spinner and tool lines above it.
+const CLAUDE_BOTTOM_LINES: usize = 20;
+
+/// The state Claude's screen shows when its status cannot be trusted: its
+/// whole bottom block is read, not only its last lines, which hold
+/// Claude's own status line.
+/// Read only for a Claude worker whose status may lag (an error kept after
+/// it went on, no status, a blocked report with no kind).
+fn claude_screen_state(
+    meta: &TaskMeta,
+    rex: &impl Rex,
+    block: &BlockId,
+    status: &str,
+    kind: Option<&str>,
+) -> Result<Option<(TaskState, Cause)>> {
+    let unsettled = matches!(status, "error" | "none") || (status == "blocked" && kind.is_none());
+    if meta.agent != Agent::Claude || !unsettled {
+        return Ok(None);
+    }
+    let screen = rex
+        .screen_tail(block, CLAUDE_BOTTOM_LINES)?
+        .unwrap_or_default();
+    Ok(claude_working(&screen).then_some((TaskState::Working, Cause::WorkingScreen)))
+}
+
+/// Whether Claude's `screen` (its bottom block) shows it at work: a
+/// spinner line (`· Cogitating… (47s · ↓ 4.7k tokens)`), a command running
+/// (`⎿ Running 1 shell command…`), or "esc to interrupt" in its status line.
+fn claude_working(screen: &str) -> bool {
+    screen.lines().any(|l| {
+        spinner_line(l)
+            || l.trim_start_matches(['⎿', ' ']).starts_with("Running ")
+            || l.contains("esc to interrupt")
+    })
+}
+
+/// Whether `line` is Claude's spinner: a glyph, a capitalized word ending
+/// in `…`, then its timer in parentheses, as `· Cogitating… (47s`.
+fn spinner_line(line: &str) -> bool {
+    let mut chars = line.trim().chars();
+    let Some(glyph) = chars.next() else {
+        return false;
+    };
+    if glyph.is_alphanumeric() {
+        return false;
+    }
+    let Some((word, after)) = chars.as_str().trim_start().split_once('…') else {
+        return false;
+    };
+    word.chars().next().is_some_and(char::is_uppercase)
+        && word.chars().all(char::is_alphabetic)
+        && after.trim_start().starts_with('(')
 }
 
 /// How much of an agent's screen [`stalled_screen`] reads: Claude's trust
@@ -832,6 +903,54 @@ mod tests {
         fn agent_process(&self, _: &BlockId) -> AgentProcess {
             self.0.clone()
         }
+    }
+
+    /// The screen seen live: Claude at work above its prompt box, its own
+    /// status line last.
+    const WORKING_SCREEN: &str = "⏺ Bash(just check)
+  ⎿  Running…
+
+· Cogitating… (47s · ↓ 4.7k tokens)
+  ⎿  Running 1 shell command…
+
+╭──────────────────────────────────────────╮
+│ >                                        │
+╰──────────────────────────────────────────╯
+  ⏵⏵ auto mode on (shift+tab to cycle)";
+
+    fn claude_says(state: &str, screen: &'static str) -> FakeRex {
+        FakeRex {
+            status: Some(ProgramStatus {
+                records: vec![StatusRecord {
+                    id: None,
+                    state: state.into(),
+                    kind: None,
+                    msg: None,
+                }],
+            }),
+            screen,
+        }
+    }
+
+    #[test]
+    fn claude_working_above_its_status_line_is_working() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        for state in ["error", "blocked", "none"] {
+            let seen = observe_why(&home, &m, &claude_says(state, WORKING_SCREEN)).ok();
+            assert_eq!(
+                seen.map(|o| (o.state, o.cause)),
+                Some((TaskState::Working, Cause::WorkingScreen)),
+                "{state}"
+            );
+        }
+        // Only the spinner, or only the status line's hint, is enough.
+        assert!(claude_working("✻ Thinking… (3s · esc to interrupt)"));
+        assert!(claude_working("│ > │\n  esc to interrupt"));
+        // Words that only look like one are not a spinner.
+        assert!(!spinner_line("Thinking… (a note)"));
+        assert!(!spinner_line("· thinking… (lowercase)"));
+        assert!(!spinner_line("· Cogitating… done"));
     }
 
     #[test]

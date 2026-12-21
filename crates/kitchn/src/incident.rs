@@ -1000,7 +1000,8 @@ fn read_failure(home: &Home, rex: &RexCli, meta: &TaskMeta, seen: &Observation) 
         | kitchn_core::Cause::TrustDialog
         | kitchn_core::Cause::CommandCenter
         | kitchn_core::Cause::RexStatus(_)
-        | kitchn_core::Cause::ProcessUnknown(_) => None,
+        | kitchn_core::Cause::ProcessUnknown(_)
+        | kitchn_core::Cause::WorkingScreen => None,
     };
     // A turn the agent finished in this run (its stop hook), if any.
     let turned = crate::hook::last_turn(home, &meta.id).is_some_and(|t| {

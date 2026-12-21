@@ -630,9 +630,8 @@ enum Command {
     /// that ended (post). Run by the agents, not by hand; always succeeds.
     #[command(hide = true)]
     Hook {
-        /// start, pre, post, stop or prompt.
-        #[arg(value_parser = ["start", "pre", "post", "stop", "prompt"])]
-        phase: String,
+        /// The hook: start, pre, post, stop or prompt.
+        phase: hook::Phase,
     },
     /// Claude Code status line in kitchn's sessions: saves the rate limits
     /// and prints the user's own status line. Run by Claude, not by hand;
@@ -1699,7 +1698,7 @@ fn main() -> ExitCode {
         // An agent's hook and status line always succeed: an error would only
         // get in the agent's way.
         if let Command::Hook { phase } = &cli.command {
-            hook::run_hook(phase);
+            hook::run_hook(*phase);
             return ExitCode::SUCCESS;
         }
         if matches!(cli.command, Command::Statusline) {

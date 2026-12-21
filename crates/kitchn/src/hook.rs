@@ -1,8 +1,8 @@
-//! `kitchn hook pre|post|stop|prompt`: the agent's hooks in kitchn's tabs (Claude
-//! Code and Codex). pre and post log every command the agent launches and
-//! when it ends, in `tasks/<id>/runs.jsonl`, so kitchn knows what a task is
-//! running without guessing from process names: a run with a start and no end
-//! is running. stop saves the end of each turn and its last message in
+//! `kitchn hook <phase>`: the agent's hooks in kitchn's tabs (Claude Code
+//! and Codex). pre and post log every command the agent launches and when it
+//! ends, in `tasks/<id>/runs.jsonl`, so kitchn knows what a task is running
+//! without guessing from process names: a run with a start and no end is
+//! running. stop saves the end of each turn and its last message in
 //! `tasks/<id>/turn.json`, so kitchn knows a worker is idle and what it said
 //! last without reading its screen.
 //!
@@ -29,6 +29,21 @@ use std::io::{Read as _, Write as _};
 
 use kitchn_core::{Home, Role, TaskId};
 use serde::{Deserialize, Serialize};
+
+/// The hook an agent runs `kitchn hook` for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Phase {
+    /// The session starts (Claude Code).
+    Start,
+    /// A tool call starts.
+    Pre,
+    /// A tool call ended.
+    Post,
+    /// A turn ends.
+    Stop,
+    /// A turn starts.
+    Prompt,
+}
 
 /// What Claude Code passes a hook (the parts kitchn reads).
 #[derive(Debug, Default, Deserialize)]
@@ -386,13 +401,13 @@ impl ToolInput {
 
 /// The event for a hook `phase` and its input, or `None` to log nothing.
 /// Any tool call that carries a command counts, whatever the tool is named.
-fn event(phase: &str, input: &HookInput, at: &str) -> Option<RunEvent> {
+fn event(phase: Phase, input: &HookInput, at: &str) -> Option<RunEvent> {
     let command = input.tool_input.command_line();
-    if input.tool_use_id.is_empty() || (phase == "pre" && command.trim().is_empty()) {
+    if input.tool_use_id.is_empty() || (phase == Phase::Pre && command.trim().is_empty()) {
         return None;
     }
     match phase {
-        "pre" => Some(RunEvent::Start {
+        Phase::Pre => Some(RunEvent::Start {
             id: input.tool_use_id.clone(),
             at: at.to_owned(),
             // Secrets out before the cut, which could hide a token's prefix.
@@ -410,11 +425,11 @@ fn event(phase: &str, input: &HookInput, at: &str) -> Option<RunEvent> {
                 .collect(),
             turn_id: input.turn_id.clone(),
         }),
-        "post" => Some(RunEvent::End {
+        Phase::Post => Some(RunEvent::End {
             id: input.tool_use_id.clone(),
             at: at.to_owned(),
         }),
-        _ => None,
+        Phase::Start | Phase::Stop | Phase::Prompt => None,
     }
 }
 
@@ -513,15 +528,14 @@ fn session_of(raw: &str) -> Option<String> {
     serde_json::from_str::<Session>(raw).ok()?.session_id
 }
 
-/// `kitchn hook pre|post|stop|prompt`, from Claude Code or Codex. Always
-/// succeeds.
-pub fn run_hook(phase: &str) {
+/// `kitchn hook <phase>`, from Claude Code or Codex. Always succeeds.
+pub fn run_hook(phase: Phase) {
     let mut raw = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut raw);
     // A sous-chef's hooks say which pane is its own (`crate::board_keep`).
     crate::board_keep::beat_from_agent();
     // A Claude Code Rex resumed: its record is kitchn's again.
-    if matches!(phase, "start" | "prompt" | "stop") {
+    if matches!(phase, Phase::Start | Phase::Prompt | Phase::Stop) {
         crate::resume::report_from_hook(phase, session_of(&raw).as_deref());
     }
     let (Ok(task), Ok(home)) = (std::env::var("KR_TASK"), Home::from_env()) else {
@@ -529,7 +543,7 @@ pub fn run_hook(phase: &str) {
     };
     let Ok(id) = TaskId::new(&task) else { return };
     // A turn starts: what was typed into the pane before is read.
-    if phase == "prompt" {
+    if phase == Phase::Prompt {
         crate::time_use::log_turn(
             &home,
             &id,
@@ -541,7 +555,7 @@ pub fn run_hook(phase: &str) {
         return;
     }
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
-    if phase == "pre" && input.tool_name == DIALOG_TOOL {
+    if phase == Phase::Pre && input.tool_name == DIALOG_TOOL {
         let reason = Asker::of(&home, &id).and_then(|asker| {
             dialog_guard(
                 &input.tool_name,
@@ -563,7 +577,7 @@ pub fn run_hook(phase: &str) {
         }
         return;
     }
-    if phase == "stop" {
+    if phase == Phase::Stop {
         let message = input
             .last_assistant_message
             .clone()
@@ -924,12 +938,12 @@ mod tests {
     #[test]
     fn a_started_command_is_open_until_it_ends() {
         let start = event(
-            "pre",
+            Phase::Pre,
             &input("Bash", "t1", "cargo test --workspace", false),
             "10:00",
         );
-        let other = event("pre", &input("Bash", "t2", "ls", false), "10:01");
-        let end = event("post", &input("Bash", "t2", "", false), "10:01");
+        let other = event(Phase::Pre, &input("Bash", "t2", "ls", false), "10:01");
+        let end = event(Phase::Post, &input("Bash", "t2", "", false), "10:01");
         let all: Vec<RunEvent> = [start, other, end].into_iter().flatten().collect();
         let open = open_runs(&log(&all));
         assert_eq!(
@@ -941,10 +955,14 @@ mod tests {
     #[test]
     fn every_start_is_listed_ended_or_not() {
         let all: Vec<RunEvent> = [
-            event("pre", &input("Bash", "t1", "ls", false), "10:00"),
-            event("post", &input("Bash", "t1", "", false), "10:01"),
-            event("pre", &input("Bash", "b1", "serve", true), "10:02"),
-            event("pre", &input("Bash", "t2", "sed -n 1p f", false), "10:03"),
+            event(Phase::Pre, &input("Bash", "t1", "ls", false), "10:00"),
+            event(Phase::Post, &input("Bash", "t1", "", false), "10:01"),
+            event(Phase::Pre, &input("Bash", "b1", "serve", true), "10:02"),
+            event(
+                Phase::Pre,
+                &input("Bash", "t2", "sed -n 1p f", false),
+                "10:03",
+            ),
         ]
         .into_iter()
         .flatten()
@@ -969,11 +987,11 @@ mod tests {
     fn background_commands_stay_listed_after_their_launch() {
         let all: Vec<RunEvent> = [
             event(
-                "pre",
+                Phase::Pre,
                 &input("Bash", "b1", "fstp-e2e-cell --port 8740", true),
                 "10:00",
             ),
-            event("post", &input("Bash", "b1", "", true), "10:00"),
+            event(Phase::Post, &input("Bash", "b1", "", true), "10:00"),
         ]
         .into_iter()
         .flatten()
@@ -986,7 +1004,7 @@ mod tests {
     fn codex_commands_come_as_words() {
         let raw = r#"{"tool_name":"shell","tool_use_id":"c1","tool_input":{"command":["bash","-lc","cargo test"]}}"#;
         let parsed: HookInput = serde_json::from_str(raw).unwrap_or_default();
-        let ev = event("pre", &parsed, "t");
+        let ev = event(Phase::Pre, &parsed, "t");
         assert!(
             matches!(ev, Some(RunEvent::Start { command, argv, .. }) if command == "bash -lc cargo test" && argv == ["bash", "-lc", "cargo test"])
         );
@@ -996,7 +1014,7 @@ mod tests {
     fn commands_and_last_messages_are_logged_without_secrets() {
         let raw = r#"{"tool_name":"shell","tool_use_id":"c1","tool_input":{"command":["curl","-H","Authorization: Bearer abc.def","https://u:p@api.acme.test/x?sig=1"]}}"#;
         let parsed: HookInput = serde_json::from_str(raw).unwrap_or_default();
-        let ev = event("pre", &parsed, "t");
+        let ev = event(Phase::Pre, &parsed, "t");
         assert!(
             matches!(&ev, Some(RunEvent::Start { command, argv, .. })
                 // A header's value runs to the end of its line.
@@ -1011,7 +1029,7 @@ mod tests {
             "{} ghp_0123456789abcdefABCDEF0123456789abcd",
             "x".repeat(1990)
         );
-        let ev = event("pre", &input("Bash", "t1", &long, false), "t");
+        let ev = event(Phase::Pre, &input("Bash", "t1", &long, false), "t");
         assert!(
             matches!(&ev, Some(RunEvent::Start { command, .. }) if !command.contains("ghp_")),
             "{ev:?}"
@@ -1027,10 +1045,16 @@ mod tests {
     #[test]
     fn other_tools_and_odd_input_log_nothing() {
         // A tool call without a command (Read, Edit…) logs nothing.
-        assert_eq!(event("pre", &input("Read", "t1", "", false), "t"), None);
-        assert_eq!(event("pre", &input("Bash", "", "ls", false), "t"), None);
         assert_eq!(
-            event("sideways", &input("Bash", "t1", "ls", false), "t"),
+            event(Phase::Pre, &input("Read", "t1", "", false), "t"),
+            None
+        );
+        assert_eq!(
+            event(Phase::Pre, &input("Bash", "", "ls", false), "t"),
+            None
+        );
+        assert_eq!(
+            event(Phase::Stop, &input("Bash", "t1", "ls", false), "t"),
             None
         );
         assert!(open_runs("garbage\n").is_empty());

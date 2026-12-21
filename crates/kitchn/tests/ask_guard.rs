@@ -301,3 +301,15 @@ fn the_owners_and_sous_chefs_dialogs_and_other_tools_run() {
         .unwrap_or_else(|e| unreachable!("{e}"));
     assert_eq!(hook("pre", home.path(), Some(&id), &dialog_call()), "");
 }
+
+#[test]
+fn an_unknown_hook_phase_is_refused() {
+    let home = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let out = Command::new(env!("CARGO_BIN_EXE_kitchn"))
+        .args(["hook", "sideways"])
+        .env("KR_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_ne!(out.status.code(), Some(0));
+}

@@ -658,7 +658,7 @@ fn ancestor_named(program: &str) -> Option<u32> {
 /// kitchn's record for its session again, after Rex's own hook reported the
 /// bare one. The start hook waits a little, since Rex's hook runs beside it.
 /// Never fails: a hook must not.
-pub fn report_from_hook(phase: &str, session: Option<&str>) {
+pub fn report_from_hook(phase: crate::hook::Phase, session: Option<&str>) {
     if Token::from_env().is_none() {
         return;
     }
@@ -679,7 +679,7 @@ pub fn report_from_hook(phase: &str, session: Option<&str>) {
     let Some(pid) = ancestor_named(&program) else {
         return;
     };
-    let wait = (phase == "start").then_some(Duration::from_secs(2));
+    let wait = (phase == crate::hook::Phase::Start).then_some(Duration::from_secs(2));
     // The reporter reads its pipe to the end: closed at once here.
     let _ = start_reporter(&plan, pid, wait);
 }

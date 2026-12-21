@@ -135,8 +135,6 @@ const PROCESS_PHRASES: &[&str] = &[
     "review findings",
     "inspection finding",
     "inspection findings",
-    "as requested",
-    "as ordered",
     "addressed feedback",
     "addressed the feedback",
     "per review",
@@ -149,13 +147,54 @@ const ROUND_ORDINALS: &[&str] = &[
     "first", "second", "third", "fourth", "fifth", "another", "final",
 ];
 
-/// The process phrase in `line`, if any.
-fn process_talk(line: &str) -> Option<String> {
-    let lower = line.to_lowercase();
-    let words: Vec<&str> = lower
+/// Who asks for changes in a review of the branch.
+const ASKERS: &[&str] = &[
+    "review",
+    "reviewer",
+    "inspection",
+    "inspector",
+    "pass",
+    "sous-chef",
+];
+
+/// How they ask. Alone these say nothing: a task can be "marked as ordered".
+const ASKED: &[&str] = &["asked", "requested", "ordered"];
+
+/// "as the review asked" or "as ordered by the sous-chef" in `words`, when
+/// it starts before `end`.
+fn as_asked(words: &[&str], end: usize) -> Option<String> {
+    const BETWEEN: &[&str] = &["the", "a", "by", "in", "during"];
+    let starts = words.iter().enumerate().take(end);
+    starts.filter(|(_, w)| **w == "as").find_map(|(i, _)| {
+        let mut after = words
+            .iter()
+            .skip(i.saturating_add(1))
+            .filter(|w| !BETWEEN.contains(w));
+        let (one, two) = (after.next()?, after.next()?);
+        let asked = (ASKERS.contains(one) && ASKED.contains(two))
+            || (ASKED.contains(one) && ASKERS.contains(two));
+        asked.then(|| format!("as {one} {two}"))
+    })
+}
+
+/// The words of a message line, lowercased.
+fn words_of(lower: &str) -> Vec<&str> {
+    lower
         .split(|c: char| !(c.is_alphanumeric() || c == '-'))
         .filter(|w| !w.is_empty())
-        .collect();
+        .collect()
+}
+
+/// The process phrase in `line`, if any; one that names who asked may end
+/// on the `next` line.
+fn process_talk(line: &str, next: &str) -> Option<String> {
+    let lower = line.to_lowercase();
+    let words = words_of(&lower);
+    let below = next.to_lowercase();
+    let both = [words.as_slice(), &words_of(&below)].concat();
+    if let Some(p) = as_asked(&both, words.len()) {
+        return Some(p);
+    }
     let spaced = format!(" {} ", words.join(" "));
     if let Some(p) = PROCESS_PHRASES
         .iter()
@@ -291,7 +330,7 @@ pub fn check(commits: &[Commit], deny: &[String]) -> Vec<Problem> {
                 out.push(problem(Rule::Secret(kind), Place::Message(n), line));
             }
             if n > 1
-                && let Some(word) = process_talk(line)
+                && let Some(word) = process_talk(line, c.message.lines().nth(n).unwrap_or_default())
             {
                 out.push(problem(Rule::Process(word), Place::Message(n), line));
             }
@@ -532,7 +571,11 @@ mod tests {
             "Second round of fixes.",
             "Changed in round 2.",
             "As requested by the reviewer.",
-            "Done as ordered.",
+            "Split as ordered by the sous-chef.",
+            "Split as ordered by\nthe sous-chef.",
+            "The guard moves out, as the review asked.",
+            "As the inspection requested, the lock is held.",
+            "Reworded as the pass asked.",
             "Addressed the feedback on naming.",
             "Addressed feedback.",
             "Renamed per review.",
@@ -568,6 +611,10 @@ mod tests {
             "Each reviewer reads the pull request once.",
             "Reviews of a stacked branch name their base.",
             "A review is posted only after the owner's yes.",
+            // Who asked is not a review of the branch, or nobody is named.
+            "Answering a dialog marks the task as ordered.",
+            "It lists the tabs as requested by the caller.",
+            "A lane shows its cooks as ordered.\n\nThe pass reads them later.",
         ] {
             let c = commit(&format!("fix(souschef): keep the pane\n\n{line}\n"), &[]);
             assert!(rules(&c, &[]).is_empty(), "{line}");

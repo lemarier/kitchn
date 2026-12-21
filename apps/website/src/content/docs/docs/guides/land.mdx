@@ -80,7 +80,7 @@ Then each commit is checked, the message and the lines it adds:
 | AI attribution | A message line credits an AI tool or links an agent's session: `Co-authored-by:`, `generated with`, the robot emoji, a Claude or Codex session link. Code that merely contains these words is not checked. |
 | Deny-listed names | The message or an added line contains a name from `denyNames`, case ignored. |
 | Secrets | The message or an added line looks like a private key header, a GitHub or GitLab token, an Anthropic key, a Slack token or an AWS access key. The line is not printed back. |
-| Why-bodies | A body line (not the subject) talks about the review instead of the change: "review round", "review finding", "reviewer", "as requested", "as ordered", "second round" and the like. Say why the code changes. Role names such as the sous-chef do not count. |
+| Why-bodies | A body line (not the subject) talks about the review instead of the change: "review round", "review finding", "as the review asked", "as ordered by the sous-chef", "second round" and the like. "As ordered" alone is fine. Say why the code changes. Role names such as the sous-chef do not count. |
 
 Each problem prints the short hash, the place (`message line 3` or
 `src/login.ts:41`) and the rule it broke.

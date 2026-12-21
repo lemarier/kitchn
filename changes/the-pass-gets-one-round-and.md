@@ -6,3 +6,5 @@
 - The pass reads a branch in full once, however long, and lists every
   finding; after a send back it only checks that list, and kitchn drops new
   findings on commits it had read.
+- A commit body may say "as ordered" or "as requested" of the product; only
+  who asked in a review ("as the review asked") is refused.

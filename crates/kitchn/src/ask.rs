@@ -230,6 +230,15 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Who `--by` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Answerer {
+    /// The sous-chef.
+    SousChef,
+    /// The owner.
+    Owner,
+}
+
 /// Who answers a question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerBy {
@@ -242,19 +251,21 @@ pub enum AnswerBy {
 }
 
 impl AnswerBy {
-    /// From `--by` and `--relayed`.
+    /// From `--by` and `--relayed`: `--relayed` is the owner's words, so it
+    /// implies `--by owner`; with no `--by` the sous-chef answers.
     ///
     /// # Errors
-    /// When `--relayed` comes with anyone but the owner.
-    pub fn from_cli(by: &str, relayed: bool) -> Result<Self> {
+    /// When `--relayed` comes with `--by sous-chef`.
+    pub fn from_cli(by: Option<Answerer>, relayed: bool) -> Result<Self> {
         match (by, relayed) {
-            ("owner", false) => Ok(Self::Owner),
-            ("owner", true) => Ok(Self::OwnerInChat),
-            ("sous-chef", false) => Ok(Self::SousChef),
-            (other, true) => {
-                bail!("--relayed records the owner's words, not {other}'s: use --by owner")
+            (None | Some(Answerer::SousChef), false) => Ok(Self::SousChef),
+            (Some(Answerer::Owner), false) => Ok(Self::Owner),
+            (None | Some(Answerer::Owner), true) => Ok(Self::OwnerInChat),
+            (Some(Answerer::SousChef), true) => {
+                bail!(
+                    "--relayed records the owner's words, not the sous-chef's: drop --by sous-chef"
+                )
             }
-            (other, false) => bail!("--by is sous-chef or owner, not {other}"),
         }
     }
 
@@ -334,6 +345,10 @@ fn answer_in(
         bail!("the answer is empty");
     }
     let task = TaskId::new(id)?;
+    let only = match only {
+        None if by == AnswerBy::OwnerInChat => sole_open(home, &task)?,
+        only => only,
+    };
     if let Some(n) = only {
         kitchn_core::not_answered(home, &task, n)?;
     }
@@ -426,6 +441,34 @@ fn answer_in(
         answer_said(&crate::human::Look::stdout(), &whom, &qs, &text, told)
     );
     Ok(())
+}
+
+/// The question a relayed answer with no `--q` settles: the task's one open
+/// question. `None` when none is open (the answer is then refused as
+/// answering nothing).
+///
+/// # Errors
+/// When several are open: the owner's words may settle only one of them,
+/// so the sous-chef names it.
+fn sole_open(home: &Home, task: &TaskId) -> Result<Option<u32>> {
+    let open: Vec<kitchn_core::Question> = kitchn_core::questions(home, task)
+        .into_iter()
+        .filter(kitchn_core::Question::is_open)
+        .collect();
+    match open.as_slice() {
+        [] => Ok(None),
+        [q] => Ok(Some(q.n)),
+        several => bail!(
+            "{task} has {} open questions; name the one {} settled with --q: {}",
+            several.len(),
+            owner(home),
+            several
+                .iter()
+                .map(|q| format!("Q{} {}", q.n, q.text))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+    }
 }
 
 /// Tells the sous-chef the owner's answer to a worker (relayed answers
@@ -645,6 +688,86 @@ mod tests {
     }
 
     #[test]
+    fn relayed_implies_the_owner_and_refuses_the_sous_chef() {
+        let by = |b, r| AnswerBy::from_cli(b, r).map_err(|e| e.to_string());
+        assert_eq!(by(None, false), Ok(AnswerBy::SousChef));
+        assert_eq!(by(Some(Answerer::SousChef), false), Ok(AnswerBy::SousChef));
+        assert_eq!(by(Some(Answerer::Owner), false), Ok(AnswerBy::Owner));
+        assert_eq!(by(None, true), Ok(AnswerBy::OwnerInChat));
+        assert_eq!(by(Some(Answerer::Owner), true), Ok(AnswerBy::OwnerInChat));
+        assert_eq!(
+            by(Some(Answerer::SousChef), true),
+            Err(
+                "--relayed records the owner's words, not the sous-chef's: drop --by sous-chef"
+                    .to_owned()
+            )
+        );
+        assert_eq!(AnswerBy::OwnerInChat.recorded(), "owner");
+    }
+
+    #[test]
+    fn a_relayed_answer_without_a_number_is_refused_while_several_are_open() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = sous_with_questions(tmp.path());
+        let by = AnswerBy::OwnerInChat;
+        let relay = || answer_in(&home, &rex, "eu-sous", None, "not now", by, Some("eu-sous"));
+        let refused = relay().map_err(|e| e.to_string());
+        assert_eq!(
+            refused,
+            Err(format!(
+                "eu-sous has 2 open questions; name the one {} settled with --q: \
+                 Q1 Make it part of kitchn? · Q2 Which base?",
+                owner(&home)
+            ))
+        );
+        let open = || -> Vec<u32> {
+            kitchn_core::questions(&home, &id)
+                .iter()
+                .filter(|q| q.is_open())
+                .map(|q| q.n)
+                .collect()
+        };
+        assert_eq!(open(), [1, 2], "nothing recorded");
+        // A numbered relay settles one; then the other is the one left.
+        assert!(answer_in(&home, &rex, "eu-sous", Some(1), "yes", by, Some("eu-sous")).is_ok());
+        assert!(relay().is_ok());
+        assert!(open().is_empty());
+        let answers: Vec<Option<String>> = kitchn_core::questions(&home, &id)
+            .into_iter()
+            .map(|q| q.answer)
+            .collect();
+        assert_eq!(
+            answers,
+            [Some("yes".to_owned()), Some("not now".to_owned())]
+        );
+        assert!(typed(tmp.path()).is_empty(), "a relay is typed nowhere");
+    }
+
+    #[test]
+    fn a_relayed_answer_to_a_worker_takes_its_one_open_question() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut meta = marked_cook(&home);
+        kitchn_core::ask(&home, &mut meta, kitchn_core::Asking::text("Rebase?"), "t1")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let by = AnswerBy::OwnerInChat;
+        assert!(answer_in(&home, &rex, "r-c1", None, "yes", by, Some("eu-sous")).is_ok());
+        assert_eq!(
+            typed(tmp.path()),
+            [format!(
+                "send -s block:1 -b block:1 Answer from {} (in the sous-chef's tab) (Q1): yes",
+                owner(&home)
+            )]
+        );
+        let none = answer_in(&home, &rex, "r-c1", None, "no", by, Some("eu-sous"));
+        assert_eq!(
+            none.map_err(|e| e.to_string()),
+            Err("r-c1 has no open question".to_owned())
+        );
+    }
+
+    #[test]
     fn an_unnumbered_answer_to_a_worker_is_typed_once() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
@@ -831,24 +954,6 @@ mod tests {
         assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
         drop(lock);
         assert!(told.join().unwrap_or(false));
-    }
-
-    #[test]
-    fn answerers_read_from_the_command_line() {
-        assert_eq!(
-            AnswerBy::from_cli("owner", true).ok(),
-            Some(AnswerBy::OwnerInChat)
-        );
-        assert_eq!(
-            AnswerBy::from_cli("owner", false).ok(),
-            Some(AnswerBy::Owner)
-        );
-        assert_eq!(
-            AnswerBy::from_cli("sous-chef", false).ok(),
-            Some(AnswerBy::SousChef)
-        );
-        assert!(AnswerBy::from_cli("sous-chef", true).is_err());
-        assert_eq!(AnswerBy::OwnerInChat.recorded(), "owner");
     }
 
     #[test]

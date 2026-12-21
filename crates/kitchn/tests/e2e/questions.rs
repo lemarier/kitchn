@@ -1,7 +1,8 @@
 //! A cook's question reaches the sous-chef, shows on the status, and the
 //! answer is typed into the cook's pane and recorded; the keeps-closing
 //! notice is the owner's alone to answer; an answer is delivered once, to
-//! the question it names, and one with nothing open is refused.
+//! the question it names, and one with nothing open is refused; an answer
+//! the owner gives in the sous-chef's tab leaves the board.
 
 use serde_json::json;
 
@@ -201,4 +202,106 @@ fn an_answer_is_delivered_once_and_only_to_the_question_it_names() {
         none.stderr
     );
     assert_eq!(typed(), before, "an answer to nothing was typed");
+}
+
+#[test]
+fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
+    let k = Kitchen::new();
+    k.start();
+    let sous_block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let sous = k
+        .pane(&sous_block)
+        .unwrap_or_else(|| unreachable!("no sous-chef pane"));
+    for text in ["Ship the footer today?", "Rename the shop?"] {
+        k.kitchn_as(
+            "shop-sous",
+            &["ask", text, "--option", "yes", "--option", "no"],
+        )
+        .ok("the sous-chef's question");
+    }
+    let open = || -> Vec<u32> {
+        k.questions("shop-sous")
+            .iter()
+            .filter(|q| q["answered_at"].is_null())
+            .filter_map(|q| q["n"].as_u64())
+            .filter_map(|n| u32::try_from(n).ok())
+            .collect()
+    };
+    let asked = open();
+    let [first, second] = asked.as_slice() else {
+        unreachable!("two open questions: {asked:?}")
+    };
+    let board = || k.kitchn(&["status"]).ok("kitchn status").stdout;
+    assert!(board().contains("2 questions need you"), "{}", board());
+
+    // With two open, an unnumbered relay names neither: refused, listing both.
+    let refused = k.kitchn_as("shop-sous", &["answer", "--relayed", "shop-sous", "yes"]);
+    assert_eq!(refused.code, Some(2), "relayed: {}", refused.stdout);
+    for want in [
+        "shop-sous has 2 open questions".to_owned(),
+        format!("Q{first} Ship the footer today?"),
+        format!("Q{second} Rename the shop?"),
+    ] {
+        assert!(refused.stderr.contains(&want), "{want}: {}", refused.stderr);
+    }
+    assert_eq!(open(), asked, "a refused relay recorded something");
+
+    // --by sous-chef with --relayed is refused before anything is read.
+    let as_sous = k.kitchn_as(
+        "shop-sous",
+        &[
+            "answer",
+            "--by",
+            "sous-chef",
+            "--relayed",
+            "shop-sous",
+            "yes",
+        ],
+    );
+    assert_eq!(
+        as_sous.code,
+        Some(2),
+        "relayed as the sous-chef: {}",
+        as_sous.stdout
+    );
+    assert!(
+        as_sous
+            .stderr
+            .contains("--relayed records the owner's words"),
+        "{}",
+        as_sous.stderr
+    );
+
+    // Numbered, then the one left without a number: both leave the board.
+    let n = first.to_string();
+    k.kitchn_as(
+        "shop-sous",
+        &["answer", "--relayed", "--q", &n, "shop-sous", "yes"],
+    )
+    .ok("the numbered relay");
+    assert_eq!(open(), [*second]);
+    assert!(board().contains("1 question needs you"), "{}", board());
+    k.kitchn_as(
+        "shop-sous",
+        &["answer", "--relayed", "shop-sous", "keep the name"],
+    )
+    .ok("the unnumbered relay");
+    assert!(open().is_empty());
+    let answered = k.questions("shop-sous");
+    let by: Vec<(&str, &str)> = answered
+        .iter()
+        .map(|q| {
+            (
+                q["answer"].as_str().unwrap_or_default(),
+                q["answered_by"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(by, [("yes", "owner"), ("keep the name", "owner")]);
+    assert!(!board().contains("need"), "{}", board());
+    assert!(
+        !sous.input().contains("Answer from"),
+        "a relayed answer was typed back: {:?}",
+        sous.input()
+    );
 }

@@ -329,15 +329,17 @@ enum Command {
     /// Answer a worker's open question: recorded, then typed into its tab.
     /// A question is answered once: an answered one is refused, nothing typed.
     Answer {
-        /// Who answers: sous-chef or owner (owner also tells the sous-chef).
-        #[arg(long, default_value = "sous-chef", value_parser = ["sous-chef", "owner"])]
-        by: String,
-        /// Answer only this question number (default: all open ones).
+        /// Who answers: sous-chef (default) or owner (owner also tells the
+        /// sous-chef); owner with --relayed.
+        #[arg(long, value_enum)]
+        by: Option<ask::Answerer>,
+        /// Answer only this question number (default: all open ones; with
+        /// --relayed, the one open question, refused when several are open).
         #[arg(long = "q")]
         question: Option<u32>,
         /// The owner said it in the sous-chef's tab and the sous-chef records
         /// it: kept as the owner's answer, and not sent back to the sous-chef.
-        #[arg(long, requires = "by")]
+        #[arg(long)]
         relayed: bool,
         /// The task that asked.
         id: String,
@@ -821,7 +823,7 @@ fn run(cli: Cli) -> Result<()> {
             relayed,
             id,
             text,
-        } => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(&by, relayed)?),
+        } => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(by, relayed)?),
         Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Hold { off, task } => ops::hold(off, &task),
         Command::Tidy { confirm } => tidy::run(confirm),
@@ -1103,6 +1105,42 @@ mod tests {
         assert!(Cli::try_parse_from(["kitchn", "status", "--record"]).is_err());
         assert!(Cli::try_parse_from(["kitchn", "status", "--json", "--record"]).is_ok());
         assert!(Cli::try_parse_from(["kitchn", "status"]).is_ok());
+    }
+
+    /// Who `kitchn answer` with `args` answers as.
+    fn answer_by(args: &[&str]) -> std::result::Result<ask::AnswerBy, String> {
+        let cli = Cli::try_parse_from(["kitchn", "answer"].iter().chain(args))
+            .map_err(|e| e.to_string())?;
+        let Command::Answer { by, relayed, .. } = cli.command else {
+            return Err("not answer".into());
+        };
+        ask::AnswerBy::from_cli(by, relayed).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn relayed_needs_no_by_and_refuses_the_sous_chef() {
+        use ask::AnswerBy;
+        assert_eq!(
+            answer_by(&["--relayed", "eu-sous", "yes"]),
+            Ok(AnswerBy::OwnerInChat)
+        );
+        assert_eq!(
+            answer_by(&["--by", "owner", "--relayed", "--q", "3", "eu-sous", "yes"]),
+            Ok(AnswerBy::OwnerInChat)
+        );
+        assert_eq!(answer_by(&["r-c1", "yes"]), Ok(AnswerBy::SousChef));
+        assert_eq!(
+            answer_by(&["--by", "owner", "r-c1", "yes"]),
+            Ok(AnswerBy::Owner)
+        );
+        let refused = answer_by(&["--by", "sous-chef", "--relayed", "eu-sous", "yes"]);
+        assert!(
+            refused.as_ref().is_err_and(
+                |e| e.starts_with("--relayed records the owner's words") && !e.contains('\n')
+            ),
+            "{refused:?}"
+        );
+        assert!(answer_by(&["--by", "chef", "r-c1", "yes"]).is_err());
     }
 
     fn done(args: &[&str]) -> std::result::Result<String, String> {

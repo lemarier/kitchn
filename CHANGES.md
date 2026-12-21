@@ -14,25 +14,26 @@ them.
   durable facts from its journal and handoff with `kitchn remember`.
 - Project memory: workers propose facts with `kitchn remember`, the sous-chef
   accepts or rejects them, and every brief carries the accepted ones.
-- Project context: `kitchn context` has a read-only commis draft an overview
-  of the project from origin's default branch; once the sous-chef accepts it
+- Project context: `kitchn context` has a read-only commis draft a project
+  overview from origin's default branch; once the sous-chef accepts it
   with `kitchn context accept`, every brief carries it ahead of the memory.
-  The heartbeat tells the sous-chef once when it goes stale.
+  The heartbeat says once when it goes stale.
 - `kitchn hold <task>` keeps an inspection's hand-back from a cook until
   `kitchn hold --off <task>`.
 - The board confirms an answer in a box before sending it.
+- `kitchn answer --relayed` implies `--by owner`.
 - The board's Setup view picks each station's model from a list.
 - Two `kitchn fix` calls for one cook at once start one fixing agent; the
   other stops with "kitchn fix <task> is already running (round N)". A round
-  that records no pane within 10 minutes is marked failed with its cause, and
-  the next `kitchn fix` says so instead of taking it over.
+  with no pane after 10 minutes is marked failed, and the next `kitchn fix`
+  says why instead of taking it over.
 - `kitchn boot` is now `kitchn new`.
 - A worker that asks a question in its terminal is sent back once to ask it
   with `kitchn ask` (setting `askGuard`), and kitchn ships as macOS release
   binaries installed with `install.sh`.
 - `kitchn board` lists what needs you, works and settled beside the
   focused item, where you answer or read cooks' work, phones too.
-- `kitchn status`, `next`, `peek`, `memory list`, `dishwash` and the other
+- `kitchn status`, `next`, `peek`, `memory list`, `dishwash` and other
   everyday commands start with a one-line summary, group and align their rows,
   and end with the next step; `--json` and `kitchn cook`'s line for scripts
   are unchanged, and an error is one line (`--verbose` for its causes).

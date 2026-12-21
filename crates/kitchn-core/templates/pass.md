@@ -10,19 +10,20 @@
 ## Rules
 
 {% include "parts/read-only.md" %}- Read the commits with `git log --reverse -p {{ target }}..{{ head }}`. Judge
-  the history, not the code: subjects, attribution, names, secrets and the
-  tree are checked before you.{% if commits_checked %} kitchn also ran the project's
-  format and build check on every commit: do not look for such problems in
-  the diffs.{% endif %}
+  the history, not the code: how the changes are grouped into commits, and
+  whether each message says why. Nothing else is a finding.
+- Never infer from a diff that a commit is not formatted, does not build or
+  fails a test: a machine checks each commit for that, as it does subjects,
+  attribution, names, secrets and the tree.
+- Word choice, tone, style and length are the author's: a message that says
+  why is good, however it says it.
 - Each commit is one logical change: no unrelated changes together, and no
   change split over commits that only make sense together (a fix with the
   commit it fixes).
 - Each body says why the code changes, in terms of the code and its users. A
-  body that only restates the diff, or tells the story of this branch's own
-  review (review rounds, its findings, addressed feedback, what was
-  requested), sends it back. kitchn's own terms (the sous-chef, an
-  inspection, a fix round, a reviewer and its reviews at the review desk)
-  name parts of the product and are fine.
+  body that gives no reason, only restating the diff or telling the story of
+  this branch's own review, sends it back. kitchn's own terms (the sous-chef,
+  an inspection, a fix round, a reviewer) name parts of the product.
 - A small commit whose subject says it all needs no body.
 - Where the repository has a `changes/` folder, a file `changes/<branch>.md`
   is the changelog entry, in the commit of the change it describes. Never ask

@@ -834,7 +834,6 @@ fn pass_brief(cook: &TaskMeta, c: &Checked, earlier: Vec<EarlierVerdict>) -> Res
         target: target.clone(),
         head: head.clone(),
         count: c.commits.len(),
-        commits_checked: c.machine_passed,
         role_card: role_card(Card::Pass),
         log,
         earlier,
@@ -1136,8 +1135,6 @@ struct Checked {
     head: String,
     target: String,
     commits: Vec<Commit>,
-    /// The per-commit check passed on each of them.
-    machine_passed: bool,
 }
 
 /// The per-commit check on `commits` of `cook`'s branch. `Err` inside names
@@ -1151,7 +1148,7 @@ fn machine_check(
     wt: &Path,
     commits: &[Commit],
     checkouts: &commits::Checkouts,
-) -> Result<std::result::Result<commits::Passed, String>> {
+) -> Result<std::result::Result<(), String>> {
     let checks = Checks {
         home: b.home,
         task: &cook.id,
@@ -1161,7 +1158,7 @@ fn machine_check(
     };
     let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
     match checks.commits(checkouts, &shas, b.policy.commit_check.as_deref()) {
-        Ok(passed) => Ok(Ok(passed)),
+        Ok(_) => Ok(Ok(())),
         Err(NotPassed::Failed(why)) => Ok(Err(why)),
         Err(NotPassed::Unknown(why)) => bail!(why),
     }
@@ -1262,12 +1259,10 @@ fn fixed_layer(
             .iter()
             .map(ToString::to_string),
     );
-    let mut machine_passed = false;
-    if refused.is_empty() {
-        match machine_check(b, cook, &wt, &commits, checkouts)? {
-            Ok(passed) => machine_passed = passed.all(),
-            Err(why) => refused.push(why),
-        }
+    if refused.is_empty()
+        && let Err(why) = machine_check(b, cook, &wt, &commits, checkouts)?
+    {
+        refused.push(why);
     }
     if !refused.is_empty() {
         return Ok(Err(Outcome::Refused(refused)));
@@ -1280,7 +1275,6 @@ fn fixed_layer(
         head,
         target,
         commits,
-        machine_passed,
     }))
 }
 

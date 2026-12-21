@@ -255,8 +255,6 @@ pub struct PassBrief {
     pub head: String,
     /// How many commits the range holds.
     pub count: usize,
-    /// kitchn's per-commit check passed on every one of them.
-    pub commits_checked: bool,
     /// The pass role card.
     pub role_card: String,
     /// `git log --reverse -p` of the range (untrusted), cut to a bound.
@@ -1226,6 +1224,8 @@ mod tests {
             "- Read only.",
             "git log --reverse -p aaa..bbb",
             "Judge\n  the history, not the code",
+            "Never infer from a diff that a commit is not formatted, does not build",
+            "Word choice, tone, style and length are the author's",
             "`changes/<branch>.md`\n  is the changelog entry",
             "Never ask\n  for an edit to CHANGES.md",
             "Verdict: pass | send back",
@@ -1239,16 +1239,6 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("1 commit onto"), "{text}");
         assert!(!text.contains("earlier verdicts"), "{text}");
-        let checked = "every commit: do not look for";
-        assert!(!text.contains(checked), "no commit check ran: {text}");
-        let one = PassBrief {
-            commits_checked: true,
-            ..one
-        };
-        let text = Briefs::new()
-            .and_then(|b| b.render("pass.md", &one, &Notes::default()))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(text.contains(checked), "{text}");
     }
 
     #[test]
@@ -1600,7 +1590,6 @@ mod tests {
             target: "aaa".into(),
             head: "bbb".into(),
             count: 2,
-            commits_checked: false,
             role_card: crate::role_card(crate::Card::Pass),
             log: "commit bbb\n\n    feat: x {{ not a tag }}".into(),
             earlier: Vec::new(),

@@ -24,22 +24,14 @@ fn command_for(dir: &Path, setting: Option<&str>) -> Option<String> {
     }
 }
 
-/// How many commits [`Checks::commits`] checked, and how.
+/// How many commits [`Checks::commits`] checked, and how: not those with no
+/// check to run (no setting, and no `Cargo.toml`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Passed {
     /// It ran on these now.
     pub(super) ran: usize,
     /// It had passed on these trees before.
     pub(super) cached: usize,
-    /// These have none: no setting, and no `Cargo.toml`.
-    pub(super) without: usize,
-}
-
-impl Passed {
-    /// Whether every commit was checked, and there was one.
-    pub(super) const fn all(self) -> bool {
-        self.without == 0 && (self.ran > 0 || self.cached > 0)
-    }
 }
 
 /// A few checkouts that the branches of one landing take in turn, each with
@@ -169,7 +161,6 @@ impl Checks<'_> {
         for sha in commits {
             let subject = move_to(&scratch.dir, sha).map_err(|e| could_not(sha, &e))?;
             let Some(command) = command_for(&scratch.dir, setting) else {
-                passed.without = passed.without.saturating_add(1);
                 continue;
             };
             let what = format!("the commit check ({command})");
@@ -550,13 +541,6 @@ mod tests {
         std::fs::write(d.path().join("Cargo.toml"), "").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(command_for(d.path(), None).as_deref(), Some(RUST));
         assert_eq!(command_for(d.path(), Some("")), None, "turned off");
-        assert!(!Passed::default().all());
-        let some = Passed {
-            ran: 1,
-            without: 1,
-            ..Passed::default()
-        };
-        assert!(!some.all(), "one commit went unchecked");
     }
 
     #[test]

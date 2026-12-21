@@ -56,6 +56,12 @@ website-dev:
 website-check:
     pnpm --filter website run check
 
+# Records `kitchn board --demo` as the website's asciinema casts
+# (apps/website/recordings); a rerun writes the same files.
+recordings *scenes:
+    cargo build -p kitchn --locked --offline
+    python3 apps/website/recordings/record.py target/debug/kitchn apps/website/recordings {{scenes}}
+
 # Publishes getkitchn.com. Needs Cloudflare access; never part of checks.
 website-deploy:
     pnpm --filter website run deploy

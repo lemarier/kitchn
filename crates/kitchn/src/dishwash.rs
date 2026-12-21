@@ -1,7 +1,8 @@
 //! `kitchn dishwash`: release finished tasks and move their worktrees to
 //! the trash, only with proof that nothing in them would be lost. Nothing in
-//! kitchn deletes a checkout or a `refs/kitchn/kept/` pin: emptying the
-//! trash is left to the owner.
+//! kitchn deletes a `refs/kitchn/kept/` pin. Only `--empty` (`git worktree
+//! remove`) and `--trim` (`cargo clean`, `node_modules/`) delete from the
+//! trash (`dishwash/empty.rs`), each only on the owner's command.
 //!
 //! A task is kept while its worker is not done or failed (a task whose pane
 //! has not opened yet is starting), while it is protected (`kitchn protect
@@ -61,6 +62,9 @@ use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskMeta, TaskState, observe,
 use crate::launch::{kitchn_exe, spawn_detached};
 use crate::repo::{self, Repo};
 use crate::util::{now_utc, say};
+
+mod empty;
+pub use empty::{empty, trash_line, trim};
 
 /// Why a task stays.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -971,6 +975,10 @@ struct TrashEntry {
     /// finished by the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restoring_at: Option<String>,
+    /// When `--empty` removed the checkout; set only in `trash/emptied/`,
+    /// from which `--restore` checks the commit out again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emptied_at: Option<String>,
     /// When.
     trashed_at: String,
 }
@@ -1161,6 +1169,7 @@ fn new_entry(
                 stash: ref_value(&meta.root, "refs/stash").unwrap_or(None),
                 with,
                 restoring_at: None,
+                emptied_at: None,
                 trashed_at: now.to_owned(),
             };
             return Ok((name, entry));
@@ -1900,7 +1909,13 @@ fn reopen_restored(mut m: TaskMeta, stamp: &str) -> TaskMeta {
 
 fn restore_in(home: &Home, id: &TaskId) -> Result<(PathBuf, Vec<TaskId>)> {
     let _lock = home.lock()?;
-    let (name, mut entry, in_trash) = latest_entry(home, id)?;
+    let (name, mut entry, in_trash) = match latest_entry(home, id) {
+        Ok(found) => found,
+        Err(e) => match empty::latest_emptied(home, id) {
+            Some((name, entry)) => return empty::recreate(home, &name, &entry),
+            None => return Err(e),
+        },
+    };
     let primary = TaskId::new(&entry.task)?;
     let main = home.load(&primary)?;
     let names_it = main.extra_str("trash_path").as_deref() == entry.path.to_str();
@@ -1954,7 +1969,23 @@ fn restore_in(home: &Home, id: &TaskId) -> Result<(PathBuf, Vec<TaskId>)> {
         repo::run("git", &["worktree", "move", from, to], Some(&entry.repo))
             .with_context(|| format!("moving {primary}'s worktree back"))?;
     }
-    // The peers first, the task last: its record is what a retry goes by.
+    let opened = reopen_all(home, &entry, main, names_it, &stamp)?;
+    std::fs::remove_file(manifest_path(home, &name))
+        .with_context(|| format!("removing the manifest of {name}"))?;
+    Ok((entry.worktree, opened))
+}
+
+/// Opens again every task released with `entry` whose record still says
+/// so, then its own task (`main`): the peers first, the task last, since its
+/// record is what a retry goes by.
+fn reopen_all(
+    home: &Home,
+    entry: &TrashEntry,
+    main: TaskMeta,
+    names_it: bool,
+    stamp: &str,
+) -> Result<Vec<TaskId>> {
+    let primary = main.id.clone();
     let mut opened = Vec::new();
     for peer in &entry.with {
         let oid = TaskId::new(&peer.task)?;
@@ -1963,7 +1994,7 @@ fn restore_in(home: &Home, id: &TaskId) -> Result<(PathBuf, Vec<TaskId>)> {
             && m.worktree.as_deref() == Some(peer.worktree.as_path())
             && same_path(&peer.worktree, &entry.worktree)
         {
-            home.save(&reopen_restored(m, &stamp))?;
+            home.save(&reopen_restored(m, stamp))?;
             opened.push(oid);
         } else if m.released_at.is_some() {
             eprintln!(
@@ -1973,12 +2004,10 @@ fn restore_in(home: &Home, id: &TaskId) -> Result<(PathBuf, Vec<TaskId>)> {
         }
     }
     if main.released_at.is_some() || names_it {
-        home.save(&reopen_restored(main, &stamp))?;
+        home.save(&reopen_restored(main, stamp))?;
     }
-    opened.push(primary.clone());
-    std::fs::remove_file(manifest_path(home, &name))
-        .with_context(|| format!("removing the manifest of {name}"))?;
-    Ok((entry.worktree, opened))
+    opened.push(primary);
+    Ok(opened)
 }
 
 #[cfg(test)]
@@ -4032,6 +4061,7 @@ mod tests {
             stash: None,
             with: Vec::new(),
             restoring_at: None,
+            emptied_at: None,
             trashed_at: at.into(),
         };
         let t = "2026-12-18T10:00:00Z";

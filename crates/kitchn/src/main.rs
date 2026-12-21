@@ -238,15 +238,36 @@ enum Command {
     /// with proof nothing in them would be lost (the work is pushed, or on
     /// another branch without origin). HEAD is pinned at
     /// refs/kitchn/kept/<task>-<time> first. `--restore <task>` brings a
-    /// trashed worktree back. Nothing here deletes a checkout or a pin.
+    /// trashed worktree back. `--empty` deletes trash entries and `--trim`
+    /// their build output, each only past every check; no pin is deleted.
     Dishwash {
         /// Do it; without this, only show what would be kept or released.
-        #[arg(long)]
-        confirm: bool,
+        /// With `--empty` or `--trim`, `--confirm=<token>` gives the token
+        /// their preview printed, and acts only if nothing changed since.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        confirm: Option<String>,
         /// Move this task's latest trashed worktree back and open the task
         /// again (protected), so `kitchn reopen` works.
-        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "confirm"])]
+        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "confirm", "empty", "trim"])]
         restore: Option<String>,
+        /// Empty the trash with `git worktree remove` (no `--force`): the
+        /// entries (the ids are entry names, default: all) whose task is
+        /// released and unprotected and whose pin names their commit, even
+        /// when the commits are only in that pin ("pin only"), and whose
+        /// ignored files are only build output (`target/`, `node_modules/`)
+        /// or kitchn's archived report and plan: any other ignored file (a
+        /// `.env`, a local database) keeps the entry. Git refuses changes,
+        /// untracked files and locks. Pins and branches stay. A preview
+        /// without `--confirm=<token>`.
+        #[arg(long, conflicts_with = "trim")]
+        empty: bool,
+        /// Run `cargo clean` next to each tracked `Cargo.toml` with a
+        /// `target/`, and remove `node_modules/` next to a tracked lockfile,
+        /// in trash entries and released, unprotected tasks' leftover
+        /// worktrees, keeping the checkouts (the ids are entry names or task
+        /// ids, default: all). A preview without `--confirm=<token>`.
+        #[arg(long)]
+        trim: bool,
         /// The tasks (default: every open one).
         ids: Vec<String>,
     },
@@ -888,12 +909,34 @@ fn run(cli: Cli) -> Result<()> {
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
-        Command::Dishwash {
-            restore: Some(task),
-            ..
-        } => dishwash::restore(&task),
-        Command::Dishwash { confirm, ids, .. } => dishwash::run(confirm, &ids),
+        cmd @ Command::Dishwash { .. } => run_dishwash(cmd),
         cmd @ Command::Headless { .. } => run_headless(cmd),
+    }
+}
+
+/// `kitchn dishwash`: release, `--restore`, `--empty` or `--trim`.
+fn run_dishwash(cmd: Command) -> Result<()> {
+    let Command::Dishwash {
+        confirm,
+        restore,
+        empty,
+        trim,
+        ids,
+    } = cmd
+    else {
+        anyhow::bail!("not a dishwash command");
+    };
+    match (restore, empty, trim) {
+        (Some(task), _, _) => dishwash::restore(&task),
+        (None, true, _) => dishwash::empty(confirm.as_deref(), &ids),
+        (None, false, true) => dishwash::trim(confirm.as_deref(), &ids),
+        (None, false, false) => match confirm.as_deref() {
+            None => dishwash::run(false, &ids),
+            Some("") => dishwash::run(true, &ids),
+            Some(token) => {
+                anyhow::bail!("--confirm takes a token only with --empty or --trim, not {token:?}")
+            }
+        },
     }
 }
 
@@ -1247,5 +1290,31 @@ mod tests {
         );
         // The task itself is still required by clap.
         assert!(done(&[]).is_err_and(|e| e.contains("<TASK>")));
+    }
+
+    /// `--confirm` alone, `--confirm=<token>`, and a task after a bare
+    /// `--confirm` that stays a task.
+    #[test]
+    fn dishwash_confirm_takes_a_token_only_after_an_equals_sign() {
+        let parsed =
+            |args: &[&str]| match Cli::try_parse_from(["kitchn", "dishwash"].iter().chain(args)) {
+                Ok(Cli {
+                    command: Command::Dishwash { confirm, ids, .. },
+                    ..
+                }) => Ok((confirm, ids)),
+                Ok(_) => Err("not dishwash".to_owned()),
+                Err(e) => Err(e.to_string()),
+            };
+        assert_eq!(parsed(&[]), Ok((None, vec![])));
+        assert_eq!(
+            parsed(&["--confirm", "shop-i3"]),
+            Ok((Some(String::new()), vec!["shop-i3".to_owned()]))
+        );
+        assert_eq!(
+            parsed(&["--empty", "--confirm=0a1b2c", "e1"]),
+            Ok((Some("0a1b2c".to_owned()), vec!["e1".to_owned()]))
+        );
+        assert!(parsed(&["--empty", "--trim"]).is_err());
+        assert!(parsed(&["--restore", "shop-i3", "--empty"]).is_err());
     }
 }

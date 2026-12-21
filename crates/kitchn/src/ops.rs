@@ -512,15 +512,21 @@ pub fn protect(off: bool, ids: &[String]) -> Result<()> {
     protect_in(&Home::from_env()?, off, ids)
 }
 
-fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
+pub(crate) fn protect_in(home: &Home, off: bool, ids: &[String]) -> Result<()> {
     // Under the house lock: a dishwash pass sees the protection or finishes
     // before it, never half of each.
     let lock = home.lock()?;
     for raw in ids {
         let id = TaskId::new(raw)?;
         let m = home.load(&id)?;
+        // A released task's worktree may be in the trash: protecting it
+        // keeps it from --empty and --trim.
+        let in_trash = m
+            .extra_str("trash_path")
+            .is_some_and(|p| Path::new(&p).is_dir());
         if !off
             && let Some(at) = &m.released_at
+            && !in_trash
             && !m.worktree.as_ref().is_some_and(|w| w.exists())
         {
             bail!("{id} was released at {at} and its worktree is gone; nothing to protect");

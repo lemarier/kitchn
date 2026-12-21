@@ -1,5 +1,6 @@
 //! A written task from `kitchn cook` to the trash and back: the cook's
-//! commit and report, an inspection, a fix round, done, tidy and dishwash.
+//! commit and report, an inspection, a fix round, done, tidy and dishwash,
+//! then the trash trimmed and emptied.
 
 use std::fs;
 use std::path::PathBuf;
@@ -72,6 +73,7 @@ fn a_written_task_goes_from_cook_to_trash_and_back() {
     runs_in_the_ledger(&k, &cook, &inspection);
     done_and_tidy(&k, &cook, &block);
     dishwash_and_restore(&k, &cook);
+    trim_then_empty(&k, &cook);
 }
 
 /// Cook: a worktree on a new branch and the agent in its own tab; the fake
@@ -413,4 +415,153 @@ fn a_headless_agent_that_cannot_start_still_ends_its_run() {
         ),
         "the failure is in the ledger under its run"
     );
+}
+
+/// The restored worktree goes back to the trash; `--trim` previews, then
+/// deletes its build output only; then [`empty_and_recover`].
+fn trim_then_empty(k: &Kitchen, cook: &Cook) {
+    let (id, wt) = (&cook.id, &cook.wt);
+    let head = k.git(wt, &["rev-parse", "HEAD"]);
+    // Build output the way cargo leaves it, under an ignored target/.
+    k.git(wt, &["config", "core.excludesFile", "/dev/null"]);
+    fs::create_dir_all(wt.join("target/debug")).unwrap_or_else(|e| unreachable!("{e}"));
+    fs::write(wt.join("target/debug/shop"), "built\n").unwrap_or_else(|e| unreachable!("{e}"));
+    let exclude = PathBuf::from(k.git(
+        wt,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ],
+    ));
+    let mut ignore = fs::read_to_string(&exclude).unwrap_or_default();
+    ignore.push_str("/target/\n");
+    fs::write(&exclude, ignore).unwrap_or_else(|e| unreachable!("{e}"));
+    fs::write(wt.join("Cargo.toml"), "[package]\nname = \"shop\"\n")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    k.git(wt, &["add", "Cargo.toml"]);
+    k.git(wt, &["commit", "-qm", "cargo manifest"]);
+    let head_now = k.git(wt, &["rev-parse", "HEAD"]);
+    assert_ne!(head_now, head);
+    k.git(wt, &["push", "-q", "origin", &cook.branch]);
+    let trash = wash_again(k, id);
+    assert!(trash.join("target/debug/shop").is_file(), "{}", k.task(id));
+
+    // cargo as kitchn finds it on PATH: it logs where it ran and cleans.
+    let log = k.root().join("cargo.log");
+    let cargo = k.fakes().join("cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\nmetadata) printf '{{\"target_directory\":\"%s/target\"}}' \"$PWD\" ;;\nclean) echo \"$PWD $*\" >> '{}'; rm -rf \"$3\" ;;\nesac\n",
+            log.display()
+        ),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let preview = k
+        .kitchn(&["dishwash", "--trim"])
+        .ok("kitchn dishwash --trim");
+    assert!(
+        preview.stdout.contains("preview: nothing was deleted"),
+        "{}",
+        preview.stdout
+    );
+    assert!(
+        preview.stdout.contains("cargo clean in ."),
+        "{}",
+        preview.stdout
+    );
+    assert!(
+        trash.join("target").is_dir(),
+        "a preview deleted build output"
+    );
+    let confirm = confirmation(&preview.stdout);
+    let trimmed = k
+        .kitchn(&["dishwash", "--trim", &confirm])
+        .ok("kitchn dishwash --trim --confirm=<token>");
+    assert!(!trash.join("target").exists(), "{}", trimmed.stdout);
+    assert_eq!(
+        fs::read_to_string(&log).unwrap_or_default(),
+        format!("{t} clean --target-dir {t}/target\n", t = trash.display())
+    );
+    assert!(trash.join("price.txt").is_file(), "trim deleted source");
+    // The trimmed checkout comes back whole but for its build output.
+    k.kitchn(&["dishwash", "--restore", id])
+        .ok("kitchn dishwash --restore after --trim");
+    assert_eq!(k.git(wt, &["rev-parse", "HEAD"]), head_now);
+    assert_eq!(k.git(wt, &["status", "--porcelain"]), "");
+    assert!(!wt.join("target").exists());
+    let trash = wash_again(k, id);
+    empty_and_recover(k, cook, &trash, &head_now);
+}
+
+/// Lifts the protection a restore set, washes the task to the trash
+/// again, and gives its new trash path.
+fn wash_again(k: &Kitchen, id: &str) -> PathBuf {
+    let tasks = fs::read_dir(k.kr_home().join("tasks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|d| d.file_name().to_string_lossy().into_owned())
+        .filter(|t| k.task(t)["protected_at"].is_string())
+        .collect::<Vec<_>>();
+    let mut off = vec!["protect", "--off"];
+    off.extend(tasks.iter().map(String::as_str));
+    k.kitchn(&off).ok("kitchn protect --off");
+    k.kitchn(&["dishwash", "--confirm"])
+        .ok("kitchn dishwash --confirm");
+    PathBuf::from(k.task(id)["trash_path"].as_str().unwrap_or_default())
+}
+
+/// The `--confirm=<token>` a preview's next line names.
+fn confirmation(preview: &str) -> String {
+    let token = preview
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("--confirm="))
+        .unwrap_or_else(|| unreachable!("no confirmation in: {preview}"));
+    format!("--confirm={token}")
+}
+
+/// `--empty` previews, then git removes the trashed checkout; `--restore`
+/// then checks the work out again from its branch at the old path.
+fn empty_and_recover(k: &Kitchen, cook: &Cook, trash: &std::path::Path, head: &str) {
+    let id = cook.id.as_str();
+    let status = k.kitchn(&["status"]).ok("kitchn status");
+    assert!(
+        status.stdout.contains("trash: 1 entry"),
+        "{}",
+        status.stdout
+    );
+    let name = trash
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let preview = k
+        .kitchn(&["dishwash", "--empty"])
+        .ok("kitchn dishwash --empty");
+    assert!(preview.stdout.contains(&name), "{}", preview.stdout);
+    assert!(preview.stdout.contains("pushed"), "{}", preview.stdout);
+    let confirm = confirmation(&preview.stdout);
+    assert!(trash.is_dir(), "a preview deleted the entry");
+    // A token from no preview deletes nothing.
+    let refused = k.kitchn(&["dishwash", "--empty", "--confirm=000000000000"]);
+    assert_ne!(refused.code, Some(0), "{}", refused.stdout);
+    assert!(trash.is_dir(), "a wrong token deleted the entry");
+    let emptied = k
+        .kitchn(&["dishwash", "--empty", &confirm])
+        .ok("kitchn dishwash --empty --confirm=<token>");
+    assert!(emptied.stdout.contains("emptied 1"), "{}", emptied.stdout);
+    assert!(!trash.exists(), "{}", emptied.stdout);
+    assert!(k.task(id)["trash_emptied_at"].is_string(), "{}", k.task(id));
+    let pin = format!("refs/kitchn/kept/{name}");
+    assert_eq!(k.git(&k.repo, &["rev-parse", &pin]), head);
+
+    k.kitchn(&["dishwash", "--restore", id])
+        .ok("kitchn dishwash --restore after --empty");
+    assert_eq!(k.git(&cook.wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(k.git(&cook.wt, &["branch", "--show-current"]), cook.branch);
+    assert!(k.task(id)["released_at"].is_null(), "{}", k.task(id));
 }

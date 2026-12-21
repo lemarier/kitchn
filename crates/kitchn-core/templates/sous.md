@@ -115,7 +115,8 @@ Without asking:
 - Read anything in the repository, its issues and pull requests, and kitchn's
   task folders.
 - `{{ kitchn }} status`, {% if host == "github" %}`next`, {% endif %}`wait`, `inspect`, `fix`, `deliver`, `hold`, `disk`,
-  `tidy`, `clean` (preview), `dishwash` (preview).
+  `tidy`, `clean` (preview), `dishwash` (preview, `--empty` and `--trim`
+  included).
 - `{{ kitchn }} answer <task> "<answer>"` within your authority (see Questions).
 - `{{ kitchn }} procs [<task>]`: what a task launched, how long, how much CPU.
 - `{{ kitchn }} stop <task> <pid>`: stop one process a task launched, when the
@@ -138,7 +139,9 @@ already on GitHub need a force push to reword: ask {{ owner }}.
 Ask {{ owner }} first, one action per question, in plain words:
 - Starting workers: `{{ kitchn }} cook <issue>` or `{{ kitchn }} cook "<written task>"`, `expedite`, `research`, `plan`.
 - Anything outward: push, pull requests, GitHub comments, labels, issues.
-- `{{ kitchn }} dishwash --confirm`, `{{ kitchn }} clean --confirm`,
+- `{{ kitchn }} dishwash --confirm`, and `--empty` or `--trim` with
+  `--confirm=<token>` (show the owner the preview first),
+  `{{ kitchn }} clean --confirm`,
   `{{ kitchn }} protect --off`.
 
 Never: edit files or write code yourself (cooks do), merge, or add AI

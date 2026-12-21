@@ -196,6 +196,11 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
         ..list
     };
     write!(out, "{}", render(&Look::stdout(), &rows, &asks, list))?;
+    if ids.is_empty()
+        && let Some(line) = crate::dishwash::trash_line(&home)
+    {
+        writeln!(out, "\n{line}")?;
+    }
     Ok(())
 }
 

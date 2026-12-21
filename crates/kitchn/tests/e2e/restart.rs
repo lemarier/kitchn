@@ -232,6 +232,46 @@ fn a_board_that_exits_at_once_is_retried_with_a_back_off_not_in_a_loop() {
     assert_eq!(k.panes_labelled(&format!("board · {PROJECT}")).len(), 1);
 }
 
+/// The `kitchn watch` processes started for this kitchen's home (their
+/// folder) outside the process group of the watcher `watcher`.
+fn stray_watcher_starts(k: &Kitchen, watcher: i32) -> Vec<String> {
+    let ps = std::process::Command::new("ps")
+        .args(["-axo", "pid=,pgid=,command="])
+        .output()
+        .unwrap_or_else(|e| unreachable!("ps: {e}"));
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    let fields = |l: &str| {
+        let mut w = l.split_whitespace();
+        let pid = w.next().unwrap_or_default().to_owned();
+        let group_id = w.next().unwrap_or_default().to_owned();
+        (pid, group_id, w.collect::<Vec<_>>().join(" "))
+    };
+    let group = ps
+        .lines()
+        .map(fields)
+        .find(|(pid, _, _)| *pid == watcher.to_string())
+        .map(|(_, group_id, _)| group_id);
+    let watch = format!("{} watch", env!("CARGO_BIN_EXE_kitchn"));
+    let home = format!("n{}", k.kr_home().display());
+    ps.lines()
+        .map(fields)
+        .filter(|(_, group_id, command)| {
+            command.starts_with(&watch) && Some(group_id) != group.as_ref()
+        })
+        .filter(|(pid, _, _)| {
+            std::process::Command::new("lsof")
+                .args(["-a", "-p", pid, "-d", "cwd", "-Fn"])
+                .output()
+                .is_ok_and(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .any(|l| l == home)
+                })
+        })
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
 #[test]
 fn ensures_with_a_dead_watcher_start_one_and_open_no_tab() {
     let k = Kitchen::new();
@@ -263,8 +303,12 @@ fn ensures_with_a_dead_watcher_start_one_and_open_no_tab() {
         command.contains(" do ") && command.contains("watch.lua") && command.contains("--all"),
         "{command}"
     );
-    // A moment for a second watcher, were one started, to show.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // A second watcher, were one started, was spawned before its ensure
+    // returned: once every start outside the watcher's own group has ended,
+    // the scripts run are all there will be.
+    wait_for("other watcher starts to end", || {
+        stray_watcher_starts(&k, second).is_empty().then_some(())
+    });
     assert_eq!(scripts(&k), before + 1, "one watcher runs");
     assert_eq!(k.watcher_pid(), Some(second));
     assert_eq!(opens(&k), opened, "no tab opened");

@@ -572,12 +572,9 @@ impl Kitchen {
             .args(["-TERM", &pid.to_string()])
             .stderr(Stdio::null())
             .status();
-        for _ in 0..200 {
-            if self.watcher_pid().is_none() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        // Not `wait_for`: this runs when a kitchen is dropped, where a
+        // panic during a test's own would abort the suite.
+        let _ = poll(|| self.watcher_pid().is_none().then_some(()));
     }
 
     /// A task's questions (`questions.jsonl`).

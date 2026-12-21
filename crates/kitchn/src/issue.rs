@@ -428,6 +428,10 @@ fn render_draft(home: &Home, repo: &Repo, id: &TaskId, title: &str) -> Result<St
     )?)
 }
 
+/// The model the issue drafter runs: it has no station, so no setting
+/// changes it.
+pub const DRAFTER_MODEL: &str = "sonnet";
+
 /// The drafter's task id: `<checkout>-issue-<title words>`, the checkout's
 /// name made a slug (`My App` → `my-app`).
 fn draft_task_id(checkout: &str, title: &str, now: &str) -> Result<TaskId> {
@@ -550,8 +554,12 @@ pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
     let opened = Interactive {
         title: tab.clone(),
         cwd: &repo.root,
-        task_id: id.as_str(),
-        agent: Agent::Claude,
+        worker: crate::launch::Worker::new(
+            &id,
+            kitchn_core::RunRole::IssueDrafter,
+            Agent::Claude,
+            Some(DRAFTER_MODEL.to_owned()),
+        ),
         args: Vec::new(),
         prompt: brief,
         place,

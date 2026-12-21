@@ -234,13 +234,12 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     if let Some(why) = self_inspection_refused(&home, &subject, &requester) {
         bail!(why);
     }
-    let (station_agent, station_model) =
-        crate::launch::station(&home, &subject.root, kitchn_core::Post::Inspector)?;
-    let agent = args
-        .agent
-        .or(station_agent)
-        .unwrap_or_else(|| subject.agent.other());
-    let model = args.model.clone().or(station_model);
+    let (agent, model) = crate::launch::project_config(&home, &subject.root)?.worker(
+        kitchn_core::Post::Inspector,
+        args.agent,
+        args.model.clone(),
+        subject.agent.other(),
+    );
     let wt = subject
         .worktree
         .clone()
@@ -289,13 +288,17 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     }
 
     let out = output_path(&home, &meta);
+    let mut worker = crate::launch::Worker::new(&id, kitchn_core::RunRole::Inspector, agent, model);
+    // The run whose work this inspects: its subject's latest.
+    worker.inspects = kitchn_core::read_runs(&home)
+        .ok()
+        .and_then(|ledger| ledger.latest_run(&subject_id).cloned());
     let opened = Headless {
         title: format!("inspect ({agent})"),
         cwd: &wt,
-        task_id: id.as_str(),
         task_dir: &tdir,
-        agent,
-        args: crate::launch::model_args(model),
+        worker,
+        args: Vec::new(),
         prompt: brief,
         out: &out,
         place,

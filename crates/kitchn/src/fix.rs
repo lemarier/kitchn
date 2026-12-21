@@ -376,10 +376,13 @@ fn relaunch(
     }: Round,
     brief: String,
 ) -> Result<TaskMeta> {
-    let (station_agent, station_model) =
-        crate::launch::station(home, &meta.root, kitchn_core::Post::Cook)?;
     // The station's model fits only the station's agent.
-    let model = station_model.filter(|_| station_agent.is_none_or(|a| a == agent));
+    let (_, model) = crate::launch::project_config(home, &meta.root)?.worker(
+        kitchn_core::Post::Cook,
+        Some(agent),
+        None,
+        agent,
+    );
     // The house lock from closing the old tab to saving the new one, so a
     // dishwash never judges the old pane while the new agent starts.
     let lock = home.lock()?;
@@ -406,9 +409,8 @@ fn relaunch(
         Interactive {
             title: format!("fix #{issue} (round {round})"),
             cwd: wt,
-            task_id: meta.id.as_str(),
-            agent,
-            args: crate::launch::model_args(model),
+            worker: crate::launch::Worker::new(&meta.id, kitchn_core::RunRole::Cook, agent, model),
+            args: Vec::new(),
             prompt: brief,
             place: repo_place(rex, &name)?,
         }

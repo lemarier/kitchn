@@ -80,20 +80,6 @@ fn check_rerun(id: &TaskId, earlier: Option<&TaskState>, again: bool, out: &Path
     }
 }
 
-/// The reviewing agent and model: the flags, else the Expediter station's,
-/// else Codex and the agent's own model. The station's model
-/// goes only with the station's agent: a Claude model means nothing to Codex.
-fn pick_agent(
-    flag_agent: Option<Agent>,
-    flag_model: Option<String>,
-    (station_agent, station_model): (Option<Agent>, Option<String>),
-) -> (Agent, Option<String>) {
-    let chosen = flag_agent.or(station_agent).unwrap_or(Agent::Codex);
-    let model =
-        flag_model.or_else(|| station_model.filter(|_| station_agent.is_none_or(|s| s == chosen)));
-    (chosen, model)
-}
-
 /// The commit `origin` serves now at the change's head ref; empty when none.
 ///
 /// # Errors
@@ -414,10 +400,11 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let review = tdir.join(Role::Expediter.output_file());
     check_rerun(&id, earlier.as_ref().map(|(_, s)| s), args.again, &review)?;
 
-    let (agent, model) = pick_agent(
+    let (agent, model) = crate::launch::project_config(&home, &repo.root)?.worker(
+        kitchn_core::Post::Expediter,
         args.agent,
         args.model.clone(),
-        crate::launch::station(&home, &repo.root, kitchn_core::Post::Expediter)?,
+        Agent::Codex,
     );
     // Before anything is replaced: a missing agent must not cost the last review.
     crate::launch::agent_bin(agent)?;
@@ -439,10 +426,9 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let opened = Headless {
         title: format!("expedite #{}", change.number),
         cwd: &wt,
-        task_id: id.as_str(),
         task_dir: &tdir,
-        agent,
-        args: crate::launch::model_args(model),
+        worker: crate::launch::Worker::new(&id, kitchn_core::RunRole::Expediter, agent, model),
+        args: Vec::new(),
         prompt: brief,
         out: &out,
         place,
@@ -666,30 +652,57 @@ mod tests {
         assert!(refused.contains("still") && refused.contains("wait for it"));
     }
 
+    fn expediter(station: kitchn_core::Station) -> kitchn_core::Config {
+        let mut c = kitchn_core::Config::for_name("Dana");
+        c.stations.expediter = station;
+        c
+    }
+
+    fn pick(
+        c: &kitchn_core::Config,
+        agent: Option<Agent>,
+        model: Option<&str>,
+    ) -> (Agent, Option<String>) {
+        c.worker(
+            kitchn_core::Post::Expediter,
+            agent,
+            model.map(str::to_owned),
+            Agent::Codex,
+        )
+    }
+
     #[test]
     fn the_expediter_station_sets_the_default_agent_and_model() {
-        let station = (Some(Agent::Claude), Some("opus".to_owned()));
+        let mut station = kitchn_core::Station::default();
+        station.agent = Some(Agent::Claude);
+        station.model = Some("opus".to_owned());
         assert_eq!(
-            pick_agent(None, None, station),
+            pick(&expediter(station), None, None),
             (Agent::Claude, Some("opus".to_owned()))
         );
-        assert_eq!(pick_agent(None, None, (None, None)), (Agent::Codex, None));
+        assert_eq!(
+            pick(&expediter(kitchn_core::Station::default()), None, None),
+            (Agent::Codex, Some("gpt-6-sol".to_owned()))
+        );
     }
 
     #[test]
     fn flags_override_the_expediter_station() {
-        let station = (Some(Agent::Claude), Some("opus".to_owned()));
+        let mut station = kitchn_core::Station::default();
+        station.agent = Some(Agent::Claude);
+        station.model = Some("opus".to_owned());
+        let c = expediter(station);
         assert_eq!(
-            pick_agent(Some(Agent::Codex), Some("m2".into()), station.clone()),
+            pick(&c, Some(Agent::Codex), Some("m2")),
             (Agent::Codex, Some("m2".to_owned()))
         );
-        // Another agent drops the station's model; the same agent keeps it.
+        // Another agent takes its own default; the same agent keeps the model.
         assert_eq!(
-            pick_agent(Some(Agent::Codex), None, station.clone()),
-            (Agent::Codex, None)
+            pick(&c, Some(Agent::Codex), None),
+            (Agent::Codex, Some("gpt-6-sol".to_owned()))
         );
         assert_eq!(
-            pick_agent(Some(Agent::Claude), None, station),
+            pick(&c, Some(Agent::Claude), None),
             (Agent::Claude, Some("opus".to_owned()))
         );
     }

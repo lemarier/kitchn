@@ -22,7 +22,7 @@ use kitchn_core::{
 
 use crate::memory::Caller;
 use crate::repo::Repo;
-use crate::research::{Start, choose_worker, detached_checkout, prepare_brief};
+use crate::research::{Start, detached_checkout, prepare_brief};
 use crate::util::{now_utc, say};
 
 /// Seconds in a day.
@@ -103,8 +103,12 @@ fn start(
     if let Some(busy) = memory.context_busy()? {
         bail!("{busy}");
     }
-    let (station_agent, station_model) = crate::launch::station(home, &repo.root, Post::Commis)?;
-    let (agent, model) = choose_worker(agent, model, (station_agent, station_model));
+    let (agent, model) = crate::launch::project_config(home, &repo.root)?.worker(
+        Post::Commis,
+        agent,
+        model,
+        Agent::Claude,
+    );
     crate::launch::agent_bin(agent)?;
     let now = now_utc();
     let (branch, sha) = source(repo)?;

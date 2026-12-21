@@ -12,7 +12,7 @@ use kitchn_core::{
 };
 
 use crate::cook::refuse_open;
-use crate::launch::{Headless, model_args, repo_place};
+use crate::launch::{Headless, repo_place};
 use crate::repo::{Repo, slugify};
 use crate::util::{now_utc, say};
 
@@ -28,21 +28,6 @@ pub struct ResearchArgs<'a> {
     pub base: Option<String>,
     /// The question.
     pub question: String,
-}
-
-/// The agent and model a worker runs with: the flags, else its station's,
-/// else Claude. The station's model goes only with the station's agent: a
-/// Claude model means nothing to Codex.
-#[must_use]
-pub fn choose_worker(
-    agent: Option<Agent>,
-    model: Option<String>,
-    (station_agent, station_model): (Option<Agent>, Option<String>),
-) -> (Agent, Option<String>) {
-    let chosen = agent.or(station_agent).unwrap_or(Agent::Claude);
-    let model =
-        model.or_else(|| station_model.filter(|_| station_agent.is_none_or(|s| s == chosen)));
-    (chosen, model)
 }
 
 /// A read-only checkout of `base` at `wt`, made if missing, and the commit it
@@ -274,10 +259,14 @@ pub fn open(home: &Home, rex: &RexCli, mut p: Prepared, place: Place) -> Result<
     let opened = Headless {
         title: p.title,
         cwd: &wt,
-        task_id: p.meta.id.as_str(),
         task_dir: &tdir,
-        agent: p.meta.agent,
-        args: model_args(p.model),
+        worker: crate::launch::Worker::new(
+            &p.meta.id,
+            kitchn_core::RunRole::Commis,
+            p.meta.agent,
+            p.model,
+        ),
+        args: Vec::new(),
         prompt: p.brief,
         out: &p.out,
         place,
@@ -345,8 +334,12 @@ pub fn run(args: ResearchArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
-    let (station_agent, station_model) = crate::launch::station(&home, &repo.root, Post::Commis)?;
-    let (agent, model) = choose_worker(args.agent, args.model, (station_agent, station_model));
+    let (agent, model) = crate::launch::project_config(&home, &repo.root)?.worker(
+        Post::Commis,
+        args.agent,
+        args.model,
+        Agent::Claude,
+    );
     crate::launch::agent_bin(agent)?;
     let id = TaskId::fresh(&format!("{}-research-{slug}-{agent}", repo.name))?;
     refuse_open(&home, &rex, &id)?;
@@ -425,48 +418,62 @@ mod tests {
         assert!(back.released_at.is_some() && back.launch_failed());
     }
 
+    fn commis(agent: Option<Agent>, model: Option<&str>) -> kitchn_core::Config {
+        let mut c = kitchn_core::Config::for_name("Dana");
+        c.stations.commis.agent = agent;
+        c.stations.commis.model = model.map(str::to_owned);
+        c
+    }
+
+    fn choose(
+        c: &kitchn_core::Config,
+        agent: Option<Agent>,
+        model: Option<&str>,
+    ) -> (Agent, Option<String>) {
+        c.worker(Post::Commis, agent, model.map(str::to_owned), Agent::Claude)
+    }
+
     #[test]
     fn the_station_picks_agent_and_model_without_flags() {
-        let station = (Some(Agent::Codex), Some("gpt-x".to_owned()));
         assert_eq!(
-            choose_worker(None, None, station),
+            choose(&commis(Some(Agent::Codex), Some("gpt-x")), None, None),
             (Agent::Codex, Some("gpt-x".to_owned()))
         );
     }
 
     #[test]
     fn flags_override_the_station() {
-        let station = || (Some(Agent::Codex), Some("gpt-x".to_owned()));
+        let station = commis(Some(Agent::Codex), Some("gpt-x"));
         assert_eq!(
-            choose_worker(Some(Agent::Claude), Some("opus".into()), station()),
+            choose(&station, Some(Agent::Claude), Some("opus")),
             (Agent::Claude, Some("opus".to_owned()))
         );
-        // Another agent than the station's does not get the station's model.
+        // Another agent than the station's takes its own kitchn default.
         assert_eq!(
-            choose_worker(Some(Agent::Claude), None, station()),
-            (Agent::Claude, None)
+            choose(&station, Some(Agent::Claude), None),
+            (Agent::Claude, Some("sonnet".to_owned()))
         );
         // The station's own agent named again keeps its model.
         assert_eq!(
-            choose_worker(Some(Agent::Codex), None, station()),
+            choose(&station, Some(Agent::Codex), None),
             (Agent::Codex, Some("gpt-x".to_owned()))
         );
         assert_eq!(
-            choose_worker(None, Some("sonnet".into()), station()),
+            choose(&station, None, Some("sonnet")),
             (Agent::Codex, Some("sonnet".to_owned()))
         );
     }
 
     #[test]
-    fn nothing_set_is_claude_with_its_default_model() {
+    fn nothing_set_is_claude_with_kitchns_default_model() {
         assert_eq!(
-            choose_worker(None, None, (None, None)),
-            (Agent::Claude, None)
+            choose(&commis(None, None), None, None),
+            (Agent::Claude, Some("sonnet".to_owned()))
         );
-        // A station with only a model: it applies to whichever agent runs.
+        // Codex asked for: its default, never the Claude one.
         assert_eq!(
-            choose_worker(Some(Agent::Codex), None, (None, Some("m".into()))),
-            (Agent::Codex, Some("m".to_owned()))
+            choose(&commis(None, None), Some(Agent::Codex), None),
+            (Agent::Codex, Some("gpt-6-sol".to_owned()))
         );
     }
 

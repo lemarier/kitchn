@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::changes::Moment;
 use crate::keepalive::{self, Cause, SousLock, Trigger, present};
-use crate::launch::{Interactive, kitchn_exe, model_args, repo_place, tab_command, tab_env};
+use crate::launch::{Interactive, kitchn_exe, repo_place, tab_command, tab_env};
 use crate::repo::run;
 use crate::util::{now_utc, say};
 
@@ -737,10 +737,12 @@ impl Start<'_> {
             .context("starting the journal")?;
         }
         let label = tab_label(&name);
-        let (agent, model) = kitchn_core::Config::load(home)?
-            .for_project(&name)
-            .station(kitchn_core::Post::SousChef);
-        let agent = agent.unwrap_or(Agent::Claude);
+        let (agent, model) = kitchn_core::Config::load(home)?.for_project(&name).worker(
+            kitchn_core::Post::SousChef,
+            None,
+            None,
+            Agent::Claude,
+        );
         let had_session = has_own_session(&meta, &self.root, agent);
         if other_checkout(&meta, &self.root) {
             sous.keep_other(&meta)?;
@@ -775,14 +777,16 @@ impl Start<'_> {
         sous.save(&meta)?;
         // Before the pane opens: the agent's first hook event comes after.
         self.notes.record_given(sous)?;
-        let mut args = open.args;
-        args.extend(model_args(model));
         let pane = Interactive {
             title: label,
             cwd: &self.root,
-            task_id: task_id(&name)?.as_str(),
-            agent,
-            args,
+            worker: crate::launch::Worker::new(
+                &task_id(&name)?,
+                kitchn_core::RunRole::SousChef,
+                agent,
+                model,
+            ),
+            args: open.args,
             prompt,
             place: repo_place(self.rex, &name)?,
         }

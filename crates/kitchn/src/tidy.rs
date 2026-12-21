@@ -677,6 +677,15 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
             .map_or_else(|| vec!["--continue".into()], |s| vec!["--resume".into(), s]),
         Agent::Codex => vec!["resume".into(), "--last".into()],
     };
+    // A run of its own, on the cook station's model for the cook's agent.
+    let worker = crate::launch::Worker::at_post(
+        &crate::launch::project_config(&home, &meta.root)?,
+        kitchn_core::Post::Cook,
+        &meta.id,
+        (Some(meta.agent), None),
+        meta.agent,
+    );
+    resume.extend(worker.model_args());
     if let Some(text) = say.filter(|t| !t.trim().is_empty()) {
         if meta.agent == Agent::Claude {
             resume.push("--".into());
@@ -695,6 +704,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         command: tab_command(&agent_bin(meta.agent)?, &resume),
         place: repo_place(&rex, &name)?,
     })?;
+    worker.note_started(&home);
     let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
         reopened(m, pane.window, pane.block.clone());
     })?;

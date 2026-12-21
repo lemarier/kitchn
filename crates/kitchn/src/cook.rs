@@ -560,9 +560,13 @@ fn start(
     Interactive {
         title: plan.order.tab(),
         cwd: wt,
-        task_id: meta.id.as_str(),
-        agent: plan.agent,
-        args: crate::launch::model_args(model.map(str::to_owned)),
+        worker: crate::launch::Worker::new(
+            &meta.id,
+            kitchn_core::RunRole::Cook,
+            plan.agent,
+            model.map(str::to_owned),
+        ),
+        args: Vec::new(),
         prompt: brief,
         place: repo_place(rex, &repo.project)?,
     }
@@ -576,11 +580,7 @@ fn cook_worker(
     agent: Option<Agent>,
     model: Option<String>,
 ) -> (Agent, Option<String>) {
-    let (station_agent, station_model) = config.station(kitchn_core::Post::Cook);
-    (
-        agent.or(station_agent).unwrap_or(Agent::Claude),
-        model.or(station_model),
-    )
+    config.worker(kitchn_core::Post::Cook, agent, model, Agent::Claude)
 }
 
 /// `kitchn cook`.
@@ -726,6 +726,33 @@ mod tests {
         assert_eq!(
             cook_worker(&read.for_project("acme"), None, Some("nova-3".into())).1,
             Some("nova-3".into())
+        );
+    }
+
+    #[test]
+    fn a_cook_with_nothing_set_launches_with_kitchns_default_model() {
+        let launch = |c: &Config, agent| {
+            let (agent, model) = cook_worker(c, agent, None);
+            (agent, crate::launch::model_args(model))
+        };
+        let fresh = Config::for_name("Dana");
+        assert_eq!(
+            launch(&fresh, None),
+            (Agent::Claude, vec!["--model".to_owned(), "opus".to_owned()])
+        );
+        assert_eq!(
+            launch(&fresh, Some(Agent::Codex)),
+            (
+                Agent::Codex,
+                vec!["--model".to_owned(), "gpt-6-sol".to_owned()]
+            )
+        );
+        let mut global = fresh;
+        global.stations.cook.model = Some("fable".into());
+        assert_eq!(
+            launch(&global, None).1,
+            vec!["--model".to_owned(), "fable".to_owned()],
+            "the owner's setting wins"
         );
     }
 

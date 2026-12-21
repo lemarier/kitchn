@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli, TaskMeta};
+use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli, RunId, RunRole, TaskId, TaskMeta};
 
 /// The agent's program: `KR_CLAUDE_BIN` / `KR_CODEX_BIN`, else the first on
 /// `PATH`. Tabs start from Rex's login environment, whose `PATH` can find
@@ -144,11 +144,9 @@ pub struct Interactive<'a> {
     pub title: String,
     /// Working directory.
     pub cwd: &'a Path,
-    /// The task id, for `KR_TASK`.
-    pub task_id: &'a str,
-    /// Which agent.
-    pub agent: Agent,
-    /// Extra agent arguments, such as `--model x`.
+    /// The run: its task (`KR_TASK`), role, agent and model.
+    pub worker: Worker,
+    /// Extra agent arguments, such as a session to resume.
     pub args: Vec<String>,
     /// The brief.
     pub prompt: String,
@@ -237,17 +235,86 @@ pub fn agent_args(agent: Agent, args: Vec<String>) -> Vec<String> {
     }
 }
 
-/// The agent and model of `post` for the project at `root`, from kitchn's
-/// settings (project over global).
-pub fn station(
-    home: &Home,
-    root: &Path,
-    post: kitchn_core::Post,
-) -> Result<(Option<Agent>, Option<String>)> {
+/// kitchn's settings for the project at `root` (project over global): ask
+/// it [`kitchn_core::Config::worker`] for a post's agent and model.
+pub fn project_config(home: &Home, root: &Path) -> Result<kitchn_core::Config> {
     let name = crate::workspace::project_of(home, root);
-    Ok(kitchn_core::Config::load(home)?
-        .for_project(&name)
-        .station(post))
+    Ok(kitchn_core::Config::load(home)?.for_project(&name))
+}
+
+/// One run kitchn starts, as every launch path builds it: its id in the
+/// house's run ledger, who it works as, and the agent and model it runs
+/// (see [`kitchn_core::Config::worker`] for a station's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worker {
+    /// The run, and through it its task.
+    pub run: RunId,
+    /// Who it works as.
+    pub role: RunRole,
+    /// The agent.
+    pub agent: Agent,
+    /// The model passed as `--model`; `None`: the agent's own default.
+    pub model: Option<String>,
+    /// For an inspection: the run whose work it inspects.
+    pub inspects: Option<RunId>,
+}
+
+impl Worker {
+    /// A new run of `task`.
+    #[must_use]
+    pub fn new(task: &TaskId, role: RunRole, agent: Agent, model: Option<String>) -> Self {
+        Self {
+            run: RunId::fresh(task.clone()),
+            role,
+            agent,
+            model,
+            inspects: None,
+        }
+    }
+
+    /// A new run of `task` at `post`, its agent and model resolved by the
+    /// station in `config` (flags first, then the station, then kitchn's
+    /// defaults, `fallback` for a post with no default agent).
+    #[must_use]
+    pub fn at_post(
+        config: &kitchn_core::Config,
+        post: kitchn_core::Post,
+        task: &TaskId,
+        flags: (Option<Agent>, Option<String>),
+        fallback: Agent,
+    ) -> Self {
+        let (agent, model) = config.worker(post, flags.0, flags.1, fallback);
+        Self::new(task, RunRole::from(post), agent, model)
+    }
+
+    /// Its task's id.
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        self.run.task().as_str()
+    }
+
+    /// `--model M`, or nothing.
+    #[must_use]
+    pub fn model_args(&self) -> Vec<String> {
+        model_args(self.model.clone())
+    }
+
+    /// Notes in the house's run ledger that the run began. Best effort: the
+    /// run has started whether or not the ledger takes the line, so a
+    /// failure is only reported.
+    pub fn note_started(&self, home: &Home) {
+        let entry = kitchn_core::RunEntry::Started(kitchn_core::RunStarted {
+            at: crate::util::now_utc(),
+            run: self.run.clone(),
+            role: self.role,
+            agent: self.agent,
+            model: self.model.clone(),
+            inspects: self.inspects.clone(),
+        });
+        if let Err(e) = kitchn_core::record_run(home, &entry) {
+            eprintln!("kitchn: run {} is not in the run ledger: {e:#}", self.run);
+        }
+    }
 }
 
 /// `--model M` for an agent's command line, or nothing.
@@ -262,17 +329,33 @@ pub fn model_args(model: Option<String>) -> Vec<String> {
 impl Interactive<'_> {
     /// Starts it.
     pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
-        let mut args = agent_args(self.agent, self.args);
+        let w = &self.worker;
+        let mut args = self.args;
+        args.extend(w.model_args());
+        let mut args = agent_args(w.agent, args);
         args.push("--".into());
         args.push(self.prompt);
         let spec = Launch {
             title: self.title,
             cwd: self.cwd.to_path_buf(),
-            env: tab_env(home, self.task_id, self.cwd),
-            command: tab_command(&agent_bin(self.agent)?, &args),
+            env: tab_env(home, w.task_id(), self.cwd),
+            command: tab_command(&agent_bin(w.agent)?, &args),
             place: self.place,
         };
-        Ok(rex.open(&spec)?)
+        match rex.open(&spec) {
+            Ok(pane) => {
+                w.note_started(home);
+                Ok(pane)
+            }
+            Err(e) => {
+                let e = anyhow::Error::from(e);
+                // Its pane may be running: so may the run.
+                if open_unconfirmed(&e) {
+                    w.note_started(home);
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -282,13 +365,11 @@ pub struct Headless<'a> {
     pub title: String,
     /// The checkout it reads.
     pub cwd: &'a Path,
-    /// The task id, for `KR_TASK`.
-    pub task_id: &'a str,
     /// Its task folder (for `exit.code` and `agent.log`).
     pub task_dir: &'a Path,
-    /// Which agent.
-    pub agent: Agent,
-    /// Extra agent arguments, such as `--model x`.
+    /// The run: its task (`KR_TASK`), role, agent and model.
+    pub worker: Worker,
+    /// Extra agent arguments.
     pub args: Vec<String>,
     /// The brief.
     pub prompt: String,
@@ -341,23 +422,25 @@ impl Headless<'_> {
     /// once the pane has opened, so a run that does not start keeps the last
     /// result.
     pub fn open(self, rex: &RexCli, home: &Home) -> Result<Pane> {
+        let w = &self.worker;
         let exit_file = self.task_dir.join("exit.code");
-        let bin = agent_bin(self.agent)?;
+        let bin = agent_bin(w.agent)?;
         let used = self.task_dir.join("agent.used");
         let observed = self.task_dir.join(crate::status::OBSERVED);
         let previous = SetAside::new(&[&exit_file, self.out, &used, &observed])?;
         let run = crate::headless::Run {
-            agent: self.agent,
+            agent: w.agent,
+            id: Some(w.run.clone()),
             worktree: self.cwd.to_path_buf(),
             out: self.out.to_path_buf(),
             prompt: self.prompt,
             exit_file,
             bin,
             label: self.title.clone(),
-            extra: self.args,
+            extra: self.args.into_iter().chain(w.model_args()).collect(),
         };
         let spec = Launch {
-            env: tab_env(home, self.task_id, self.cwd),
+            env: tab_env(home, w.task_id(), self.cwd),
             command: tab_command(&kitchn_exe(), &run.to_args()),
             title: self.title,
             cwd: self.cwd.to_path_buf(),
@@ -366,6 +449,7 @@ impl Headless<'_> {
         match rex.open(&spec) {
             Ok(pane) => {
                 previous.discard();
+                w.note_started(home);
                 Ok(pane)
             }
             Err(e) => {
@@ -373,6 +457,7 @@ impl Headless<'_> {
                 // A pane that may be running writes its own result.
                 if open_unconfirmed(&e) {
                     previous.discard();
+                    w.note_started(home);
                 } else {
                     previous.restore();
                 }

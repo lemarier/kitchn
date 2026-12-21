@@ -13,13 +13,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use kitchn_core::Agent;
+use kitchn_core::{Agent, RunId};
 
 /// What one headless run needs; the order of `kitchn headless`'s arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     /// Which agent.
     pub agent: Agent,
+    /// Its run in the house's run ledger (`--run`); `None`: not noted.
+    pub id: Option<RunId>,
     /// The checkout it reads.
     pub worktree: PathBuf,
     /// Where its final message goes.
@@ -40,8 +42,11 @@ impl Run {
     /// The arguments that start this run: `kitchn headless <these>`.
     #[must_use]
     pub fn to_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "headless".to_owned(),
+        let mut args = vec!["headless".to_owned()];
+        if let Some(run) = &self.id {
+            args.extend(["--run".to_owned(), run.to_string()]);
+        }
+        args.extend([
             self.agent.to_string(),
             self.worktree.display().to_string(),
             self.out.display().to_string(),
@@ -49,7 +54,7 @@ impl Run {
             self.exit_file.display().to_string(),
             self.bin.clone(),
             self.label.clone(),
-        ];
+        ]);
         args.extend(self.extra.iter().cloned());
         args
     }
@@ -58,6 +63,12 @@ impl Run {
         self.exit_file
             .parent()
             .map_or_else(|| PathBuf::from("agent.log"), |d| d.join("agent.log"))
+    }
+
+    /// The agent's raw JSON events (Claude's `stream-json`, Codex's
+    /// `--json`), beside the log.
+    fn jsonl(&self) -> PathBuf {
+        PathBuf::from(format!("{}.jsonl", self.log().display()))
     }
 }
 
@@ -83,16 +94,19 @@ pub fn codex_unavailable(log: &str) -> bool {
     CODEX_UNAVAILABLE.iter().any(|p| log.contains(p))
 }
 
-/// The verdict word of a review or an inspection, from its `Verdict:` line.
+/// The verdict word of a review or an inspection, from the first line that
+/// starts with `Verdict:` (any case); a line that only mentions a verdict,
+/// such as a subject named `…-sound-verdict`, is not one.
 #[must_use]
 pub fn verdict_word(result: &str) -> Option<&'static str> {
-    let line = result
-        .lines()
-        .find(|l| l.to_ascii_lowercase().contains("verdict"))?
-        .to_ascii_lowercase();
+    let value = result.lines().find_map(|l| {
+        let (key, value) = l.trim_start().split_once(':')?;
+        key.eq_ignore_ascii_case("verdict").then_some(value)
+    })?;
+    let value = value.to_ascii_lowercase();
     ["changes-requested", "approve", "blocked", "sound", "revise"]
         .into_iter()
-        .find(|w| line.contains(w))
+        .find(|w| value.contains(w))
 }
 
 /// One step of Claude's `stream-json` output as a short line, if it is one:
@@ -146,6 +160,153 @@ pub fn final_result(jsonl: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The tokens Claude reported for a run: the last `result` record's
+/// `usage`. `None` when it reported none; nothing is estimated.
+#[must_use]
+pub fn claude_usage(jsonl: &str) -> Option<kitchn_core::Usage> {
+    let usage = jsonl
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("result"))?
+        .get("usage")?
+        .clone();
+    let tokens = |k: &str| usage.get(k).and_then(serde_json::Value::as_u64);
+    Some(kitchn_core::Usage {
+        input_tokens: tokens("input_tokens")?,
+        output_tokens: tokens("output_tokens")?,
+        cache_read_tokens: tokens("cache_read_input_tokens").unwrap_or(0),
+        cache_write_tokens: tokens("cache_creation_input_tokens").unwrap_or(0),
+    })
+}
+
+/// The tokens Codex reported for a run in its `--json` events: every
+/// `turn.completed` record's `usage`, added up. Codex counts cached input
+/// inside `input_tokens`; here it is apart, as a cache read. `None` when it
+/// reported none; nothing is estimated.
+#[must_use]
+pub fn codex_usage(jsonl: &str) -> Option<kitchn_core::Usage> {
+    jsonl
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("turn.completed"))
+        .filter_map(|v| {
+            let usage = v.get("usage")?;
+            let tokens = |k: &str| usage.get(k).and_then(serde_json::Value::as_u64);
+            let input = tokens("input_tokens")?;
+            let cached = tokens("cached_input_tokens").unwrap_or(0).min(input);
+            Some(kitchn_core::Usage {
+                input_tokens: input - cached,
+                output_tokens: tokens("output_tokens")?,
+                cache_read_tokens: cached,
+                cache_write_tokens: 0,
+            })
+        })
+        .reduce(kitchn_core::Usage::plus)
+}
+
+/// One of Codex's `--json` events as a short line, if it is a step: a
+/// command it ran, or the first line of a message.
+#[must_use]
+pub fn codex_step_line(json: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    if v.get("type").and_then(serde_json::Value::as_str) != Some("item.completed") {
+        return Vec::new();
+    }
+    let item = v.get("item");
+    let field = |k: &str| {
+        item.and_then(|i| i.get(k))
+            .and_then(serde_json::Value::as_str)
+    };
+    let short = |s: &str| -> String { s.replace('\n', " ").chars().take(140).collect() };
+    match field("type") {
+        Some("command_execution") => vec![format!(
+            "Bash {}",
+            short(field("command").unwrap_or_default())
+        )],
+        Some("agent_message" | "reasoning") => field("text")
+            .and_then(|t| t.lines().find(|l| !l.trim().is_empty()))
+            .map(|l| vec![short(l)])
+            .unwrap_or_default(),
+        Some(other) => vec![other.replace('_', " ")],
+        None => Vec::new(),
+    }
+}
+
+/// The value of `--model` in an agent's arguments.
+fn model_in(args: &[String]) -> Option<String> {
+    args.iter()
+        .position(|a| a == "--model")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+/// The model Claude runs when it takes over a Codex run: kitchn's choice
+/// for the run's station on Claude (the owner's setting when it names a
+/// Claude model, else kitchn's default); the drafter's own model for an
+/// issue drafter; none when the run's task is not known.
+fn fallback_model(home: &kitchn_core::Home, run: &Run) -> Option<String> {
+    let meta = home.load(run.id.as_ref()?.task()).ok()?;
+    let Some(post) = kitchn_core::Post::of_role(meta.role) else {
+        return Some(crate::issue::DRAFTER_MODEL.to_owned());
+    };
+    crate::launch::project_config(home, &meta.root).map_or_else(
+        |_| Some(post.default_model(Agent::Claude).to_owned()),
+        |c| c.worker(post, Some(Agent::Claude), None, Agent::Claude).1,
+    )
+}
+
+/// The run ledger's line for a headless run that ended with `code`, run by
+/// `agent` with `model`; `None` for a run not noted in the ledger.
+fn ended(
+    run: &Run,
+    home: &kitchn_core::Home,
+    code: i32,
+    (agent, model): (Agent, Option<String>),
+) -> Option<kitchn_core::RunEnded> {
+    let id = run.id.clone()?;
+    let judged = home.load(id.task()).is_ok_and(|m| {
+        matches!(
+            m.role,
+            kitchn_core::Role::Inspector | kitchn_core::Role::Expediter
+        )
+    });
+    let result = fs::read_to_string(&run.out).unwrap_or_default();
+    let verdict = verdict_word(&result)
+        .filter(|_| judged && code == 0)
+        .and_then(|w| w.parse::<kitchn_core::Verdict>().ok());
+    let events = fs::read_to_string(run.jsonl()).unwrap_or_default();
+    let usage = match agent {
+        Agent::Claude => claude_usage(&events),
+        Agent::Codex => codex_usage(&events),
+    };
+    Some(kitchn_core::RunEnded {
+        at: crate::util::now_utc(),
+        run: id,
+        agent,
+        model,
+        exit: code,
+        usage,
+        findings: verdict.map(|_| kitchn_core::Findings::parse(&result)),
+        verdict,
+    })
+}
+
+/// Notes the run's end in the house's run ledger. Best effort: the result
+/// stands whether or not the ledger takes the line.
+fn note_ended(run: &Run, code: i32, ran: (Agent, Option<String>)) {
+    let Ok(home) = kitchn_core::Home::from_env() else {
+        return;
+    };
+    if let Some(entry) = ended(run, &home, code, ran)
+        && let Err(e) = kitchn_core::record_run(&home, &kitchn_core::RunEntry::Ended(entry))
+    {
+        eprintln!("kitchn: this run's end is not in the run ledger: {e:#}");
+    }
+}
+
 /// Base64 (standard alphabet, padded), for the OSC 7501 message field.
 #[must_use]
 pub fn base64(bytes: &[u8]) -> String {
@@ -180,131 +341,127 @@ pub fn status(state: &str, msg: &str) {
     let _ = std::io::stdout().flush();
 }
 
-/// A started agent: the process, and Claude's step lines as they come.
+/// A started agent: the process, its step lines as they come, and the
+/// thread that copies its events.
 struct Started {
     child: Child,
-    steps: Option<Receiver<String>>,
+    steps: Receiver<String>,
+    reader: std::thread::JoinHandle<()>,
     jsonl: PathBuf,
+}
+
+/// Copies an agent's JSON events to `raw`, and their steps (by `steps_of`)
+/// to `steps_path` and the channel; Claude's rate limits go to kitchn's
+/// usage readings, as `claude -p` draws no status line.
+fn read_events(
+    out: std::process::ChildStdout,
+    raw: &Path,
+    steps_path: &Path,
+    agent: Agent,
+) -> (Receiver<String>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let raw = raw.to_path_buf();
+    let steps_path = steps_path.to_path_buf();
+    let reader = std::thread::spawn(move || {
+        let mut raw = File::create(&raw).ok();
+        let mut steps = OpenOptions::new().append(true).open(&steps_path).ok();
+        let home = kitchn_core::Home::from_env().ok();
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(f) = raw.as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+            let lines = match agent {
+                Agent::Claude => {
+                    if let Some(home) = &home {
+                        crate::usage::note_claude_stream(home, &line);
+                    }
+                    step_line(&line)
+                }
+                Agent::Codex => codex_step_line(&line),
+            };
+            for step in lines {
+                if let Some(f) = steps.as_mut() {
+                    let _ = writeln!(f, "{step}");
+                }
+                // The watcher gone, the events are still copied.
+                let _ = tx.send(step);
+            }
+        }
+    });
+    (rx, reader)
 }
 
 fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started> {
     let log_path = run.log();
     let log =
         File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
-    let jsonl = PathBuf::from(format!("{}.jsonl", log_path.display()));
-    match agent {
-        Agent::Codex => {
-            let child = Command::new(bin)
-                .args(["exec", "-s", "read-only"])
-                .args(extra)
-                .arg("-C")
-                .arg(&run.worktree)
-                .arg("-o")
-                .arg(&run.out)
-                .arg(&run.prompt)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()
-                .with_context(|| format!("starting {bin}"))?;
-            Ok(Started {
-                child,
-                steps: None,
-                jsonl,
-            })
-        }
-        Agent::Claude => {
-            let mut child = Command::new(bin)
-                .args([
-                    "-p",
-                    "--permission-mode",
-                    "plan",
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                ])
-                .args(extra)
-                .arg(&run.prompt)
-                .current_dir(&run.worktree)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(log)
-                .spawn()
-                .with_context(|| format!("starting {bin}"))?;
-            let stdout = child.stdout.take().context("no output from the agent")?;
-            let (tx, rx) = mpsc::channel();
-            let raw_path = jsonl.clone();
-            let steps_path = log_path.clone();
-            std::thread::spawn(move || {
-                let mut raw = File::create(&raw_path).ok();
-                let mut steps = OpenOptions::new().append(true).open(&steps_path).ok();
-                // `claude -p` draws no status line: its rate limits come in the stream.
-                let home = kitchn_core::Home::from_env().ok();
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if let Some(f) = raw.as_mut() {
-                        let _ = writeln!(f, "{line}");
-                    }
-                    if let Some(home) = &home {
-                        crate::usage::note_claude_stream(home, &line);
-                    }
-                    for step in step_line(&line) {
-                        if let Some(f) = steps.as_mut() {
-                            let _ = writeln!(f, "{step}");
-                        }
-                        if tx.send(step).is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-            Ok(Started {
-                child,
-                steps: Some(rx),
-                jsonl,
-            })
-        }
+    let jsonl = run.jsonl();
+    let mut child = match agent {
+        Agent::Codex => Command::new(bin)
+            .args(["exec", "-s", "read-only", "--json"])
+            .args(extra)
+            .arg("-C")
+            .arg(&run.worktree)
+            .arg("-o")
+            .arg(&run.out)
+            .arg(&run.prompt)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn(),
+        Agent::Claude => Command::new(bin)
+            .args([
+                "-p",
+                "--permission-mode",
+                "plan",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ])
+            .args(extra)
+            .arg(&run.prompt)
+            .current_dir(&run.worktree)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn(),
     }
-}
-
-fn last_line(path: &Path) -> String {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    .with_context(|| format!("starting {bin}"))?;
+    let stdout = child.stdout.take().context("no output from the agent")?;
+    let (steps, reader) = read_events(stdout, &jsonl, &log_path, agent);
+    Ok(Started {
+        child,
+        steps,
+        reader,
+        jsonl,
+    })
 }
 
 fn columns() -> usize {
     crossterm::terminal::size().map_or(100, |(c, _)| usize::from(c))
 }
 
-/// Waits for the agent, showing each step and a spinner line. Returns its exit code.
-fn watch(run: &Run, started: &mut Started, began: Instant) -> Result<i32> {
+/// Waits for the agent, showing each step and a spinner line. Returns its
+/// exit code once the agent has exited and its events are copied (or
+/// [`READER_GRACE`] has passed: a child that kept its output open).
+fn watch(started: &mut Started, began: Instant) -> Result<i32> {
     const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     let cols = columns();
     let mut tick = 0usize;
     let mut last_step = String::new();
     loop {
-        if let Some(rx) = &started.steps {
-            while let Ok(step) = rx.try_recv() {
-                let shown: String = step.chars().take(cols.saturating_sub(3)).collect();
-                print!("\r\x1b[K\x1b[2m· \x1b[0m{shown}\n");
-                last_step = step;
-            }
-        } else {
-            last_step = last_line(&run.log());
+        while let Ok(step) = started.steps.try_recv() {
+            let shown: String = step.chars().take(cols.saturating_sub(3)).collect();
+            print!("\r\x1b[K\x1b[2m· \x1b[0m{shown}\n");
+            last_step = step;
         }
         if let Some(code) = started.child.try_wait()? {
-            if let Some(rx) = &started.steps {
-                // The reader thread may still hold the last steps.
-                std::thread::sleep(Duration::from_millis(100));
-                while let Ok(step) = rx.try_recv() {
-                    print!("\r\x1b[K\x1b[2m· \x1b[0m{step}\n");
-                }
+            let waited = Instant::now();
+            while !started.reader.is_finished() && waited.elapsed() < READER_GRACE {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            while let Ok(step) = started.steps.try_recv() {
+                print!("\r\x1b[K\x1b[2m· \x1b[0m{step}\n");
             }
             return Ok(code.code().unwrap_or(1));
         }
@@ -327,14 +484,25 @@ fn watch(run: &Run, started: &mut Started, began: Instant) -> Result<i32> {
     }
 }
 
-/// Runs the agent to the end; returns its exit code and the agent that ran.
-fn run_agent(run: &Run, began: Instant) -> Result<(i32, Agent)> {
+/// How long the events of an agent that exited may take to be copied.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs the agent to the end; returns its exit code, and the agent and
+/// model that ran it.
+fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))> {
     let mut started = start(run, run.agent, &run.bin, &run.extra)?;
-    let mut code = watch(run, &mut started, began)?;
-    let mut agent = run.agent;
-    if agent == Agent::Codex
+    let mut code = watch(&mut started, began)?;
+    let mut ran = (run.agent, model_in(&run.extra));
+    let said = || {
+        [run.log(), run.jsonl()]
+            .iter()
+            .map(|p| fs::read_to_string(p).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if run.agent == Agent::Codex
         && code != 0
-        && codex_unavailable(&fs::read_to_string(run.log()).unwrap_or_default())
+        && codex_unavailable(&said())
         && let Ok(claude) = crate::launch::agent_bin(Agent::Claude)
     {
         print!(
@@ -343,16 +511,24 @@ fn run_agent(run: &Run, began: Instant) -> Result<(i32, Agent)> {
         if let Some(dir) = run.exit_file.parent() {
             fs::write(dir.join("agent.used"), "claude\n").context("writing agent.used")?;
         }
-        agent = Agent::Claude;
+        let model = kitchn_core::Home::from_env()
+            .ok()
+            .and_then(|home| fallback_model(&home, run));
         status("working", &format!("{} → claude: working", run.label));
-        started = start(run, agent, &claude, &[])?;
-        code = watch(run, &mut started, began)?;
+        started = start(
+            run,
+            Agent::Claude,
+            &claude,
+            &crate::launch::model_args(model.clone()),
+        )?;
+        ran = (Agent::Claude, model);
+        code = watch(&mut started, began)?;
     }
-    if agent == Agent::Claude {
+    if ran.0 == Agent::Claude {
         let result = final_result(&fs::read_to_string(&started.jsonl).unwrap_or_default());
         fs::write(&run.out, result).with_context(|| format!("writing {}", run.out.display()))?;
     }
-    Ok((code, agent))
+    Ok((code, ran))
 }
 
 /// `kitchn headless`.
@@ -368,14 +544,19 @@ pub fn main(run: &Run) -> Result<()> {
         run.log().display()
     );
     let began = Instant::now();
-    let (code, _) = match run_agent(run, began) {
+    let (code, ran) = match run_agent(run, began) {
         Ok(done) => done,
         Err(e) => {
+            // A run that never ran still ends, with its failure.
+            note_ended(run, 1, (run.agent, model_in(&run.extra)));
             let _ = fs::write(&run.exit_file, "1\n");
             status("error", &format!("{}: failed to start", run.label));
             return Err(e);
         }
     };
+    // Before the exit code: once it is written the task reads finished, and
+    // its run is in the ledger by then.
+    note_ended(run, code, ran);
     fs::write(&run.exit_file, format!("{code}\n")).context("writing the exit code")?;
     print!("\r\x1b[K");
     let result = fs::read_to_string(&run.out).unwrap_or_default();
@@ -397,7 +578,10 @@ pub fn main(run: &Run) -> Result<()> {
             t / 60,
             t % 60
         );
-        let log = fs::read_to_string(run.log()).unwrap_or_default();
+        let mut log = fs::read_to_string(run.log()).unwrap_or_default();
+        if log.trim().is_empty() {
+            log = fs::read_to_string(run.jsonl()).unwrap_or_default();
+        }
         let lines: Vec<&str> = log.lines().collect();
         for l in lines.iter().skip(lines.len().saturating_sub(30)) {
             println!("{l}");
@@ -427,6 +611,17 @@ mod tests {
         );
         assert_eq!(verdict_word("verdict: Sound"), Some("sound"));
         assert_eq!(verdict_word("I approve of nothing here"), None);
+        // A subject whose name holds a verdict word is not the verdict.
+        assert_eq!(
+            verdict_word("Subject: acme-sound-verdict\nVerdict: revise\n"),
+            Some("revise")
+        );
+        assert_eq!(verdict_word("The verdict: sound, I think"), None);
+        assert_eq!(
+            verdict_word("  **Verdict**: approve"),
+            None,
+            "not the field"
+        );
     }
 
     #[test]
@@ -451,10 +646,15 @@ mod tests {
         assert!(!codex_unavailable("error: test failed in src/lib.rs"));
     }
 
+    fn run_id(s: &str) -> RunId {
+        s.parse().unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
     #[test]
     fn run_arguments_round_trip_in_order() {
-        let run = Run {
+        let mut run = Run {
             agent: Agent::Codex,
+            id: None,
             worktree: "/w".into(),
             out: "/t/review.md".into(),
             prompt: "brief".into(),
@@ -463,21 +663,233 @@ mod tests {
             label: "expedite #3".into(),
             extra: vec!["--model".into(), "m".into()],
         };
+        let tail = [
+            "codex",
+            "/w",
+            "/t/review.md",
+            "brief",
+            "/t/exit.code",
+            "/bin/codex",
+            "expedite #3",
+            "--model",
+            "m",
+        ];
+        assert_eq!(run.to_args().get(1..), Some(&tail.map(str::to_owned)[..]));
+        run.id = Some(run_id("acme-pr3-abc#9"));
         assert_eq!(
-            run.to_args(),
-            [
-                "headless",
-                "codex",
-                "/w",
-                "/t/review.md",
-                "brief",
-                "/t/exit.code",
-                "/bin/codex",
-                "expedite #3",
-                "--model",
-                "m"
-            ]
+            run.to_args().get(..3).map(<[String]>::to_vec),
+            Some(vec![
+                "headless".into(),
+                "--run".into(),
+                "acme-pr3-abc#9".into()
+            ])
         );
         assert_eq!(run.log(), PathBuf::from("/t/agent.log"));
+    }
+
+    #[test]
+    fn claude_usage_is_the_last_results_reported_tokens_only() {
+        let out = concat!(
+            r#"{"type":"result","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            "\n",
+            r#"{"type":"assistant"}"#,
+            "\n",
+            r#"{"type":"result","result":"Verdict: sound","usage":{"input_tokens":120,"cache_creation_input_tokens":30,"cache_read_input_tokens":4000,"output_tokens":55}}"#,
+            "\n"
+        );
+        assert_eq!(
+            claude_usage(out),
+            Some(kitchn_core::Usage {
+                input_tokens: 120,
+                output_tokens: 55,
+                cache_read_tokens: 4000,
+                cache_write_tokens: 30,
+            })
+        );
+        assert_eq!(claude_usage(""), None);
+        assert_eq!(
+            claude_usage(r#"{"type":"result","result":"x"}"#),
+            None,
+            "no usage reported: none, not zero"
+        );
+        assert_eq!(
+            claude_usage(r#"{"type":"result","usage":{"output_tokens":5}}"#),
+            None,
+            "half a report is not filled in"
+        );
+    }
+
+    #[test]
+    fn codex_usage_adds_its_turns_and_keeps_cached_input_apart() {
+        let out = concat!(
+            r#"{"type":"thread.started","thread_id":"t"}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}"#,
+            "\n",
+            "not json\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":200,"output_tokens":10}}"#,
+            "\n"
+        );
+        assert_eq!(
+            codex_usage(out),
+            Some(kitchn_core::Usage {
+                input_tokens: 800,
+                output_tokens: 60,
+                cache_read_tokens: 400,
+                cache_write_tokens: 0,
+            })
+        );
+        assert_eq!(codex_usage(""), None);
+        assert_eq!(
+            codex_usage(r#"{"type":"turn.failed","error":{"message":"usage limit"}}"#),
+            None
+        );
+        assert_eq!(
+            codex_usage(r#"{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":9,"output_tokens":1}}"#)
+                .map(|u| (u.input_tokens, u.cache_read_tokens)),
+            Some((0, 5)),
+            "a cache count past the input is held to it"
+        );
+    }
+
+    #[test]
+    fn codex_step_lines_are_commands_and_message_lines() {
+        let cmd = r#"{"type":"item.completed","item":{"id":"1","type":"command_execution","command":"cargo test","status":"completed"}}"#;
+        assert_eq!(codex_step_line(cmd), ["Bash cargo test"]);
+        let msg = r#"{"type":"item.completed","item":{"id":"2","type":"agent_message","text":"\nVerdict: sound\nmore"}}"#;
+        assert_eq!(codex_step_line(msg), ["Verdict: sound"]);
+        let other = r#"{"type":"item.completed","item":{"id":"3","type":"file_change"}}"#;
+        assert_eq!(codex_step_line(other), ["file change"]);
+        assert!(codex_step_line(r#"{"type":"turn.started"}"#).is_empty());
+        assert!(codex_step_line("not json").is_empty());
+    }
+
+    /// A house with an inspection of `acme-i1` saved, its result written,
+    /// and the headless run that wrote it.
+    fn inspection(result: &str, agent: Agent) -> (tempfile::TempDir, kitchn_core::Home, Run) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = kitchn_core::Home::new(tmp.path());
+        let id =
+            kitchn_core::TaskId::new("acme-i1-inspect-1").unwrap_or_else(|e| unreachable!("{e}"));
+        let meta = kitchn_core::TaskMeta {
+            id: id.clone(),
+            role: kitchn_core::Role::Inspector,
+            repo: "o/acme".into(),
+            root: tmp.path().join("acme"),
+            worktree: None,
+            agent,
+            window: None,
+            block: None,
+            issue: None,
+            pr: None,
+            branch: None,
+            subject: kitchn_core::TaskId::new("acme-i1").ok(),
+            created_at: None,
+            released_at: None,
+            done: None,
+            extra: std::collections::BTreeMap::new(),
+        };
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&id);
+        let out = dir.join("inspection.md");
+        fs::write(&out, result).unwrap_or_else(|e| unreachable!("{e}"));
+        let run = Run {
+            agent,
+            id: Some(run_id("acme-i1-inspect-1#5")),
+            worktree: tmp.path().into(),
+            out,
+            prompt: "brief".into(),
+            exit_file: dir.join("exit.code"),
+            bin: "claude".into(),
+            label: "inspect".into(),
+            extra: vec!["--model".into(), "opus".into()],
+        };
+        (tmp, home, run)
+    }
+
+    #[test]
+    fn an_inspections_end_carries_its_run_verdict_findings_and_usage() {
+        let (_tmp, home, run) = inspection(
+            "Subject: acme-i1\nVerdict: revise\nFindings:\n1. [high] a: b\n2. [low] c: d\n",
+            Agent::Claude,
+        );
+        fs::write(
+            run.jsonl(),
+            r#"{"type":"result","usage":{"input_tokens":7,"output_tokens":3}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let end = ended(&run, &home, 0, (Agent::Claude, Some("opus".into())))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(end.run, run_id("acme-i1-inspect-1#5"));
+        assert_eq!(end.model.as_deref(), Some("opus"));
+        assert_eq!(end.verdict, Some(kitchn_core::Verdict::Revise));
+        assert_eq!(
+            end.findings,
+            Some(kitchn_core::Findings {
+                high: 1,
+                medium: 0,
+                low: 1
+            })
+        );
+        assert_eq!(end.usage.map(|u| u.output_tokens), Some(3));
+    }
+
+    #[test]
+    fn codexs_end_carries_the_usage_it_reported() {
+        let (_tmp, home, run) = inspection("Verdict: sound\n", Agent::Codex);
+        fs::write(
+            run.jsonl(),
+            r#"{"type":"turn.completed","usage":{"input_tokens":70,"cached_input_tokens":20,"output_tokens":4}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let end = ended(&run, &home, 0, (Agent::Codex, Some("gpt-6-sol".into())))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            end.usage
+                .map(|u| (u.input_tokens, u.cache_read_tokens, u.output_tokens)),
+            Some((50, 20, 4))
+        );
+    }
+
+    #[test]
+    fn a_fallback_takes_claudes_model_for_the_station() {
+        let (_tmp, home, run) = inspection("Verdict: sound\n", Agent::Codex);
+        assert_eq!(
+            fallback_model(&home, &run).as_deref(),
+            Some("opus"),
+            "no settings: kitchn's default for an inspector on Claude"
+        );
+        let mut c = kitchn_core::Config::for_name("Dana");
+        c.stations.inspector.agent = Some(Agent::Codex);
+        c.stations.inspector.model = Some("nova-3".into());
+        c.save(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            fallback_model(&home, &run).as_deref(),
+            Some("opus"),
+            "Codex's model is not Claude's"
+        );
+        c.stations.inspector.agent = None;
+        c.stations.inspector.model = Some("fable".into());
+        c.save(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(fallback_model(&home, &run).as_deref(), Some("fable"));
+        let mut unknown = run;
+        unknown.id = None;
+        assert_eq!(
+            fallback_model(&home, &unknown),
+            None,
+            "no run: no task to ask"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_has_no_verdict_and_a_run_not_noted_has_no_end() {
+        let (_tmp, home, mut run) = inspection("Verdict: sound\n", Agent::Claude);
+        let failed = ended(&run, &home, 1, (Agent::Claude, None)).unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            (failed.exit, failed.verdict, failed.findings),
+            (1, None, None)
+        );
+        run.id = None;
+        assert_eq!(ended(&run, &home, 0, (Agent::Claude, None)), None);
     }
 }

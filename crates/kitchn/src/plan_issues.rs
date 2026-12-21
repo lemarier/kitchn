@@ -729,16 +729,26 @@ fn extract_here(home: &Home, plan: &Plan) -> Result<()> {
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let out = dir.join("issues.txt");
     let _ = fs::remove_file(&out);
+    // The gardener's work, on Claude: its stream is what is read back.
+    let worker = crate::launch::Worker::at_post(
+        &crate::launch::project_config(home, &plan.meta.root)?,
+        kitchn_core::Post::Gardener,
+        &plan.meta.id,
+        (Some(Agent::Claude), None),
+        Agent::Claude,
+    );
     let run = crate::headless::Run {
-        agent: Agent::Claude,
+        agent: worker.agent,
+        id: Some(worker.run.clone()),
         worktree: wt,
         out: out.clone(),
         prompt: extract_prompt(&plan_md),
         exit_file: dir.join("exit.code"),
-        bin: crate::launch::agent_bin(Agent::Claude)?,
+        bin: crate::launch::agent_bin(worker.agent)?,
         label: "issues from plan".into(),
-        extra: crate::launch::model_args(Some("sonnet".into())),
+        extra: worker.model_args(),
     };
+    worker.note_started(home);
     crate::headless::main(&run)?;
     let items = match parse_answer(&fs::read_to_string(&out).unwrap_or_default()) {
         Ok(items) => items,

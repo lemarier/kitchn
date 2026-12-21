@@ -22,7 +22,8 @@ Steps of a rule's `do` list, in order:
                                   hook sent the agent back
   {"child": <seconds>}            leave a `sleep` running in the worktree
   {"status": "idle"}              report a program status (OSC 7501)
-  {"result": "<text>"}            a headless agent's final message
+  {"result": "<text>"}            a headless agent's final message (Codex
+                                  with --json also reports a turn's usage)
   {"exit": 0}                     stop now
 An interactive agent that has not exited reports idle and stays until its
 pane closes, as a `sleep` whose argv[0] is the agent's name.
@@ -157,6 +158,11 @@ def finish_headless(result, out):
     if out:
         with open(out, "w") as f:
             f.write(text + "\n")
+        if "--json" in sys.argv[1:]:
+            # `codex exec --json`: its turn's usage, as Codex reports it.
+            usage = {"input_tokens": 1200, "cached_input_tokens": 200, "output_tokens": 90}
+            print(json.dumps({"type": "turn.completed", "usage": usage}))
+            sys.stdout.flush()
         return
     print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
     print(json.dumps({"type": "result", "result": text}))

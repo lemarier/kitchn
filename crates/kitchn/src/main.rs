@@ -52,6 +52,7 @@ mod research;
 mod setup;
 mod setup_tui;
 mod sous;
+mod stats;
 mod status;
 #[cfg(test)]
 mod test_rex;
@@ -516,9 +517,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// What the run ledger says about the brigade's work.
+    Stats {
+        #[command(subcommand)]
+        what: StatsWhat,
+    },
     /// Runs one read-only worker in its pane (kitchn starts it; not by hand).
     #[command(hide = true)]
     Headless {
+        /// Its run in the house's run ledger.
+        #[arg(long)]
+        run: Option<kitchn_core::RunId>,
         /// claude or codex.
         agent: kitchn_core::Agent,
         /// The checkout it reads.
@@ -593,6 +602,17 @@ enum Command {
         /// Remove it; without this, only show what would go.
         #[arg(long)]
         confirm: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StatsWhat {
+    /// Per role and model: runs, inspection rounds until the work passed,
+    /// findings against it by severity, and the tokens agents reported.
+    Models {
+        /// The rows as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -782,6 +802,9 @@ fn run(cli: Cli) -> Result<()> {
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
         Command::Usage { json } => usage::run(json),
+        Command::Stats {
+            what: StatsWhat::Models { json },
+        } => stats::run_models(json),
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),
         Command::Done { task, why } => done::run_done(&task, &why.join(" ")),
@@ -930,6 +953,7 @@ fn run_memory(cmd: Command) -> Result<()> {
 /// `kitchn headless`.
 fn run_headless(cmd: Command) -> Result<()> {
     let Command::Headless {
+        run,
         agent,
         worktree,
         out,
@@ -944,6 +968,7 @@ fn run_headless(cmd: Command) -> Result<()> {
     };
     headless::main(&headless::Run {
         agent,
+        id: run,
         worktree,
         out,
         prompt,

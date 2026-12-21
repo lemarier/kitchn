@@ -15,11 +15,9 @@ use kitchn_core::{
 };
 
 use crate::cook::refuse_open;
-use crate::launch::{
-    agent_args, agent_bin, kitchn_exe, model_args, repo_place, tab_command, tab_env,
-};
+use crate::launch::{agent_args, agent_bin, kitchn_exe, repo_place, tab_command, tab_env};
 use crate::repo::{Repo, exclude_add};
-use crate::research::{Prepared, Start, choose_worker, detached_checkout, slug_or_time};
+use crate::research::{Prepared, Start, detached_checkout, slug_or_time};
 use crate::util::{now_utc, say};
 
 /// Which agents research the goal before the gardener plans it.
@@ -111,7 +109,7 @@ fn prepare_research(
     (id, slug, wt, base_sha, goal): (&TaskId, &str, &Path, &str, &str),
     agents: &[Agent],
 ) -> Result<Vec<Prepared>> {
-    let station = crate::launch::station(home, &repo.root, Post::Commis)?;
+    let config = crate::launch::project_config(home, &repo.root)?;
     let ids = agents
         .iter()
         .map(|a| TaskId::new(&format!("{id}-research-{a}")).map_err(anyhow::Error::from))
@@ -120,7 +118,7 @@ fn prepare_research(
         .zip(agents)
         .enumerate()
         .map(|(n, (rid, agent))| {
-            let (_, model) = choose_worker(Some(*agent), None, station.clone());
+            let (_, model) = config.worker(Post::Commis, Some(*agent), None, *agent);
             crate::research::prepare(
                 home,
                 repo,
@@ -222,6 +220,8 @@ trait TabOps {
     fn open_research(&self, p: Prepared, place: Place) -> Result<Pane>;
     /// Opens the gardener's pane, its agent waiting for the go file.
     fn open_gardener(&self, place: Place) -> Result<Pane>;
+    /// The gardener's agent was let start: a run for the ledger.
+    fn gardener_started(&self) {}
     /// Closes a pane kitchn opened (best effort).
     fn close(&self, block: &BlockId);
     /// Gives a pane the keys (best effort).
@@ -230,11 +230,9 @@ trait TabOps {
 
 /// The gardener, ready to open.
 struct Gardener<'a> {
-    id: &'a TaskId,
+    worker: crate::launch::Worker,
     slug: &'a str,
     wt: &'a Path,
-    agent: Agent,
-    model: Option<String>,
     brief: String,
     go: PathBuf,
 }
@@ -253,17 +251,22 @@ impl TabOps for RexTab<'_> {
 
     fn open_gardener(&self, place: Place) -> Result<Pane> {
         let g = &self.gardener;
-        let mut args = agent_args(g.agent, model_args(g.model.clone()));
+        let mut args = agent_args(g.worker.agent, g.worker.model_args());
         args.push("--".into());
         args.push(g.brief.clone());
-        let program = agent_bin(g.agent)?;
-        Ok(self.rex.open(&Launch {
+        let program = agent_bin(g.worker.agent)?;
+        let pane = self.rex.open(&Launch {
             title: format!("plan: {}", g.slug),
             cwd: g.wt.to_path_buf(),
-            env: tab_env(self.home, g.id.as_str(), g.wt),
+            env: tab_env(self.home, g.worker.task_id(), g.wt),
             command: tab_command("/bin/sh", &gated(&g.go, GATE_TENTHS, &program, &args)),
             place,
-        })?)
+        })?;
+        Ok(pane)
+    }
+
+    fn gardener_started(&self) {
+        self.gardener.worker.note_started(self.home);
     }
 
     fn close(&self, block: &BlockId) {
@@ -345,6 +348,7 @@ fn open_tab(
         crate::research::release_unlaunched(home, meta);
         return Err(e);
     }
+    ops.gardener_started();
     if first.is_some() {
         ops.focus(&pane.block);
     }
@@ -544,8 +548,8 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;
-    let station = crate::launch::station(&home, &repo.root, Post::Gardener)?;
-    let (agent, model) = choose_worker(args.agent, args.model, station);
+    let config = crate::launch::project_config(&home, &repo.root)?;
+    let (agent, model) = config.worker(Post::Gardener, args.agent, args.model, Agent::Claude);
     crate::launch::agent_bin(agent)?;
     for a in args.research.agents() {
         crate::launch::agent_bin(*a)?;
@@ -601,15 +605,14 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
         let mut meta = gardener_meta(&repo, &id, &wt, agent, (goal, &base_sha, &research));
         crate::launch::save_new_in_worktree(&home, &meta)?;
         let go = tdir.join(GO_FILE);
+        let worker = crate::launch::Worker::new(&id, kitchn_core::RunRole::Gardener, agent, model);
         let ops = RexTab {
             home: &home,
             rex: &rex,
             gardener: Gardener {
-                id: &id,
+                worker,
                 slug: &slug,
                 wt: &wt,
-                agent,
-                model,
                 brief,
                 go: go.clone(),
             },

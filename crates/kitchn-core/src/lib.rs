@@ -13,6 +13,7 @@ mod home;
 mod memory;
 mod question;
 mod rex;
+mod runs;
 mod state;
 mod task;
 mod time;
@@ -45,6 +46,11 @@ pub use question::{
     questions_checked, record as record_question,
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
+pub use runs::{
+    Ended as RunEnded, Findings, Ledger as RunLedger, RunEntry, RunId, RunRole,
+    Started as RunStarted, Usage, Verdict, parse as parse_runs, read as read_runs,
+    record as record_run,
+};
 pub use state::{
     COOK_REPORT, Cause, Mark, ORDER_AT, Observation, PLAN_DIR, RESUME_GRACE_SECS, RESUMED_AT,
     Staged, TaskState, collect, modified_secs, new_work_at, observe, observe_why, output_path,

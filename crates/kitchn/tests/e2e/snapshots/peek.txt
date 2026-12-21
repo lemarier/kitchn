@@ -2,6 +2,6 @@ shop-show-the-cart-total (show the cart total) · cook · working · claude · h
   branch e2e/show-the-cart-total
 
 ACTIVITY  newest last
-  <age>  event  <sha>  started with claude on e2e/show-the-cart-total
+  <age>  event  <sha>  started with claude (opus) on e2e/show-the-cart-total
   <age>  question  <sha>  asked Q1: Weekdays only?
   <age>  question  <sha>  the sous-chef answered Q1: weekdays only

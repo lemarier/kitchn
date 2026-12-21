@@ -12,6 +12,11 @@
 //! its question, so neither repeats; a failure after the owner recovered it
 //! is a new incident.
 //!
+//! A pane held at a prompt no question covers (a permission or trust
+//! dialog, Codex's command center, a state Rex cannot read) for
+//! [`HELD_PATIENCE_SECS`] is an incident too: one question to the owner,
+//! park or close, which ends by itself once the pane moves on.
+//!
 //! The watcher's `kitchn status --record` drives it ([`follow`]): every
 //! decision is taken under the house lock on the record as it is then, so
 //! two looks at once take one action.
@@ -47,6 +52,10 @@ pub const START_WINDOW_SECS: u64 = 90;
 /// is asked.
 pub const RETRY_GRACE_SECS: u64 = 600;
 
+/// How long a pane stays held at a prompt before the owner is asked: one
+/// answered in its tab meanwhile asks nothing.
+pub const HELD_PATIENCE_SECS: u64 = 600;
+
 /// The record's mark that keeps a worktree from dishwash and clean (the
 /// one `kitchn protect` and new cooks set).
 const PROTECTED_AT: &str = "protected_at";
@@ -71,12 +80,17 @@ pub struct Incident {
     pub cause: Cause,
     /// When it was first seen (UTC).
     pub at: String,
-    /// The run it failed in: when that run started (UTC).
+    /// The run it failed in: its id in the run ledger; for a task the
+    /// ledger does not know (one from before it), the task and when its
+    /// failure was first seen ([`keyed_run`]).
     #[serde(default)]
     pub run: String,
     /// Whether it failed on start.
     #[serde(default)]
     pub start_failure: bool,
+    /// What holds the task: a failure, or a prompt in its pane.
+    #[serde(default, skip_serializing_if = "Stuck::is_failed")]
+    pub on: Stuck,
     /// The one automatic retry, once taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried: Option<Retried>,
@@ -90,6 +104,60 @@ pub struct Incident {
     /// How it ended; an ended incident is history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<Closed>,
+}
+
+/// What holds a stuck task.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Stuck {
+    /// Its run failed.
+    #[default]
+    Failed,
+    /// Its pane is held at a prompt no question covers.
+    Held {
+        /// The blocked state's kind, as the state reader names it
+        /// (`permission`, `trust`, `stalled`, `unknown`, …).
+        prompt: String,
+    },
+}
+
+impl Stuck {
+    /// Whether it is a failure.
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        match self {
+            Self::Failed => true,
+            Self::Held { .. } => false,
+        }
+    }
+
+    /// What holds a task in `state` that nobody else waits on: a prompt
+    /// other than a question to the sous-chef (`question`) or a plan
+    /// before the owner (`owner`), both on someone's list already.
+    #[must_use]
+    pub fn held(state: &TaskState) -> Option<Self> {
+        match state {
+            TaskState::Blocked(kind) if kind != "question" && kind != "owner" => Some(Self::Held {
+                prompt: kind.clone(),
+            }),
+            TaskState::Blocked(_)
+            | TaskState::Working
+            | TaskState::Done
+            | TaskState::Failed
+            | TaskState::Starting => None,
+        }
+    }
+}
+
+/// The words for a held pane's `prompt`.
+fn held_at(prompt: &str) -> String {
+    match prompt {
+        "permission" => "a permission prompt".into(),
+        "trust" => "a folder-trust dialog".into(),
+        "stalled" => "Codex's command center, with no task running".into(),
+        "unknown" => "a state Rex cannot read".into(),
+        other => format!("a {other} prompt"),
+    }
 }
 
 /// The automatic retry of an incident.
@@ -187,7 +255,8 @@ pub enum Ending {
     Parked,
     /// Closed by the owner: done, kept as it is.
     Closed,
-    /// A later inspection round replaced it.
+    /// A later inspection round replaced it, or a failure of the held
+    /// pane's run: that failure is an incident of its own.
     Superseded,
 }
 
@@ -243,6 +312,12 @@ pub struct Failure {
     pub fell_back: bool,
     /// The run and pane it was seen in.
     pub seen: Seen,
+    /// When it was first seen (UTC), when known: one first seen long ago
+    /// (a failure from before kitchn followed failures) is asked about,
+    /// never retried.
+    pub since: Option<String>,
+    /// What holds the task.
+    pub on: Stuck,
 }
 
 /// The run and pane a failure was seen in: acted on only while the task
@@ -366,15 +441,22 @@ fn plan(meta: &TaskMeta, failure: &Failure, now: &str) -> (Incident, Step) {
                 n,
                 cause: failure.cause.clone(),
                 at: now.to_owned(),
-                run: failure.seen.run.clone(),
+                run: keyed_run(&meta.id, failure),
                 start_failure: failure.on_start,
+                on: failure.on.clone(),
                 retried: None,
                 asked: None,
                 decided: None,
                 closed: None,
             };
-            let retry = failure
-                .on_start
+            // A failure that sat unseen past the retry's grace is the
+            // owner's: a run started now would not be the one that failed.
+            let late = failure
+                .since
+                .as_deref()
+                .and_then(|since| elapsed(since, now))
+                .is_some_and(|secs| secs > RETRY_GRACE_SECS);
+            let retry = (failure.on_start && !late)
                 .then(|| retry_for(meta, failure.cause.kind, failure.fell_back))
                 .flatten();
             match retry {
@@ -419,20 +501,44 @@ pub fn question(meta: &TaskMeta, incident: &Incident) -> Question {
         .as_ref()
         .map(|r| format!(" (retried once {}, which failed too)", r.how))
         .unwrap_or_default();
-    let (options, recover) = match meta.role {
-        Role::Cook => (vec![RECOVER, PARK, CLOSE], "recover restarts the cook, "),
-        Role::Inspector => (
-            vec![RECOVER, PARK, CLOSE],
-            "recover runs the inspection again, ",
-        ),
-        Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter => (vec![PARK, CLOSE], ""),
+    let recover = match (&incident.on, meta.role) {
+        (Stuck::Failed, Role::Cook) => "recover restarts the cook, ",
+        (Stuck::Failed, Role::Inspector) => "recover runs the inspection again, ",
+        // Its agent still runs: kitchn never restarts a running agent.
+        (Stuck::Held { .. }, _) => "answer it in its tab and this question ends by itself; ",
+        (Stuck::Failed, Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter) => "",
     };
     Question {
         text: format!(
             "{} is stuck: {}{retried}. {recover}park keeps it aside with its worktree and branch, close marks it done (nothing is deleted).",
-            meta.id, incident.cause
+            meta.id,
+            plight(&incident.on, &incident.cause)
         ),
-        options: options.into_iter().map(str::to_owned).collect(),
+        options: options(meta.role, &incident.on)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+/// The answers a stuck question about a task of `role` offers: recover
+/// only for a failed cook or inspection.
+fn options(role: Role, on: &Stuck) -> Vec<&'static str> {
+    match (on, role) {
+        (Stuck::Failed, Role::Cook | Role::Inspector) => vec![RECOVER, PARK, CLOSE],
+        (Stuck::Held { .. }, _)
+        | (Stuck::Failed, Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter) => {
+            vec![PARK, CLOSE]
+        }
+    }
+}
+
+/// What a task is stuck on, in words: its failure's cause, or the prompt
+/// its pane is held at.
+fn plight(on: &Stuck, cause: &Cause) -> String {
+    match on {
+        Stuck::Failed => cause.to_string(),
+        Stuck::Held { prompt } => format!("held at {} in its tab", held_at(prompt)),
     }
 }
 
@@ -450,6 +556,17 @@ fn run_of(home: &Home, meta: &TaskMeta) -> String {
         .ok()
         .and_then(|ledger| ledger.latest_run(&meta.id).map(ToString::to_string))
         .unwrap_or_else(|| started_at(meta))
+}
+
+/// The run an incident of task `id` is keyed by: the failed run's id in
+/// the ledger, else (a task from before the ledger) the task and when its
+/// failure was first seen, so an old failure is asked about once.
+fn keyed_run(id: &TaskId, failure: &Failure) -> String {
+    if failure.seen.run.parse::<kitchn_core::RunId>().is_ok() {
+        return failure.seen.run.clone();
+    }
+    let at = failure.since.as_deref().unwrap_or(&failure.seen.run);
+    format!("{id}@{at}")
 }
 
 /// The structured id of `meta`'s `incident`, as its question carries it.
@@ -549,7 +666,10 @@ fn settle_failure(
         Step::Ask => Act::Asked(ask_held(home, held, &meta, &mut incident, now)?),
     };
     home.update_held(held, id, |m| put(m, &incident))?;
-    file_on_run(home, &failure.seen.run, incident.n, &failure.cause, now);
+    // A held pane's run has not failed.
+    if failure.on.is_failed() {
+        file_on_run(home, &failure.seen.run, incident.n, &failure.cause, now);
+    }
     Ok(act)
 }
 
@@ -631,6 +751,17 @@ fn withdraw(home: &Home, held: &HouseLock, asked: &Asked, why: &str) -> Result<(
 /// at work again after the owner was asked (a retry at work is not yet a
 /// success: its own failure must still reach the owner).
 fn ending_of(incident: &Incident, state: &TaskState) -> Option<Ending> {
+    if let Stuck::Held { .. } = incident.on {
+        // A held pane's incident lasts while it is held, and only then.
+        return match state {
+            // Its run failed: the failure's own incident replaces it.
+            TaskState::Failed => Some(Ending::Superseded),
+            TaskState::Blocked(_) if Stuck::held(state).is_some() => None,
+            TaskState::Done | TaskState::Working | TaskState::Starting | TaskState::Blocked(_) => {
+                Some(Ending::Resumed)
+            }
+        };
+    }
     match state {
         TaskState::Done => Some(Ending::Resumed),
         TaskState::Working | TaskState::Starting | TaskState::Blocked(_)
@@ -744,7 +875,10 @@ fn follow_in(
 ) -> Result<()> {
     if *state != TaskState::Failed {
         if open(meta).and_then(|i| ending_of(&i, state)).is_none() {
-            return Ok(());
+            return match Stuck::held(state) {
+                Some(on) => hold(home, meta, state, on, &now_utc()),
+                None => Ok(()),
+            };
         }
         let Some(held) = home.try_lock(FOLLOW_PATIENCE)? else {
             return Ok(());
@@ -757,6 +891,23 @@ fn follow_in(
     }
     if left_alone(meta) {
         return Ok(());
+    }
+    // A held pane whose run failed: its question gives way to the
+    // failure's, which says why and offers recover.
+    if open(meta).and_then(|i| ending_of(&i, state)).is_some() {
+        let Some(held) = home.try_lock(FOLLOW_PATIENCE)? else {
+            return Ok(());
+        };
+        let current = home.load(&meta.id)?;
+        if let Some(by) = open(&current).and_then(|i| ending_of(&i, state)) {
+            close_held(home, &held, &meta.id, by, None, &now_utc())?;
+        }
+        drop(held);
+        let after = home.load(&meta.id)?;
+        if open(&after).is_some() {
+            return Ok(());
+        }
+        return follow_in(home, rex, &after, seen, state);
     }
     let now = now_utc();
     let later = superseder(home, meta)?;
@@ -783,7 +934,41 @@ fn follow_in(
     };
     let act = settle_failure(home, &held, &meta.id, &failure, &now)?;
     drop(held);
-    carry_out(home, meta, &failure.cause, &act);
+    carry_out(home, meta, &failure.cause, &failure.on, &act);
+    Ok(())
+}
+
+/// What a recorded look at `meta`, its pane held `on` a prompt in
+/// `state`, does: once held past [`HELD_PATIENCE_SECS`] with no incident
+/// open, one question to the owner, keyed by the run and when the hold was
+/// first seen.
+fn hold(home: &Home, meta: &TaskMeta, state: &TaskState, on: Stuck, now: &str) -> Result<()> {
+    if left_alone(meta) || open(meta).is_some() {
+        return Ok(());
+    }
+    let Some(since) = crate::status::settled_since(home, &meta.id, state) else {
+        return Ok(());
+    };
+    if elapsed(&since, now).is_none_or(|secs| secs < HELD_PATIENCE_SECS) {
+        return Ok(());
+    }
+    let failure = Failure {
+        cause: Cause {
+            kind: CauseKind::Unknown,
+            line: None,
+        },
+        on_start: false,
+        fell_back: false,
+        seen: Seen::of(home, meta),
+        since: Some(since),
+        on,
+    };
+    let Some(held) = home.try_lock(FOLLOW_PATIENCE)? else {
+        return Ok(());
+    };
+    let act = settle_failure(home, &held, &meta.id, &failure, now)?;
+    drop(held);
+    carry_out(home, meta, &failure.cause, &failure.on, &act);
     Ok(())
 }
 
@@ -833,13 +1018,45 @@ fn read_failure(home: &Home, rex: &RexCli, meta: &TaskMeta, seen: &Observation) 
         on_start: start_failure(&end),
         fell_back: dir.join("agent.used").is_file(),
         seen: Seen::of(home, meta),
+        since: failed_since(home, meta),
+        on: Stuck::Failed,
         cause,
     }
 }
 
+/// When `meta`'s failure was first known, from its own record, never from
+/// the look reading it: the earliest of the watcher's first record of it
+/// failed, its exit file, its result file and its run's end in the ledger,
+/// leaving out any time before its run started. A failure the watcher
+/// first records today, from a run that ended days ago, is old.
+fn failed_since(home: &Home, meta: &TaskMeta) -> Option<String> {
+    let started = crate::util::unix_from_utc(&started_at(meta)).unwrap_or(0);
+    let recorded = crate::status::settled_since(home, &meta.id, &TaskState::Failed)
+        .and_then(|at| crate::util::unix_from_utc(&at));
+    let exited = kitchn_core::modified_secs(&home.task_dir(&meta.id).join("exit.code"));
+    let result = kitchn_core::modified_secs(&kitchn_core::output_path(home, meta));
+    let ended = kitchn_core::read_runs(home).ok().and_then(|ledger| {
+        let run = ledger.latest_run(&meta.id)?.clone();
+        ledger.entries.iter().rev().find_map(|e| match e {
+            kitchn_core::RunEntry::Ended(end) if end.run == run => {
+                crate::util::unix_from_utc(&end.at)
+            }
+            kitchn_core::RunEntry::Ended(_)
+            | kitchn_core::RunEntry::Started(_)
+            | kitchn_core::RunEntry::Failed(_) => None,
+        })
+    });
+    [recorded, exited, result, ended]
+        .into_iter()
+        .flatten()
+        .filter(|at| *at >= started)
+        .min()
+        .map(crate::util::utc_from_unix)
+}
+
 /// Carries out `act`: a retry starts in the background and the sous-chef
 /// hears of it; a question is told to the sous-chef too.
-fn carry_out(home: &Home, meta: &TaskMeta, cause: &Cause, act: &Act) {
+fn carry_out(home: &Home, meta: &TaskMeta, cause: &Cause, on: &Stuck, act: &Act) {
     let line = match act {
         Act::Nothing => return,
         Act::Retry(how) => {
@@ -853,8 +1070,10 @@ fn carry_out(home: &Home, meta: &TaskMeta, cause: &Cause, act: &Act) {
             )
         }
         Act::Asked(q) => format!(
-            "kitchn: {} is stuck ({cause}); asked the owner as Q{q} (recover, park or close)",
-            meta.id
+            "kitchn: {} is stuck ({}); asked the owner as Q{q} ({})",
+            meta.id,
+            plight(on, cause),
+            options(meta.role, on).join(", ")
         ),
     };
     crate::activity::note(home, meta, kitchn_core::ActivityKind::Guard, &line);
@@ -986,7 +1205,7 @@ pub fn recover_in(home: &Home, rex: &RexCli, id: &TaskId, by: By) -> Result<()> 
                 let q = ask_held(home, &held, &meta, &mut i, &now_utc())?;
                 home.update_held(&held, id, |m| put(m, &i))?;
                 drop(held);
-                carry_out(home, &meta, &i.cause, &Act::Asked(q));
+                carry_out(home, &meta, &i.cause, &i.on, &Act::Asked(q));
             }
             Err(e)
         }
@@ -1569,7 +1788,7 @@ pub fn unpark(task: &str) -> Result<()> {
 /// it is open.
 #[must_use]
 pub fn shown_cause(meta: &TaskMeta) -> Option<String> {
-    open(meta).map(|i| i.cause.to_string())
+    open(meta).map(|i| plight(&i.on, &i.cause))
 }
 
 #[cfg(test)]

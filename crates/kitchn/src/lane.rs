@@ -72,7 +72,8 @@ pub fn aside(meta: &TaskMeta) -> Option<Aside> {
 }
 
 /// The lane of a task the record may set aside: parked whatever its
-/// state; a failure superseded or closed settled; else [`lane`].
+/// state; a failure superseded or closed, or a held pane closed, settled;
+/// else [`lane`].
 #[must_use]
 pub fn placed(
     aside: Option<Aside>,
@@ -83,14 +84,12 @@ pub fn placed(
 ) -> Lane {
     match (aside, state) {
         (Some(Aside::Parked), _) => Lane::Parked,
-        (Some(Aside::Superseded | Aside::Closed), TaskState::Failed) => Lane::Settled,
-        (
+        (Some(Aside::Superseded | Aside::Closed), TaskState::Failed)
+        | (Some(Aside::Closed), TaskState::Blocked(_)) => Lane::Settled,
+        (Some(Aside::Superseded) | None, TaskState::Blocked(_))
+        | (
             Some(Aside::Superseded | Aside::Closed) | None,
-            TaskState::Failed
-            | TaskState::Done
-            | TaskState::Working
-            | TaskState::Starting
-            | TaskState::Blocked(_),
+            TaskState::Failed | TaskState::Done | TaskState::Working | TaskState::Starting,
         ) => lane(state, settled, step, waiting),
     }
 }

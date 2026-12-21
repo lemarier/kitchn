@@ -45,6 +45,8 @@ fn failure(kind: CauseKind, on_start: bool) -> Failure {
             run: String::new(),
             block: None,
         },
+        since: None,
+        on: Stuck::Failed,
     }
 }
 
@@ -140,6 +142,77 @@ fn a_start_failure_is_retried_once_then_the_owner_is_asked_once() {
             q: 1
         })
     );
+}
+
+/// When a failure from before kitchn followed failures was first seen.
+const OLD: &str = "2026-12-18T17:12:11Z";
+
+#[test]
+fn an_old_failure_without_an_incident_is_asked_about_once_never_retried() {
+    let (_t, home) = house();
+    let m = task(
+        &home,
+        "acme-i1-inspect-1",
+        "inspector",
+        &serde_json::json!({}),
+    );
+    // A start failure kitchn first saw days ago: too late for a retry.
+    let mut old = failure(CauseKind::Model, true);
+    old.since = Some(OLD.into());
+    assert_eq!(settle(&home, &m.id, &old, LATE), Act::Asked(1));
+    for _ in 0..3 {
+        assert_eq!(settle(&home, &m.id, &old, LATE), Act::Nothing);
+    }
+    let qs = asked(&home);
+    assert_eq!(qs.len(), 1, "{qs:?}");
+    assert_eq!(qs[0].options, ["recover", "park", "close"]);
+    // The ledger does not know its run: keyed by the task and when its
+    // failure was first seen.
+    let key = qs[0].incident.clone().unwrap_or_else(|| unreachable!());
+    assert_eq!(key.run, format!("acme-i1-inspect-1@{OLD}"));
+    assert_eq!(key.n, 1);
+    let incident = open(&load(&home, &m.id)).unwrap_or_else(|| unreachable!());
+    assert_eq!(incident.retried, None);
+    // Seen within the grace, the same failure is retried as before.
+    let fresh = cook(&home, "acme-i2");
+    let mut recent = failure(CauseKind::Model, true);
+    recent.since = Some(T0.into());
+    assert!(matches!(
+        settle(&home, &fresh.id, &recent, T1),
+        Act::Retry(_)
+    ));
+}
+
+#[test]
+fn a_task_whose_incident_was_answered_is_not_asked_again() {
+    let (tmp, home) = house();
+    let rex = crate::test_rex::script(tmp.path(), "  *) exit 1 ;;");
+    let mut old = failure(CauseKind::Unknown, false);
+    old.since = Some(OLD.into());
+    let parked = cook(&home, "acme-i1");
+    let closed = cook(&home, "acme-i2");
+    let deciding = cook(&home, "acme-i3");
+    for m in [&parked, &closed, &deciding] {
+        assert!(matches!(settle(&home, &m.id, &old, LATE), Act::Asked(_)));
+    }
+    assert!(answer(&home, &rex, "acme", 1, "park", "owner").is_ok());
+    assert!(answer(&home, &rex, "acme", 2, "close", "owner").is_ok());
+    // An answer taken but not yet carried out.
+    home.update(&deciding.id, |m| {
+        if let Some(mut i) = open(m) {
+            i.decided = Some(Decided {
+                q: 3,
+                choice: Choice::Recover,
+                at: LATE.into(),
+            });
+            put(m, &i);
+        }
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    for m in [&parked, &closed, &deciding] {
+        assert_eq!(settle(&home, &m.id, &old, LATE), Act::Nothing, "{}", m.id);
+    }
+    assert_eq!(asked(&home).len(), 3);
 }
 
 #[test]
@@ -502,7 +575,7 @@ fn a_stuck_question_names_its_incident_and_acts_only_on_it() {
         q.incident,
         Some(kitchn_core::IncidentRef {
             task: a.id.clone(),
-            run: T0.into(),
+            run: format!("acme-i1@{T0}"),
             n: 1
         })
     );
@@ -672,6 +745,7 @@ fn an_incident_reads_back_as_written() {
         at: T0.into(),
         run: T0.into(),
         start_failure: true,
+        on: Stuck::Failed,
         retried: Some(Retried {
             at: T0.into(),
             how: Retry::OtherAgent {
@@ -695,8 +769,23 @@ fn an_incident_reads_back_as_written() {
     );
     assert_eq!(v["cause"]["kind"], "quota");
     assert_eq!(v["decided"]["choice"], "recover");
+    // A failure, the incidents written before holds, writes no kind.
+    assert!(v.get("on").is_none(), "{v}");
     let back: Incident = serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"));
     assert_eq!(back, incident);
+    let held = Incident {
+        on: Stuck::Held {
+            prompt: "permission".into(),
+        },
+        ..incident
+    };
+    let v = serde_json::to_value(&held).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        v["on"],
+        serde_json::json!({"kind": "held", "prompt": "permission"})
+    );
+    let back: Incident = serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(back, held);
     // A record with junk in its place has no incident.
     let (_t, home) = house();
     let m = task(
@@ -846,4 +935,198 @@ fn a_cook_recovery_cut_short_after_its_new_pane_is_finished_by_the_same_answer()
         "{}",
         crate::test_rex::calls(tmp.path())
     );
+}
+
+/// The watcher recorded `state` for the task, first seen `at`.
+fn observe(home: &Home, id: &TaskId, state: &TaskState, at: &str) {
+    let v = serde_json::json!({"state": state, "cause": "rex status blocked", "at": at});
+    std::fs::write(
+        home.task_dir(id).join(crate::status::OBSERVED),
+        v.to_string(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+/// A recorded look at the task held in `state`, at `now`.
+fn look_held(home: &Home, id: &TaskId, state: &TaskState, now: &str) {
+    let on = Stuck::held(state).unwrap_or_else(|| unreachable!("{state} holds nothing"));
+    hold(home, &load(home, id), state, on, now).unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+fn blocked(kind: &str) -> TaskState {
+    TaskState::Blocked(kind.into())
+}
+
+#[test]
+fn only_a_prompt_nobody_waits_on_holds_a_task() {
+    for kind in ["permission", "trust", "stalled", "unknown", "input"] {
+        assert_eq!(
+            Stuck::held(&blocked(kind)),
+            Some(Stuck::Held {
+                prompt: kind.into()
+            })
+        );
+    }
+    // A question to the sous-chef, a plan before the owner: on a list.
+    for state in [
+        blocked("question"),
+        blocked("owner"),
+        TaskState::Working,
+        TaskState::Starting,
+        TaskState::Done,
+        TaskState::Failed,
+    ] {
+        assert_eq!(Stuck::held(&state), None, "{state}");
+    }
+}
+
+#[test]
+fn a_pane_held_at_a_prompt_is_asked_about_once_past_its_patience() {
+    let (tmp, home) = house();
+    let rex = crate::test_rex::script(tmp.path(), "  *) exit 1 ;;");
+    let m = cook(&home, "acme-i1");
+    let permission = blocked("permission");
+    observe(&home, &m.id, &permission, T0);
+    // Within its patience: the owner may answer it in the tab.
+    look_held(&home, &m.id, &permission, T1);
+    assert!(asked(&home).is_empty());
+    assert_eq!(latest(&load(&home, &m.id)), None);
+    for _ in 0..3 {
+        look_held(&home, &m.id, &permission, LATE);
+    }
+    let qs = asked(&home);
+    assert_eq!(qs.len(), 1, "{qs:?}");
+    let q = &qs[0];
+    // Its agent runs: recover is not offered.
+    assert_eq!(q.options, ["park", "close"]);
+    assert_eq!(q.recommended, None);
+    assert!(
+        q.text.starts_with(
+            "acme-i1 is stuck: held at a permission prompt in its tab. answer it in its tab"
+        ),
+        "{}",
+        q.text
+    );
+    assert_eq!(
+        q.incident.as_ref().map(|k| k.run.clone()),
+        Some(format!("acme-i1@{T0}"))
+    );
+    let incident = open(&load(&home, &m.id)).unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        shown_cause(&load(&home, &m.id)).as_deref(),
+        Some("held at a permission prompt in its tab")
+    );
+    // Its run did not fail: nothing in the ledger.
+    assert!(kitchn_core::read_runs(&home).map_or(true, |l| l.entries.is_empty()));
+    // It lasts while the pane is held, and ends once it moves on.
+    assert_eq!(ending_of(&incident, &permission), None);
+    assert_eq!(ending_of(&incident, &blocked("trust")), None);
+    // Its run failing ends it: the failure is an incident of its own.
+    assert_eq!(
+        ending_of(&incident, &TaskState::Failed),
+        Some(Ending::Superseded)
+    );
+    for state in [
+        TaskState::Working,
+        TaskState::Done,
+        TaskState::Starting,
+        blocked("question"),
+    ] {
+        assert_eq!(
+            ending_of(&incident, &state),
+            Some(Ending::Resumed),
+            "{state}"
+        );
+    }
+    {
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        close_held(&home, &held, &m.id, Ending::Resumed, None, LATE)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    assert!(!asked(&home)[0].is_open());
+    // Held again later: a new incident, with its own question.
+    observe(&home, &m.id, &permission, LATE);
+    look_held(&home, &m.id, &permission, LATE);
+    assert_eq!(asked(&home).len(), 1);
+    look_held(&home, &m.id, &permission, "2026-12-21T12:00:00Z");
+    let qs = asked(&home);
+    assert_eq!(qs.len(), 2, "{qs:?}");
+    assert_eq!(
+        qs[1].incident.as_ref().map(|k| (k.run.clone(), k.n)),
+        Some((format!("acme-i1@{LATE}"), 2))
+    );
+    // Closed by the owner: out of the stuck lane though its pane is held.
+    assert_eq!(lane_of(&home, &m.id, &permission), Lane::NeedsYou);
+    assert!(answer(&home, &rex, "acme", 2, "close", "owner").is_ok());
+    assert_eq!(lane_of(&home, &m.id, &permission), Lane::Settled);
+    look_held(&home, &m.id, &permission, "2026-12-21T13:00:00Z");
+    assert_eq!(asked(&home).len(), 2);
+}
+
+#[test]
+fn a_held_pane_already_followed_or_set_aside_asks_nothing() {
+    let (_t, home) = house();
+    let permission = blocked("permission");
+    // A failure's retry at work in a pane now held: that incident stands.
+    let retrying = cook(&home, "acme-i1");
+    assert!(matches!(
+        settle(&home, &retrying.id, &failure(CauseKind::Quota, true), T0),
+        Act::Retry(_)
+    ));
+    let parked = cook(&home, "acme-i2");
+    assert!(park_in(&home, &parked.id, "on hold", None).unwrap_or_else(|e| unreachable!("{e}")));
+    // Never recorded held: how long it has been is unknown.
+    let unseen = cook(&home, "acme-i3");
+    for m in [&retrying, &parked] {
+        observe(&home, &m.id, &permission, T0);
+    }
+    observe(&home, &unseen.id, &blocked("trust"), T0);
+    for m in [&retrying, &parked, &unseen] {
+        look_held(&home, &m.id, &permission, LATE);
+    }
+    assert!(asked(&home).is_empty());
+    assert_eq!(latest(&load(&home, &parked.id)), None);
+    assert_eq!(latest(&load(&home, &unseen.id)), None);
+}
+
+#[test]
+fn a_held_pane_that_fails_trades_its_question_for_the_failures() {
+    let (tmp, home) = house();
+    let rex = crate::test_rex::script(tmp.path(), "  *) exit 1 ;;");
+    let m = task(
+        &home,
+        "acme-i1-inspect-1",
+        "inspector",
+        &serde_json::json!({}),
+    );
+    let trust = blocked("trust");
+    observe(&home, &m.id, &trust, T0);
+    look_held(&home, &m.id, &trust, LATE);
+    assert_eq!(asked(&home)[0].options, ["park", "close"]);
+    // Its pane is gone, with no result: the run failed.
+    let gone = Observation {
+        state: TaskState::Failed,
+        cause: kitchn_core::Cause::PaneGone,
+        result: Mark::Missing,
+    };
+    for _ in 0..2 {
+        follow_in(&home, &rex, &load(&home, &m.id), &gone, &TaskState::Failed)
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+    }
+    let qs = asked(&home);
+    assert_eq!(qs.len(), 2, "{qs:?}");
+    // The hold's question withdrawn by kitchn; the failure's open, with
+    // recover.
+    assert_eq!(qs[0].answered_by.as_deref(), Some("kitchn"));
+    assert!(qs[1].is_open());
+    assert_eq!(qs[1].options, ["recover", "park", "close"]);
+    assert!(
+        qs[1]
+            .text
+            .starts_with("acme-i1-inspect-1 is stuck: unknown"),
+        "{}",
+        qs[1].text
+    );
+    let incident = open(&load(&home, &m.id)).unwrap_or_else(|| unreachable!());
+    assert_eq!((incident.n, incident.on), (2, Stuck::Failed));
 }

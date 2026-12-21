@@ -76,12 +76,25 @@ fn settle(prev: Option<&Observed>, seen: &Observation, at: &str) -> Settled {
     }
 }
 
-/// The state the watcher last settled for a task (`status --record`).
-fn last_settled(home: &Home, id: &TaskId) -> Option<TaskState> {
+/// What the watcher last recorded for a task (`status --record`).
+fn observed(home: &Home, id: &TaskId) -> Option<Observed> {
     fs::read_to_string(home.task_dir(id).join(OBSERVED))
         .ok()
         .and_then(|t| serde_json::from_str::<Observed>(&t).ok())
-        .map(|o| o.state)
+}
+
+/// The state the watcher last settled for a task (`status --record`).
+fn last_settled(home: &Home, id: &TaskId) -> Option<TaskState> {
+    observed(home, id).map(|o| o.state)
+}
+
+/// When the watcher first saw a task in `state` (UTC), if that is the
+/// state it settled last: how long a failure or a held pane has lasted.
+#[must_use]
+pub fn settled_since(home: &Home, id: &TaskId, state: &TaskState) -> Option<String> {
+    observed(home, id)
+        .filter(|o| o.state == *state && o.failing.is_none())
+        .map(|o| o.at)
 }
 
 /// A reader's state for a task that does not record it (the board, plain

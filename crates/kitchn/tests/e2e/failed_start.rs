@@ -420,3 +420,105 @@ fn a_parked_task_leaves_the_stuck_ones_and_comes_back() {
     k.kitchn(&["unpark", &id]).ok("kitchn unpark");
     assert!(stuck(&k));
 }
+
+/// When the aged inspection below started, ended (its exit file), and
+/// was first seen failed by the watcher of the time.
+const STARTED_LONG_AGO: &str = "2026-12-16T20:46:57Z";
+const ENDED_LONG_AGO: &str = "2026-12-16T20:47:57Z";
+const FAILED_LONG_AGO: &str = "2026-12-18T17:12:11Z";
+
+/// Makes failed task `id` look as one from before kitchn followed
+/// failures: started days ago and ended within a minute (a start failure),
+/// with no incident and no run in the ledger; first seen failed long ago
+/// when `seen_before`, else never looked at by a watcher.
+fn age(k: &Kitchen, id: &str, seen_before: bool) {
+    let dir = k.kr_home().join("tasks").join(id);
+    let meta_path = dir.join("meta.json");
+    let mut meta = crate::harness::read_json(&meta_path);
+    if let Some(m) = meta.as_object_mut() {
+        m.insert("created_at".into(), json!(STARTED_LONG_AGO));
+        m.remove("incident");
+    }
+    fs::write(&meta_path, meta.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+    // A minute after it started.
+    let ended = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_454_077);
+    fs::File::options()
+        .write(true)
+        .open(dir.join("exit.code"))
+        .and_then(|f| f.set_modified(ended))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let observed = dir.join("observed.json");
+    if seen_before {
+        fs::write(
+            &observed,
+            json!({"state": "failed", "cause": "exit code 1, no result", "at": FAILED_LONG_AGO})
+                .to_string(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    } else if observed.exists() {
+        fs::remove_file(&observed).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    let ledger = k.kr_home().join("runs.jsonl");
+    let kept: String = fs::read_to_string(&ledger)
+        .unwrap_or_default()
+        .split_inclusive('\n')
+        .filter(|l| !l.contains(&format!("\"{id}#")))
+        .collect();
+    fs::write(&ledger, kept).unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+#[test]
+fn a_failure_from_before_incidents_is_one_question_after_a_sweep() {
+    old_failure_is_one_question(true);
+}
+
+#[test]
+fn a_failure_no_watcher_recorded_is_aged_by_its_own_record() {
+    old_failure_is_one_question(false);
+}
+
+/// An inspection that failed on start days ago, recorded by a watcher
+/// then or not (`seen_before`): the sweeps ask the owner once and never
+/// retry it.
+fn old_failure_is_one_question(seen_before: bool) {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([
+        {"when": "# Inspector brief", "do": [{"print": MODEL_ERROR}, {"exit": 1}]},
+        cooking()
+    ]));
+    let cook = cooked(&k);
+    k.kitchn(&["inspect", "--agent", "codex", "--model", "gpt-bad", &cook])
+        .ok("kitchn inspect");
+    let first = format!("{cook}-inspect-1");
+    // It failed while nobody recorded looks, as before incidents shipped.
+    wait_for(&format!("{first} to fail"), || {
+        rows(&k, false)
+            .into_iter()
+            .find(|r| r["id"] == first.as_str() && r["state"] == "failed")
+    });
+    k.settle();
+    age(&k, &first, seen_before);
+    let runs = k.agent_runs().len();
+
+    // The watcher's sweeps: one question, and no retry days late.
+    let row = watch_until(&k, &first, "failed");
+    rows_twice(&k);
+    let qs = k.questions("shop-sous");
+    assert_eq!(qs.len(), 1, "{qs:?}");
+    assert_eq!(qs[0]["about"], first.as_str());
+    assert_eq!(qs[0]["options"], json!(["recover", "park", "close"]));
+    assert_eq!(
+        qs[0]["incident"]["run"],
+        format!("{first}@{ENDED_LONG_AGO}").as_str()
+    );
+    let text = qs[0]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.starts_with(&format!("{first} is stuck: model not found:")),
+        "{text}"
+    );
+    assert_eq!(row["incident"]["cause"]["kind"], "model", "{row}");
+    assert!(row["incident"]["retried"].is_null(), "{row}");
+    assert_eq!(k.agent_runs().len(), runs);
+    assert!(k.task(&format!("{cook}-inspect-2")).is_null());
+}

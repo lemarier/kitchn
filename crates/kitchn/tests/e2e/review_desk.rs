@@ -22,12 +22,15 @@ fn workbench(k: &Kitchen) -> PathBuf {
     work
 }
 
-/// Commits `file` with `text` on `branch` (made from `from`); its head.
+/// Commits `file` with `text` on `branch` (made from `from`); its head. The
+/// message names the branch: the same change on two branches within one second
+/// would otherwise be one commit, with one id.
 fn commit(k: &Kitchen, work: &Path, branch: &str, from: &str, file: &str, text: &str) -> String {
     k.git(work, &["checkout", "-q", "-B", branch, from]);
     fs::write(work.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
     k.git(work, &["add", file]);
-    k.git(work, &["commit", "-q", "-m", &format!("feat: {file}")]);
+    let message = format!("feat: {file}\n\nOn {branch}.");
+    k.git(work, &["commit", "-q", "-m", &message]);
     k.git(work, &["rev-parse", "HEAD"])
 }
 

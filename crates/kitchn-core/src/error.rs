@@ -139,6 +139,28 @@ pub enum Error {
         /// Who would have asked one.
         task: String,
     },
+    /// An answer meant for one question, with several open: which one it
+    /// settles is not for kitchn to guess.
+    #[error("{task} has {count} open questions; name one with --q: {listed}")]
+    SeveralOpen {
+        /// Who asked them.
+        task: String,
+        /// How many are open.
+        count: usize,
+        /// "Q1 text · Q2 text".
+        listed: String,
+    },
+    /// A line of the questions record that does not read: what it held is
+    /// unknown, so no answer is picked from the rest.
+    #[error(
+        "{path}: line {line} does not read, so which question is open is unknown; repair it, then answer with --q"
+    )]
+    Unreadable {
+        /// The record's path.
+        path: PathBuf,
+        /// The line, from 1.
+        line: usize,
+    },
     /// A `rex` command failed or answered something unexpected.
     #[error("rex {command}: {message}")]
     Rex {

@@ -161,6 +161,26 @@ pub fn questions(home: &Home, id: &TaskId) -> Vec<Question> {
         .collect()
 }
 
+/// A task's questions, refusing a line that does not read.
+fn questions_strict(home: &Home, id: &TaskId) -> Result<Vec<Question>> {
+    let p = path(home, id);
+    let text = match fs::read_to_string(&p) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(source) => return Err(Error::Read { path: p, source }),
+    };
+    text.lines()
+        .zip(1..)
+        .filter(|(l, _)| !l.trim().is_empty())
+        .map(|(l, line)| {
+            serde_json::from_str(l).map_err(|_| Error::Unreadable {
+                path: p.clone(),
+                line,
+            })
+        })
+        .collect()
+}
+
 fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
     let p = path(home, id);
     if let Some(dir) = p.parent() {
@@ -263,6 +283,9 @@ pub enum Pick {
         /// A question this answer leaves open.
         except: Option<u32>,
     },
+    /// The one open question: refused when none or several are open, or
+    /// when a line of the record does not read.
+    Sole,
 }
 
 /// Claims the task's questions for an answer (see [`claim`]) and, once
@@ -304,8 +327,10 @@ pub fn answer(
 /// # Errors
 /// [`Error::AlreadyAnswered`] for a question whose answer was delivered,
 /// [`Error::NoQuestion`] for a number never asked, [`Error::NothingOpen`]
-/// when no question is open for [`Pick::Open`]; otherwise when the
-/// questions cannot be written.
+/// when no question is open for [`Pick::Open`] or [`Pick::Sole`],
+/// [`Error::SeveralOpen`] when several are for [`Pick::Sole`] and
+/// [`Error::Unreadable`] when a line of the record does not read for it;
+/// otherwise when the questions cannot be written.
 pub fn claim(
     home: &Home,
     held: &HouseLock,
@@ -316,6 +341,11 @@ pub fn claim(
     now: &str,
 ) -> Result<Vec<u32>> {
     edit(home, held, id, |all| {
+        if pick == Pick::Sole {
+            // Read again, strictly: a line the lenient read skipped may be
+            // an open question.
+            questions_strict(home, id)?;
+        }
         let picked: Vec<u32> = match pick {
             Pick::One(n) => {
                 let q = all
@@ -338,6 +368,21 @@ pub fn claim(
                 .filter(|q| q.is_open() && except != Some(q.n))
                 .map(|q| q.n)
                 .collect(),
+            Pick::Sole => {
+                let open: Vec<&Question> = all.iter().filter(|q| q.is_open()).collect();
+                if let [_, _, ..] = open.as_slice() {
+                    return Err(Error::SeveralOpen {
+                        task: id.to_string(),
+                        count: open.len(),
+                        listed: open
+                            .iter()
+                            .map(|q| format!("Q{} {}", q.n, q.text))
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    });
+                }
+                open.iter().map(|q| q.n).collect()
+            }
         };
         if picked.is_empty() {
             return Err(Error::NothingOpen {
@@ -445,6 +490,56 @@ mod tests {
         };
         home.save(&m).unwrap_or_else(|e| unreachable!("{e}"));
         m
+    }
+
+    #[test]
+    fn sole_takes_the_one_open_question_and_refuses_none_or_several() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let sole = |text: &str| {
+            answer_open(&home, &id, Pick::Sole, text, "owner", "t2").map_err(|e| e.to_string())
+        };
+        assert_eq!(sole("yes"), Err("r-sous has no open question".to_owned()));
+        for text in ["Ship it?", "Rename it?"] {
+            record(&home, &id, Asking::text(text), "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        assert_eq!(
+            sole("yes"),
+            Err(
+                "r-sous has 2 open questions; name one with --q: Q1 Ship it? · Q2 Rename it?"
+                    .to_owned()
+            )
+        );
+        assert!(questions(&home, &id).iter().all(Question::is_open));
+        answer_open(&home, &id, Pick::One(1), "no", "owner", "t2")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(sole("keep it"), Ok(()).map(|()| vec![2]));
+        let answers: Vec<Option<String>> = questions(&home, &id)
+            .into_iter()
+            .map(|q| q.answer)
+            .collect();
+        assert_eq!(answers, [Some("no".to_owned()), Some("keep it".to_owned())]);
+    }
+
+    #[test]
+    fn sole_refuses_a_record_with_a_line_that_does_not_read() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        record(&home, &id, Asking::text("Ship it?"), "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        let p = path(&home, &id);
+        let mut text = fs::read_to_string(&p).unwrap_or_else(|e| unreachable!("{e}"));
+        text.push_str("not json\n");
+        fs::write(&p, &text).unwrap_or_else(|e| unreachable!("{e}"));
+        let refused = answer_open(&home, &id, Pick::Sole, "yes", "owner", "t2");
+        assert!(
+            matches!(refused, Err(Error::Unreadable { line: 2, .. })),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(&p).ok(), Some(text), "left as it was");
+        // A numbered answer still reads leniently, as before.
+        assert!(answer_open(&home, &id, Pick::One(1), "yes", "owner", "t2").is_ok());
     }
 
     #[test]

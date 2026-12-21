@@ -26,6 +26,8 @@ Limitations: <what is unverified or left out>
    it with `{{ kitchn }} wait <inspection-id>` (it can take 5 to 15 minutes: run it in
    the background or with a long timeout), then read its output
    (`{{ kitchn }} status --json <inspection-id>` gives the path under .output).
+   If you end your turn instead, kitchn types the verdict and that path into
+   this tab a minute or two after the inspection ends.
    If your checks still run in a job when you commit, do not wait for them:
    run `{{ kitchn }} inspect {{ task_id }} --checks <job>` and end your turn.
    Start that job after `{{ kitchn }} rebase`: such an inspection never

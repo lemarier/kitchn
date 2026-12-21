@@ -7,3 +7,5 @@
 - `kitchn todo add` puts what only the owner can do (sign in, pay,
   approve) on the board's To-do tab, with a due time; a cook's is proposed
   to its sous-chef. `kitchn todo done <n>` ticks one.
+- An inspection a cook asked for reaches its tab even when the cook ended
+  its turn instead of running `kitchn wait`: its verdict and result path.

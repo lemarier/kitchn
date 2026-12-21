@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskState, output_path, state_of};
@@ -14,6 +14,16 @@ use crate::status;
 use crate::util::{Exit, human_kb, now_utc, say};
 
 const POLL: Duration = Duration::from_secs(5);
+
+/// How long a finished inspection the cook asked for itself waits before
+/// kitchn types it into the cook's tab: a `kitchn wait` the cook runs on it
+/// shows it first, and marks it delivered.
+const OWN_GRACE: Duration = Duration::from_secs(90);
+
+/// The oldest result of an inspection the cook asked for itself that kitchn
+/// still types: an older one was read with `kitchn wait` before kitchn
+/// marked what it showed, and the cook has moved on.
+const OWN_STALE: Duration = Duration::from_mins(30);
 
 /// What one look at the waited-on tasks found.
 #[derive(Debug, PartialEq, Eq)]
@@ -66,6 +76,9 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
                 return Err(Exit(10).into());
             }
             Poll::Settled { failed } => {
+                if let Ok(caller) = std::env::var("KR_TASK") {
+                    shown_to(&home, &caller, &ids);
+                }
                 status::run(
                     false,
                     false,
@@ -95,6 +108,50 @@ pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
     }
 }
 
+/// Marks each finished inspection in `ids` that `caller`, its cook, asked
+/// for itself as delivered: its `kitchn wait` is about to show the result,
+/// so kitchn never types it into the cook's tab as well. A pipelined one is
+/// left to its delivery, which carries the checks' result.
+fn shown_to(home: &Home, caller: &str, ids: &[TaskId]) {
+    let Ok(lock) = home.lock() else {
+        return;
+    };
+    for id in ids {
+        let Ok(insp) = home.load(id) else {
+            continue;
+        };
+        let own = insp.role == Role::Inspector
+            && insp.subject.as_ref().is_some_and(|s| s.as_str() == caller)
+            && insp.extra_str("requested_by").as_deref() == Some(caller)
+            && crate::pipeline::checks_job(&insp).is_none()
+            && insp.extra_str("delivered_at").is_none();
+        if own {
+            let at = now_utc();
+            if let Err(e) = home.update_held(&lock, id, |m| {
+                m.extra.insert("delivered_at".into(), at.into());
+            }) {
+                eprintln!("kitchn: {id} could not be marked as read: {e}");
+            }
+        }
+    }
+}
+
+/// Why a finished inspection its cook asked for itself is not typed into
+/// the cook's tab now, its result written at `written`; `None` when it is.
+fn own_result_waits(written: Option<SystemTime>, now: SystemTime) -> Option<&'static str> {
+    let Some(written) = written else {
+        return Some("its result is not saved");
+    };
+    let age = now.duration_since(written).unwrap_or_default();
+    if age < OWN_GRACE {
+        Some("its cook may be reading it with kitchn wait")
+    } else if age > OWN_STALE {
+        Some("its result is older than 30 minutes")
+    } else {
+        None
+    }
+}
+
 /// The first `Verdict:` of an inspection or review.
 pub fn verdict(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
@@ -121,9 +178,9 @@ enum Delivery {
     Skipped(String),
 }
 
-/// Types a finished inspection into its cook's tab, once, unless the cook asked
-/// for it itself (it waits for those) or is held (`kitchn hold`): the
-/// sous-chef is told it waits.
+/// Types a finished inspection into its cook's tab, once, unless the cook
+/// is held (`kitchn hold`): the sous-chef is told it waits. One the cook
+/// asked for itself waits a moment first, for the cook's own `kitchn wait`.
 pub fn deliver(id: &str) -> Result<()> {
     let home = Home::from_env()?;
     match deliver_in(&home, &RexCli::from_env(), &TaskId::new(id)?)? {
@@ -188,14 +245,20 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
         )));
     }
     let pipelined = crate::pipeline::checks_job(&insp);
-    if pipelined.is_none() && insp.extra_str("requested_by").as_deref() == Some(subject_id.as_str())
-    {
-        return Ok(Delivery::Skipped(format!(
-            "{subject_id} asked for {id} itself and waits for it"
-        )));
-    }
     if let Some(at) = insp.extra_str("delivered_at") {
         return Ok(Delivery::Skipped(format!("{id} was delivered at {at}")));
+    }
+    // One the cook asked for itself goes to its tab too, unless its own
+    // `kitchn wait` showed it: a cook that ended its turn instead would
+    // sit idle with the verdict unread.
+    if pipelined.is_none() && insp.extra_str("requested_by").as_deref() == Some(subject_id.as_str())
+    {
+        let written = fs::metadata(output_path(home, &insp))
+            .and_then(|m| m.modified())
+            .ok();
+        if let Some(why) = own_result_waits(written, SystemTime::now()) {
+            return Ok(Delivery::Skipped(format!("{id}: {why}")));
+        }
     }
     if !subject.is_open() {
         return Ok(Delivery::Skipped(format!("{subject_id} was released")));
@@ -293,7 +356,8 @@ fn pipelined_checks(
 }
 
 /// `kitchn deliver --pending`: every finished pipelined inspection whose
-/// checks have ended goes to its cook (the watcher runs it each minute).
+/// checks have ended, and every finished one a cook asked for itself and
+/// has not read, goes to its cook (the watcher runs it each minute).
 ///
 /// # Errors
 /// When the house cannot be read.
@@ -310,15 +374,19 @@ pub fn deliver_pending() -> Result<()> {
     Ok(())
 }
 
-/// [`deliver_pending`] in `home`: each open pipelined inspection not yet
-/// delivered whose own run finished, and what its delivery did.
+/// [`deliver_pending`] in `home`: each open pipelined or cook-requested
+/// inspection not yet delivered whose own run finished, and what its
+/// delivery did.
 fn deliver_pending_in(home: &Home, rex: &RexCli) -> Result<Vec<(TaskId, Result<Delivery>)>> {
     let (open, _) = home.open_tasks()?;
     Ok(open
         .into_iter()
         .filter(|m| {
             m.role == Role::Inspector
-                && crate::pipeline::checks_job(m).is_some()
+                && (crate::pipeline::checks_job(m).is_some()
+                    || m.subject.as_ref().is_some_and(|s| {
+                        m.extra_str("requested_by").as_deref() == Some(s.as_str())
+                    }))
                 && m.extra_str("delivered_at").is_none()
                 && matches!(state_of(home, m, rex), Ok(TaskState::Done))
         })
@@ -833,8 +901,21 @@ mod tests {
         assert!(delivered(&home, &insp));
     }
 
+    /// Dates `id`'s saved result `ago`.
+    fn result_written(home: &Home, id: &TaskId, ago: Duration) {
+        let meta = home.load(id).unwrap_or_else(|e| unreachable!("{e}"));
+        let at = SystemTime::now()
+            .checked_sub(ago)
+            .unwrap_or_else(|| unreachable!("a time before 1970"));
+        fs::File::options()
+            .write(true)
+            .open(output_path(home, &meta))
+            .and_then(|f| f.set_modified(at))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
     #[test]
-    fn only_a_cook_is_held_and_a_self_requested_inspection_is_not_delivered() {
+    fn only_a_cook_is_held_and_its_own_inspection_reaches_it_unless_it_read_it() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
         let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
@@ -844,12 +925,81 @@ mod tests {
             m.extra.insert("requested_by".into(), cook.as_str().into());
         })
         .unwrap_or_else(|e| unreachable!("{e}"));
+        let typed = || crate::test_rex::calls(tmp.path());
+        // Just finished: the cook's own kitchn wait may be showing it.
         assert!(matches!(
             deliver_in(&home, &rex, &insp),
-            Ok(Delivery::Skipped(_))
+            Ok(Delivery::Skipped(why)) if why.contains("kitchn wait")
         ));
         assert!(hold_in(&home, &rex, true, &cook).is_ok_and(|w| w.is_empty()));
+        // Older than half an hour: from before kitchn typed these.
+        result_written(&home, &insp, OWN_STALE + Duration::from_mins(1));
+        assert!(matches!(
+            deliver_in(&home, &rex, &insp),
+            Ok(Delivery::Skipped(why)) if why.contains("older than 30 minutes")
+        ));
+        assert!(!typed().contains("send "));
+        // Past the grace and unread: the minute's sweep types it, once.
+        result_written(&home, &insp, OWN_GRACE + Duration::from_secs(10));
+        let pending = deliver_pending_in(&home, &rex).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            matches!(pending.as_slice(), [(id, Ok(Delivery::Sent(v)))] if *id == insp && v == "revise"),
+            "{pending:?}"
+        );
+        let out = output_path(
+            &home,
+            &home.load(&insp).unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        assert!(
+            typed().contains(&format!(
+                "send -s block:1 -b block:1 Message from kitchn: codex inspected your work, verdict revise. Read {}",
+                out.display()
+            )),
+            "{}",
+            typed()
+        );
+        assert!(delivered(&home, &insp));
+        assert!(deliver_pending_in(&home, &rex).is_ok_and(|p| p.is_empty()));
+    }
+
+    #[test]
+    fn a_cook_s_own_wait_marks_the_inspection_it_showed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let (cook, insp) = cook_and_inspection(&home);
+        // One the sous-chef started is delivered as before, never marked.
+        shown_to(&home, cook.as_str(), std::slice::from_ref(&insp));
+        assert!(!delivered(&home, &insp));
+        home.update(&insp, |m| {
+            m.extra.insert("requested_by".into(), cook.as_str().into());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        // Another task's wait shows it to nobody it belongs to.
+        shown_to(&home, "r-c2", std::slice::from_ref(&insp));
+        assert!(!delivered(&home, &insp));
+        shown_to(&home, cook.as_str(), std::slice::from_ref(&insp));
+        assert!(delivered(&home, &insp));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        result_written(&home, &insp, OWN_GRACE + Duration::from_secs(10));
+        assert!(deliver_pending_in(&home, &rex).is_ok_and(|p| p.is_empty()));
         assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
+    }
+
+    #[test]
+    fn a_cook_s_own_result_is_typed_between_its_grace_and_its_stale_age() {
+        let now = SystemTime::now();
+        let ago = |d: Duration| now.checked_sub(d);
+        assert!(own_result_waits(None, now).is_some());
+        assert!(own_result_waits(Some(now), now).is_some());
+        assert!(
+            own_result_waits(ago(OWN_GRACE.saturating_sub(Duration::from_secs(1))), now).is_some()
+        );
+        assert_eq!(own_result_waits(ago(OWN_GRACE), now), None);
+        assert_eq!(own_result_waits(ago(OWN_STALE), now), None);
+        assert!(own_result_waits(ago(OWN_STALE + Duration::from_secs(1)), now).is_some());
+        // A clock set back reads as just written.
+        let later = now.checked_add(Duration::from_secs(60));
+        assert!(own_result_waits(later, now).is_some());
     }
 
     #[test]

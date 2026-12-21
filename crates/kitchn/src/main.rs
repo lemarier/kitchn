@@ -819,7 +819,8 @@ enum Command {
         #[arg(required_unless_present = "pending")]
         id: Option<String>,
         /// Every finished inspection that waited for its cook's checks
-        /// (kitchn inspect --checks) and whose checks have ended.
+        /// (kitchn inspect --checks) and whose checks have ended, and every
+        /// one its cook asked for and has not read.
         #[arg(long, conflicts_with = "id")]
         pending: bool,
     },

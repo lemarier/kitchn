@@ -32,7 +32,7 @@ export const recordings = {
   answer: {
     src: answer,
     title: "Answering a question",
-    alt: "Tab moves from Tasks to Issues to Questions. The first open question asks whether to push cook #35's branch and open its pull request. The arrows move between its answers, Enter opens the confirm box, which reads 'Answer Q3 with: push and open the PR', and a second Enter sends it. The question leaves the list and the next one shows.",
+    alt: "Tab moves from Tasks to Issues to Questions. The first open question asks whether to push cook #35's branch and open its pull request. The arrows move between its answers, Enter opens the confirm box, which reads 'Answer Q3 with: push and open the PR', and a second Enter confirms it: the demo shows what would be sent. The question leaves the list and the next one shows.",
     poster: 9,
     cols: 120,
     rows: 32,

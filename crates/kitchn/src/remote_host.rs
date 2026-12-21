@@ -1,20 +1,26 @@
 //! Which host a remote really names, without connecting to it: an SSH alias
 //! (a `Host` in `~/.ssh/config`) is resolved by reading ssh's config files
 //! (see [`crate::ssh_config`]; ssh is never run, so nothing in them is
-//! executed).
+//! executed); the GitLab hosts `glab` is set up for are read from its
+//! config file.
 //!
 //! What was found is kept as a [`Detected`] in the project's record, so the
 //! board can say where the code host came from, or why there is none.
 
 use std::io::ErrorKind;
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// How long `glab auth status` may take: it asks the host.
+const GLAB_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What `glab` says about a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glab {
-    /// It is logged in to it.
+    /// It is set up for it (its config lists it, or it is logged in).
     Knows,
     /// It is installed but not logged in to it.
     LoggedOut,
@@ -50,12 +56,18 @@ impl Lookup for System {
     }
 
     fn glab(&self, host: &str) -> Glab {
-        match Command::new("glab")
-            .args(["auth", "status", "--hostname", host])
-            .output()
-        {
+        // A host its config lists is no use without glab to reach it.
+        if !on_path("glab") {
+            return Glab::Missing;
+        }
+        if glab_hosts().iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            return Glab::Knows;
+        }
+        let mut cmd = Command::new("glab");
+        cmd.args(["auth", "status", "--hostname", host]);
+        match bounded(cmd, GLAB_TIMEOUT) {
             Err(e) if e.kind() == ErrorKind::NotFound => Glab::Missing,
-            Ok(out) if out.status.success() => Glab::Knows,
+            Ok(Some(out)) if out.status.success() => Glab::Knows,
             Ok(_) | Err(_) => Glab::LoggedOut,
         }
     }
@@ -156,6 +168,90 @@ fn is_host_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+/// Whether `program` is a file in one of `PATH`'s folders.
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
+}
+
+/// The hosts listed under `hosts:` in glab's config file.
+fn glab_hosts() -> Vec<String> {
+    glab_config()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| hosts_in(&t))
+        .unwrap_or_default()
+}
+
+/// glab's config file: `$GLAB_CONFIG_DIR`, else `$XDG_CONFIG_HOME/glab-cli`,
+/// else `~/.config/glab-cli`.
+fn glab_config() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let dir = env("GLAB_CONFIG_DIR")
+        .or_else(|| env("XDG_CONFIG_HOME").map(|d| d.join("glab-cli")))
+        .or_else(|| env("HOME").map(|h| h.join(".config/glab-cli")))?;
+    Some(dir.join("config.yml"))
+}
+
+/// The keys of the top-level `hosts:` map of a glab config.
+#[must_use]
+pub fn hosts_in(config: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut inside = false;
+    let mut indent = None;
+    for line in config.lines() {
+        let body = line.trim_start();
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        let depth = line.len() - body.len();
+        if depth == 0 {
+            inside = body.trim_end() == "hosts:";
+            indent = None;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let level = *indent.get_or_insert(depth);
+        if depth == level
+            && let Some(key) = body.trim_end().strip_suffix(':')
+        {
+            let key = key.trim_matches(|c| c == '"' || c == '\'');
+            if is_host_name(key) {
+                hosts.push(key.to_owned());
+            }
+        }
+    }
+    hosts
+}
+
+/// Runs `cmd` with its output read, for at most `limit`: `Ok(None)` when
+/// it ran over and was stopped.
+fn bounded(mut cmd: Command, limit: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let end = Instant::now() + limit;
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output().map(Some);
+        }
+        if Instant::now() >= end {
+            // Already ended is fine: the wait below reaps it either way.
+            let _ = child.kill();
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +274,15 @@ mod tests {
         // Neither an option nor an odd HostName is taken.
         assert_eq!(system.ssh_hostname("-oProxyCommand=x"), None);
         assert_eq!(system.ssh_hostname("bad"), None);
+    }
+
+    #[test]
+    fn glab_config_hosts_are_read() {
+        let config = "git_protocol: ssh\nhosts:\n    gitlab.com:\n        token: x\n        api_host: gitlab.com\n    git.example.org:\n        token: y\nno_prompt: false\n";
+        assert_eq!(hosts_in(config), ["gitlab.com", "git.example.org"]);
+        assert!(hosts_in("hosts:\n").is_empty());
+        assert!(hosts_in("").is_empty());
+        assert!(hosts_in("other:\n    gitlab.com:\n").is_empty());
     }
 
     #[test]
@@ -223,5 +328,25 @@ mod tests {
                 "acmex is no host kitchn knows, and ssh's config gives it no HostName: add one under Host acmex in ~/.ssh/config, then kitchn new"
             )
         );
+    }
+
+    #[test]
+    fn programs_are_found_on_path() {
+        assert!(on_path("sh"));
+        assert!(!on_path("kitchn-no-such-program"));
+    }
+
+    #[test]
+    fn a_slow_program_is_stopped() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let started = Instant::now();
+        assert!(matches!(bounded(cmd, Duration::from_millis(50)), Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let missing = bounded(
+            Command::new("kitchn-no-such-program"),
+            Duration::from_secs(1),
+        );
+        assert!(missing.is_err_and(|e| e.kind() == ErrorKind::NotFound));
     }
 }

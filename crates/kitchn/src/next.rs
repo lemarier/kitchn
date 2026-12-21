@@ -455,8 +455,12 @@ pub enum NotListed {
     NoOrigin(Vec<String>),
     /// `origin` is on a code host whose issues are not listed yet.
     Host(&'static str),
-    /// `origin`'s host is none kitchn knows (such as an ssh alias).
+    /// `origin`'s host is none kitchn knows, and detection gave no reason.
     UnknownHost(String),
+    /// `origin` names no code host kitchn could find (an SSH alias with no
+    /// `HostName`, a GitLab glab is not installed for or not logged in to):
+    /// the reason, with the command that fixes it.
+    NoCodeHost(String),
     /// `origin`'s URL, credentials taken out, is not one kitchn can read.
     UnreadableOrigin(String),
 }
@@ -470,9 +474,11 @@ impl fmt::Display for NotListed {
                 "no remote named origin (only {}): kitchn reads issues from origin",
                 names.join(", ")
             ),
-            Self::Host(kind) => {
-                write!(f, "{kind} issues are not listed yet: cook one by number")
-            }
+            Self::Host(kind) => write!(
+                f,
+                "issues not supported for this host ({kind}): cook one by number"
+            ),
+            Self::NoCodeHost(why) => write!(f, "no code host, so no issues: {why}"),
             Self::UnknownHost(host) => write!(
                 f,
                 "origin's host {host} is not GitHub, GitLab or Azure DevOps to kitchn"
@@ -487,11 +493,13 @@ impl fmt::Display for NotListed {
 impl std::error::Error for NotListed {}
 
 /// Why `host` lists no issues, if it does not; `remotes` are the names git
-/// reported and `origin` origin's URL, if any.
+/// reported, `origin` origin's URL, if any, and `reason` why detection
+/// found no code host for it (see [`crate::remote_host::Detected::reason`]).
 fn not_listed(
     host: &crate::code_host::CodeHost,
     remotes: &[String],
     origin: Option<&str>,
+    reason: Option<String>,
 ) -> Option<NotListed> {
     use crate::code_host::{CodeHost, parse_remote, redact_url};
     match host {
@@ -503,7 +511,12 @@ fn not_listed(
             None => NotListed::NoOrigin(remotes.to_vec()),
             Some(url) => parse_remote(url).map_or_else(
                 || NotListed::UnreadableOrigin(redact_url(url)),
-                |(h, _)| NotListed::UnknownHost(redact_url(&h)),
+                |(h, _)| {
+                    reason.map_or_else(
+                        || NotListed::UnknownHost(redact_url(&h)),
+                        NotListed::NoCodeHost,
+                    )
+                },
             ),
         }),
     }
@@ -532,7 +545,13 @@ fn github_only(repo: &Repo) -> Result<()> {
     } else {
         None
     };
-    match not_listed(&repo.host, &remotes, origin.as_deref()) {
+    // Why detection found no code host: an alias, glab, with the fix.
+    let local = matches!(repo.host, crate::code_host::CodeHost::Local { .. });
+    let reason = (local && origin.is_some())
+        .then(|| crate::code_host::CodeHost::detection(&repo.root, crate::account::gh_program()).1)
+        .flatten()
+        .and_then(|d| d.reason());
+    match not_listed(&repo.host, &remotes, origin.as_deref(), reason) {
         None => Ok(()),
         Some(why) => Err(why.into()),
     }
@@ -736,7 +755,7 @@ mod tests {
             gh: "gh".into(),
         };
         assert_eq!(
-            not_listed(&gh, &origin, Some("git@github.com:acme/shop.git")),
+            not_listed(&gh, &origin, Some("git@github.com:acme/shop.git"), None),
             None
         );
         let lab = CodeHost::GitLab {
@@ -744,25 +763,45 @@ mod tests {
             path: "acme/shop".into(),
         };
         assert_eq!(
-            not_listed(&lab, &origin, Some("x")),
+            not_listed(&lab, &origin, Some("x"), None),
             Some(NotListed::Host("GitLab"))
         );
         let local = CodeHost::Local {
             name: "shop".into(),
         };
-        assert_eq!(not_listed(&local, &[], None), Some(NotListed::NoRemote));
+        assert_eq!(
+            not_listed(&local, &[], None, None),
+            Some(NotListed::NoRemote)
+        );
         // Remotes, but no origin: said, never taken for none.
         let upstream = ["upstream".to_owned()];
         assert_eq!(
-            not_listed(&local, &upstream, None),
+            not_listed(&local, &upstream, None, None),
             Some(NotListed::NoOrigin(vec!["upstream".into()]))
         );
         // An ssh alias kitchn does not resolve: its host is named.
-        let alias = not_listed(&local, &origin, Some("git@gh-work:acme/shop.git"));
+        let alias = not_listed(&local, &origin, Some("git@gh-work:acme/shop.git"), None);
         assert_eq!(alias, Some(NotListed::UnknownHost("gh-work".into())));
         assert_eq!(
             alias.map(|a| a.to_string()).unwrap_or_default(),
             "origin's host gh-work is not GitHub, GitLab or Azure DevOps to kitchn"
+        );
+        // Detection's reason, with its fix, comes first when there is one.
+        let why = "acmeother is no host kitchn knows, and ssh's config gives it no HostName: add one under Host acmeother in ~/.ssh/config, then kitchn new";
+        let alias = not_listed(
+            &local,
+            &origin,
+            Some("git@acmeother:acme/shop.git"),
+            Some(why.into()),
+        );
+        assert_eq!(alias, Some(NotListed::NoCodeHost(why.into())));
+        assert_eq!(
+            alias.map(|a| a.to_string()).unwrap_or_default(),
+            format!("no code host, so no issues: {why}")
+        );
+        assert_eq!(
+            not_listed(&lab, &origin, Some("x"), None).map(|w| w.to_string()),
+            Some("issues not supported for this host (GitLab): cook one by number".into())
         );
     }
 
@@ -783,7 +822,7 @@ mod tests {
             "https://git.example.org/acme/shop#s3cret-pw",
             "https://git.example.org/shop?t=s3cret-pw",
         ] {
-            let shown = not_listed(&local, &origin, Some(url))
+            let shown = not_listed(&local, &origin, Some(url), None)
                 .map(|w| w.to_string())
                 .unwrap_or_default();
             assert!(
@@ -795,7 +834,8 @@ mod tests {
             not_listed(
                 &local,
                 &origin,
-                Some("https://git.example.org:8443/acme/shop?t=s3cret")
+                Some("https://git.example.org:8443/acme/shop?t=s3cret"),
+                None
             ),
             Some(NotListed::UnknownHost("git.example.org".into()))
         );
@@ -803,7 +843,8 @@ mod tests {
             not_listed(
                 &local,
                 &origin,
-                Some("https://me:s3cret-pw@git.example.org/shop")
+                Some("https://me:s3cret-pw@git.example.org/shop"),
+                None
             )
             .map(|w| w.to_string())
             .unwrap_or_default(),

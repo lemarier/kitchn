@@ -46,8 +46,9 @@ them.
 - The board's Setup view picks each station's model from a list.
 - After Rex restarts, a board pane left as a bare shell is replaced by a
   new board, and the watcher starts in the background, never in a new tab.
-- The board's Issues view is quiet for a checkout with no remote, and
-  says in one line why another host's issues are not read.
+- The board's Issues view is quiet for a checkout with no remote or on a
+  host whose issues are not listed, and says why with the fix when origin
+  names no code host. GitLab hosts are also read from glab's config.
 - Two `kitchn fix` calls for one cook at once start one fixing agent; the
   other stops with "kitchn fix <task> is already running (round N)". A round
   with no pane after 10 minutes is marked failed, and the next `kitchn fix`

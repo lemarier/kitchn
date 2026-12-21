@@ -75,4 +75,11 @@ fn an_unknown_alias_stays_git_only_and_says_why() {
         "{}",
         run.stdout
     );
+    let next = k.kitchn(&["next"]);
+    assert!(
+        next.stderr
+            .contains("no code host, so no issues: acmeother is no host kitchn knows"),
+        "{}",
+        next.stderr
+    );
 }

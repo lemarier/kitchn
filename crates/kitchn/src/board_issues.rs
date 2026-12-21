@@ -22,21 +22,26 @@ pub type Loaded = Vec<(Option<String>, Result<Vec<Item>, Unread>)>;
 /// Why a repository's issues are not on the board.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unread {
-    /// It has none to list (no remote): said quietly, not a failure.
+    /// It has none to list (no remote, or a code host whose issues kitchn
+    /// does not list): said quietly, not a failure.
     Nothing(String),
-    /// The read failed, or the host's issues are not listed: the reason.
+    /// The read failed, or a remote names no code host kitchn could find:
+    /// the reason, with the fix when there is one.
     Failed(String),
 }
 
 impl Unread {
-    /// The reading of `kitchn next`'s error: no remote is nothing to list;
-    /// anything else failed, with its reason.
+    /// The reading of `kitchn next`'s error: no remote, or a host whose
+    /// issues are not listed, is nothing to list; anything else failed,
+    /// with its reason.
     fn of(e: &anyhow::Error) -> Self {
         match e.downcast_ref::<crate::next::NotListed>() {
-            Some(crate::next::NotListed::NoRemote) => Self::Nothing(e.to_string()),
+            Some(crate::next::NotListed::NoRemote | crate::next::NotListed::Host(_)) => {
+                Self::Nothing(e.to_string())
+            }
             Some(
                 crate::next::NotListed::NoOrigin(_)
-                | crate::next::NotListed::Host(_)
+                | crate::next::NotListed::NoCodeHost(_)
                 | crate::next::NotListed::UnknownHost(_)
                 | crate::next::NotListed::UnreadableOrigin(_),
             )
@@ -643,12 +648,12 @@ pub mod tests {
     fn a_read_kitchn_cannot_make_says_why_in_one_line() {
         for (why, line) in [
             (
-                crate::next::NotListed::Host("GitLab"),
-                "GitLab issues are not listed yet: cook one by number",
-            ),
-            (
                 crate::next::NotListed::UnknownHost("gh-work".into()),
                 "origin's host gh-work is not GitHub, GitLab or Azure DevOps to kitchn",
+            ),
+            (
+                crate::next::NotListed::NoOrigin(vec!["upstream".into()]),
+                "no remote named origin (only upstream): kitchn reads issues from origin",
             ),
         ] {
             let unread = Unread::of(&anyhow::Error::new(why));
@@ -722,6 +727,38 @@ pub mod tests {
         // A fresh list waits for its own drawing.
         tab.take(vec![(None, Ok(fixture()))]);
         assert_eq!(tab.enter(), None);
+    }
+
+    #[test]
+    fn an_unsupported_host_is_said_and_is_not_a_failure() {
+        let text = |tab: &Issues| {
+            tab.lines(true, 400)
+                .into_iter()
+                .map(|(_, l)| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut tab = Issues::default();
+        let lab = crate::next::NotListed::Host("GitLab");
+        tab.take(vec![(None, Err(Unread::of(&anyhow::Error::new(lab))))]);
+        assert!(!tab.failed(), "no '!' on the board");
+        assert_eq!(
+            text(&tab),
+            "no issues here: issues not supported for this host (GitLab): cook one by number"
+        );
+        // A host that could have issues once fixed is a failure, with the fix.
+        let mut tab = Issues::default();
+        let why = crate::next::NotListed::NoCodeHost(
+            "git.example.org is not github.com, nor a GitLab glab is logged in to: if it is one, glab auth login --hostname git.example.org".into(),
+        );
+        tab.take(vec![(None, Err(Unread::of(&anyhow::Error::new(why))))]);
+        assert!(tab.failed());
+        let screen = text(&tab);
+        assert!(
+            screen.starts_with("can't read issues: no code host, so no issues: git.example.org")
+                && screen.ends_with("glab auth login --hostname git.example.org"),
+            "{screen}"
+        );
     }
 
     #[test]

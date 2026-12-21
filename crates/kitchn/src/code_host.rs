@@ -241,7 +241,7 @@ fn project(path: &str) -> String {
 
 impl CodeHost {
     /// The code host of the checkout at `root`, from its `origin`: github.com is
-    /// GitHub, a host `glab` is logged in to is GitLab, anything else is git
+    /// GitHub, a host `glab` is set up for is GitLab, anything else is git
     /// only. An SSH alias is resolved first. `gh` is the program GitHub calls run.
     pub fn detect(root: &Path, gh: PathBuf) -> Self {
         Self::detection(root, gh).0

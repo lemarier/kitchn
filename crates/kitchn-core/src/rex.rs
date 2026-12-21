@@ -46,10 +46,13 @@ impl ProgramStatus {
 }
 
 /// One process of a pane, as Rex's `process` method reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct PaneProcessInfo {
     /// The process id.
     pub pid: u32,
+    /// The user it runs as, when Rex can read it.
+    #[serde(default)]
+    pub user_id: Option<u32>,
     /// The executable's file name, such as `zsh` or `kitchn`.
     pub name: String,
     /// The executable's absolute path, when Rex can read it.
@@ -81,6 +84,10 @@ pub struct PaneProcess {
     /// The process in the terminal's foreground.
     #[serde(default)]
     pub foreground: Option<PaneProcessInfo>,
+    /// The foreground's parent, its parent and so on, up to the pane's own
+    /// process: a login shell's `-zsh`, then `login`.
+    #[serde(default)]
+    pub ancestors: Vec<PaneProcessInfo>,
 }
 
 /// The longest one `rex` call may take: past it, it is killed.
@@ -862,8 +869,34 @@ mod tests {
                 last_exit: Some(PaneExit { exit_code: 1 }),
                 child: None,
                 foreground: None,
+                ancestors: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn a_program_run_from_a_login_shell_has_its_ancestors() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let out = r#"{"last_exit":null,"child":{"pid":1333,"user_id":0,"name":"login"},"foreground":{"pid":3404,"user_id":501,"name":"claude","argv0":"claude"},"ancestors":[{"pid":1435,"user_id":501,"name":"zsh","argv0":"-zsh"},{"pid":1333,"user_id":0,"name":"login"}],"home":"/h"}"#;
+        let p = fake_rex(tmp.path(), 0, out)
+            .pane_process(&block())
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!("the pane is there"));
+        assert_eq!(p.foreground.and_then(|f| f.user_id), Some(501));
+        let chain: Vec<u32> = p.ancestors.iter().map(|a| a.pid).collect();
+        assert_eq!(chain, [1435, 1333]);
+        assert_eq!(p.child.and_then(|c| c.user_id), Some(0));
+    }
+
+    #[test]
+    fn a_report_without_ancestors_or_users_still_reads() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = fake_rex(tmp.path(), 0, r#"{"foreground":{"pid":5,"name":"x"}}"#)
+            .pane_process(&block())
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!("the pane is there"));
+        assert!(p.ancestors.is_empty());
+        assert_eq!(p.foreground.and_then(|f| f.user_id), None);
     }
 
     #[test]

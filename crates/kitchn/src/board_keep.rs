@@ -15,8 +15,9 @@
 //!   idle agent runs no hook, so its record is not refreshed: the pid,
 //!   which a restored or exited pane cannot keep, is what is checked. A
 //!   sous-chef with no such record (started before its hooks wrote one) is
-//!   ours when the pane's own process, in its foreground, was started with
-//!   its `KR_TASK`; the record is then written for it.
+//!   ours when its foreground, descending from the pane's own process and
+//!   running as the owner, was started with its `KR_TASK` and this pane's
+//!   `REX_BLOCK`; the record is then written for it.
 //!
 //! A pane that is ours by its last record, where Rex now shows no program
 //! (it exited, or only the login shell Rex restores), is idle: kitchn may
@@ -387,9 +388,9 @@ pub fn agent(rex: &impl Rex, home: &Home, project: &str, block: Option<&BlockId>
 ///
 /// Without a record that names the program in the foreground (a sous-chef
 /// started before its hooks wrote one, or relaunched in its pane), the
-/// program is still ours when it is the one kitchn launched there: the
-/// pane's own process, started with this sous-chef's `KR_TASK` and no
-/// other. Its record is then written, so the next look needs no more.
+/// program is still ours when it is the one kitchn launched there (see
+/// [`launched_for`]). Its record is then written, so the next look needs
+/// no more.
 fn agent_seen(
     rex: &impl Rex,
     home: &Home,
@@ -417,7 +418,10 @@ fn agent_seen(
         Some(_) => return Running::Unidentified,
         None => {}
     }
-    let (Some(block), Some(pid)) = (block, launched_for(&p, &task, env_of)) else {
+    let (Some(block), Some(owner)) = (block, house_owner(home)) else {
+        return Running::Unidentified;
+    };
+    let Some(pid) = launched_for(&p, &task, block, owner, env_of) else {
         return Running::Unidentified;
     };
     let beat = AgentBeat {
@@ -432,20 +436,34 @@ fn agent_seen(
 }
 
 /// The foreground pid of `p` when it is the agent kitchn launched for
-/// `task`: the process the pane started (kitchn's tab command executes
-/// the agent in its place), whose environment sets `KR_TASK` once, to
-/// `task`. Its title and screen prove nothing.
+/// `task` in `block`: the pane's foreground, which is the pane's own
+/// process or descends from it by Rex's ancestors (a login shell's
+/// `login`, then `-zsh`), runs as `owner`, and was started with
+/// `KR_TASK` set once, to `task`, and `REX_BLOCK` set once, to `block`.
+/// Its title and screen prove nothing.
 fn launched_for(
     p: &PaneProcess,
     task: &TaskId,
+    block: &BlockId,
+    owner: u32,
     env_of: impl Fn(u32) -> Option<Vec<String>>,
 ) -> Option<u32> {
     let fg = p.foreground.as_ref()?;
-    if p.child.as_ref()?.pid != fg.pid {
+    let child = p.child.as_ref()?.pid;
+    let top = p.ancestors.last().map_or(fg.pid, |a| a.pid);
+    if top != child || fg.user_id != Some(owner) {
         return None;
     }
     let env = env_of(fg.pid)?;
-    (crate::proc_env::sole(&env, "KR_TASK") == Some(task.as_str())).then_some(fg.pid)
+    let ours = crate::proc_env::sole(&env, "KR_TASK") == Some(task.as_str())
+        && crate::proc_env::sole(&env, "REX_BLOCK") == Some(block.as_str());
+    ours.then_some(fg.pid)
+}
+
+/// The user who owns the house: its folder's owner.
+fn house_owner(home: &Home) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(home.root()).ok().map(|m| m.uid())
 }
 
 /// The wait before the first relaunch's follow-up, doubling after each.
@@ -616,9 +634,10 @@ mod tests {
             foreground: Some(PaneProcessInfo {
                 pid,
                 name: "x".into(),
-                path: None,
                 argv0: argv0.map(str::to_owned),
+                ..PaneProcessInfo::default()
             }),
+            ancestors: Vec::new(),
         }
     }
 
@@ -706,8 +725,7 @@ mod tests {
         );
         let exited = PaneProcess {
             last_exit: Some(PaneExit { exit_code: 1 }),
-            child: None,
-            foreground: None,
+            ..PaneProcess::default()
         };
         assert_eq!(
             seen(&shows(exited), "n1", 1000),
@@ -853,29 +871,62 @@ mod tests {
         assert_eq!(seen(&shows(fg(5, None))), Running::Unidentified);
     }
 
-    /// The pane's own process `pid`, in its foreground.
-    fn launched(pid: u32) -> PaneProcess {
-        let mut p = fg(pid, None);
-        p.child.clone_from(&p.foreground);
-        p
+    /// A process run by `uid`.
+    fn info(pid: u32, uid: u32, name: &str, argv0: &str) -> PaneProcessInfo {
+        PaneProcessInfo {
+            pid,
+            user_id: Some(uid),
+            name: name.into(),
+            argv0: Some(argv0.into()),
+            ..PaneProcessInfo::default()
+        }
+    }
+
+    /// The pane's own process `pid`, run by `uid`, in its foreground.
+    fn launched(pid: u32, uid: u32) -> PaneProcess {
+        let agent = info(pid, uid, "claude", "claude");
+        PaneProcess {
+            child: Some(agent.clone()),
+            foreground: Some(agent),
+            ..PaneProcess::default()
+        }
+    }
+
+    /// As Rex reports a sous-chef started from a login shell: the pane's
+    /// `login` (root), then `-zsh`, then the agent `pid` in the foreground.
+    fn from_login_shell(pid: u32, uid: u32) -> PaneProcess {
+        let login = info(1333, 0, "login", "login");
+        PaneProcess {
+            child: Some(login.clone()),
+            foreground: Some(info(pid, uid, "claude", "claude")),
+            ancestors: vec![info(1435, uid, "zsh", "-zsh"), login],
+            ..PaneProcess::default()
+        }
     }
 
     fn env_of(entries: &'static [&'static str]) -> impl Fn(u32) -> Option<Vec<String>> {
         move |_| Some(entries.iter().map(|e| (*e).to_owned()).collect())
     }
 
+    const SHOP_IN_1: &[&str] = &["HOME=/h", "KR_TASK=shop-sous", "REX_BLOCK=block:1"];
+
+    fn owner_of(home: &Home) -> u32 {
+        house_owner(home).unwrap_or_else(|| unreachable!("the house is there"))
+    }
+
     #[test]
     fn a_sous_chef_without_a_record_is_ours_by_its_launch_environment() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
+        let me = owner_of(&home);
         let b = Some(block(1));
         let task = TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
         let seen = agent_seen(
-            &shows(launched(5)),
+            &shows(launched(5, me)),
             &home,
             "shop",
             b.as_ref(),
-            env_of(&["HOME=/h", "KR_TASK=shop-sous"]),
+            env_of(SHOP_IN_1),
             700,
         );
         assert_eq!(seen, Running::Ours);
@@ -887,7 +938,7 @@ mod tests {
         );
         // Now the record alone says so: the environment is not read again.
         let again = agent_seen(
-            &shows(launched(5)),
+            &shows(launched(5, me)),
             &home,
             "shop",
             b.as_ref(),
@@ -898,13 +949,36 @@ mod tests {
     }
 
     #[test]
+    fn a_sous_chef_started_from_a_login_shell_is_ours_by_its_launch_environment() {
+        // login (root) -> -zsh -> claude, as the sous-chefs started before
+        // agent records run.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let me = owner_of(&home);
+        let b = Some(block(1));
+        let seen = agent_seen(
+            &shows(from_login_shell(3404, me)),
+            &home,
+            "shop",
+            b.as_ref(),
+            env_of(SHOP_IN_1),
+            60,
+        );
+        assert_eq!(seen, Running::Ours);
+        let task = TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let beat: Option<AgentBeat> = read_beat(&agent_beat_path(&home, &task));
+        assert_eq!(beat.map(|b| (b.block, b.pid)), Some((block(1), 3404)));
+    }
+
+    #[test]
     fn a_sous_chef_whose_record_names_another_pid_is_ours_by_its_launch_environment() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
+        let me = owner_of(&home);
         let b = Some(block(1));
         agent_record(&home, 1, "shop-sous", 5);
-        let env = env_of(&["KR_TASK=shop-sous"]);
-        let seen = agent_seen(&shows(launched(9)), &home, "shop", b.as_ref(), env, 50);
+        let env = env_of(SHOP_IN_1);
+        let seen = agent_seen(&shows(launched(9, me)), &home, "shop", b.as_ref(), env, 50);
         assert_eq!(seen, Running::Ours, "relaunched in its pane");
         let task = TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
         let beat: Option<AgentBeat> = read_beat(&agent_beat_path(&home, &task));
@@ -915,43 +989,76 @@ mod tests {
     fn a_program_not_launched_for_this_sous_chef_stays_unidentified() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
+        let me = owner_of(&home);
         let b = Some(block(1));
         let seen = |p: PaneProcess, env: &'static [&'static str]| {
             agent_seen(&shows(p), &home, "shop", b.as_ref(), env_of(env), 50)
         };
-        // Another sous-chef's, a worker's, none, or KR_TASK set twice.
-        assert_eq!(
-            seen(launched(5), &["KR_TASK=cafe-sous"]),
-            Running::Unidentified
+        let unidentified = |p: PaneProcess, env: &'static [&'static str], why: &str| {
+            assert_eq!(seen(p, env), Running::Unidentified, "{why}");
+        };
+        let shell = || from_login_shell(3404, me);
+        unidentified(
+            shell(),
+            &["KR_TASK=cafe-sous", "REX_BLOCK=block:1"],
+            "another sous-chef's",
         );
-        assert_eq!(
-            seen(launched(5), &["KR_TASK=shop-i1"]),
-            Running::Unidentified
+        unidentified(
+            shell(),
+            &["KR_TASK=shop-i1", "REX_BLOCK=block:1"],
+            "a worker's",
         );
-        assert_eq!(seen(launched(5), &["HOME=/h"]), Running::Unidentified);
-        assert_eq!(
-            seen(launched(5), &["KR_TASK=shop-sous", "KR_TASK=cafe-sous"]),
-            Running::Unidentified
+        unidentified(shell(), &["REX_BLOCK=block:1"], "no KR_TASK");
+        unidentified(
+            shell(),
+            &[
+                "KR_TASK=shop-sous",
+                "KR_TASK=cafe-sous",
+                "REX_BLOCK=block:1",
+            ],
+            "KR_TASK set twice",
         );
-        // A child of the pane's process in the foreground: not what kitchn
-        // launched, though it inherits its KR_TASK.
-        let mut child = launched(5);
+        unidentified(shell(), &["KR_TASK=shop-sous"], "no REX_BLOCK");
+        unidentified(
+            shell(),
+            &["KR_TASK=shop-sous", "REX_BLOCK=block:2"],
+            "started in another pane",
+        );
+        unidentified(
+            shell(),
+            &[
+                "KR_TASK=shop-sous",
+                "REX_BLOCK=block:1",
+                "REX_BLOCK=block:2",
+            ],
+            "REX_BLOCK set twice",
+        );
+        unidentified(from_login_shell(3404, me + 1), SHOP_IN_1, "another user's");
+        let mut no_user = shell();
+        if let Some(f) = no_user.foreground.as_mut() {
+            f.user_id = None;
+        }
+        unidentified(no_user, SHOP_IN_1, "a user Rex cannot say");
+        // Ancestors that do not lead to the pane's own process.
+        let mut astray = shell();
+        astray.ancestors.pop();
+        unidentified(
+            astray,
+            SHOP_IN_1,
+            "ancestors stop short of the pane's process",
+        );
+        let mut child = launched(5, me);
         if let Some(c) = child.child.as_mut() {
             c.pid = 4;
         }
-        assert_eq!(seen(child, &["KR_TASK=shop-sous"]), Running::Unidentified);
-        // Rex does not name the pane's own process: nothing proves it.
-        assert_eq!(
-            seen(fg(5, None), &["KR_TASK=shop-sous"]),
-            Running::Unidentified
-        );
+        unidentified(child, SHOP_IN_1, "no ancestors, and not the pane's process");
+        let mut no_child = shell();
+        no_child.child = None;
+        unidentified(no_child, SHOP_IN_1, "Rex names no pane process");
         // A restored login shell is never read.
-        assert_eq!(
-            seen(fg(8, Some("-zsh")), &["KR_TASK=shop-sous"]),
-            Running::Unidentified
-        );
+        unidentified(fg(8, Some("-zsh")), SHOP_IN_1, "a login shell");
         // An environment that cannot be read.
-        let unread = agent_seen(&shows(launched(5)), &home, "shop", b.as_ref(), |_| None, 50);
+        let unread = agent_seen(&shows(shell()), &home, "shop", b.as_ref(), |_| None, 50);
         assert_eq!(unread, Running::Unidentified);
         let task = TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
         assert!(!agent_beat_path(&home, &task).exists(), "no record written");

@@ -18,6 +18,7 @@ mod briefs;
 mod cause;
 mod change_head;
 mod changes;
+mod check_runs;
 mod ci;
 mod code_host;
 mod codex_session;

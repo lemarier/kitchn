@@ -483,35 +483,99 @@ impl Drop for Scratch {
     }
 }
 
+/// `rustc -V` in `dir` with the checks' environment, or why it gave
+/// nothing: part of what a passing run is kept under.
+fn rustc_version(dir: &Path, env: &[(OsString, OsString)]) -> String {
+    match Command::new("rustc")
+        .arg("-V")
+        .env_clear()
+        .envs(env.iter().cloned())
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        Ok(out) => format!("rustc -V failed ({})", out.status),
+        Err(e) => format!("no rustc ({})", e.kind()),
+    }
+}
+
+/// What a run of `command` in the checkout `scratch` of `head` depends
+/// on: its workspace stamp ([`crate::check_runs::stamp`]), the command,
+/// `rustc -V` there, `Cargo.lock`'s blob and the environment it runs with.
+fn check_inputs(
+    scratch: &Path,
+    head: &str,
+    command: String,
+    env: &[(OsString, OsString)],
+) -> std::result::Result<crate::check_runs::CheckInputs, String> {
+    let tree = crate::check_runs::stamp(scratch)
+        .map_err(|e| format!("the checks could not run on {}: {e:#}", short(head)))?;
+    let lockfile = crate::repo::probe(
+        "git",
+        &["rev-parse", "--verify", "-q", &format!("{tree}:Cargo.lock")],
+        Some(scratch),
+    )
+    .filter(|b| !b.is_empty());
+    let hashed = crate::check_runs::env_hash(scratch, env)
+        .map_err(|e| format!("the checks could not run on {}: {e:#}", short(head)))?;
+    Ok(crate::check_runs::CheckInputs {
+        tree,
+        command,
+        rustc: rustc_version(scratch, env),
+        lockfile,
+        env: hashed,
+    })
+}
+
+/// How the checks came to pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChecksPassed {
+    /// kitchn ran them now.
+    Ran,
+    /// kitchn ran them on this tree with these inputs before.
+    Cached(crate::check_runs::CheckRun),
+}
+
 /// Runs the repository's checks on `head` in a clean checkout at `dir`:
 /// `just check` when its justfile has the recipe, else `command` with
-/// `sh -c`. `Err` says why they did not pass, and any failure to find or
-/// run them is one; report text is never taken for a result.
+/// `sh -c`. A pass kitchn recorded for the same tree, command, `rustc -V`
+/// and lockfile counts instead, and a pass now is recorded for `task`;
+/// a failure never is. `Err` says why they did not pass, and any failure
+/// to find or run them is one; report text is never taken for a result.
 fn run_checks(
+    home: &Home,
+    task: &TaskId,
     wt: &Path,
     dir: &Path,
     head: &str,
     command: Option<&str>,
     env: &[(OsString, OsString)],
-) -> std::result::Result<(), String> {
+) -> std::result::Result<ChecksPassed, String> {
     let scratch = Scratch::new(wt, dir, head)
         .map_err(|e| format!("the checks could not run on {}: {e:#}", short(head)))?;
     let recipes = just_recipes(&scratch.dir)
         .map_err(|e| format!("the checks could not run on {}: {e}", short(head)))?;
-    let mut cmd = if recipes.iter().any(|r| r == "check") {
+    let (mut cmd, said) = if recipes.iter().any(|r| r == "check") {
         let mut c = Command::new("just");
         c.arg("check");
-        c
+        (c, "just check".to_owned())
     } else if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
-        c
+        (c, format!("sh -c {command}"))
     } else {
         return Err(format!(
             "no check to run on {}: the justfile has no `check` recipe and no checkCommand is set (kitchn config edit: \"checkCommand\": \"<command>\", globally or under projects.<name>)",
             short(head)
         ));
     };
+    let clean_env = check_env(env);
+    let inputs = check_inputs(&scratch.dir, head, said, &clean_env)?;
+    if let Some(run) = crate::check_runs::passed(home, &inputs) {
+        eprintln!("kitchn: {}", run.said());
+        return Ok(ChecksPassed::Cached(run));
+    }
     eprintln!(
         "kitchn: running the checks on {} in {}",
         short(head),
@@ -519,15 +583,33 @@ fn run_checks(
     );
     let status = cmd
         .env_clear()
-        .envs(check_env(env))
+        .envs(clean_env.iter().cloned())
         .current_dir(&scratch.dir)
         .stdin(std::process::Stdio::null())
         .status()
         .map_err(|e| format!("the checks could not start on {}: {e}", short(head)))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("the checks failed on {} ({status})", short(head)))
+    if !status.success() {
+        return Err(format!("the checks failed on {} ({status})", short(head)));
+    }
+    // A run that changed what it checked proves nothing about the head.
+    let after = crate::check_runs::stamp(&scratch.dir).map_err(|e| {
+        format!(
+            "the checks could not be confirmed on {}: {e:#}",
+            short(head)
+        )
+    })?;
+    if after != inputs.tree {
+        return Err(format!(
+            "the checks changed files outside .gitignore while they ran on {}, so their result is discarded: have them write only ignored files",
+            short(head)
+        ));
+    }
+    {
+        let run = crate::check_runs::CheckRun::now(inputs, task.as_str());
+        if let Err(e) = crate::check_runs::record(home, &run) {
+            crate::human::warn(&format!("the passing checks were not recorded: {e:#}"));
+        }
+        Ok(ChecksPassed::Ran)
     }
 }
 
@@ -879,6 +961,8 @@ fn fixed_layer(
     if refused.is_empty() {
         let dir = home.task_dir(&cook.id).join("land-check");
         if let Err(why) = run_checks(
+            home,
+            &cook.id,
             &wt,
             &dir,
             &head,
@@ -1924,6 +2008,138 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(k.remote_main(), before);
+    }
+
+    /// Runs the checks on the head with `command`, which counts its runs
+    /// in `count` outside the checkout.
+    fn checks_at(k: &Kit, command: &str) -> std::result::Result<ChecksPassed, String> {
+        let dir = k.home.task_dir(&k.cook.id).join("land-check");
+        run_checks(
+            &k.home,
+            &k.cook.id,
+            &k.wt,
+            &dir,
+            &k.head(),
+            Some(command),
+            &[],
+        )
+    }
+
+    fn counted(k: &Kit) -> (String, PathBuf) {
+        let count = k.home.root().join("count");
+        (format!("echo run >> '{}'", count.display()), count)
+    }
+
+    fn runs_in(count: &Path) -> usize {
+        fs::read_to_string(count)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[test]
+    fn a_tree_that_passed_is_not_checked_again_even_under_another_commit() {
+        let k = Kit::new();
+        let (command, count) = counted(&k);
+        assert_eq!(checks_at(&k, &command), Ok(ChecksPassed::Ran));
+        let Ok(ChecksPassed::Cached(run)) = checks_at(&k, &command) else {
+            unreachable!("the same head and inputs hit");
+        };
+        assert!(run.run.starts_with("shop-basket@"), "{run:?}");
+        // A reword (or squash, or re-sign) leaving the files as they were
+        // is another commit with the same tree: still a hit.
+        let before = k.head();
+        sh(
+            &k.wt,
+            &[
+                "commit",
+                "-q",
+                "--amend",
+                "-m",
+                "feat(shop): keep the basket",
+            ],
+        );
+        assert_ne!(k.head(), before);
+        assert!(matches!(
+            checks_at(&k, &command),
+            Ok(ChecksPassed::Cached(_))
+        ));
+        assert_eq!(runs_in(&count), 1, "run once");
+    }
+
+    #[test]
+    fn another_tree_or_command_runs_the_checks_again() {
+        let k = Kit::new();
+        let (command, count) = counted(&k);
+        assert_eq!(checks_at(&k, &command), Ok(ChecksPassed::Ran));
+        k.commit("Cargo.lock", "# lock\n", GOOD);
+        assert_eq!(
+            checks_at(&k, &command),
+            Ok(ChecksPassed::Ran),
+            "new tree and lockfile"
+        );
+        let other = format!("{command}; true");
+        assert_eq!(
+            checks_at(&k, &other),
+            Ok(ChecksPassed::Ran),
+            "another command"
+        );
+        assert_eq!(runs_in(&count), 3);
+    }
+
+    #[test]
+    fn a_run_that_changes_the_workspace_is_discarded_unless_ignored() {
+        let k = Kit::new();
+        let (command, count) = counted(&k);
+        let writes = format!("{command}; echo out > made.txt");
+        let err = checks_at(&k, &writes).err().unwrap_or_default();
+        assert!(err.contains("result is discarded"), "{err}");
+        assert!(!k.home.root().join("checks").exists(), "nothing recorded");
+        // Output git ignores leaves the stamp as it was.
+        k.commit(".gitignore", "target/\n", GOOD);
+        let ignored = format!("{command}; mkdir -p target && echo out > target/x");
+        assert_eq!(checks_at(&k, &ignored), Ok(ChecksPassed::Ran));
+        assert!(matches!(
+            checks_at(&k, &ignored),
+            Ok(ChecksPassed::Cached(_))
+        ));
+        assert_eq!(runs_in(&count), 2);
+    }
+
+    #[test]
+    fn a_changed_check_environment_runs_the_checks_again() {
+        let k = Kit::new();
+        let (command, count) = counted(&k);
+        let dir = k.home.task_dir(&k.cook.id).join("land-check");
+        let run = |keep: &str| {
+            let env = pairs(&[("KEEP_ME", keep)]);
+            run_checks(
+                &k.home,
+                &k.cook.id,
+                &k.wt,
+                &dir,
+                &k.head(),
+                Some(&command),
+                &env,
+            )
+        };
+        assert_eq!(run("yes"), Ok(ChecksPassed::Ran));
+        assert!(matches!(run("yes"), Ok(ChecksPassed::Cached(_))));
+        assert_eq!(run("no"), Ok(ChecksPassed::Ran), "another value");
+        assert_eq!(runs_in(&count), 2);
+    }
+
+    #[test]
+    fn a_failed_run_is_never_kept() {
+        let k = Kit::new();
+        let (command, count) = counted(&k);
+        let failing = format!("{command}; exit 3");
+        for _ in 0..2 {
+            let err = checks_at(&k, &failing).err().unwrap_or_default();
+            assert!(err.contains("the checks failed on"), "{err}");
+        }
+        assert_eq!(runs_in(&count), 2, "the failure ran again");
+        assert!(!k.home.root().join("checks").exists(), "nothing recorded");
     }
 
     #[test]

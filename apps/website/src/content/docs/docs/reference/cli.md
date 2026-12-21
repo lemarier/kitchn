@@ -196,6 +196,15 @@ without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile ha
 or a justfile `just` cannot read, nothing lands). Report text is never taken for a result. Each refusal names
 the commit and the line.
 
+kitchn runs the checks once per content. A passing run it executed itself is
+kept in the house under the workspace's stamp, the tree hash of its files
+(`.git` and gitignored files left out), with the check command, `rustc -V`, a hash of the environment it ran with
+and `Cargo.lock`'s blob. The stamp is the content, never the commit, so a
+squash, reword or re-sign that leaves the files as they were finds the run
+and says "checks passed on this tree at <time> (run <id>)" instead of
+running them again. A failed run is never kept, nor one that changed files
+outside `.gitignore` while it ran, nor a result a cook reports.
+
 Then the pass, a read-only agent, judges the history. A send back blocks
 the push and tells the sous-chef, as does a failed run or a missing
 verdict; every landing runs it afresh, with its earlier verdicts on the

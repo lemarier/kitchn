@@ -49,8 +49,8 @@ pub use rex::{
     AgentProcess, Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord,
 };
 pub use runs::{
-    Ended as RunEnded, Findings, Ledger as RunLedger, RunEntry, RunId, RunRole,
-    Started as RunStarted, Usage, Verdict, parse as parse_runs, read as read_runs,
+    Ended as RunEnded, Failed as RunFailed, Findings, Ledger as RunLedger, RunEntry, RunId,
+    RunRole, Started as RunStarted, Usage, Verdict, parse as parse_runs, read as read_runs,
     record as record_run,
 };
 pub use state::{

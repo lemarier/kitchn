@@ -93,7 +93,7 @@ fn runs(entries: &[RunEntry]) -> Vec<Run<'_>> {
         .iter()
         .filter_map(|e| match e {
             RunEntry::Ended(e) => Some((&e.run, e)),
-            RunEntry::Started(_) => None,
+            RunEntry::Started(_) | RunEntry::Failed(_) => None,
         })
         .collect();
     entries
@@ -103,7 +103,7 @@ fn runs(entries: &[RunEntry]) -> Vec<Run<'_>> {
                 started: s,
                 ended: ends.get(&s.run).copied(),
             }),
-            RunEntry::Ended(_) => None,
+            RunEntry::Ended(_) | RunEntry::Failed(_) => None,
         })
         .collect()
 }

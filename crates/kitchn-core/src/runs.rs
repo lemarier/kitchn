@@ -329,6 +329,25 @@ pub struct Ended {
     pub findings: Option<Findings>,
 }
 
+/// A run failed: why, as kitchn read it, under the task's incident that
+/// followed it. Every failure of a run keeps its own line, whatever the
+/// task's later incidents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failed {
+    /// When it was seen (UTC, RFC 3339).
+    pub at: String,
+    /// The run.
+    pub run: RunId,
+    /// The task's incident it belongs to, from 1.
+    pub incident: u32,
+    /// The cause's kind (`model`, `auth`, `quota`, `network`, `unknown`).
+    pub kind: String,
+    /// The line the agent printed that says so, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+}
+
 /// One line of the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
@@ -337,6 +356,8 @@ pub enum RunEntry {
     Started(Started),
     /// A headless run ended.
     Ended(Ended),
+    /// A run failed, and why.
+    Failed(Failed),
 }
 
 /// The ledger as read: its entries, and how many lines did not read.
@@ -354,7 +375,7 @@ impl Ledger {
     pub fn latest_run(&self, task: &TaskId) -> Option<&RunId> {
         self.entries.iter().rev().find_map(|e| match e {
             RunEntry::Started(s) if s.run.task() == task => Some(&s.run),
-            RunEntry::Started(_) | RunEntry::Ended(_) => None,
+            RunEntry::Started(_) | RunEntry::Ended(_) | RunEntry::Failed(_) => None,
         })
     }
 }
@@ -483,6 +504,24 @@ mod tests {
             "one tagged line each: {text}"
         );
         assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn a_failure_keeps_its_cause_on_its_run() {
+        let failed = RunEntry::Failed(Failed {
+            at: "2026-12-21T10:00:00Z".into(),
+            run: run("acme-i1", 7),
+            incident: 2,
+            kind: "model".into(),
+            line: Some("model_not_found".into()),
+        });
+        let line = serde_json::to_string(&failed).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(line.starts_with(r#"{"event":"failed","#), "{line}");
+        let ledger = parse(&format!("{line}\n"));
+        assert_eq!(ledger.entries, [failed]);
+        assert_eq!(ledger.unreadable, 0);
+        // A failure line names no new run.
+        assert_eq!(ledger.latest_run(&id("acme-i1")), None);
     }
 
     #[test]

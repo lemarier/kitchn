@@ -12,8 +12,10 @@ Inspection: <per round: the verdict, then each finding fixed (commit) or decline
 Limitations: <what is unverified or left out>
 ```
 
-1. When you believe the work is done and committed, write the report with
-   `Outcome: draft`.
+1. When you believe the work is done and committed, run
+   `{{ kitchn }} rebase {{ task_id }}`: it puts your branch on its target's
+   current head when that rebases cleanly, and says what to do on a conflict.
+   Then write the report with `Outcome: draft` and the head it printed.
 2. Ask for an adversarial inspection: run `{{ kitchn }} inspect {{ task_id }}`. It prints the
    inspection's id. The other agent reviews your commits read-only in a pane
    under this tab; it falls back to Claude if Codex is out of credits. Wait for

@@ -1,7 +1,7 @@
 # Fix round {{ round }}: {{ slug }}{% if issue %} #{{ issue }}{% endif %}
 
 - Worktree: {{ worktree }}
-- Branch: {{ branch }} (keep committing on it; squash only when ordered, as below)
+- Branch: {{ branch }} (keep committing on it; squash only when ordered, as below; `kitchn rebase` is the only other rewrite)
 - Your task id: {{ task_id }}
 - kitchn: {{ kitchn }}
 
@@ -54,6 +54,6 @@ Inspection: <none this round: the sous-chef starts it>
 Limitations: <what is unverified or left out>
 ```
 
-When the work is committed, write the report with the head after your last
-commit. Then stop.
+When the work is committed, run `{{ kitchn }} rebase {{ task_id }}`, then write
+the report with the head it printed. Then stop.
 {% else %}{% include "parts/cook-finish.md" %}{% endif %}{% include "parts/landing.md" %}

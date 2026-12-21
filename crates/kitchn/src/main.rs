@@ -57,6 +57,7 @@ mod plan_issues;
 mod proc_env;
 mod procs;
 mod push;
+mod rebase;
 mod remote_host;
 mod repo;
 mod research;
@@ -459,6 +460,13 @@ enum Command {
     /// A fresh agent fixes a cook's branch from inspections, a review, PR
     /// threads or your note (at most two rounds without --again).
     Fix(fix::FixArgs),
+    /// Put a cook's branch on its target's current head when that rebases
+    /// cleanly (run by the cook before it reports; kitchn inspect does it
+    /// too). Prints the head, then what happened; a conflict is an order.
+    Rebase {
+        /// The cook (default: the caller's own task).
+        task: Option<String>,
+    },
     /// Set kitchn up: your settings, a check of the tools it needs, the
     /// standards, kitchn's skill, and (asked first) the agents' links to the
     /// skill and its palette in Rex.
@@ -1055,6 +1063,7 @@ fn run(cli: Cli) -> Result<()> {
         cmd @ Command::Setup { .. } => run_setup(cmd),
         Command::Config { edit } => setup::run_config(edit.is_some()),
         Command::Fix(args) => fix::run_fix(&args),
+        Command::Rebase { task } => rebase::run_rebase(task.as_deref()),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Watch(w) => watch::run(w.background, w.relay),

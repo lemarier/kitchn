@@ -193,9 +193,76 @@ fn not_opened(home: &Home, meta: &mut TaskMeta, e: anyhow::Error) -> anyhow::Err
     }
 }
 
-/// The inspection's brief for `subject`, its result `artifact` and its
-/// checkout `wt`.
-fn render_brief(home: &Home, subject: &TaskMeta, wt: &Path, artifact: String) -> Result<String> {
+/// Puts a cook's branch on its target's current head before it is
+/// inspected ([`crate::rebase`]), and returns where it stands. A branch
+/// that cannot be brought up to date is not inspected: the cook gets the
+/// order (in its terminal when it asked, else typed into its tab).
+fn stay_current(
+    home: &Home,
+    rex: &RexCli,
+    subject: &TaskMeta,
+    requester: &str,
+) -> Result<crate::rebase::Synced> {
+    let (subject, base, outcome) = crate::rebase::sync_cook(home, rex, &subject.id, requester)?;
+    let subject = &subject;
+    // Its head as last fetched may be stale: not reviewed against it.
+    if let Some(e) = &outcome.fetch_failed {
+        bail!(
+            "not inspected: fetching {base} failed, so its current head is not known ({e}); inspect again once it can be fetched"
+        );
+    }
+    let why = match outcome.synced {
+        Ok(synced) => {
+            if matches!(synced, crate::rebase::Synced::Rebased { .. }) {
+                crate::activity::note(
+                    home,
+                    subject,
+                    kitchn_core::ActivityKind::Event,
+                    &crate::rebase::said(&base, &synced),
+                );
+            }
+            return Ok(synced);
+        }
+        Err(why) => why,
+    };
+    let order = crate::rebase::order(subject, &base, &why);
+    if requester == subject.id.as_str() {
+        bail!("not inspected: {order}");
+    }
+    if matches!(why, crate::rebase::NotSynced::Behind { .. }) {
+        bail!(
+            "not inspected: {} is behind {base} and at work; it rebases before it reports (kitchn rebase), so inspect it then",
+            subject.id
+        );
+    }
+    match crate::ask::run_tell(subject.id.as_str(), &order) {
+        Ok(()) => bail!("not inspected: {why}; {} was told to rebase it", subject.id),
+        Err(e) => bail!(
+            "not inspected: {why}; telling {} failed ({e:#}): kitchn tell {} \"{order}\"",
+            subject.id,
+            subject.id
+        ),
+    }
+}
+
+/// The inspection's brief for `subject` asked by `requester`, its result
+/// `artifact` and its checkout `wt`. A cook's branch is put on its
+/// target's current head first ([`stay_current`]): an inspection never
+/// reviews against a stale base.
+fn render_brief(
+    home: &Home,
+    rex: &RexCli,
+    subject: &TaskMeta,
+    wt: &Path,
+    artifact: String,
+    requester: &str,
+) -> Result<String> {
+    let synced = if subject.role == Role::Cook {
+        Some(stay_current(home, rex, subject, requester)?)
+    } else {
+        None
+    };
+    let synced = synced.as_ref();
     let (head, report_head) = if subject.role == Role::Cook {
         cook_heads(wt, subject.branch.as_deref(), &artifact)?
     } else {
@@ -210,6 +277,9 @@ fn render_brief(home: &Home, subject: &TaskMeta, wt: &Path, artifact: String) ->
             subject_agent: subject.agent.to_string(),
             worktree: wt.display().to_string(),
             base: subject.extra_str("base").unwrap_or_default(),
+            base_sha: synced.map(|s| s.diff_base().to_owned()).unwrap_or_default(),
+            target_sha: synced.map(|s| s.target().to_owned()).unwrap_or_default(),
+            behind: synced.map_or(0, crate::rebase::Synced::behind),
             head,
             report_head,
             role_card: role_card(Card::Inspector),
@@ -259,8 +329,9 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         bail!("its worktree is gone: {}", wt.display());
     }
 
-    // Before anything is written: a branch with no head refuses here.
-    let brief = render_brief(&home, &subject, &wt, artifact)?;
+    // Before anything is written: a branch with no head, or one that
+    // cannot be brought up to date, refuses here.
+    let brief = render_brief(&home, &rex, &subject, &wt, artifact, &requester)?;
     let mut extra = BTreeMap::new();
     extra.insert("requested_by".into(), requester.clone().into());
     if let Some(of) = args.retry_of {
@@ -442,6 +513,92 @@ mod tests {
         assert_eq!((h.as_str(), named.as_str()), (head.as_str(), ""));
         // A branch that is not there is refused, not inspected at HEAD.
         assert!(cook_heads(wt, Some("gone"), &report).is_err());
+    }
+
+    /// A cook `r-c1` on branch `feat` in a worktree of a scratch repository,
+    /// its base `main` moved on to a change of the same line.
+    fn conflicting_cook(home: &Home, dir: &Path) -> TaskMeta {
+        let r = dir.join("r");
+        fs::create_dir_all(&r).unwrap_or_else(|e| unreachable!("{e}"));
+        git(&r, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&r, &["config", k, v]);
+        }
+        fs::write(r.join("a.txt"), "one\n").unwrap_or_else(|e| unreachable!("{e}"));
+        git(&r, &["add", "."]);
+        git(&r, &["commit", "-q", "-m", "base"]);
+        let wt = dir.join("wt");
+        git(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                &wt.display().to_string(),
+            ],
+        );
+        fs::write(wt.join("a.txt"), "mine\n").unwrap_or_else(|e| unreachable!("{e}"));
+        git(&wt, &["commit", "-qam", "feat: mine"]);
+        fs::write(r.join("a.txt"), "theirs\n").unwrap_or_else(|e| unreachable!("{e}"));
+        git(&r, &["commit", "-qam", "base: theirs"]);
+        let mut cook = commis(home, "r-c1");
+        cook.role = Role::Cook;
+        cook.worktree = Some(wt);
+        cook.branch = Some("feat".into());
+        cook.extra.insert("base".into(), "main".into());
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        cook
+    }
+
+    #[test]
+    fn a_cook_whose_branch_conflicts_with_its_base_gets_the_order_not_an_inspection() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let cook = conflicting_cook(&home, tmp.path());
+        let wt = cook.worktree.clone().unwrap_or_default();
+        let before = git(&wt, &["rev-parse", "HEAD"]);
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let err = stay_current(&home, &rex, &cook, "r-c1")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.starts_with("not inspected: feat does not rebase cleanly onto main"),
+            "{err}"
+        );
+        assert!(err.contains("conflicts in a.txt"), "{err}");
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), before);
+        // Asked by the cook itself: nothing is typed anywhere.
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+    }
+
+    #[test]
+    fn a_base_that_cannot_be_fetched_is_not_inspected_against_the_last_fetch() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut cook = conflicting_cook(&home, tmp.path());
+        let r = tmp.path().join("r");
+        let main = git(&r, &["rev-parse", "main"]);
+        git(&r, &["update-ref", "refs/remotes/origin/main", &main]);
+        let gone = tmp.path().join("gone.git").display().to_string();
+        git(&r, &["remote", "add", "origin", &gone]);
+        cook.extra.insert("base".into(), "origin/main".into());
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let err = stay_current(&home, &rex, &cook, "r-c1")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.starts_with("not inspected: fetching origin/main failed"),
+            "{err}"
+        );
     }
 
     /// A cook `r-c1`, and `n` inspections it started itself at `at`.

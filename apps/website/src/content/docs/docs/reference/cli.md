@@ -147,6 +147,28 @@ kitchn inspect [--agent <claude|codex>] [--model <model>] <task>
 
 `--agent` defaults to the agent that did not write it.
 
+A cook's inspection starts only once its branch is on its target's current
+head: kitchn runs `kitchn rebase` first and tells the inspector the exact base
+commit. When the branch does not rebase cleanly, nothing is inspected and the
+cook gets the order to rebase it itself; nor when its base cannot be fetched.
+
+### `kitchn rebase`
+
+Put a cook's branch on its target's freshly fetched head, when that is a
+clean rebase. The cook runs it before it reports.
+
+```sh
+kitchn rebase [<task>]
+```
+
+It prints the head, then what happened. It rebases only when the checkout is
+on the branch with nothing uncommitted, the branch is not published, and git
+finds no conflict; signed commits are signed again with the repository's
+identity, or the rebase is undone. A published branch is left as it is (its
+push brings it up to date). A conflict is aborted, the branch left as it
+was, and the order to rebase it by hand printed. The task defaults to the
+caller's own; only the cook, its sous-chef or you may run it.
+
 ### `kitchn land`
 
 Push a cook's reviewed branch onto its target, through the pass.

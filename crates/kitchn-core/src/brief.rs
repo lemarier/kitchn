@@ -199,6 +199,13 @@ pub struct InspectBrief {
     pub worktree: String,
     /// A cook's base, for its diff.
     pub base: String,
+    /// The commit a cook's own changes start from: its target's head, or
+    /// where a published branch left behind forked from it; else empty.
+    pub base_sha: String,
+    /// The cook's target's head; else empty.
+    pub target_sha: String,
+    /// Target commits a published cook branch does not have (0 when on it).
+    pub behind: u32,
     /// The commit to inspect: a review's head, or a cook branch's current
     /// head (full SHA).
     pub head: String,
@@ -574,6 +581,24 @@ mod tests {
     }
 
     #[test]
+    fn cook_and_fix_briefs_rebase_before_the_report() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let cook_text = b
+            .render("cook.md", &cook(None), &Notes::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut by_hand = fix(vec![], "Try again");
+        by_hand.inspect_by_hand = true;
+        let fixes = [
+            b.render("fix.md", &fix(vec![], "x"), &Notes::default()),
+            b.render("fix.md", &by_hand, &Notes::default()),
+        ];
+        for text in std::iter::once(Ok(cook_text)).chain(fixes) {
+            let text = text.unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(text.contains("/bin/kitchn rebase r-i7"), "{text}");
+        }
+    }
+
+    #[test]
     fn cook_brief_reads_the_built_in_standards_not_a_synced_cache() {
         let text = Briefs::new()
             .and_then(|b| b.render("cook.md", &cook(None), &Notes::default()))
@@ -687,6 +712,9 @@ mod tests {
             subject_agent: "claude".into(),
             worktree: "/w".into(),
             base: "origin/main".into(),
+            base_sha: String::new(),
+            target_sha: String::new(),
+            behind: 0,
             head: "abc".into(),
             report_head: String::new(),
             role_card: "# Inspector".into(),
@@ -721,6 +749,37 @@ mod tests {
             .render("inspect.md", &inspect("gardener"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(plan.contains("This is a plan.") && !plan.contains("git diff"));
+    }
+
+    #[test]
+    fn a_cook_inspection_names_its_exact_base() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut on = inspect("cook");
+        on.base_sha = "f00d".into();
+        on.target_sha = "f00d".into();
+        let text = b
+            .render("inspect.md", &on, &Notes::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            text.contains(
+                "Its base is origin/main at f00d, its head as kitchn read it just before this inspection, and the branch is on it."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("git diff f00d..abc"), "{text}");
+        assert!(!text.contains("git diff origin/main..abc"));
+        let mut behind = on;
+        behind.base_sha = "fork".into();
+        behind.behind = 3;
+        let text = b
+            .render("inspect.md", &behind, &Notes::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            text.contains("published and 3 commit(s) behind it"),
+            "{text}"
+        );
+        assert!(text.contains("git diff fork..abc"), "{text}");
+        assert!(text.contains("report nothing that only reflects the older base"));
     }
 
     #[test]

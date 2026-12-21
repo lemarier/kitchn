@@ -48,6 +48,12 @@ pub struct FixArgs {
     pub again: bool,
 }
 
+/// Whether a `kitchn fix` claimed a round of `cook` that has not recorded
+/// its pane yet: its new agent is about to take the branch.
+pub fn round_starting(cook: &TaskMeta) -> bool {
+    cook.extra_str(FIX_CLAIM).is_some()
+}
+
 /// Whether the cook's inspections are the sous-chef's to start: it had a
 /// round past the limit (`kitchn fix --again`).
 pub fn inspects_by_hand(cook: &TaskMeta) -> bool {

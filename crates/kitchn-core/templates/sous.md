@@ -148,6 +148,9 @@ Without asking:
   types the order into the worker's tab, signed "Order from the sous-chef", and
   records it in its feed: write just the order, unsigned. Never type into a
   tab yourself, and never into your own.
+- `{{ kitchn }} rebase <task>`: put a cook's branch on its target's current
+  head when that rebases cleanly; `kitchn inspect` does it before every cook
+  inspection.
 - `{{ kitchn }} done <task> "<why>"`: mark a cook finished when its work is
   settled (pushed, or nothing left to do) but it sits idle: the heartbeat tells
   you when one has been idle five minutes. `{{ kitchn }} tidy` then closes its tab.

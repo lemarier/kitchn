@@ -431,3 +431,39 @@ fn two_adoptions_at_once_make_one_complete_task_started_once() {
         1
     );
 }
+
+#[test]
+fn the_palette_lists_open_requests_not_yet_adopted() {
+    let (k, _) = kitchen();
+    k.kitchn(&["adopt", "80"]).ok("adopt 80");
+    // What the palette's two Adopt entries read.
+    let run = k
+        .kitchn(&["adopt", "--list", "--json"])
+        .ok("adopt --list --json");
+    let listed: Value = serde_json::from_str(&run.stdout).unwrap_or(Value::Null);
+    assert_eq!(
+        listed,
+        json!([
+            {"number": 77, "title": "PR 77 from dana/cart", "author": "dana", "draft": false},
+            {"number": 81, "title": "PR 81 from bob/upper", "author": "bob", "draft": false,
+             "parent": 80, "foreign": "by bob"},
+            {"number": 90, "title": "PR 90 from patch-1", "author": "eve", "draft": false,
+             "foreign": "by eve, from the fork eve/shop"}
+        ]),
+        "{}",
+        run.stdout
+    );
+    // For people: one line each, the stack and the foreign mark said.
+    let run = k.kitchn(&["adopt", "--list"]).ok("adopt --list");
+    assert!(
+        run.stdout
+            .contains("#81\tPR 81 from bob/upper · bob · on #80 · foreign"),
+        "{}",
+        run.stdout
+    );
+    // The palette calls exactly this, then kitchn adopt with the pick.
+    let palette = include_str!("../../../../skills/kitchn-rex/rex/kitchn.lua");
+    assert!(palette.contains(r#"{ KITCHN, "adopt", "-C", root, "--list", "--json" }"#));
+    assert!(palette.contains(r#"local args = { "adopt", "-C", root, pr }"#));
+    assert!(k.gh_writes().is_empty());
+}

@@ -228,6 +228,7 @@ the same task; a closed or merged one is refused. GitHub only for now.
 
 ```sh
 kitchn adopt [options] <pr>
+kitchn adopt --list [--json]
 ```
 
 | Option | Does |
@@ -238,12 +239,15 @@ kitchn adopt [options] <pr>
 | `--stack` | Also adopt the open pull requests it is stacked on, bottom-up, one task each. |
 | `--agent <claude\|codex>` | The agent. Default: the cook station in your settings. |
 | `--model <model>` | The agent's model. Default: the cook station's. |
+| `--list` | List the open pull requests no task works on yet, with their author, `on #N` for a stack and a foreign mark. `--json` for scripts and the palette. |
 
 A pull request whose base is another open one's branch records it as its
 parent; the board shows `on #76`. Another author's or a fork's is marked
 foreign. Pushes go only to its head branch, never forced, and only through the
 sous-chef with your yes: `kitchn ask --action push` is refused for a fork kitchn
-cannot write, and `--action pr` for any adopted task.
+cannot write, and `--action pr` for any adopted task. The palette's **Adopt a
+pull request…** and **Adopt a stack…** and `a` on the board's Issues view run
+this command.
 
 ### `kitchn protect`
 

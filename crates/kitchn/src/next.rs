@@ -160,6 +160,9 @@ pub struct Item {
     stack_on: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overlaps: Option<Vec<Overlap>>,
+    /// The open pull request that closes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr: Option<u64>,
 }
 
 impl Item {
@@ -167,6 +170,12 @@ impl Item {
     #[must_use]
     pub const fn number(&self) -> u64 {
         self.number
+    }
+
+    /// The open pull request that closes it, if any.
+    #[must_use]
+    pub const fn pr(&self) -> Option<u64> {
+        self.pr
     }
 
     /// The issue's title.
@@ -263,6 +272,7 @@ fn settle(
         item.why = format!("tracking issue: {closed}/{} done", i.sub_issues.nodes.len());
     } else if let Some(pr) = pr {
         item.state = NextState::Pr;
+        item.pr = Some(pr.number);
         item.why = format!(
             "PR #{} open{}",
             pr.number,
@@ -383,6 +393,7 @@ pub fn classify(
                 task: None,
                 stack_on: None,
                 overlaps: None,
+                pr: None,
             };
             settle(
                 &mut item,
@@ -947,6 +958,15 @@ mod tests {
         assert_eq!(state_of_item(&items, 5), Some(NextState::Stack));
         assert_eq!(state_of_item(&items, 6), Some(NextState::Cooking));
         assert_eq!(state_of_item(&items, 7), Some(NextState::Pr));
+        // Its pull request is named, for the board's adopt key.
+        assert_eq!(
+            items.iter().find(|i| i.number == 7).and_then(Item::pr),
+            Some(70)
+        );
+        assert_eq!(
+            items.iter().find(|i| i.number == 6).and_then(Item::pr),
+            None
+        );
         assert_eq!(state_of_item(&items, 8), Some(NextState::Cooked));
         assert_eq!(
             items.iter().find(|i| i.number == 7).map(|i| i.why.as_str()),
@@ -1024,6 +1044,7 @@ mod tests {
             task: None,
             stack_on: None,
             overlaps: None,
+            pr: None,
         }
     }
 

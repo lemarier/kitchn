@@ -58,6 +58,8 @@ pub struct IssueRow {
     pub ready: bool,
     /// Why it stands where it does: "ready", "blocked by #4".
     pub why: String,
+    /// The open pull request that closes it: `a` adopts it.
+    pub pr: Option<u64>,
 }
 
 impl IssueRow {
@@ -107,6 +109,7 @@ pub fn rows(loaded: Loaded) -> Read {
                 title: i.title().to_owned(),
                 ready: i.state() == NextState::Ready,
                 why: i.why().to_owned(),
+                pr: i.pr(),
             })),
             Err(Unread::Failed(e)) => errors.push((repo, e)),
             Err(Unread::Nothing(e)) => notes.push((repo, e)),
@@ -315,6 +318,18 @@ impl Issues {
         })
     }
 
+    /// What `a` adopts: the selected issue's open pull request (with its
+    /// repository, in a workspace), or why there is none; nothing before
+    /// the list is drawn.
+    #[must_use]
+    pub fn adopt(&self) -> Option<Result<(Option<String>, u64), String>> {
+        let r = self.shown()?;
+        Some(match r.pr {
+            Some(n) => Ok((r.repo.clone(), n)),
+            None => Err(format!("{} has no open pull request to adopt", r.label())),
+        })
+    }
+
     /// Draws the tab: the list beside the selected issue, or a line
     /// saying why there is none.
     pub fn draw(&self, frame: &mut Frame, area: Rect, project: bool) {
@@ -470,6 +485,13 @@ fn detail_lines(r: &IssueRow, width: usize) -> Vec<Line<'static>> {
         Span::from("⏎").fg(look::ACCENT).bold(),
         Span::styled(cut(&enter, width.saturating_sub(2)), look::quiet()),
     ]));
+    if let Some(n) = r.pr {
+        let adopt = format!(" adopts PR #{n} as a task (kitchn adopt)");
+        lines.push(Line::from(vec![
+            Span::from("a").fg(look::ACCENT).bold(),
+            Span::styled(cut(&adopt, width.saturating_sub(2)), look::quiet()),
+        ]));
+    }
     lines
 }
 
@@ -728,6 +750,33 @@ pub mod tests {
         assert_eq!(
             tab.enter(),
             Some(Enter::Waits("#7 waits: PR #70 open".into()))
+        );
+    }
+
+    #[test]
+    fn a_adopts_the_pull_request_of_an_issue_that_has_one() {
+        let mut tab = Issues::default();
+        tab.take(vec![(Some("api".into()), Ok(fixture()))]);
+        // Nothing before the list is drawn.
+        assert_eq!(tab.adopt(), None);
+        let first = drawn(&tab, 70, 20);
+        assert_eq!(
+            tab.adopt(),
+            Some(Err("api #3 has no open pull request to adopt".into()))
+        );
+        assert!(!first.iter().any(|l| l.contains("adopts PR")), "{first:#?}");
+        // #7, the last but one, has PR #70.
+        for _ in 0..9 {
+            tab.down();
+        }
+        tab.up();
+        let shown = drawn(&tab, 70, 20);
+        assert_eq!(tab.adopt(), Some(Ok((Some("api".into()), 70))));
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.contains("a adopts PR #70 as a task")),
+            "{shown:#?}"
         );
     }
 

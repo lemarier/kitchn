@@ -1256,6 +1256,7 @@ impl App {
                 rows: self.issues.len(),
                 selected: self.issues.selected_ready(),
                 loading: self.issues.loading(),
+                adoptable: matches!(self.issues.adopt(), Some(Ok(_))),
             },
             View::Questions => {
                 let q = self.selected_question();
@@ -1768,6 +1769,49 @@ impl App {
         true
     }
 
+    /// Adopts pull request `pr` (`kitchn adopt`, of `repo` in a workspace)
+    /// in the background, as a cook starts: one at a time, its answer on
+    /// the message line.
+    fn start_adopt(&mut self, pr: u64, repo: Option<&str>) -> bool {
+        if self.cook_rx.is_some() {
+            self.message = "a cook is still starting: wait for its answer".into();
+            return false;
+        }
+        if self.demo.is_some() {
+            self.message = format!("demo: would adopt PR #{pr}");
+            return true;
+        }
+        let Some(root) = self.project_root() else {
+            self.message = "this project's checkout is unknown: run kitchn new in it".into();
+            return false;
+        };
+        let dir = repo.map_or_else(|| root.clone(), |r| root.join(r));
+        let (tx, rx) = mpsc::channel();
+        self.cook_rx = Some(rx);
+        self.message = format!("adopting PR #{pr}…");
+        std::thread::spawn(move || {
+            let exe = std::env::current_exe()
+                .map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
+            let out = Command::new(exe)
+                .arg("adopt")
+                .arg("-C")
+                .arg(&dir)
+                .arg(pr.to_string())
+                .output();
+            let text = match out {
+                Ok(o) => adopt_outcome(
+                    pr,
+                    o.status.success(),
+                    &String::from_utf8_lossy(&o.stdout),
+                    &String::from_utf8_lossy(&o.stderr),
+                ),
+                Err(e) => format!("not adopted: {e}"),
+            };
+            let _ = tx.send(text);
+        });
+        true
+    }
+
     /// This board's project's checkout (a workspace's folder), from its
     /// sous-chef's record.
     fn project_root(&self) -> Option<PathBuf> {
@@ -1809,13 +1853,22 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.issues.down(),
             KeyCode::Up | KeyCode::Char('k') => self.issues.up(),
             KeyCode::Char('r') => self.load_issues(),
-            KeyCode::Enter if self.project.is_none() => self.message = NEEDS_PROJECT.into(),
-            KeyCode::Enter if self.issues.loading() => {}
+            KeyCode::Enter | KeyCode::Char('a') if self.project.is_none() => {
+                self.message = NEEDS_PROJECT.into();
+            }
+            KeyCode::Enter | KeyCode::Char('a') if self.issues.loading() => {}
             KeyCode::Enter => match self.issues.enter() {
                 Some(Enter::Cook { repo, what }) => {
                     self.start_cook(what, repo);
                 }
                 Some(Enter::Waits(why)) => self.message = why,
+                None => {}
+            },
+            KeyCode::Char('a') => match self.issues.adopt() {
+                Some(Ok((repo, pr))) => {
+                    self.start_adopt(pr, repo.as_deref());
+                }
+                Some(Err(why)) => self.message = why,
                 None => {}
             },
             _ => {}
@@ -2362,6 +2415,23 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
 }
 
 /// What the board says once `kitchn cook` ends: the tab it opened, or why not.
+/// The message line after `kitchn adopt`: the task and its next step, or
+/// why it failed.
+fn adopt_outcome(pr: u64, ok: bool, stdout: &str, stderr: &str) -> String {
+    if !ok {
+        return format!(
+            "PR #{pr} not adopted: {}",
+            failure(stderr, "kitchn adopt failed")
+        );
+    }
+    match stdout.lines().find_map(|l| l.split_once('\t')) {
+        Some((id, _)) => {
+            format!("PR #{pr} is task {id}: kitchn adopt {pr} --start starts its cook")
+        }
+        None => format!("PR #{pr} adopted"),
+    }
+}
+
 fn cook_outcome(ok: bool, stdout: &str, stderr: &str) -> String {
     if ok {
         let id = stdout.split('\t').next().unwrap_or_default().trim();
@@ -2629,6 +2699,27 @@ mod tests {
         assert_eq!(
             cook_outcome(true, "en-i3\tblock:1\t/w\n", ""),
             "cook started: en-i3; it shows here in a moment"
+        );
+    }
+
+    #[test]
+    fn an_adoption_names_its_task_or_why_it_was_refused() {
+        assert_eq!(
+            adopt_outcome(77, true, "shop-pr77\t-\t/w\nnext: …\n", ""),
+            "PR #77 is task shop-pr77: kitchn adopt 77 --start starts its cook"
+        );
+        assert_eq!(
+            adopt_outcome(
+                60,
+                false,
+                "",
+                "Error: PR #60 is closed: only an open pull request can be adopted\n"
+            ),
+            "PR #60 not adopted: PR #60 is closed: only an open pull request can be adopted"
+        );
+        assert_eq!(
+            adopt_outcome(60, false, "", ""),
+            "PR #60 not adopted: kitchn adopt failed"
         );
     }
 

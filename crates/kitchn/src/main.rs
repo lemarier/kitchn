@@ -375,8 +375,16 @@ enum Command {
         /// The agent's model (default: the cook station's).
         #[arg(long)]
         model: Option<String>,
+        /// List the open pull requests no task works on yet, instead of
+        /// adopting one.
+        #[arg(long, conflicts_with_all = ["pr", "start", "stack", "agent", "model"])]
+        list: bool,
+        /// With --list: print JSON (the palette's format).
+        #[arg(long, requires = "list")]
+        json: bool,
         /// The pull request: its number, or its page.
-        pr: String,
+        #[arg(required_unless_present = "list")]
+        pr: Option<String>,
     },
     /// Tie a pull request to a cook by hand; the heartbeat then watches it.
     Attach {
@@ -1317,10 +1325,15 @@ fn run_adopt(cmd: Command) -> Result<()> {
         stack,
         agent,
         model,
+        list,
+        json,
         pr,
     } = cmd
     else {
         anyhow::bail!("not an adopt command");
+    };
+    let Some(pr) = pr.filter(|_| !list) else {
+        return adopt::list(&dir, json);
     };
     adopt::run(&adopt::AdoptArgs {
         dir: &dir,

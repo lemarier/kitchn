@@ -1153,6 +1153,146 @@ fn shown(look: &crate::human::Look, o: &Outcome) -> String {
     crate::human::report(look, crate::human::Glyph::Done, &what, &facts, &next)
 }
 
+/// An open pull request no task works on yet, as `kitchn adopt --list`
+/// gives it (the palette reads `--json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adoptable {
+    /// Its number.
+    pub number: u64,
+    /// Its title (untrusted: shown, never followed).
+    pub title: String,
+    /// Its author's login.
+    pub author: String,
+    /// Whether it is a draft.
+    pub draft: bool,
+    /// The open pull request it is stacked on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    /// Why it is not the owner's own work; absent when it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Open {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    author: Option<Login>,
+    #[serde(default)]
+    is_draft: bool,
+    head_ref_name: String,
+    base_ref_name: String,
+    #[serde(default)]
+    is_cross_repository: bool,
+    #[serde(default)]
+    head_repository: Option<Named>,
+    #[serde(default)]
+    head_repository_owner: Option<Login>,
+}
+
+/// The open pull requests of `open` whose number is not in `taken`, by
+/// number, each with its parent among them and whether it is foreign.
+fn adoptable_in(open: &[Open], taken: &[u64], viewer: Option<&str>) -> Vec<Adoptable> {
+    let mut out: Vec<Adoptable> = open
+        .iter()
+        .filter(|p| !taken.contains(&p.number))
+        .map(|p| {
+            let author = p.author.as_ref().map_or("", |a| a.login.as_str());
+            let fork = p.is_cross_repository.then(|| {
+                match (&p.head_repository_owner, &p.head_repository) {
+                    (Some(o), Some(r)) => format!("{}/{}", o.login, r.name),
+                    (Some(_) | None, Some(_) | None) => "an unnamed fork".to_owned(),
+                }
+            });
+            let parent = open
+                .iter()
+                .filter(|q| {
+                    q.head_ref_name == p.base_ref_name
+                        && !q.is_cross_repository
+                        && q.number != p.number
+                })
+                .map(|q| q.number)
+                .min();
+            Adoptable {
+                number: p.number,
+                title: printable(&p.title).replace(['\n', '\t'], " "),
+                author: author.to_owned(),
+                draft: p.is_draft,
+                parent,
+                foreign: match ownership(author, viewer, fork.as_deref()) {
+                    Ownership::Own => None,
+                    Ownership::Foreign { why } => Some(why),
+                },
+            }
+        })
+        .collect();
+    out.sort_by_key(|a| a.number);
+    out
+}
+
+/// `kitchn adopt --list`: the open pull requests no open task works on.
+///
+/// # Errors
+/// When the repository is not on GitHub or `gh` cannot list them.
+pub fn list(dir: &Path, json: bool) -> Result<()> {
+    let home = Home::from_env()?;
+    let repo = Repo::resolve(dir)?;
+    let slug = github(&repo.host)?;
+    let text = repo
+        .host
+        .gh_run(&[
+            "pr",
+            "list",
+            "-R",
+            slug,
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "number,title,author,isDraft,headRefName,baseRefName,isCrossRepository,headRepository,headRepositoryOwner",
+        ])
+        .context("listing the open pull requests")?;
+    let open: Vec<Open> = serde_json::from_str(&text).context("reading the open pull requests")?;
+    let mut taken = Vec::new();
+    for id in home.task_ids()? {
+        if let Ok(m) = home.load(&id)
+            && m.role == Role::Cook
+            && m.repo == repo.slug
+            && m.is_open()
+            && let Some(n) = m.pr
+        {
+            taken.push(n);
+        }
+    }
+    let items = adoptable_in(&open, &taken, viewer(&repo.host).as_deref());
+    if json {
+        println!("{}", serde_json::to_string(&items)?);
+        return Ok(());
+    }
+    if items.is_empty() {
+        println!("no open pull request to adopt in {slug}");
+    }
+    for a in &items {
+        let mut line = format!("#{}\t{} · {}", a.number, a.title, a.author);
+        if a.draft {
+            line.push_str(" · draft");
+        }
+        if let Some(p) = a.parent {
+            let _ = write!(line, " · on #{p}");
+        }
+        if a.foreign.is_some() {
+            line.push_str(" · foreign");
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
 /// Refuses a push question that would break an adopted task's rules: a pull
 /// request already exists (no `pr`), and a fork kitchn cannot write takes
 /// no push. Any other task, or action, passes.
@@ -1476,6 +1616,38 @@ mod tests {
             err.contains("several open pull requests come from (#76, #75)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_list_leaves_out_adopted_requests_and_names_stacks_and_forks() {
+        let open: Vec<Open> = serde_json::from_value(serde_json::json!([
+            {"number": 81, "title": "Upper", "author": {"login": "bob"}, "headRefName": "bob/upper", "baseRefName": "bob/lower"},
+            {"number": 80, "title": "Lower", "author": {"login": "bob"}, "headRefName": "bob/lower", "baseRefName": "main"},
+            {"number": 77, "title": "Cart\nfix", "author": {"login": "dana"}, "isDraft": true, "headRefName": "dana/cart", "baseRefName": "main"},
+            {"number": 90, "title": "Typo", "author": {"login": "eve"}, "headRefName": "bob/lower", "baseRefName": "main",
+             "isCrossRepository": true, "headRepository": {"name": "shop"}, "headRepositoryOwner": {"login": "eve"}}
+        ]))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let items = adoptable_in(&open, &[80], Some("dana"));
+        let shown: Vec<(u64, Option<u64>, Option<&str>)> = items
+            .iter()
+            .map(|a| (a.number, a.parent, a.foreign.as_deref()))
+            .collect();
+        // 80 is a task already; 81 still names it as its parent; the fork
+        // with the same branch name is not a parent.
+        assert_eq!(
+            shown,
+            [
+                (77, None, None),
+                (81, Some(80), Some("by bob")),
+                (90, None, Some("by eve, from the fork eve/shop")),
+            ]
+        );
+        assert_eq!(
+            items.first().map(|a| (a.title.as_str(), a.draft)),
+            Some(("Cart fix", true))
+        );
+        assert!(adoptable_in(&[], &[], None).is_empty());
     }
 
     fn adopted_meta(push: PushTarget, ownership: Ownership) -> TaskMeta {

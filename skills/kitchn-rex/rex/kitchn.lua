@@ -499,6 +499,50 @@ kitchn_action{
   end,
 }
 
+-- The open pull requests no task works on yet, as kitchn adopt --list gives
+-- them, as picker items: number, title, author, "on #N" in a stack, foreign.
+local function adoptable_items(root)
+  local out, err = run({ KITCHN, "adopt", "-C", root, "--list", "--json" }, root)
+  if not out then notify("kitchn", err) return nil end
+  local items = {}
+  for _, p in ipairs(rex.json.decode(out)) do
+    local sub = { p.author }
+    if p.draft then sub[#sub + 1] = "draft" end
+    if p.parent then sub[#sub + 1] = "on #" .. p.parent end
+    if p.foreign then sub[#sub + 1] = "foreign: " .. p.foreign end
+    items[#items + 1] = { id = tostring(p.number), title = "#" .. p.number .. " " .. p.title,
+      subtitle = table.concat(sub, " · "), icon = p.foreign and "person" or "branch" }
+  end
+  return items
+end
+
+-- Adopting starts no agent: the task waits on the board for kitchn adopt
+-- <n> --start (or a review). `stack` adopts the open requests below too.
+local function adopt_action(name, title, stack)
+  kitchn_action{
+    name = name,
+    title = title,
+    description = stack
+      and "An open pull request and the open ones it is stacked on, one task each, bottom-up."
+      or "An open pull request as a task: its head in a worktree, its threads and CI in the brief.",
+    category = "kitchn",
+    keywords = "adopt pull request pr existing stack foreign fork",
+    run = function(ctx)
+      local root = repo_of(ctx); if not root then return end
+      local items = adoptable_items(root); if not items then return end
+      if #items == 0 then notify("kitchn", "no open pull request to adopt") return end
+      local pr = pick{ title = stack and "Adopt which stack (its top)?" or "Adopt which pull request?", items = items }
+      if not pr then return end
+      local args = { "adopt", "-C", root, pr }
+      if stack then args[#args + 1] = "--stack" end
+      kitchn_background("kitchn: adopt #" .. pr, args, root, ctx.session_id, "Fetching PR #" .. pr .. " into a worktree…")
+    end,
+  }
+end
+
+adopt_action("kitchn_adopt", "kitchn: Adopt a pull request…", false)
+adopt_action("kitchn_adopt_stack", "kitchn: Adopt a stack…", true)
+
 kitchn_action{
   name = "kitchn_plan",
   title = "kitchn: Plan…",

@@ -152,6 +152,8 @@ pub enum Mode {
         selected: Option<bool>,
         /// The list is being read.
         loading: bool,
+        /// The selected issue has an open pull request to adopt.
+        adoptable: bool,
     },
     /// The Questions tab.
     Questions {
@@ -337,22 +339,7 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(views),
             Some(key("q", "quit", 3)),
         ],
-        Mode::Issues {
-            project,
-            rows,
-            selected,
-            loading,
-        } => vec![
-            match selected {
-                Some(true) if project && !loading => Some(key("⏎", "cook", 0)),
-                Some(false) if !loading => Some(key("⏎", "why it waits", 0)),
-                Some(_) | None => None,
-            },
-            only(selected.is_some() && rows > 1, key("↑↓", "select", 2)),
-            only(project && !loading, key("r", "refresh", 2)),
-            Some(views),
-            Some(key("q", "quit", 3)),
-        ],
+        Mode::Issues { .. } => issue_keys(mode, views),
         Mode::Questions { .. } => question_keys(mode, views),
         Mode::Jobs => jobs_keys(views),
         Mode::Memory { .. } => memory_keys(mode, views),
@@ -403,6 +390,36 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         list.insert(at, key("u", "system", 4));
     }
     list
+}
+
+/// The Issues list's keys: what Enter does for the selected issue, and
+/// `a` when it has a pull request to adopt.
+fn issue_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
+    let Mode::Issues {
+        project,
+        rows,
+        selected,
+        loading,
+        adoptable,
+    } = mode
+    else {
+        return Vec::new();
+    };
+    vec![
+        match selected {
+            Some(true) if project && !loading => Some(key("⏎", "cook", 0)),
+            Some(false) if !loading => Some(key("⏎", "why it waits", 0)),
+            Some(_) | None => None,
+        },
+        only(
+            adoptable && project && !loading && selected.is_some(),
+            key("a", "adopt its PR", 1),
+        ),
+        only(selected.is_some() && rows > 1, key("↑↓", "select", 2)),
+        only(project && !loading, key("r", "refresh", 2)),
+        Some(views),
+        Some(key("q", "quit", 3)),
+    ]
 }
 
 /// The Jobs tab's keys: it only shows.
@@ -754,6 +771,7 @@ mod tests {
             rows,
             selected,
             loading,
+            adoptable: false,
         }
     }
 
@@ -878,11 +896,24 @@ mod tests {
             line(issues(5, Some(true), true)),
             "↑↓ select   [ ] views   u system   q quit"
         );
+        // An issue with an open pull request: a adopts it.
+        let pr = Mode::Issues {
+            project: true,
+            rows: 5,
+            selected: Some(false),
+            loading: false,
+            adoptable: true,
+        };
+        assert_eq!(
+            line(pr),
+            "⏎ why it waits   a adopt its PR   ↑↓ select   r refresh   [ ] views   u system   q quit"
+        );
         let none = Mode::Issues {
             project: false,
             rows: 0,
             selected: None,
             loading: false,
+            adoptable: false,
         };
         assert_eq!(line(none), "[ ] views   u system   q quit");
     }

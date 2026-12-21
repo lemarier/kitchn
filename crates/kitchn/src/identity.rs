@@ -489,7 +489,7 @@ pub fn worktree_config_on(dir: &Path) -> bool {
 }
 
 /// The project's commit identity, if it has one.
-fn identity_for(home: &Home, dir: &Path) -> Option<CommitIdentity> {
+pub(crate) fn identity_for(home: &Home, dir: &Path) -> Option<CommitIdentity> {
     let project = crate::workspace::project_of(home, dir);
     Config::load(home).ok()?.for_project(&project).commit
 }
@@ -554,6 +554,17 @@ pub struct TabGit {
 #[must_use]
 pub fn tab_env(home: &Home, cwd: &Path) -> TabGit {
     identity_for(home, cwd).map_or_else(TabGit::default, |id| env_for(cwd, &id))
+}
+
+/// What a rebase in kitchn's own checkout `dir` needs to commit as the
+/// project's identity, as [`tab_env`] gives a tab: such a checkout has none
+/// of a cook's own settings. The authors stay the commits'.
+#[must_use]
+pub(crate) fn rewrite_env(home: &Home, dir: &Path) -> Vec<(String, String)> {
+    let TabGit { mut env, config } = tab_env(home, dir);
+    env.retain(|(name, _)| !name.starts_with("GIT_AUTHOR_"));
+    env.extend(crate::launch::git_config_env(&config));
+    env
 }
 
 /// Whether git in `cwd` has `key` set to `value` (booleans compared as such).

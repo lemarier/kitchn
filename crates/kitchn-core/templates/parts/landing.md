@@ -18,7 +18,9 @@ only:
    Then commit in groups: `git reset -q`, and for each change `git add
    <paths>` and `git commit` with a Conventional Commit subject and a why-body.
    A file two changes share goes with the one that needs it. Empty `first`:
-   everything is pushed; skip to step 3. No merge commits, unless this task is
+   everything is pushed; skip to step 3. Skip there too when the
+   branch already is one commit per logical change plus `fixup!` commits:
+   `kitchn land` folds those itself. No merge commits, unless this task is
    a merge: a merge task keeps its merges.
 2. Check the fold changed no code: `git diff "$old" HEAD` prints nothing.
 3. Rebase onto the target: `git fetch origin <target>`, then `git rebase

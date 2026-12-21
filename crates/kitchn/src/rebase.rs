@@ -259,7 +259,7 @@ fn settle(
         return done(Err(why));
     }
     done(
-        replay(wt, &head, &target, Duration::MAX)?.map(|to| Synced::Rebased {
+        replay(wt, &head, &target, Duration::MAX, &[])?.map(|to| Synced::Rebased {
             target,
             from: head,
             to,
@@ -297,17 +297,61 @@ pub(crate) fn replay(
     head: &str,
     target: &str,
     limit: Duration,
+    env: &[(String, String)],
+) -> Result<std::result::Result<String, NotSynced>> {
+    replay_with(wt, head, target, limit, env, &["git", "rebase"])
+}
+
+/// [`replay`] that also folds each `fixup!`, `squash!` and `amend!` commit
+/// after `target` into the commit it names. No editor opens, and no other
+/// branch moves, whatever git's settings say. Every commit is made anew, so
+/// one signature among them signs them all.
+///
+/// # Errors
+/// As [`replay`]'s.
+pub(crate) fn fold(
+    wt: &Path,
+    head: &str,
+    target: &str,
+    limit: Duration,
+    env: &[(String, String)],
+) -> Result<std::result::Result<String, NotSynced>> {
+    let start = [
+        "GIT_SEQUENCE_EDITOR=true",
+        "GIT_EDITOR=true",
+        "git",
+        "rebase",
+        "--interactive",
+        "--autosquash",
+        "--force-rebase",
+        "--empty=drop",
+        "--no-update-refs",
+    ];
+    replay_with(wt, head, target, limit, env, &start)
+}
+
+/// [`replay`], the rebase started with `start`.
+fn replay_with(
+    wt: &Path,
+    head: &str,
+    target: &str,
+    limit: Duration,
+    env: &[(String, String)],
+    start: &[&str],
 ) -> Result<std::result::Result<String, NotSynced>> {
     let mut was_signed = false;
     for c in commits(wt, &format!("{target}..{head}"))? {
         was_signed |= signed(wt, &c)?;
     }
-    let mut args = vec!["rebase", "--quiet", "--no-autostash"];
+    let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut args: Vec<&str> = env.iter().map(String::as_str).collect();
+    args.extend(start);
+    args.extend(["--quiet", "--no-autostash"]);
     if was_signed {
         args.push("--gpg-sign");
     }
     args.push(target);
-    if let Err(e) = run_within("git", &args, Some(wt), limit) {
+    if let Err(e) = run_within("env", &args, Some(wt), limit) {
         let files: Vec<String> =
             probe("git", &["diff", "--name-only", "--diff-filter=U"], Some(wt))
                 .unwrap_or_default()
@@ -965,7 +1009,7 @@ mod tests {
             ("/bin/cat", Duration::ZERO),
         ] {
             g(&r, &["config", "gpg.program", signer]);
-            let e = replay(&wt, &head, &target, limit)
+            let e = replay(&wt, &head, &target, limit, &[])
                 .err()
                 .map(|e| format!("{e:#}"))
                 .unwrap_or_default();

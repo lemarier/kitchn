@@ -234,6 +234,69 @@ fn a_commit_that_is_not_formatted_is_named_before_the_pass() {
     assert_eq!(origin_main(&k), before);
 }
 
+#[test]
+fn a_fixup_commit_lands_folded_into_the_commit_it_repairs() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([
+        {"when": "# Pass brief", "do": [{"result": "Verdict: pass"}]},
+        {"when": TASK, "do": [
+            {"commit": "basket.txt"},
+            {"commit": "lamp.txt"},
+            {"commit": "basket.txt", "message": "fixup! feat: add basket.txt"},
+            {"report": "done"},
+            {"status": "idle"}
+        ]}
+    ]));
+    let (id, head) = cooked(&k);
+    review(&k, &id, &head);
+    let checked = k
+        .kitchn_as(&id, &["land", &id, "--commits"])
+        .ok("the cook's own check");
+    let run = k.kitchn(&["land", &id]).ok("kitchn land");
+    assert!(
+        run.stdout.contains("landed: 2 commits onto main"),
+        "{} {}",
+        run.stdout,
+        checked.stdout
+    );
+    let remote = k.root().join("remote/shop.git");
+    assert_eq!(
+        k.git(&remote, &["log", "-2", "--format=%s", "main"]),
+        "feat: add lamp.txt\nfeat: add basket.txt"
+    );
+    assert_eq!(
+        k.git(&remote, &["show", "main~1:basket.txt"])
+            .lines()
+            .count(),
+        2,
+        "the repair is in the commit it repairs"
+    );
+    let runs = pass_runs(&k);
+    assert!(
+        runs.iter()
+            .all(|r| r["brief"].as_str().is_some_and(|b| !b.contains("fixup!"))),
+        "the pass reads the folded history"
+    );
+    assert_eq!(runs.len(), 1);
+    // The branch follows what landed.
+    let landed = k.task(&id)["landed"].clone();
+    assert_eq!(landed["from"], head.as_str());
+    assert_eq!(landed["head"], origin_main(&k).as_str());
+    assert_eq!(
+        k.git(
+            &k.root().join("src/shop"),
+            &[
+                "rev-parse",
+                k.task(&id)["branch"].as_str().unwrap_or_default()
+            ]
+        ),
+        origin_main(&k),
+        "{}",
+        run.stderr
+    );
+}
+
 /// Three finished and reviewed cooks, each with one commit of its own file
 /// and its own text; the pass passes them all.
 struct Three {

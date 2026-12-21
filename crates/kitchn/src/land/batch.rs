@@ -127,7 +127,7 @@ pub fn land(b: &Batch<'_>, cooks: &[TaskMeta]) -> Result<Results> {
             .iter()
             .filter_map(|(_, c, _)| c.branch.as_deref())
             .collect();
-        let origin = look(b, at, &branches)?;
+        let origin = look(&at.wt, &at.onto, b.env, b.policy.until, &branches)?;
         let heads: Vec<Option<String>> = placed
             .iter()
             .map(|(_, c, _)| {
@@ -246,14 +246,19 @@ pub(super) fn repository(dir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(at.trim()))
 }
 
-/// Asks origin once for the target and the cooks' own branches, and
-/// fetches those it has.
-fn look(b: &Batch<'_>, at: &Place, branches: &[&str]) -> Result<Origin> {
-    let until = b.policy.until;
-    let asked: Vec<&str> = std::iter::once(at.onto.as_str())
+/// Asks origin once for the target `onto` and the cooks' own branches, and
+/// fetches those it has into the repository of `wt`.
+pub(super) fn look(
+    wt: &Path,
+    onto: &str,
+    env: &Env,
+    until: Instant,
+    branches: &[&str],
+) -> Result<Origin> {
+    let asked: Vec<&str> = std::iter::once(onto)
         .chain(branches.iter().copied())
         .collect();
-    let mut heads = remote_heads(&at.wt, b.env, until, &asked)?.into_iter();
+    let mut heads = remote_heads(wt, env, until, &asked)?.into_iter();
     let target = heads.next().flatten();
     let pushed: BTreeMap<String, String> = branches
         .iter()
@@ -261,11 +266,11 @@ fn look(b: &Batch<'_>, at: &Place, branches: &[&str]) -> Result<Origin> {
         .filter_map(|(name, sha)| Some(((*name).to_owned(), sha?)))
         .collect();
     if target.is_some() {
-        let names = std::iter::once(at.onto.as_str()).chain(pushed.keys().map(String::as_str));
-        super::fetch(&at.wt, b.env, until, names)?;
+        let names = std::iter::once(onto).chain(pushed.keys().map(String::as_str));
+        super::fetch(wt, env, until, names)?;
     }
     Ok(Origin {
-        onto: at.onto.clone(),
+        onto: onto.to_owned(),
         target,
         pushed,
     })
@@ -375,13 +380,13 @@ impl Chain<'_> {
         let out = self.out.iter().map(|(id, head)| (*id, head)).chain(
             self.broken.keys().chain(dropped).filter_map(|at| {
                 let o = self.ready.get(*at)?;
-                Some((&o.cook.id, &o.checked.head))
+                Some((&o.cook.id, &o.checked.own))
             }),
         );
         for (id, head) in out {
             let wt = &r.checked.wt;
             // What the target holds has landed already.
-            if is_ancestor(wt, head, &r.checked.head)? && !is_ancestor(wt, head, self.target)? {
+            if is_ancestor(wt, head, &r.checked.own)? && !is_ancestor(wt, head, self.target)? {
                 return Ok(Some(id));
             }
         }
@@ -416,7 +421,8 @@ impl Chain<'_> {
                 .policy
                 .until
                 .saturating_duration_since(Instant::now());
-            match crate::rebase::replay(&scratch.dir, &c.head, base, left)? {
+            let who = crate::identity::rewrite_env(self.b.home, &scratch.dir);
+            match crate::rebase::replay(&scratch.dir, &c.head, base, left, &who)? {
                 Ok(tip) => tip,
                 Err(why) => {
                     return Ok(Err(Left::Out(format!(
@@ -556,7 +562,7 @@ fn combine(
                     head: l.tip.clone(),
                     onto: onto.to_owned(),
                     count: l.count,
-                    from: (l.tip != r.checked.head).then(|| r.checked.head.clone()),
+                    from: (l.tip != r.checked.own).then(|| r.checked.own.clone()),
                 },
             ))
         })
@@ -1134,6 +1140,26 @@ mod tests {
             matches!(&out[1], Outcome::Refused(w) if w[0].contains("nothing left to land")),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_task_on_top_of_one_with_fixups_lands_after_it() {
+        let mut h = House::new(&[("lamp", "lamp.txt", "a lamp\n")]);
+        let lamp = h.k.wt.with_file_name("wt-lamp");
+        fs::write(lamp.join("lamp.txt"), "a brass lamp\n").unwrap_or_else(|e| unreachable!("{e}"));
+        sh(&lamp, &["commit", "-qam", "fixup! feat(shop): add lamp"]);
+        record_reviewed(&h.k.home, &id("lamp"), "HEAD", Some("main"))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        h.cooks[0] = h.load("lamp");
+        h.add("shade", "lamp", "shade.txt", "a shade\n");
+        let out = h.land("true");
+        let [lamp, shade] = out.as_slice() else {
+            unreachable!("{out:?}")
+        };
+        assert_eq!((landing(lamp).count, landing(shade).count), (1, 1));
+        assert_eq!(landing(lamp).from, Some(h.head("lamp")));
+        assert_eq!(landing(shade).from, Some(h.head("shade")));
+        assert_eq!(h.files_on_main(), ["lamp.txt", "shade.txt"]);
     }
 
     #[test]

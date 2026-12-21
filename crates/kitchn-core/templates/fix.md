@@ -18,8 +18,8 @@ here is sent back once, then carry on or wait for the answer.
 {% include "parts/memory.md" %}
 ## The original brief
 
-Its role, standards, authority and commit rules still apply, with this one:
-{% include "parts/why-body.md" %}
+Its role, standards, authority and commit rules still apply, with these:
+{% include "parts/why-body.md" %}{% include "parts/fixup.md" %}
 Its finish steps are replaced by the ones at the end of this brief.
 
 {{ original }}

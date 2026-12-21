@@ -191,8 +191,8 @@ Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
    `{{ kitchn }} land <task> --reviewed <sha> [--onto <branch>]`. It binds
    the head, the branch and the repository; land refuses without it, or
    onto another branch.
-3. `{{ kitchn }} land <task> --dry-run` runs the fixed checks, a
-   fast check on every commit (`commitCheckCommand`), the
+3. `{{ kitchn }} land <task> --dry-run` folds the branch's `fixup!` commits
+   into the ones they repair, then runs the fixed checks, a fast check on every commit (`commitCheckCommand`), the
    repository's checks in a clean checkout of the head (`just check`, else
    the `checkCommand` setting) and the pass, and pushes nothing. A refusal names the commit and the line: tell the cook. A
    send back comes to you with the pass's reasons: tell the cook. After two

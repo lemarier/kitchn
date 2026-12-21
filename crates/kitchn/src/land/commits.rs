@@ -5,12 +5,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, TaskMeta};
 
-use super::{Checks, ChecksPassed, NotPassed, Run, Scratch, git, shell, short};
+use super::{Checks, ChecksPassed, Env, NotPassed, Policy, Run, Scratch, git, shell, short};
 
 /// The check of a Rust repository that sets none.
 pub const RUST: &str = "cargo fmt --all --check && cargo check --all-targets -q";
@@ -209,19 +208,20 @@ fn move_to(dir: &Path, sha: &str) -> Result<String> {
 }
 
 /// `kitchn land <task> --commits`: the per-commit check on `cook`'s branch,
-/// from where it left `onto` (origin's branch, as last fetched) or its
-/// base. Pushes and records nothing but the passes. The line to print;
+/// its fixups folded as landing folds them, from where it left `onto`
+/// (default: its base) on origin. Origin is asked, as landing asks it, for
+/// that branch and for what of the cook's own is pushed. Pushes and records nothing but the passes. The line to print;
 /// `Err` inside names the commit that does not pass.
 ///
 /// # Errors
-/// When the branch cannot be read or the check cannot run.
+/// When the branch cannot be read, origin does not answer or has no such
+/// branch, or the check cannot run.
 pub(super) fn check_branch(
     home: &Home,
     cook: &TaskMeta,
     onto: Option<&str>,
-    setting: Option<&str>,
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
-    until: Instant,
+    policy: &Policy,
+    git_env: &Env,
 ) -> Result<std::result::Result<String, String>> {
     let id = &cook.id;
     let wt = cook
@@ -232,15 +232,31 @@ pub(super) fn check_branch(
         .branch
         .as_deref()
         .with_context(|| format!("{id} has no branch"))?;
-    let base = match onto {
-        Some(o) => format!("origin/{o}"),
-        None => cook
-            .extra_str("base")
-            .with_context(|| format!("{id} has no base recorded: name one with --onto"))?,
-    };
+    let until = policy.until;
+    let origin = super::batch::look(
+        wt,
+        &super::target_branch(cook, onto)?,
+        git_env,
+        until,
+        &[branch],
+    )?;
+    let base = format!("origin/{}", origin.onto);
+    let target = origin
+        .target
+        .with_context(|| format!("origin has no branch {}", origin.onto))?;
     let head = super::commit_of(wt, &format!("refs/heads/{branch}"))?;
-    let fork = git(wt, &[], &["merge-base", &base, &head])
+    let fork = git(wt, &[], &["merge-base", &target, &head])
         .with_context(|| format!("finding where {branch} left {base}"))?;
+    let range = super::fold::Range {
+        wt,
+        base: fork.trim(),
+        head: &head,
+        pushed: origin.pushed.get(branch).map(String::as_str),
+    };
+    let head = match super::fold::folded(home, id, &range, until)? {
+        Ok(head) => head,
+        Err(why) => return Ok(Err(why)),
+    };
     let list = git(
         wt,
         &[],
@@ -251,11 +267,11 @@ pub(super) fn check_branch(
         home,
         task: id,
         wt,
-        env,
+        env: &policy.env,
         until,
     };
     let checkouts = Checkouts::new(home.task_dir(id).join("commit-check"), 1);
-    let passed = match checks.commits(&checkouts, &commits, setting) {
+    let passed = match checks.commits(&checkouts, &commits, policy.commit_check.as_deref()) {
         Ok(passed) => passed,
         Err(NotPassed::Failed(why)) => return Ok(Err(why)),
         Err(NotPassed::Unknown(why)) => bail!(why),
@@ -278,8 +294,8 @@ pub(super) fn check_branch(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Outcome;
     use super::super::tests::{Kit, counted, land_in, later, plain_env, policy, runs_in};
-    use super::super::{Outcome, Policy};
     use super::*;
 
     const WHY: &str = "\n\nShoppers asked for it.";
@@ -547,9 +563,12 @@ mod tests {
     fn a_cook_checks_its_own_commits_without_landing() {
         let (k, bad) = broken_in_the_middle();
         let before = k.remote_main();
-        let env = plain_env();
+        let with = |setting: Option<&str>| Policy {
+            commit_check: setting.map(str::to_owned),
+            ..policy()
+        };
         let run = |setting: Option<&str>| {
-            check_branch(&k.home, &k.cook, None, setting, &env, later())
+            check_branch(&k.home, &k.cook, None, &with(setting), &[])
                 .unwrap_or_else(|e| unreachable!("{e:#}"))
         };
         let said = run(Some("true")).unwrap_or_else(|e| unreachable!("{e}"));
@@ -563,8 +582,34 @@ mod tests {
         assert!(none.contains("no commit check to run"), "{none}");
         assert_eq!(k.remote_main(), before);
         assert!(
-            check_branch(&k.home, &k.cook, Some("gone"), None, &env, later()).is_err(),
+            check_branch(&k.home, &k.cook, Some("gone"), &with(None), &[]).is_err(),
             "a branch origin does not have"
         );
+    }
+
+    #[test]
+    fn what_is_pushed_is_asked_of_origin_as_landing_does() {
+        use super::super::tests::sh;
+        let k = Kit::new();
+        sh(&k.wt, &["push", "-q", "origin", "cook"]);
+        // Never fetched, as a push from another clone leaves it.
+        sh(&k.wt, &["update-ref", "-d", "refs/remotes/origin/cook"]);
+        k.commit(
+            "basket.txt",
+            "a bigger basket\n",
+            "fixup! feat(shop): add the basket",
+        );
+        k.reviewed();
+        let checked = check_branch(&k.home, &k.cook, None, &policy(), &[])
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let why = checked.err().unwrap_or_default();
+        assert!(why.contains("not pushed yet"), "{why}");
+        sh(&k.wt, &["update-ref", "-d", "refs/remotes/origin/cook"]);
+        let (landed, judged) = land(&k, None);
+        assert_eq!(landed, Outcome::Refused(vec![why]), "landing says the same");
+        assert!(!judged);
+        // An origin that does not answer is an error, not "nothing pushed".
+        sh(&k.wt, &["remote", "set-url", "origin", "/no/such/remote"]);
+        assert!(check_branch(&k.home, &k.cook, None, &policy(), &[]).is_err());
     }
 }

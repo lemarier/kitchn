@@ -32,6 +32,10 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/parts/standards.md"),
     ),
     (
+        "parts/fixup.md",
+        include_str!("../templates/parts/fixup.md"),
+    ),
+    (
         "parts/self-check.md",
         include_str!("../templates/parts/self-check.md"),
     ),
@@ -1197,6 +1201,16 @@ mod tests {
             .render("fix.md", &fix(vec![], "Rename it"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("### From the owner\n\nRename it"));
+    }
+
+    #[test]
+    fn cooks_and_fix_rounds_repair_their_commits_with_fixups() {
+        for (name, text) in every_brief("") {
+            let rule = text.contains("`git commit --fixup=<sha>`, naming");
+            let asked = text.contains("a `git commit --fixup=<sha>`, never a new fix commit");
+            let cook = matches!(name, "cook.md" | "fix.md");
+            assert_eq!((rule, asked), (cook, cook), "{name}");
+        }
     }
 
     #[test]

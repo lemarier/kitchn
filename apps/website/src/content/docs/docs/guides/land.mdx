@@ -59,12 +59,15 @@ line per reason, and the command exits with status 1.
 
 ### 1. Fixed checks
 
-kitchn first looks at origin and the history, without an agent:
+kitchn first folds each `fixup!` or `squash!` commit into the one it
+repairs, in a throwaway checkout, and signs again what was signed. A commit
+already pushed is never folded into. Then it looks at origin and the history,
+without an agent:
 
 - The review is recorded for this target and this origin, and the branch's
   tree is the reviewed tree.
-- The branch is a fast-forward of the target. If the target moved, squash
-  the cook's commits onto it first.
+- A branch behind the target is rebased onto it later, so it is refused only
+  when its commits are already on origin.
 - Commits already pushed on the cook's branch are not rewritten.
 - No commit is a merge commit, so every added line can be read.
 - There is something to land, and at most 500 commits.

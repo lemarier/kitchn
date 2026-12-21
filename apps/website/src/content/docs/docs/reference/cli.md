@@ -226,7 +226,10 @@ kitchn land --reviewed <sha> [--onto <branch>] <task>
 kitchn land --commits [--onto <branch>] <task>
 ```
 
-First kitchn checks every outgoing commit itself: a Conventional Commit
+First kitchn folds each `fixup!` or `squash!` commit into the one it repairs,
+in a throwaway checkout, signing again what was signed; the branch follows
+once it landed. A commit already pushed is never folded into. Then it checks
+every outgoing commit itself: a Conventional Commit
 subject of at most 72 characters, no AI attribution, no name from
 `denyNames`, nothing that looks like a private key or token, and a body
 about the change rather than its review. A merge commit is refused: its

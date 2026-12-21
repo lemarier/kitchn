@@ -67,7 +67,8 @@ environment) to `agents.jsonl` and follows
 the first rule in `agents.json` whose `when` text is in its brief and, when
 the rule has `args`, whose text is in its arguments. A rule's steps can print
 a line, exit with a code (an interactive agent's exit code is what Rex's
-`process` then reports), commit a file, write `.kr-report.md` naming the head, run `kitchn`
+`process` then reports), commit a file (under a message
+of the rule's own, if it gives one), write `.kr-report.md` naming the head, run `kitchn`
 (`ping`, `ask`, `remember`…), optionally as a tool call its hooks log
 (`kitchn hook pre` and `post`), end a turn through the real `kitchn hook stop`
 (its answer goes to `stops.jsonl`, `Kitchen::stops`), run a subagent of its

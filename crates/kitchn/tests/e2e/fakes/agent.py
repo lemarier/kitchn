@@ -9,7 +9,8 @@ Every run is logged to `agents.jsonl` with its brief, so tests can assert
 what each agent was told.
 
 Steps of a rule's `do` list, in order:
-  {"commit": "<file>"}            write the file and commit it
+  {"commit": "<file>"}            write the file and commit it; "message"
+                                  replaces the usual one
   {"write": "<file>", "text": "..."}  write the file (folders made), no commit
   {"report": "done"}              write .kr-report.md naming the head
   {"kitchn": ["ping", "..."]}     run kitchn (KR_TASK comes from the tab;
@@ -131,7 +132,8 @@ def step(action, cwd, result, brief=""):
         with open(path, "a") as f:
             f.write(f"{NAME} was here\n")
         git("-C", cwd, "add", action["commit"])
-        git("-C", cwd, "commit", "-q", "-m", f"feat: add {action['commit']}")
+        message = action.get("message", f"feat: add {action['commit']}")
+        git("-C", cwd, "commit", "-q", "-m", message)
     elif "write" in action:
         path = os.path.join(cwd, action["write"])
         os.makedirs(os.path.dirname(path), exist_ok=True)

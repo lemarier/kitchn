@@ -1,17 +1,17 @@
 //! `kitchn land`: pushes cooks' reviewed branches onto their target, but
 //! only through the pass. Each branch is judged by itself: the fixed checks
 //! (each commit's subject, attribution, deny-listed names, secrets and
-//! body; the reviewed tree; nothing pushed rewritten) on its commits with
-//! their fixups folded in ([`fold`]), the per-commit check ([`commits`]),
-//! then a read-only agent on the history,
-//! its earlier verdicts on the task in hand. Those that pass land together
-//! ([`batch`]): the repository's checks run once, here, in a clean checkout
-//! of the combined head, then one push. A send back keeps a branch out and
-//! tells the sous-chef; after two, the sous-chef decides (`--decided`).
+//! body; the reviewed tree; nothing pushed rewritten) on its
+//! commits with their fixups folded in ([`fold`]), the per-commit check
+//! ([`commits`]), then a read-only agent on the history, once in full and
+//! later only against its own findings ([`reading`]). Those that pass land
+//! together ([`batch`]): the repository's checks run once, here, in a clean
+//! checkout of the combined head, then one push. A send back keeps a branch
+//! out and tells the sous-chef; after two, the sous-chef decides
+//! (`--decided`).
 //! Nothing is installed here: kitchn prints what to install.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,15 +19,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, Briefs, Card, Config, EarlierVerdict, Home, PassBrief, Post, TaskId, TaskMeta, role_card,
+    Agent, Briefs, Card, Config, Home, PassBrief, Post, TaskId, TaskMeta, role_card,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::land_checks::{self, Commit, Verdict};
+use crate::land_checks::{self, Commit};
 
 mod batch;
 mod commits;
 mod fold;
+mod reading;
 
 /// The options of `kitchn land`.
 #[derive(Debug, clap::Args)]
@@ -143,15 +144,9 @@ const LANDED: &str = "landed";
 
 /// The most commits one landing reads.
 const MAX_COMMITS: usize = 500;
-/// The most of `git log -p` the pass's brief carries, in bytes.
-const MAX_LOG_BYTES: usize = 200_000;
 /// The send backs the pass gives one task on its own. After them it no
 /// longer blocks by itself: the sous-chef decides, and says why.
 const MAX_SEND_BACKS: usize = 2;
-/// The most earlier verdicts a pass brief carries, the newest.
-const EARLIER_SHOWN: usize = 5;
-/// The most of one earlier verdict's reasons a brief carries, in bytes.
-const EARLIER_BYTES: usize = 600;
 
 /// What one run of the pass came to, for the task's verdict history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +160,8 @@ enum Judgement {
     NoVerdict,
     /// It sent the history back, and the sous-chef landed it over that.
     Decided,
+    /// The task landed: what comes next is a new history to it.
+    Landed,
 }
 
 impl Judgement {
@@ -175,6 +172,7 @@ impl Judgement {
             Self::SendBack => "send back",
             Self::NoVerdict => "no verdict (counted as a send back)",
             Self::Decided => "send back, landed over it by the sous-chef",
+            Self::Landed => "landed",
         }
     }
 
@@ -182,7 +180,7 @@ impl Judgement {
     const fn sent_back(self) -> bool {
         match self {
             Self::SendBack | Self::NoVerdict => true,
-            Self::Pass | Self::Decided => false,
+            Self::Pass | Self::Decided | Self::Landed => false,
         }
     }
 }
@@ -192,9 +190,40 @@ impl Judgement {
 struct Judged {
     at: String,
     head: String,
+    /// The target's head then.
+    #[serde(default)]
+    target: String,
     judgement: Judgement,
-    /// The reasons, or the sous-chef's for a decision.
+    /// The reasons that counted, or the sous-chef's for a decision.
     reasons: String,
+    /// The commits it read; none when it gave no verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    read: Vec<reading::Read>,
+}
+
+/// The verdicts of `history` since the task last landed.
+fn since_landed(history: &[Judged]) -> &[Judged] {
+    let from = history
+        .iter()
+        .rposition(|j| j.judgement == Judgement::Landed)
+        .map_or(0, |i| i.saturating_add(1));
+    history.get(from..).unwrap_or_default()
+}
+
+/// Notes that `cook` landed as `l`: the pass reads what follows afresh.
+fn note_landed(home: &Home, cook: &TaskId, l: &Landing) -> Result<()> {
+    note_judged(
+        home,
+        cook,
+        &Judged {
+            at: crate::util::now_utc(),
+            head: l.head.clone(),
+            target: String::new(),
+            judgement: Judgement::Landed,
+            reasons: String::new(),
+            read: Vec::new(),
+        },
+    )
 }
 
 fn verdicts_path(home: &Home, cook: &TaskId) -> PathBuf {
@@ -231,39 +260,6 @@ fn note_judged(home: &Home, cook: &TaskId, j: &Judged) -> Result<()> {
     let line = serde_json::to_string(j)?;
     std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes())
         .with_context(|| format!("writing {}", path.display()))
-}
-
-/// `text` cut to `max` bytes on a character boundary, each line indented.
-fn brief_reasons(text: &str, max: usize) -> String {
-    let mut cut = text.len().min(max);
-    while !text.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
-    let kept = text.get(..cut).unwrap_or_default();
-    let mut out = kept
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| format!("  {}", l.trim_end()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if cut < text.len() {
-        out.push_str(" …");
-    }
-    out
-}
-
-/// The newest of `history` for the pass's brief.
-fn earlier_for_brief(history: &[Judged]) -> Vec<EarlierVerdict> {
-    let skip = history.len().saturating_sub(EARLIER_SHOWN);
-    history
-        .iter()
-        .skip(skip)
-        .map(|j| EarlierVerdict {
-            head: short(&j.head).to_owned(),
-            verdict: j.judgement.said().to_owned(),
-            reasons: brief_reasons(&j.reasons, EARLIER_BYTES),
-        })
-        .collect()
 }
 
 /// What a landing came to.
@@ -801,45 +797,6 @@ fn pass_dir(home: &Home, cook: &TaskId, target: &str, head: &str) -> PathBuf {
         .join(format!("{}-{}", short(target), short(head)))
 }
 
-/// The pass's brief for `c`'s commits.
-fn pass_brief(cook: &TaskMeta, c: &Checked, earlier: Vec<EarlierVerdict>) -> Result<PassBrief> {
-    let (wt, onto, target, head) = (&c.wt, &c.onto, &c.target, &c.head);
-    let mut log = git(
-        wt,
-        &[],
-        &[
-            "log",
-            "--reverse",
-            "-p",
-            "--no-color",
-            "--no-ext-diff",
-            &format!("{target}..{head}"),
-        ],
-    )?;
-    if log.len() > MAX_LOG_BYTES {
-        let mut cut = MAX_LOG_BYTES;
-        while !log.is_char_boundary(cut) {
-            cut = cut.saturating_sub(1);
-        }
-        log.truncate(cut);
-        let _ = write!(
-            log,
-            "\n\n(cut at {MAX_LOG_BYTES} bytes: read the rest with git log)"
-        );
-    }
-    Ok(PassBrief {
-        subject: cook.id.to_string(),
-        worktree: wt.display().to_string(),
-        onto: onto.clone(),
-        target: target.clone(),
-        head: head.clone(),
-        count: c.commits.len(),
-        role_card: role_card(Card::Pass),
-        log,
-        earlier,
-    })
-}
-
 /// Runs the pass's agent, read only, to the end; its final message. An
 /// agent stopped at `how`'s deadline is an error, never a send back.
 fn run_pass(
@@ -889,12 +846,12 @@ fn run_pass(
 }
 
 /// What a finished pass run said: its verdict file when the agent exited 0,
-/// else a send back naming the failure. A missing or garbled file is
-/// judged by [`land_checks::verdict`] as no verdict, which also sends back.
+/// else the failure. That, like a missing or garbled file, is no verdict to
+/// [`land_checks::verdict`]: it sends back, and the history is still unread.
 fn verdict_of_run(code: i32, out: &Path, log: &Path) -> String {
     if code != 0 {
         return format!(
-            "Verdict: send back\nReasons:\n- the pass's agent failed (exit {code}); its log: {}",
+            "The pass's agent failed (exit {code}); its log: {}",
             log.display()
         );
     }
@@ -1278,30 +1235,64 @@ fn fixed_layer(
     }))
 }
 
-/// The verdict of a new run of `pass` on `c`, kept in its folder. Any
-/// verdict file from an earlier run goes first: a landing never pushes on
-/// a verdict this run did not give.
-fn pass_verdict(
+/// What `pass` says of `c`, given the task's verdicts `since` it last
+/// landed; every page it reads and says is kept in a folder of this head,
+/// emptied first: a landing never pushes on a verdict this run did not give.
+fn read_through(
     home: &Home,
     cook: &TaskMeta,
     c: &Checked,
-    history: &[Judged],
+    since: &[Judged],
     pass: &batch::Pass<'_>,
-) -> Result<(String, PathBuf)> {
+) -> Result<(reading::Said, Vec<reading::Read>)> {
     let dir = pass_dir(home, &cook.id, &c.target, &c.head);
-    let kept = dir.join("verdict.md");
-    match fs::remove_file(&kept) {
+    match fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(e).with_context(|| format!("removing the old {}", kept.display()));
+            return Err(e).with_context(|| format!("emptying {}", dir.display()));
         }
     }
-    let brief = pass_brief(cook, c, earlier_for_brief(history))?;
-    let t = pass(cook, &brief, &dir)?;
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    fs::write(&kept, &t).with_context(|| format!("writing {}", kept.display()))?;
-    Ok((t, kept))
+    kitchn_core::private::create_dir_all(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    let now = reading::patches(c, &dir.join("range.patch"))?;
+    let reading = reading::Reading::new(now, reading::Later::of(since));
+    let commits = reading.listed(c);
+    let logs = reading.logs(c, &commits)?;
+    let mut brief = PassBrief {
+        subject: cook.id.to_string(),
+        worktree: c.wt.display().to_string(),
+        onto: c.onto.clone(),
+        target: c.target.clone(),
+        head: c.head.clone(),
+        count: c.commits.len(),
+        role_card: role_card(Card::Pass),
+        page: 0,
+        pages: logs.len(),
+        log: String::new(),
+        earlier: reading.earlier(c, &commits),
+        commits,
+    };
+    let mut verdicts = Vec::with_capacity(logs.len());
+    for log in logs {
+        brief.page = brief.page.saturating_add(1);
+        brief.log = log;
+        let at = if brief.pages == 1 {
+            dir.clone()
+        } else {
+            dir.join(format!("page-{}", brief.page))
+        };
+        let text = pass(cook, &brief, &at)?;
+        fs::create_dir_all(&at).with_context(|| format!("creating {}", at.display()))?;
+        let kept = at.join("verdict.md");
+        fs::write(&kept, &text).with_context(|| format!("writing {}", kept.display()))?;
+        let Some(verdict) = land_checks::verdict(&text).filter(reading::is_whole) else {
+            return Ok((reading::Said::no_verdict(&kept), Vec::new()));
+        };
+        verdicts.push(verdict);
+    }
+    let said = reading.settle(&verdicts);
+    Ok((said, reading.now))
 }
 
 /// Judges `cook`'s branch on its own: the fixed checks, then the pass, run
@@ -1322,7 +1313,8 @@ fn judge(
         Err(out) => return Ok(Err(out)),
     };
     let history = judged(home, &cook.id)?;
-    let spent = history.iter().filter(|j| j.judgement.sent_back()).count() >= MAX_SEND_BACKS;
+    let since = since_landed(&history);
+    let spent = since.iter().filter(|j| j.judgement.sent_back()).count() >= MAX_SEND_BACKS;
     let decided = policy
         .decided
         .as_deref()
@@ -1339,22 +1331,25 @@ fn judge(
             cook.id
         )])));
     }
-    let (text, kept) = pass_verdict(home, cook, &c, &history, b.pass)?;
-    let (judgement, reasons) = match land_checks::verdict(&text) {
-        None => (
-            Judgement::NoVerdict,
-            format!("the pass gave no verdict: read {}", kept.display()),
-        ),
-        Some(Verdict::SendBack(reasons)) => (Judgement::SendBack, reasons),
-        Some(Verdict::Pass) => (Judgement::Pass, String::new()),
-    };
-    let judged_now = |judgement, reasons: &str| Judged {
+    let (said, read) = read_through(home, cook, &c, since, b.pass)?;
+    for late in &said.dropped {
+        eprintln!(
+            "kitchn: {}: a finding of the pass does not count: it is not on its list, nor on a commit it had yet to read: {late}",
+            cook.id
+        );
+    }
+    let reading::Said {
+        judgement, reasons, ..
+    } = said;
+    let judged_now = |judgement, reasons: &str, read| Judged {
         at: crate::util::now_utc(),
         head: c.head.clone(),
+        target: c.target.clone(),
         judgement,
         reasons: reasons.to_owned(),
+        read,
     };
-    note_judged(home, &cook.id, &judged_now(judgement, &reasons))?;
+    note_judged(home, &cook.id, &judged_now(judgement, &reasons, read))?;
     if judgement.sent_back() {
         let Some(why) = decided else {
             return Ok(Err(if spent {
@@ -1364,7 +1359,11 @@ fn judge(
             }));
         };
         if !b.dry_run {
-            note_judged(home, &cook.id, &judged_now(Judgement::Decided, why))?;
+            note_judged(
+                home,
+                &cook.id,
+                &judged_now(Judgement::Decided, why, Vec::new()),
+            )?;
         }
     }
     Ok(Ok(c))
@@ -1979,9 +1978,12 @@ mod tests {
                 &[],
                 |brief, _| {
                     assert!(
-                        brief.log.contains("feat(shop): add the basket"),
-                        "{}",
-                        brief.log
+                        brief
+                            .commits
+                            .iter()
+                            .any(|c| c.subject == "feat(shop): add the basket"),
+                        "{:?}",
+                        brief.commits
                     );
                     Ok(verdict.to_owned())
                 },
@@ -2075,13 +2077,11 @@ mod tests {
         let log = tmp.path().join("agent.log");
         fs::write(&out, "Verdict: pass\n").unwrap_or_else(|e| unreachable!("{e}"));
         let failed = verdict_of_run(2, &out, &log);
-        assert!(
-            matches!(land_checks::verdict(&failed), Some(Verdict::SendBack(r)) if r.contains("exit 2")),
-            "{failed}"
-        );
+        assert!(failed.contains("exit 2"), "{failed}");
+        assert_eq!(land_checks::verdict(&failed), None);
         assert_eq!(
             land_checks::verdict(&verdict_of_run(0, &out, &log)),
-            Some(Verdict::Pass)
+            Some(land_checks::Verdict::Pass)
         );
         let missing = verdict_of_run(0, &tmp.path().join("none.md"), &log);
         assert_eq!(land_checks::verdict(&missing), None);
@@ -2131,7 +2131,7 @@ mod tests {
     }
 
     /// Lands `k` with `decided`, the pass saying `verdict`; the brief it got.
-    fn land_deciding(
+    pub(super) fn land_deciding(
         k: &Kit,
         dry_run: bool,
         decided: Option<&str>,
@@ -2159,64 +2159,6 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         (out, seen)
-    }
-
-    #[test]
-    fn the_pass_reads_its_earlier_verdicts_on_the_task() {
-        let k = Kit::new();
-        let (_, first) = land_deciding(&k, true, None, "Verdict: send back\nReasons:\n- split it");
-        assert!(first.is_some_and(|b| b.earlier.is_empty()));
-        let (_, second) = land_deciding(&k, true, None, "Verdict: pass");
-        let earlier = second.map(|b| b.earlier).unwrap_or_default();
-        assert_eq!(earlier.len(), 1, "{earlier:?}");
-        assert_eq!(
-            earlier.first().map(|e| e.verdict.as_str()),
-            Some("send back")
-        );
-        assert!(
-            earlier
-                .first()
-                .is_some_and(|e| e.reasons.contains("  - split it")),
-            "{earlier:?}"
-        );
-        let (_, third) = land_deciding(&k, true, None, "Verdict: pass");
-        let said: Vec<_> = third
-            .map(|b| b.earlier.into_iter().map(|e| e.verdict).collect())
-            .unwrap_or_default();
-        assert_eq!(said, ["send back", "pass"]);
-    }
-
-    #[test]
-    fn earlier_verdicts_in_a_brief_are_the_newest_and_cut_short() {
-        let history: Vec<Judged> = (0..8)
-            .map(|n| Judged {
-                at: String::new(),
-                head: format!("{n}{}", "a".repeat(39)),
-                judgement: Judgement::SendBack,
-                reasons: "é".repeat(EARLIER_BYTES),
-            })
-            .collect();
-        let shown = earlier_for_brief(&history);
-        let heads: Vec<_> = shown.iter().map(|e| e.head.as_str()).collect();
-        assert_eq!(
-            heads,
-            [
-                "3aaaaaaaaaaa",
-                "4aaaaaaaaaaa",
-                "5aaaaaaaaaaa",
-                "6aaaaaaaaaaa",
-                "7aaaaaaaaaaa"
-            ]
-        );
-        // Cut on a character boundary, indented, marked as cut.
-        assert!(
-            shown
-                .iter()
-                .all(|e| e.reasons.starts_with("  é") && e.reasons.ends_with(" …")),
-            "{shown:?}"
-        );
-        assert!(earlier_for_brief(&[]).is_empty());
-        assert_eq!(brief_reasons("- a\n\n- b", 100), "  - a\n  - b");
     }
 
     #[test]
@@ -2273,10 +2215,14 @@ mod tests {
         assert!(matches!(landed, Outcome::Landed(_)), "{landed:?}");
         assert_eq!(k.remote_main(), k.head());
         let history = judged(&k.home, &k.cook.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let [.., decided, landed] = history.as_slice() else {
+            unreachable!("{history:?}")
+        };
         assert_eq!(
-            history.last().map(|j| (j.judgement, j.reasons.as_str())),
-            Some((Judgement::Decided, "one change, says why"))
+            (decided.judgement, decided.reasons.as_str()),
+            (Judgement::Decided, "one change, says why")
         );
+        assert_eq!(landed.judgement, Judgement::Landed);
     }
 
     #[test]

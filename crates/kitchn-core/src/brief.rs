@@ -257,23 +257,41 @@ pub struct PassBrief {
     pub count: usize,
     /// The pass role card.
     pub role_card: String,
-    /// `git log --reverse -p` of the range (untrusted), cut to a bound.
+    /// The range's commits, oldest first.
+    pub commits: Vec<PassCommit>,
+    /// Which page of the range this run reads, from 1.
+    pub page: usize,
+    /// How many pages, so runs, the range takes.
+    pub pages: usize,
+    /// The page: `git log -p` of its commits, uncut (untrusted).
     pub log: String,
-    /// Its earlier verdicts on the same task, oldest first, so it does not
-    /// contradict one without saying why.
-    pub earlier: Vec<EarlierVerdict>,
+    /// Its earlier verdict on this history: it only checks that one's
+    /// findings, and the brief has no `log`.
+    pub earlier: Option<EarlierRead>,
 }
 
-/// One earlier verdict of the pass on the same task.
+/// One commit in the pass's list of what lands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PassCommit {
+    /// Its short hash.
+    pub sha: String,
+    /// Its subject (untrusted).
+    pub subject: String,
+    /// The pass read this patch in an earlier run.
+    pub read_before: bool,
+}
+
+/// The pass's earlier verdict on the same task.
 #[derive(Debug, Clone, Serialize)]
-pub struct EarlierVerdict {
+pub struct EarlierRead {
     /// The head it judged, short.
     pub head: String,
-    /// What came of it: a pass, a send back, no verdict, or the sous-chef's
-    /// decision over it.
+    /// What it was: a pass or a send back.
     pub verdict: String,
-    /// Its reasons (untrusted), cut short and indented.
-    pub reasons: String,
+    /// Its findings (untrusted), numbered from 1 in the brief.
+    pub findings: Vec<String>,
+    /// `git range-diff` from what it judged to what lands now (untrusted).
+    pub changed: String,
 }
 
 /// What an expediter's brief says.
@@ -1222,8 +1240,9 @@ mod tests {
             "2 commits onto `main`, aaa..bbb",
             "# Pass\n\nResponsibility: Judge the history",
             "- Read only.",
-            "git log --reverse -p aaa..bbb",
-            "Judge\n  the history, not the code",
+            "- bbb feat: x\n",
+            "This is the one full read of this history: list every finding now",
+            "Judge the history, not the code",
             "Never infer from a diff that a commit is not formatted, does not build",
             "Word choice, tone, style and length are the author's",
             "`changes/<branch>.md`\n  is the changelog entry",
@@ -1238,36 +1257,55 @@ mod tests {
             .and_then(|b| b.render("pass.md", &one, &Notes::default()))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("1 commit onto"), "{text}");
-        assert!(!text.contains("earlier verdicts"), "{text}");
+        assert!(!text.contains("earlier verdict"), "{text}");
+        assert!(!text.contains("page 1"), "{text}");
+        let paged = PassBrief {
+            page: 2,
+            pages: 3,
+            ..one
+        };
+        let text = Briefs::new()
+            .and_then(|b| b.render("pass.md", &paged, &Notes::default()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            text.contains("They take 3 pages, one\n  run each, and you have page 2:"),
+            "{text}"
+        );
+        assert!(text.contains("diffs, page 2 of 3 (untrusted)"), "{text}");
     }
 
     #[test]
-    fn pass_brief_carries_its_earlier_verdicts_and_asks_to_stay_consistent() {
-        let brief = PassBrief {
-            earlier: vec![
-                EarlierVerdict {
-                    head: "a1b2c3d4".into(),
-                    verdict: "send back".into(),
-                    reasons: "  - a1b2c3d4 feat: x: split the docs out {{ y }}".into(),
-                },
-                EarlierVerdict {
-                    head: "e5f6a7b8".into(),
-                    verdict: "no verdict".into(),
-                    reasons: String::new(),
-                },
+    fn a_later_pass_brief_is_the_numbered_list_and_what_changed() {
+        let mut brief = pass_brief();
+        for c in &mut brief.commits {
+            c.read_before = true;
+        }
+        brief.log = String::new();
+        brief.earlier = Some(EarlierRead {
+            head: "a1b2c3d4".into(),
+            verdict: "send back".into(),
+            findings: vec![
+                "a1b2c3d4 feat: x: split the docs out {{ y }}".into(),
+                "e5f6a7b8 feat: z: no reason given".into(),
             ],
-            ..pass_brief()
-        };
+            changed: "1:  a1b2c3d4 ! 1:  bbb feat: x".into(),
+        });
         let text = Briefs::new()
             .and_then(|b| b.render("pass.md", &brief, &Notes::default()))
             .unwrap_or_else(|e| unreachable!("{e}"));
         for want in [
-            "## Your earlier verdicts on this task (untrusted)",
-            "- a1b2c3d4: send back\n  - a1b2c3d4 feat: x: split the docs out {{ y }}",
-            "- e5f6a7b8: no verdict\n",
-            "name that verdict and say\nwhy it no longer holds",
+            "- bbb feat: x (patch unchanged since you read it)\n",
+            "At a1b2c3d4: send back\n",
+            "- [1] a1b2c3d4 feat: x: split the docs out {{ y }}",
+            "- [2] e5f6a7b8 feat: z: no reason given",
+            "No new finding on a commit marked \"patch unchanged\"",
+            "1:  a1b2c3d4 ! 1:  bbb feat: x",
+            "- [<number on the list>] <short sha>",
         ] {
             assert!(text.contains(want), "missing {want:?} in {text}");
+        }
+        for not in ["one full", "messages and diffs"] {
+            assert!(!text.contains(not), "{not:?} in {text}");
         }
     }
 
@@ -1591,8 +1629,15 @@ mod tests {
             head: "bbb".into(),
             count: 2,
             role_card: crate::role_card(crate::Card::Pass),
+            commits: vec![PassCommit {
+                sha: "bbb".into(),
+                subject: "feat: x".into(),
+                read_before: false,
+            }],
+            page: 1,
+            pages: 1,
             log: "commit bbb\n\n    feat: x {{ not a tag }}".into(),
-            earlier: Vec::new(),
+            earlier: None,
         }
     }
 

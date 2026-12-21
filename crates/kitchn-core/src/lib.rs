@@ -31,8 +31,8 @@ pub use activity::{
 };
 pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{
-    AdoptedBrief, Briefs, ContextBrief, CookBrief, EarlierVerdict, ExpediteBrief, Finding,
-    FixBrief, InspectBrief, IssueDraftBrief, Notes, PassBrief, PlanBrief, PreviousReview,
+    AdoptedBrief, Briefs, ContextBrief, CookBrief, EarlierRead, ExpediteBrief, Finding, FixBrief,
+    InspectBrief, IssueDraftBrief, Notes, PassBrief, PassCommit, PlanBrief, PreviousReview,
     ResearchBrief, SousBrief, StackInfo, demote_headings, quoted, without_memory,
 };
 pub use config::{

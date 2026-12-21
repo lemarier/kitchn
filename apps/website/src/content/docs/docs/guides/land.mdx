@@ -107,9 +107,10 @@ A failing command, or one that cannot start, refuses the landing.
 ### 3. The pass
 
 Next, a read-only agent reads the whole history (`git log -p` of the
-commits to land, cut at 200,000 bytes) and judges it. It sees up to five of
-its earlier verdicts on this task, so it can tell whether a send back was
-answered. Its last message must hold a line `Verdict: pass` or
+commits to land, in pages when it is long) and lists everything it finds.
+Later runs, until the task lands, only check that list against what changed:
+a finding that is new on a commit whose patch it had read does not count,
+and kitchn prints it. Its last message must hold a line `Verdict: pass` or
 `Verdict: send back` with reasons.
 
 A send back stops the landing. So does an agent that fails or gives no

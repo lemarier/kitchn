@@ -297,6 +297,89 @@ fn a_fixup_commit_lands_folded_into_the_commit_it_repairs() {
     );
 }
 
+#[test]
+fn a_first_read_of_a_long_range_is_whole() {
+    use std::fmt::Write as _;
+    let k = Kitchen::new();
+    k.start();
+    let mut long = String::new();
+    for n in 0..12_000 {
+        writeln!(long, "shelf number {n} of the shop").unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    k.agents(&json!([
+        {"when": "# Pass brief", "do": [{"result": "Verdict: pass"}]},
+        {"when": TASK, "do": [
+            {"commit": "basket.txt"},
+            {"write": "shelves.txt", "text": long},
+            {"commit": "shelves.txt"},
+            {"commit": "lamp.txt"},
+            {"report": "done"},
+            {"status": "idle"}
+        ]}
+    ]));
+    let (id, head) = cooked(&k);
+    review(&k, &id, &head);
+    k.kitchn(&["land", &id]).ok("kitchn land");
+    let briefs: Vec<String> = pass_runs(&k)
+        .iter()
+        .filter_map(|r| r["brief"].as_str().map(str::to_owned))
+        .collect();
+    assert!(briefs.len() > 2, "{} runs", briefs.len());
+    assert!(
+        pass_runs(&k)
+            .iter()
+            .all(|r| !r["argv"].to_string().contains("shelf number")),
+        "no brief is an argument"
+    );
+    let read: Vec<&str> = briefs
+        .iter()
+        .flat_map(|b| b.lines())
+        .filter_map(|l| l.strip_prefix("+shelf number "))
+        .collect();
+    let want: Vec<String> = (0..12_000).map(|n| format!("{n} of the shop")).collect();
+    assert!(read == want, "{} lines of 12000 read", read.len());
+    for (n, b) in (1..).zip(&briefs) {
+        assert!(b.contains(&format!("you have page {n}")), "page {n}");
+        assert!(
+            b.contains("feat: add lamp.txt"),
+            "page {n} lists every commit"
+        );
+    }
+    assert_eq!(origin_main(&k), head);
+}
+
+#[test]
+fn a_second_run_adds_no_finding_on_an_unchanged_commit() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade("Verdict: pass"));
+    let (id, head) = cooked(&k);
+    review(&k, &id, &head);
+    k.kitchn(&["land", &id, "--dry-run"]).ok("the full read");
+
+    // The same commit, and now the pass finds something in it.
+    k.agents(&brigade(&format!(
+        "Verdict: send back\nReasons:\n- {} feat: add basket.txt: LATE-FINDING",
+        &head[..12]
+    )));
+    let run = k.kitchn(&["land", &id]).ok("kitchn land");
+    assert!(
+        run.stderr.contains("does not count") && run.stderr.contains("LATE-FINDING"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(origin_main(&k), head);
+    let runs = pass_runs(&k);
+    let brief = runs
+        .last()
+        .and_then(|r| r["brief"].as_str())
+        .unwrap_or_default();
+    assert!(
+        brief.contains("(patch unchanged since you read it)"),
+        "{brief}"
+    );
+}
+
 /// Three finished and reviewed cooks, each with one commit of its own file
 /// and its own text; the pass passes them all.
 struct Three {

@@ -195,7 +195,9 @@ Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
    into the ones they repair, then runs the fixed checks, a fast check on every commit (`commitCheckCommand`), the
    repository's checks in a clean checkout of the head (`just check`, else
    the `checkCommand` setting) and the pass, and pushes nothing. A refusal names the commit and the line: tell the cook. A
-   send back comes to you with the pass's reasons: tell the cook. After two
+   send back comes to you with the pass's reasons: tell the cook. The pass
+   reads the history in full once and lists all it finds; then it only checks
+   that its list is handled. After two
    send backs the pass no longer decides alone: decide yourself and say so,
    either telling the cook what to change or landing over it with
    `{{ kitchn }} land <task> --decided "<why>"`.

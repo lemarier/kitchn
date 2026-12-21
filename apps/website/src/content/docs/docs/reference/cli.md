@@ -268,8 +268,10 @@ same check on its branch with `--commits`, which pushes nothing.
 
 Then the pass, a read-only agent, judges the history. A send back blocks
 the push and tells the sous-chef, as does a failed run or a missing
-verdict; every landing runs it afresh, with its earlier verdicts on the
-task, so it does not contradict one without saying why. It sends a task
+verdict. It reads the whole history once, however long, and lists all it
+finds. Later runs, until the task lands, only check that list against what
+changed: a finding that is new on a commit whose patch it had read does not
+count, and kitchn prints it. It sends a task
 back on its own at most twice: after that a send back still pushes
 nothing, and the sous-chef decides, saying so. Only the project's
 sous-chef can then land over the pass with `--decided "<why>"`, which kitchn

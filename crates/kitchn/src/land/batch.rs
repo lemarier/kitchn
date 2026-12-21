@@ -734,6 +734,7 @@ fn record(home: &Home, id: &TaskId, l: &Landing) {
             if let Some(o) = v.as_object_mut() {
                 o.insert("at".into(), crate::util::now_utc().into());
             }
+            super::note_landed(home, id, l)?;
             home.update(id, |m| {
                 m.extra.insert(LANDED.into(), v);
                 m.extra.remove(LANDING);

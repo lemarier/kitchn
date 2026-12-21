@@ -34,7 +34,7 @@ pub use brief::{
 };
 pub use config::{
     AGENT_DEFAULT, CODEX_DEFAULT_MODEL, CODEX_QUICK_MODEL, Config, KITCHN_DEFAULT, Post,
-    ProjectConfig, Station, Stations, valid_login, valid_model,
+    ProjectConfig, ReviewGuide, Station, Stations, valid_login, valid_model,
 };
 pub use error::{Error, Result};
 pub use home::{Home, HouseLock};

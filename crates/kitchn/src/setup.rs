@@ -587,8 +587,9 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
 }
 
 /// `project`'s overrides after a form chose `chosen`: its account and prefix
-/// where they differ from `global`, its stations as the form set them (else
-/// what differs from the global ones), and the rest (skills) as stored.
+/// where they differ from `global`, its review guide and stations as the
+/// form set them (else what differs from the global stations), and the rest
+/// (skills) as stored.
 fn overrides(global: &Config, project: &str, chosen: &Config) -> ProjectConfig {
     let mut p = global.projects.get(project).cloned().unwrap_or_default();
     p.gh_user = chosen
@@ -596,6 +597,10 @@ fn overrides(global: &Config, project: &str, chosen: &Config) -> ProjectConfig {
         .clone()
         .filter(|_| chosen.gh_user != global.gh_user);
     p.branch_prefix = Some(chosen.branch_prefix.clone()).filter(|b| *b != global.branch_prefix);
+    p.review_guide = chosen
+        .projects
+        .get(project)
+        .and_then(|c| c.review_guide.clone());
     p.stations = chosen.projects.get(project).map_or_else(
         || chosen.stations.beyond(&global.stations),
         |c| c.stations.clone(),

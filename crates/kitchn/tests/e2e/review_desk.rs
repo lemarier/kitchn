@@ -355,6 +355,56 @@ fn a_post_not_found_is_marked_uncertain_and_asked_again_with_what_kitchn_saw() {
 }
 
 #[test]
+fn a_project_s_review_guide_is_named_in_each_agent_s_brief_never_copied() {
+    let k = Kitchen::on_github();
+    k.start();
+    let guide = k.root().join("guides").join("team-guide.md");
+    assert!(std::fs::create_dir_all(guide.parent().unwrap_or(&guide)).is_ok());
+    assert!(std::fs::write(&guide, "Sound like the team.\n").is_ok());
+    let path = k.kr_home().join("config.json");
+    let mut config: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}));
+    config["projects"]["shop"]["reviewGuide"] = json!(guide.display().to_string());
+    assert!(std::fs::write(&path, config.to_string()).is_ok());
+
+    let id = reviewed_604(&k);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    assert!(
+        brief.contains(&format!(
+            "## Review guide\n\nRead the file `{}` where it is",
+            guide.display()
+        )),
+        "{brief}"
+    );
+    assert!(!brief.contains("Sound like the team."), "named, not pasted");
+    let task_dir = k.kr_home().join("tasks").join(&id);
+    let copied: Vec<PathBuf> = std::fs::read_dir(&task_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("Sound like the team.")))
+        .collect();
+    assert!(copied.is_empty(), "copied into {copied:?}");
+
+    // A skill, for Claude: loaded by name.
+    config["projects"]["shop"]["reviewGuide"] = json!("team-review");
+    assert!(std::fs::write(&path, config.to_string()).is_ok());
+    k.kitchn(&["expedite", "--again", "--agent", "claude", "604"])
+        .ok("kitchn expedite --again --agent claude");
+    let brief = wait_for("the second brief", || {
+        let all = briefs(&k, 604);
+        (all.len() == 2).then(|| all.last().cloned()).flatten()
+    });
+    assert!(
+        brief.contains("Load the skill `team-review` with your Skill tool"),
+        "{brief}"
+    );
+}
+
+#[test]
 fn a_post_at_a_moved_head_is_refused_and_the_second_read_sorts_the_points() {
     let k = Kitchen::on_github();
     k.start();

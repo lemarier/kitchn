@@ -3463,8 +3463,9 @@ mod tests {
     fn setup_picks_a_model_by_click_and_enter_and_reports_an_agent_reset() {
         let (_house, mut app) = demo_board(false);
         press(&mut app, KeyCode::BackTab);
-        // GitHub account, branch prefix, sous-chef, cook, inspector, expediter.
-        for _ in 0..5 {
+        // GitHub account, branch prefix, review guide, sous-chef, cook,
+        // inspector, expediter.
+        for _ in 0..6 {
             press(&mut app, KeyCode::Down);
         }
         press(&mut app, KeyCode::Enter);

@@ -3,6 +3,7 @@
   YOU
     GitHub account  dana-acme                                                                                                       global
     Branch prefix   dana/                                                                                                           global
+    Review guide    none                                                                                                              acme
 
   STATIONS            agent     model
     Sous-chef         claude    — opus                                                                               kitchn default (opus)
@@ -28,7 +29,6 @@
   GITHUB ACCOUNTS  2
     ● dana-acme  gh's active account
     ○ dana-personal
-
 
 
 

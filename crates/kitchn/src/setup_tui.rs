@@ -29,6 +29,8 @@ enum Field {
     GhUser,
     MinFree,
     Palette,
+    /// A project's review guide: a skill's name or a file's path.
+    ReviewGuide,
     /// A post's agent (←/→) and model (typed, or picked on the board).
     Station(Post),
 }
@@ -73,9 +75,9 @@ impl Field {
     const GLOBAL_NO_PALETTE: [Self; 12] =
         with_stations([Self::Owner, Self::GhUser, Self::Prefix, Self::MinFree]);
     /// One project's overrides.
-    const PROJECT: [Self; 10] = with_stations([Self::GhUser, Self::Prefix]);
+    const PROJECT: [Self; 11] = with_stations([Self::GhUser, Self::Prefix, Self::ReviewGuide]);
     /// One project's overrides when it is not on GitHub: no gh account.
-    const PROJECT_NOT_GITHUB: [Self; 9] = with_stations([Self::Prefix]);
+    const PROJECT_NOT_GITHUB: [Self; 10] = with_stations([Self::Prefix, Self::ReviewGuide]);
 
     const fn label(self) -> &'static str {
         match self {
@@ -84,6 +86,7 @@ impl Field {
             Self::GhUser => "GitHub account",
             Self::MinFree => "Warn below (GB free)",
             Self::Palette => "Skill and palette",
+            Self::ReviewGuide => "Review guide",
             Self::Station(p) => p.label(),
         }
     }
@@ -97,12 +100,18 @@ impl Field {
             Self::Palette => {
                 "Links kitchn's skill for Claude and Codex, and loads its palette from ~/.config/rex/init.lua (backed up; an older kitchn line is commented out)."
             }
+            Self::ReviewGuide => {
+                "A skill's name or a file's absolute path that this project's reviews follow. Empty: none."
+            }
             Self::Station(p) => p.what(),
         }
     }
 
     const fn is_text(self) -> bool {
-        matches!(self, Self::Owner | Self::Prefix | Self::MinFree)
+        matches!(
+            self,
+            Self::Owner | Self::Prefix | Self::MinFree | Self::ReviewGuide
+        )
     }
 }
 
@@ -137,6 +146,7 @@ struct Opened {
     min_free: String,
     gh: usize,
     own: Stations,
+    review_guide: String,
 }
 
 impl Opened {
@@ -159,12 +169,18 @@ impl Opened {
                     .unwrap_or_default()
             },
         );
+        let review_guide = project
+            .and_then(|p| current.projects.get(p))
+            .and_then(|p| p.review_guide.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default();
         Self {
             owner: current.owner.clone(),
             prefix: current.branch_prefix.clone(),
             min_free: current.min_free_gb.to_string(),
             gh,
             own,
+            review_guide,
         }
     }
 }
@@ -199,6 +215,8 @@ pub struct Form {
     /// the global form, the global stations for a project's.
     base: Stations,
     min_free: String,
+    /// The project's review guide as typed; empty for none.
+    review_guide: String,
     palette: Palette,
     /// What loading the palette changes in init.lua (`-`/`+` lines), shown
     /// under its row while it is set to load.
@@ -256,7 +274,7 @@ impl Form {
         project: Option<&str>,
     ) -> Self {
         let opened = Opened::of(current, accounts, project);
-        let (gh, own) = (opened.gh, opened.own.clone());
+        let (gh, own, review_guide) = (opened.gh, opened.own.clone(), opened.review_guide.clone());
         Self {
             opened,
             fields: if project.is_some() {
@@ -283,6 +301,7 @@ impl Form {
             own,
             base: Stations::default(),
             min_free: current.min_free_gb.to_string(),
+            review_guide,
             palette: if palette_already {
                 Palette::Loaded
             } else {
@@ -407,6 +426,7 @@ impl Form {
             Field::Owner => Some(&mut self.owner),
             Field::Prefix => Some(&mut self.prefix),
             Field::MinFree => Some(&mut self.min_free),
+            Field::ReviewGuide => Some(&mut self.review_guide),
             Field::Station(_) if self.catalog.is_some() => None,
             Field::Station(p) => Some(self.own.get_mut(p).model.get_or_insert_with(String::new)),
             Field::Palette | Field::GhUser => None,
@@ -445,7 +465,7 @@ impl Form {
                     (self.gh + n - 1) % n
                 };
             }
-            Field::Owner | Field::Prefix | Field::MinFree => {}
+            Field::Owner | Field::Prefix | Field::MinFree | Field::ReviewGuide => {}
         }
     }
 
@@ -567,7 +587,8 @@ impl Form {
                     *model = None;
                 }
             }
-            Field::Owner | Field::MinFree | Field::Palette | Field::GhUser => {}
+            Field::Owner | Field::MinFree | Field::Palette | Field::GhUser | Field::ReviewGuide => {
+            }
         }
     }
 
@@ -600,6 +621,12 @@ impl Form {
                 a.login, a.login
             ));
         }
+        let review_guide = match self.review_guide.trim() {
+            "" => None,
+            g => Some(g.parse::<kitchn_core::ReviewGuide>().map_err(|_| {
+                "The review guide is a skill's name or a file's absolute path.".to_owned()
+            })?),
+        };
         let was = &self.opened;
         let mut c = base.clone();
         if self.owner != was.owner {
@@ -617,7 +644,11 @@ impl Form {
                 .unwrap_or_default();
             let own = apply_changes(&fresh, &was.own, &self.own);
             c.stations = self.base.overridden_by(&own);
-            c.projects.entry(p.clone()).or_default().stations = own;
+            let stored = c.projects.entry(p.clone()).or_default();
+            stored.stations = own;
+            if self.review_guide != was.review_guide {
+                stored.review_guide = review_guide;
+            }
         } else {
             c.stations = apply_changes(&base.stations, &was.own, &self.own);
         }
@@ -703,6 +734,10 @@ impl Form {
                 Span::styled("fix-login", crate::palette::quiet()),
             ]),
             Field::MinFree => Line::from(self.min_free.as_str()),
+            Field::ReviewGuide if self.review_guide.is_empty() => {
+                Line::from(Span::styled("none", crate::palette::quiet()))
+            }
+            Field::ReviewGuide => Line::from(self.review_guide.as_str()),
             Field::GhUser if self.accounts.is_empty() => Line::from(Span::styled(
                 "gh is not logged in: gh auth login",
                 Style::new().fg(crate::palette::BAD),
@@ -785,7 +820,9 @@ impl Form {
                 f.help(),
                 self.unset()
             ),
-            Field::Owner | Field::Prefix | Field::MinFree => f.help().to_owned(),
+            Field::Owner | Field::Prefix | Field::MinFree | Field::ReviewGuide => {
+                f.help().to_owned()
+            }
         }
     }
 
@@ -813,9 +850,12 @@ impl Form {
         }
         match f {
             Field::Station(_) => format!("{} {}", f.help(), self.unset()),
-            Field::Owner | Field::Prefix | Field::MinFree | Field::GhUser | Field::Palette => {
-                f.help().to_owned()
-            }
+            Field::Owner
+            | Field::Prefix
+            | Field::MinFree
+            | Field::GhUser
+            | Field::Palette
+            | Field::ReviewGuide => f.help().to_owned(),
         }
     }
 
@@ -1015,7 +1055,7 @@ impl Form {
             Field::GhUser if self.project.is_some() && !self.sets.gh => "global".into(),
             Field::Prefix if self.project.is_some() && !self.sets.prefix => "global".into(),
             Field::Owner | Field::MinFree | Field::Palette => "global".into(),
-            Field::GhUser | Field::Prefix => scope,
+            Field::GhUser | Field::Prefix | Field::ReviewGuide => scope,
             Field::Station(p) => {
                 let (own, base) = (self.own.get(p), self.base.get(p));
                 let based = base.agent.is_some() || base.model.is_some();
@@ -1047,14 +1087,18 @@ impl Form {
         let text = |t: &str| Span::raw(t.to_owned());
         let caret = || Span::styled("▏", Style::new().fg(look::ACCENT));
         match f {
-            Field::Owner | Field::Prefix | Field::MinFree => {
+            Field::Owner | Field::Prefix | Field::MinFree | Field::ReviewGuide => {
                 let v = match f {
                     Field::Owner => &self.owner,
                     Field::Prefix => &self.prefix,
+                    Field::ReviewGuide => &self.review_guide,
                     Field::GhUser | Field::MinFree | Field::Palette | Field::Station(_) => {
                         &self.min_free
                     }
                 };
+                if f == Field::ReviewGuide && v.is_empty() && !on {
+                    return vec![Span::styled("none", crate::palette::quiet())];
+                }
                 let mut spans = vec![text(v)];
                 if on {
                     spans.push(caret());
@@ -1799,6 +1843,60 @@ mod tests {
             eu.map(|s| (s.cook.agent, s.cook.model, s.expediter.agent)),
             Some((Some(Agent::Codex), None, None))
         );
+    }
+
+    #[test]
+    fn a_project_s_review_guide_is_typed_saved_and_cleared() {
+        let mut global = global_with_eu();
+        let mut f = project_form(&global);
+        assert_eq!(f.origin(Field::ReviewGuide), "eu");
+        while f.field() != Field::ReviewGuide {
+            press(&mut f, KeyCode::Down);
+        }
+        typed(&mut f, "team-review");
+        save_eu(&f, &mut global);
+        let guide = |g: &Config| g.projects.get("eu").and_then(|p| p.review_guide.clone());
+        assert_eq!(
+            guide(&global),
+            Some(kitchn_core::ReviewGuide::Skill("team-review".into()))
+        );
+
+        // Reopened, it shows; emptied, the project has none.
+        let mut f = project_form(&global);
+        assert_eq!(f.review_guide, "team-review");
+        while f.field() != Field::ReviewGuide {
+            press(&mut f, KeyCode::Down);
+        }
+        for _ in 0.."team-review".len() {
+            press(&mut f, KeyCode::Backspace);
+        }
+        save_eu(&f, &mut global);
+        assert_eq!(guide(&global), None);
+    }
+
+    #[test]
+    fn a_review_guide_neither_a_skill_nor_a_path_is_refused() {
+        let global = global_with_eu();
+        let mut f = project_form(&global);
+        while f.field() != Field::ReviewGuide {
+            press(&mut f, KeyCode::Down);
+        }
+        typed(&mut f, "guides/review.md");
+        let err = f
+            .result(&global.for_project("eu"))
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            err,
+            "The review guide is a skill's name or a file's absolute path."
+        );
+    }
+
+    #[test]
+    fn the_global_form_has_no_review_guide() {
+        let global = global_with_eu();
+        let f = Form::new(&global, &[], Path::new("/h"), true, &[], None);
+        assert!(!f.fields.contains(&Field::ReviewGuide));
     }
 
     /// Saves `form` as `kitchn setup eu` does, over `global` as it is now.

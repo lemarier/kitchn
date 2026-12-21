@@ -180,9 +180,9 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
         }
         Screen::SetupPicker => {
             press(&mut app, KeyCode::BackTab);
-            // GitHub account, branch prefix, sous-chef, cook, inspector,
-            // then the expediter.
-            for _ in 0..5 {
+            // GitHub account, branch prefix, review guide, sous-chef, cook,
+            // inspector, then the expediter.
+            for _ in 0..6 {
                 press(&mut app, KeyCode::Down);
             }
             press(&mut app, KeyCode::Enter);

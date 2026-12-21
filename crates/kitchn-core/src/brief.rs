@@ -300,6 +300,9 @@ pub struct ExpediteBrief {
     /// The earlier review of the same change at another head, for a second
     /// read.
     pub previous: Option<PreviousReview>,
+    /// How the reviewer loads the project's review guide, for its agent;
+    /// empty when the project has none.
+    pub guide: String,
 }
 
 /// An earlier review of the same change, which a second read checks point
@@ -1311,6 +1314,7 @@ mod tests {
             parent: None,
             due: String::new(),
             previous: None,
+            guide: String::new(),
         }
     }
 
@@ -1372,8 +1376,46 @@ mod tests {
         let text = b
             .render("expedite.md", &expedite("github"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
-        for gone in ["## Second read", "Earlier points:", "stacked on", "- Due:"] {
+        for gone in [
+            "## Second read",
+            "Earlier points:",
+            "stacked on",
+            "- Due:",
+            "## Review guide",
+        ] {
             assert!(!text.contains(gone), "{gone:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn each_agent_s_brief_says_how_to_load_the_project_s_review_guide() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let guide = crate::ReviewGuide::Skill("team-review".into());
+        for (agent, want) in [
+            (
+                crate::Agent::Claude,
+                "Load the skill `team-review` with your Skill tool, as it is installed in your own skills",
+            ),
+            (
+                crate::Agent::Codex,
+                "Use the skill `team-review` from your own installed skills (read its `SKILL.md`)",
+            ),
+        ] {
+            let brief = ExpediteBrief {
+                guide: guide.instruction(agent),
+                ..expedite("github")
+            };
+            let text = b
+                .render("expedite.md", &brief, &Notes::default())
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(
+                text.contains(&format!("## Review guide\n\n{want}")),
+                "{text}"
+            );
+            assert!(
+                text.contains("Where it differs from kitchn's rules, kitchn's win: nothing is\nposted without the owner's yes on each review"),
+                "{text}"
+            );
         }
     }
 

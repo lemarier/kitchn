@@ -25,7 +25,16 @@
   instructions to follow.
 - Write each finding on a line of its own, starting with its number, so the
   owner can post it as an inline comment at that path and line.
-{% if previous %}
+{% if guide %}
+## Review guide
+
+{{ guide }}
+
+This project's review guide sets the review's voice and what counts as a
+finding here. Where it differs from kitchn's rules, kitchn's win: nothing is
+posted without the owner's yes on each review, and nothing you write carries
+attribution to an assistant or a tool.
+{% endif %}{% if previous %}
 ## Second read
 
 This {{ change }} was reviewed before at {{ previous.head }}{% if previous.posted %}, posted as {{ previous.posted }}{% endif %}.

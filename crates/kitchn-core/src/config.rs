@@ -437,6 +437,84 @@ pub struct ProjectConfig {
     /// This project's budget of local checks, in minutes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_check_minutes: Option<u32>,
+    /// The guide this project's reviews follow: a skill name or a file's
+    /// absolute path. kitchn only names it in review briefs; it never
+    /// copies it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_guide: Option<ReviewGuide>,
+}
+
+/// A project's review guide: how its reviews sound and what counts as a
+/// finding there. Stored as one string: an absolute path is a file, any
+/// other value a skill's name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ReviewGuide {
+    /// A skill the reviewing agent has installed, by name.
+    Skill(String),
+    /// A file the reviewer reads where it is.
+    File(PathBuf),
+}
+
+impl ReviewGuide {
+    /// What a review brief tells `agent` to do with the guide before it
+    /// reads the diff.
+    #[must_use]
+    pub fn instruction(&self, agent: Agent) -> String {
+        match (self, agent) {
+            (Self::Skill(name), Agent::Claude) => format!(
+                "Load the skill `{name}` with your Skill tool, as it is installed in your own skills, before you read the diff."
+            ),
+            (Self::Skill(name), Agent::Codex) => format!(
+                "Use the skill `{name}` from your own installed skills (read its `SKILL.md`) before you read the diff."
+            ),
+            (Self::File(path), Agent::Claude | Agent::Codex) => format!(
+                "Read the file `{}` where it is, before you read the diff. Do not copy it.",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ReviewGuide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Skill(name) => f.write_str(name),
+            Self::File(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+impl std::str::FromStr for ReviewGuide {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let s = s.trim();
+        if s.starts_with('/') {
+            return Ok(Self::File(PathBuf::from(s)));
+        }
+        let skill_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.');
+        if s.is_empty() || s.len() > 64 || s.starts_with(['-', '.']) || !s.chars().all(skill_char) {
+            return Err(Error::Invalid(format!(
+                "{s:?} is not a review guide: give a skill's name or a file's absolute path"
+            )));
+        }
+        Ok(Self::Skill(s.to_owned()))
+    }
+}
+
+impl TryFrom<String> for ReviewGuide {
+    type Error = Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<ReviewGuide> for String {
+    fn from(g: ReviewGuide) -> Self {
+        g.to_string()
+    }
 }
 
 /// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
@@ -1154,6 +1232,60 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"denyNames":["Acme Corp"]}"#)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(c.deny_names, ["Acme Corp"]);
+    }
+
+    #[test]
+    fn a_review_guide_is_a_skill_or_an_absolute_path() {
+        let c: Config = serde_json::from_str(
+            r#"{"projects":{"shop":{"reviewGuide":"team-review"},"blog":{"reviewGuide":"/home/dana/guides/review.md"},"wiki":{}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let guide = |p: &str| c.projects.get(p).and_then(|p| p.review_guide.clone());
+        assert_eq!(
+            guide("shop"),
+            Some(ReviewGuide::Skill("team-review".into()))
+        );
+        assert_eq!(
+            guide("blog"),
+            Some(ReviewGuide::File("/home/dana/guides/review.md".into()))
+        );
+        assert_eq!(guide("wiki"), None);
+        let saved = serde_json::to_value(&c).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved["projects"]["shop"]["reviewGuide"], "team-review");
+    }
+
+    #[test]
+    fn a_review_guide_that_is_neither_is_refused() {
+        for bad in ["", "guides/review.md", "~/review.md", "two words", "-x"] {
+            assert!(bad.parse::<ReviewGuide>().is_err(), "{bad:?}");
+        }
+        assert!(
+            serde_json::from_str::<Config>(r#"{"projects":{"shop":{"reviewGuide":"a b"}}}"#)
+                .is_err(),
+            "refused when the settings are read"
+        );
+    }
+
+    #[test]
+    fn each_agent_is_told_how_to_load_the_guide() {
+        let skill = ReviewGuide::Skill("team-review".into());
+        assert!(
+            skill
+                .instruction(Agent::Claude)
+                .starts_with("Load the skill `team-review` with your Skill tool")
+        );
+        assert!(
+            skill
+                .instruction(Agent::Codex)
+                .contains("`team-review` from your own installed skills (read its `SKILL.md`)")
+        );
+        let file = ReviewGuide::File("/g/review.md".into());
+        for agent in [Agent::Claude, Agent::Codex] {
+            assert_eq!(
+                file.instruction(agent),
+                "Read the file `/g/review.md` where it is, before you read the diff. Do not copy it."
+            );
+        }
     }
 
     #[test]

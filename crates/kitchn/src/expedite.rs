@@ -388,6 +388,8 @@ struct Extras {
     parent: Option<u64>,
     due: String,
     previous: Option<kitchn_core::PreviousReview>,
+    /// How the reviewer loads the project's review guide; empty for none.
+    guide: String,
 }
 
 fn render_brief(
@@ -422,6 +424,7 @@ fn render_brief(
             parent: extras.parent,
             due: extras.due,
             previous: extras.previous,
+            guide: extras.guide,
         },
         &memory,
     )?)
@@ -663,12 +666,19 @@ pub fn start(
     let review = tdir.join(Role::Expediter.output_file());
     check_rerun(&id, earlier.as_ref().map(|(_, s)| s), opts.again, &review)?;
 
-    let (agent, model) = crate::launch::project_config(home, &repo.root)?.worker(
+    let config = crate::launch::project_config(home, &repo.root)?;
+    let (agent, model) = config.worker(
         kitchn_core::Post::Expediter,
         opts.agent,
         opts.model.clone(),
         Agent::Codex,
     );
+    let guide = config
+        .projects
+        .get(&crate::workspace::project_of(home, &repo.root))
+        .and_then(|p| p.review_guide.as_ref())
+        .map(|g| g.instruction(agent))
+        .unwrap_or_default();
     // Before anything is replaced: a missing agent must not cost the last review.
     crate::launch::agent_bin(agent)?;
     let prepared = prepare(repo, &change)?;
@@ -696,6 +706,7 @@ pub fn start(
             .due
             .map(|d| desk::due::said(d, crate::util::now_secs()))
             .unwrap_or_default(),
+        guide,
         previous: previous
             .as_ref()
             .map(|p| second_read(home, repo, &change, &prepared.base, p))

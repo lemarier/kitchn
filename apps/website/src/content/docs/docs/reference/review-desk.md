@@ -15,6 +15,15 @@ kitchn expedite                         # show the queue
 kitchn expedite --post 604              # ask to post the settled review
 ```
 
+## Review guide
+
+A project's `reviewGuide` setting (a skill's name or a file's absolute path;
+Setup's Review guide row) is named in each of its review briefs: Claude loads
+the skill from its own skills, Codex uses its own installed skill or reads the
+file where it is. The guide sets the review's voice and what counts as a
+finding; kitchn's rules still win where they differ. See
+[Settings](/docs/reference/settings/#projects).
+
 ## Posting a review
 
 `kitchn expedite --post <n>`, or `p` on a settled review in the board's task

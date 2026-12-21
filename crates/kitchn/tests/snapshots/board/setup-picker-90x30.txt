@@ -4,6 +4,7 @@
   YOU
     GitHub account  dana-acme                                                     global
     Branch prefix   dana/                                                         global
+    Review guide    none                                                            acme
 
   STATIONS            agent     model
     Sous-chef         claude    — opus                             kitchn default (opus)
@@ -23,7 +24,6 @@
     Quick             cook's    — sonnet or gpt-…  kitchn default (sonnet or gpt-6-luna)
     — a default, not set here; the inspector takes the agent that did not write it
 
-  TOOLS  all found
   Expediter's model. kitchn default: kitchn's pick; agent default: no --model.
 
 

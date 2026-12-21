@@ -129,9 +129,23 @@ is passed and no global model is taken. Setup only reads those files.
 `projects` overrides settings for one project, keyed by its checkout's folder
 name the name the board shows. A project can set `ghUser`, `branchPrefix`,
 `stations`, `skills` and `checkCommand`; anything it leaves out keeps the global value.
-`kitchn setup <project>` sets a project's GitHub account, branch prefix and
-agent for you. `warmTarget` names one of the project's worktrees whose build
-output the disk pass never trims, kept warm as a seed for new cooks.
+`kitchn setup <project>` sets a project's GitHub account, branch prefix,
+review guide and agents for you. `warmTarget` names one of the project's
+worktrees whose build output the disk pass never trims, kept warm as a seed for
+new cooks.
+
+`reviewGuide` is a project's alone (default: none): a skill's name, or a file's
+absolute path, that the project's reviews follow for their voice and for what
+counts as a finding. The review brief tells Claude to load the skill as it is
+installed in its own skills, and Codex to use its installed skill of that name;
+for a file, either agent reads it where it is. kitchn only names the guide: it
+never copies it into its own state or the repository. Where the guide differs
+from kitchn's rules, kitchn's win: nothing is posted without your yes, and
+nothing carries attribution.
+
+```json
+"projects": { "shop": { "reviewGuide": "team-review" } }
+```
 
 ## Environment
 

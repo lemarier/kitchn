@@ -65,7 +65,7 @@ use crate::repo::{self, Repo};
 use crate::util::{now_utc, say};
 
 mod empty;
-pub use empty::{empty, trash_line, trim};
+pub use empty::{Build, build_output, empty, size_of, trash_line, trim, trim_build};
 
 /// Why a task stays.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -662,6 +662,20 @@ fn own_branch(wt: &Path) -> std::result::Result<Option<String>, Keep> {
 
 fn head_of(wt: &Path) -> std::result::Result<String, Keep> {
     Ok(git_ok(wt, &["rev-parse", "HEAD"])?.trim().to_owned())
+}
+
+/// Whether origin's branch `branch` is at the worktree's HEAD now, as
+/// `git ls-remote` says; false when origin does not answer.
+#[must_use]
+pub fn pushed(wt: &Path, branch: &str) -> bool {
+    let Ok(head) = head_of(wt) else {
+        return false;
+    };
+    let full = format!("refs/heads/{branch}");
+    git_remote(wt, &["ls-remote", "--heads", "origin", &full], "")
+        .ok()
+        .and_then(|out| parse_ls_remote(&out).ok())
+        .is_some_and(|tips| tips.iter().any(|(name, sha)| *name == full && *sha == head))
 }
 
 /// Whether `s` is a full object name (SHA-1 or SHA-256).

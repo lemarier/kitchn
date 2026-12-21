@@ -7,6 +7,7 @@ them.
 
 ## 0.2.0
 
+- Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - Usage shows what is left, as bars, on the board and in `kitchn usage`. `u`
   opens System: usage, disk, the watcher and its last events, the sous-chef.
 - On a phone the header keeps three lines; Jobs, Memory, Setup and System

@@ -584,7 +584,16 @@ fn answer_kitchn_asked(
         crate::incident::answer(home, rex, sous, n, text, by.recorded())?;
         return Ok(true);
     }
+    if let Some(n) = crate::disk::release_answered(home, sous, only) {
+        owner_answers(home, sous, caller, by)
+            .with_context(|| format!("only the owner answers Q{n}, which cooks to release"))?;
+        crate::disk::answer_release(home, sous, n, text, by.recorded())?;
+        return Ok(true);
+    }
     if only.is_none() {
+        if let Some(n) = crate::disk::open_release(home, sous) {
+            bail!("name the question with --q: Q{n} asks which finished cooks to release");
+        }
         let stuck = crate::incident::open_stuck_questions(home, sous);
         if !stuck.is_empty() {
             bail!(

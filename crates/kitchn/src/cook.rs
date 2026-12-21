@@ -257,7 +257,7 @@ fn disk_check(home: &Home) {
                 .ok()
         })
         .map(|kb| kb / 1_048_576);
-    let min = Config::load(home).map_or(30, |c| c.min_free_gb);
+    let min = Config::load(home).unwrap_or_default().min_free_gb;
     if let Some(gb) = free_gb.filter(|gb| *gb < min) {
         crate::human::warn(&format!(
             "only {gb}G free on the disk; each Rust cook can build several GB (kitchn clean frees space)"

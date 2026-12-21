@@ -176,8 +176,6 @@ rex.every(300, function()
   for _, r in ipairs(roots(status())) do kitchn_detached({ "next", "-C", r, "--json" }) end
 end)
 
--- Disk: log what the cooks' build output uses (to measure git-cow), and when
--- the disk is nearly full, tell the owner and clean idle worktrees.
 -- Finished inspection panes close once their result reached its reader
 -- (delivered to the cook, or the cook reported after it); kitchn tidy.
 rex.every(60, function() kitchn_detached({ "tidy", "--confirm" }) end)
@@ -199,5 +197,7 @@ end)
 -- Cooks' latest messages into their feeds; quiet ones asked for a status.
 rex.every(300, function() kitchn_detached({ "heartbeat", "--confirm" }) end)
 
-rex.every(600, function() kitchn_detached({ "disk", "--log", "--guard" }) end)
-rex.after(5, function() kitchn_detached({ "disk", "--log", "--guard" }) end)
+-- Disk: each project's idle build output trimmed (sooner when space is low),
+-- a warning under the floor, finished cooks offered for release; kitchn disk.
+rex.every(300, function() kitchn_detached({ "disk", "--tend" }) end)
+rex.after(5, function() kitchn_detached({ "disk", "--tend" }) end)

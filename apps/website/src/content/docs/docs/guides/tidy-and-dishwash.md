@@ -134,7 +134,36 @@ protection or confirming a cleanup.
 
 ## Disk space
 
-`kitchn disk` shows free space and each open cook's build output.
-`kitchn clean` removes `target/` from worktrees whose worker is not running.
-Below `minFreeGb` free (30 GB by default), the watcher warns and cleans idle
-worktrees' build output for you.
+Each project keeps its disk in check by itself. Every five minutes the
+watcher trims the build output of each kitchn worktree that is idle:
+
+- no task using it is working, blocked or starting, and no agent of its
+  tasks is alive, even idle: it may build again any moment;
+- no job runs for it, no other work runs in its tasks' panes or in the
+  worktree (shells aside), and no process has a file in it open;
+- it is not the project's warm build (`projects.<name>.warmTarget`);
+- no file outside build output changed, and no commit was made, for
+  `trimIdleHours` (2 by default).
+
+Protected worktrees are trimmed too: protection keeps code and branches, not
+build output. Trimming is what `kitchn dishwash --trim` does, with the tools'
+own commands: `cargo clean` with the target folder cargo names, and each
+`node_modules/` next to a tracked lockfile. Source and other untracked files
+stay. Right before the trim, under the house lock, kitchn judges the worktree
+and its build output again; if anything changed (a folder became tracked, a
+file appeared), it keeps the output and records why. Below `minFreeGb` free (50 GB by default) or a tenth of the disk, 15
+idle minutes are enough and the largest go first. Below `diskFloorGb` (10 GB)
+every sous-chef and the System view hear of it, with the biggest worktrees.
+
+Each trim goes in the task's feed and the System view: "app: trimmed 71 GB
+from #89 (idle 3 h)". `kitchn disk` shows what the next pass trims, and when.
+
+Once an hour the watcher also looks at each project's finished cooks that
+stay protected. Those whose pull request merged or closed, or whose branch is
+pushed and finished `releaseAfterDays` (3) ago, come to you as one board question per
+project: release all, keep, or "pick #89 #91". Each cook is asked about once.
+Released ones are unprotected and handed to `kitchn dishwash --confirm`,
+which still keeps any whose commits are not safe elsewhere.
+
+`kitchn clean` removes `target/` from worktrees whose worker is not running,
+on request.

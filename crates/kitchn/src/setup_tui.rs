@@ -1617,7 +1617,7 @@ mod tests {
         let (c, palette) = f
             .result(&Config::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!((c.min_free_gb, palette), (305, false));
+        assert_eq!((c.min_free_gb, palette), (505, false));
         assert_eq!(c.stations.sous_chef.agent, Some(Agent::Codex));
         assert_eq!(
             (c.stations.cook.agent, c.stations.cook.model.as_deref()),

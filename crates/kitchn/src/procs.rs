@@ -120,11 +120,16 @@ fn parse_cwds(lsof: &str) -> BTreeMap<u32, PathBuf> {
 
 /// The processes of a worktree: started in it, and all their descendants.
 fn owned(procs: &[Proc], cwds: &BTreeMap<u32, PathBuf>, worktree: &Path) -> Vec<Proc> {
-    let mut mine: BTreeSet<u32> = cwds
+    let mine: BTreeSet<u32> = cwds
         .iter()
         .filter(|(_, c)| c.starts_with(worktree))
         .map(|(p, _)| *p)
         .collect();
+    descendants(procs, mine)
+}
+
+/// `roots` and all their descendants, among `procs`.
+fn descendants(procs: &[Proc], mut mine: BTreeSet<u32>) -> Vec<Proc> {
     // Children of owned processes are owned, whatever their directory.
     loop {
         let more: Vec<u32> = procs
@@ -215,6 +220,85 @@ pub fn work_of(meta: &TaskMeta) -> Result<Vec<Proc>> {
     }
     let mine = owned(&m.procs, &m.cwds, wt);
     Ok(work(&mine).into_iter().cloned().collect())
+}
+
+/// What runs for a worktree: its tasks' live agents, and the work that
+/// holds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Holders {
+    /// Agents alive in its panes or in it, idle or not.
+    pub agents: Vec<Proc>,
+    /// Work: every other process but the agents' helpers and shells (what
+    /// a shell runs counts).
+    pub work: Vec<Proc>,
+}
+
+/// What among `procs` runs for `worktree`: every process in the trees of
+/// the panes `panes` (the processes Rex started for them) and every one
+/// working in the worktree, with their descendants.
+fn holding(
+    procs: &[Proc],
+    cwds: &BTreeMap<u32, PathBuf>,
+    worktree: &Path,
+    panes: &[u32],
+) -> Holders {
+    let roots: BTreeSet<u32> = cwds
+        .iter()
+        .filter(|(_, c)| c.starts_with(worktree))
+        .map(|(p, _)| *p)
+        .chain(panes.iter().copied())
+        .collect();
+    let mine = descendants(procs, roots);
+    Holders {
+        agents: mine.iter().filter(|p| p.is_agent()).cloned().collect(),
+        work: work(&mine)
+            .into_iter()
+            .filter(|p| !is_shell(p) && p.program() != "login")
+            .cloned()
+            .collect(),
+    }
+}
+
+/// What runs for `worktree` now or in the trees of the panes `panes`
+/// ([`holding`]). An error when the processes cannot all be read: a
+/// partial read could miss the one that matters.
+pub fn work_in(worktree: &Path, panes: &[u32]) -> Result<Holders> {
+    let m = read_machine()?;
+    if !m.complete {
+        bail!("lsof could not read every process");
+    }
+    Ok(holding(&m.procs, &m.cwds, worktree, panes))
+}
+
+/// The first file under `dir` a process has open in `lsof -Fpfn` output,
+/// with that process's id. Working folders (`cwd`) are left out: whose they
+/// are is judged by [`holding`].
+fn open_in(lsof: &str, dir: &Path) -> Option<(u32, PathBuf)> {
+    let (mut pid, mut fd) = (None, "");
+    for l in lsof.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.trim().parse().ok();
+        } else if let Some(f) = l.strip_prefix('f') {
+            fd = f;
+        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid)
+            && fd != "cwd"
+            && Path::new(n).starts_with(dir)
+        {
+            return Some((p, PathBuf::from(n)));
+        }
+    }
+    None
+}
+
+/// A process with a file open under `dir` now (its working folder aside),
+/// with the file. An error when `lsof` could not read every process: a
+/// partial read could miss the one that matters.
+pub fn open_under(dir: &Path) -> Result<Option<(u32, PathBuf)>> {
+    let out = std::process::Command::new("lsof").arg("-Fpfn").output()?;
+    if !out.status.success() {
+        bail!("lsof could not read every open file");
+    }
+    Ok(open_in(&String::from_utf8_lossy(&out.stdout), dir))
 }
 
 /// The tasks that own a worktree's processes: one per worktree, a cook ahead
@@ -906,6 +990,63 @@ mod tests {
         );
         assert_eq!(one_line("cargo   test", 5), "cargo");
         assert_eq!(one_line("", 160), "");
+    }
+
+    #[test]
+    fn a_worktree_is_held_by_its_live_agents_and_work_in_its_panes_or_in_it_not_by_shells() {
+        let procs = vec![
+            // Pane 10: login, zsh, an idle claude and its tool server.
+            proc(10, 1, 9, "login -pf me"),
+            proc(11, 10, 9, "-zsh"),
+            proc(12, 11, 9, "claude --resume"),
+            proc(13, 12, 9, "node mcp-server.js"),
+            // Pane 20: a restored shell running nothing.
+            proc(20, 1, 9, "login -pf me"),
+            proc(21, 20, 9, "-zsh"),
+            // Pane 30: a shell running a build somewhere else.
+            proc(30, 1, 9, "login -pf me"),
+            proc(31, 30, 9, "-zsh"),
+            proc(32, 31, 9, "cargo build"),
+            // The owner's shell in the worktree, and an editor there.
+            proc(40, 1, 9, "-zsh"),
+            proc(41, 1, 9, "vim src/main.rs"),
+        ];
+        let cwds = parse_cwds(
+            "p11\nn/w/i89\np12\nn/w/i89\np32\nn/elsewhere\np40\nn/w/i89\np41\nn/w/i89/src\n",
+        );
+        let pids = |found: &[Proc]| found.iter().map(|p| p.pid).collect::<Vec<_>>();
+        let work = |h: Holders| pids(&h.work);
+        let agents = |h: Holders| pids(&h.agents);
+        let wt = Path::new("/w/i89");
+        let in_it: Vec<_> = procs.iter().filter(|p| p.pid != 41).cloned().collect();
+        assert_eq!(
+            work(holding(&in_it, &cwds, wt, &[10, 20])),
+            Vec::<u32>::new()
+        );
+        assert_eq!(agents(holding(&in_it, &cwds, wt, &[10, 20])), [12]);
+        assert_eq!(
+            agents(holding(&in_it, &cwds, wt, &[20])),
+            [12],
+            "its agent works in it"
+        );
+        assert_eq!(work(holding(&in_it, &cwds, wt, &[10, 30])), [32]);
+        assert_eq!(work(holding(&procs, &cwds, wt, &[])), [41]);
+        let other = holding(&procs, &cwds, Path::new("/w/other"), &[20]);
+        assert_eq!(
+            (work(other.clone()), agents(other)),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_file_open_under_the_worktree_is_found_but_a_working_folder_is_not() {
+        let lsof = "p10\nfcwd\nn/w/i89\nftxt\nn/usr/bin/zsh\np20\nf3\nn/w/i890/x\nftxt\nn/w/i89/target/debug/app\n";
+        assert_eq!(
+            open_in(lsof, Path::new("/w/i89")),
+            Some((20, PathBuf::from("/w/i89/target/debug/app")))
+        );
+        assert_eq!(open_in("p10\nfcwd\nn/w/i89\n", Path::new("/w/i89")), None);
+        assert_eq!(open_in("", Path::new("/w/i89")), None);
     }
 
     fn proc(pid: u32, parent: u32, secs: u64, command: &str) -> Proc {

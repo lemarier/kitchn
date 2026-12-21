@@ -2,9 +2,6 @@
 //! version) and, on a phone, the More page that holds the views the tab
 //! row has no room for.
 
-use std::path::Path;
-use std::process::Command;
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Stylize;
@@ -15,57 +12,7 @@ use super::look::{self, ACCENT, BAD, GOOD, quiet};
 use super::{App, Hit, Snapshot, View};
 use crate::palette::WARN;
 
-/// The disk kitchn's home is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Disk {
-    /// Free bytes.
-    pub(super) free: u64,
-    /// Its size in bytes.
-    pub(super) total: u64,
-}
-
-impl Disk {
-    /// The disk under `dir`, from `df -kP`; `None` when it cannot be read.
-    pub(super) fn of(dir: &Path) -> Option<Self> {
-        let out = Command::new("df").arg("-kP").arg(dir).output().ok()?;
-        Self::parse(&String::from_utf8_lossy(&out.stdout))
-    }
-
-    /// `df -kP`'s output: its second line's size and available 1024-byte
-    /// blocks.
-    fn parse(text: &str) -> Option<Self> {
-        let fields: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
-        let blocks =
-            |i: usize| -> Option<u64> { fields.get(i)?.parse::<u64>().ok()?.checked_mul(1024) };
-        Some(Self {
-            total: blocks(1)?,
-            free: blocks(3)?,
-        })
-    }
-
-    /// Under a tenth of it is free.
-    pub(super) fn low(self) -> bool {
-        self.free.saturating_mul(10) < self.total
-    }
-
-    /// "182 GB free".
-    pub(super) fn free_text(self) -> String {
-        format!("{} free", size(self.free))
-    }
-}
-
-/// Bytes in decimal units: "182 GB", "9.4 GB", "850 MB".
-pub(super) fn size(bytes: u64) -> String {
-    const GB: u64 = 1_000_000_000;
-    if bytes >= 10 * GB {
-        format!("{} GB", bytes / GB)
-    } else if bytes >= GB {
-        let tenths = bytes / (GB / 10);
-        format!("{}.{} GB", tenths / 10, tenths % 10)
-    } else {
-        format!("{} MB", bytes / 1_000_000)
-    }
-}
+pub(super) use crate::disk::{Disk, size};
 
 /// How the sous-chefs show in a header: "● sous-chef" for one, by name for
 /// several when `named`, else their dots and "sous-chefs".
@@ -247,38 +194,5 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(sous_label(&one, false), "? sous-chef");
-    }
-
-    #[test]
-    fn disk_reads_df_and_flags_under_a_tenth_free() {
-        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
-                  /dev/disk3s5 482797652 300000000 177734375 63% /System/Volumes/Data\n";
-        let d = Disk::parse(df).unwrap_or_else(|| unreachable!());
-        assert_eq!(d.free, 177_734_375 * 1024);
-        assert_eq!(d.free_text(), "182 GB free");
-        assert!(!d.low());
-        let low = Disk {
-            free: 9,
-            total: 100,
-        };
-        assert!(low.low());
-        assert!(
-            !Disk {
-                free: 10,
-                total: 100
-            }
-            .low()
-        );
-        assert_eq!(Disk::parse(""), None);
-        assert_eq!(Disk::parse("header\n/dev/x a b c\n"), None);
-    }
-
-    #[test]
-    fn sizes_are_decimal_with_a_tenth_below_ten_gigabytes() {
-        assert_eq!(size(182_000_000_000), "182 GB");
-        assert_eq!(size(9_450_000_000), "9.4 GB");
-        assert_eq!(size(1_000_000_000), "1.0 GB");
-        assert_eq!(size(850_000_000), "850 MB");
-        assert_eq!(size(0), "0 MB");
     }
 }

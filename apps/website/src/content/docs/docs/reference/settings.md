@@ -17,7 +17,10 @@ its default. The board's Setup view edits the same file.
   "stations": {
     "cook": { "agent": "claude" }
   },
-  "minFreeGb": 30,
+  "minFreeGb": 50,
+  "diskFloorGb": 10,
+  "trimIdleHours": 2,
+  "releaseAfterDays": 3,
   "processAlertMinutes": 30,
   "jobQuietMinutes": 30,
   "quietMinutes": 30,
@@ -44,7 +47,10 @@ its default. The board's Setup view edits the same file.
 | `stations` | see below | Which agent and model work each station (below). |
 | `ghUser` | `gh`'s active account | The GitHub account kitchn and its agents use. |
 | `skills` | none | Skills the briefs tell agents to use. A project's list replaces this one. |
-| `minFreeGb` | `30` | Below this many GB free, warn and clean idle worktrees' build output. |
+| `minFreeGb` | `50` | Below this many GB free, or a tenth of the disk, idle build output is trimmed after 15 minutes instead of `trimIdleHours`, largest first. |
+| `diskFloorGb` | `10` | Below this many GB free, every sous-chef and the System view are warned, with the biggest worktrees, at most every six hours. |
+| `trimIdleHours` | `2` | Build output in a kitchn worktree where no agent runs, no process works, and no file changed for this many hours is trimmed. `0`: only when space is low. |
+| `releaseAfterDays` | `3` | A finished, protected cook whose branch is pushed and this many days old is offered to the owner for release, with those whose pull request merged or closed. `0`: only merged or closed ones. |
 | `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. |
 | `boardShare` | `80` | The board's share of the sous-chef's tab, in percent; the agent gets the rest, below it. |
 | `buildJobs` | `0` | Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`). `0`: half the cores. |
@@ -118,7 +124,8 @@ is passed and no global model is taken. Setup only reads those files.
 name the name the board shows. A project can set `ghUser`, `branchPrefix`,
 `stations` and `skills`; anything it leaves out keeps the global value.
 `kitchn setup <project>` sets a project's GitHub account, branch prefix and
-agent for you.
+agent for you. `warmTarget` names one of the project's worktrees whose build
+output the disk pass never trims, kept warm as a seed for new cooks.
 
 ## Environment
 

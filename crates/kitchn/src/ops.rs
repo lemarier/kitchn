@@ -1,9 +1,7 @@
 //! `wait`, `deliver`, `disk` and `clean`: commands that watch or tidy up.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -351,60 +349,6 @@ fn du_kb(dir: &Path) -> u64 {
                 .and_then(|n| n.parse().ok())
         })
         .unwrap_or(0)
-}
-
-fn min_free_gb() -> u64 {
-    Home::from_env()
-        .and_then(|h| kitchn_core::Config::load(&h))
-        .map_or(30, |c| c.min_free_gb)
-}
-
-/// Free space and each open cook's `target/`; `--log` appends to
-/// `disk.log`, `--guard` notifies and cleans when space is low.
-pub fn disk(log: bool, guard: bool) -> Result<()> {
-    let home = Home::from_env()?;
-    let free = free_kb(home.root())?;
-    let mut line = format!("{} free={}G", now_utc(), free / 1_048_576);
-    let (open, _) = home.open_tasks()?;
-    for m in open.iter().filter(|m| m.role == Role::Cook) {
-        if let Some(target) = m
-            .worktree
-            .as_ref()
-            .map(|w| w.join("target"))
-            .filter(|t| t.is_dir())
-        {
-            let _ = write!(line, " {}={}", m.id, human_kb(du_kb(&target)));
-        }
-    }
-    println!("{line}");
-    if log {
-        let path = home.root().join("disk.log");
-        let mut f = kitchn_core::private::options()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        writeln!(f, "{line}")?;
-    }
-    if guard && free / 1_048_576 < min_free_gb() {
-        let body = format!(
-            "{}G free; removing build output from idle worktrees",
-            free / 1_048_576
-        );
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-            ])
-            .args(["kitchn: disk nearly full", body.as_str()])
-            .status();
-        clean(true)?;
-    }
-    Ok(())
 }
 
 /// Removes `target/` from kitchn's worktrees whose worker is not running.

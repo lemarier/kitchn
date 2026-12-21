@@ -594,16 +594,16 @@ kitchn watchdog [--confirm]
 
 ### `kitchn disk`
 
-Free space and each open cook's build output.
+Free space, and each worktree's build output with when the watcher trims
+it or why it stays. See [Disk space](/docs/guides/tidy-and-dishwash/#disk-space).
 
 ```sh
-kitchn disk [--log] [--guard]
+kitchn disk [--tend]
 ```
 
 | Option | Does |
 | --- | --- |
-| `--log` | Append the line to `disk.log`. |
-| `--guard` | Under `minFreeGb`, notify and clean idle worktrees. |
+| `--tend` | Run the pass the watcher runs every five minutes: trim idle build output, warn under `diskFloorGb`, offer finished cooks for release. |
 
 ### `kitchn clean`
 

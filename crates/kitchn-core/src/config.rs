@@ -24,8 +24,19 @@ pub struct Config {
     /// Which agent and model work each post.
     #[serde(skip_serializing_if = "Stations::is_unset")]
     pub stations: Stations,
-    /// Warn and clean below this many GB free. `KR_MIN_FREE_GB` overrides.
+    /// Below this many GB free (or a tenth of the disk), idle build output
+    /// is trimmed after 15 minutes, largest first. `KR_MIN_FREE_GB`
+    /// overrides.
     pub min_free_gb: u64,
+    /// Below this many GB free, the sous-chefs and the board are warned with
+    /// the biggest consumers.
+    pub disk_floor_gb: u64,
+    /// Build output in a worktree no agent or process works in, and with no
+    /// file changed for this many hours, is trimmed; 0: never.
+    pub trim_idle_hours: u32,
+    /// A finished cook whose branch is pushed and this many days old is
+    /// offered to the owner for release; 0: only merged or closed ones.
+    pub release_after_days: u32,
     /// Line tables instead of full debug info in cooks' Rust builds.
     /// `KR_LEAN_DEBUG` overrides.
     pub lean_debug: bool,
@@ -322,6 +333,10 @@ pub struct ProjectConfig {
     /// Skills for this project's agents, instead of the global list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    /// A worktree whose build output the disk pass never trims: the
+    /// project's warm build, kept as a seed for new cooks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warm_target: Option<PathBuf>,
 }
 
 /// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
@@ -352,7 +367,10 @@ impl Default for Config {
             owner: "the owner".into(),
             branch_prefix: "kitchn/".into(),
             stations: Stations::default(),
-            min_free_gb: 30,
+            min_free_gb: 50,
+            disk_floor_gb: 10,
+            trim_idle_hours: 2,
+            release_after_days: 3,
             lean_debug: false,
             board_share: 80,
             build_jobs: 0,

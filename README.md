@@ -172,7 +172,10 @@ default.
 | `owner` | from git | The owner's name, as briefs and messages use it. |
 | `branchPrefix` | `<name>/` | New branches start with it. `KR_BRANCH_PREFIX` overrides. |
 | `stations` | kitchn's | Which agent and model work each post (see above). |
-| `minFreeGb` | `30` | Warn and clean below this many GB free. `KR_MIN_FREE_GB` overrides. |
+| `minFreeGb` | `50` | Below this many GB free (or a tenth of the disk), idle build output is trimmed after 15 minutes, largest first. `KR_MIN_FREE_GB` overrides. |
+| `diskFloorGb` | `10` | Below this many GB free, the sous-chefs and the System view are warned with the biggest worktrees. |
+| `trimIdleHours` | `2` | Build output in a worktree no agent or process works in, unchanged this long, is trimmed; 0: only when space is low. |
+| `releaseAfterDays` | `3` | A finished, protected cook whose branch is pushed and this old is offered for release; 0: only merged or closed ones. |
 | `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. `KR_LEAN_DEBUG` overrides. |
 | `boardShare` | `80` | The board's share of a sous-chef tab, in percent. |
 | `buildJobs` | `0` | Parallel compile jobs per agent tab; 0: half the cores. |
@@ -186,7 +189,7 @@ default.
 | `contextRefreshDays` | `14` | Or this many days old with any new commit. |
 | `ghUser` | none | The GitHub account kitchn and its agents use; none: gh's active account. |
 | `skills` | none | Skills the briefs tell agents to use. |
-| `projects` | none | Per-project overrides (stations, skills), by the checkout's folder name. |
+| `projects` | none | Per-project overrides (stations, skills, `warmTarget`: a worktree whose build output is never trimmed), by the checkout's folder name. |
 
 **5. Start a repository.**
 

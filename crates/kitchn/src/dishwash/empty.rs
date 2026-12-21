@@ -25,7 +25,7 @@ mod show;
 mod trim;
 
 pub use show::trash_line;
-pub use trim::trim;
+pub use trim::{Build, build_output, trim, trim_build};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -183,7 +183,7 @@ pub struct Assessed {
 
 /// Bytes `path` holds on disk, not following links; an unreadable part
 /// counts as nothing.
-fn size_of(path: &Path) -> u64 {
+pub fn size_of(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;

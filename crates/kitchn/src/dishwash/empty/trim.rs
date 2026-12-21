@@ -384,6 +384,61 @@ fn judge_builds(cargo_bin: &Path, at: &Path, a: &mut Assessed) -> std::result::R
     Ok(())
 }
 
+/// A checkout's build output, as `--trim` judges it: what its tools would
+/// clean and how much it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    /// Bytes of build output.
+    pub bytes: u64,
+    /// The judgment the commands come from.
+    assessed: Assessed,
+}
+
+impl Build {
+    /// Whether `other` would run the same commands on the same paths, in a
+    /// checkout with the same status: what was judged is still what is
+    /// there.
+    #[must_use]
+    pub fn same_plan(&self, other: &Self) -> bool {
+        let (a, b) = (&self.assessed, &other.assessed);
+        a.cargo == b.cargo
+            && a.node == b.node
+            && a.targets == b.targets
+            && a.paths == b.paths
+            && a.status == b.status
+    }
+
+    /// Nothing for the tools to clean.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.assessed.cargo.is_empty() && self.assessed.node.is_empty()
+    }
+}
+
+/// The build output of the checkout at `at`, judged as `--trim` judges a
+/// trash entry's: `cargo clean` with `cargo_bin` where a tracked
+/// `Cargo.toml` has a `target/`, and each `node_modules/` next to a
+/// tracked lockfile. An error says why the checkout is left alone.
+pub fn build_output(cargo_bin: &Path, at: &Path) -> std::result::Result<Build, Stay> {
+    let mut assessed = Assessed::default();
+    judge_builds(cargo_bin, at, &mut assessed)?;
+    Ok(Build {
+        bytes: assessed.rebuildable.unwrap_or(0),
+        assessed,
+    })
+}
+
+/// Cleans `build` out of the checkout at `at` with the tools' own
+/// commands; an error says what was done before what stopped it.
+pub fn trim_build(cargo_bin: &Path, at: &Path, build: &Build) -> std::result::Result<(), String> {
+    match clean_out(cargo_bin, at, &build.assessed) {
+        Outcome::Done(_) => Ok(()),
+        Outcome::Kept(why) => Err(why.to_string()),
+        Outcome::Partial(why) | Outcome::Failed(why) => Err(why),
+        Outcome::Would(_) => Err("nothing was run".to_owned()),
+    }
+}
+
 /// What a preview plans for one target; `None` when it has no build
 /// output.
 fn plan_target(home: &Home, cargo_bin: &Path, target: &Target) -> Option<Row> {
@@ -423,9 +478,14 @@ fn run_target(home: &Home, cargo_bin: &Path, row: &Row) -> Outcome {
     if plan_target(home, cargo_bin, target).map(|r| r.fingerprint()) != Some(row.fingerprint()) {
         return Outcome::Kept(Stay::Check(Keep::Changed("the worktree")));
     }
-    let at = &row.path;
+    clean_out(cargo_bin, &row.path, &row.assessed)
+}
+
+/// Runs what `a` judged for the checkout at `at`: `cargo clean` in each
+/// of its folders, then each `node_modules/` removed.
+fn clean_out(cargo_bin: &Path, at: &Path, a: &Assessed) -> Outcome {
     let mut done = Vec::new();
-    for (dir, target) in row.assessed.cargo.iter().zip(&row.assessed.targets) {
+    for (dir, target) in a.cargo.iter().zip(&a.targets) {
         let Some(target) = target.to_str() else {
             return partly(&done, &format!("{} is not UTF-8", target.display()));
         };
@@ -439,7 +499,7 @@ fn run_target(home: &Home, cargo_bin: &Path, row: &Row) -> Outcome {
             }
         }
     }
-    for modules in &row.assessed.node {
+    for modules in &a.node {
         match std::fs::remove_dir_all(at.join(modules)) {
             Ok(()) => done.push(format!("rm {modules}")),
             Err(e) => return partly(&done, &format!("removing {modules}: {e}")),

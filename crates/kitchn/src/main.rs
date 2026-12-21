@@ -23,6 +23,7 @@ mod codex_session;
 mod context;
 mod cook;
 mod dishwash;
+mod disk;
 mod done;
 mod expedite;
 mod fix;
@@ -651,14 +652,13 @@ enum Command {
         /// The inspection's task id.
         id: String,
     },
-    /// Free space and each open cook's build output.
+    /// Free space, and each worktree's build output with when it is
+    /// trimmed or why it stays.
     Disk {
-        /// Append the line to disk.log.
+        /// Run the pass (the watcher does): trim idle build output, warn
+        /// under the floor, ask about finished cooks.
         #[arg(long)]
-        log: bool,
-        /// Under the settings' minFreeGb (30), notify and clean idle worktrees.
-        #[arg(long)]
-        guard: bool,
+        tend: bool,
     },
     /// Remove target/ from worktrees whose worker is not running.
     Clean {
@@ -1096,7 +1096,7 @@ fn run(cli: Cli) -> Result<()> {
         cmd @ Command::Plan { .. } => run_plan(cmd),
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Deliver { id } => ops::deliver(&id),
-        Command::Disk { log, guard } => ops::disk(log, guard),
+        Command::Disk { tend } => disk::run(tend),
         Command::Clean { confirm } => ops::clean(confirm),
         Command::Job { action } => run_job(action),
         cmd @ Command::Dishwash { .. } => run_dishwash(cmd),

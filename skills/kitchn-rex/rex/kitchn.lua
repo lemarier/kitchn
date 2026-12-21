@@ -539,7 +539,7 @@ kitchn_action{
     if not title or title:match("^%s*$") then return end
     local how = pick{ title = title, items = with_back({
       { id = "create", title = "Create as is", subtitle = "title only; add the body on GitHub", icon = "plus" },
-      { id = "draft", title = "Draft with Claude", subtitle = "a tab drafts the body with you and creates it when you approve", icon = "person" },
+      { id = "draft", title = "Draft with Claude", subtitle = "a tab drafts the body, asks you on the board, creates it once you approve", icon = "person" },
     }) }
     if not how or how == BACK then return end
     if how == "draft" then
@@ -579,20 +579,21 @@ end
 kitchn_action{
   name = "kitchn_plan_issues",
   title = "kitchn: Plan → issues…",
-  description = "Pick a finished plan, choose its issues, and create them with a tracking issue.",
+  description = "Pick a finished plan and choose its issues: the approval goes on the board, and the plan's tab creates them once you answer.",
   category = "kitchn",
   keywords = "kitchn plan issues create approve gardener tracking",
   run = function(ctx)
-    local out, err = run({ KITCHN, "status", "--json" })
-    if not out then notify("kitchn: status failed", err) return end
+    -- Only plans whose gardener runs and that have no outcome yet: the
+    -- answer must reach the gardener, which creates the issues.
+    local out, err = run({ KITCHN, "plan", "waiting" })
+    if not out then notify("kitchn: plans failed", err) return end
     local plans = {}
     for _, t in ipairs(rex.json.decode(out) or {}) do
-      if t.role == "gardener" then
-        plans[#plans + 1] = { id = t.id, title = (t.goal or t.id):gsub("%s+", " "):sub(1, 90),
-          subtitle = t.repo, detail = t.state, icon = "document" }
-      end
+      local goal = (t.goal ~= "" and t.goal) or t.id
+      plans[#plans + 1] = { id = t.id, title = goal:gsub("%s+", " "):sub(1, 90),
+        subtitle = t.repo, icon = "document" }
     end
-    if #plans == 0 then notify("kitchn", "no plans open; start one with kitchn: Plan…") return end
+    if #plans == 0 then notify("kitchn", "no plan waits for its issues; start one with kitchn: Plan…") return end
     while true do
       local id = pick{ title = "Which plan?", items = plans }
       if not id then return end
@@ -614,12 +615,12 @@ kitchn_action{
         end
         local keys = pick{ title = "Create which issues? (all ticked)", items = items, multiple = true, confirm = "Next" }
         if keys and #keys > 0 then
-          local ok = pick{ title = "Create " .. #keys .. " issues and a tracking issue on GitHub?", items = with_back({
-            { id = "yes", title = "Create " .. #keys .. " issues + tracking issue", subtitle = "as sub-issues of the tracking issue, with blocked-by links; the plan tab will not create them again", icon = "plus" },
+          local ok = pick{ title = "Ask on the board to create " .. #keys .. " issues and a tracking issue?", items = with_back({
+            { id = "yes", title = "Put the " .. #keys .. " issues on the board", subtitle = "the exact text to post; answer \"do all of it\" there and the plan tab creates them", icon = "plus" },
           }) }
           if ok == "yes" then
-            kitchn_background("kitchn: create issues", { "plan", "issues", id, "--create", "--only", table.concat(keys, ",") }, nil, ctx.session_id,
-              "Creating " .. #keys .. " issues and the tracking issue on GitHub…")
+            kitchn_background("kitchn: issues to approve", { "plan", "issues", id, "--ask", "--only", table.concat(keys, ",") }, nil, ctx.session_id,
+              "Putting " .. #keys .. " issues on the board for your approval…")
             return
           end
           if ok ~= BACK then return end

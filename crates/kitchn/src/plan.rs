@@ -351,11 +351,13 @@ fn open_tab(
     Ok(pane)
 }
 
-/// What a previous plan under the same id left: its collected plan and
-/// creation record in the task folder, and its plan folder in the worktree.
-const PREVIOUS: [(&str, Previous); 3] = [
+/// What a previous plan under the same id left: its collected plan,
+/// creation record and approval request in the task folder, and its plan
+/// folder in the worktree.
+const PREVIOUS: [(&str, Previous); 4] = [
     ("plan", Previous::Task),
     ("issues-created.json", Previous::Task),
+    (crate::approval::REQUEST, Previous::Task),
     ("", Previous::PlanDir),
 ];
 
@@ -509,6 +511,10 @@ fn gardener_meta(
     extra.insert("goal".into(), goal.into());
     extra.insert("base".into(), base_sha.into());
     extra.insert("research".into(), research.to_vec().into());
+    extra.insert(
+        crate::approval::RUN.into(),
+        crate::approval::new_run().into(),
+    );
     TaskMeta {
         id: id.clone(),
         role: Role::Gardener,
@@ -569,6 +575,8 @@ pub fn run(args: PlanArgs<'_>) -> Result<()> {
     let pdir = wt.join(PLAN_DIR);
     own_dir(&pdir)?;
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    // The previous run's waiting approval can no longer be answered.
+    crate::approval::withdraw(&home, &id, &format!("{id} was planned again"))?;
     if let Some(to) = archive_previous(&tdir, &pdir, &now_utc())? {
         eprintln!("kitchn: the previous plan's files are in {}", to.display());
     }
@@ -1191,6 +1199,7 @@ mod tests {
         for (path, text) in [
             (tdir.join("plan/outcome.md"), "Outcome: approved"),
             (tdir.join("issues-created.json"), "{}"),
+            (tdir.join("approval.json"), "{}"),
             (tdir.join("meta.json"), "{}"),
             (pdir.join("issues.json"), "[]"),
             (pdir.join("outcome.md"), "Outcome: approved"),
@@ -1204,12 +1213,17 @@ mod tests {
         for kept in [
             "plan/outcome.md",
             "issues-created.json",
+            "approval.json",
             "worktree-plan/issues.json",
             "worktree-plan/outcome.md",
         ] {
             assert!(to.join(kept).is_file(), "{kept}");
         }
         assert!(!tdir.join("plan").exists() && !tdir.join("issues-created.json").exists());
+        assert!(
+            !tdir.join("approval.json").exists(),
+            "an unused approval never reaches the next run"
+        );
         assert!(pdir.is_dir() && fs::read_dir(&pdir).map_or(9, Iterator::count) == 0);
         assert!(tdir.join("meta.json").is_file(), "the record stays");
     }

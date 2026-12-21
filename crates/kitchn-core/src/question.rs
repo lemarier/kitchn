@@ -161,21 +161,25 @@ pub fn questions(home: &Home, id: &TaskId) -> Vec<Question> {
         .collect()
 }
 
-/// A task's questions, refusing a line that does not read.
-fn questions_strict(home: &Home, id: &TaskId) -> Result<Vec<Question>> {
+/// A task's questions, oldest first, refusing a file that cannot be read
+/// whole: unreadable bytes or a line that is not a question. What decides
+/// an approval, or is rewritten, uses this, so nothing is lost or misread.
+///
+/// # Errors
+/// When the file cannot be read, is not UTF-8, or has a malformed line.
+pub fn questions_checked(home: &Home, id: &TaskId) -> Result<Vec<Question>> {
     let p = path(home, id);
     let text = match fs::read_to_string(&p) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => return Err(Error::Read { path: p, source }),
     };
     text.lines()
-        .zip(1..)
-        .filter(|(l, _)| !l.trim().is_empty())
-        .map(|(l, line)| {
-            serde_json::from_str(l).map_err(|_| Error::Unreadable {
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str(l).map_err(|source| Error::Record {
                 path: p.clone(),
-                line,
+                source,
             })
         })
         .collect()
@@ -221,6 +225,28 @@ pub fn ask(home: &Home, meta: &mut TaskMeta, asking: Asking<'_>, now: &str) -> R
     Ok(q)
 }
 
+/// [`ask`] while the caller holds the house lock, so it can keep other
+/// records in step with the question in the same hold.
+///
+/// # Errors
+/// When the task or its questions cannot be written.
+pub fn ask_held(
+    home: &Home,
+    held: &HouseLock,
+    meta: &mut TaskMeta,
+    asking: Asking<'_>,
+    now: &str,
+) -> Result<Question> {
+    let id = meta.id.clone();
+    let q = edit(home, held, &id, |all| Ok(push(all, &id, asking, now)))?;
+    *meta = home
+        .update_held(held, &id, |m| {
+            m.extra.insert("question_at".into(), now.into());
+        })?
+        .0;
+    Ok(q)
+}
+
 /// Records a new question under `id`, which need not be a task (a
 /// sous-chef's questions to the owner are kept under `<project>-sous`).
 ///
@@ -233,14 +259,16 @@ pub fn record(home: &Home, id: &TaskId, asking: Asking<'_>, now: &str) -> Result
 
 /// The one way the questions file changes: read, change and write it
 /// while the house lock is held, so no writer saves a copy it read before
-/// another writer's change. Nothing is written when `change` fails.
+/// another writer's change. Nothing is written when `change` fails, or when
+/// the file cannot be read whole ([`questions_checked`]).
 fn edit<T>(
     home: &Home,
     _held: &HouseLock,
     id: &TaskId,
     change: impl FnOnce(&mut Vec<Question>) -> Result<T>,
 ) -> Result<T> {
-    let mut all = questions(home, id);
+    // A file it cannot read whole is never rewritten from what it could.
+    let mut all = questions_checked(home, id)?;
     let out = change(&mut all)?;
     write_all(home, id, &all)?;
     Ok(out)
@@ -283,9 +311,13 @@ pub enum Pick {
         /// A question this answer leaves open.
         except: Option<u32>,
     },
-    /// The one open question: refused when none or several are open, or
-    /// when a line of the record does not read.
-    Sole,
+    /// The one open question but `except`: refused when none or several
+    /// are open (a record that does not read whole is refused by every
+    /// pick).
+    Sole {
+        /// A question this answer leaves open and does not count.
+        except: Option<u32>,
+    },
 }
 
 /// Claims the task's questions for an answer (see [`claim`]) and, once
@@ -328,8 +360,7 @@ pub fn answer(
 /// [`Error::AlreadyAnswered`] for a question whose answer was delivered,
 /// [`Error::NoQuestion`] for a number never asked, [`Error::NothingOpen`]
 /// when no question is open for [`Pick::Open`] or [`Pick::Sole`],
-/// [`Error::SeveralOpen`] when several are for [`Pick::Sole`] and
-/// [`Error::Unreadable`] when a line of the record does not read for it;
+/// [`Error::SeveralOpen`] when several are for [`Pick::Sole`];
 /// otherwise when the questions cannot be written.
 pub fn claim(
     home: &Home,
@@ -341,11 +372,6 @@ pub fn claim(
     now: &str,
 ) -> Result<Vec<u32>> {
     edit(home, held, id, |all| {
-        if pick == Pick::Sole {
-            // Read again, strictly: a line the lenient read skipped may be
-            // an open question.
-            questions_strict(home, id)?;
-        }
         let picked: Vec<u32> = match pick {
             Pick::One(n) => {
                 let q = all
@@ -368,8 +394,11 @@ pub fn claim(
                 .filter(|q| q.is_open() && except != Some(q.n))
                 .map(|q| q.n)
                 .collect(),
-            Pick::Sole => {
-                let open: Vec<&Question> = all.iter().filter(|q| q.is_open()).collect();
+            Pick::Sole { except } => {
+                let open: Vec<&Question> = all
+                    .iter()
+                    .filter(|q| q.is_open() && except != Some(q.n))
+                    .collect();
                 if let [_, _, ..] = open.as_slice() {
                     return Err(Error::SeveralOpen {
                         task: id.to_string(),
@@ -498,7 +527,8 @@ mod tests {
         let home = Home::new(tmp.path());
         let id = TaskId::new("r-sous").unwrap_or_else(|e| unreachable!("{e}"));
         let sole = |text: &str| {
-            answer_open(&home, &id, Pick::Sole, text, "owner", "t2").map_err(|e| e.to_string())
+            answer_open(&home, &id, Pick::Sole { except: None }, text, "owner", "t2")
+                .map_err(|e| e.to_string())
         };
         assert_eq!(sole("yes"), Err("r-sous has no open question".to_owned()));
         for text in ["Ship it?", "Rename it?"] {
@@ -532,14 +562,38 @@ mod tests {
         let mut text = fs::read_to_string(&p).unwrap_or_else(|e| unreachable!("{e}"));
         text.push_str("not json\n");
         fs::write(&p, &text).unwrap_or_else(|e| unreachable!("{e}"));
-        let refused = answer_open(&home, &id, Pick::Sole, "yes", "owner", "t2");
-        assert!(
-            matches!(refused, Err(Error::Unreadable { line: 2, .. })),
-            "{refused:?}"
+        let refused = answer_open(
+            &home,
+            &id,
+            Pick::Sole { except: None },
+            "yes",
+            "owner",
+            "t2",
         );
+        assert!(matches!(refused, Err(Error::Record { .. })), "{refused:?}");
         assert_eq!(fs::read_to_string(&p).ok(), Some(text), "left as it was");
-        // A numbered answer still reads leniently, as before.
-        assert!(answer_open(&home, &id, Pick::One(1), "yes", "owner", "t2").is_ok());
+    }
+
+    #[test]
+    fn sole_leaves_out_the_question_it_excepts() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("r-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        for text in ["Ship it?", "Approve the issues?"] {
+            record(&home, &id, Asking::text(text), "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let sole = |except| {
+            answer_open(&home, &id, Pick::Sole { except }, "no", "owner", "t2")
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(sole(Some(2)), Ok(vec![1]));
+        let open: Vec<u32> = questions(&home, &id)
+            .iter()
+            .filter(|q| q.is_open())
+            .map(|q| q.n)
+            .collect();
+        assert_eq!(open, [2], "the excepted one stays open");
+        assert_eq!(sole(Some(2)), Err("r-sous has no open question".to_owned()));
     }
 
     #[test]
@@ -780,19 +834,30 @@ mod tests {
     }
 
     #[test]
-    fn questions_number_up_and_skip_bad_lines() {
+    fn a_damaged_questions_file_is_read_around_but_never_rewritten() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let mut m = task(&home);
         ask(&home, &mut m, Asking::text("one"), "t1").unwrap_or_else(|e| unreachable!("{e}"));
-        let p = path(&home, &m.id);
-        let mut text = fs::read_to_string(&p).unwrap_or_default();
-        text.push_str("not json\n");
-        fs::write(&p, text).unwrap_or_else(|e| unreachable!("{e}"));
         let q =
             ask(&home, &mut m, Asking::text("two"), "t2").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(q.n, 2);
-        assert_eq!(questions(&home, &m.id).len(), 2);
+        assert_eq!(q.n, 2, "numbers go up");
+        let p = path(&home, &m.id);
+        let good = fs::read(&p).unwrap_or_default();
+        for damage in [&b"not json\n"[..], &b"\xff\xfe\n"[..]] {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(damage);
+            fs::write(&p, &bytes).unwrap_or_else(|e| unreachable!("{e}"));
+            // The lenient reader still shows what it can.
+            assert!(questions(&home, &m.id).len() <= 2);
+            // The strict one, and every write, refuse; the file is untouched.
+            assert!(questions_checked(&home, &m.id).is_err());
+            assert!(ask(&home, &mut m, Asking::text("three"), "t3").is_err());
+            let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(claim(&home, &held, &m.id, Pick::One(1), "a", "owner", "t4").is_err());
+            drop(held);
+            assert_eq!(fs::read(&p).unwrap_or_default(), bytes, "byte for byte");
+        }
     }
 
     #[test]

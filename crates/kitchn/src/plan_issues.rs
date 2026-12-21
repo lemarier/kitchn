@@ -1,7 +1,10 @@
 //! `kitchn plan issues`: a plan's issues, from its `issues.json` (written by
 //! the gardener, or extracted from `plan.md` with `--extract`), listed or
-//! created in dependency order with a tracking issue. The owner's
-//! confirmation in the palette or the plan's tab is the approval.
+//! created in dependency order with a tracking issue. The owner approves
+//! the creation in the palette, or answers the gardener's approval request
+//! (`--ask`) on the board's Questions tab: the gardener's `--create` reads
+//! that answer once and goes ahead only on "do all of it" for the very list
+//! asked about.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -27,6 +30,8 @@ pub enum Mode {
         /// Run here, in this terminal, instead of in a pane of the plan's tab.
         here: bool,
     },
+    /// Ask the owner, on the board, to approve creating them.
+    Ask,
     /// Create the issues and a tracking issue.
     Create,
 }
@@ -63,6 +68,9 @@ pub struct Created {
     /// Keys of the plan issues it waits on.
     pub depends_on: Vec<String>,
 }
+
+/// The creation record's file name in the task folder.
+const CREATED: &str = "issues-created.json";
 
 /// `issues-created.json`: what was created, kept as soon as each issue is,
 /// so a run that stops part way is never repeated into duplicates.
@@ -101,6 +109,9 @@ pub fn parse_issues(text: &str) -> Result<Vec<Planned>> {
         if item.title.contains(['\t', '\n', '\r']) {
             bail!("the title of {} has a tab or a line break", item.key);
         }
+        // One label approved is one label applied: never split by the host.
+        crate::issue::check_labels(&item.labels)
+            .with_context(|| format!("the labels of issue {}", item.key))?;
         if let Some(d) = item.depends_on.iter().find(|d| !seen.contains(d.as_str())) {
             bail!(
                 "issue {} depends on {d}, which is not an earlier issue in the list",
@@ -165,24 +176,30 @@ pub fn parse_only(text: &str) -> Result<BTreeSet<String>> {
     Ok(keys)
 }
 
-/// Each dependency as the issue it became (`#12`), else as the plan item
+/// A dependency as the issue it became (`#12`), else as the plan item
 /// that was not created.
+fn named_after(d: &str, created: &[Created]) -> String {
+    created.iter().find(|c| c.key == d).map_or_else(
+        || format!("plan item {d} (not created)"),
+        |c| format!("#{}", c.number),
+    )
+}
+
+/// Each dependency as the issue it became, else as the plan item that was
+/// not created.
 fn after(depends_on: &[String], created: &[Created]) -> Vec<String> {
-    depends_on
-        .iter()
-        .map(|d| {
-            created.iter().find(|c| &c.key == d).map_or_else(
-                || format!("plan item {d} (not created)"),
-                |c| format!("#{}", c.number),
-            )
-        })
-        .collect()
+    depends_on.iter().map(|d| named_after(d, created)).collect()
 }
 
 /// An issue's text: the plan's body, then its "Depends on" line.
 #[must_use]
 pub fn issue_body(item: &Planned, created: &[Created]) -> String {
-    let deps = after(&item.depends_on, created);
+    body_with(item, |d| named_after(d, created))
+}
+
+/// [`issue_body`] with each dependency named by `name`.
+fn body_with(item: &Planned, name: impl Fn(&str) -> String) -> String {
+    let deps: Vec<String> = item.depends_on.iter().map(|d| name(d)).collect();
     let body = item.body.trim_end();
     match (body.is_empty(), deps.is_empty()) {
         (_, true) => body.to_owned(),
@@ -208,21 +225,44 @@ pub fn tracking_title(goal: &str) -> String {
 /// The tracking issue's text: the goal and a checklist of the issues.
 #[must_use]
 pub fn tracking_body(goal: &str, created: &[Created]) -> String {
-    let lines = created
+    let rows: Vec<(String, &str, Vec<String>)> = created
         .iter()
         .map(|c| {
-            let deps = after(&c.depends_on, created);
+            (
+                format!("#{}", c.number),
+                c.title.as_str(),
+                after(&c.depends_on, created),
+            )
+        })
+        .collect();
+    tracking_text(goal, &rows)
+}
+
+/// The tracking issue's text from its rows: each issue's number, title and
+/// what it comes after.
+fn tracking_text(goal: &str, rows: &[(String, &str, Vec<String>)]) -> String {
+    let lines = rows
+        .iter()
+        .map(|(number, title, deps)| {
             let after = if deps.is_empty() {
                 String::new()
             } else {
                 format!(" (after {})", deps.join(", "))
             };
-            format!("- [ ] #{} {}{after}\n", c.number, c.title)
+            format!("- [ ] {number} {title}{after}\n")
         })
         .collect::<Vec<_>>()
         .concat();
     format!("{}\n\n## Issues\n\n{lines}", goal.trim_end())
 }
+
+/// How the approval names an issue before it has a number.
+fn placeholder(key: &str) -> String {
+    format!("#<issue {key}>")
+}
+
+/// What [`placeholder`] means, for the owner.
+const LEGEND: &str = "#<issue K> stands for the number plan issue K gets once created.";
 
 /// `outcome.md` after the issues are created.
 #[must_use]
@@ -270,6 +310,57 @@ impl Plan {
         })
     }
 
+    /// The plan's outcome, once its issues were created or declined.
+    fn outcome(&self) -> Option<PathBuf> {
+        [
+            self.pdir.join("outcome.md"),
+            self.tdir.join("plan/outcome.md"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+    }
+
+    /// Why the plan cannot take an approval now, if it cannot: released,
+    /// already settled with an outcome, or its gardener's pane not running
+    /// (`pane_runs`), so no answer could reach it.
+    fn not_askable(&self, pane_runs: bool) -> Option<String> {
+        let id = &self.meta.id;
+        if !self.meta.is_open() {
+            return Some(format!(
+                "{id} is released: its plan can no longer create issues"
+            ));
+        }
+        if let Some(path) = self.outcome() {
+            return Some(format!(
+                "the plan already has an outcome: {}",
+                path.display()
+            ));
+        }
+        match CodeHost::from_repo(&self.meta.repo, crate::account::gh_program()) {
+            CodeHost::Local { .. } => {
+                return Some(format!(
+                    "{id} plans a repository with no code host: there are no issues to create"
+                ));
+            }
+            CodeHost::GitHub { .. } | CodeHost::GitLab { .. } | CodeHost::Azure(_) => {}
+        }
+        let created = self.tdir.join(CREATED);
+        if created.exists() {
+            return Some(format!(
+                "{id}'s creation was interrupted: {} lists what was created, with no outcome; \
+                 the owner settles it from that record, never with another approval",
+                created.display()
+            ));
+        }
+        if !pane_runs {
+            return Some(format!(
+                "{id}'s gardener is not running, so no answer would reach it: \
+                 start the plan again with kitchn plan, then ask"
+            ));
+        }
+        None
+    }
+
     /// The plan's current `issues.json`, in its worktree (see [`current_list`]).
     fn issues(&self) -> Result<Vec<Planned>> {
         current_list(
@@ -305,6 +396,58 @@ pub fn current_list(current: &Path, collected: &Path, id: &TaskId) -> Result<Vec
     parse_issues(&text).with_context(|| format!("reading {}", current.display()))
 }
 
+/// Whether `meta`'s pane is open in Rex: `false` only when it has none or
+/// Rex confirms it is gone.
+///
+/// # Errors
+/// When Rex cannot tell (no server, a timeout): never read as gone.
+fn pane_runs(rex: &RexCli, meta: &TaskMeta) -> Result<bool> {
+    match &meta.block {
+        Some(block) => rex
+            .pane_confirmed(block)
+            .with_context(|| format!("cannot tell whether {}'s pane runs", meta.id)),
+        None => Ok(false),
+    }
+}
+
+/// A plan the owner can ask about from the palette.
+#[derive(Debug, Serialize)]
+struct Waiting {
+    id: String,
+    goal: String,
+    repo: String,
+}
+
+/// `kitchn plan waiting`: the plans whose gardener runs and that have no
+/// outcome yet, as JSON, for the palette to offer.
+pub fn run_waiting() -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    // Any task that cannot be read may be a waiting plan: an error, never
+    // an empty list.
+    let (tasks, unreadable) = home.open_tasks()?;
+    if let Some(e) = unreadable.first() {
+        bail!(
+            "{} task record(s) cannot be read, so the waiting plans are unknown: {e}",
+            unreadable.len()
+        );
+    }
+    let mut waiting = Vec::new();
+    for meta in tasks.iter().filter(|m| m.role == Role::Gardener) {
+        let plan = Plan::load(&home, meta.id.as_str())
+            .with_context(|| format!("reading the plan {}", meta.id))?;
+        if plan.not_askable(pane_runs(&rex, &plan.meta)?).is_none() {
+            waiting.push(Waiting {
+                id: plan.meta.id.to_string(),
+                goal: plan.meta.extra_str("goal").unwrap_or_default(),
+                repo: plan.meta.repo.clone(),
+            });
+        }
+    }
+    println!("{}", serde_json::to_string(&waiting)?);
+    Ok(())
+}
+
 /// `kitchn plan issues`.
 pub fn run(id: &str, mode: Mode, only: Option<&str>) -> Result<()> {
     let home = Home::from_env()?;
@@ -318,11 +461,199 @@ pub fn run(id: &str, mode: Mode, only: Option<&str>) -> Result<()> {
         }
         Mode::Extract { here: false } => extract_in_pane(&home, &plan),
         Mode::Extract { here: true } => extract_here(&home, &plan),
-        Mode::Create => {
+        Mode::Ask => {
             let only = only.map(parse_only).transpose()?;
-            create(&home, &plan, only.as_ref())
+            ask(&home, plan, only.as_ref())
         }
+        Mode::Create => create(&home, &plan),
     }
+}
+
+/// The changes creating `picked` makes, each with the full text it posts
+/// (issue numbers as [`placeholder`]s), for the owner; and the same as the
+/// approval compares them.
+fn changes(plan: &Plan, picked: &[&Planned], github: bool) -> (Vec<String>, serde_json::Value) {
+    let goal = plan.meta.extra_str("goal").unwrap_or_default();
+    let keys: BTreeSet<&str> = picked.iter().map(|i| i.key.as_str()).collect();
+    let name = |d: &str| {
+        if keys.contains(d) {
+            placeholder(d)
+        } else {
+            format!("plan item {d} (not created)")
+        }
+    };
+    let issues: Vec<serde_json::Value> = picked
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "key": i.key,
+                "title": i.title,
+                "labels": i.labels,
+                "body": body_with(i, name),
+            })
+        })
+        .collect();
+    let mut lines: Vec<String> = picked
+        .iter()
+        .map(|i| {
+            let labels = if i.labels.is_empty() {
+                String::new()
+            } else {
+                format!(" with labels {}", i.labels.join(", "))
+            };
+            let body = body_with(i, name);
+            let body = if body.trim().is_empty() {
+                ", with no body".to_owned()
+            } else {
+                format!(", with this body:\n\n{body}")
+            };
+            format!(
+                "create issue {} \"{}\"{labels}{body}",
+                placeholder(&i.key),
+                i.title
+            )
+        })
+        .collect();
+    let rows: Vec<(String, &str, Vec<String>)> = picked
+        .iter()
+        .map(|i| {
+            (
+                placeholder(&i.key),
+                i.title.as_str(),
+                i.depends_on.iter().map(|d| name(d)).collect(),
+            )
+        })
+        .collect();
+    let tracking = tracking_title(&goal);
+    let tracking_text = tracking_text(&goal, &rows);
+    lines.push(format!(
+        "create the tracking issue \"{tracking}\", with this body:\n\n{tracking_text}"
+    ));
+    let github_links: Vec<String> = if github {
+        picked
+            .iter()
+            .flat_map(|i| {
+                let child = placeholder(&i.key);
+                std::iter::once(format!("make {child} a sub-issue of the tracking issue")).chain(
+                    i.depends_on
+                        .iter()
+                        .filter(|d| keys.contains(d.as_str()))
+                        .map(move |d| format!("mark {child} as blocked by {}", placeholder(d))),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    lines.extend(github_links.iter().cloned());
+    let payload = serde_json::json!({
+        "repo": plan.meta.repo,
+        "issues": issues,
+        "tracking": {"title": tracking, "body": tracking_text},
+        "links": github_links,
+    });
+    (lines, payload)
+}
+
+/// Where a plan's issues go: its project, and the repository its record
+/// names (the code host `--create` writes to).
+fn destination(home: &Home, plan: &Plan) -> crate::approval::Destination {
+    crate::approval::Destination {
+        project: crate::workspace::project_of(home, &plan.meta.root),
+        repo: plan.meta.repo.clone(),
+    }
+}
+
+/// Whether the caller is `plan`'s own gardener: its tab names the plan's
+/// task (the run is checked against the request).
+fn is_gardener(home: &Home, plan: &Plan) -> Result<bool> {
+    let caller = crate::memory::Caller::of(home, std::env::var("KR_TASK").ok().as_deref())?;
+    Ok(match caller {
+        crate::memory::Caller::Worker(meta) => meta.id == plan.meta.id,
+        crate::memory::Caller::Owner | crate::memory::Caller::SousChef { .. } => false,
+    })
+}
+
+/// `--ask`: the plan's gardener, or the owner from the palette, asks for
+/// the owner's approval of the selected issues on the board. The answer is
+/// typed into the gardener's tab, which creates them on "do all of it".
+fn ask(home: &Home, mut plan: Plan, only: Option<&BTreeSet<String>>) -> Result<()> {
+    let caller = crate::memory::Caller::of(home, std::env::var("KR_TASK").ok().as_deref())?;
+    let allowed = match &caller {
+        crate::memory::Caller::Owner => true,
+        crate::memory::Caller::Worker(meta) => meta.id == plan.meta.id,
+        crate::memory::Caller::SousChef { .. } => false,
+    };
+    if !allowed {
+        bail!(
+            "only {}'s gardener or the owner asks for approval of its issues",
+            plan.meta.id
+        );
+    }
+    // The gardener asking from its pane runs; the owner's pick needs it to.
+    let pane_runs = match caller {
+        crate::memory::Caller::Owner => pane_runs(&RexCli::from_env(), &plan.meta)?,
+        crate::memory::Caller::Worker(_) | crate::memory::Caller::SousChef { .. } => true,
+    };
+    if let Some(why) = plan.not_askable(pane_runs) {
+        bail!("{why}; nothing asked");
+    }
+    let host = CodeHost::from_repo(&plan.meta.repo, crate::account::gh_program());
+    let github = match host {
+        CodeHost::GitHub { .. } => true,
+        CodeHost::GitLab { .. } | CodeHost::Azure(_) => false,
+        CodeHost::Local { .. } => bail!(
+            "{} has no code host: there is nowhere to create issues",
+            plan.meta.repo
+        ),
+    };
+    let items = plan.issues()?;
+    let picked = select(&items, only)?;
+    let (lines, payload) = changes(&plan, &picked, github);
+    let what = format!(
+        "creating {} issue(s) from plan {} in {}",
+        picked.len(),
+        plan.meta.id,
+        plan.meta.repo
+    );
+    let destination = destination(home, &plan);
+    let q = crate::approval::request(
+        home,
+        &mut plan.meta,
+        (&what, Some(LEGEND)),
+        &destination,
+        &lines,
+        payload,
+    )?;
+    print!(
+        "{}",
+        crate::ask::asked_line(&format!(
+            "{} as Q{}, on the board's Questions tab",
+            crate::ask::owner(home),
+            q.n
+        ))
+    );
+    Ok(())
+}
+
+/// The plan keys the latest approval request names.
+fn requested_keys(home: &Home, plan: &Plan) -> Result<BTreeSet<String>> {
+    let asked = crate::approval::requested(home, &plan.meta.id)?;
+    let keys: BTreeSet<String> = asked["issues"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i["key"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        bail!(
+            "the approval request of {} names no issue: ask again",
+            plan.meta.id
+        );
+    }
+    Ok(keys)
 }
 
 /// Opens the extraction beside the plan, where the owner can watch it.
@@ -499,33 +830,39 @@ fn save_record(path: &Path, record: &Record) -> Result<()> {
     fs::write(path, format!("{json}\n")).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Creates the selected issues, then the tracking issue, then (on GitHub)
-/// the sub-issue and blocked-by links.
-fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<()> {
-    if !plan.meta.is_open() {
+/// Creates the issues the owner approved, then the tracking issue, then
+/// (on GitHub) the sub-issue and blocked-by links: only from the plan's own
+/// gardener, and only once the owner answered "do all of it" to them, in
+/// this run of the plan.
+fn create(home: &Home, plan: &Plan) -> Result<()> {
+    if !is_gardener(home, plan)? {
         bail!(
-            "{} is released: its plan can no longer create issues",
+            "only {}'s gardener creates its issues, from its tab, once the owner answered \"do all of it\" on the board",
             plan.meta.id
         );
     }
-    let outcome_path = plan.pdir.join("outcome.md");
-    for path in [&outcome_path, &plan.tdir.join("plan/outcome.md")] {
-        if path.exists() {
-            bail!("the plan already has an outcome: {}", path.display());
-        }
+    // Asked from its own running pane.
+    if let Some(why) = plan.not_askable(true) {
+        bail!("{why}");
     }
     let items = plan.issues()?;
-    let picked = select(&items, only)?;
+    let only = requested_keys(home, plan)?;
+    let picked = select(&items, Some(&only))?;
     crate::account::use_root(home, &plan.meta.root)?;
     let host = CodeHost::from_repo(&plan.meta.repo, crate::account::gh_program());
-    if let CodeHost::Local { .. } = host {
-        bail!(
+    let github = match host {
+        CodeHost::GitHub { .. } => true,
+        CodeHost::GitLab { .. } | CodeHost::Azure(_) => false,
+        CodeHost::Local { .. } => bail!(
             "{} has no code host: there is nowhere to create issues",
             plan.meta.repo
-        );
-    }
+        ),
+    };
+    // Read once, before anything outward: no write without it.
+    let (_, payload) = changes(plan, &picked, github);
+    crate::approval::consume(home, &plan.meta, &destination(home, plan), &payload)?;
 
-    let record_path = plan.tdir.join("issues-created.json");
+    let record_path = plan.tdir.join(CREATED);
     reserve(&record_path, &plan.meta.id)?;
     let mut record = Record::default();
     for item in picked {
@@ -702,6 +1039,140 @@ mod tests {
             number,
             url: format!("https://github.com/acme/app/issues/{number}"),
             depends_on: deps.iter().map(|d| (*d).to_owned()).collect(),
+        }
+    }
+
+    fn a_plan_task() -> Plan {
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "app-plan-export", "role": "gardener", "repo": "acme/app", "root": "/r/app",
+            "agent": "claude", "goal": "Export reports as CSV\nfrom the admin page, see https://example.com/spec"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        Plan {
+            meta,
+            tdir: "/h/tasks/app-plan-export".into(),
+            pdir: "/w/.kr-plan".into(),
+        }
+    }
+
+    #[test]
+    fn only_a_running_unsettled_plan_takes_an_approval() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut plan = a_plan_task();
+        plan.pdir = tmp.path().join("w/.kr-plan");
+        plan.tdir = tmp.path().join("h/task");
+        // Running, nothing settled: offered.
+        assert_eq!(plan.not_askable(true), None);
+        // Its pane closed: no answer would reach it.
+        assert!(
+            plan.not_askable(false)
+                .is_some_and(|w| w.contains("gardener is not running"))
+        );
+        // An outcome, in the worktree or collected: settled.
+        for dir in [&plan.pdir, &plan.tdir.join("plan")] {
+            fs::create_dir_all(dir).unwrap_or_else(|e| unreachable!("{e}"));
+            fs::write(dir.join("outcome.md"), "Outcome: declined\n")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(
+                plan.not_askable(true)
+                    .is_some_and(|w| w.contains("already has an outcome"))
+            );
+            fs::remove_file(dir.join("outcome.md")).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        // An interrupted creation: settled by the owner, never re-asked.
+        fs::create_dir_all(&plan.tdir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(plan.tdir.join(CREATED), "{}").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            plan.not_askable(true)
+                .is_some_and(|w| w.contains("creation was interrupted"))
+        );
+        fs::remove_file(plan.tdir.join(CREATED)).unwrap_or_else(|e| unreachable!("{e}"));
+        // Local only: nothing to create, so never offered.
+        let repo = std::mem::replace(&mut plan.meta.repo, "local/app".into());
+        assert!(
+            plan.not_askable(true)
+                .is_some_and(|w| w.contains("no code host"))
+        );
+        plan.meta.repo = repo;
+        // Released.
+        plan.meta.released_at = Some("2026-12-21T10:00:00Z".into());
+        assert!(
+            plan.not_askable(true)
+                .is_some_and(|w| w.contains("is released"))
+        );
+    }
+
+    #[test]
+    fn the_approval_shows_every_text_the_creation_posts() {
+        let items = plan();
+        let picked: Vec<&Planned> = items.iter().collect();
+        let (lines, payload) = changes(&a_plan_task(), &picked, true);
+        assert_eq!(
+            lines,
+            [
+                "create issue #<issue 1> \"Add the export model\" with labels export, with this body:\n\nScope: model.",
+                "create issue #<issue 2> \"Export page\", with this body:\n\nScope: page.\n\nDepends on: #<issue 1>\n",
+                "create issue #<issue 3> \"Docs\", with this body:\n\nDepends on: #<issue 1>, #<issue 2>\n",
+                "create the tracking issue \"Plan: Export reports as CSV\", with this body:\n\nExport reports as CSV\nfrom the admin page, see https://example.com/spec\n\n## Issues\n\n- [ ] #<issue 1> Add the export model\n- [ ] #<issue 2> Export page (after #<issue 1>)\n- [ ] #<issue 3> Docs (after #<issue 1>, #<issue 2>)\n",
+                "make #<issue 1> a sub-issue of the tracking issue",
+                "make #<issue 2> a sub-issue of the tracking issue",
+                "mark #<issue 2> as blocked by #<issue 1>",
+                "make #<issue 3> a sub-issue of the tracking issue",
+                "mark #<issue 3> as blocked by #<issue 1>",
+                "mark #<issue 3> as blocked by #<issue 2>",
+            ]
+        );
+        assert_eq!(payload["repo"], "acme/app");
+        assert_eq!(payload["issues"].as_array().map(Vec::len), Some(3));
+        // The posted bodies are the shown ones, numbers aside.
+        let created = [made("1", 11, &[]), made("2", 12, &["1"])];
+        assert_eq!(
+            issue_body(&items[1], &created),
+            "Scope: page.\n\nDepends on: #11\n"
+        );
+        // Off GitHub there are no links to make.
+        let (off, other) = changes(&a_plan_task(), &picked, false);
+        assert_eq!(off.len(), 4);
+        assert_ne!(payload, other);
+    }
+
+    #[test]
+    fn an_unselected_dependency_is_shown_as_not_created() {
+        let items = plan();
+        let only: BTreeSet<String> = ["2".to_owned()].into();
+        let picked = select(&items, Some(&only)).unwrap_or_else(|e| unreachable!("{e}"));
+        let (lines, payload) = changes(&a_plan_task(), &picked, true);
+        assert!(
+            lines[0].ends_with("Depends on: plan item 1 (not created)\n"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            payload["links"],
+            serde_json::json!(["make #<issue 2> a sub-issue of the tracking issue"])
+        );
+    }
+
+    #[test]
+    fn a_smaller_selection_is_another_approval() {
+        let items = plan();
+        let all: Vec<&Planned> = items.iter().collect();
+        let only: BTreeSet<String> = ["1".to_owned()].into();
+        let one = select(&items, Some(&only)).unwrap_or_else(|e| unreachable!("{e}"));
+        let (_, every) = changes(&a_plan_task(), &all, true);
+        let (_, first) = changes(&a_plan_task(), &one, true);
+        assert_ne!(every, first);
+    }
+
+    #[test]
+    fn a_label_a_host_would_split_is_refused_at_parse() {
+        let list = |labels: &str| format!(r#"[{{"key":"1","title":"Export","labels":{labels}}}]"#);
+        assert!(parse_issues(&list(r#"["bug","help wanted"]"#)).is_ok());
+        for bad in [r#"["bug,help wanted"]"#, r#"["a;b"]"#, r#"[" "]"#] {
+            let e = parse_issues(&list(bad))
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+            assert!(e.contains("the labels of issue 1"), "{bad}: {e}");
         }
     }
 

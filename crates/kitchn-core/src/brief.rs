@@ -312,6 +312,12 @@ pub struct IssueDraftBrief {
     pub kitchn: String,
     /// Where the repository is hosted: github, gitlab or azure.
     pub host: String,
+    /// The drafter's task id.
+    pub task_id: String,
+    /// Where the drafter writes the body, quoted for a shell command.
+    pub body_file: String,
+    /// The drafter's outcome file, quoted for a shell command.
+    pub outcome: String,
 }
 
 /// What a researcher's (commis) brief says.
@@ -835,6 +841,9 @@ mod tests {
                         title: "Export {{ csv }}".into(),
                         kitchn: "/bin/kitchn".into(),
                         host: host.into(),
+                        task_id: "app-issue-export".into(),
+                        body_file: "/h/tasks/app-issue-export/body.md".into(),
+                        outcome: "/h/tasks/app-issue-export/draft.md".into(),
                     },
                     &Notes::default(),
                 )
@@ -843,19 +852,30 @@ mod tests {
     }
 
     #[test]
-    fn issue_draft_brief_creates_and_cooks_through_kitchn() {
+    fn issue_draft_brief_asks_on_the_board_then_creates_through_kitchn() {
         let text = draft("github");
         for want in [
             "# Draft an issue for acme/app",
             "Working title: Export {{ csv }}",
+            "Your task id: app-issue-export",
             "Hosted on GitHub",
-            "/bin/kitchn issue new -C /r/app --repo acme/app --title \"...\" --body-file -",
-            "/bin/kitchn cook -C /r/app <number>",
-            "Silence or an\n   unclear answer is not approval.",
+            "Write it to /h/tasks/app-issue-export/body.md",
+            "/bin/kitchn issue new -C /r/app --repo acme/app --title \"...\" --body-file /h/tasks/app-issue-export/body.md --ask",
+            "on the board, never in this terminal",
+            "\"do all of it\" and \"none of it\"",
+            "Any other answer to step 3 is not approval.",
+            "to /h/tasks/app-issue-export/draft.md",
+            "/bin/kitchn ask --action decision --about app-issue-export \"Start a cook on #<number>?\"",
+            "Only on a yes, run `/bin/kitchn cook -C /r/app <number>`.",
+            "covers the issue alone, never the cook.",
             "No AI attribution",
         ] {
             assert!(text.contains(want), "missing {want:?}");
         }
+        assert!(
+            !text.contains("--body-file -"),
+            "one body for the ask and the creation"
+        );
     }
 
     #[test]
@@ -979,6 +999,9 @@ mod tests {
             title: "T".into(),
             kitchn: "/bin/kitchn".into(),
             host: "github".into(),
+            task_id: "app-issue-t".into(),
+            body_file: "/h/body.md".into(),
+            outcome: "/h/draft.md".into(),
         };
         let sous = SousBrief {
             owner: "Dana".into(),

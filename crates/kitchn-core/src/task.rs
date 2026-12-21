@@ -132,6 +132,8 @@ pub enum Role {
     Gardener,
     /// Checks another worker's result.
     Inspector,
+    /// Drafts one issue with the owner (`kitchn issue draft`).
+    Drafter,
 }
 
 impl Role {
@@ -141,7 +143,7 @@ impl Role {
     pub const fn is_headless(self) -> bool {
         match self {
             Self::Expediter | Self::Commis | Self::Inspector => true,
-            Self::Cook | Self::Gardener => false,
+            Self::Cook | Self::Gardener | Self::Drafter => false,
         }
     }
 
@@ -154,6 +156,7 @@ impl Role {
             Self::Expediter => "review.md",
             Self::Commis => "research.md",
             Self::Inspector => "inspection.md",
+            Self::Drafter => "draft.md",
         }
     }
 
@@ -166,6 +169,7 @@ impl Role {
             Self::Commis => "commis",
             Self::Gardener => "gardener",
             Self::Inspector => "inspector",
+            Self::Drafter => "drafter",
         }
     }
 }
@@ -185,6 +189,7 @@ impl FromStr for Role {
             "commis" => Ok(Self::Commis),
             "gardener" => Ok(Self::Gardener),
             "inspector" => Ok(Self::Inspector),
+            "drafter" => Ok(Self::Drafter),
             other => Err(Error::UnknownRole(other.to_owned())),
         }
     }

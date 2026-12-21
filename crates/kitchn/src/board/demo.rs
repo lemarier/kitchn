@@ -111,7 +111,9 @@ impl Spec {
             issue: (self.role == Role::Cook).then_some(self.number).flatten(),
             pr: self.pr.or(match self.role {
                 Role::Expediter => self.number,
-                Role::Cook | Role::Inspector | Role::Gardener | Role::Commis => None,
+                Role::Cook | Role::Inspector | Role::Gardener | Role::Commis | Role::Drafter => {
+                    None
+                }
             }),
             branch: self.branch.map(str::to_owned),
             subject: None,

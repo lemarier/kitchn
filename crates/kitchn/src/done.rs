@@ -20,18 +20,7 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
     }
     let home = Home::from_env()?;
     let id = TaskId::new(task)?;
-    let (meta, earlier) = home.update(&id, |meta| {
-        if let Some(done) = &meta.done {
-            return Some(done.why.clone());
-        }
-        meta.done = Some(kitchn_core::MarkedDone {
-            // To the millisecond: tidy tells a ping just after the mark
-            // from one just before it.
-            at: kitchn_core::now_utc_millis(),
-            why: why.clone(),
-        });
-        None
-    })?;
+    let (meta, earlier) = mark(&home, &id, &why)?;
     let look = crate::human::Look::stdout();
     if let Some(earlier) = earlier {
         print!("{}", already(&look, &meta, &earlier));
@@ -40,6 +29,26 @@ pub fn run_done(task: &str, why: &str) -> Result<()> {
     crate::activity::note(&home, &meta, ActivityKind::Event, &format!("{NOTE}{why}"));
     print!("{}", marked(&look, &meta, &why));
     Ok(())
+}
+
+/// Marks `id` done for `why`, unless it was already: then the earlier
+/// reason, and the record unchanged.
+///
+/// # Errors
+/// When the record cannot be read or written.
+pub fn mark(home: &Home, id: &TaskId, why: &str) -> Result<(TaskMeta, Option<String>)> {
+    Ok(home.update(id, |meta| {
+        if let Some(done) = &meta.done {
+            return Some(done.why.clone());
+        }
+        meta.done = Some(kitchn_core::MarkedDone {
+            // To the millisecond: tidy tells a ping just after the mark
+            // from one just before it.
+            at: kitchn_core::now_utc_millis(),
+            why: why.to_owned(),
+        });
+        None
+    })?)
 }
 
 /// What `kitchn done` prints once it marked the task.

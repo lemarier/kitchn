@@ -2,6 +2,7 @@
 
 mod account;
 mod activity;
+mod approval;
 mod ask;
 mod azure;
 mod board;
@@ -598,7 +599,8 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum IssueAction {
     /// Create one issue (Azure DevOps: a work item) and print
-    /// "<number>\t<url>". Run it only once the owner approved it.
+    /// "<number>\t<url>". From an issue drafter's tab, only once the owner
+    /// answered "do all of it" to its --ask for this very issue.
     New {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -617,9 +619,13 @@ enum IssueAction {
         /// origin no longer resolves to it.
         #[arg(long)]
         repo: Option<String>,
+        /// Ask the owner, on the board's Questions tab, to approve it instead
+        /// of creating it (an issue drafter, from its tab).
+        #[arg(long)]
+        ask: bool,
     },
-    /// Open a Claude tab that drafts the issue with you and creates it once
-    /// you approve it.
+    /// Open a Claude tab that drafts the issue with you, asks for your
+    /// approval on the board, and creates it once you approve it.
     Draft {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -644,16 +650,27 @@ enum PlanAction {
         /// pane of the plan's tab.
         #[arg(long, group = "mode")]
         extract: bool,
-        /// Create the issues in dependency order, then a tracking issue.
+        /// Ask the owner, on the board's Questions tab, to approve creating
+        /// them: the plan's gardener from its tab, or the owner for a plan
+        /// whose gardener runs.
+        #[arg(long, group = "mode")]
+        ask: bool,
+        /// Create the issues in dependency order, then a tracking issue:
+        /// the plan's gardener only, once the owner answered "do all of it"
+        /// to its --ask. Creates exactly the issues that question listed.
         #[arg(long, group = "mode")]
         create: bool,
-        /// With --create: only these keys, comma separated.
-        #[arg(long, requires = "create")]
+        /// With --ask: only these keys, comma separated (--create makes what
+        /// the approved question listed).
+        #[arg(long, conflicts_with_all = ["list", "extract", "create"])]
         only: Option<String>,
         /// With --extract: run in this terminal (the pane runs this).
         #[arg(long, requires = "extract", hide = true)]
         here: bool,
     },
+    /// The plans waiting for their issues, as JSON: gardener running, no
+    /// outcome yet.
+    Waiting,
 }
 
 #[derive(Debug, Subcommand)]
@@ -946,12 +963,14 @@ fn run_issue(action: IssueAction) -> Result<()> {
             body_file,
             labels,
             repo,
+            ask,
         } => issue::run_new(&issue::NewArgs {
             dir: &dir,
             title: &title,
             body: issue::BodySource::from_cli(body_file),
             labels: &labels,
             repo: repo.as_deref(),
+            ask,
         }),
         IssueAction::Draft { dir, title } => issue::run_draft(&dir, &title),
     }
@@ -1019,17 +1038,25 @@ fn run_plan(cmd: Command) -> Result<()> {
         id,
         list: _,
         extract,
+        ask,
         create,
         only,
         here,
     }) = action
     {
-        let mode = match (extract, create) {
-            (true, _) => plan_issues::Mode::Extract { here },
-            (false, true) => plan_issues::Mode::Create,
-            (false, false) => plan_issues::Mode::List,
+        let mode = match (extract, ask, create) {
+            (true, _, _) => plan_issues::Mode::Extract { here },
+            (false, true, _) => plan_issues::Mode::Ask,
+            (false, false, true) => plan_issues::Mode::Create,
+            (false, false, false) => plan_issues::Mode::List,
         };
+        if only.is_some() && !ask {
+            anyhow::bail!("--only goes with --ask");
+        }
         return plan_issues::run(&id, mode, only.as_deref());
+    }
+    if let Some(PlanAction::Waiting) = action {
+        return plan_issues::run_waiting();
     }
     plan::run(plan::PlanArgs {
         dir: &dir,
@@ -1099,6 +1126,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_picks_the_keys_of_an_ask_and_never_of_a_create() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["kitchn", "plan", "issues", "p"].iter().chain(args)).is_ok()
+        };
+        assert!(parse(&["--ask", "--only", "1,2"]));
+        assert!(parse(&["--create"]));
+        assert!(!parse(&["--create", "--only", "1"]));
+        assert!(Cli::try_parse_from(["kitchn", "plan", "waiting"]).is_ok());
+    }
 
     #[test]
     fn status_records_only_with_json() {

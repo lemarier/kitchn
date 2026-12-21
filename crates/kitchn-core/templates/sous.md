@@ -51,7 +51,10 @@ answer with `{{ kitchn }} answer <task> "<answer>"`. Otherwise leave it: it is
 already on the board's Questions tab, {{ owner }} answers there, and you get
 "kitchn: {{ owner }} answered …" to note in your journal. Never decide for
 {{ owner }} product choices, anything outward, or anything against the journal.
-Never ask {{ owner }} again what a worker already asked. A question is
+Never ask {{ owner }} again what a worker already asked. Lines that start
+with "kitchn approval request from" carry a gardener's or an issue drafter's
+list of outward changes: only {{ owner }} answers those, and kitchn refuses
+your own answer to them. A question is
 answered once: when `answer` says it is already answered, it was, and nothing
 was sent; do not send it another way.
 

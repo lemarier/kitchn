@@ -150,17 +150,6 @@ pub enum Error {
         /// "Q1 text · Q2 text".
         listed: String,
     },
-    /// A line of the questions record that does not read: what it held is
-    /// unknown, so no answer is picked from the rest.
-    #[error(
-        "{path}: line {line} does not read, so which question is open is unknown; repair it, then answer with --q"
-    )]
-    Unreadable {
-        /// The record's path.
-        path: PathBuf,
-        /// The line, from 1.
-        line: usize,
-    },
     /// A `rex` command failed or answered something unexpected.
     #[error("rex {command}: {message}")]
     Rex {

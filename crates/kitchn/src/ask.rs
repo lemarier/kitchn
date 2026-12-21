@@ -8,7 +8,7 @@ use kitchn_core::{Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
 use crate::util::now_utc;
 
 /// The owner's name, from the settings.
-fn owner(home: &Home) -> String {
+pub fn owner(home: &Home) -> String {
     kitchn_core::Config::load(home).map_or_else(|_| "the owner".into(), |c| c.owner)
 }
 
@@ -121,19 +121,10 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
         return Ok(());
     }
     let mut meta = home.load(&TaskId::new(&raw)?)?;
-    let q = ask(&home, &mut meta, asking, &now_utc())?;
-    crate::activity::note(
-        &home,
-        &meta,
-        kitchn_core::ActivityKind::Question,
-        &format!("asked Q{}: {}", q.n, q.text),
-    );
-    tell_sous(
-        &meta,
-        &format!(
-            "kitchn question from {} ({}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {} \"<answer>\"",
-            label(&meta),
-            meta.id,
+    let (who, id) = (label(&meta), meta.id.clone());
+    let q = ask_worker(&home, &mut meta, asking, |q| {
+        format!(
+            "kitchn question from {who} ({id}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {id} \"<answer>\"",
             q.n,
             q.text,
             if options.is_empty() {
@@ -142,12 +133,48 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
                 format!(" | options: {}", options_line(&options, recommend))
             },
             owner(&home),
-            meta.id
-        ),
-    )?;
+        )
+    })?;
     let to = format!("the sous-chef as Q{}", q.n);
     print!("{}", asked(&crate::human::Look::stdout(), &to));
     Ok(())
+}
+
+/// Records a worker's question, notes it in its feed and tells its
+/// sous-chef `line(question)`. Returns the question.
+///
+/// # Errors
+/// When the question cannot be recorded or the sous-chef cannot be told.
+pub fn ask_worker(
+    home: &Home,
+    meta: &mut TaskMeta,
+    asking: kitchn_core::Asking<'_>,
+    line: impl FnOnce(&kitchn_core::Question) -> String,
+) -> Result<kitchn_core::Question> {
+    let q = ask(home, meta, asking, &now_utc())?;
+    announce(home, meta, &q, &line(&q))?;
+    Ok(q)
+}
+
+/// Makes a recorded question known: a line in the worker's feed, and
+/// `line` to its sous-chef.
+///
+/// # Errors
+/// When the sous-chef cannot be told.
+pub fn announce(home: &Home, meta: &TaskMeta, q: &kitchn_core::Question, line: &str) -> Result<()> {
+    crate::activity::note(
+        home,
+        meta,
+        kitchn_core::ActivityKind::Question,
+        &format!("asked Q{}: {}", q.n, q.text),
+    );
+    tell_sous(meta, line)
+}
+
+/// What `kitchn ask` and an approval request print.
+#[must_use]
+pub fn asked_line(to: &str) -> String {
+    asked(&crate::human::Look::stdout(), to)
 }
 
 /// What `kitchn ask` prints: who was asked, then on a line of its own what
@@ -310,6 +337,55 @@ fn owner_answers(home: &Home, sous: &str, caller: Option<&str>, by: AnswerBy) ->
     Ok(())
 }
 
+/// What an answer to `meta`'s questions claims, decided under the held
+/// house lock (`_held`), where approval requests are registered too. An
+/// open approval request (see [`crate::approval`]) is claimed only by an
+/// answer that names its number, and only from the owner or the worker's
+/// own sous-chef relaying the owner's words; an unnumbered answer never
+/// touches it.
+fn pick_under_lock(
+    home: &Home,
+    _held: &kitchn_core::HouseLock,
+    meta: &TaskMeta,
+    only: Option<u32>,
+    caller: Option<&str>,
+    by: AnswerBy,
+) -> Result<Pick> {
+    // Unreadable, it may be an approval: nothing is taken.
+    let gate = crate::approval::open_question(home, &meta.id).with_context(|| {
+        format!(
+            "cannot tell whether {}'s questions include an approval; nothing answered",
+            meta.id
+        )
+    })?;
+    match (only, gate) {
+        (Some(n), Some(g)) if n == g => {
+            let project = crate::workspace::project_of(home, &meta.root);
+            owner_answers(home, &project, caller, by).with_context(|| {
+                format!(
+                    "only the owner answers Q{n}, the approval of {}'s outward steps",
+                    meta.id
+                )
+            })?;
+            Ok(Pick::One(n))
+        }
+        (Some(n), _) => Ok(Pick::One(n)),
+        (None, Some(g)) => {
+            let others = kitchn_core::questions(home, &meta.id)
+                .iter()
+                .any(|q| q.is_open() && q.n != g);
+            if !others {
+                bail!(
+                    "Q{g} is the approval of {}'s outward steps: only the owner answers it, naming it (--q {g})",
+                    meta.id
+                );
+            }
+            Ok(Pick::Open { except: Some(g) })
+        }
+        (None, None) => Ok(Pick::Open { except: None }),
+    }
+}
+
 /// `kitchn answer`: records the answer, then types it into the asker's tab.
 /// `--by owner` (the board) also tells the sous-chef, so its journal keeps up.
 pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
@@ -409,7 +485,7 @@ fn answer_in(
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
     }
     let held = home.lock()?;
-    let pick = for_relay(by, only.map_or(Pick::Open { except: None }, Pick::One));
+    let pick = for_relay(by, pick_under_lock(home, &held, &meta, only, caller, by)?);
     let answered = answer(
         home,
         &held,
@@ -462,15 +538,17 @@ fn relay_from(home: &Home, task: &TaskId, caller: Option<&str>) -> Result<()> {
 }
 
 /// What an answer without `--q` takes: for a relay the one open question
-/// (chosen under the lock that records it, never every open one), else
+/// but the one `pick` leaves out (an approval, the keeps-closing notice),
+/// chosen under the lock that records it and never every open one; else
 /// `pick` as it is.
 fn for_relay(by: AnswerBy, pick: Pick) -> Pick {
     match (by, pick) {
-        (AnswerBy::OwnerInChat, Pick::Open { .. }) => Pick::Sole,
-        (AnswerBy::OwnerInChat, Pick::One(_) | Pick::Sole)
-        | (AnswerBy::SousChef | AnswerBy::Owner, Pick::One(_) | Pick::Open { .. } | Pick::Sole) => {
-            pick
-        }
+        (AnswerBy::OwnerInChat, Pick::Open { except }) => Pick::Sole { except },
+        (AnswerBy::OwnerInChat, Pick::One(_) | Pick::Sole { .. })
+        | (
+            AnswerBy::SousChef | AnswerBy::Owner,
+            Pick::One(_) | Pick::Open { .. } | Pick::Sole { .. },
+        ) => pick,
     }
 }
 
@@ -690,6 +768,182 @@ mod tests {
         assert!(typed(tmp.path()).is_empty());
     }
 
+    /// A house with the `eu` sous-chef and a gardener of `eu` whose
+    /// approval request is Q2 (Q1 an ordinary question), and a fake `rex`.
+    fn gardener_asking(dir: &std::path::Path) -> (Home, RexCli, TaskMeta) {
+        let home = Home::new(dir.join("home"));
+        crate::sous::Sous::new(&home, "eu")
+            .save(&crate::sous::SousMeta {
+                name: "eu".into(),
+                root: "/r/eu".into(),
+                ..crate::sous::SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "eu-plan-x", "role": "gardener", "repo": "acme/eu", "root": "/r/eu",
+            "agent": "claude", "block": "block:2"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::ask(
+            &home,
+            &mut meta,
+            kitchn_core::Asking::text("Which base?"),
+            "t1",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let n = crate::approval::testing::asked(
+            &home,
+            &mut meta,
+            &["create issue \"Export\"".into()],
+            serde_json::json!({"issues": ["Export"]}),
+        );
+        assert_eq!(n, 2);
+        (home, crate::test_rex::script(dir, "  *) exit 0 ;;"), meta)
+    }
+
+    #[test]
+    fn only_the_owner_answers_a_workers_approval_request() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, meta) = gardener_asking(tmp.path());
+        let id = meta.id.as_str();
+        let send = |only, by, caller| answer_in(&home, &rex, id, only, "do all of it", by, caller);
+        let refused = |r: Result<()>| {
+            r.err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+                .contains("only the owner answers Q2")
+        };
+        // Named: the sous-chef within its authority, the worker itself as
+        // owner, another project's sous-chef relaying are refused.
+        assert!(refused(send(Some(2), AnswerBy::SousChef, Some("eu-sous"))));
+        assert!(refused(send(Some(2), AnswerBy::Owner, Some(id))));
+        // A relay from a sous-chef kitchn does not know is refused before
+        // the approval is looked at.
+        let stranger = send(Some(2), AnswerBy::OwnerInChat, Some("fr-sous"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(stranger.contains("is no task kitchn knows"), "{stranger}");
+        assert!(typed(tmp.path()).is_empty(), "nothing typed");
+        let open = |n: u32| {
+            kitchn_core::questions(&home, &meta.id)
+                .iter()
+                .any(|q| q.n == n && q.is_open())
+        };
+        // Unnumbered, it takes the other open question and never Q2.
+        assert!(send(None, AnswerBy::SousChef, Some("eu-sous")).is_ok());
+        assert!(!open(1) && open(2));
+        // With only Q2 left, an unnumbered answer touches nothing, even
+        // the owner's.
+        let unnamed = send(None, AnswerBy::Owner, Some("eu-board"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(unnamed.contains("naming it (--q 2)"), "{unnamed}");
+        assert!(open(2));
+        // The owner, from the board, naming it.
+        assert!(send(Some(2), AnswerBy::Owner, Some("eu-board")).is_ok());
+        let q2 = kitchn_core::questions(&home, &meta.id)
+            .into_iter()
+            .find(|q| q.n == 2)
+            .unwrap_or_else(|| unreachable!("asked"));
+        assert_eq!(q2.answered_by.as_deref(), Some("owner"));
+        assert_eq!(typed(tmp.path()).len(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_approval_request_refuses_every_answer() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, meta) = gardener_asking(tmp.path());
+        std::fs::write(home.task_dir(&meta.id).join(crate::approval::REQUEST), "{")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // Numbered or not, the owner's or the sous-chef's: nothing taken.
+        for (only, by, caller) in [
+            (Some(2), AnswerBy::Owner, Some("eu-board")),
+            (Some(1), AnswerBy::SousChef, Some("eu-sous")),
+            (None, AnswerBy::SousChef, Some("eu-sous")),
+        ] {
+            let e = answer_in(
+                &home,
+                &rex,
+                meta.id.as_str(),
+                only,
+                "do all of it",
+                by,
+                caller,
+            )
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(e.contains("cannot tell whether"), "{e}");
+        }
+        assert!(typed(tmp.path()).is_empty(), "nothing typed");
+        assert!(
+            kitchn_core::questions(&home, &meta.id)
+                .iter()
+                .all(kitchn_core::Question::is_open)
+        );
+    }
+
+    #[test]
+    fn an_unnumbered_answer_to_several_questions_leaves_the_approval_open() {
+        // What it claims is decided under the lock registration takes too:
+        // every open question but the approval, whenever that was asked.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, mut meta) = gardener_asking(tmp.path());
+        kitchn_core::ask(&home, &mut meta, kitchn_core::Asking::text("Squash?"), "t2")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let by = AnswerBy::SousChef;
+        assert!(answer_in(&home, &rex, "eu-plan-x", None, "yes", by, Some("eu-sous")).is_ok());
+        let open: Vec<u32> = kitchn_core::questions(&home, &meta.id)
+            .iter()
+            .filter(|q| q.is_open())
+            .map(|q| q.n)
+            .collect();
+        assert_eq!(open, [2], "only the approval stays open");
+    }
+
+    #[test]
+    fn an_unnumbered_relay_takes_the_one_question_beside_an_approval() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, meta) = gardener_asking(tmp.path());
+        let by = AnswerBy::OwnerInChat;
+        let relay = || answer_in(&home, &rex, "eu-plan-x", None, "main", by, Some("eu-sous"));
+        assert!(relay().is_ok());
+        let open: Vec<u32> = kitchn_core::questions(&home, &meta.id)
+            .iter()
+            .filter(|q| q.is_open())
+            .map(|q| q.n)
+            .collect();
+        assert_eq!(open, [2], "the approval is left to a numbered answer");
+        let again = relay().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(again.contains("naming it (--q 2)"), "{again}");
+    }
+
+    #[test]
+    fn the_sous_chef_relays_the_owners_answer_to_an_approval_request() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, meta) = gardener_asking(tmp.path());
+        let by = AnswerBy::OwnerInChat;
+        let relayed = answer_in(
+            &home,
+            &rex,
+            "eu-plan-x",
+            Some(2),
+            "none of it",
+            by,
+            Some("eu-sous"),
+        );
+        assert!(relayed.is_ok(), "{relayed:?}");
+        let q2 = kitchn_core::questions(&home, &meta.id)
+            .into_iter()
+            .find(|q| q.n == 2)
+            .unwrap_or_else(|| unreachable!("asked"));
+        assert_eq!(q2.answer.as_deref(), Some("none of it"));
+        assert_eq!(q2.answered_by.as_deref(), Some("owner"));
+    }
+
     #[test]
     fn relayed_implies_the_owner_and_refuses_the_sous_chef() {
         let by = |b, r| AnswerBy::from_cli(b, r).map_err(|e| e.to_string());
@@ -824,12 +1078,10 @@ mod tests {
         text.push_str("{\"n\": 3, \"text\": \n");
         std::fs::write(&file, &text).unwrap_or_else(|e| unreachable!("{e}"));
         let refused = answer_in(&home, &rex, "eu-sous", None, "yes", by, Some("eu-sous"));
-        assert_eq!(
-            refused.map_err(|e| e.to_string()),
-            Err(format!(
-                "{}: line 3 does not read, so which question is open is unknown; repair it, then answer with --q",
-                file.display()
-            ))
+        let refused = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            refused.starts_with(&format!("task record {} is not valid", file.display())),
+            "{refused}"
         );
         assert_eq!(
             std::fs::read_to_string(&file).ok(),

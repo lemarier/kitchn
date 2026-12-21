@@ -570,6 +570,7 @@ pub fn title(meta: &TaskMeta) -> String {
         Role::Commis => meta.extra_str("question"),
         Role::Inspector => meta.subject.as_ref().map(|s| format!("inspection of {s}")),
         Role::Expediter => meta.pr.map(|n| format!("review of PR #{n}")),
+        Role::Drafter => meta.extra_str("title").map(|t| format!("issue draft: {t}")),
     };
     words
         .map(|w| w.split_whitespace().collect::<Vec<_>>().join(" "))

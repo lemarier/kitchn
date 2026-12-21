@@ -179,7 +179,7 @@ default.
 | `testThreads` | `0` | Parallel tests per test binary; 0: a quarter of the cores. |
 | `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef once; 0: never. |
 | `quietMinutes` | `30` | A quiet cook is asked for a status after this long, its sous-chef told after as long again; 0: never. |
-| `askGuard` | `true` | When a sous-chef or cook ends a turn by asking in its terminal without `kitchn ask`, its stop hook sends it back once to ask through kitchn. `false` turns it off. The gardener and the issue drafter, which talk to you in their tabs, and the one-shot expediter, commis and inspector are never sent back. |
+| `askGuard` | `true` | When a sous-chef, cook, gardener or issue drafter ends a turn by asking in its terminal without `kitchn ask`, its stop hook sends it back once to ask through kitchn. `false` turns it off. The one-shot expediter, commis and inspector are never sent back. |
 | `memoryMaxBytes` | `4096` | Each project memory file's size cap, and the project context's. |
 | `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale (against the local `origin/<default>`; it fetches and starts nothing); `false`: it says nothing. |
 | `contextRefreshCommits` | `50` | The accepted context is stale this many commits behind its branch. |

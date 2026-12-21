@@ -7,10 +7,12 @@ import {
   siGithubcopilot,
   siLanggraph,
 } from "simple-icons";
+import Recording from "../components/Recording.astro";
 import RoleAvatar from "../components/RoleAvatar.astro";
 import ToolChip from "../components/ToolChip.astro";
 import { agents, brigadeFor, codeHosts } from "../data/agents";
 import { glossary } from "../data/glossary";
+import { recordings } from "../data/recordings";
 import { commands } from "../data/terminal";
 import { roles } from "../lib/roles";
 
@@ -563,6 +565,18 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
             </div>
           </div>
         </div>
+      </section>
+
+      <section class="board-demo wrap" aria-labelledby="board-demo-title">
+        <h2 id="board-demo-title">The board above it</h2>
+        <p class="section-lede center">
+          What needs you, what is cooking and what has settled, in one live view. Try it on a made-up
+          house with <code>kitchn board --demo</code>: nothing real is read or started.
+        </p>
+        <Recording recording={recordings.tasks} />
+        <p class="board-demo-more">
+          <a class="button" href="/docs/guides/board/">The board guide</a>
+        </p>
       </section>
 
       <section class="autopilot" aria-labelledby="autopilot-title">
@@ -1995,8 +2009,21 @@ const spans = (text: string) => text.split("`").map((part, i) => ({ code: i % 2 
     font: 400 0.9em var(--mono);
     color: var(--ink);
   }
-  .explorer h2 {
+  .explorer h2,
+  .board-demo h2 {
     margin-inline: auto;
+    text-align: center;
+  }
+  .board-demo .recording {
+    margin: clamp(2rem, 5vw, 3rem) auto 0;
+  }
+  .board-demo figcaption {
+    color: var(--ink-soft);
+    max-width: var(--measure);
+    margin-inline: auto;
+  }
+  .board-demo-more {
+    margin: 2rem 0 0;
     text-align: center;
   }
 

@@ -478,6 +478,17 @@ mod tests {
     }
 
     #[test]
+    fn cook_brief_reads_the_built_in_standards_not_a_synced_cache() {
+        let text = Briefs::new()
+            .and_then(|b| b.render("cook.md", &cook(None), &Notes::default()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("- /s/working.md"), "{text}");
+        for gone in ["skills-sync", ".origin89", "origin89-", "templates/example"] {
+            assert!(!text.contains(gone), "brief still names {gone:?}");
+        }
+    }
+
+    #[test]
     fn a_written_task_brief_has_no_issue_number() {
         let mut brief = cook(None);
         brief.issue = None;

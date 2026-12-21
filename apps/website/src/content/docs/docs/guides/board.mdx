@@ -3,6 +3,9 @@ title: The board
 description: The live view above the sous-chef, its views, the keys that drive them, and the status badge.
 ---
 
+import Recording from "../../../../components/Recording.astro";
+import { recordings } from "../../../../data/recordings";
+
 The board is a live view of one project: its tasks, its open issues, the
 questions waiting for you, its memory and its settings. `kitchn new` opens it
 above the sous-chef in the same Rex tab; the `boardShare` setting is how much
@@ -10,7 +13,9 @@ of the tab it takes (80% by default).
 
 `kitchn board` opens a board for every project; `kitchn board <project>` for
 one, by its checkout's folder name, such as `acme-web`. Quitting the board
-leaves the agents running.
+leaves the agents running. `kitchn board --demo` opens it over a made-up
+house, to look at and try: nothing is read from your projects and nothing
+starts. The recordings on this page are of it.
 
 The top line names the project, the views with their counts (open tasks,
 ready issues, open questions, pending memory), the sous-chefs, usage and
@@ -107,6 +112,8 @@ exact answer: `Answer Q2 with: push it`. Enter there sends it; Esc goes back
 to your draft. If the window is too small to show the whole answer, the box
 says so and Enter sends nothing until you make it bigger.
 
+<Recording recording={recordings.answer} />
+
 A sent question leaves the list at once. The answer is recorded, then typed
 into the asking tab. When the question is about a push or a pull request, the
 board also shows the commits and files that would go out.
@@ -142,6 +149,8 @@ fields, type to edit, ← → choose, Ctrl-S saves and Esc discards; the key bar
 lists only what the focused field takes. Enter on a station opens its model
 picker: ↑ ↓ or a click select, Enter confirms, Esc closes it.
 
+<Recording recording={recordings.setup} />
+
 ## On a phone
 
 On a screen narrower than the header (Rex on a phone held upright is about
@@ -163,6 +172,8 @@ search or a Setup field takes typing, every key goes to it; a tap on "type
 your own answer" opens it for typing. A key that sends or deletes takes no tap: a tap on
 `⏎ answer` opens the confirm box as Enter does, but `⏎ send` in the box,
 `y delete` and `y reject` act only from the keyboard.
+
+<Recording recording={recordings.phone} />
 
 ## The status badge
 

@@ -12,6 +12,14 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/parts/no-attribution.md"),
     ),
     (
+        "parts/why-body.md",
+        include_str!("../templates/parts/why-body.md"),
+    ),
+    (
+        "parts/landing.md",
+        include_str!("../templates/parts/landing.md"),
+    ),
+    (
         "parts/commits.md",
         include_str!("../templates/parts/commits.md"),
     ),
@@ -292,6 +300,8 @@ pub struct FixBrief {
     pub worktree: String,
     /// Its branch.
     pub branch: String,
+    /// What the branch started from, or empty when its record does not say.
+    pub base: String,
     /// The cook's task id.
     pub task_id: String,
     /// The `kitchn` program, by absolute path.
@@ -498,6 +508,32 @@ mod tests {
             text.contains("Body with <b>html</b> & {{ braces }}"),
             "issue text must stay verbatim"
         );
+    }
+
+    #[test]
+    fn cook_brief_asks_for_why_bodies_and_squashes_only_when_ordered() {
+        let text = Briefs::new()
+            .and_then(|b| b.render("cook.md", &cook(None), &Notes::default()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "The body says why the code changes",
+            "never mentions\n  inspections, findings, rounds, the sous-chef, orders",
+            "## Squash for landing",
+            "orders \"squash for\nlanding\"",
+            "HEAD --not --remotes origin/main | head -1)",
+            "`git diff \"$old\" HEAD` prints nothing",
+            "`git rebase\n   origin/<target>`",
+            "never rewritten and never\n   force-pushed",
+            "Checks (at <new head>)",
+            "/bin/kitchn ask",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
+        assert!(
+            !text.contains("R-GA-01"),
+            "finding references stay out of bodies"
+        );
+        assert!(!text.contains("rebase -i"), "git stays non-interactive");
     }
 
     #[test]
@@ -773,6 +809,7 @@ mod tests {
             "/s/planning.md",
             "/bin/kitchn job start --name <n> --log <file> -- <command>`: start any\n  long-running background command this way",
             "Never: edit files",
+            "\"squash for landing onto <branch>\"",
         ] {
             assert!(text.contains(want), "missing {want:?}");
         }
@@ -785,6 +822,7 @@ mod tests {
             issue: Some(7),
             worktree: "/w".into(),
             branch: "david/x".into(),
+            base: "origin/main".into(),
             task_id: "r-i7".into(),
             kitchn: "/bin/kitchn".into(),
             report_name: ".kr-report.md".into(),
@@ -834,6 +872,29 @@ mod tests {
         assert!(text.contains("Do not start an inspection"), "{text}");
         assert!(!text.contains("/bin/kitchn inspect r-i7"));
         assert!(text.contains("Head: <40-hex sha of your last commit>"));
+    }
+
+    #[test]
+    fn a_fix_round_keeps_its_commits_and_squashes_only_when_ordered() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        for by_hand in [false, true] {
+            let mut brief = fix(vec![], "Try again");
+            brief.inspect_by_hand = by_hand;
+            let text = b
+                .render("fix.md", &brief, &Notes::default())
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(text.contains("squash only when ordered"), "{text}");
+            assert!(text.contains("The body says why the code changes"));
+            assert!(text.contains("## Squash for landing"));
+            assert!(text.contains("--not --remotes origin/main"));
+        }
+        // A record without its base still renders a working command.
+        let mut brief = fix(vec![], "x");
+        brief.base = String::new();
+        let text = b
+            .render("fix.md", &brief, &Notes::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("HEAD --not --remotes | head -1)"), "{text}");
     }
 
     #[test]

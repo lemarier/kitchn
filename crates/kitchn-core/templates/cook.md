@@ -70,7 +70,7 @@ it). The sous-chef decides whether it is kept.
 
 ## Commits
 
-{% include "parts/commits.md" %}{% include "parts/cook-finish.md" %}
+{% include "parts/commits.md" %}{% include "parts/cook-finish.md" %}{% include "parts/landing.md" %}
 ## {% if issue %}Issue{% else %}Task (written by {{ owner }}; no issue){% endif %}
 
 {{ issue_title }}

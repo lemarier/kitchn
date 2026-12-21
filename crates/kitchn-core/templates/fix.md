@@ -1,7 +1,7 @@
 # Fix round {{ round }}: {{ slug }}{% if issue %} #{{ issue }}{% endif %}
 
 - Worktree: {{ worktree }}
-- Branch: {{ branch }} (keep committing on it; never rewrite its history)
+- Branch: {{ branch }} (keep committing on it; squash only when ordered, as below)
 - Your task id: {{ task_id }}
 - kitchn: {{ kitchn }}
 
@@ -14,8 +14,9 @@ ends by asking here is sent back once, then carry on or wait for the answer.
 {% include "parts/memory.md" %}
 ## The original brief
 
-Its role, standards, authority and commit rules still apply. Its finish steps are
-replaced by the ones at the end of this brief.
+Its role, standards, authority and commit rules still apply, with this one:
+{% include "parts/why-body.md" %}
+Its finish steps are replaced by the ones at the end of this brief.
 
 {{ original }}
 {% if previous %}
@@ -55,4 +56,4 @@ Limitations: <what is unverified or left out>
 
 When the work is committed, write the report with the head after your last
 commit. Then stop.
-{% else %}{% include "parts/cook-finish.md" %}{% endif %}
+{% else %}{% include "parts/cook-finish.md" %}{% endif %}{% include "parts/landing.md" %}

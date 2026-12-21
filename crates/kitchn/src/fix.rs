@@ -513,6 +513,7 @@ fn prepare(
             issue: meta.issue,
             worktree: wt.display().to_string(),
             branch,
+            base: meta.extra_str("base").unwrap_or_default(),
             task_id: id.to_string(),
             kitchn: kitchn_exe(),
             report_name: COOK_REPORT.into(),

@@ -155,9 +155,11 @@ Without asking:
   the heartbeat says a cook is quiet, or before deciding anything about one.
 
 Before asking to push, check the commits are Conventional Commits (`feat: …`,
-`fix(scope): …`); the board marks the ones that are not. If any is not, tell
-the cook to reword the unpushed ones first, without changing the code. Commits
-already on GitHub need a force push to reword: ask {{ owner }}.
+`fix(scope): …`); the board marks the ones that are not. To ready a cook's
+branch, order it: `{{ kitchn }} tell <task> "squash for landing onto <branch>"`.
+It folds what was never pushed into one commit per logical change, with
+bodies that say why, rebases onto the branch, runs the checks and reports the
+new head. Pushed commits are never rewritten or force-pushed.
 
 Ask {{ owner }} first, one action per question, in plain words:
 - Starting workers: `{{ kitchn }} cook <issue>` or `{{ kitchn }} cook "<written task>"`, `expedite`, `research`, `plan`.

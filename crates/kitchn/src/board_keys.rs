@@ -183,6 +183,10 @@ pub enum Mode {
         /// A delete or reject waiting for `y`.
         confirming: Option<Confirming>,
     },
+    /// The System view, over whichever view was showing.
+    System,
+    /// The phone's More page.
+    More,
     /// The Setup tab.
     Setup {
         /// The form is read and takes keys.
@@ -264,7 +268,12 @@ impl Mode {
     #[must_use]
     pub const fn views_by_letter(self) -> bool {
         match self {
-            Self::Tasks { .. } | Self::Detail { .. } | Self::Issues { .. } | Self::Jobs => true,
+            Self::Tasks { .. }
+            | Self::Detail { .. }
+            | Self::Issues { .. }
+            | Self::Jobs
+            | Self::System
+            | Self::More => true,
             // Typing goes into the selected question's answer.
             Self::Questions {
                 history,
@@ -279,6 +288,15 @@ impl Mode {
             Self::Memory { confirming, .. } => confirming.is_none(),
             Self::NewCook | Self::Search | Self::ConfirmAnswer => false,
         }
+    }
+}
+
+impl Mode {
+    /// Whether `u` opens the System view here: wherever no text input
+    /// takes keys, and it is not already open.
+    #[must_use]
+    pub const fn opens_system(self) -> bool {
+        !matches!(self, Self::System) && self.views_by_letter()
     }
 }
 
@@ -298,25 +316,19 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(key("esc", "back", 0)),
             Some(key("⌃c", "quit", 1)),
         ],
-        Mode::Tasks {
-            project,
-            rows,
-            query,
-            focus,
-        } => {
-            let mut list = focus_keys(focus);
-            list.extend([
-                only(project, key("n", "new cook", 0)),
-                Some(key("/", "search", 2)),
-                Some(key("f", "filter", 2)),
-                only(rows > 1, key("↑↓", "move", 1)),
-                only(query, key("esc", "clear search", 1)),
-                Some(views),
-                Some(key("r", "refresh", 4)),
-                Some(key("q", "quit", 3)),
-            ]);
-            list
-        }
+        Mode::Tasks { .. } => task_keys(mode, views),
+        Mode::More => vec![
+            Some(key("1-4", "open", 0)),
+            Some(key("esc", "back", 0)),
+            Some(views),
+            Some(key("q", "quit", 3)),
+        ],
+        Mode::System => vec![
+            Some(key("esc", "back", 0)),
+            Some(key("r", "refresh", 2)),
+            Some(views),
+            Some(key("q", "quit", 3)),
+        ],
         Mode::Detail { terminal, pr } => vec![
             only(terminal, key("o", "its terminal", 1)),
             only(pr, key("g", "refresh PR", 2)),
@@ -381,7 +393,16 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         ],
         Mode::Setup { ready: false, .. } => vec![Some(views)],
     };
-    list.into_iter().flatten().collect()
+    let mut list: Vec<Key> = list.into_iter().flatten().collect();
+    if mode.opens_system() {
+        // Beside the views: another place to go.
+        let at = list
+            .iter()
+            .position(|k| *k == views)
+            .map_or(list.len(), |i| i + 1);
+        list.insert(at, key("u", "system", 4));
+    }
+    list
 }
 
 /// The Jobs tab's keys: it only shows.
@@ -391,6 +412,31 @@ fn jobs_keys(views: Key) -> Vec<Option<Key>> {
         Some(views),
         Some(key("q", "quit", 3)),
     ]
+}
+
+/// The Tasks list's keys.
+fn task_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
+    let Mode::Tasks {
+        project,
+        rows,
+        query,
+        focus,
+    } = mode
+    else {
+        return Vec::new();
+    };
+    let mut list = focus_keys(focus);
+    list.extend([
+        only(project, key("n", "new cook", 0)),
+        Some(key("/", "search", 2)),
+        Some(key("f", "filter", 2)),
+        only(rows > 1, key("↑↓", "move", 1)),
+        only(query, key("esc", "clear search", 1)),
+        Some(views),
+        Some(key("r", "refresh", 4)),
+        Some(key("q", "quit", 3)),
+    ]);
+    list
 }
 
 /// `k` when `on`.
@@ -495,6 +541,8 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
         | Mode::Issues { .. }
         | Mode::Jobs
         | Mode::Memory { .. }
+        | Mode::System
+        | Mode::More
         | Mode::Setup { .. } => Vec::new(),
     }
 }
@@ -717,7 +765,7 @@ mod tests {
     fn the_tasks_list_shows_the_focused_tasks_keys_first() {
         assert_eq!(
             line(tasks(true, 2, false)),
-            "⏎ open   o its terminal   n new cook   / search   f filter   ↑↓ move   [ ] views   r refresh   q quit"
+            "⏎ open   o its terminal   n new cook   / search   f filter   ↑↓ move   [ ] views   u system   r refresh   q quit"
         );
         let pr = Mode::Tasks {
             project: true,
@@ -730,7 +778,7 @@ mod tests {
         };
         assert_eq!(
             line(pr),
-            "⏎ open   g refresh PR   n new cook   / search   f filter   esc clear search   [ ] views   r refresh   q quit"
+            "⏎ open   g refresh PR   n new cook   / search   f filter   esc clear search   [ ] views   u system   r refresh   q quit"
         );
     }
 
@@ -770,7 +818,7 @@ mod tests {
         };
         assert_eq!(
             line(empty),
-            "n new cook   / search   f filter   [ ] views   r refresh   q quit"
+            "n new cook   / search   f filter   [ ] views   u system   r refresh   q quit"
         );
         // No project: n starts nothing, so it is not offered.
         let everywhere = Mode::Tasks {
@@ -795,14 +843,14 @@ mod tests {
                 terminal: true,
                 pr: true
             }),
-            "o its terminal   g refresh PR   r refresh   esc back   [ ] views   q quit"
+            "o its terminal   g refresh PR   r refresh   esc back   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(Mode::Detail {
                 terminal: false,
                 pr: false
             }),
-            "r refresh   esc back   [ ] views   q quit"
+            "r refresh   esc back   [ ] views   u system   q quit"
         );
     }
 
@@ -810,25 +858,25 @@ mod tests {
     fn issues_enter_says_what_it_does_for_the_selected_issue() {
         assert_eq!(
             line(issues(5, Some(true), false)),
-            "⏎ cook   ↑↓ select   r refresh   [ ] views   q quit"
+            "⏎ cook   ↑↓ select   r refresh   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(issues(1, Some(false), false)),
-            "⏎ why it waits   r refresh   [ ] views   q quit"
+            "⏎ why it waits   r refresh   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(issues(0, None, false)),
-            "r refresh   [ ] views   q quit"
+            "r refresh   [ ] views   u system   q quit"
         );
         // Read but not drawn yet: no Enter, nothing to move.
         assert_eq!(
             line(issues(5, None, false)),
-            "r refresh   [ ] views   q quit"
+            "r refresh   [ ] views   u system   q quit"
         );
         // While it reads, Enter and refresh do nothing.
         assert_eq!(
             line(issues(5, Some(true), true)),
-            "↑↓ select   [ ] views   q quit"
+            "↑↓ select   [ ] views   u system   q quit"
         );
         let none = Mode::Issues {
             project: false,
@@ -836,7 +884,7 @@ mod tests {
             selected: None,
             loading: false,
         };
-        assert_eq!(line(none), "[ ] views   q quit");
+        assert_eq!(line(none), "[ ] views   u system   q quit");
     }
 
     #[test]
@@ -845,7 +893,7 @@ mod tests {
         // options opens your own answer.
         assert_eq!(
             line(questions(false, 2, true, true)),
-            "⏎ answer   ↑↓ choose   3 type your own answer   ←→ question   a answered   o its tab   [ ] views   q quit"
+            "⏎ answer   ↑↓ choose   3 type your own answer   ←→ question   a answered   o its tab   [ ] views   u system   q quit"
         );
         // Your own answer selected: every key types, the rest are taps.
         let typing = Mode::Questions {
@@ -870,7 +918,7 @@ mod tests {
         );
         assert_eq!(
             line(questions(false, 0, false, false)),
-            "a answered   [ ] views   q quit"
+            "a answered   [ ] views   u system   q quit"
         );
     }
 
@@ -878,15 +926,15 @@ mod tests {
     fn answered_history_keys_need_answered_questions() {
         assert_eq!(
             line(questions(true, 3, false, false)),
-            "↑↓ question   a open questions   o its tab   [ ] views   q quit"
+            "↑↓ question   a open questions   o its tab   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(questions(true, 1, false, false)),
-            "a open questions   o its tab   [ ] views   q quit"
+            "a open questions   o its tab   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(questions(true, 0, false, false)),
-            "a open questions   [ ] views   q quit"
+            "a open questions   [ ] views   u system   q quit"
         );
     }
 
@@ -908,15 +956,15 @@ mod tests {
         );
         assert_eq!(
             line(memory(Some(MemorySel::Proposal), None)),
-            "⏎ accept   d reject   e edit file   ↑↓ select   r refresh   [ ] views   q quit"
+            "⏎ accept   d reject   e edit file   ↑↓ select   r refresh   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(memory(Some(MemorySel::Entry), None)),
-            "d delete   e edit file   ↑↓ select   r refresh   [ ] views   q quit"
+            "d delete   e edit file   ↑↓ select   r refresh   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(memory(Some(MemorySel::File), None)),
-            "e edit file   ↑↓ select   r refresh   [ ] views   q quit"
+            "e edit file   ↑↓ select   r refresh   [ ] views   u system   q quit"
         );
         let one = Mode::Memory {
             project: true,
@@ -954,7 +1002,7 @@ mod tests {
             selected: None,
             confirming: None,
         };
-        assert_eq!(line(none), "[ ] views   q quit");
+        assert_eq!(line(none), "[ ] views   u system   q quit");
     }
 
     #[test]
@@ -976,9 +1024,9 @@ mod tests {
         );
         assert_eq!(
             line(setup(true, false, true)),
-            "↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views"
+            "↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views   u system"
         );
-        assert_eq!(line(setup(false, true, true)), "[ ] views");
+        assert_eq!(line(setup(false, true, true)), "[ ] views   u system");
     }
 
     #[test]
@@ -991,7 +1039,7 @@ mod tests {
         };
         assert_eq!(
             line(setup(PickState::Shut)),
-            "⏎ models   ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views"
+            "⏎ models   ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views   u system"
         );
         assert_eq!(
             line(setup(PickState::List)),
@@ -1026,6 +1074,8 @@ mod tests {
             issues(4, Some(true), false),
             questions(false, 3, true, true),
             Mode::ConfirmAnswer,
+            Mode::System,
+            Mode::More,
             memory(Some(MemorySel::Proposal), None),
             memory(Some(MemorySel::Entry), Some(Confirming::Delete)),
             Mode::Setup {
@@ -1063,7 +1113,7 @@ mod tests {
             [
                 "⏎ open   o its terminal   n new cook",
                 "/ search   f filter   ↑↓ move   [ ] views",
-                "r refresh   q quit",
+                "u system   r refresh   q quit",
             ]
         );
         // Past the rows allowed, the least important key goes first.

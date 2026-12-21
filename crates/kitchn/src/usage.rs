@@ -17,9 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use kitchn_core::Home;
-use ratatui::style::Stylize as _;
+use ratatui::style::{Color, Stylize as _};
 use ratatui::text::{Line, Span};
 use serde::{Deserialize, Serialize};
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::human::{Look, Tone};
 
 /// Five hours, Claude's session window.
 const FIVE_HOURS: u32 = 300;
@@ -56,9 +59,14 @@ pub enum Provider {
     Codex,
 }
 
+impl Provider {
+    /// Every provider, in the order usage shows them.
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+}
+
 impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.pad(match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
         })
@@ -108,6 +116,12 @@ impl Window {
         }
     }
 
+    /// How much of it is left, 0 to 100.
+    #[must_use]
+    pub fn remaining_percent(&self) -> f64 {
+        (100.0 - self.used_percent).clamp(0.0, 100.0)
+    }
+
     /// Whether it has reset since it was read (its figure no longer holds).
     fn expired(&self, now: u64) -> bool {
         self.resets_at.is_some_and(|r| r <= now)
@@ -132,11 +146,12 @@ impl Reading {
         (!windows.is_empty()).then_some(Self { provider, windows })
     }
 
-    /// The most used window, the one that runs out first.
-    fn tightest(&self) -> Option<&Window> {
-        self.windows
-            .iter()
-            .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+    /// Its windows, the one with the least left first (the shorter first
+    /// on a tie).
+    fn tightest_first(&self) -> Vec<&Window> {
+        let mut windows: Vec<&Window> = self.windows.iter().collect();
+        windows.sort_by(|a, b| a.remaining_percent().total_cmp(&b.remaining_percent()));
+        windows
     }
 }
 
@@ -720,58 +735,411 @@ pub fn read(home: &Home) -> Vec<Reading> {
 
 // --------------------------------------------------------------- display
 
-/// How close a window is to its limit.
+/// How much of a window is left, which sets its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Level {
-    Fine,
-    /// 80% or more.
-    Amber,
-    /// 95% or more.
-    Red,
+pub enum Level {
+    /// More than half left: green.
+    Plenty,
+    /// 20% to 50% left: yellow.
+    Low,
+    /// Under 20% left: red.
+    Short,
 }
 
 impl Level {
-    fn of(used: f64) -> Self {
-        if used >= 95.0 {
-            Self::Red
-        } else if used >= 80.0 {
-            Self::Amber
+    /// The level of `left` percent remaining.
+    #[must_use]
+    pub fn of(left: f64) -> Self {
+        if left > 50.0 {
+            Self::Plenty
+        } else if left >= 20.0 {
+            Self::Low
         } else {
-            Self::Fine
+            Self::Short
+        }
+    }
+
+    /// Its colour on the board.
+    #[must_use]
+    pub const fn color(self) -> Color {
+        match self {
+            Self::Plenty => crate::palette::GOOD,
+            Self::Low => crate::palette::WARN,
+            Self::Short => crate::palette::BAD,
+        }
+    }
+
+    /// Its colour in a terminal's text.
+    const fn tone(self) -> Tone {
+        match self {
+            Self::Plenty => Tone::Done,
+            Self::Low => Tone::Warn,
+            Self::Short => Tone::Failed,
         }
     }
 }
 
-/// A piece of the usage line.
+/// The eighths of a cell, one to seven, for a bar's last partial cell.
+const EIGHTHS: [char; 7] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+
+/// `left` percent as a bar of `cells` cells: full cells, one partial cell
+/// to the nearest eighth, then empty ones. Always `cells` wide.
+#[must_use]
+pub fn bar(left: f64, cells: u16) -> String {
+    let eighths = u32::from(cells) * 8;
+    let scaled = left.clamp(0.0, 100.0) / 100.0 * f64::from(eighths);
+    let filled = (1..=eighths)
+        .filter(|k| scaled >= f64::from(*k) - 0.5)
+        .count();
+    let full = filled / 8;
+    let partial = EIGHTHS.get((filled % 8).wrapping_sub(1)).copied();
+    let drawn = full + usize::from(partial.is_some());
+    let mut text = String::with_capacity(usize::from(cells) * 3);
+    text.extend(std::iter::repeat_n('█', full));
+    text.extend(partial);
+    text.extend(std::iter::repeat_n(
+        '░',
+        usize::from(cells).saturating_sub(drawn),
+    ));
+    text
+}
+
+/// [`bar`] between its edges: `▕██▌░▏`.
+fn framed(left: f64, cells: u16) -> String {
+    format!("▕{}▏", bar(left, cells))
+}
+
+/// A piece of a usage line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Piece {
-    /// Plain text.
+    /// Plain text: a provider's name, a window's label.
     Text(String),
-    /// A percentage, coloured by its level.
-    Used(String, Level),
-    /// Quieter text: resets and ages.
+    /// A bar or a percentage left, coloured by its level.
+    Left(String, Level),
+    /// Quieter text: separators, resets, ages, missing data.
     Quiet(String),
 }
 
 impl Piece {
     fn text(&self) -> &str {
         match self {
-            Self::Text(t) | Self::Used(t, _) | Self::Quiet(t) => t,
+            Self::Text(t) | Self::Left(t, _) | Self::Quiet(t) => t,
         }
     }
 }
 
-/// How much the line says, most first.
+/// How much a usage line says, most first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
-    /// Every window, the reset of the tightest, the age of a stale reading.
+    /// Every window, tightest first, each with its bar, what is left and
+    /// its reset; the age of a stale reading.
     Full,
-    /// Without resets.
-    NoReset,
-    /// Only the tightest window.
+    /// Only the tightest window, as in [`Detail::Full`].
     Tightest,
-    /// The tightest window, without the age.
+    /// The tightest window's short bar, percent and label; the age.
+    Compact,
+    /// The tightest window's shortest bar and percent.
     Bare,
+}
+
+impl Detail {
+    const ALL: [Self; 4] = [Self::Full, Self::Tightest, Self::Compact, Self::Bare];
+
+    /// The cells of its bars.
+    const fn cells(self) -> u16 {
+        match self {
+            Self::Full | Self::Tightest => 10,
+            Self::Compact => 6,
+            Self::Bare => 4,
+        }
+    }
+}
+
+/// Every provider with its reading, if there is one.
+fn by_provider(readings: &[Reading]) -> impl Iterator<Item = (Provider, Option<&Reading>)> {
+    Provider::ALL
+        .into_iter()
+        .map(move |p| (p, readings.iter().find(|r| r.provider == p)))
+}
+
+/// One provider's part of a usage line; `—` without a reading.
+fn provider_pieces(
+    provider: Provider,
+    reading: Option<&Reading>,
+    now: u64,
+    zone: Zone,
+    detail: Detail,
+) -> Vec<Piece> {
+    let mut out = vec![Piece::Text(format!("{provider} "))];
+    let Some(r) = reading else {
+        out.push(Piece::Quiet("—".into()));
+        return out;
+    };
+    let mut shown = r.tightest_first();
+    if detail != Detail::Full {
+        shown.truncate(1);
+    }
+    let cells = detail.cells();
+    for (i, w) in shown.iter().enumerate() {
+        if i > 0 {
+            out.push(Piece::Quiet(" · ".into()));
+        }
+        let left = w.remaining_percent();
+        let level = Level::of(left);
+        out.push(Piece::Left(framed(left, cells), level));
+        match detail {
+            Detail::Full | Detail::Tightest => {
+                out.push(Piece::Left(format!(" {left:.0}% left"), level));
+                out.push(Piece::Text(format!(" {}", w.label())));
+                out.push(Piece::Quiet(format!(
+                    " · resets {}",
+                    w.resets_at
+                        .map_or_else(|| "—".to_owned(), |at| reset_time(at, now, zone))
+                )));
+            }
+            Detail::Compact => {
+                out.push(Piece::Left(format!(" {left:.0}%"), level));
+                out.push(Piece::Text(format!(" {}", w.label())));
+            }
+            Detail::Bare => out.push(Piece::Left(format!("{left:.0}%"), level)),
+        }
+    }
+    // The age of what is shown, not of a window left out.
+    let read_at = shown.iter().map(|w| w.at).min().unwrap_or(now);
+    let old = now.saturating_sub(read_at);
+    if detail != Detail::Bare && old >= STALE_SECS {
+        out.push(Piece::Quiet(format!(" · {}", age(old))));
+    }
+    out
+}
+
+/// Every provider's part at `detail`, in one line.
+fn pieces(readings: &[Reading], now: u64, zone: Zone, detail: Detail) -> Vec<Piece> {
+    let gap = if detail == Detail::Bare {
+        " · "
+    } else {
+        "   "
+    };
+    let mut out = Vec::new();
+    for (i, (provider, reading)) in by_provider(readings).enumerate() {
+        if i > 0 {
+            out.push(Piece::Quiet(gap.into()));
+        }
+        out.extend(provider_pieces(provider, reading, now, zone, detail));
+    }
+    out
+}
+
+/// The columns some pieces take.
+fn width(pieces: &[Piece]) -> usize {
+    pieces.iter().map(|p| p.text().width()).sum()
+}
+
+/// The usage line in `room` columns: the most detail that fits; `None`
+/// when not even the shortest form does.
+fn fitted(readings: &[Reading], now: u64, zone: Zone, room: usize) -> Option<Vec<Piece>> {
+    Detail::ALL
+        .into_iter()
+        .map(|d| pieces(readings, now, zone, d))
+        .find(|p| width(p) <= room)
+}
+
+/// The columns the shortest usage line takes.
+#[must_use]
+pub fn shortest(readings: &[Reading]) -> usize {
+    width(&pieces(readings, 0, Zone::utc(), Detail::Bare))
+}
+
+/// Whether the board colours usage: unless `NO_COLOR` is set, as for the
+/// CLI (the board always draws on a terminal).
+fn board_colour() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::human::fancy(true, std::env::var_os("NO_COLOR").as_deref()))
+}
+
+/// `span` in `level`'s colour when `colour` is on.
+fn tinted(span: Span<'static>, level: Level, colour: bool) -> Span<'static> {
+    if colour { span.fg(level.color()) } else { span }
+}
+
+/// Pieces as a board line, coloured when `colour` is on.
+fn styled(pieces: Vec<Piece>, colour: bool) -> Line<'static> {
+    Line::from(
+        pieces
+            .into_iter()
+            .map(|p| match p {
+                Piece::Text(t) => Span::from(t),
+                Piece::Quiet(t) => Span::from(t).dim(),
+                Piece::Left(t, level) => tinted(Span::from(t), level, colour),
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The board's usage line in `room` columns: what is left of each
+/// provider's windows, tightest first; `None` when even the shortest form
+/// does not fit.
+#[must_use]
+pub fn line(readings: &[Reading], room: usize, zone: Zone) -> Option<Line<'static>> {
+    fitted(readings, now_secs(), zone, room).map(|p| styled(p, board_colour()))
+}
+
+/// "in 45m", "in 3h 20m", "in 2d 5h".
+fn until(secs: u64) -> String {
+    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    if days > 0 {
+        format!("in {days}d {hours}h")
+    } else if hours > 0 {
+        format!("in {hours}h {minutes}m")
+    } else {
+        format!("in {}m", secs.div_ceil(60))
+    }
+}
+
+/// The Usage view in `room` columns: each provider, then each of its
+/// windows, tightest first, with its bar, what is left and used, its reset
+/// and the time until it; `—` for what is not known.
+#[must_use]
+pub fn panel(readings: &[Reading], room: usize, zone: Zone) -> Vec<Line<'static>> {
+    panel_at(readings, now_secs(), room, zone, board_colour())
+}
+
+fn panel_at(
+    readings: &[Reading],
+    now: u64,
+    room: usize,
+    zone: Zone,
+    colour: bool,
+) -> Vec<Line<'static>> {
+    // "▕" "▏" and " 100% left · 100% used".
+    const FIXED: usize = 2 + 22;
+    let mut lines = Vec::new();
+    for (i, (provider, reading)) in by_provider(readings).enumerate() {
+        if i > 0 {
+            lines.push(Line::default());
+        }
+        let mut head = vec![Span::from(provider.to_string()).bold()];
+        let Some(r) = reading else {
+            head.push(Span::from(" · no reading yet").dim());
+            lines.push(Line::from(head));
+            lines.push(Line::from(vec![Span::raw("  "), Span::from("—").dim()]));
+            continue;
+        };
+        let read_at = r.windows.iter().map(|w| w.at).min().unwrap_or(now);
+        head.push(Span::from(format!(" · read {}", age(now.saturating_sub(read_at)))).dim());
+        lines.push(Line::from(head));
+        let windows = r.tightest_first();
+        let label_w = windows.iter().map(|w| w.label().width()).max().unwrap_or(0);
+        let cells = room.saturating_sub(2 + label_w + 2 + FIXED).clamp(4, 24);
+        let cells = u16::try_from(cells).unwrap_or(4);
+        let indent = " ".repeat(2 + label_w + 2);
+        for w in windows {
+            let left = w.remaining_percent();
+            let level = Level::of(left);
+            lines.push(Line::from(vec![
+                Span::raw(format!("  {:<label_w$}  ", w.label())),
+                tinted(Span::from(framed(left, cells)), level, colour),
+                tinted(Span::from(format!(" {left:.0}% left")), level, colour),
+                Span::from(format!(" · {:.0}% used", w.used_percent.clamp(0.0, 100.0))).dim(),
+            ]));
+            let reset = w.resets_at.map_or_else(
+                || "resets —".to_owned(),
+                |at| {
+                    format!(
+                        "resets {} · {}",
+                        reset_time(at, now, zone),
+                        until(at.saturating_sub(now))
+                    )
+                },
+            );
+            lines.push(Line::from(vec![
+                Span::raw(indent.clone()),
+                Span::from(reset).dim(),
+            ]));
+        }
+    }
+    lines
+}
+
+/// `kitchn usage` as text: one provider per line, every window with its
+/// bar, what is left and its reset; coloured when `look` allows.
+fn report(look: &Look, readings: &[Reading], now: u64, zone: Zone) -> String {
+    let name_w = Provider::ALL
+        .iter()
+        .map(|p| p.to_string().width())
+        .max()
+        .unwrap_or(0);
+    let mut text = String::new();
+    for (provider, reading) in by_provider(readings) {
+        let mut pieces = provider_pieces(provider, reading, now, zone, Detail::Full);
+        if let Some(Piece::Text(name)) = pieces.first_mut() {
+            *name = format!("{provider:<name_w$} ");
+        }
+        for p in &pieces {
+            match p {
+                Piece::Text(t) => text.push_str(t),
+                Piece::Quiet(t) => text.push_str(&look.paint(Tone::Dim, t)),
+                Piece::Left(t, level) => text.push_str(&look.paint(level.tone(), t)),
+            }
+        }
+        text.push('\n');
+    }
+    if readings.is_empty() {
+        text.push_str("no usage known yet: start a Claude session from kitchn, or use Codex\n");
+    }
+    text
+}
+
+/// A window as `kitchn usage --json` gives it: as kept, with what is left.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonWindow<'a> {
+    #[serde(flatten)]
+    window: &'a Window,
+    remaining_percent: f64,
+}
+
+/// A reading as `kitchn usage --json` gives it.
+#[derive(Serialize)]
+struct JsonReading<'a> {
+    provider: Provider,
+    windows: Vec<JsonWindow<'a>>,
+}
+
+fn json(readings: &[Reading]) -> Vec<JsonReading<'_>> {
+    readings
+        .iter()
+        .map(|r| JsonReading {
+            provider: r.provider,
+            windows: r
+                .windows
+                .iter()
+                .map(|window| JsonWindow {
+                    window,
+                    remaining_percent: window.remaining_percent(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// `kitchn usage`: what is left of each provider's windows, or the
+/// readings as JSON.
+///
+/// # Errors
+/// When kitchn's home cannot be found or the JSON cannot be written.
+pub fn run(as_json: bool) -> Result<()> {
+    let home = Home::from_env()?;
+    let readings = read(&home);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json(&readings))?);
+    } else {
+        print!(
+            "{}",
+            report(&Look::stdout(), &readings, now_secs(), Zone::local())
+        );
+    }
+    Ok(())
 }
 
 /// The time zone offset in seconds at an instant, for showing reset times;
@@ -877,203 +1245,11 @@ fn reset_time(at: u64, now: u64, zone: Zone) -> String {
 /// "2h ago", "3d ago".
 fn age(secs: u64) -> String {
     match secs {
+        s if s < 60 => "just now".to_owned(),
         s if s < 3_600 => format!("{}m ago", s / 60),
         s if s < 2 * 86_400 => format!("{}h ago", s / 3_600),
         s => format!("{}d ago", s / 86_400),
     }
-}
-
-fn pieces(readings: &[Reading], now: u64, zone: Zone, detail: Detail) -> Vec<Piece> {
-    let mut out = Vec::new();
-    for (i, r) in readings.iter().enumerate() {
-        if i > 0 {
-            out.push(Piece::Text("   ".into()));
-        }
-        out.push(Piece::Text(format!("{} ", r.provider)));
-        let tightest = r.tightest();
-        let shown: Vec<&Window> = match detail {
-            Detail::Full | Detail::NoReset => r.windows.iter().collect(),
-            Detail::Tightest | Detail::Bare => tightest.into_iter().collect(),
-        };
-        for (j, w) in shown.iter().enumerate() {
-            if j > 0 {
-                out.push(Piece::Quiet(" · ".into()));
-            }
-            out.push(Piece::Used(
-                format!("{:.0}%", w.used_percent),
-                Level::of(w.used_percent),
-            ));
-            out.push(Piece::Text(format!(" {}", w.label())));
-        }
-        if detail == Detail::Full
-            && let Some(reset) = tightest.and_then(|w| w.resets_at)
-        {
-            out.push(Piece::Quiet(format!(
-                " · resets {}",
-                reset_time(reset, now, zone)
-            )));
-        }
-        // The age of what is shown, not of a window left out.
-        let read_at = shown.iter().map(|w| w.at).min().unwrap_or(now);
-        let old = now.saturating_sub(read_at);
-        if detail != Detail::Bare && old >= STALE_SECS {
-            out.push(Piece::Quiet(format!(" · {}", age(old))));
-        }
-    }
-    out
-}
-
-/// The usage line in `width` columns: the most detail that fits.
-fn fitted(readings: &[Reading], now: u64, zone: Zone, width: usize) -> Vec<Piece> {
-    let levels = [
-        Detail::Full,
-        Detail::NoReset,
-        Detail::Tightest,
-        Detail::Bare,
-    ];
-    let mut last = Vec::new();
-    for detail in levels {
-        last = pieces(readings, now, zone, detail);
-        let len: usize = last.iter().map(|p| p.text().chars().count()).sum();
-        if len <= width {
-            break;
-        }
-    }
-    last
-}
-
-/// The text of the usage line, as `kitchn usage` prints it.
-fn plain(pieces: &[Piece]) -> String {
-    pieces.iter().map(Piece::text).collect()
-}
-
-/// The board's usage line in `width` columns; empty without readings.
-#[must_use]
-pub fn line(readings: &[Reading], width: u16, zone: Zone) -> Line<'static> {
-    let now = now_secs();
-    Line::from(
-        fitted(readings, now, zone, usize::from(width))
-            .into_iter()
-            .map(|p| match p {
-                Piece::Text(t) | Piece::Quiet(t) => Span::from(t).dim(),
-                Piece::Used(t, Level::Fine) => Span::from(t),
-                Piece::Used(t, Level::Amber) => Span::from(t).fg(crate::palette::WARN).bold(),
-                Piece::Used(t, Level::Red) => Span::from(t).fg(crate::palette::BAD).bold(),
-            })
-            .collect::<Vec<_>>(),
-    )
-}
-
-/// `kitchn usage`: the board's usage line, or the readings as JSON.
-///
-/// # Errors
-/// When kitchn's home cannot be found or the JSON cannot be written.
-pub fn run(json: bool) -> Result<()> {
-    let home = Home::from_env()?;
-    let readings = read(&home);
-    if json {
-        println!("{}", serde_json::to_string_pretty(&readings)?);
-    } else if readings.is_empty() {
-        println!("no usage known yet: start a Claude session from kitchn, or use Codex");
-    } else {
-        let look = crate::human::Look::stdout();
-        if look.terminal {
-            print!("{}", table(&look, &readings, now_secs(), Zone::local()));
-        } else {
-            // Into a pipe, the whole line, as scripts read it.
-            println!(
-                "{}",
-                plain(&fitted(&readings, now_secs(), Zone::local(), usize::MAX))
-            );
-        }
-    }
-    Ok(())
-}
-
-/// How many cells a usage bar has.
-const BAR: u32 = 9;
-
-/// `used` percent as a bar of [`BAR`] cells, each filled from half its share.
-fn bar(used: f64) -> String {
-    let cells = used.clamp(0.0, 100.0) / 100.0 * f64::from(BAR);
-    let filled = (1..=BAR).filter(|k| cells >= f64::from(*k) - 0.5).count();
-    let empty = (1..=BAR).count() - filled;
-    format!("{}{}", "▮".repeat(filled), "▯".repeat(empty))
-}
-
-/// `kitchn usage` on a terminal: the tightest limit in words, then each
-/// window with its share used, a bar and its reset.
-fn table(look: &crate::human::Look, readings: &[Reading], now: u64, zone: Zone) -> String {
-    use crate::human::{Cell, Table, Tone};
-    let tone = |used: f64| match Level::of(used) {
-        Level::Fine => None,
-        Level::Amber => Some(Tone::Owner),
-        Level::Red => Some(Tone::Failed),
-    };
-    let tightest = readings
-        .iter()
-        .filter_map(|r| r.tightest().map(|w| (r.provider, w)))
-        .max_by(|a, b| a.1.used_percent.total_cmp(&b.1.used_percent));
-    let summary = match tightest {
-        Some((who, w)) => {
-            let resets = w.resets_at.map_or_else(String::new, |r| {
-                format!(", resets {}", reset_time(r, now, zone))
-            });
-            let used = format!("{:.0}% used", w.used_percent);
-            match Level::of(w.used_percent) {
-                Level::Fine => format!(
-                    "every limit has room: the tightest is {who}'s {}, {used}{resets}",
-                    w.label()
-                ),
-                Level::Amber | Level::Red => {
-                    format!("{who} is near its {} limit: {used}{resets}", w.label())
-                }
-            }
-        }
-        None => "no limit read yet".to_owned(),
-    };
-    let mut rows = Table::default();
-    for r in readings {
-        for (i, w) in r.windows.iter().enumerate() {
-            let used = format!("{:.0}%", w.used_percent);
-            let mark = |c: Cell| match tone(w.used_percent) {
-                Some(t) => c.tone(t),
-                None => c,
-            };
-            let old = now.saturating_sub(w.at);
-            rows.row(vec![
-                Cell::new(if i == 0 {
-                    r.provider.to_string()
-                } else {
-                    String::new()
-                }),
-                Cell::new(w.label()),
-                mark(Cell::new(used).right()),
-                // A bar is decoration: only where colour may show.
-                mark(Cell::new(if look.fancy {
-                    bar(w.used_percent)
-                } else {
-                    String::new()
-                })),
-                Cell::new(w.resets_at.map_or_else(String::new, |at| {
-                    format!("resets {}", reset_time(at, now, zone))
-                }))
-                .tone(Tone::Dim),
-                Cell::new(if old >= STALE_SECS {
-                    format!("read {}", age(old))
-                } else {
-                    String::new()
-                })
-                .tone(Tone::Dim),
-            ]);
-        }
-    }
-    let mut text = format!("{summary}\n\n");
-    for line in rows.lines(look, 2) {
-        text.push_str(&line);
-        text.push('\n');
-    }
-    text
 }
 
 #[cfg(test)]
@@ -1160,9 +1336,12 @@ mod tests {
         let merged = merged(&both[..1], &both[1..]).unwrap_or_default();
         assert_eq!(merged, both.to_vec());
         let r = Reading::current(Provider::Claude, merged, NOW).map(|r| vec![r]);
-        assert_eq!(
-            plain(&fitted(&r.unwrap_or_default(), NOW, UTC, 100)),
-            "claude 34% wk · 12% wk+overage · resets 04:26"
+        let got = fit(&r.unwrap_or_default(), 200);
+        assert!(
+            got.starts_with(
+                "claude ▕██████▋░░░▏ 66% left wk · resets 04:26 · ▕████████▊░▏ 88% left wk+overage"
+            ),
+            "{got}"
         );
     }
 
@@ -1516,59 +1695,147 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn header_at_100_columns_shows_every_window_and_resets() {
-        // NOW is Wed 2026-12-23 04:26:40 UTC.
-        let got = plain(&fitted(&readings(61.0, NOW), NOW, UTC, 100));
-        assert_eq!(
-            got,
-            "claude 61% 5h · 34% wk · resets 05:26   codex 34% wk · resets Fri 04:26"
-        );
+    /// The usage line's text in `room` columns, "" when nothing fits.
+    fn fit(r: &[Reading], room: usize) -> String {
+        fitted(r, NOW, UTC, room).map_or_else(String::new, |p| plain(&p))
+    }
+
+    fn plain(pieces: &[Piece]) -> String {
+        pieces.iter().map(Piece::text).collect()
+    }
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
     #[test]
-    fn header_at_60_columns_drops_resets_then_windows() {
-        let got = plain(&fitted(&readings(61.0, NOW), NOW, UTC, 60));
-        assert_eq!(got, "claude 61% 5h · 34% wk   codex 34% wk");
-        let got = plain(&fitted(&readings(61.0, NOW), NOW, UTC, 30));
-        assert_eq!(got, "claude 61% 5h   codex 34% wk");
+    fn bars_fill_with_what_is_left_to_the_eighth_of_a_cell() {
+        assert_eq!(bar(0.0, 4), "░░░░");
+        assert_eq!(bar(50.0, 4), "██░░");
+        assert_eq!(bar(100.0, 4), "████");
+        // 73% of 4 cells is 23.4 eighths: two full cells and seven eighths.
+        assert_eq!(bar(73.0, 4), "██▉░");
+        // Of 10 cells, 58.4 eighths: seven full and a quarter.
+        assert_eq!(bar(73.0, 10), "███████▎░░");
+        assert_eq!(bar(1.0, 10), "▏░░░░░░░░░");
+        // Out of range clamps.
+        assert_eq!(bar(140.0, 6), "██████");
+        assert_eq!(bar(-3.0, 6), "░░░░░░");
+        // Each eighth of one cell has its own block.
+        for (k, block) in (1..=7).zip(EIGHTHS) {
+            assert_eq!(bar(f64::from(k) * 12.5, 1), block.to_string(), "{k}/8");
+        }
     }
 
     #[test]
-    fn header_colours_amber_at_80_and_red_at_95() {
-        let level = |used| {
-            pieces(&readings(used, NOW), NOW, UTC, Detail::Full)
-                .into_iter()
-                .find_map(|p| match p {
-                    Piece::Used(_, l) => Some(l),
-                    Piece::Text(_) | Piece::Quiet(_) => None,
-                })
+    fn a_bar_is_always_as_wide_as_asked() {
+        for cells in [0, 1, 4, 6, 10, 24] {
+            for left in 0..=100 {
+                let b = bar(f64::from(left), cells);
+                assert_eq!(b.chars().count(), usize::from(cells), "{left}% in {cells}");
+                assert_eq!(b.width(), usize::from(cells), "{left}% in {cells}");
+            }
+        }
+    }
+
+    #[test]
+    fn levels_are_green_above_half_yellow_to_a_fifth_red_below() {
+        assert_eq!(Level::of(100.0), Level::Plenty);
+        assert_eq!(Level::of(50.1), Level::Plenty);
+        assert_eq!(Level::of(50.0), Level::Low);
+        assert_eq!(Level::of(20.0), Level::Low);
+        assert_eq!(Level::of(19.9), Level::Short);
+        assert_eq!(Level::of(0.0), Level::Short);
+        let w = w(FIVE_HOURS, 87.0, NOW + 60, NOW);
+        assert!((w.remaining_percent() - 13.0).abs() < 1e-9);
+        let over = Window {
+            used_percent: 104.0,
+            ..w
         };
-        assert_eq!(level(79.9), Some(Level::Fine));
-        assert_eq!(level(80.0), Some(Level::Amber));
-        assert_eq!(level(94.9), Some(Level::Amber));
-        assert_eq!(level(95.0), Some(Level::Red));
-        let spans = line(&readings(96.0, NOW), 100, UTC).spans;
-        let red = spans.iter().find(|s| s.content == "96%");
-        assert_eq!(
-            red.and_then(|s| s.style.fg),
-            Some(ratatui::style::Color::Red)
+        assert!(over.remaining_percent().abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_line_says_what_is_left_tightest_first_then_shortens_to_fit() {
+        // NOW is Wed 2026-12-23 04:26:40 UTC. Claude has 39% of its five
+        // hours left and 66% of its week: the five hours come first.
+        let r = readings(61.0, NOW);
+        let full = "claude ▕███▉░░░░░░▏ 39% left 5h · resets 05:26 · ▕██████▋░░░▏ 66% left wk · resets Sat 04:26   codex ▕██████▋░░░▏ 66% left wk · resets Fri 04:26";
+        assert_eq!(fit(&r, 200), full);
+        let tightest = "claude ▕███▉░░░░░░▏ 39% left 5h · resets 05:26   codex ▕██████▋░░░▏ 66% left wk · resets Fri 04:26";
+        assert_eq!(fit(&r, full.width() - 1), tightest);
+        let compact = "claude ▕██▍░░░▏ 39% 5h   codex ▕████░░▏ 66% wk";
+        assert_eq!(fit(&r, tightest.width() - 1), compact);
+        let bare = "claude ▕█▌░░▏39% · codex ▕██▋░▏66%";
+        assert_eq!(fit(&r, compact.width() - 1), bare);
+        assert_eq!(shortest(&r), bare.width());
+        assert_eq!(fit(&r, bare.width()), bare);
+        assert_eq!(fit(&r, bare.width() - 1), "", "nothing fits: no line");
+    }
+
+    #[test]
+    fn a_window_with_most_left_never_comes_first() {
+        // The week is tighter than the five hours here.
+        let r = vec![Reading {
+            provider: Provider::Claude,
+            windows: vec![
+                w(FIVE_HOURS, 10.0, NOW + 3_600, NOW),
+                w(SEVEN_DAYS, 90.0, NOW + 3 * 86_400, NOW),
+            ],
+        }];
+        assert_eq!(fit(&r, 40), "claude ▕▋░░░░░▏ 10% wk   codex —");
+    }
+
+    #[test]
+    fn the_board_line_colours_by_what_is_left() {
+        let colour = |used| {
+            fitted(&readings(used, NOW), NOW, UTC, 40)
+                .map(|p| styled(p, true))
+                .and_then(|l| l.spans.into_iter().find(|s| s.content.starts_with('▕')))
+                .and_then(|s| s.style.fg)
+        };
+        assert_eq!(colour(40.0), Some(Color::Green));
+        assert_eq!(colour(50.0), Some(Color::Yellow));
+        assert_eq!(colour(80.0), Some(Color::Yellow));
+        assert_eq!(colour(81.0), Some(Color::Red));
+        assert_eq!(line(&readings(40.0, NOW), 20, UTC), None);
+    }
+
+    #[test]
+    fn board_bars_are_plain_with_colour_off() {
+        // NO_COLOR turns colour off: the same text, no colour on any span.
+        let pieces = fitted(&readings(90.0, NOW), NOW, UTC, 200).unwrap_or_default();
+        let on = styled(pieces.clone(), true);
+        let off = styled(pieces, false);
+        assert_eq!(text(&on), text(&off));
+        assert!(on.spans.iter().any(|s| s.style.fg.is_some()));
+        assert!(off.spans.iter().all(|s| s.style.fg.is_none()), "{off:?}");
+        let panel = panel_at(&readings(90.0, NOW), NOW, 60, UTC, false);
+        assert!(
+            panel
+                .iter()
+                .flat_map(|l| &l.spans)
+                .all(|s| s.style.fg.is_none()),
+            "{panel:?}"
+        );
+        let coloured = panel_at(&readings(90.0, NOW), NOW, 60, UTC, true);
+        assert!(
+            coloured
+                .iter()
+                .flat_map(|l| &l.spans)
+                .any(|s| s.style.fg == Some(Color::Red))
         );
     }
 
     #[test]
     fn a_stale_reading_shows_its_age() {
-        let fresh = plain(&fitted(&readings(61.0, NOW - 60), NOW, UTC, 100));
-        assert!(!fresh.contains("ago"), "{fresh}");
+        assert!(!fit(&readings(61.0, NOW - 60), 200).contains("ago"));
         let stale = readings(61.0, NOW - 2 * 3_600);
-        let got = plain(&fitted(&stale, NOW, UTC, 60));
-        assert_eq!(
-            got,
-            "claude 61% 5h · 34% wk · 2h ago   codex 34% wk · 2h ago"
-        );
-        // Narrower, the age stays and the other windows go.
-        let got = plain(&fitted(&stale, NOW, UTC, 50));
-        assert_eq!(got, "claude 61% 5h · 2h ago   codex 34% wk · 2h ago");
+        let compact = "claude ▕██▍░░░▏ 39% 5h · 2h ago   codex ▕████░░▏ 66% wk · 2h ago";
+        assert_eq!(fit(&stale, compact.width()), compact);
+        // The shortest form drops it.
+        assert_eq!(fit(&stale, 40), "claude ▕█▌░░▏39% · codex ▕██▋░▏66%");
+        assert_eq!(age(30), "just now");
         assert_eq!(age(15 * 60), "15m ago");
         assert_eq!(age(3 * 86_400), "3d ago");
     }
@@ -1583,11 +1850,40 @@ mod tests {
                 w(SEVEN_DAYS, 34.0, NOW + 3 * 86_400, NOW - 2 * 3_600),
             ],
         }];
-        assert_eq!(plain(&fitted(&r, NOW, UTC, 30)), "claude 96% 5h");
+        let compact = "claude ▕▎░░░░░▏ 4% 5h   codex —";
+        assert_eq!(fit(&r, compact.width()), compact);
+        // The shortest bar shows the eighth that is left, not a full cell.
+        assert_eq!(fit(&r, 25), "claude ▕▏░░░▏4% · codex —");
+        assert!(fit(&r, 200).ends_with("resets Sat 04:26 · 2h ago   codex —"));
+    }
+
+    #[test]
+    fn missing_data_shows_a_dash_never_a_bar() {
+        assert_eq!(fit(&[], 200), "claude —   codex —");
+        assert_eq!(fit(&[], 18), "claude —   codex —");
+        assert_eq!(fit(&[], 17), "");
+        let claude_only = vec![Reading {
+            provider: Provider::Claude,
+            windows: vec![Window {
+                resets_at: None,
+                ..w(FIVE_HOURS, 20.0, 0, NOW)
+            }],
+        }];
         assert_eq!(
-            plain(&fitted(&r, NOW, UTC, 100)),
-            "claude 96% 5h · 34% wk · resets 05:26 · 2h ago"
+            fit(&claude_only, 200),
+            "claude ▕████████░░▏ 80% left 5h · resets —   codex —"
         );
+        let panel = panel_at(&claude_only, NOW, 44, UTC, true);
+        let lines: Vec<String> = panel.iter().map(text).collect();
+        assert!(
+            lines.contains(&"  5h  resets —".replace("5h  ", "    ")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"codex · no reading yet".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(lines.contains(&"  —".to_owned()), "{lines:#?}");
     }
 
     #[test]
@@ -1609,55 +1905,93 @@ mod tests {
             None
         );
         assert_eq!(Reading::current(Provider::Codex, Vec::new(), NOW), None);
-        assert!(plain(&fitted(&[], NOW, UTC, 100)).is_empty());
     }
 
     #[test]
-    fn bars_fill_with_the_share_used() {
-        assert_eq!(bar(0.0), "▯▯▯▯▯▯▯▯▯");
-        assert_eq!(bar(50.0), "▮▮▮▮▮▯▯▯▯");
-        assert_eq!(bar(96.0), "▮▮▮▮▮▮▮▮▮");
-        assert_eq!(bar(140.0), "▮▮▮▮▮▮▮▮▮");
-        assert_eq!(bar(-3.0), "▯▯▯▯▯▯▯▯▯");
-    }
-
-    #[test]
-    fn the_terminal_table_names_the_tightest_limit_first() {
-        let look = crate::human::Look::plain("2027-01-01T00:00:00Z", "/h");
-        let readings = [
-            Reading {
-                provider: Provider::Claude,
-                windows: vec![
-                    w(300, 87.0, NOW + 3_600, NOW),
-                    w(10_080, 62.0, NOW + 2 * 86_400, NOW),
-                ],
-            },
-            Reading {
-                provider: Provider::Codex,
-                windows: vec![w(10_080, 96.0, NOW + 2 * 86_400, NOW - 3 * 3_600)],
-            },
-        ];
+    fn the_usage_view_shows_every_window_with_its_reset_and_time_until() {
+        let r = readings(61.0, NOW - 120);
+        let lines: Vec<String> = panel_at(&r, NOW, 60, UTC, true).iter().map(text).collect();
         assert_eq!(
-            table(&look, &readings, NOW, UTC),
-            "codex is near its wk limit: 96% used, resets Fri 04:26\n\
-             \n\
-             \x20 claude  5h  87%  resets 05:26\n\
-             \x20         wk  62%  resets Fri 04:26\n\
-             \x20 codex   wk  96%  resets Fri 04:26  read 3h ago\n"
+            lines,
+            [
+                "claude · read 2m ago",
+                "  5h  ▕█████████▍░░░░░░░░░░░░░░▏ 39% left · 61% used",
+                "      resets 05:26 · in 1h 0m",
+                "  wk  ▕███████████████▉░░░░░░░░▏ 66% left · 34% used",
+                "      resets Sat 04:26 · in 3d 0h",
+                "",
+                "codex · read 2m ago",
+                "  wk  ▕███████████████▉░░░░░░░░▏ 66% left · 34% used",
+                "      resets Fri 04:26 · in 2d 0h",
+            ]
         );
-        // On a terminal with colour, the bars repeat the shares.
-        let fancy = crate::human::Look {
+        // On a phone the bars shrink and every line fits.
+        for line in panel_at(&r, NOW, 44, UTC, true) {
+            assert!(line.width() <= 44, "{}", text(&line));
+        }
+        // Never narrower than four cells.
+        let tiny = panel_at(&r, NOW, 10, UTC, true);
+        assert_eq!(text(&tiny[1]), "  5h  ▕█▌░░▏ 39% left · 61% used");
+    }
+
+    #[test]
+    fn time_until_a_reset() {
+        assert_eq!(until(0), "in 0m");
+        assert_eq!(until(30), "in 1m");
+        assert_eq!(until(45 * 60), "in 45m");
+        assert_eq!(until(3 * 3_600 + 20 * 60), "in 3h 20m");
+        assert_eq!(until(2 * 86_400 + 5 * 3_600 + 59), "in 2d 5h");
+    }
+
+    #[test]
+    fn kitchn_usage_prints_one_provider_per_line_plain_into_a_pipe() {
+        let look = Look::plain("2027-01-01T00:00:00Z", "/h");
+        let r = readings(61.0, NOW);
+        let got = report(&look, &r, NOW, UTC);
+        assert_eq!(
+            got,
+            "claude ▕███▉░░░░░░▏ 39% left 5h · resets 05:26 · ▕██████▋░░░▏ 66% left wk · resets Sat 04:26\n\
+             codex  ▕██████▋░░░▏ 66% left wk · resets Fri 04:26\n"
+        );
+        assert!(!got.contains('\x1b'));
+        // On a terminal with colour (NO_COLOR unset), the bars are coloured.
+        let fancy = Look {
             fancy: true,
             ..look.clone()
         };
-        assert!(table(&fancy, &readings, NOW, UTC).contains("▮▮▮▮▮▮▮▮▯"));
-        let calm = [Reading {
-            provider: Provider::Claude,
-            windows: vec![w(300, 12.0, NOW + 3_600, NOW)],
-        }];
-        assert!(table(&look, &calm, NOW, UTC).starts_with(
-            "every limit has room: the tightest is claude's 5h, 12% used, resets 05:26\n"
-        ));
+        let coloured = report(&fancy, &readings(85.0, NOW), NOW, UTC);
+        assert!(coloured.contains("\x1b[31m▕█▌░░░░░░░░▏"), "{coloured}");
+        assert!(coloured.contains("\x1b[32m▕██████▋░░░▏"), "{coloured}");
+        let low = report(&fancy, &readings(60.0, NOW), NOW, UTC);
+        assert!(low.contains("\x1b[33m▕████░░░░░░▏"), "{low}");
+    }
+
+    #[test]
+    fn kitchn_usage_without_readings_shows_dashes_and_how_to_get_some() {
+        let look = Look::plain("2027-01-01T00:00:00Z", "/h");
+        assert_eq!(
+            report(&look, &[], NOW, UTC),
+            "claude —\ncodex  —\n\
+             no usage known yet: start a Claude session from kitchn, or use Codex\n"
+        );
+    }
+
+    #[test]
+    fn json_keeps_its_fields_and_adds_what_is_left() {
+        let r = readings(61.0, NOW);
+        let got = serde_json::to_value(json(&r)).unwrap_or_default();
+        let first = &got[0]["windows"][0];
+        assert_eq!(got[0]["provider"], "claude");
+        assert_eq!(first["minutes"], 300);
+        assert_eq!(first["usedPercent"], 61.0);
+        assert_eq!(first["remainingPercent"], 39.0);
+        assert_eq!(first["resetsAt"], NOW + 3_600);
+        assert_eq!(first["at"], NOW);
+        assert!(first.get("overage").is_none());
+        assert_eq!(
+            serde_json::to_value(json(&[])).ok(),
+            Some(serde_json::json!([]))
+        );
     }
 
     #[test]

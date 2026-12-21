@@ -1,0 +1,40 @@
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup        ● sous-chef   claude ▕▊░░░░░▏ 13% 5h   codex —   182 GB free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Usage
+ claude · read 1m ago
+   5h  ▕███▏░░░░░░░░░░░░░░░░░░░░▏ 13% left · 87% used
+       resets 16:35 · in 1h 35m
+   wk  ▕█████████▏░░░░░░░░░░░░░░▏ 38% left · 62% used
+       resets Mon 15:00 · in 3d 0h
+
+ codex · no reading yet
+   —
+
+ disk      182 GB free of 494 GB
+ watcher   ● running · pid 4242
+           since Fri Dec 18 09:12:03 2026
+ sous-chef ● acme running
+ kitchn    0.2.0
+
+ Watcher events
+ 2026-12-18T15:13:40Z info kitchn: cook #37 done
+ 2026-12-18T15:02:11Z warn kitchn status failed: timed out
+ 2026-12-18T14:40:05Z info kitchn: review #118 blocked
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc back   r refresh   [ ] views   q quit

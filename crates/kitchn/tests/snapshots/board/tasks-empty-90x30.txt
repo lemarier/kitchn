@@ -1,4 +1,5 @@
- kitchn acme    Tasks  Issues 3  Questions  Jobs 2  Memory 2  Setup      sous ●     182Gi
+ kitchn acme    Tasks  Issues 3  Questions  Jobs 2  Memory 2  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
   Nothing needs you and nothing is cooking.
 
@@ -26,5 +27,4 @@
 
 
 
-
- n new cook   / search   f filter   [ ] views   r refresh   q quit
+ n new cook   / search   f filter   [ ] views   u system   r refresh   q quit

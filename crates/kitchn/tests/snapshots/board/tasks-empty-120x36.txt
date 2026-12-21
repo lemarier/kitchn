@@ -1,4 +1,5 @@
- kitchn acme    Tasks  Issues 3  Questions  Jobs 2  Memory 2  Setup       ● acme   claude 87%  codex 96%     182Gi free
+ kitchn acme    Tasks  Issues 3  Questions  Jobs 2  Memory 2  Setup                        ● sous-chef      182 GB free
+ claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   Nothing needs you and nothing is cooking.
 
@@ -32,5 +33,4 @@
 
 
 
-
- n new cook   / search   f filter   [ ] views   r refresh   q quit
+ n new cook   / search   f filter   [ ] views   u system   r refresh   q quit

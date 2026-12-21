@@ -1,5 +1,6 @@
- Tasks 8  Issues 3  Q 2  J 2  Mem 2  Setup
- kitchn acme               sous ●     182Gi
+ kitchn · acme                  ● sous-chef
+ Tasks 8 · Issues 3 · Questions 2 · › Memory
+ claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  PROJECT MEMORY  notes from earlier work, …
 
@@ -45,6 +46,5 @@
 
 
 
-
  e edit file   ↑↓ select   r refresh
- [ ] views   q quit
+ [ ] views   u system   q quit

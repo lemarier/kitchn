@@ -1,5 +1,6 @@
- Tasks 8  Issues 3  Q 2  J 2  Mem 2  Setup
- kitchn acme               sous ●     182Gi
+ kitchn · acme                  ● sous-chef
+ Tasks 8 · Issues 3 · Questions 2 · More ›
+ claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  READY TO COOK                            3
  ▌#45    Retry failed webhook deliveries …
@@ -45,6 +46,5 @@
 
 
 
-
  ⏎ cook   ↑↓ select   r refresh   [ ] views
- q quit
+ u system   q quit

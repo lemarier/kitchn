@@ -1,4 +1,4 @@
- kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup                          ● acme   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup   ● sous-chef   claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00   182 GB free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   YOU
   ▌ GitHub account  ‹ dana-acme ›                                                                                                                                                               global
@@ -47,4 +47,4 @@
   The gh login kitchn and its agents use (gh auth login adds one).
 
 
- ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views
+ ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views   u system

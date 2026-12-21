@@ -571,8 +571,8 @@ enum Command {
     /// always succeeds.
     #[command(hide = true)]
     Statusline,
-    /// Claude's and Codex's remaining usage: each window's used share and
-    /// when the tightest resets.
+    /// Claude's and Codex's remaining usage: what is left of each window,
+    /// as a bar and a percentage, and when it resets.
     Usage {
         /// The readings as JSON.
         #[arg(long)]

@@ -44,10 +44,18 @@ pub(super) enum Screen {
     AllProjects,
     /// The confirm box of an answer, over the Tasks list.
     Confirm,
+    /// The System view (`u`), every provider read.
+    System,
+    /// The System view with no reading from Codex.
+    SystemMissing,
+    /// A phone's More page.
+    More,
+    /// Jobs, opened from the More page.
+    MoreJobs,
 }
 
 impl Screen {
-    const EVERY: [Self; 13] = [
+    const EVERY: [Self; 17] = [
         Self::Active,
         Self::NeedsYou,
         Self::Everything,
@@ -61,15 +69,24 @@ impl Screen {
         Self::SetupPicker,
         Self::AllProjects,
         Self::Confirm,
+        Self::System,
+        Self::SystemMissing,
+        Self::More,
+        Self::MoreJobs,
     ];
 
     /// The sizes it is drawn at: the open picker at a roomy pane, the
     /// narrow one and a phone's.
     const fn sizes(self) -> &'static [(u16, u16)] {
         match self {
-            Self::SetupPicker => &[(140, 40), (90, 30), (44, 50)],
-            Self::Active
-            | Self::NeedsYou
+            // The header's usage beside the tabs, then on its own row.
+            Self::SetupPicker | Self::SystemMissing => &[(140, 40), (90, 30), (44, 50)],
+            // The phone's header, and the narrowest wide one.
+            Self::System => &[(140, 40), (90, 30), (60, 40), (44, 50)],
+            Self::Active => &[(120, 36), (200, 50), (90, 30), (60, 40), (44, 50)],
+            // Only a phone has the More page.
+            Self::More | Self::MoreJobs => &[(44, 50)],
+            Self::NeedsYou
             | Self::Everything
             | Self::Empty
             | Self::Detail
@@ -99,6 +116,10 @@ impl Screen {
             Self::SetupPicker => "setup-picker",
             Self::AllProjects => "all-projects",
             Self::Confirm => "confirm",
+            Self::System => "system",
+            Self::SystemMissing => "system-missing",
+            Self::More => "more",
+            Self::MoreJobs => "more-jobs",
         }
     }
 }
@@ -170,6 +191,21 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
         Screen::Confirm => {
             press(&mut app, KeyCode::Char('2'));
             press(&mut app, KeyCode::Enter);
+        }
+        Screen::System => {
+            press(&mut app, KeyCode::Char('u'));
+        }
+        Screen::More => app.overlay = super::Overlay::More,
+        Screen::MoreJobs => {
+            app.overlay = super::Overlay::More;
+            press(&mut app, KeyCode::Char('1'));
+        }
+        Screen::SystemMissing => {
+            let mut snap = house.snap.clone();
+            snap.usage
+                .retain(|r| r.provider == crate::usage::Provider::Claude);
+            app.take(snap);
+            press(&mut app, KeyCode::Char('u'));
         }
     }
     app.receive_now();

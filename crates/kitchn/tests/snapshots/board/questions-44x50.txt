@@ -1,5 +1,6 @@
- Tasks 8  Issues 3  Q 2  J 2  Mem 2  Setup
- kitchn acme               sous ●     182Gi
+ kitchn · acme                  ● sous-chef
+ Tasks 8 · Issues 3 · Questions 2 · More ›
+ claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  WAITING                                  2
  ▌? Q3 sous-chef · acme           → you 24m
@@ -44,7 +45,6 @@
 
 
 
-
  ⏎ answer   ↑↓ choose
  3 type your own answer   ←→ question
- a answered   [ ] views   q quit
+ a answered   [ ] views   u system   q quit

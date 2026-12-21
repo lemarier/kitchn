@@ -59,8 +59,22 @@ fn draw_with(app: &App, frame: &mut Frame, key_height: usize) -> usize {
     .areas(frame.area());
     draw_head(app, frame, head, &plan);
     let now = crate::util::now_utc();
+    match app.overlay {
+        super::Overlay::Shut => view(app, frame, body, &now),
+        super::Overlay::More => super::system::draw_more(app, frame, body),
+        super::Overlay::System => super::system::draw_system(app, frame, body),
+    }
+    draw_status(app, frame, status, status_lines);
+    let keys = bar_keys(app, phone);
+    let key_rows = crate::board_keys::rows(&keys, room, usize::from(bar.height));
+    draw_keys(app, frame, bar, &keys, &key_rows, room);
+    crate::board_keys::rows(&keys, room, most).len()
+}
+
+/// The current view in the body.
+fn view(app: &App, frame: &mut Frame, body: Rect, now: &str) {
     match app.view {
-        View::Tasks => tasks(app, frame, body, &now),
+        View::Tasks => tasks(app, frame, body, now),
         View::Issues => app.issues.draw(frame, body, app.project.is_some()),
         View::Questions => match &app.snap {
             Some(s) => {
@@ -70,12 +84,12 @@ fn draw_with(app: &App, frame: &mut Frame, key_height: usize) -> usize {
                 } else {
                     s.answered.len()
                 };
-                app.inbox.draw(frame, body, shown, others, &now);
+                app.inbox.draw(frame, body, shown, others, now);
             }
             None => quiet_text(frame, body, "reading questions…"),
         },
         View::Jobs => match &app.snap {
-            Some(s) => super::jobs::draw(frame, look::inset(body, 1), &s.jobs, &now),
+            Some(s) => super::jobs::draw(frame, look::inset(body, 1), &s.jobs, now),
             None => quiet_text(frame, body, "reading jobs…"),
         },
         View::Memory => app.memory.draw(frame, look::inset(body, 1)),
@@ -84,11 +98,6 @@ fn draw_with(app: &App, frame: &mut Frame, key_height: usize) -> usize {
             None => quiet_text(frame, body, "reading settings and GitHub accounts…"),
         },
     }
-    draw_status(app, frame, status, status_lines);
-    let keys = bar_keys(app, phone);
-    let key_rows = crate::board_keys::rows(&keys, room, usize::from(bar.height));
-    draw_keys(app, frame, bar, &keys, &key_rows, room);
-    crate::board_keys::rows(&keys, room, most).len()
 }
 
 /// The key bar's entries in the order they show. On a phone the ones a
@@ -155,23 +164,14 @@ fn quiet_text(frame: &mut Frame, area: Rect, text: &str) {
     );
 }
 
-/// A view's tab: its name and its count (Tasks: the open ones, settled
-/// aside; Issues: ready ones; Questions: open ones; Memory: proposals and
-/// drafts), the shown one in the accent. `short` names it in a few
-/// letters, for a phone.
-fn view_tab(app: &App, view: View, short: bool) -> Vec<Span<'static>> {
+/// A view's name and its count, unpadded (Tasks: the open ones, settled
+/// aside; Issues: ready ones; Questions: open ones; Jobs: running ones;
+/// Memory: proposals and drafts); a count shows only when nonzero. `on`
+/// marks the shown view in the accent.
+pub(super) fn view_label(app: &App, view: View) -> Vec<Span<'static>> {
     let snap = app.snap.as_ref();
-    let on = app.view == view;
-    let name = Span::from(format!(
-        " {} ",
-        if short { view.short() } else { view.name() }
-    ));
-    let mut label = vec![if on {
-        name.fg(ACCENT).bold().underlined()
-    } else {
-        name
-    }];
-    let count = |n: usize, color| (n > 0).then(|| Span::from(format!("{n} ")).fg(color).bold());
+    let mut label = vec![Span::from(view.name())];
+    let count = |n: usize, color| (n > 0).then(|| Span::from(format!(" {n}")).fg(color).bold());
     match view {
         // The open tasks: settled ones wait behind `f`.
         View::Tasks => label.extend(count(
@@ -179,9 +179,9 @@ fn view_tab(app: &App, view: View, short: bool) -> Vec<Span<'static>> {
             ratatui::style::Color::Reset,
         )),
         // Not read yet is not zero.
-        View::Issues if app.issues.loading() => label.push(Span::from("… ").dim()),
+        View::Issues if app.issues.loading() => label.push(Span::from(" …").dim()),
         // A failed or partial read is never a count.
-        View::Issues if app.issues.failed() => label.push(Span::from("! ").fg(BAD).bold()),
+        View::Issues if app.issues.failed() => label.push(Span::from(" !").fg(BAD).bold()),
         View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
         View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
         // The running jobs, in the asking colour when one has gone quiet.
@@ -199,11 +199,7 @@ fn view_tab(app: &App, view: View, short: bool) -> Vec<Span<'static>> {
             label.extend(count(running, color));
         }
         View::Memory if app.memory.over_cap() => {
-            label.push(
-                Span::from(if short { "! " } else { "over cap " })
-                    .fg(BAD)
-                    .bold(),
-            );
+            label.push(Span::from(" over cap").fg(BAD).bold());
         }
         View::Memory => label.extend(count(app.memory.pending(), ASK)),
         View::Setup => {}
@@ -211,73 +207,201 @@ fn view_tab(app: &App, view: View, short: bool) -> Vec<Span<'static>> {
     label
 }
 
+/// Marks a tab's name as the one shown.
+fn shown(mut label: Vec<Span<'static>>, on: bool) -> Vec<Span<'static>> {
+    if on && let Some(name) = label.first_mut() {
+        *name = name.clone().fg(ACCENT).bold().underlined();
+    }
+    label
+}
+
+/// Whether `view` is the one on screen: no page is open over it.
+fn on_screen(app: &App, view: View) -> bool {
+    app.view == view && app.overlay == super::Overlay::Shut
+}
+
+/// A view's tab in a wide header: its label with a space each side.
+fn view_tab(app: &App, view: View) -> Vec<Span<'static>> {
+    let mut tab = vec![Span::raw(" ")];
+    tab.extend(shown(view_label(app, view), on_screen(app, view)));
+    tab.push(Span::raw(" "));
+    tab
+}
+
 /// The width of some spans.
 fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
-/// The board's name: ` kitchn acme`.
-fn board_name(app: &App) -> Vec<Span<'static>> {
+/// The board's name: ` kitchn acme`, or ` kitchn · acme` on a phone.
+fn board_name(app: &App, phone: bool) -> Vec<Span<'static>> {
     vec![
-        Span::from(" kitchn ").bold(),
+        Span::from(if phone { " kitchn · " } else { " kitchn " }).bold(),
         Span::from(app.title.clone()).fg(ACCENT).bold(),
     ]
 }
 
+/// One entry of a tab row: what a tap on it does (none for a separator)
+/// and how it shows.
+type Tab = (Option<Hit>, Vec<Span<'static>>);
+
 /// How the header lays out at a width.
 pub(super) struct HeadPlan {
-    /// The views' tabs, by row; one row on the board's own line when
-    /// `stacked` is false.
-    pub(super) rows: Vec<Vec<(View, Vec<Span<'static>>)>>,
+    /// The tab rows; one row on the board's own line when neither
+    /// `stacked` nor `phone`.
+    pub(super) rows: Vec<Vec<Tab>>,
     /// The views have rows of their own above the board's name: the line
     /// was too narrow for both.
     pub(super) stacked: bool,
+    /// A phone: the board's name and the sous-chef first, then the tabs
+    /// (the views that do not fit behind More), then usage.
+    pub(super) phone: bool,
+    /// Usage has a row of its own: it did not fit beside the name, or this
+    /// is a phone.
+    pub(super) usage_row: bool,
 }
 
 impl HeadPlan {
     /// The header's rows, its rule under them included.
     fn height(&self) -> u16 {
-        let rows = if self.stacked {
+        let rows = if self.stacked || self.phone {
             self.rows.len().saturating_add(1)
         } else {
             1
         };
+        let rows = rows.saturating_add(usize::from(self.usage_row));
         u16::try_from(rows.saturating_add(1)).unwrap_or(u16::MAX)
     }
 }
 
-/// The header at `width` columns: the board's name and every view on one
-/// line when they fit; else the views on rows of their own (short names
-/// when the full ones do not fit one row), the name under them. A view is
-/// never off-screen.
+/// The header at `width` columns. Wide: the board's name and every view
+/// on one line when they fit, else the views on rows of their own above
+/// the name; usage beside the name when it fits, else on a row of its own.
+/// On a phone: the name and the sous-chef, then Tasks, Issues, Questions
+/// and More (the other views and System), then usage. Usage and every view
+/// are always on screen, or one tap away behind More.
 pub(super) fn head_plan(app: &App, width: u16) -> HeadPlan {
-    let width = usize::from(width);
-    let tabs = |short| {
-        View::ALL
-            .into_iter()
-            .map(|v| (v, view_tab(app, v, short)))
-            .collect::<Vec<_>>()
-    };
-    let full = tabs(false);
-    let full_w: usize = full.iter().map(|(_, t)| spans_width(t)).sum();
-    if spans_width(&board_name(app)) + 3 + full_w <= width {
+    if width < look::PHONE {
         return HeadPlan {
-            rows: vec![full],
+            rows: phone_rows(app, usize::from(width)),
             stacked: false,
+            phone: true,
+            usage_row: true,
         };
     }
-    let tabs = if full_w <= width { full } else { tabs(true) };
-    let mut rows: Vec<Vec<(View, Vec<Span<'static>>)>> = Vec::new();
+    let mut plan = tab_plan(app, width);
+    let name = spans_width(&board_name(app, false));
+    let left = if plan.stacked {
+        name
+    } else {
+        let tabs: usize = plan
+            .rows
+            .iter()
+            .flatten()
+            .map(|(_, t)| spans_width(t))
+            .sum();
+        name + 3 + tabs
+    };
+    let room = usize::from(width).saturating_sub(left + 2);
+    plan.usage_row = app
+        .snap
+        .as_ref()
+        .is_some_and(|s| head_right(app, s, room, true).usage.is_none());
+    plan
+}
+
+/// Entries on rows of at most `width` columns, each row after a space; a
+/// separator never starts a row.
+fn wrap(entries: Vec<Tab>, width: usize) -> Vec<Vec<Tab>> {
+    let mut rows: Vec<Vec<Tab>> = Vec::new();
     let mut used = 0;
-    for (view, tab) in tabs {
+    for (hit, spans) in entries {
+        let w = spans_width(&spans);
+        match rows.last_mut() {
+            Some(row) if used + w <= width => {
+                row.push((hit, spans));
+                used += w;
+            }
+            // A separator at a row's end is dropped with the break.
+            Some(_) if hit.is_none() => used = usize::MAX / 2,
+            Some(_) | None => {
+                rows.push(vec![(None, vec![Span::raw(" ")]), (hit, spans)]);
+                used = w + 1;
+            }
+        }
+    }
+    rows
+}
+
+/// The phone's tab row: Tasks, Issues and Questions, then More, which
+/// names the view or page behind it that shows (`More › Jobs`, or `› Jobs`
+/// when that does not fit); on more rows only when even that is too wide.
+fn phone_rows(app: &App, width: usize) -> Vec<Vec<Tab>> {
+    use super::Overlay;
+    let behind = match app.overlay {
+        Overlay::System => Some("System"),
+        Overlay::More => None,
+        Overlay::Shut => match app.view {
+            View::Jobs | View::Memory | View::Setup => Some(app.view.name()),
+            View::Tasks | View::Issues | View::Questions => None,
+        },
+    };
+    let more_on =
+        app.overlay != Overlay::Shut || matches!(app.view, View::Jobs | View::Memory | View::Setup);
+    let entries = |more: String| {
+        let mut list: Vec<Tab> = Vec::new();
+        for view in [View::Tasks, View::Issues, View::Questions] {
+            list.push((
+                Some(Hit::View(view)),
+                shown(view_label(app, view), on_screen(app, view)),
+            ));
+            list.push((None, vec![Span::styled(" · ", quiet())]));
+        }
+        list.push((Some(Hit::More), shown(vec![Span::from(more)], more_on)));
+        list
+    };
+    let forms = match behind {
+        Some(name) => vec![format!("More › {name}"), format!("› {name}")],
+        None => vec!["More ›".to_owned()],
+    };
+    let mut tightest = Vec::new();
+    for form in forms {
+        let row = entries(form);
+        if row.iter().map(|(_, s)| spans_width(s)).sum::<usize>() < width {
+            return wrap(row, width);
+        }
+        tightest = row;
+    }
+    wrap(tightest, width)
+}
+
+/// The views' rows at `width` columns, as [`head_plan`] lays them out.
+fn tab_plan(app: &App, width: u16) -> HeadPlan {
+    let width = usize::from(width);
+    let tabs: Vec<Tab> = View::ALL
+        .into_iter()
+        .map(|v| (Some(Hit::View(v)), view_tab(app, v)))
+        .collect();
+    let tabs_w: usize = tabs.iter().map(|(_, t)| spans_width(t)).sum();
+    if spans_width(&board_name(app, false)) + 3 + tabs_w <= width {
+        return HeadPlan {
+            rows: vec![tabs],
+            stacked: false,
+            phone: false,
+            usage_row: false,
+        };
+    }
+    let mut rows: Vec<Vec<Tab>> = Vec::new();
+    let mut used = 0;
+    for (hit, tab) in tabs {
         let w = spans_width(&tab);
         match rows.last_mut() {
             Some(row) if used + w <= width => {
-                row.push((view, tab));
+                row.push((hit, tab));
                 used += w;
             }
             Some(_) | None => {
-                rows.push(vec![(view, tab)]);
+                rows.push(vec![(hit, tab)]);
                 used = w;
             }
         }
@@ -285,50 +409,100 @@ pub(super) fn head_plan(app: &App, width: u16) -> HeadPlan {
     HeadPlan {
         rows,
         stacked: true,
+        phone: false,
+        usage_row: false,
     }
 }
 
+/// The tab rows as lines from column `x` of row `y` on, each tab's place
+/// kept for taps.
+fn tab_lines(rows: &[Vec<Tab>], x: u16, y: u16, hits: &mut Vec<(Rect, Hit)>) -> Vec<Line<'static>> {
+    let mut lines = Vec::with_capacity(rows.len());
+    for (r, row) in rows.iter().enumerate() {
+        let y = y.saturating_add(u16::try_from(r).unwrap_or(u16::MAX));
+        let mut x = x;
+        let mut spans = Vec::new();
+        for (hit, tab) in row {
+            let w = u16::try_from(spans_width(tab)).unwrap_or(u16::MAX);
+            if let Some(hit) = hit {
+                hits.push((Rect::new(x, y, w, 1), *hit));
+            }
+            x = x.saturating_add(w);
+            spans.extend(tab.iter().cloned());
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
 /// The header: the board, the views with their counts, then the
-/// sous-chefs, usage at its tightest, disk and the read's age, against the
-/// right edge. Each view's place is kept for clicks.
+/// sous-chefs, usage, disk and the read's age, against the right edge (on
+/// a phone: the board and the sous-chef, the tabs, then usage). Each tab's
+/// and the usage's place is kept for taps.
 fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
     let width = usize::from(area.width);
     let mut lines = Vec::new();
     let mut hits = Vec::new();
-    let mut name = board_name(app);
-    let (first_x, first_y) = if plan.stacked {
-        (area.x, area.y)
+    let row = |n: usize| area.y.saturating_add(u16::try_from(n).unwrap_or(u16::MAX));
+    let column = |n: usize| area.x.saturating_add(u16::try_from(n).unwrap_or(u16::MAX));
+    let cells = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    if plan.phone {
+        let left = board_name(app, true);
+        let right = app
+            .snap
+            .as_ref()
+            .map(|s| phone_right(s, width.saturating_sub(spans_width(&left) + 2)))
+            .unwrap_or_default();
+        lines.push(spread(left, right, width));
+        lines.extend(tab_lines(&plan.rows, area.x, row(1), &mut hits));
     } else {
-        name.push(Span::raw("   "));
-        let used = u16::try_from(spans_width(&name)).unwrap_or(u16::MAX);
-        (area.x.saturating_add(used), area.y)
-    };
-    let mut tab_rows = Vec::new();
-    for (r, row) in plan.rows.iter().enumerate() {
-        let y = first_y.saturating_add(u16::try_from(r).unwrap_or(u16::MAX));
-        let mut x = first_x;
-        let mut spans = Vec::new();
-        for (view, tab) in row {
-            let w = u16::try_from(spans_width(tab)).unwrap_or(u16::MAX);
-            hits.push((Rect::new(x, y, w, 1), Hit::View(*view)));
-            x = x.saturating_add(w);
-            spans.extend(tab.iter().cloned());
+        let mut left = board_name(app, false);
+        if plan.stacked {
+            lines.extend(tab_lines(&plan.rows, area.x, area.y, &mut hits));
+        } else {
+            left.push(Span::raw("   "));
+            let x = column(spans_width(&left));
+            let tabs = tab_lines(&plan.rows, x, area.y, &mut hits);
+            left.extend(tabs.into_iter().flat_map(|l| l.spans));
         }
-        tab_rows.push(spans);
+        let right = app
+            .snap
+            .as_ref()
+            .map(|s| {
+                head_right(
+                    app,
+                    s,
+                    width.saturating_sub(spans_width(&left) + 2),
+                    !plan.usage_row,
+                )
+            })
+            .unwrap_or_default();
+        if let Some((at, w)) = right.usage {
+            // Against the right edge.
+            let start = width.saturating_sub(spans_width(&right.spans)) + at;
+            hits.push((
+                Rect::new(column(start), row(lines.len()), cells(w), 1),
+                Hit::System,
+            ));
+        }
+        lines.push(spread(left, right.spans, width));
+    }
+    if plan.usage_row {
+        let usage = app
+            .snap
+            .as_ref()
+            .and_then(|s| crate::usage::line(&s.usage, width.saturating_sub(2), app.zone));
+        let mut line = Line::raw(" ");
+        if let Some(usage) = usage {
+            hits.push((
+                Rect::new(column(1), row(lines.len()), cells(usage.width()), 1),
+                Hit::System,
+            ));
+            line.spans.extend(usage.spans);
+        }
+        lines.push(line);
     }
     app.hits.borrow_mut().extend(hits);
-    let mut left = name;
-    if plan.stacked {
-        lines.extend(tab_rows.into_iter().map(Line::from));
-    } else {
-        left.extend(tab_rows.into_iter().flatten());
-    }
-    let right = app
-        .snap
-        .as_ref()
-        .map(|s| head_right(app, s, width.saturating_sub(spans_width(&left) + 2)))
-        .unwrap_or_default();
-    lines.push(spread(left, right, width));
     frame.render_widget(
         Paragraph::new(lines).block(
             Block::default()
@@ -339,24 +513,44 @@ fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
     );
 }
 
+/// A phone's name line, right side: the sous-chef (by name, else as dots)
+/// and unreadable tasks; no disk, which the System view shows.
+fn phone_right(snap: &Snapshot, room: usize) -> Vec<Span<'static>> {
+    let unreadable = if snap.errors.is_empty() {
+        String::new()
+    } else {
+        format!("  {} unreadable", snap.errors.len())
+    };
+    let sous = [true, false]
+        .into_iter()
+        .map(|named| super::system::sous_label(snap, named))
+        .find(|s| look::width(s) + unreadable.len() < room)
+        .unwrap_or_default();
+    let mut right = vec![Span::from(sous).fg(GOOD)];
+    if !unreadable.is_empty() {
+        right.push(Span::from(unreadable).fg(BAD).bold());
+    }
+    right.push(Span::raw(" "));
+    if spans_width(&right) > room {
+        return Vec::new();
+    }
+    right
+}
+
+/// The header's right side, and where its usage is in it.
+#[derive(Default)]
+struct Right {
+    spans: Vec<Span<'static>>,
+    /// The usage line's first column in `spans` and its width, when shown.
+    usage: Option<(usize, usize)>,
+}
+
 /// The header's right side in at most `room` columns: the sous-chefs by
-/// name or as dots, usage in full or each agent's tightest window, disk,
-/// the read's age, unreadable tasks.
-fn head_right(app: &App, snap: &Snapshot, room: usize) -> Vec<Span<'static>> {
-    let named = snap
-        .sous
-        .iter()
-        .map(|s| {
-            let fresh = if s.fresh { " fresh" } else { "" };
-            format!("{} {}{fresh}", if s.alive { "●" } else { "○" }, s.name)
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let dots: String = snap
-        .sous
-        .iter()
-        .map(|s| if s.alive { "●" } else { "○" })
-        .collect();
+/// name or as dots, then, with `usage`, what is left of each provider's
+/// usage in the most detail that fits, then disk, the read's age and
+/// unreadable tasks. Usage that does not fit is left out, which
+/// [`head_plan`] gives a row of its own.
+fn head_right(app: &App, snap: &Snapshot, room: usize, usage: bool) -> Right {
     let unreadable = if snap.errors.is_empty() {
         String::new()
     } else {
@@ -367,12 +561,19 @@ fn head_right(app: &App, snap: &Snapshot, room: usize) -> Vec<Span<'static>> {
         (Some(t), None) => format!(" · read {}s ago", t.elapsed().as_secs()),
         (Some(_) | None, _) => String::new(),
     };
-    let usage = tight_usage(snap);
-    let usage_w: usize = usage.iter().map(Span::width).sum();
+    let usage_w = if usage {
+        crate::usage::shortest(&snap.usage)
+    } else {
+        0
+    };
+    let free = snap
+        .disk
+        .map_or_else(|| "disk —".to_owned(), super::system::Disk::free_text);
+    let named = super::system::sous_label(snap, true);
     let options = [
-        (named.clone(), format!("   {} free{ago} ", snap.free)),
-        (named, format!("  {} free ", snap.free)),
-        (format!("sous {dots}"), format!("  {} ", snap.free)),
+        (named.clone(), format!("   {free}{ago} ")),
+        (named, format!("  {free} ")),
+        (super::system::sous_label(snap, false), format!("  {free} ")),
     ];
     let (sous, tail) = options
         .iter()
@@ -380,46 +581,32 @@ fn head_right(app: &App, snap: &Snapshot, room: usize) -> Vec<Span<'static>> {
         .or(options.last())
         .cloned()
         .unwrap_or_default();
-    let usage_room = room.saturating_sub(look::width(&sous) + look::width(&tail) + 3);
-    let full = crate::usage::line(
-        &snap.usage,
-        u16::try_from(usage_room).unwrap_or(0),
-        app.zone,
-    );
     let mut right = vec![Span::from(sous).fg(GOOD), Span::raw("   ")];
-    if full.width() <= usage_room && full.width() > usage_w {
-        right.extend(full.spans);
-    } else if usage_w <= usage_room {
-        right.extend(usage);
+    let mut at = None;
+    if usage {
+        let usage_room =
+            room.saturating_sub(spans_width(&right) + look::width(&tail) + unreadable.len());
+        if let Some(line) = crate::usage::line(&snap.usage, usage_room, app.zone) {
+            at = Some((spans_width(&right), line.width()));
+            right.extend(line.spans);
+        }
     }
     if !unreadable.is_empty() {
         right.push(Span::from(unreadable).fg(BAD).bold());
     }
-    right.push(Span::styled(tail, quiet()));
-    let w: usize = right.iter().map(Span::width).sum();
-    if w > room {
+    right.push(if snap.disk.is_some_and(super::system::Disk::low) {
+        Span::from(tail).fg(crate::palette::WARN).bold()
+    } else {
+        Span::styled(tail, quiet())
+    });
+    if spans_width(&right) > room {
         // Not even dots and disk fit: the views keep the line.
-        return Vec::new();
+        return Right::default();
     }
-    right
-}
-
-/// Each agent's tightest window, its percent alone: `claude 87%  codex 96%`.
-fn tight_usage(snap: &Snapshot) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    for r in &snap.usage {
-        let used = r.windows.iter().map(|w| w.used_percent).fold(0.0, f64::max);
-        let color = if used >= 95.0 {
-            BAD
-        } else if used >= 80.0 {
-            ASK
-        } else {
-            ratatui::style::Color::Reset
-        };
-        spans.push(Span::styled(format!("{} ", r.provider), quiet()));
-        spans.push(Span::from(format!("{used:.0}%  ")).fg(color).bold());
+    Right {
+        spans: right,
+        usage: at,
     }
-    spans
 }
 
 /// Most rows a message takes on the status line; the rest is cut.

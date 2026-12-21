@@ -1,4 +1,5 @@
  kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
  WAITING                                                                                2
  ▌? Q3 sous-chef · acme                                                         → you 24m
@@ -17,7 +18,6 @@
  ── what a yes sends
  cook #35 · dana/paginate-the-audit-log-endpoint
  3 commits on a branch never pushed  ·  3 files +246 −37
-   9c1e2a4 test(audit): cover cursor edges
  ↓ more below: ⇧↓ scrolls
 
  ── your answer

@@ -1,5 +1,6 @@
- Tasks 9  Issues  Q 3  J 2  Mem  Setup
- kitchn all projects      sous ●●     182Gi
+ kitchn · all projects  ● acme ● demo fresh
+ Tasks 9 · Issues · Questions 3 · More ›
+ claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  NEEDS YOU                                4
  ▌? demo Q1  The onboarding plan has…   48m
@@ -45,6 +46,5 @@
 
 
 
-
  1 choose   / search   f filter   ↑↓ move
- [ ] views   r refresh   q quit
+ [ ] views   u system   r refresh   q quit

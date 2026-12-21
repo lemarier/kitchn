@@ -541,7 +541,19 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         answered,
         sous,
         folded_working: false,
-        free: "182Gi".into(),
+        disk: Some(super::system::Disk {
+            free: 182_000_000_000,
+            total: 494_000_000_000,
+        }),
+        watcher: Some(crate::watch::Watcher {
+            pid: "4242".into(),
+            since: Some("Fri Dec 18 09:12:03 2026".into()),
+        }),
+        events: vec![
+            "2026-12-18T15:13:40Z info kitchn: cook #37 done".into(),
+            "2026-12-18T15:02:11Z warn kitchn status failed: timed out".into(),
+            "2026-12-18T14:40:05Z info kitchn: review #118 blocked".into(),
+        ],
         usage: usage(),
         jobs: jobs(project),
         errors: Vec::new(),

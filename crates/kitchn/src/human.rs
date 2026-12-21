@@ -24,6 +24,8 @@ pub enum Tone {
     Work,
     /// Done: green.
     Done,
+    /// Close to a limit: yellow.
+    Warn,
     /// Detail: dim.
     Dim,
     /// A heading: bold.
@@ -38,6 +40,7 @@ impl Tone {
             Self::Failed => "\x1b[31m",
             Self::Work => "\x1b[34m",
             Self::Done => "\x1b[32m",
+            Self::Warn => "\x1b[33m",
             Self::Dim => "\x1b[2m",
             Self::Heading => "\x1b[1m",
         }

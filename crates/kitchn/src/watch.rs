@@ -88,6 +88,30 @@ pub fn watcher_pid(home: &Home) -> Option<String> {
     running(&pid).then_some(pid)
 }
 
+/// The running watcher, as the board's System view shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watcher {
+    /// Its process id, from watch.pid.
+    pub pid: String,
+    /// When its process started, as `ps` gives it; `None` when unknown.
+    pub since: Option<String>,
+}
+
+/// The running watcher, if any, with its process's start time.
+#[must_use]
+pub fn watcher(home: &Home) -> Option<Watcher> {
+    let pid = watcher_pid(home)?;
+    let since = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some(Watcher { pid, since })
+}
+
 /// How serious a watcher event is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum EventLevel {
@@ -233,6 +257,50 @@ pub fn append_event(home: &Home, level: EventLevel, text: &str) -> Result<()> {
 /// When kitchn's home cannot be found or the log cannot be written.
 pub fn run_log(level: EventLevel, text: &str) -> Result<()> {
     append_event(&Home::from_env()?, level, text)
+}
+
+/// The most of a log's end read for its last events.
+const LOG_TAIL: u64 = 64 * 1024;
+
+/// The watcher's last `n` events, newest first: the end of watch.log, then
+/// of watch.log.1 when that is short, each read at most [`LOG_TAIL`] bytes.
+#[must_use]
+pub fn recent_events(home: &Home, n: usize) -> Vec<String> {
+    let mut events = tail_lines(&home.root().join("watch.log"), n);
+    if events.len() < n {
+        let older = tail_lines(&home.root().join("watch.log.1"), n - events.len());
+        events.extend(older);
+    }
+    events
+}
+
+/// The last `n` whole lines of `path`, newest first; none when unreadable.
+fn tail_lines(path: &std::path::Path, n: usize) -> Vec<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let start = len.saturating_sub(LOG_TAIL);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file.take(LOG_TAIL).read_to_end(&mut bytes).is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // Read from inside the file: its first line is cut.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+        .into_iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(n)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Writes the script where `rex do` can read it, and returns its path.
@@ -384,11 +452,69 @@ mod tests {
         let big = "x".repeat(usize::try_from(LOG_MAX).unwrap_or(0) + 1);
         fs::write(&log, big).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(append_event(&home, EventLevel::Info, "fresh").is_ok());
-        assert!(fs::read_to_string(&log).is_ok_and(|t| t.ends_with(
-            " info fresh
-"
-        )));
+        assert_eq!(
+            recent_events(&home, 1)
+                .first()
+                .map(|l| l.ends_with(" info fresh")),
+            Some(true)
+        );
         assert!(fs::metadata(tmp.path().join("watch.log.1")).is_ok_and(|m| m.len() > LOG_MAX));
+    }
+
+    #[test]
+    fn recent_events_are_newest_first_and_bounded() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        assert!(recent_events(&home, 20).is_empty(), "no log: no events");
+        let log = (1..=30)
+            .map(|i| format!("t{i} info event {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(tmp.path().join("watch.log"), log).unwrap_or_else(|e| unreachable!("{e}"));
+        let got = recent_events(&home, 20);
+        assert_eq!(got.len(), 20);
+        assert_eq!(got.first().map(String::as_str), Some("t30 info event 30"));
+        assert_eq!(got.last().map(String::as_str), Some("t11 info event 11"));
+        // A short log is followed by the rotated one.
+        fs::write(tmp.path().join("watch.log"), "new\n").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(tmp.path().join("watch.log.1"), "a\nb\nc\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(recent_events(&home, 3), ["new", "c", "b"]);
+    }
+
+    #[test]
+    fn a_long_log_is_read_from_its_end_only() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let path = tmp.path().join("watch.log");
+        // Over the read bound, with lines that cross it.
+        let line = format!("{}\n", "x".repeat(999));
+        let mut log = line.repeat(200);
+        log.push_str("last\n");
+        fs::write(&path, &log).unwrap_or_else(|e| unreachable!("{e}"));
+        let got = tail_lines(&path, 1000);
+        assert_eq!(got.first().map(String::as_str), Some("last"));
+        // Only whole lines from within the bound.
+        assert!(
+            got.iter().skip(1).all(|l| l.len() == 999),
+            "{:?}",
+            got.last()
+        );
+        assert!(got.len() < 70, "{}", got.len());
+        assert!(tail_lines(&tmp.path().join("missing"), 5).is_empty());
+    }
+
+    #[test]
+    fn the_watcher_is_none_without_a_live_pid() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        assert_eq!(watcher(&home), None);
+        fs::write(pidfile(&home), "999999999").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(watcher(&home), None);
+        fs::write(pidfile(&home), std::process::id().to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let me = watcher(&home).unwrap_or_else(|| unreachable!("this process runs"));
+        assert_eq!(me.pid, std::process::id().to_string());
+        assert!(me.since.is_some_and(|s| !s.is_empty()));
     }
 
     #[test]

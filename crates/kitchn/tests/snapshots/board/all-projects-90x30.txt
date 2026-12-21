@@ -1,4 +1,5 @@
  kitchn all projects    Tasks 9  Issues  Questions 3  Jobs 2  Memory  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                                                              4
  ▌? demo Q1  The onboarding plan has 6 issues. Start cooks on the 2 that are ready…   48m
@@ -12,7 +13,6 @@
   ● acme #37   fix the flaky login redirect test                                       2m
   ● acme #41   add rate limiter to the api gateway                                     1m
   ● acme #42   move billing webhooks onto the job queue                                6m
-  ◌ demo #7    onboarding checklist copy
 ──────────────────────────────────────────────────────────────────────────────────────────
  Q1  sous-chef · demo                                              to you · asked 48m ago
 
@@ -27,4 +27,4 @@
 
 
 
- 1 choose   / search   f filter   ↑↓ move   [ ] views   r refresh   q quit
+ 1 choose   / search   f filter   ↑↓ move   [ ] views   u system   r refresh   q quit

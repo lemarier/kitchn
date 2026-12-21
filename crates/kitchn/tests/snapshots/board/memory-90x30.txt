@@ -1,4 +1,5 @@
  kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
  PROJECT MEMORY  notes from earlier work, put into every brief
 
@@ -26,5 +27,4 @@
     20261218-144500-b07e9d acme-i41 → all.md: The gateway's burst tests need GATEWAY_FA…
 
 
-
- e edit file   ↑↓ select   r refresh   [ ] views   q quit
+ e edit file   ↑↓ select   r refresh   [ ] views   u system   q quit

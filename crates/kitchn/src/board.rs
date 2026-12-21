@@ -37,6 +37,7 @@ pub(crate) mod look;
 mod rail;
 #[cfg(test)]
 mod snapshots;
+mod system;
 
 const REFRESH: Duration = Duration::from_secs(5);
 /// The board's title when it shows every project.
@@ -161,7 +162,12 @@ struct Snapshot {
     sous: Vec<SousRow>,
     /// Whether a task with no row of its own works: a cook's inspection.
     folded_working: bool,
-    free: String,
+    /// The disk kitchn's home is on; `None` when it cannot be read.
+    disk: Option<system::Disk>,
+    /// The watcher, when it runs.
+    watcher: Option<crate::watch::Watcher>,
+    /// The watcher's last events, newest first.
+    events: Vec<String>,
     /// Claude's and Codex's remaining usage.
     usage: Vec<crate::usage::Reading>,
     /// Background jobs (`kitchn job`), running ones first.
@@ -223,19 +229,6 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
         (Some(b), Role::Cook) => format!("{base} · {b}"),
         _ => base,
     }
-}
-
-fn free_disk(home: &Home) -> String {
-    let out = Command::new("df").arg("-h").arg(home.root()).output();
-    out.ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|t| {
-            t.lines()
-                .nth(1)
-                .and_then(|l| l.split_whitespace().nth(3))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "?".into())
 }
 
 fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
@@ -412,7 +405,9 @@ fn board_questions(
 
 fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
     let mut snap = Snapshot {
-        free: free_disk(home),
+        disk: system::Disk::of(home.root()),
+        watcher: crate::watch::watcher(home),
+        events: crate::watch::recent_events(home, system::EVENTS),
         usage: crate::usage::read(home),
         sous: sous(home, rex, project),
         ..Snapshot::default()
@@ -694,18 +689,6 @@ impl View {
         }
     }
 
-    /// Its name in a narrow header, where all six share a phone's width.
-    const fn short(self) -> &'static str {
-        match self {
-            Self::Tasks => "Tasks",
-            Self::Issues => "Issues",
-            Self::Questions => "Q",
-            Self::Jobs => "J",
-            Self::Memory => "Mem",
-            Self::Setup => "Setup",
-        }
-    }
-
     const fn next(self) -> Self {
         match self {
             Self::Tasks => Self::Issues,
@@ -784,10 +767,23 @@ struct App {
     reported: Option<BoardStatus>,
     /// The time zone usage resets show in.
     zone: crate::usage::Zone,
+    /// A page shown over the current view: More or System.
+    overlay: Overlay,
     /// The demo house this board draws, if it is the demo: then nothing is
     /// read from kitchn's home, nothing is written outside the demo's own
     /// folder, and actions only say what they would do.
     demo: Option<Rc<demo::Demo>>,
+}
+
+/// A page over whichever view was showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    /// None: the view shows.
+    Shut,
+    /// The phone's More page: the views its tab row leaves out, and System.
+    More,
+    /// The System view (`u`, or a tap on the header's usage).
+    System,
 }
 
 /// A clickable thing on the board (the Questions view keeps its own).
@@ -799,6 +795,12 @@ enum Hit {
     Item(usize),
     /// An entry of the key bar: the key a tap presses.
     Key(KeyEvent),
+    /// The header's usage or the More page's entry: opens the System view.
+    System,
+    /// The phone's More tab: opens the More page.
+    More,
+    /// The More page's way back.
+    Back,
 }
 
 /// The focused task's detail: the one read last, the read under way, and
@@ -916,6 +918,7 @@ impl App {
             hits: std::cell::RefCell::default(),
             reported: None,
             zone: crate::usage::Zone::local(),
+            overlay: Overlay::Shut,
             demo: None,
         }
     }
@@ -1020,6 +1023,11 @@ impl App {
         }
         if self.searching {
             return Mode::Search;
+        }
+        match self.overlay {
+            Overlay::More => return Mode::More,
+            Overlay::System => return Mode::System,
+            Overlay::Shut => {}
         }
         let confirming = self.inbox.confirming().is_some();
         match self.view {
@@ -1145,6 +1153,19 @@ impl App {
         self.message.clear();
         let confirming = self.inbox.confirming().is_some();
         if !confirming && self.tab_key(key.code) {
+            return Step::Continue;
+        }
+        match self.overlay {
+            Overlay::More => return self.more_key(key),
+            Overlay::System => return self.system_key(key, refresh),
+            Overlay::Shut => {}
+        }
+        if !confirming
+            && key.code == KeyCode::Char('u')
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.mode().opens_system()
+        {
+            self.overlay = Overlay::System;
             return Step::Continue;
         }
         let step = match self.view {
@@ -1274,6 +1295,61 @@ impl App {
         }
         let _ = refresh.send(());
         self.message = REFRESHING.into();
+    }
+
+    /// A key on the More page: a digit opens its entry; Esc goes back.
+    fn more_key(&mut self, key: KeyEvent) -> Step {
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Step::Quit,
+            KeyCode::Char('q') => Step::Quit,
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => {
+                self.overlay = Overlay::Shut;
+                Step::Continue
+            }
+            KeyCode::Char(c) => {
+                let entry = c
+                    .to_digit(10)
+                    .and_then(|d| usize::try_from(d).ok())
+                    .and_then(|d| d.checked_sub(1))
+                    .and_then(|i| system::MORE.get(i))
+                    .copied();
+                if let Some(hit) = entry {
+                    self.go(hit);
+                }
+                Step::Continue
+            }
+            _ => Step::Continue,
+        }
+    }
+
+    /// Goes where a page entry or a header tap leads.
+    fn go(&mut self, hit: Hit) {
+        match hit {
+            Hit::View(v) => self.switch(v),
+            Hit::Item(i) => self.select(i),
+            Hit::System => self.overlay = Overlay::System,
+            Hit::More => self.overlay = Overlay::More,
+            Hit::Back => self.overlay = Overlay::Shut,
+            // A key bar entry is pressed, not gone to.
+            Hit::Key(_) => {}
+        }
+    }
+
+    /// A key on the System view: it closes back to the view under it.
+    fn system_key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Step::Quit,
+            KeyCode::Char('q') => Step::Quit,
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('u') => {
+                self.overlay = Overlay::Shut;
+                Step::Continue
+            }
+            KeyCode::Char('r') => {
+                self.refresh(refresh);
+                Step::Continue
+            }
+            _ => Step::Continue,
+        }
     }
 
     /// A key on an opened task.
@@ -1626,6 +1702,7 @@ impl App {
         self.searching = false;
         self.new_cook = None;
         self.opened = false;
+        self.overlay = Overlay::Shut;
         self.inbox.cancel();
         self.memory.cancel();
         self.view = view;
@@ -1679,10 +1756,9 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 match hit {
                     Some(_) if typing => {}
-                    Some(Hit::View(v)) => self.switch(v),
-                    Some(Hit::Item(i)) => self.select(i),
-                    // Taken above.
-                    Some(Hit::Key(_)) => {}
+                    Some(hit) => self.go(hit),
+                    // The view under a page is not drawn.
+                    None if self.overlay != Overlay::Shut => {}
                     None => match self.view {
                         View::Issues => {
                             self.issues.tap(m.column, m.row);
@@ -3088,51 +3164,221 @@ mod tests {
     }
 
     #[test]
-    fn on_a_phone_every_view_is_on_screen_and_a_tap_switches_to_it() {
+    fn on_a_phone_every_view_is_one_or_two_taps_away() {
         let (_house, mut app) = demo_board(false);
         let (w, h) = PHONE;
         for view in View::ALL {
-            let lines = screen(&app, w, h);
+            app.switch(View::Tasks);
+            let mut lines = screen(&app, w, h);
+            // Jobs, Memory and Setup wait behind More.
+            if drawn(&app, Hit::View(view)).is_none() {
+                let more = drawn(&app, Hit::More)
+                    .unwrap_or_else(|| unreachable!("More drawn: {lines:#?}"));
+                assert_eq!(app.mouse(click(more.x, more.y)), None);
+                assert_eq!(app.overlay, Overlay::More);
+                lines = screen(&app, w, h);
+            }
             let at = drawn(&app, Hit::View(view))
                 .unwrap_or_else(|| unreachable!("{view:?} drawn: {lines:#?}"));
             assert!(at.right() <= w, "{view:?} off-screen at {at:?}");
-            // The tab shows the view's name where it is tapped.
+            // The tab shows the view's whole name where it is tapped.
             let row = lines.get(usize::from(at.y)).cloned().unwrap_or_default();
             let tab: String = row
                 .chars()
                 .skip(usize::from(at.x))
                 .take(usize::from(at.width))
                 .collect();
-            assert!(tab.contains(view.short()), "{view:?}: {tab:?} in {row:?}");
+            assert!(tab.contains(view.name()), "{view:?}: {tab:?} in {row:?}");
             assert_eq!(app.mouse(click(at.x + 1, at.y)), None);
-            assert_eq!(app.view, view);
+            assert_eq!((app.view, app.overlay), (view, Overlay::Shut));
         }
         crate::util::freeze_clock(None);
     }
 
     #[test]
-    fn the_header_keeps_one_line_while_it_fits_and_stacks_the_views_after() {
+    fn usage_sits_beside_the_tabs_when_it_fits_else_on_a_row_of_its_own() {
+        let (_house, app) = demo_board(false);
+        for (width, own_row) in [
+            (200, false),
+            (140, false),
+            (120, true),
+            (90, true),
+            (44, true),
+        ] {
+            let plan = rail::head_plan(&app, width);
+            assert_eq!(plan.usage_row, own_row, "at {width}");
+            let lines = screen(&app, width, 40);
+            let usage = drawn(&app, Hit::System).unwrap_or_else(|| unreachable!("at {width}"));
+            assert!(usage.right() <= width, "at {width}: {usage:?}");
+            // The tap target covers the usage text, and only it.
+            let row: String = lines
+                .get(usize::from(usage.y))
+                .map(|l| {
+                    l.chars()
+                        .skip(usize::from(usage.x))
+                        .take(usize::from(usage.width))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(row.starts_with("claude ▕"), "at {width}: {row:?}");
+            assert!(row.contains("codex ▕"), "at {width}: {row:?}");
+            assert!(!row.ends_with(' '), "at {width}: {row:?}");
+        }
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_tap_on_the_usage_or_u_opens_the_usage_view_and_esc_closes_it() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        screen(&app, w, h);
+        let at = drawn(&app, Hit::System).unwrap_or_else(|| unreachable!());
+        assert_eq!(app.mouse(click(at.x + 1, at.y)), None);
+        assert_eq!(app.overlay, Overlay::System);
+        let lines = screen(&app, w, h);
+        assert!(lines.iter().any(|l| l == " Usage"), "{lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.contains("4% left · 96% used")),
+            "{lines:#?}"
+        );
+        // Keys meant for the view under it do nothing here.
+        assert_eq!(press(&mut app, KeyCode::Char('n')), Step::Continue);
+        assert!(app.new_cook.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.overlay, Overlay::Shut);
+        assert_eq!(app.view, View::Tasks);
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.overlay, Overlay::System);
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.overlay, Overlay::Shut);
+        // From every view where no text is being typed, and back to it.
+        let mut opened = Vec::new();
+        for view in View::ALL {
+            app.switch(view);
+            app.receive_now();
+            if !app.mode().opens_system() {
+                continue;
+            }
+            screen(&app, w, h);
+            assert!(
+                key_entry(&app, KeyCode::Char('u'), KeyModifiers::NONE).is_some(),
+                "{view:?}: the key bar offers u"
+            );
+            press(&mut app, KeyCode::Char('u'));
+            assert_eq!(app.overlay, Overlay::System, "{view:?}");
+            press(&mut app, KeyCode::Esc);
+            assert_eq!((app.view, app.overlay), (view, Overlay::Shut));
+            opened.push(view);
+        }
+        assert_eq!(opened, View::ALL);
+        // Typing a search takes u as a letter.
+        app.switch(View::Tasks);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!((app.overlay, app.query.as_str()), (Overlay::Shut, "u"));
+        press(&mut app, KeyCode::Enter);
+        // Changing views closes it.
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!((app.view, app.overlay), (View::Issues, Overlay::Shut));
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn the_more_page_opens_each_entry_by_key_or_tap_and_esc_returns() {
+        let (_house, mut app) = demo_board(false);
+        let (w, h) = PHONE;
+        for (digit, want) in [
+            ('1', (View::Jobs, Overlay::Shut)),
+            ('2', (View::Memory, Overlay::Shut)),
+            ('3', (View::Setup, Overlay::Shut)),
+            ('4', (View::Tasks, Overlay::System)),
+        ] {
+            app.switch(View::Tasks);
+            screen(&app, w, h);
+            let more = drawn(&app, Hit::More).unwrap_or_else(|| unreachable!());
+            app.mouse(click(more.x, more.y));
+            assert_eq!(app.overlay, Overlay::More);
+            press(&mut app, KeyCode::Char(digit));
+            assert_eq!((app.view, app.overlay), want, "{digit}");
+        }
+        // The current view shows behind More in the header.
+        app.switch(View::Memory);
+        let head = screen(&app, w, h);
+        assert_eq!(
+            head.get(1).map(String::as_str),
+            Some(" Tasks 8 · Issues 3 · Questions 2 · › Memory")
+        );
+        // Esc and the back row leave the page; a digit past the list does nothing.
+        app.overlay = Overlay::More;
+        press(&mut app, KeyCode::Char('9'));
+        assert_eq!(app.overlay, Overlay::More);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((app.view, app.overlay), (View::Memory, Overlay::Shut));
+        app.overlay = Overlay::More;
+        screen(&app, w, h);
+        let back = drawn(&app, Hit::Back).unwrap_or_else(|| unreachable!());
+        app.mouse(click(back.x, back.y));
+        assert_eq!(app.overlay, Overlay::Shut);
+        // [ ] still cycle through every view.
+        app.switch(View::Tasks);
+        let mut seen = vec![app.view];
+        for _ in 1..View::ALL.len() {
+            press(&mut app, KeyCode::Char(']'));
+            seen.push(app.view);
+        }
+        assert_eq!(seen, View::ALL);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn the_header_keeps_one_line_while_it_fits_stacks_then_goes_phone() {
         let (_house, app) = demo_board(false);
         let wide = rail::head_plan(&app, 120);
-        assert!(!wide.stacked);
+        assert!(!wide.stacked && !wide.phone);
+        let narrow = rail::head_plan(&app, 60);
+        assert!(narrow.stacked && !narrow.phone);
         let phone = rail::head_plan(&app, 44);
-        assert!(phone.stacked);
-        assert_eq!(phone.rows.len(), 1, "six short tabs share a row");
+        assert!(phone.phone);
+        assert_eq!(
+            phone.rows.len(),
+            1,
+            "Tasks, Issues, Questions and More share a row"
+        );
         let head = screen(&app, 44, 50);
         assert_eq!(
-            head.get(..2).map(<[String]>::to_vec),
+            head.get(..3).map(<[String]>::to_vec),
             Some(vec![
-                " Tasks 8  Issues 3  Q 2  J 2  Mem 2  Setup".to_owned(),
-                " kitchn acme               sous ●     182Gi".to_owned(),
+                " kitchn · acme                  ● sous-chef".to_owned(),
+                " Tasks 8 · Issues 3 · Questions 2 · More ›".to_owned(),
+                " claude ▕▌░░░▏13% · codex ▕▏░░░▏4%".to_owned(),
             ])
         );
+        // No abbreviation and no bare "sous" anywhere in a header.
+        for width in [20, 44, 59, 60, 90, 120, 200] {
+            let lines = screen(&app, width, 40);
+            let rule = lines.iter().position(|l| l.starts_with('─')).unwrap_or(0);
+            for line in lines.iter().take(rule) {
+                for word in line.split_whitespace() {
+                    assert!(
+                        !["Q", "J", "Mem", "sous"].contains(&word),
+                        "at {width}: {line}"
+                    );
+                }
+            }
+        }
         // Narrower still, the tabs take more rows and none is cut.
         let tiny = rail::head_plan(&app, 20);
         assert!(tiny.rows.len() > 1);
         let lines = screen(&app, 20, 30);
-        for view in View::ALL {
-            let at = drawn(&app, Hit::View(view)).unwrap_or_else(|| unreachable!("{view:?}"));
-            assert!(at.right() <= 20, "{view:?} at {at:?}: {lines:#?}");
+        for hit in [
+            Hit::View(View::Tasks),
+            Hit::View(View::Issues),
+            Hit::View(View::Questions),
+            Hit::More,
+        ] {
+            let at = drawn(&app, hit).unwrap_or_else(|| unreachable!("{hit:?}"));
+            assert!(at.right() <= 20, "{hit:?} at {at:?}: {lines:#?}");
         }
         crate::util::freeze_clock(None);
     }
@@ -3627,9 +3873,10 @@ mod tests {
         assert!(list < detail, "{lines:#?}");
         press(&mut app, KeyCode::Enter);
         let opened = screen(&app, 80, 30);
+        // Under the header's two rows (usage has its own) and its rule.
         assert!(
             opened
-                .get(2)
+                .get(3)
                 .is_some_and(|l| l.contains("● #37  fix the flaky")),
             "the detail takes the body: {opened:#?}"
         );
@@ -3686,7 +3933,7 @@ mod tests {
         assert!(all.contains("n  cook an issue or a written task"), "{all}");
         assert_eq!(
             text.last().map(String::as_str),
-            Some(" n new cook   / search   f filter   [ ] views   r refresh   q quit")
+            Some(" n new cook   / search   f filter   [ ] views   u system   r refresh   q quit")
         );
         let mut all_projects = App::blank(None);
         all_projects.take(Snapshot::default());
@@ -3802,7 +4049,7 @@ mod tests {
         );
         assert_eq!(
             lines.last().map(String::as_str),
-            Some(" ⏎ cook   ↑↓ select   r refresh   [ ] views   q quit")
+            Some(" ⏎ cook   ↑↓ select   r refresh   [ ] views   u system   q quit")
         );
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
@@ -3879,7 +4126,7 @@ mod tests {
         }
         assert_eq!(
             text.last().map(String::as_str),
-            Some(" e edit file   ↑↓ select   r refresh   [ ] views   q quit")
+            Some(" e edit file   ↑↓ select   r refresh   [ ] views   u system   q quit")
         );
     }
 

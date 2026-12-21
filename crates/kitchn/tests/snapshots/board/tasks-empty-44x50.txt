@@ -1,5 +1,6 @@
- Tasks  Issues 3  Q  J 2  Mem 2  Setup
- kitchn acme               sous ●     182Gi
+ kitchn · acme                  ● sous-chef
+ Tasks · Issues 3 · Questions · More ›
+ claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
 ────────────────────────────────────────────
   Nothing needs you and nothing is cooking
 
@@ -45,6 +46,5 @@
 
 
 
-
  n new cook   / search   f filter
- [ ] views   r refresh   q quit
+ [ ] views   u system   r refresh   q quit

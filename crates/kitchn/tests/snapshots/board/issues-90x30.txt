@@ -1,4 +1,5 @@
  kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
  READY TO COOK                                                                          3
  ▌#45    Retry failed webhook deliveries from the dashboard
@@ -10,7 +11,6 @@
   #49    Audit log: filter by actor
   #43    Remove the legacy session store
   #40    Billing reliability
-
 
 
 ──────────────────────────────────────────────────────────────────────────────────────────
@@ -27,4 +27,4 @@
 
 
 
- ⏎ cook   ↑↓ select   r refresh   [ ] views   q quit
+ ⏎ cook   ↑↓ select   r refresh   [ ] views   u system   q quit

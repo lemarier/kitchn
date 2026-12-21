@@ -1,4 +1,5 @@
  kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
   YOU
     GitHub account  dana-acme                                                     global
@@ -23,7 +24,6 @@
   TOOLS  all found
     ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
 
-  GITHUB ACCOUNTS  2
   Expediter's model. kitchn default: kitchn's pick; agent default: no --model.
 
 

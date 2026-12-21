@@ -375,8 +375,8 @@ kitchn answer [options] <task> <text>
 | Option | Does |
 | --- | --- |
 | `--by <sous-chef\|owner>` | Who answers. Default: `sous-chef`, or `owner` with `--relayed`. `owner` also tells the sous-chef. |
-| `--q <n>` | Answer only this question number. Default: all open ones; with `--relayed`, the one open question, refused when several are open. |
-| `--relayed` | You said it in the sous-chef's tab and the sous-chef records it: kept as your answer, and not sent back to the sous-chef. Implies `--by owner`; refused with `--by sous-chef`. |
+| `--q <n>` | Answer only this question number. Default: all open ones; with `--relayed`, the one open question, refused when none or several are open or the record has a line that does not read. |
+| `--relayed` | You said it in the sous-chef's tab and the sous-chef records it: kept as your answer, and not sent back to the sous-chef. Implies `--by owner`; refused with `--by sous-chef`, and from anyone but the question's project's sous-chef. |
 
 ### `kitchn tell`
 

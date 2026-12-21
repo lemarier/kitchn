@@ -345,10 +345,10 @@ fn answer_in(
         bail!("the answer is empty");
     }
     let task = TaskId::new(id)?;
-    let only = match only {
-        None if by == AnswerBy::OwnerInChat => sole_open(home, &task)?,
-        only => only,
-    };
+    if by == AnswerBy::OwnerInChat {
+        // Who may relay comes before anything about the question.
+        relay_from(home, &task, caller)?;
+    }
     if let Some(n) = only {
         kitchn_core::not_answered(home, &task, n)?;
     }
@@ -382,7 +382,7 @@ fn answer_in(
             None
         };
         let held = home.lock()?;
-        let pick = crate::keepalive::pick_others(home, &sous.name, only);
+        let pick = for_relay(by, crate::keepalive::pick_others(home, &sous.name, only));
         let answered =
             kitchn_core::claim_answer(home, &held, &task, pick, &text, by.recorded(), &now_utc())?;
         let qs = numbered(&answered);
@@ -409,7 +409,7 @@ fn answer_in(
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
     }
     let held = home.lock()?;
-    let pick = only.map_or(Pick::Open { except: None }, Pick::One);
+    let pick = for_relay(by, only.map_or(Pick::Open { except: None }, Pick::One));
     let answered = answer(
         home,
         &held,
@@ -443,31 +443,34 @@ fn answer_in(
     Ok(())
 }
 
-/// The question a relayed answer with no `--q` settles: the task's one open
-/// question. `None` when none is open (the answer is then refused as
-/// answering nothing).
-///
-/// # Errors
-/// When several are open: the owner's words may settle only one of them,
-/// so the sous-chef names it.
-fn sole_open(home: &Home, task: &TaskId) -> Result<Option<u32>> {
-    let open: Vec<kitchn_core::Question> = kitchn_core::questions(home, task)
-        .into_iter()
-        .filter(kitchn_core::Question::is_open)
-        .collect();
-    match open.as_slice() {
-        [] => Ok(None),
-        [q] => Ok(Some(q.n)),
-        several => bail!(
-            "{task} has {} open questions; name the one {} settled with --q: {}",
-            several.len(),
-            owner(home),
-            several
-                .iter()
-                .map(|q| format!("Q{} {}", q.n, q.text))
-                .collect::<Vec<_>>()
-                .join(" · ")
+/// Refuses a relayed answer to `task`'s questions unless the sous-chef of
+/// their project gives it: the caller is read from `KR_TASK`, so neither a
+/// worker, another project's sous-chef nor a terminal relays the owner's
+/// words.
+fn relay_from(home: &Home, task: &TaskId, caller: Option<&str>) -> Result<()> {
+    use crate::memory::Caller;
+    let project = match crate::sous::of_task(home, task.as_str()) {
+        Some(sous) => sous.name,
+        None => crate::workspace::project_of(home, &home.load(task)?.root),
+    };
+    match Caller::of(home, caller)? {
+        Caller::SousChef { project: p } if p == project => Ok(()),
+        Caller::Owner | Caller::SousChef { .. } | Caller::Worker(_) => bail!(
+            "only {project}'s sous-chef relays the owner's answer; the owner answers with --by owner"
         ),
+    }
+}
+
+/// What an answer without `--q` takes: for a relay the one open question
+/// (chosen under the lock that records it, never every open one), else
+/// `pick` as it is.
+fn for_relay(by: AnswerBy, pick: Pick) -> Pick {
+    match (by, pick) {
+        (AnswerBy::OwnerInChat, Pick::Open { .. }) => Pick::Sole,
+        (AnswerBy::OwnerInChat, Pick::One(_) | Pick::Sole)
+        | (AnswerBy::SousChef | AnswerBy::Owner, Pick::One(_) | Pick::Open { .. } | Pick::Sole) => {
+            pick
+        }
     }
 }
 
@@ -714,11 +717,9 @@ mod tests {
         let refused = relay().map_err(|e| e.to_string());
         assert_eq!(
             refused,
-            Err(format!(
-                "eu-sous has 2 open questions; name the one {} settled with --q: \
-                 Q1 Make it part of kitchn? · Q2 Which base?",
-                owner(&home)
-            ))
+            Err("eu-sous has 2 open questions; name one with --q: \
+                 Q1 Make it part of kitchn? · Q2 Which base?"
+                .to_owned())
         );
         let open = || -> Vec<u32> {
             kitchn_core::questions(&home, &id)
@@ -743,16 +744,40 @@ mod tests {
         assert!(typed(tmp.path()).is_empty(), "a relay is typed nowhere");
     }
 
+    /// Registers the sous-chef of project `name`.
+    fn sous_named(home: &Home, name: &str, root: &str) {
+        crate::sous::Sous::new(home, name)
+            .save(&crate::sous::SousMeta {
+                name: name.into(),
+                root: root.into(),
+                ..crate::sous::SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
     #[test]
     fn a_relayed_answer_to_a_worker_takes_its_one_open_question() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
+        // The cook's checkout is /r: project r, whose sous-chef is r-sous.
+        sous_named(&home, "r", "/r");
+        sous_named(&home, "eu", "/r/eu");
         let mut meta = marked_cook(&home);
         kitchn_core::ask(&home, &mut meta, kitchn_core::Asking::text("Rebase?"), "t1")
             .unwrap_or_else(|e| unreachable!("{e}"));
         let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
         let by = AnswerBy::OwnerInChat;
-        assert!(answer_in(&home, &rex, "r-c1", None, "yes", by, Some("eu-sous")).is_ok());
+        let relay = |caller| {
+            answer_in(&home, &rex, "r-c1", None, "yes", by, caller).map_err(|e| e.to_string())
+        };
+        // Only the project's own sous-chef relays.
+        let refused =
+            "only r's sous-chef relays the owner's answer; the owner answers with --by owner";
+        for caller in [Some("eu-sous"), Some("r-c1"), None] {
+            assert_eq!(relay(caller), Err(refused.to_owned()), "{caller:?}");
+        }
+        assert!(typed(tmp.path()).is_empty(), "a refused relay was typed");
+        assert_eq!(relay(Some("r-sous")), Ok(()));
         assert_eq!(
             typed(tmp.path()),
             [format!(
@@ -760,11 +785,58 @@ mod tests {
                 owner(&home)
             )]
         );
-        let none = answer_in(&home, &rex, "r-c1", None, "no", by, Some("eu-sous"));
         assert_eq!(
-            none.map_err(|e| e.to_string()),
+            relay(Some("r-sous")),
             Err("r-c1 has no open question".to_owned())
         );
+    }
+
+    #[test]
+    fn a_relay_to_another_projects_sous_chef_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = sous_with_questions(tmp.path());
+        sous_named(&home, "us", "/r/us");
+        let by = AnswerBy::OwnerInChat;
+        for caller in [Some("us-sous"), None] {
+            let refused = answer_in(&home, &rex, "eu-sous", Some(1), "yes", by, caller);
+            assert_eq!(
+                refused.map_err(|e| e.to_string()),
+                Err("only eu's sous-chef relays the owner's answer; the owner answers with --by owner".to_owned()),
+                "{caller:?}"
+            );
+        }
+        assert!(
+            kitchn_core::questions(&home, &id)
+                .iter()
+                .all(kitchn_core::Question::is_open)
+        );
+    }
+
+    #[test]
+    fn a_relay_without_a_number_is_refused_over_an_unreadable_record() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = sous_with_questions(tmp.path());
+        // Q2 answered: Q1 alone reads as open; a third line does not read.
+        let by = AnswerBy::OwnerInChat;
+        assert!(answer_in(&home, &rex, "eu-sous", Some(2), "no", by, Some("eu-sous")).is_ok());
+        let file = home.task_dir(&id).join("questions.jsonl");
+        let mut text = std::fs::read_to_string(&file).unwrap_or_else(|e| unreachable!("{e}"));
+        text.push_str("{\"n\": 3, \"text\": \n");
+        std::fs::write(&file, &text).unwrap_or_else(|e| unreachable!("{e}"));
+        let refused = answer_in(&home, &rex, "eu-sous", None, "yes", by, Some("eu-sous"));
+        assert_eq!(
+            refused.map_err(|e| e.to_string()),
+            Err(format!(
+                "{}: line 3 does not read, so which question is open is unknown; repair it, then answer with --q",
+                file.display()
+            ))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).ok(),
+            Some(text),
+            "the record is left as it was"
+        );
+        assert!(typed(tmp.path()).is_empty());
     }
 
     #[test]

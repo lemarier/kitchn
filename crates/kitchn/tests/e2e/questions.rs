@@ -234,7 +234,9 @@ fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
     let board = || k.kitchn(&["status"]).ok("kitchn status").stdout;
     assert!(board().contains("2 questions need you"), "{}", board());
 
-    // With two open, an unnumbered relay names neither: refused, listing both.
+    // With two open, an unnumbered relay names neither: refused, listing
+    // both, recording and typing nothing.
+    let before = sous.input();
     let refused = k.kitchn_as("shop-sous", &["answer", "--relayed", "shop-sous", "yes"]);
     assert_eq!(refused.code, Some(2), "relayed: {}", refused.stdout);
     for want in [
@@ -245,7 +247,60 @@ fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
         assert!(refused.stderr.contains(&want), "{want}: {}", refused.stderr);
     }
     assert_eq!(open(), asked, "a refused relay recorded something");
+    assert_eq!(
+        sous.input(),
+        before,
+        "a refused relay typed into the sous pane"
+    );
 
+    // Numbered, then the one left without a number: both leave the board,
+    // and nothing at all is typed into the sous-chef's pane by either.
+    let n = first.to_string();
+    let before = sous.input();
+    k.kitchn_as(
+        "shop-sous",
+        &["answer", "--relayed", "--q", &n, "shop-sous", "yes"],
+    )
+    .ok("the numbered relay");
+    assert_eq!(
+        sous.input(),
+        before,
+        "the numbered relay typed into the sous pane"
+    );
+    assert_eq!(open(), [*second]);
+    assert!(board().contains("1 question needs you"), "{}", board());
+    let before = sous.input();
+    k.kitchn_as(
+        "shop-sous",
+        &["answer", "--relayed", "shop-sous", "keep the name"],
+    )
+    .ok("the unnumbered relay");
+    assert_eq!(
+        sous.input(),
+        before,
+        "the unnumbered relay typed into the sous pane"
+    );
+    assert!(open().is_empty());
+    let answered = k.questions("shop-sous");
+    let by: Vec<(&str, &str)> = answered
+        .iter()
+        .map(|q| {
+            (
+                q["answer"].as_str().unwrap_or_default(),
+                q["answered_by"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(by, [("yes", "owner"), ("keep the name", "owner")]);
+    assert!(!board().contains("need"), "{}", board());
+}
+
+#[test]
+fn a_relay_comes_only_from_the_projects_sous_chef() {
+    let k = Kitchen::new();
+    k.start();
+    k.kitchn_as("shop-sous", &["ask", "Ship the footer today?"])
+        .ok("the sous-chef's question");
     // --by sous-chef with --relayed is refused before anything is read.
     let as_sous = k.kitchn_as(
         "shop-sous",
@@ -272,36 +327,25 @@ fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
         as_sous.stderr
     );
 
-    // Numbered, then the one left without a number: both leave the board.
-    let n = first.to_string();
-    k.kitchn_as(
-        "shop-sous",
-        &["answer", "--relayed", "--q", &n, "shop-sous", "yes"],
-    )
-    .ok("the numbered relay");
-    assert_eq!(open(), [*second]);
-    assert!(board().contains("1 question needs you"), "{}", board());
-    k.kitchn_as(
-        "shop-sous",
-        &["answer", "--relayed", "shop-sous", "keep the name"],
-    )
-    .ok("the unnumbered relay");
-    assert!(open().is_empty());
-    let answered = k.questions("shop-sous");
-    let by: Vec<(&str, &str)> = answered
-        .iter()
-        .map(|q| {
-            (
-                q["answer"].as_str().unwrap_or_default(),
-                q["answered_by"].as_str().unwrap_or_default(),
-            )
-        })
-        .collect();
-    assert_eq!(by, [("yes", "owner"), ("keep the name", "owner")]);
-    assert!(!board().contains("need"), "{}", board());
+    // A relay from the owner's terminal is refused: it is the sous-chef's.
+    let from_owner = k.kitchn(&["answer", "--relayed", "shop-sous", "yes"]);
+    assert_eq!(
+        from_owner.code,
+        Some(2),
+        "relayed by the owner: {}",
+        from_owner.stdout
+    );
     assert!(
-        !sous.input().contains("Answer from"),
-        "a relayed answer was typed back: {:?}",
-        sous.input()
+        from_owner
+            .stderr
+            .contains("only shop's sous-chef relays the owner's answer"),
+        "{}",
+        from_owner.stderr
+    );
+    assert!(
+        k.questions("shop-sous")
+            .iter()
+            .all(|q| q["answered_at"].is_null()),
+        "a refused relay recorded an answer"
     );
 }

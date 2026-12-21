@@ -430,14 +430,96 @@ fn cache_path(home: &Home, root: &Path) -> std::path::PathBuf {
     ))
 }
 
-/// `kitchn next` reads GitHub's issue graph; other hosts are refused plainly.
+/// Why a checkout's issues are not listed: `kitchn next` reads GitHub's
+/// issue graph only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotListed {
+    /// Git reports no remote at all: git only, with no issues to list.
+    NoRemote,
+    /// Remotes, but none named `origin` (their names).
+    NoOrigin(Vec<String>),
+    /// `origin` is on a code host whose issues are not listed yet.
+    Host(&'static str),
+    /// `origin`'s host is none kitchn knows (such as an ssh alias).
+    UnknownHost(String),
+    /// `origin`'s URL, credentials taken out, is not one kitchn can read.
+    UnreadableOrigin(String),
+}
+
+impl fmt::Display for NotListed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRemote => f.write_str("no remote: git only, no issues to list"),
+            Self::NoOrigin(names) => write!(
+                f,
+                "no remote named origin (only {}): kitchn reads issues from origin",
+                names.join(", ")
+            ),
+            Self::Host(kind) => {
+                write!(f, "{kind} issues are not listed yet: cook one by number")
+            }
+            Self::UnknownHost(host) => write!(
+                f,
+                "origin's host {host} is not GitHub, GitLab or Azure DevOps to kitchn"
+            ),
+            Self::UnreadableOrigin(url) => {
+                write!(f, "origin's URL {url} is not one kitchn can read")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NotListed {}
+
+/// Why `host` lists no issues, if it does not; `remotes` are the names git
+/// reported and `origin` origin's URL, if any.
+fn not_listed(
+    host: &crate::code_host::CodeHost,
+    remotes: &[String],
+    origin: Option<&str>,
+) -> Option<NotListed> {
+    use crate::code_host::{CodeHost, parse_remote, redact_url};
+    match host {
+        CodeHost::GitHub { .. } => None,
+        CodeHost::GitLab { .. } => Some(NotListed::Host("GitLab")),
+        CodeHost::Azure(_) => Some(NotListed::Host("Azure DevOps")),
+        CodeHost::Local { .. } => Some(match origin.map(str::trim).filter(|o| !o.is_empty()) {
+            None if remotes.is_empty() => NotListed::NoRemote,
+            None => NotListed::NoOrigin(remotes.to_vec()),
+            Some(url) => parse_remote(url).map_or_else(
+                || NotListed::UnreadableOrigin(redact_url(url)),
+                |(h, _)| NotListed::UnknownHost(redact_url(&h)),
+            ),
+        }),
+    }
+}
+
+/// `kitchn next` reads GitHub's issue graph; other hosts are refused with
+/// a [`NotListed`] reason. Git failing to list the remotes is an error of
+/// its own, never "no remote".
 fn github_only(repo: &Repo) -> Result<()> {
-    match &repo.host {
-        crate::code_host::CodeHost::GitHub { .. } => Ok(()),
-        other => anyhow::bail!(
-            "kitchn next reads GitHub issues only for now ({}): say what to cook, or cook an issue by number",
-            other.describe()
-        ),
+    if matches!(repo.host, crate::code_host::CodeHost::GitHub { .. }) {
+        return Ok(());
+    }
+    let remotes: Vec<String> = repo
+        .git(&["remote"])
+        .context("listing the checkout's remotes")?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let origin = if remotes.iter().any(|r| r == "origin") {
+        Some(
+            repo.git(&["remote", "get-url", "origin"])
+                .context("reading origin's URL")?,
+        )
+    } else {
+        None
+    };
+    match not_listed(&repo.host, &remotes, origin.as_deref()) {
+        None => Ok(()),
+        Some(why) => Err(why.into()),
     }
 }
 
@@ -629,6 +711,91 @@ fn save(home: &Home, root: &Path, items: &[Item]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_github_lists_issues_and_the_others_say_why() {
+        use super::{NotListed, not_listed};
+        use crate::code_host::CodeHost;
+        let origin = ["origin".to_owned()];
+        let gh = CodeHost::GitHub {
+            slug: "acme/shop".into(),
+            gh: "gh".into(),
+        };
+        assert_eq!(
+            not_listed(&gh, &origin, Some("git@github.com:acme/shop.git")),
+            None
+        );
+        let lab = CodeHost::GitLab {
+            host: "git.example.org".into(),
+            path: "acme/shop".into(),
+        };
+        assert_eq!(
+            not_listed(&lab, &origin, Some("x")),
+            Some(NotListed::Host("GitLab"))
+        );
+        let local = CodeHost::Local {
+            name: "shop".into(),
+        };
+        assert_eq!(not_listed(&local, &[], None), Some(NotListed::NoRemote));
+        // Remotes, but no origin: said, never taken for none.
+        let upstream = ["upstream".to_owned()];
+        assert_eq!(
+            not_listed(&local, &upstream, None),
+            Some(NotListed::NoOrigin(vec!["upstream".into()]))
+        );
+        // An ssh alias kitchn does not resolve: its host is named.
+        let alias = not_listed(&local, &origin, Some("git@gh-work:acme/shop.git"));
+        assert_eq!(alias, Some(NotListed::UnknownHost("gh-work".into())));
+        assert_eq!(
+            alias.map(|a| a.to_string()).unwrap_or_default(),
+            "origin's host gh-work is not GitHub, GitLab or Azure DevOps to kitchn"
+        );
+    }
+
+    #[test]
+    fn an_origins_credentials_are_never_shown() {
+        use super::not_listed;
+        use crate::code_host::CodeHost;
+        let origin = ["origin".to_owned()];
+        let local = CodeHost::Local {
+            name: "shop".into(),
+        };
+        for url in [
+            "https://me:s3cret-pw@git.example.org/shop",
+            "https://me:s3cret-pw@git.example.org/acme/shop.git",
+            "me:s3cret-pw@odd",
+            "https://git.example.org?access=s3cret-pw/acme/shop",
+            "https://git.example.org:8443/acme/shop?t=s3cret-pw",
+            "https://git.example.org/acme/shop#s3cret-pw",
+            "https://git.example.org/shop?t=s3cret-pw",
+        ] {
+            let shown = not_listed(&local, &origin, Some(url))
+                .map(|w| w.to_string())
+                .unwrap_or_default();
+            assert!(
+                !shown.is_empty() && !shown.contains("s3cret") && !shown.contains("8443"),
+                "{url}: {shown}"
+            );
+        }
+        assert_eq!(
+            not_listed(
+                &local,
+                &origin,
+                Some("https://git.example.org:8443/acme/shop?t=s3cret")
+            ),
+            Some(NotListed::UnknownHost("git.example.org".into()))
+        );
+        assert_eq!(
+            not_listed(
+                &local,
+                &origin,
+                Some("https://me:s3cret-pw@git.example.org/shop")
+            )
+            .map(|w| w.to_string())
+            .unwrap_or_default(),
+            "origin's URL https://git.example.org/shop is not one kitchn can read"
+        );
+    }
+
     use super::*;
 
     /// The refresh `plan issues` starts reads the host it created the

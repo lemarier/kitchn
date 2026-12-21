@@ -101,15 +101,49 @@ impl Change {
     }
 }
 
+/// `url` fit to show or log: its scheme, host and path, nothing else.
+/// User information (a name, password or token before `@`), port, query
+/// and fragment are taken out: `https://me:pw@host:8443/a?t=x#f` is
+/// `https://host/a`, `me@host:a` is `host:a`. Everything up to the last
+/// `@` goes, so a password holding `/` or `:` does not survive either.
+#[must_use]
+pub fn redact_url(url: &str) -> String {
+    let url = without_query(url);
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+            let (authority, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+            format!("{scheme}://{}{path}", host_of(authority))
+        }
+        None => url.rsplit_once('@').map_or(url, |(_, r)| r).to_owned(),
+    }
+}
+
+/// `url` trimmed, up to its query or fragment.
+fn without_query(url: &str) -> &str {
+    url.trim().split(['?', '#']).next().unwrap_or_default()
+}
+
+/// The host in `authority` (`host`, `host:port`, `[v6]:port`).
+fn host_of(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return authority
+            .find(']')
+            .and_then(|end| authority.get(..=end))
+            .unwrap_or(authority);
+    }
+    authority.split(':').next().unwrap_or_default()
+}
+
 /// The host and path in a git remote URL: `git@h:p.git`,
 /// `ssh://git@h:29419/p.git`, `https://h/p`.
 #[must_use]
 pub fn parse_remote(url: &str) -> Option<(String, String)> {
-    let url = url.trim();
+    let url = without_query(url);
     let (host, path) = if let Some((_, rest)) = url.split_once("://") {
         let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
         let (host, path) = rest.split_once('/')?;
-        (host.split(':').next()?.to_owned(), path.to_owned())
+        (host_of(host).to_owned(), path.to_owned())
     } else {
         let rest = url.rsplit_once('@').map_or(url, |(_, r)| r);
         let (host, path) = rest.split_once(':')?;
@@ -796,6 +830,78 @@ fn gitlab_threads(all: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn urls_are_shown_without_their_credentials() {
+        assert_eq!(
+            redact_url("https://me:s3cret-pw@git.example.org/acme/shop.git"),
+            "https://git.example.org/acme/shop.git"
+        );
+        assert_eq!(
+            redact_url("https://tok3n@git.example.org"),
+            "https://git.example.org"
+        );
+        assert_eq!(redact_url("me:s3cret-pw@host:acme/shop"), "host:acme/shop");
+        assert_eq!(
+            redact_url("git@github.com:acme/shop.git"),
+            "github.com:acme/shop.git"
+        );
+        assert_eq!(redact_url("/srv/git/shop.git"), "/srv/git/shop.git");
+        assert_eq!(redact_url(""), "");
+    }
+
+    #[test]
+    fn a_query_or_fragment_never_survives_redaction() {
+        for url in [
+            "https://git.example.org/shop?token=s3cret-pw",
+            "https://git.example.org/shop#s3cret-pw",
+            "https://me:s3c/ret-pw@git.example.org/shop?x=s3cret-pw",
+            "https://git.example.org?access=s3cret-pw",
+            "me@host:shop?s3cret-pw",
+        ] {
+            let shown = redact_url(url);
+            assert!(
+                !shown.contains("s3cret") && !shown.contains("ret-pw"),
+                "{url}: {shown}"
+            );
+            assert!(!shown.contains('?') && !shown.contains('#'), "{shown}");
+        }
+        assert_eq!(
+            redact_url("https://git.example.org/shop?t=1"),
+            "https://git.example.org/shop"
+        );
+    }
+
+    #[test]
+    fn a_url_is_shown_as_its_scheme_host_and_path_only() {
+        assert_eq!(
+            redact_url("https://me:pw@git.example.org:8443/acme/shop.git?t=1#top"),
+            "https://git.example.org/acme/shop.git"
+        );
+        assert_eq!(
+            redact_url("ssh://git@[::1]:29419/team/specs"),
+            "ssh://[::1]/team/specs"
+        );
+        assert_eq!(redact_url("https://host:99"), "https://host");
+        assert_eq!(redact_url("https://"), "https://");
+    }
+
+    #[test]
+    fn a_remotes_query_never_reaches_its_host() {
+        // Without its query cut first, `?` and what follows read as host.
+        assert_eq!(
+            parse_remote("https://git.example.org?access=s3cret/acme/shop"),
+            None
+        );
+        assert_eq!(
+            parse_remote("https://git.example.org/acme/shop.git?access=s3cret"),
+            Some(("git.example.org".into(), "acme/shop".into()))
+        );
+        assert_eq!(
+            parse_remote("https://git.example.org:8443/acme/shop#s3cret"),
+            Some(("git.example.org".into(), "acme/shop".into()))
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

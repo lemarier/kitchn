@@ -34,6 +34,8 @@ them.
 - The board confirms an answer in a box before sending it.
 - `kitchn answer --relayed` implies `--by owner`.
 - The board's Setup view picks each station's model from a list.
+- The board's Issues view is quiet for a checkout with no remote, and
+  says in one line why another host's issues are not read.
 - Two `kitchn fix` calls for one cook at once start one fixing agent; the
   other stops with "kitchn fix <task> is already running (round N)". A round
   with no pane after 10 minutes is marked failed, and the next `kitchn fix`

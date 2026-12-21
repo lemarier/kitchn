@@ -1254,8 +1254,12 @@ mod tests {
         let facts: usize = demo.memory.iter().map(|f| f.entries.len()).sum();
         assert_eq!(facts, 12);
         assert_eq!(demo.proposals.len(), 2);
-        let (rows, errors) = crate::board_issues::rows(demo.issues);
-        assert!(errors.is_empty());
+        let crate::board_issues::Read {
+            rows,
+            errors,
+            notes,
+        } = crate::board_issues::rows(demo.issues);
+        assert!(errors.is_empty() && notes.is_empty());
         assert!(rows.len() >= 6, "{rows:?}");
     }
 

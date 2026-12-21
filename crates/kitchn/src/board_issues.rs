@@ -16,8 +16,34 @@ use ratatui::widgets::Paragraph;
 use crate::board::look;
 use crate::next::{Item, NextState};
 
-/// One repository's list (named in a workspace), or why it could not be read.
-pub type Loaded = Vec<(Option<String>, Result<Vec<Item>, String>)>;
+/// One repository's list (named in a workspace), or why it was not read.
+pub type Loaded = Vec<(Option<String>, Result<Vec<Item>, Unread>)>;
+
+/// Why a repository's issues are not on the board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    /// It has none to list (no remote): said quietly, not a failure.
+    Nothing(String),
+    /// The read failed, or the host's issues are not listed: the reason.
+    Failed(String),
+}
+
+impl Unread {
+    /// The reading of `kitchn next`'s error: no remote is nothing to list;
+    /// anything else failed, with its reason.
+    fn of(e: &anyhow::Error) -> Self {
+        match e.downcast_ref::<crate::next::NotListed>() {
+            Some(crate::next::NotListed::NoRemote) => Self::Nothing(e.to_string()),
+            Some(
+                crate::next::NotListed::NoOrigin(_)
+                | crate::next::NotListed::Host(_)
+                | crate::next::NotListed::UnknownHost(_)
+                | crate::next::NotListed::UnreadableOrigin(_),
+            )
+            | None => Self::Failed(format!("{e:#}")),
+        }
+    }
+}
 
 /// One issue on the tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,12 +79,26 @@ pub enum Enter {
     Waits(String),
 }
 
+/// What [`rows`] makes of a read: the issues, the failures and the quiet
+/// notes (one line per reason).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Read {
+    /// The issues, ready first.
+    pub rows: Vec<IssueRow>,
+    /// Why some could not be read.
+    pub errors: Vec<String>,
+    /// Repositories with nothing to list, and why.
+    pub notes: Vec<String>,
+}
+
 /// The issues of `loaded` as rows, ready first (each group keeps the order
-/// `kitchn next` gives), and what could not be read.
+/// `kitchn next` gives), what could not be read, and what has nothing to
+/// list. Repositories of a workspace with the same reason share one line.
 #[must_use]
-pub fn rows(loaded: Loaded) -> (Vec<IssueRow>, Vec<String>) {
+pub fn rows(loaded: Loaded) -> Read {
     let mut rows = Vec::new();
     let mut errors = Vec::new();
+    let mut notes = Vec::new();
     for (repo, items) in loaded {
         match items {
             Ok(items) => rows.extend(items.iter().map(|i| IssueRow {
@@ -68,27 +108,54 @@ pub fn rows(loaded: Loaded) -> (Vec<IssueRow>, Vec<String>) {
                 ready: i.state() == NextState::Ready,
                 why: i.why().to_owned(),
             })),
-            Err(e) => errors.push(match repo {
-                Some(r) => format!("{r}: {e}"),
-                None => e,
-            }),
+            Err(Unread::Failed(e)) => errors.push((repo, e)),
+            Err(Unread::Nothing(e)) => notes.push((repo, e)),
         }
     }
     // Stable: the order within each group stays.
     rows.sort_by_key(|r| !r.ready);
-    (rows, errors)
+    Read {
+        rows,
+        errors: grouped(errors),
+        notes: grouped(notes),
+    }
+}
+
+/// One line per reason, in the order first seen: `repo: reason` for one
+/// repository, `N repositories: reason` for several, the reason alone
+/// outside a workspace.
+fn grouped(reasons: Vec<(Option<String>, String)>) -> Vec<String> {
+    let mut by: Vec<(String, Vec<Option<String>>)> = Vec::new();
+    for (repo, why) in reasons {
+        match by.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, repos)) => repos.push(repo),
+            None => by.push((why, vec![repo])),
+        }
+    }
+    by.into_iter()
+        .map(|(why, repos)| match repos.as_slice() {
+            [None] => why,
+            [Some(r)] => format!("{r}: {why}"),
+            _ => format!("{} repositories: {why}", repos.len()),
+        })
+        .collect()
 }
 
 /// Reads `kitchn next`'s list for the project at `root`: each repository's
 /// in a workspace.
 fn read(root: &Path, workspace: bool) -> Loaded {
-    let one = |dir: &Path| crate::next::items(dir).map_err(|e| format!("{e:#}"));
+    let one = |dir: &Path| crate::next::items(dir).map_err(|e| Unread::of(&e));
     if !workspace {
         return vec![(None, one(root))];
     }
     let members = crate::workspace::members(root);
     if members.is_empty() {
-        return vec![(None, Err("this workspace holds no repositories".into()))];
+        return vec![(
+            None,
+            Err(Unread::Failed(
+                "this workspace holds no repositories".into(),
+            )),
+        )];
     }
     members
         .iter()
@@ -108,6 +175,8 @@ fn read(root: &Path, workspace: bool) -> Loaded {
 pub struct Issues {
     rows: Vec<IssueRow>,
     errors: Vec<String>,
+    /// Repositories with nothing to list (no remote), and why.
+    notes: Vec<String>,
     selected: usize,
     /// The list being read.
     rx: Option<mpsc::Receiver<Loaded>>,
@@ -160,7 +229,11 @@ impl Issues {
 
     /// Shows `loaded`, keeping the selection in range.
     pub fn take(&mut self, loaded: Loaded) {
-        (self.rows, self.errors) = rows(loaded);
+        Read {
+            rows: self.rows,
+            errors: self.errors,
+            notes: self.notes,
+        } = rows(loaded);
         self.loaded = true;
         self.drawn.set(false);
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
@@ -304,7 +377,12 @@ impl Issues {
                 out.push((None, Line::from(l).fg(look::BAD)));
             }
         }
-        if self.loaded && self.rows.is_empty() && self.errors.is_empty() {
+        for n in &self.notes {
+            for l in wrap(&format!("no issues here: {n}"), width) {
+                out.push((None, Line::from(Span::styled(l, look::quiet()))));
+            }
+        }
+        if self.loaded && self.rows.is_empty() && self.errors.is_empty() && self.notes.is_empty() {
             out.push((
                 None,
                 Line::from(Span::styled(cut("No open issues.", width), look::quiet())),
@@ -483,8 +561,12 @@ pub mod tests {
 
     #[test]
     fn ready_issues_come_first_with_their_reason() {
-        let (rows, errors) = rows(vec![(None, Ok(fixture()))]);
-        assert!(errors.is_empty());
+        let Read {
+            rows,
+            errors,
+            notes,
+        } = rows(vec![(None, Ok(fixture()))]);
+        assert!(errors.is_empty() && notes.is_empty());
         assert_eq!(numbers(&rows), ["#3", "#5", "#4", "#7", "#1"]);
         assert!(rows[0].ready && rows[1].ready && !rows[2].ready);
         assert_eq!(rows[0].why, "ready · part of #1");
@@ -494,11 +576,15 @@ pub mod tests {
 
     #[test]
     fn a_workspace_names_each_repository_and_its_errors() {
-        let (shown, errors) = rows(vec![
+        let Read {
+            rows: shown,
+            errors,
+            ..
+        } = rows(vec![
             (Some("api".into()), Ok(fixture())),
             (
                 Some("web".into()),
-                Err("could not read issues for o/web".into()),
+                Err(Unread::Failed("could not read issues for o/web".into())),
             ),
         ]);
         assert_eq!(
@@ -506,8 +592,89 @@ pub mod tests {
             Some("api #3")
         );
         assert_eq!(errors, ["web: could not read issues for o/web"]);
-        let (none, errors) = rows(Vec::new());
-        assert!(none.is_empty() && errors.is_empty());
+        assert_eq!(rows(Vec::new()), Read::default());
+    }
+
+    #[test]
+    fn a_checkout_without_a_remote_is_quiet_not_failed() {
+        let why = crate::next::NotListed::NoRemote;
+        let unread = Unread::of(&anyhow::Error::new(why));
+        assert_eq!(
+            unread,
+            Unread::Nothing("no remote: git only, no issues to list".into())
+        );
+        let mut tab = Issues::default();
+        tab.take(vec![(None, Err(unread))]);
+        assert!(!tab.failed(), "no '!' on the board");
+        let text: Vec<String> = tab
+            .lines(true, 60)
+            .iter()
+            .map(|(_, l)| l.to_string())
+            .collect();
+        assert_eq!(
+            text,
+            ["no issues here: no remote: git only, no issues to list"]
+        );
+    }
+
+    #[test]
+    fn a_read_kitchn_cannot_make_says_why_in_one_line() {
+        for (why, line) in [
+            (
+                crate::next::NotListed::Host("GitLab"),
+                "GitLab issues are not listed yet: cook one by number",
+            ),
+            (
+                crate::next::NotListed::UnknownHost("gh-work".into()),
+                "origin's host gh-work is not GitHub, GitLab or Azure DevOps to kitchn",
+            ),
+        ] {
+            let unread = Unread::of(&anyhow::Error::new(why));
+            assert_eq!(unread, Unread::Failed(line.into()));
+            let mut tab = Issues::default();
+            tab.take(vec![(None, Err(unread))]);
+            assert!(tab.failed());
+            let text: Vec<String> = tab
+                .lines(true, 120)
+                .iter()
+                .map(|(_, l)| l.to_string())
+                .collect();
+            assert_eq!(text, [format!("can't read issues: {line}")]);
+        }
+        // Any other failure keeps its cause chain.
+        let gh = anyhow::anyhow!("gh: not logged in").context("reading o/web");
+        assert_eq!(
+            Unread::of(&gh),
+            Unread::Failed("reading o/web: gh: not logged in".into())
+        );
+    }
+
+    #[test]
+    fn a_workspace_gives_each_reason_one_line() {
+        let host = || {
+            Err(Unread::Failed(
+                "Azure DevOps issues are not listed yet".into(),
+            ))
+        };
+        let read = rows(vec![
+            (Some("a".into()), host()),
+            (Some("b".into()), host()),
+            (
+                Some("c".into()),
+                Err(Unread::Failed("gh: not logged in".into())),
+            ),
+            (Some("d".into()), Err(Unread::Nothing("no remote".into()))),
+            (Some("e".into()), host()),
+        ]);
+        assert_eq!(
+            read.errors,
+            [
+                "3 repositories: Azure DevOps issues are not listed yet",
+                "c: gh: not logged in"
+            ]
+        );
+        assert_eq!(read.notes, ["d: no remote"]);
+        assert!(read.rows.is_empty());
     }
 
     /// `tab` drawn at `width` x `height`, as text.
@@ -567,7 +734,10 @@ pub mod tests {
     #[test]
     fn a_failed_read_shows_in_the_tab() {
         let mut tab = Issues::default();
-        tab.take(vec![(None, Err("gh: not logged in".into()))]);
+        tab.take(vec![(
+            None,
+            Err(Unread::Failed("gh: not logged in".into())),
+        )]);
         let text: Vec<String> = tab
             .lines(true, 60)
             .iter()
@@ -580,7 +750,10 @@ pub mod tests {
         let mut partial = Issues::default();
         partial.take(vec![
             (Some("api".into()), Ok(fixture())),
-            (Some("web".into()), Err("gh: not logged in".into())),
+            (
+                Some("web".into()),
+                Err(Unread::Failed("gh: not logged in".into())),
+            ),
         ]);
         assert!(partial.failed());
         let mut fine = Issues::default();
@@ -636,7 +809,7 @@ pub mod tests {
         let long = "a-repository-name-far-longer-than-any-narrow-pane-could-show";
         let mut tab = Issues::default();
         tab.take(vec![
-            (Some("web".into()), Err("x".repeat(300))),
+            (Some("web".into()), Err(Unread::Failed("x".repeat(300)))),
             (Some(long.into()), Ok((1..=12).map(wide).collect())),
         ]);
         for _ in 0..11 {

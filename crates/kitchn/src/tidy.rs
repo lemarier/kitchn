@@ -13,8 +13,9 @@
 //!
 //! Live work always keeps a cook's tab, even marked done: a reopen or an
 //! order less than ten minutes old, a command or turn since its last report,
-//! an inspection still running or finished but not delivered, and any
-//! process it left running apart from its agent and the agent's helpers.
+//! an inspection still running or finished but not delivered, any process
+//! it left running apart from its agent and the agent's helpers, and a
+//! background job (`kitchn job`) of its own or in its worktree that runs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -433,6 +434,11 @@ pub fn judge(
     if meta.block.is_none() || meta.extra_str("closed_at").is_some() {
         return Ok(Verdict::Keep("no pane".into()));
     }
+    // A background job of the task, or in its worktree, runs on its own:
+    // whatever the agent's state, the task is not finished while it runs.
+    if let Some(why) = crate::jobs::keeps(home, meta) {
+        return Ok(Verdict::Keep(why));
+    }
     let state = state_of(home, meta, rex)?;
     if state != TaskState::Done {
         return Ok(Verdict::Keep(format!("it is {state}")));
@@ -841,6 +847,36 @@ mod tests {
         assert!(
             kept(judge(&home, &Gone, &m, unreadable, &fixed_now)).contains("could not be read")
         );
+    }
+
+    #[test]
+    fn a_task_whose_background_job_runs_stays_until_it_ends() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut m = meta("r-i1-inspect-1", Role::Inspector);
+        m.extra
+            .insert("delivered_at".into(), "2026-12-17T00:00:00Z".into());
+        finished(&home, &m, "Verdict: sound\n");
+        // Its process runs outside any worktree: only the job keeps it.
+        let (job, mut child) = crate::jobs::start_in(
+            &home,
+            m.id.clone(),
+            Some("poster"),
+            Path::new("post.log"),
+            tmp.path(),
+            &["sleep".to_owned(), "30".to_owned()],
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let kept_for = kept(judge(&home, &Gone, &m, no_work(), &fixed_now));
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", job.pgid)])
+            .status();
+        let _ = child.wait();
+        assert_eq!(kept_for, "its job 1 (poster) runs");
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("delivered to its cook"))
+        ));
     }
 
     #[test]

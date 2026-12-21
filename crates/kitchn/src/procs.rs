@@ -60,7 +60,7 @@ impl Proc {
 }
 
 /// `ps` elapsed time (`[[dd-]hh:]mm:ss`) in seconds.
-fn etime_secs(etime: &str) -> Option<u64> {
+pub(crate) fn etime_secs(etime: &str) -> Option<u64> {
     let (days, rest) = match etime.trim().split_once('-') {
         Some((d, r)) => (d.parse::<u64>().ok()?, r),
         None => (0, etime.trim()),
@@ -527,7 +527,7 @@ fn proc_key(p: &Proc, now: u64) -> String {
 }
 
 /// `ps` gives whole seconds, so a start read twice can differ by one.
-const START_SLACK_SECS: u64 = 2;
+pub(crate) const START_SLACK_SECS: u64 = 2;
 
 /// Whether `key` (from [`proc_key`]) is `p`, read at `now`.
 fn same_proc(key: &str, p: &Proc, now: u64) -> bool {

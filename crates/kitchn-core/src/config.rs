@@ -39,6 +39,10 @@ pub struct Config {
     /// A process a task launched that runs longer than this is reported to
     /// its sous-chef (once); 0: never. Nothing is stopped automatically.
     pub process_alert_minutes: u32,
+    /// A running background job (`kitchn job`) whose log has not changed
+    /// for this long shows quiet on the board, and its sous-chef is told
+    /// once; 0: never.
+    pub job_quiet_minutes: u32,
     /// A working cook with no ping, screen change or question for this long
     /// is asked for a status; still quiet after as long again, its sous-chef
     /// is told. 0: never.
@@ -354,6 +358,7 @@ impl Default for Config {
             build_jobs: 0,
             test_threads: 0,
             process_alert_minutes: 30,
+            job_quiet_minutes: 30,
             quiet_minutes: 30,
             ask_guard: true,
             memory_max_bytes: 4096,

@@ -5,7 +5,8 @@
 //! trash (`dishwash/empty.rs`), each only on the owner's command.
 //!
 //! A task is kept while its worker is not done or failed (a task whose pane
-//! has not opened yet is starting), while it is protected (`kitchn protect
+//! has not opened yet is starting), while a background job of its own or in
+//! its worktree runs (`kitchn job`), while it is protected (`kitchn protect
 //! --off` lifts that), and while the worktree it would move has uncommitted
 //! or untracked changes, commits not proven safe elsewhere, or a Git lock
 //! (`git worktree lock`). The commit check runs for every role, since an
@@ -98,6 +99,9 @@ pub enum Keep {
     Unpinned(String),
     /// Moving the worktree to the trash failed; it is where it was.
     NotMoved(String),
+    /// A background job of the task, or in its worktree, runs (or the
+    /// jobs could not be read).
+    Job(String),
 }
 
 impl fmt::Display for Keep {
@@ -122,6 +126,7 @@ impl fmt::Display for Keep {
             Self::Rex(why) => write!(f, "Rex did not answer clearly about its pane: {why}"),
             Self::Unpinned(why) => write!(f, "could not pin its HEAD: {why}"),
             Self::NotMoved(why) => write!(f, "could not move the worktree to the trash: {why}"),
+            Self::Job(why) => f.write_str(why),
         }
     }
 }
@@ -917,6 +922,9 @@ fn final_check(
             return Ok(Some(keep));
         }
     }
+    if let Some(why) = crate::jobs::keeps(home, &fresh) {
+        return Ok(Some(Keep::Job(why)));
+    }
     let Some(r) = removal else {
         return Ok(None);
     };
@@ -1698,6 +1706,13 @@ fn run_in(
         // An unclear Rex answer keeps the task; it stays a user of its
         // worktree through the inventory.
         match observe(home, &meta, rex) {
+            // A background job of the task runs on whatever its worker does.
+            Ok(_) if let Some(why) = crate::jobs::keeps(home, &meta) => {
+                washed.push(Washed::Kept {
+                    meta,
+                    why: Keep::Job(why),
+                });
+            }
             // A settled worker whose pane does not say so stays.
             Ok(state)
                 if gate(&meta, &state).is_none()
@@ -2857,6 +2872,36 @@ mod tests {
                 .join("report.md")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn a_running_job_in_the_worktree_keeps_the_task_until_it_ends() {
+        let k = kitchen();
+        let rex = fake_rex(&k.dir, 0, 0);
+        // The sous-chef's job, running in the cook's worktree.
+        let (job, mut child) = crate::jobs::start_in(
+            &k.home,
+            task_id("shop-sous"),
+            Some("poster"),
+            &k.dir.join("post.log"),
+            &k.wt,
+            &["sleep".to_owned(), "30".to_owned()],
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let out = run_out(&k, &rex, true, &["r-c1"]);
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", job.pgid)])
+            .status();
+        let _ = child.wait();
+        assert_eq!(
+            out.ok().as_deref(),
+            Some("keep    r-c1: its job 1 (poster) runs\n")
+        );
+        assert!(k.wt.is_dir());
+        assert!(!calls(&k.dir).contains("block close"));
+        assert!(k.load("r-c1").released_at.is_none());
+        let out = run_out(&k, &rex, false, &["r-c1"]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out, format!("release r-c1: {}\n", k.wt.display()));
     }
 
     #[test]

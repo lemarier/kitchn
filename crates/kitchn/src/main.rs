@@ -30,6 +30,7 @@ mod hook;
 mod human;
 mod inspect;
 mod issue;
+mod jobs;
 mod keepalive;
 mod lane;
 mod launch;
@@ -625,6 +626,99 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Long-running background commands, recorded so the board shows them
+    /// and tidy and dishwash keep their task while they run.
+    Job {
+        #[command(subcommand)]
+        action: JobAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum JobAction {
+    /// Start a command detached: its own process group, its output to the
+    /// log, recorded for its task or sous-chef.
+    #[command(
+        override_usage = "kitchn job start [--task <ID>] [--name <NAME>] --log <FILE> -- <COMMAND>..."
+    )]
+    Start {
+        /// The task or sous-chef it belongs to (default: `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+        /// A short name for the board (default: the program's).
+        #[arg(long)]
+        name: Option<String>,
+        /// Where its output and errors go (appended).
+        #[arg(long)]
+        log: std::path::PathBuf,
+        /// The command and its arguments, after `--`.
+        #[arg(required = true, last = true)]
+        command: Vec<String>,
+    },
+    /// Record a process of yours already running, to watch only (its start
+    /// time is kept, so a reused pid is never taken for it).
+    Add {
+        /// The process.
+        pid: u32,
+        /// The file it writes its output to.
+        #[arg(long)]
+        log: std::path::PathBuf,
+        /// The task or sous-chef it belongs to (default: `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+        /// A short name for the board (default: the program's).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Every job: its owner, state, start and its log's last line.
+    List {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a running job kitchn started: TERM to its group, KILL after 10
+    /// seconds (a preview without --confirm).
+    Stop {
+        /// The job, from kitchn job list.
+        id: jobs::JobId,
+        /// Stop it; without this, only say what would be stopped.
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Forget a job that no longer runs.
+    Forget {
+        /// The job, from kitchn job list.
+        id: jobs::JobId,
+    },
+    /// Tell each sous-chef once about a job that failed or went quiet (the
+    /// watcher runs it; a preview without --confirm).
+    #[command(hide = true)]
+    Sweep {
+        /// Tell; without this, only print.
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+fn run_job(action: JobAction) -> Result<()> {
+    match action {
+        JobAction::Start {
+            task,
+            name,
+            log,
+            command,
+        } => jobs::run_start(task.as_deref(), name.as_deref(), &log, &command),
+        JobAction::Add {
+            pid,
+            log,
+            task,
+            name,
+        } => jobs::run_add(task.as_deref(), name.as_deref(), pid, &log),
+        JobAction::List { json } => jobs::run_list(json),
+        JobAction::Stop { id, confirm } => jobs::run_stop(id, confirm),
+        JobAction::Forget { id } => jobs::run_forget(id),
+        JobAction::Sweep { confirm } => jobs::run_sweep(confirm),
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -933,6 +1027,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { log, guard } => ops::disk(log, guard),
         Command::Clean { confirm } => ops::clean(confirm),
+        Command::Job { action } => run_job(action),
         cmd @ Command::Dishwash { .. } => run_dishwash(cmd),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }

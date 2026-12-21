@@ -481,14 +481,14 @@ pub fn notice_answered(home: &Home, name: &str, only: Option<u32>) -> Option<u32
 }
 
 /// Which of the sous-chef `name`'s questions an answer that is not the
-/// keeps-closing notice's takes: question `only`, or with no number every
-/// open one but the notice, which stays open for its own numbered answer
-/// (answering it here would apply no decision). Read it under the house
-/// lock that claims the answer.
+/// keeps-closing notice's takes: question `only`, or with no number the
+/// one open question but the notice, which stays open for its own numbered
+/// answer (answering it here would apply no decision). Read it under the
+/// house lock that claims the answer.
 pub fn pick_others(home: &Home, name: &str, only: Option<u32>) -> Pick {
     match only {
         Some(n) => Pick::One(n),
-        None => Pick::Open {
+        None => Pick::Sole {
             except: open_notice(home, name),
         },
     }

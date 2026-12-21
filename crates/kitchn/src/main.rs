@@ -419,8 +419,8 @@ enum Command {
         /// sous-chef); owner with --relayed.
         #[arg(long, value_enum)]
         by: Option<ask::Answerer>,
-        /// Answer only this question number (default: all open ones; with
-        /// --relayed, the one open question, refused when several are open).
+        /// The question to answer (default: the task's one open question;
+        /// refused, with the open ones listed, when several are open).
         #[arg(long = "q")]
         question: Option<u32>,
         /// The owner said it in the sous-chef's tab and the sous-chef records

@@ -438,7 +438,8 @@ fn owner_answers(home: &Home, sous: &str, caller: Option<&str>, by: AnswerBy) ->
 /// open approval request (see [`crate::approval`]) is claimed only by an
 /// answer that names its number, and only from the owner or the worker's
 /// own sous-chef relaying the owner's words; an unnumbered answer never
-/// touches it.
+/// touches it. An unnumbered answer takes the one open question and is
+/// refused while several are open: it was written for one of them.
 fn pick_under_lock(
     home: &Home,
     _held: &kitchn_core::HouseLock,
@@ -476,9 +477,9 @@ fn pick_under_lock(
                     meta.id
                 );
             }
-            Ok(Pick::Open { except: Some(g) })
+            Ok(Pick::Sole { except: Some(g) })
         }
-        (None, None) => Ok(Pick::Open { except: None }),
+        (None, None) => Ok(Pick::Sole { except: None }),
     }
 }
 
@@ -568,10 +569,11 @@ fn answer_in(
             None
         };
         let held = home.lock()?;
-        let pick = for_relay(by, crate::keepalive::pick_others(home, &sous.name, only));
+        let pick = crate::keepalive::pick_others(home, &sous.name, only);
         let answered =
             kitchn_core::claim_answer(home, &held, &task, pick, &text, by.recorded(), &now_utc())?;
         let qs = numbered(&answered);
+        say_recorded(home, &task, &answered);
         let line = format!("Answer from {who} ({qs}): {text}");
         match &echo {
             Some(Echo::Typed(block)) => rex
@@ -591,19 +593,7 @@ fn answer_in(
             None => {}
         }
         kitchn_core::answer_delivered(home, &held, &task, &answered)?;
-        print!(
-            "{}",
-            answer_said(
-                &crate::human::Look::stdout(),
-                "the sous-chef",
-                &qs,
-                &text,
-                None
-            )
-        );
-        if matches!(echo, Some(Echo::Queued)) {
-            println!("  {QUEUED}");
-        }
+        say_sous_answered(&qs, &text, matches!(echo, Some(Echo::Queued)));
         return Ok(());
     }
     let mut meta = home.load(&task)?;
@@ -614,7 +604,7 @@ fn answer_in(
     let in_dialog = dialog_question(home, &meta, only, caller, by)?;
     let only = in_dialog.or(only);
     let held = home.lock()?;
-    let pick = for_relay(by, pick_under_lock(home, &held, &meta, only, caller, by)?);
+    let pick = pick_under_lock(home, &held, &meta, only, caller, by)?;
     // Read, and refused, before anything is recorded.
     let plan = in_dialog
         .map(|q| crate::dialog::plan_answer(rex, &meta, q, &text))
@@ -629,6 +619,7 @@ fn answer_in(
         &now_utc(),
     )?;
     let qs = numbered(&answered);
+    say_recorded(home, &task, &answered);
     let heading = format!("Answer from {who} ({qs})");
     let order = match &plan {
         Some((plan, _)) => crate::dialog::deliver(rex, meta.agent, &block, plan),
@@ -840,21 +831,6 @@ fn relay_from(home: &Home, task: &TaskId, caller: Option<&str>) -> Result<()> {
     }
 }
 
-/// What an answer without `--q` takes: for a relay the one open question
-/// but the one `pick` leaves out (an approval, the keeps-closing notice),
-/// chosen under the lock that records it and never every open one; else
-/// `pick` as it is.
-fn for_relay(by: AnswerBy, pick: Pick) -> Pick {
-    match (by, pick) {
-        (AnswerBy::OwnerInChat, Pick::Open { except }) => Pick::Sole { except },
-        (AnswerBy::OwnerInChat, Pick::One(_) | Pick::Sole { .. })
-        | (
-            AnswerBy::SousChef | AnswerBy::Owner,
-            Pick::One(_) | Pick::Open { .. } | Pick::Sole { .. },
-        ) => pick,
-    }
-}
-
 /// Tells the sous-chef the owner's answer to a worker (relayed answers
 /// come from the sous-chef's tab, so it knows already) and says what became
 /// of it. The answer is delivered either way: a failure is a warning.
@@ -877,6 +853,27 @@ fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> Option<crate
 }
 
 /// "Q3, Q4".
+/// Says what became of an answer to the sous-chef's own question: `queued`
+/// when it waits for the sous-chef to be identified.
+fn say_sous_answered(qs: &str, text: &str, queued: bool) {
+    let look = crate::human::Look::stdout();
+    print!("{}", answer_said(&look, "the sous-chef", qs, text, None));
+    if queued {
+        println!("  {QUEUED}");
+    }
+}
+
+/// Says which question an answer was recorded for, before it is typed:
+/// whatever happens to the typing, the answerer knows what it settled.
+fn say_recorded(home: &Home, task: &TaskId, answered: &[u32]) {
+    for q in kitchn_core::questions(home, task)
+        .iter()
+        .filter(|q| answered.contains(&q.n))
+    {
+        println!("recorded as Q{} of {task}: {}", q.n, q.first_line());
+    }
+}
+
 fn numbered(ns: &[u32]) -> String {
     ns.iter()
         .map(|n| format!("Q{n}"))
@@ -1248,21 +1245,51 @@ mod tests {
     }
 
     #[test]
-    fn an_unnumbered_answer_to_several_questions_leaves_the_approval_open() {
-        // What it claims is decided under the lock registration takes too:
-        // every open question but the approval, whenever that was asked.
+    fn an_unnumbered_answer_is_refused_while_several_questions_are_open() {
+        // An answer is written for one question: with two open beside the
+        // approval, kitchn lists them and records nothing.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, rex, mut meta) = gardener_asking(tmp.path());
         kitchn_core::ask(&home, &mut meta, kitchn_core::Asking::text("Squash?"), "t2")
             .unwrap_or_else(|e| unreachable!("{e}"));
+        let open = || -> Vec<u32> {
+            kitchn_core::questions(&home, &meta.id)
+                .iter()
+                .filter(|q| q.is_open())
+                .map(|q| q.n)
+                .collect()
+        };
+        for by in [AnswerBy::SousChef, AnswerBy::Owner] {
+            let refused = answer_in(&home, &rex, "eu-plan-x", None, "yes", by, Some("eu-sous"))
+                .map_err(|e| e.to_string());
+            assert_eq!(
+                refused,
+                Err(
+                    "eu-plan-x has 2 open questions; pass --q <n> to answer one: \
+                     Q1 Which base? · Q3 Squash?"
+                        .to_owned()
+                ),
+                "{by:?}"
+            );
+            assert_eq!(open(), [1, 2, 3], "nothing recorded");
+        }
+        // Named, it settles that one alone; then the other is the one left.
         let by = AnswerBy::SousChef;
-        assert!(answer_in(&home, &rex, "eu-plan-x", None, "yes", by, Some("eu-sous")).is_ok());
-        let open: Vec<u32> = kitchn_core::questions(&home, &meta.id)
-            .iter()
-            .filter(|q| q.is_open())
-            .map(|q| q.n)
-            .collect();
-        assert_eq!(open, [2], "only the approval stays open");
+        assert!(
+            answer_in(
+                &home,
+                &rex,
+                "eu-plan-x",
+                Some(3),
+                "yes",
+                by,
+                Some("eu-sous")
+            )
+            .is_ok()
+        );
+        assert_eq!(open(), [1, 2]);
+        assert!(answer_in(&home, &rex, "eu-plan-x", None, "main", by, Some("eu-sous")).is_ok());
+        assert_eq!(open(), [2], "only the approval stays open");
     }
 
     #[test]
@@ -1332,7 +1359,7 @@ mod tests {
         let refused = relay().map_err(|e| e.to_string());
         assert_eq!(
             refused,
-            Err("eu-sous has 2 open questions; name one with --q: \
+            Err("eu-sous has 2 open questions; pass --q <n> to answer one: \
                  Q1 Make it part of kitchn? · Q2 Which base?"
                 .to_owned())
         );

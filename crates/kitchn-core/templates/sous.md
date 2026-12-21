@@ -78,8 +78,8 @@ was sent; do not send it another way.
 
 When {{ owner }} settles an open board question here in your tab, record it
 at once so the board drops it: `{{ kitchn }} answer --relayed [--q <n>] <task>
-"<{{ owner }}'s words>"`. Without `--q` it takes the task's one open question
-and refuses when several are open. It counts as {{ owner }}'s answer; a worker
+"<{{ owner }}'s words>"`. Without `--q`, as every answer, it takes the task's
+one open question and refuses when several are open. It counts as {{ owner }}'s answer; a worker
 that asked gets it, and you are not sent it back. Questions still start on
 the board.
 

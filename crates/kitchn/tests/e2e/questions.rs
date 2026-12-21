@@ -1,7 +1,8 @@
 //! A cook's question reaches the sous-chef, shows on the status, and the
 //! answer is typed into the cook's pane and recorded; the keeps-closing
 //! notice is the owner's alone to answer; an answer is delivered once, to
-//! the question it names, and one with nothing open is refused; an answer
+//! the question it names, and one with nothing open is refused, as is one
+//! without a number while several are open; an answer
 //! the owner gives in the sous-chef's tab leaves the board.
 
 use serde_json::json;
@@ -202,6 +203,80 @@ fn an_answer_is_delivered_once_and_only_to_the_question_it_names() {
         none.stderr
     );
     assert_eq!(typed(), before, "an answer to nothing was typed");
+}
+
+/// The second gift-card question as kitchn lists it: its first line, cut
+/// to 80 characters.
+const AMOUNTS: &str =
+    "Which amounts? The shop sells 20 and 50 today, and the card printer takes any a…";
+
+#[test]
+fn an_unnumbered_answer_is_refused_while_several_questions_are_open() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": "Price the shop's gift cards", "do": [
+        {"kitchn": ["ask", "Sell gift cards online?"]},
+        {"kitchn": ["ask", "Which amounts? The shop sells 20 and 50 today, and the card \
+                    printer takes any amount from 5 to 500 in steps of 5."]},
+        {"status": "idle"}
+    ]}]));
+    let (id, block, _) = k.cook("Price the shop's gift cards on the page");
+    wait_for("both questions", || {
+        (k.questions(&id).len() == 2).then_some(())
+    });
+    let cook = k
+        .pane(&block)
+        .unwrap_or_else(|| unreachable!("no cook pane"));
+    let typed_before = cook.input();
+
+    // Neither the sous-chef nor the owner settles both with one answer:
+    // kitchn lists them, records nothing and types nothing.
+    let listed = format!(
+        "{id} has 2 open questions; pass --q <n> to answer one: \
+         Q1 Sell gift cards online? · Q2 {AMOUNTS}"
+    );
+    for refused in [
+        k.kitchn_as("shop-sous", &["answer", &id, "yes"]),
+        k.kitchn(&["answer", "--by", "owner", &id, "yes"]),
+    ] {
+        assert_eq!(refused.code, Some(2), "answered: {}", refused.stdout);
+        assert!(refused.stderr.contains(&listed), "{}", refused.stderr);
+    }
+    assert!(
+        k.questions(&id).iter().all(|q| q["answered_at"].is_null()),
+        "a refused answer was recorded"
+    );
+    assert_eq!(cook.input(), typed_before, "a refused answer was typed");
+
+    // Named, it settles that one and says so before typing it.
+    let named = k
+        .kitchn(&["answer", "--by", "owner", "--q", "1", &id, "online too"])
+        .ok("the numbered answer");
+    assert!(
+        named.stdout.starts_with(&format!(
+            "recorded as Q1 of {id}: Sell gift cards online?\n"
+        )),
+        "{}",
+        named.stdout
+    );
+    // Then the one left takes an unnumbered answer, named by its first line.
+    let sole = k
+        .kitchn_as("shop-sous", &["answer", &id, "20 and 50"])
+        .ok("the one open question's answer");
+    assert!(
+        sole.stdout
+            .starts_with(&format!("recorded as Q2 of {id}: {AMOUNTS}\n")),
+        "{}",
+        sole.stdout
+    );
+    let answers: Vec<String> = k
+        .questions(&id)
+        .iter()
+        .map(|q| q["answer"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(answers, ["online too", "20 and 50"]);
+    assert_eq!(cook.input().matches("(Q1): online too\n").count(), 1);
+    assert_eq!(cook.input().matches("(Q2): 20 and 50\n").count(), 1);
 }
 
 #[test]

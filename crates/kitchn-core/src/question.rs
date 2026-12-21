@@ -172,6 +172,12 @@ impl<'a> Asking<'a> {
 }
 
 impl Question {
+    /// Its first line, cut to 80 characters: how a list names it.
+    #[must_use]
+    pub fn first_line(&self) -> String {
+        first_line(&self.text)
+    }
+
     /// Whether it still waits for an answer: none recorded, or one recorded
     /// whose delivery was not confirmed.
     #[must_use]
@@ -375,17 +381,25 @@ fn push(all: &mut Vec<Question>, id: &TaskId, asking: Asking<'_>, now: &str) -> 
     q
 }
 
-/// Which questions an answer is for.
+/// The longest first line [`Error::SeveralOpen`] lists of a question.
+const LISTED: usize = 80;
+
+/// `text`'s first line, cut to [`LISTED`] characters.
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= LISTED {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(LISTED - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Which question an answer is for: always one, so an answer never
+/// settles a question it was not written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
     /// Question `n` alone.
     One(u32),
-    /// Every open question (one answer covers what they asked), but
-    /// `except` when given.
-    Open {
-        /// A question this answer leaves open.
-        except: Option<u32>,
-    },
     /// The one open question but `except`: refused when none or several
     /// are open (a record that does not read whole is refused by every
     /// pick).
@@ -434,7 +448,7 @@ pub fn answer(
 /// # Errors
 /// [`Error::AlreadyAnswered`] for a question whose answer was delivered,
 /// [`Error::NoQuestion`] for a number never asked, [`Error::NothingOpen`]
-/// when no question is open for [`Pick::Open`] or [`Pick::Sole`],
+/// when no question is open for [`Pick::Sole`],
 /// [`Error::SeveralOpen`] when several are for [`Pick::Sole`];
 /// otherwise when the questions cannot be written.
 pub fn claim(
@@ -464,11 +478,6 @@ pub fn claim(
                 }
                 vec![n]
             }
-            Pick::Open { except } => all
-                .iter()
-                .filter(|q| q.is_open() && except != Some(q.n))
-                .map(|q| q.n)
-                .collect(),
             Pick::Sole { except } => {
                 let open: Vec<&Question> = all
                     .iter()
@@ -480,7 +489,7 @@ pub fn claim(
                         count: open.len(),
                         listed: open
                             .iter()
-                            .map(|q| format!("Q{} {}", q.n, q.text))
+                            .map(|q| format!("Q{} {}", q.n, q.first_line()))
                             .collect::<Vec<_>>()
                             .join(" · "),
                     });
@@ -612,10 +621,14 @@ mod tests {
         assert_eq!(
             sole("yes"),
             Err(
-                "r-sous has 2 open questions; name one with --q: Q1 Ship it? · Q2 Rename it?"
+                "r-sous has 2 open questions; pass --q <n> to answer one: Q1 Ship it? · Q2 Rename it?"
                     .to_owned()
             )
         );
+        // A long question is listed by its first line, cut short.
+        assert_eq!(first_line(&"word ".repeat(30)).chars().count(), LISTED);
+        assert_eq!(first_line("Ship it?\nIt waits on CI."), "Ship it?");
+        assert_eq!(first_line(""), "");
         assert!(questions(&home, &id).iter().all(Question::is_open));
         answer_open(&home, &id, Pick::One(1), "no", "owner", "t2")
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -729,7 +742,7 @@ mod tests {
         let done = answer_now(
             &home,
             &mut m,
-            Pick::Open { except: None },
+            Pick::Sole { except: None },
             "No: the sous-chef pushes",
             "owner",
             "t2",
@@ -757,7 +770,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let mut m = task(&home);
-        let open = Pick::Open { except: None };
+        let open = Pick::Sole { except: None };
         assert!(matches!(
             answer_now(&home, &mut m, open, "x", "owner", "t"),
             Err(Error::NothingOpen { task }) if task == "r-i1"
@@ -787,7 +800,7 @@ mod tests {
             answer_now(
                 &home,
                 &mut m,
-                Pick::Open { except: None },
+                Pick::Sole { except: None },
                 "yes",
                 "owner",
                 "t4"
@@ -822,7 +835,7 @@ mod tests {
     fn of_concurrent_answers_to_one_question_exactly_one_is_recorded() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
-        for pick in [Pick::One(1), Pick::Open { except: None }] {
+        for pick in [Pick::One(1), Pick::Sole { except: None }] {
             let q = record(&Home::new(tmp.path()), &id, Asking::text("Q?"), "t1")
                 .unwrap_or_else(|e| unreachable!("{e}"));
             let wins: Vec<String> = std::thread::scope(|s| {
@@ -954,7 +967,7 @@ mod tests {
                 .any(|q| q.n == q2.n && q.is_open())
         );
         assert_eq!(
-            answer_open(&home, &id, Pick::Open { except: None }, "no", "owner", "t4").ok(),
+            answer_open(&home, &id, Pick::Sole { except: None }, "no", "owner", "t4").ok(),
             Some(vec![2])
         );
         assert_eq!(

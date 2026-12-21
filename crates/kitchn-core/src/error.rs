@@ -141,13 +141,13 @@ pub enum Error {
     },
     /// An answer meant for one question, with several open: which one it
     /// settles is not for kitchn to guess.
-    #[error("{task} has {count} open questions; name one with --q: {listed}")]
+    #[error("{task} has {count} open questions; pass --q <n> to answer one: {listed}")]
     SeveralOpen {
         /// Who asked them.
         task: String,
         /// How many are open.
         count: usize,
-        /// "Q1 text · Q2 text".
+        /// "Q1 its first line · Q2 its first line".
         listed: String,
     },
     /// A `rex` command failed or answered something unexpected.

@@ -1423,7 +1423,7 @@ mod tests {
             home,
             &held,
             cook,
-            kitchn_core::Pick::Open { except: None },
+            kitchn_core::Pick::Sole { except: None },
             "this one",
             "owner",
             &at_now(),

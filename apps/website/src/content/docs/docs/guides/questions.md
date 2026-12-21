@@ -54,8 +54,10 @@ way, the answer is recorded first, then typed into the asking tab.
 An answer is recorded before it is typed, and a question that already has an
 answer refuses a second one: `kitchn answer` fails and types nothing. So when
 you answer on the board while the sous-chef answers the same question, only
-the first answer counts. `--q <n>` answers one question when a task has
-several open; without it, `kitchn answer` answers all of them.
+the first answer counts. An answer is for one question: without `--q <n>`,
+`kitchn answer` takes the task's one open question, and when several are
+open it refuses, lists them and asks for `--q`. It says which question it
+recorded before typing the answer.
 
 Recording is once; typing is retried until it is delivered. If the asking tab
 can't take the answer yet, kitchn tries again later. If kitchn stops after

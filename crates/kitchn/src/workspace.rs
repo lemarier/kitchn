@@ -3,8 +3,10 @@
 //! one board. Each task still works in one repository; the project it
 //! belongs to is the workspace once kitchn new has run on the folder.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, bail};
 use kitchn_core::Home;
@@ -55,42 +57,104 @@ pub fn holding(home: &Home, root: &Path) -> Option<String> {
 /// dir, when that is the `.git` folder of a repository that is not bare.
 /// `root` itself otherwise: a main checkout, a submodule (its common git
 /// dir is under its parent's `.git/modules`), a worktree of a bare
-/// repository, or a folder git does not know.
+/// repository, a folder git does not know, or when git does not answer.
 #[must_use]
 pub fn main_checkout(root: &Path) -> PathBuf {
-    let linked = || -> Option<PathBuf> {
-        let common = crate::repo::probe(
-            "git",
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            Some(root),
-        )?;
-        let common = PathBuf::from(common.trim());
-        if common.file_name()? != ".git" || !common.is_dir() {
-            return None;
+    git_main_checkout(root).unwrap_or_else(|| root.to_path_buf())
+}
+
+/// The longest one git lookup of a checkout may take.
+const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// git's word on `root`'s main checkout: `None` when git did not answer (it
+/// could not run or ran out of time), as opposed to saying it is no
+/// checkout, which is an answer.
+fn git_main_checkout(root: &Path) -> Option<PathBuf> {
+    // What git printed (`Some`) or that it refused (`None`); `Err` when it
+    // gave no answer.
+    let git = |args: &[&str], cwd: Option<&Path>| -> Result<Option<String>, ()> {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
         }
-        let git_dir = format!("--git-dir={}", common.display());
-        let bare = crate::repo::probe(
-            "git",
-            &[&git_dir, "rev-parse", "--is-bare-repository"],
-            None,
-        )?;
-        if bare.trim() != "false" {
-            return None;
-        }
-        let main = common.parent()?.to_path_buf();
-        // A main checkout keeps the path it was given.
-        let same =
-            fs::canonicalize(root).is_ok_and(|r| fs::canonicalize(&main).is_ok_and(|m| m == r));
-        (!same).then_some(main)
+        let out = kitchn_core::child::output(&mut cmd, LOOKUP_LIMIT).map_err(|_| ())?;
+        Ok(out
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
     };
-    linked().unwrap_or_else(|| root.to_path_buf())
+    if !root.is_dir() {
+        return Some(root.to_path_buf());
+    }
+    let itself = Some(root.to_path_buf());
+    let Some(common) = git(
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        Some(root),
+    )
+    .ok()?
+    else {
+        return itself;
+    };
+    let common = PathBuf::from(common);
+    if common.file_name().is_none_or(|n| n != ".git") || !common.is_dir() {
+        return itself;
+    }
+    let git_dir = format!("--git-dir={}", common.display());
+    let bare = git(&[&git_dir, "rev-parse", "--is-bare-repository"], None).ok()?;
+    if bare.as_deref() != Some("false") {
+        return itself;
+    }
+    let Some(main) = common.parent().map(Path::to_path_buf) else {
+        return itself;
+    };
+    // A main checkout keeps the path it was given.
+    let same = fs::canonicalize(root).is_ok_and(|r| fs::canonicalize(&main).is_ok_and(|m| m == r));
+    Some(if same { root.to_path_buf() } else { main })
+}
+
+/// The main checkouts git confirmed, by the folder asked about: where a
+/// folder's main checkout is does not change while kitchn runs.
+fn confirmed() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
+    static KNOWN: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    KNOWN.get_or_init(Mutex::default)
+}
+
+/// `root`'s main checkout, if git already confirmed it in this process.
+fn confirmed_main_checkout(root: &Path) -> Option<PathBuf> {
+    confirmed()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .cloned()
+}
+
+/// [`main_checkout`], asking git once per `root` in this process: the board
+/// places every open task in a project, and two git runs per task took
+/// minutes on a busy machine. Only git's answers are kept: a lookup that
+/// got none is asked again next time.
+fn known_main_checkout(root: &Path) -> PathBuf {
+    if let Some(main) = confirmed_main_checkout(root) {
+        return main;
+    }
+    // Asked without the lock: other threads place their tasks meanwhile.
+    match git_main_checkout(root) {
+        Some(main) => {
+            confirmed()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(root.to_path_buf(), main.clone());
+            main
+        }
+        None => root.to_path_buf(),
+    }
 }
 
 /// The project a checkout belongs to: its workspace's name, else its own
 /// folder's; a linked worktree (a cook's) counts as its main checkout.
 #[must_use]
 pub fn project_of(home: &Home, root: &Path) -> String {
-    let root = main_checkout(root);
+    let root = known_main_checkout(root);
     holding(home, &root).unwrap_or_else(|| folder(&root).to_owned())
 }
 
@@ -198,6 +262,49 @@ mod tests {
         git(&main, &["worktree", "add", "-q", "-b", "fix", &path]);
         assert_eq!(main_checkout(&wt), main);
         assert_eq!(main_checkout(&main), main, "a main checkout is itself");
+    }
+
+    #[test]
+    fn a_worktrees_project_is_read_from_git_once() {
+        let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let base = t
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(base.join("kr"));
+        let main = base.join("shop");
+        repo(&main);
+        let wt = base.join("wt");
+        let path = wt.display().to_string();
+        git(&main, &["worktree", "add", "-q", "-b", "fix", &path]);
+        assert_eq!(project_of(&home, &wt), "shop");
+        // git no longer knows it: the answer kept still holds.
+        fs::remove_dir_all(main.join(".git")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(main_checkout(&wt), wt, "git now says nothing");
+        assert_eq!(project_of(&home, &wt), "shop");
+        // A folder never asked about is read.
+        assert_eq!(project_of(&home, &base.join("other")), "other");
+    }
+
+    #[test]
+    fn git_that_gives_no_answer_is_not_kept() {
+        let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let base = t
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let main = base.join("shop");
+        repo(&main);
+        let wt = base.join("wt");
+        let path = wt.display().to_string();
+        git(&main, &["worktree", "add", "-q", "-b", "fix", &path]);
+        // git runs out of time (a scope that allows it none).
+        let none = kitchn_core::child::Scope::new(std::time::Duration::ZERO);
+        assert_eq!(none.enter(|| known_main_checkout(&wt)), wt);
+        assert_eq!(confirmed_main_checkout(&wt), None);
+        // Asked again with time, git answers and that is kept.
+        assert_eq!(known_main_checkout(&wt), main);
+        assert_eq!(confirmed_main_checkout(&wt), Some(main));
     }
 
     #[test]

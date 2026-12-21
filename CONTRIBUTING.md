@@ -24,9 +24,9 @@ separately. Check the current stable version and compatibility before adding a
 dependency, retain the lockfile, and test the declared MSRV.
 
 Run `just fmt`, then `just check`. Checks include formatting, Clippy, Rust
-tests, `install.sh`, builds, documentation, MSRV, and workflow syntax. Install
-tools explicitly; checks do not install them or perform credentialed operations.
-Do not weaken a check to make a change pass.
+tests, `install.sh`, the change notes, builds, documentation, MSRV, and workflow
+syntax. Install tools explicitly; checks do not install them or perform
+credentialed operations. Do not weaken a check to make a change pass.
 
 Use short conventional commit and PR titles and branches such as
 `lemarier/task-name`. Preserve Git authorship and signing settings. Do not add
@@ -37,6 +37,11 @@ Keep documentation useful to contributors or operators. Put design discussion
 and acceptance evidence in the owning issue or PR; do not commit session logs,
 private automation exports, credentials, or stale inventories. Track confirmed
 out-of-scope defects in the owning repository when posting is authorized.
+
+A change that a sous-chef or a cook would notice adds its note as
+`changes/<branch>.md` ([changes/README.md](changes/README.md)), in the same
+commit. Don't edit `CHANGES.md`: `just changelog` joins the notes into it at
+release.
 
 ## Layout
 

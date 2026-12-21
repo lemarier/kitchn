@@ -32,11 +32,21 @@ install-test:
     shellcheck -s sh install.sh tests/install-test.sh
     sh tests/install-test.sh
 
+# The script behind `just changelog`, and the notes waiting in changes/.
+changelog-test:
+    python3 tests/changelog_test.py
+    python3 scripts/changelog.py --check
+
+# Release step: moves changes/*.md into CHANGES.md under the workspace
+# version (or the one given) and deletes them (docs/release.md).
+changelog *version:
+    python3 scripts/changelog.py {{version}}
+
 # Keep this compiler aligned with workspace.package.rust-version.
 msrv-check:
     cargo +1.98.1 check --workspace --all-targets --locked --offline
 
-check: fmt-check lint test install-test build docs msrv-check workflow-check
+check: fmt-check lint test install-test changelog-test build docs msrv-check workflow-check
 
 # Website at apps/website (Node 22.12+, pnpm). Kept out of `check` so Rust
 # work doesn't need Node; CI runs it as its own job.

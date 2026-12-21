@@ -19,8 +19,12 @@ Examples use `0.3.0`; replace it with the version you are releasing.
 
 1. **Bump the version.** Set `version` under `[workspace.package]` and the
    `kitchn-core` entry under `[workspace.dependencies]` in `Cargo.toml`, run
-   `cargo check --workspace` to update `Cargo.lock`, and merge that change
-   into `main` through a pull request with `just check` passing.
+   `cargo check --workspace` to update `Cargo.lock`. Then run
+   `just changelog`: it moves the notes in `changes/` into `CHANGES.md` under
+   that version and deletes their files. Read the section it wrote, commit
+   both, and merge that change into `main` through a pull request with
+   `just check` passing. kitchn is built with `CHANGES.md`, so notes still in
+   `changes/` are not in the release.
 
 2. **Dry run.** Run the workflow by hand on `main`, wait for it, and record
    the commit it built:

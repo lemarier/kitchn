@@ -14,6 +14,8 @@ remain separate from the standards used to develop this repository.
 - `skills/kitchn-rex/`: the agent skill and kitchn's Rex scripts.
 - `roles/`: role cards and the engineering standards (`roles/standards/`).
 - `crates/*/tests/`: Rust integration tests.
+- `changes/`: one change note per branch, `changes/<branch>.md` (see its README).
+  Add yours there; `CHANGES.md` is edited only at release, by `just changelog`.
 - `.github/workflows/check.yml`: host validation, without publication authority.
 
 Use `just --list` for exact commands and `just check` for required validation.

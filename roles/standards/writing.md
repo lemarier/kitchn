@@ -19,4 +19,8 @@ Applies to reports, plans, issues, commit messages, PR text, comments and docs.
   it.
 - On GitHub (issues, PRs, comments), write each paragraph on one physical line;
   GitHub shows hard wraps as line breaks.
+- In Markdown, a backslash does not escape a backtick inside a code span. Put
+  code that holds a backtick in a double-backtick span with a space inside each
+  end (`` html`<p>${s}</p>` ``), a longer run when it holds a double backtick,
+  or a fenced block.
 - Verify commands you document, and mark placeholders as placeholders.

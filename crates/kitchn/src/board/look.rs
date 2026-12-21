@@ -95,6 +95,37 @@ pub(crate) struct Place {
     pub(crate) why: String,
 }
 
+/// A task set aside or not read yet: placed before its state is.
+fn aside_or_unread(r: &TaskRow) -> Option<(&'static str, ratatui::style::Color, String)> {
+    use kitchn_core::TaskState;
+    match r.aside {
+        Some(crate::lane::Aside::Parked) => {
+            return Some((
+                "‖",
+                crate::palette::WARN,
+                "parked: kitchn unpark brings it back".into(),
+            ));
+        }
+        Some(crate::lane::Aside::Superseded) if r.state == TaskState::Failed => {
+            return Some(("✓", GOOD, "failed; a later round replaced it".into()));
+        }
+        Some(crate::lane::Aside::Closed) if r.state == TaskState::Failed => {
+            return Some(("✓", GOOD, "failed; closed by you".into()));
+        }
+        Some(crate::lane::Aside::Superseded | crate::lane::Aside::Closed) | None => {}
+    }
+    // Placed by the state last settled until Rex answers.
+    match r.read {
+        super::StateRead::Read => None,
+        super::StateRead::Reading => Some(("…", crate::palette::TEXT, "reading its state…".into())),
+        super::StateRead::NoAnswer => Some((
+            "…",
+            crate::palette::WARN,
+            "Rex has not answered: shown as last settled".into(),
+        )),
+    }
+}
+
 /// Where `r` stands: its lane from [`crate::lane::lane`], the one rule
 /// `status` groups by too, then its glyph and what it waits on.
 pub(crate) fn place(r: &TaskRow) -> Place {
@@ -106,35 +137,8 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         color,
         why,
     };
-    match r.aside {
-        Some(crate::lane::Aside::Parked) => {
-            return it(
-                "‖",
-                crate::palette::WARN,
-                "parked: kitchn unpark brings it back".into(),
-            );
-        }
-        Some(crate::lane::Aside::Superseded) if r.state == TaskState::Failed => {
-            return it("✓", GOOD, "failed; a later round replaced it".into());
-        }
-        Some(crate::lane::Aside::Closed) if r.state == TaskState::Failed => {
-            return it("✓", GOOD, "failed; closed by you".into());
-        }
-        Some(crate::lane::Aside::Superseded | crate::lane::Aside::Closed) | None => {}
-    }
-    // Placed by the state last settled until Rex answers.
-    match r.read {
-        super::StateRead::Read => {}
-        super::StateRead::Reading => {
-            return it("…", crate::palette::TEXT, "reading its state…".into());
-        }
-        super::StateRead::NoAnswer => {
-            return it(
-                "…",
-                crate::palette::WARN,
-                "Rex has not answered: shown as last settled".into(),
-            );
-        }
+    if let Some((glyph, color, why)) = aside_or_unread(r) {
+        return it(glyph, color, why);
     }
     match (&r.state, r.step, r.waiting) {
         (TaskState::Failed, _, _) if r.cause.is_some() => it(

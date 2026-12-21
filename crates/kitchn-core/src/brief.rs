@@ -131,6 +131,8 @@ pub struct CookBrief {
     pub owner: String,
     /// The watchdog's limit for one test run, in minutes.
     pub process_alert_minutes: u32,
+    /// Minutes of checks the cook runs locally; longer ones are CI's.
+    pub local_check_minutes: u32,
     /// `owner/name`.
     pub slug: String,
     /// The issue number; None for a written task.
@@ -517,6 +519,7 @@ mod tests {
         CookBrief {
             owner: "Dana".into(),
             process_alert_minutes: 30,
+            local_check_minutes: 15,
             slug: "o/r".into(),
             issue: Some(7),
             worktree: "/w".into(),
@@ -610,6 +613,30 @@ mod tests {
             assert!(text.contains("\nSelf-check: <one line per question above"));
             assert!(text.contains("/bin/kitchn rebase r-i7"), "{text}");
         }
+    }
+
+    #[test]
+    fn cook_brief_sets_a_check_budget_and_waits_without_polling() {
+        let mut brief = cook(None);
+        brief.local_check_minutes = 20;
+        let text = Briefs::new()
+            .and_then(|b| b.render("cook.md", &brief, &Notes::default()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "Your local checks have a budget of 20 minutes in all.",
+            "line as \"left to CI\".",
+            "landing: `kitchn land` runs them itself.",
+            "Never wait in a sleep or polling loop.",
+            "/bin/kitchn wait-proc <pid> --log <file>",
+            "run `/bin/kitchn inspect r-i7 --checks <job>` and end your turn.",
+            "Start that job after `/bin/kitchn rebase`",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
+        assert!(
+            !text.contains("budget of 15 minutes"),
+            "the setting, not the default"
+        );
     }
 
     #[test]

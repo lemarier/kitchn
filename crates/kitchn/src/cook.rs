@@ -360,6 +360,8 @@ pub(crate) fn render_brief(
         &CookBrief {
             owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
             process_alert_minutes: Config::load(home).map_or(30, |c| c.process_alert_minutes),
+            local_check_minutes: Config::load(home)
+                .map_or(15, |c| c.for_project(&repo.project).local_check_minutes),
             slug: repo.slug.clone(),
             issue: (issue.number > 0).then_some(issue.number),
             worktree: wt.display().to_string(),

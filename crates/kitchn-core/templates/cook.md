@@ -71,6 +71,20 @@ run, say so in your report. Write exactly what you ran in the report's Checks
 line. A run past {{ process_alert_minutes }} minutes is reported to the
 sous-chef, who may stop it.
 
+Your local checks have a budget of {{ local_check_minutes }} minutes in all.
+What fits it: formatting, lint, and the tests of the packages you changed,
+with a filter while you work. What does not (the whole suite, end-to-end
+runs, a full `just check`) is left to CI: name each in the report's Checks
+line as "left to CI". The repository's full checks still run before
+landing: `kitchn land` runs them itself.
+
+Never wait in a sleep or polling loop. Start a long build or test with
+`{{ kitchn }} job start --name <short name> --log <file> -- <command>` and
+wait for it with `{{ kitchn }} wait-proc <pid> --log <file>` (the pid is in
+`{{ kitchn }} job list`), or use your tool's own background-run
+notification: it wakes you when the command exits, with its exit code and
+the end of its log.
+
 Start any command that keeps running in the background (a server, a script
 that runs for hours, a keep-alive loop) with
 `{{ kitchn }} job start --name <short name> --log <file> -- <command>`, never

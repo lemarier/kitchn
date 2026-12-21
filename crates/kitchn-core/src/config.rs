@@ -58,6 +58,10 @@ pub struct Config {
     /// is asked for a status; still quiet after as long again, its sous-chef
     /// is told. 0: never.
     pub quiet_minutes: u32,
+    /// How many minutes of checks a cook runs on its own machine; checks
+    /// that take longer are left to CI and named in its report. kitchn
+    /// land still runs the repository's full checks before landing.
+    pub local_check_minutes: u32,
     /// When an agent kitchn launched ends a turn by asking something in its
     /// terminal without `kitchn ask`, its stop hook sends it back once to
     /// ask through kitchn. Off: never sent back.
@@ -430,6 +434,9 @@ pub struct ProjectConfig {
     /// This project's check command for `kitchn land`, over the global one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_command: Option<String>,
+    /// This project's budget of local checks, in minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_check_minutes: Option<u32>,
 }
 
 /// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
@@ -471,6 +478,7 @@ impl Default for Config {
             process_alert_minutes: 30,
             job_quiet_minutes: 30,
             quiet_minutes: 30,
+            local_check_minutes: 15,
             ask_guard: true,
             memory_max_bytes: 4096,
             context_refresh: true,
@@ -533,6 +541,9 @@ impl Config {
             }
             if p.check_command.is_some() {
                 c.check_command.clone_from(&p.check_command);
+            }
+            if let Some(m) = p.local_check_minutes {
+                c.local_check_minutes = m;
             }
         }
         c
@@ -1306,6 +1317,24 @@ mod tests {
             },
         );
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn the_local_check_budget_defaults_to_15_and_a_project_overrides_it() {
+        assert_eq!(Config::default().local_check_minutes, 15);
+        let c: Config = serde_json::from_str(
+            r#"{"localCheckMinutes":10,"projects":{"shop":{"localCheckMinutes":40}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.for_project("shop").local_check_minutes, 40);
+        assert_eq!(c.for_project("mill").local_check_minutes, 10);
+        let unset: Config = serde_json::from_str(r#"{"projects":{"shop":{}}}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(unset.for_project("shop").local_check_minutes, 15);
+        assert!(
+            serde_json::from_str::<Config>(r#"{"localCheckMinutes":-1}"#).is_err(),
+            "not a number of minutes"
+        );
     }
 
     #[test]

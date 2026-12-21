@@ -8,6 +8,7 @@ mod azure;
 mod board;
 mod board_detail;
 mod board_issues;
+mod board_keep;
 mod board_keys;
 mod board_memory;
 mod board_questions;
@@ -71,7 +72,7 @@ mod workspace;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// Run kitchn's brigade of coding agents in Rex.
 #[derive(Debug, Parser)]
@@ -402,11 +403,7 @@ enum Command {
         text: String,
     },
     /// Run kitchn's Rex watcher (events, hand-backs, tidy, disk).
-    Watch {
-        /// Start it in its own tab instead of this terminal.
-        #[arg(long)]
-        tab: bool,
-    },
+    Watch(WatchArgs),
     /// Which open issue to cook next, and why the others wait.
     Next {
         /// A folder inside the repository.
@@ -562,8 +559,8 @@ enum Command {
     /// that ended (post). Run by the agents, not by hand; always succeeds.
     #[command(hide = true)]
     Hook {
-        /// pre, post, stop or prompt.
-        #[arg(value_parser = ["pre", "post", "stop", "prompt"])]
+        /// start, pre, post, stop or prompt.
+        #[arg(value_parser = ["start", "pre", "post", "stop", "prompt"])]
         phase: String,
     },
     /// Claude Code status line in kitchn's sessions: saves the rate limits
@@ -986,6 +983,23 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
     }
 }
 
+/// `kitchn watch`'s flags.
+#[derive(Debug, Args)]
+struct WatchArgs {
+    /// Start it in the background instead of this terminal. kitchn never
+    /// opens a tab or pane for it.
+    #[arg(long)]
+    background: bool,
+    /// Older flag, kept so older palettes still work: it runs the watcher
+    /// in this terminal, as without it, and opens no tab.
+    #[arg(long, hide = true)]
+    tab: bool,
+    /// The detached watcher's own run: relays its output, redacted, into
+    /// watch.log (kitchn starts it so; not for people).
+    #[arg(long, hide = true)]
+    relay: bool,
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         cmd @ Command::Status { .. } => run_status(cmd),
@@ -1028,7 +1042,7 @@ fn run(cli: Cli) -> Result<()> {
         }),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
-        Command::Watch { tab } => watch::run(tab),
+        Command::Watch(w) => watch::run(w.background, w.relay),
         Command::WatchLog { level, text } => watch::run_log(level, &text),
         Command::Sous { action, dir, force } => souschef(action, &dir, force),
         Command::Ask {
@@ -1388,7 +1402,11 @@ fn secure_home(command: &Command) {
     };
     let starts = matches!(
         command,
-        Command::Board { demo: false, .. } | Command::Watch { tab: false }
+        Command::Board { demo: false, .. }
+            | Command::Watch(WatchArgs {
+                background: false,
+                ..
+            })
     );
     let done = if starts {
         kitchn_core::private::secure_home(home.root())
@@ -1417,6 +1435,21 @@ mod tests {
         assert!(parse(&["--create"]));
         assert!(!parse(&["--create", "--only", "1"]));
         assert!(Cli::try_parse_from(["kitchn", "plan", "waiting"]).is_ok());
+    }
+
+    #[test]
+    fn the_older_watch_tab_flag_runs_in_this_terminal_not_in_the_background() {
+        let background =
+            |args: &[&str]| match Cli::try_parse_from(["kitchn", "watch"].iter().chain(args))
+                .map(|c| c.command)
+            {
+                Ok(Command::Watch(w)) => Some(w.background),
+                _ => None,
+            };
+        assert_eq!(background(&[]), Some(false));
+        assert_eq!(background(&["--tab"]), Some(false));
+        assert_eq!(background(&["--background"]), Some(true));
+        assert_eq!(background(&["--pane"]), None);
     }
 
     #[test]

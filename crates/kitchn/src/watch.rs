@@ -19,13 +19,13 @@ fn pidfile(home: &Home) -> PathBuf {
     home.root().join("watch.pid")
 }
 
-/// Written by a start that opened the watcher's tab, removed once the watcher
-/// holds watch.pid: another start within [`STARTING_SECS`] opens none.
+/// Written by a start that spawned the watcher, removed once the watcher
+/// holds watch.pid: another start within [`STARTING_SECS`] spawns none.
 fn starting_file(home: &Home) -> PathBuf {
     home.root().join("watch.starting")
 }
 
-/// How long a start that opened a tab counts, before its watcher claims.
+/// How long a start counts, before its watcher claims.
 const STARTING_SECS: u64 = 30;
 
 /// The house's watcher lock: one start at a time checks and claims.
@@ -44,7 +44,7 @@ fn lock(home: &Home) -> Result<fs::File> {
     Ok(file)
 }
 
-/// Whether a start opened the watcher's tab in the last [`STARTING_SECS`].
+/// Whether a start spawned the watcher in the last [`STARTING_SECS`].
 fn start_pending(home: &Home) -> bool {
     fs::metadata(starting_file(home))
         .and_then(|m| m.modified())
@@ -234,64 +234,89 @@ fn install_script(home: &Home, exe: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Starts the watcher in its own tab of `session` unless one is running: no
-/// watch.pid, or one naming a dead process, starts it. Under the watcher
-/// lock, so of two starts at once only one opens a tab.
-pub fn start_tab(home: &Home, rex: &RexCli, session: &str) -> Result<()> {
+/// Starts the watcher unless one is running (no watch.pid, or one naming a
+/// dead process): `kitchn watch` as a process of its own, in the background
+/// and in its own process group. It relays the watcher's output, line by
+/// line, redacted, into the owner-only watch.log ([`relay`]). No tab is
+/// opened: Rex restores a tab after a restart as an empty shell, and each
+/// start would leave one more. Under the watcher lock, and not again within
+/// [`STARTING_SECS`] of a start whose watcher has not claimed yet, so of
+/// several starts at once only one spawns; should two spawn all the same,
+/// [`claim`] lets one watch and the other exit.
+pub fn start(home: &Home) -> Result<()> {
+    start_with(home, &kitchn_exe())
+}
+
+/// [`start`] running `exe` as kitchn.
+pub(crate) fn start_with(home: &Home, exe: &str) -> Result<()> {
     let _lock = lock(home)?;
     if watcher_pid(home).is_some() || start_pending(home) {
         return Ok(());
     }
     kitchn_core::private::write(starting_file(home), now_utc())
         .context("writing watch.starting")?;
-    let opened = rex.open(&kitchn_core::Launch {
-        title: "kitchn watch".into(),
-        cwd: home.root().to_path_buf(),
-        env: vec![("KR_HOME".into(), home.root().display().to_string())],
-        command: vec![kitchn_exe(), "watch".into()],
-        place: kitchn_core::Place::Tab {
-            session: session.to_owned(),
-        },
-    });
-    if let Err(e) = opened {
-        // Nothing opened: the next start must not wait on this one.
+    let spawned = spawn(home, exe);
+    if spawned.is_err() {
+        // Nothing started: the next start must not wait on this one.
         let _ = fs::remove_file(starting_file(home));
-        return Err(e.into());
     }
-    Ok(())
+    spawned
 }
 
-/// Starts the watcher in a tab of the session holding this pane (or the
-/// `KR_SESSION`), unless one is running.
+/// Spawns `exe watch` detached from this process and its terminal.
+fn spawn(home: &Home, exe: &str) -> Result<()> {
+    // Not waited for: once this kitchn exits, the system adopts it.
+    Command::new(exe)
+        .args(["watch", "--relay"])
+        .current_dir(home.root())
+        .env("KR_HOME", home.root())
+        // The watcher serves every session, not the pane that started it.
+        .env_remove("REX_BLOCK")
+        .env_remove("REX_SESSION")
+        .env_remove("KR_SESSION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map(drop)
+        .with_context(|| format!("starting {exe} watch"))
+}
+
+/// Starts the watcher unless one is running.
 pub fn ensure_running(home: &Home) -> Result<()> {
-    if watcher_pid(home).is_some() {
-        return Ok(());
-    }
-    let session = std::env::var("REX_BLOCK")
-        .ok()
-        .or_else(|| std::env::var("KR_SESSION").ok())
-        .filter(|s| !s.is_empty())
-        .context("run kitchn inside a Rex pane or set KR_SESSION to start the watcher")?;
-    start_tab(home, &RexCli::from_env(), &session)
+    start(home)
 }
 
-/// `kitchn watch [--tab]`.
-pub fn run(tab: bool) -> Result<()> {
+/// `kitchn watch [--background]`: in this terminal, its output here; with
+/// `--background`, detached. `relay`: the detached watcher's own run (see
+/// [`relay`]).
+pub fn run(background: bool, relay: bool) -> Result<()> {
     let home = Home::from_env()?;
     if let Some(pid) = watcher_pid(&home) {
         eprintln!("kitchn: watcher already running (pid {pid})");
         return Ok(());
     }
-    if tab {
-        return ensure_running(&home);
+    if background {
+        return start(&home);
     }
     let script = install_script(&home, &kitchn_exe())?;
     if !claim(&home, std::process::id())? {
         eprintln!("kitchn: another watcher started first");
         return Ok(());
     }
+    // What the System view shows of its start; a log that cannot be
+    // written does not stop the watcher.
+    let _ = append_event(
+        &home,
+        EventLevel::Info,
+        &format!("watcher started (pid {})", std::process::id()),
+    );
     // A newer build tells each open sous-chef what's new, once.
     crate::changes::announce_on_watch(&home);
+    if relay {
+        return self::relay(&home, &script);
+    }
     // exec: the watcher keeps this process id, so watch.pid stays right.
     // KITCHN_BIN: the script calls this binary, not whatever is on PATH.
     let err = Command::new(RexCli::from_env().bin())
@@ -300,7 +325,99 @@ pub fn run(tab: bool) -> Result<()> {
         .arg(&script)
         .arg("--all")
         .exec();
+    let _ = append_event(
+        &home,
+        EventLevel::Error,
+        &format!("the watcher could not start rex do: {err}"),
+    );
     bail!("could not start rex do: {err}")
+}
+
+/// The longest piece of one output line relayed as one event: a longer
+/// line goes as several, so no line is held whole in memory.
+const RELAY_LINE: u64 = 4096;
+
+/// The detached watcher: runs `rex do <script> --all` as its child, in its
+/// process group (stopping the group stops both), and relays each line it
+/// prints, redacted, into watch.log, stdout as info and stderr as warn.
+/// watch.pid names the child, which is the watcher: the System view and
+/// every start check follow it, so a relay stopped alone never leaves a
+/// second watcher to be started beside it.
+///
+/// # Errors
+/// When the child cannot be started or watch.pid cannot be written.
+fn relay(home: &Home, script: &std::path::Path) -> Result<()> {
+    let spawned = Command::new(RexCli::from_env().bin())
+        .env("KITCHN_BIN", kitchn_exe())
+        .arg("do")
+        .arg(script)
+        .arg("--all")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = append_event(
+                home,
+                EventLevel::Error,
+                &format!("the watcher could not start rex do: {e}"),
+            );
+            return Err(e).context("starting rex do");
+        }
+    };
+    {
+        let _lock = lock(home)?;
+        kitchn_core::private::write(pidfile(home), child.id().to_string())
+            .context("writing watch.pid")?;
+    }
+    let err = child.stderr.take();
+    let errs = std::thread::spawn({
+        let home = home.clone();
+        move || {
+            if let Some(e) = err {
+                relay_lines(&home, e, EventLevel::Warn);
+            }
+        }
+    });
+    if let Some(out) = child.stdout.take() {
+        relay_lines(home, out, EventLevel::Info);
+    }
+    let _ = errs.join();
+    let status = child.wait().context("waiting for rex do")?;
+    let _ = append_event(
+        home,
+        if status.success() {
+            EventLevel::Info
+        } else {
+            EventLevel::Warn
+        },
+        &format!("the watcher ended ({status})"),
+    );
+    Ok(())
+}
+
+/// Each line read from `from`, in pieces of at most [`RELAY_LINE`] bytes,
+/// into watch.log at `level`, redacted. Stops at the end or a read error;
+/// a log that cannot be written does not stop the watcher.
+fn relay_lines(home: &Home, from: impl std::io::Read, level: EventLevel) {
+    use std::io::{BufRead as _, Read as _};
+    let mut reader = std::io::BufReader::new(from);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match (&mut reader).take(RELAY_LINE).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end();
+                if !line.is_empty() {
+                    let _ = append_event(home, level, line);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +442,34 @@ mod tests {
         for secret in ["dana", "hunter2", "abc123", "ghp_", "s3cr3t", "eyJ", "Zm9v"] {
             assert!(!got.contains(secret), "{secret} left in {got}");
         }
+    }
+
+    #[test]
+    fn the_detached_watchers_output_is_relayed_redacted_private_and_in_pieces() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let overlong = "x".repeat(10_000);
+        let out = format!(
+            "lua: watch.lua:12: token ghp_0123456789abcdefABCDEF0123456789abcd refused\n\n{overlong}\nlast line without end"
+        );
+        relay_lines(&home, out.as_bytes(), EventLevel::Warn);
+        let path = tmp.path().join("watch.log");
+        let log = fs::read_to_string(&path).unwrap_or_default();
+        assert!(!log.contains("ghp_0123"), "{log}");
+        assert!(log.contains("watch.lua:12"), "{log}");
+        assert!(log.contains("last line without end"), "{log}");
+        // The empty line is skipped; the long one comes in bounded pieces.
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1 + 3 + 1, "{}", lines.len());
+        assert!(lines.iter().all(|l| l.len() < 4096 + 64));
+        assert!(lines.iter().all(|l| l.contains(" warn ")), "{log}");
+        let mode = fs::metadata(&path).map_or(0, |m| m.permissions().mode() & 0o777);
+        assert_eq!(mode, 0o600);
+        // Nothing to read: nothing written.
+        let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        relay_lines(&Home::new(empty.path()), &b""[..], EventLevel::Info);
+        assert!(!empty.path().join("watch.log").exists());
     }
 
     #[test]
@@ -438,6 +583,20 @@ mod tests {
     }
 
     #[test]
+    fn the_system_view_shows_the_watcher_watch_pid_names_while_it_runs() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        assert_eq!(watcher(&home), None, "no watch.pid");
+        let me = std::process::id().to_string();
+        fs::write(pidfile(&home), &me).unwrap_or_else(|e| unreachable!("{e}"));
+        let shown = watcher(&home).unwrap_or_else(|| unreachable!("running"));
+        assert_eq!(shown.pid, me);
+        assert!(shown.since.is_some(), "its start time");
+        fs::write(pidfile(&home), "999999999").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(watcher(&home), None, "a dead one is not shown running");
+    }
+
+    #[test]
     fn running_rejects_junk_and_dead_ids() {
         assert!(!running(""));
         assert!(!running("12a"));
@@ -482,56 +641,95 @@ mod tests {
         assert!(!written.contains("/old/kitchn"));
     }
 
-    /// A home whose watch.pid names a dead process, and a fake `rex` that
-    /// opens tabs.
-    fn dead_watcher(dir: &std::path::Path) -> (Home, RexCli) {
+    use super::test_kitchn::{stand_in, starts};
+
+    /// A home whose watch.pid names a dead process, and a stand-in kitchn.
+    fn dead_watcher(dir: &std::path::Path) -> (Home, String) {
         let home = Home::new(dir.join("home"));
         fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(pidfile(&home), "999999999").unwrap_or_else(|e| unreachable!("{e}"));
-        let rex = crate::test_rex::script(
-            dir,
-            "  'block ls'*) echo '{\"blocks\":[]}'; exit 0 ;;\n  'window new'*) echo '{\"window_id\":\"window:9\",\"block_ids\":[\"block:9\"]}'; exit 0 ;;",
+        (home, stand_in(dir))
+    }
+
+    #[test]
+    fn a_start_runs_kitchn_watch_in_the_background_for_the_house() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        assert!(start_with(&home, &exe).is_ok());
+        assert_eq!(
+            starts(tmp.path(), 1),
+            [format!("watch --relay {} none", home.root().display())],
+            "kitchn watch, for this home, without the starting pane"
         );
-        (home, rex)
-    }
-
-    fn tabs_opened(dir: &std::path::Path) -> usize {
-        crate::test_rex::calls(dir)
-            .lines()
-            .filter(|l| l.starts_with("window new kitchn watch"))
-            .count()
     }
 
     #[test]
-    fn a_second_start_before_the_watcher_claims_opens_nothing() {
+    fn a_background_watchers_own_output_never_reaches_watch_log() {
+        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, rex) = dead_watcher(tmp.path());
-        assert!(start_tab(&home, &rex, "block:1").is_ok());
-        assert!(start_tab(&home, &rex, "block:1").is_ok());
-        assert_eq!(tabs_opened(tmp.path()), 1);
+        let (home, exe) = dead_watcher(tmp.path());
+        // A kitchn whose run prints what a command might: a token.
+        let noisy = format!("{exe}-noisy");
+        fs::write(
+            &noisy,
+            format!(
+                "#!/bin/sh
+echo token=s3cret-tok
+echo token=s3cret-tok >&2
+exec '{exe}' \"$@\"\n"
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(&noisy, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(start_with(&home, &noisy).is_ok());
+        assert_eq!(starts(tmp.path(), 1).len(), 1, "it ran");
+        let log = fs::read_to_string(home.root().join("watch.log")).unwrap_or_default();
+        assert!(!log.contains("s3cret"), "{log}");
     }
 
     #[test]
-    fn concurrent_starts_open_one_tab() {
+    fn a_second_start_before_the_watcher_claims_starts_nothing() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, rex) = dead_watcher(tmp.path());
+        let (home, exe) = dead_watcher(tmp.path());
+        assert!(start_with(&home, &exe).is_ok());
+        assert!(start_with(&home, &exe).is_ok());
+        assert_eq!(starts(tmp.path(), 1).len(), 1);
+    }
+
+    #[test]
+    fn concurrent_starts_start_one_watcher() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
         std::thread::scope(|s| {
             let runs: Vec<_> = (0..4)
-                .map(|_| s.spawn(|| start_tab(&home, &rex, "block:1").is_ok()))
+                .map(|_| s.spawn(|| start_with(&home, &exe).is_ok()))
                 .collect();
             for r in runs {
                 assert!(r.join().unwrap_or(false));
             }
         });
-        assert_eq!(tabs_opened(tmp.path()), 1);
+        assert_eq!(starts(tmp.path(), 1).len(), 1);
     }
 
     #[test]
-    fn a_failed_open_leaves_the_next_start_free() {
+    fn a_running_watcher_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        fs::write(pidfile(&home), std::process::id().to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(start_with(&home, &exe).is_ok());
+        assert!(!starting_file(&home).exists());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!tmp.path().join("starts").exists(), "nothing started");
+    }
+
+    #[test]
+    fn a_failed_start_leaves_the_next_start_free() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, _) = dead_watcher(tmp.path());
-        let down = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
-        assert!(start_tab(&home, &down, "block:1").is_err());
+        let missing = tmp.path().join("no-kitchn").display().to_string();
+        assert!(start_with(&home, &missing).is_err());
         assert!(!starting_file(&home).exists());
     }
 
@@ -561,5 +759,51 @@ mod tests {
     fn no_pidfile_means_no_watcher() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         assert!(watcher_pid(&Home::new(tmp.path())).is_none());
+    }
+}
+
+/// A stand-in for kitchn in tests that start the watcher.
+#[cfg(test)]
+pub(crate) mod test_kitchn {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// A `kitchn` in `dir` that logs each run (its arguments, `KR_HOME`
+    /// and `REX_BLOCK`) to `dir/starts` and exits.
+    pub fn stand_in(dir: &Path) -> String {
+        let exe = dir.join("kitchn");
+        fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho \"$* $KR_HOME ${{REX_BLOCK:-none}}\" >> '{}'\n",
+                dir.join("starts").display()
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        exe.display().to_string()
+    }
+
+    fn lines(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("starts"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The runs the stand-in logged, once `expected` have (or after five
+    /// seconds), and a moment more so that one too many would show.
+    pub fn starts(dir: &Path, expected: usize) -> Vec<String> {
+        for _ in 0..200 {
+            if lines(dir).len() >= expected {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        lines(dir)
     }
 }

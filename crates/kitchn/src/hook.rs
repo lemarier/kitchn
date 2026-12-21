@@ -479,6 +479,8 @@ pub fn task_runs(home: &Home, id: &TaskId) -> Vec<OpenRun> {
 pub fn run_hook(phase: &str) {
     let mut raw = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut raw);
+    // A sous-chef's hooks say which pane is its own (`crate::board_keep`).
+    crate::board_keep::beat_from_agent();
     let (Ok(task), Ok(home)) = (std::env::var("KR_TASK"), Home::from_env()) else {
         return;
     };

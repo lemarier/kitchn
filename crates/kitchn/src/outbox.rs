@@ -27,7 +27,7 @@ use kitchn_core::{BlockId, Home, ProposalId, RexCli, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::changes::{Receipt, Version};
-use crate::keepalive::{SousLock, present};
+use crate::keepalive::SousLock;
 use crate::message::MessageId;
 use crate::sous::Sous;
 
@@ -103,6 +103,18 @@ impl Key {
         Self::Line(format!("{nanos}-{}-{n}", std::process::id()))
     }
 
+    /// The key of one board-keeps-exiting incident: a fixed-length hash
+    /// of the sous-chef's task and when the incident's first relaunch was,
+    /// so it is queued once however often it is retried, for a project of
+    /// any name length.
+    ///
+    /// # Errors
+    /// Never in practice: the key is hex digits.
+    pub fn board_exits(task: &TaskId, since: u64) -> Result<Self> {
+        let digest = fnv1a(format!("{task}\0{since}").as_bytes());
+        Ok(Self::Line(checked(&format!("board-exits-{digest:016x}"))?))
+    }
+
     /// A CI-failure key for `task`'s pull request `pr` at `head`.
     ///
     /// # Errors
@@ -126,6 +138,15 @@ impl Key {
     pub fn context_draft(draft: &impl fmt::Display) -> Result<Self> {
         Ok(Self::ContextDraft(checked(&draft.to_string())?))
     }
+}
+
+/// 64-bit FNV-1a of `bytes`: stable across builds and Rust releases, unlike
+/// the standard hasher, so a key made before an upgrade matches one made
+/// after it.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// `value`, when it is a safe file name part.
@@ -575,6 +596,13 @@ fn settled(
     Ok(Some(told))
 }
 
+/// Whether this project's sous-chef agent identifies itself in `block`
+/// ([`crate::board_keep`]); anything else waits queued.
+fn identified(home: &Home, rex: &RexCli, sous: &Sous<'_>, block: &BlockId) -> bool {
+    crate::board_keep::agent(rex, home, sous.name(), Some(block))
+        == crate::board_keep::Running::Ours
+}
+
 /// The sous-chef's pane, when it is on, open and its opening message was
 /// seen received; `None` otherwise.
 fn ready(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<BlockId>> {
@@ -584,7 +612,7 @@ fn ready(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<BlockId>> 
     let Some(block) = sous.meta().and_then(|m| m.block) else {
         return Ok(None);
     };
-    if !present(rex, Some(&block))? {
+    if !identified(home, rex, sous, &block) {
         return Ok(None);
     }
     match crate::changes::settle_given(home, rex, sous, Some(&block))? {
@@ -633,6 +661,11 @@ fn deliver(
     if let Some(from) = &line.from {
         from.check(key)
             .with_context(|| format!("{} stays in the outbox", path.display()))?;
+    }
+    // Again for each line, right before typing: the agent may have exited
+    // since the last one.
+    if !identified(home, rex, sous, block) {
+        return Ok(Told::Queued);
     }
     // A message is marked as being typed first: a run that stops before
     // the delivered mark leaves it uncertain, never typed twice.
@@ -830,7 +863,10 @@ mod tests {
         ok(fs::create_dir_all(home.root()).map_err(anyhow::Error::from));
         let rex = crate::test_rex::script(
             dir,
-            &format!("{cases}\n  'block inspect'*|send*) exit 0 ;;"),
+            &format!(
+                "{cases}\n{}\n  'block inspect'*|send*) exit 0 ;;",
+                crate::test_rex::AGENT_RUNNING
+            ),
         );
         (home, rex)
     }
@@ -842,6 +878,10 @@ mod tests {
             block: block.and_then(|b| BlockId::new(b).ok()),
             ..SousMeta::default()
         }));
+        // Its agent's own record: pid 5, the arm's.
+        if let Some(b) = block {
+            crate::test_rex::agent_said(home, name, b);
+        }
         sous
     }
 
@@ -1060,7 +1100,11 @@ mod tests {
             .get(before..)
             .unwrap_or_default()
             .to_owned();
-        assert!(retry.starts_with("block inspect"), "{retry}");
+        // First what runs in the pane: a restored shell takes no line.
+        assert!(
+            retry.starts_with("block call -s block:1 -b block:1 process"),
+            "{retry}"
+        );
         assert_eq!(retry.matches("ctrl+u").count(), 1, "{retry}");
         assert!(shop.dir().join("delivered/news.0.4.0").exists());
     }
@@ -1341,6 +1385,78 @@ mod tests {
         // Turned on again: the next drain delivers it.
         ok(fs::remove_file(off.dir().join("off")).map_err(anyhow::Error::from));
         assert_eq!(ok(drain(&home, &rex, &off)), 1);
+    }
+
+    #[test]
+    fn nothing_is_typed_without_the_agent_identifying_itself() {
+        for process in [
+            // Rex restored the pane as a bare login shell.
+            r#"echo '{"child":{"pid":7,"name":"login"},"foreground":{"pid":8,"name":"zsh","argv0":"-zsh"}}'; exit 0"#,
+            // A report that says nothing either way.
+            "echo '{}'; exit 0",
+            // Rex could not describe the pane, though it has it.
+            "exit 1",
+            // An editor started from the sous-chef's pane, or another
+            // agent: not the pid its hooks recorded.
+            r#"echo '{"foreground":{"pid":9,"name":"vim"}}'; exit 0"#,
+            r#"echo '{"foreground":{"pid":12,"name":"claude"}}'; exit 0"#,
+        ] {
+            let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+            let (home, rex) = house(tmp.path(), &format!("  'block call'*process) {process} ;;"));
+            let shop = sous_chef(&home, "shop", Some("block:1"));
+            assert_eq!(
+                ok(tell_sous(&home, &rex, &shop, &news(), "x")),
+                Told::Queued,
+                "{process}"
+            );
+            assert!(!calls(tmp.path()).contains("send"), "{}", calls(tmp.path()));
+            assert!(shop.dir().join("outbox/news.0.4.0.json").exists());
+        }
+    }
+
+    #[test]
+    fn each_line_checks_the_agent_again_right_before_it_is_typed() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        // The agent is there for the first two looks (ready, then the
+        // first line), then exits and leaves the restored shell.
+        let count = tmp.path().join("looks");
+        let (home, rex) = house(
+            tmp.path(),
+            &format!(
+                r#"  'block call'*process) n=$(cat '{c}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{c}'; if [ $n -le 2 ]; then echo '{{"foreground":{{"pid":5,"name":"claude"}}}}'; else echo '{{"foreground":{{"pid":8,"name":"zsh","argv0":"-zsh"}}}}'; fi; exit 0 ;;"#,
+                c = count.display()
+            ),
+        );
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        ok(queue(&home, &shop, &Key::line(), "first"));
+        ok(queue(&home, &shop, &Key::line(), "second"));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        let typed: Vec<String> = calls(tmp.path())
+            .lines()
+            .filter(|l| l.starts_with("send "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(typed.len(), 1, "{typed:?}");
+        assert_eq!(
+            fs::read_dir(shop.dir().join(OUTBOX)).map_or(0, Iterator::count),
+            1,
+            "the second stays queued"
+        );
+    }
+
+    #[test]
+    fn a_board_exits_key_names_its_incident() {
+        let task = ok(TaskId::new("shop-sous").map_err(anyhow::Error::from));
+        let key = ok(Key::board_exits(&task, 1000));
+        assert_eq!(key, ok(Key::board_exits(&task, 1000)), "stable");
+        assert_eq!(ok(key.to_string().parse::<Key>()), key);
+        assert_ne!(ok(Key::board_exits(&task, 2000)), key);
+        // Fixed length, whatever the project's name.
+        let long =
+            ok(TaskId::new(&format!("{}-sous", "a".repeat(101))).map_err(anyhow::Error::from));
+        let long = ok(Key::board_exits(&long, u64::MAX));
+        assert_eq!(long.to_string().len(), key.to_string().len());
+        assert_eq!(key.to_string().len(), "line.board-exits-".len() + 16);
     }
 
     #[test]

@@ -60,22 +60,22 @@ fn new_opens_the_sous_chef_board_and_watcher_once() {
         "{run}"
     );
 
-    // The watcher's tab was asked for, and its process holds watch.pid.
-    let watch = k.panes_labelled("kitchn watch");
-    assert_eq!(watch.len(), 1);
-    assert_eq!(watch[0].command().last().map(String::as_str), Some("watch"));
-    let pid = wait_for("the watcher to claim watch.pid", || {
-        std::fs::read_to_string(k.kr_home().join("watch.pid")).ok()
-    });
-    assert_eq!(
-        pid.trim(),
-        k.pane_pid(&watch[0].block).to_string(),
-        "watch.pid names the watcher pane's process"
+    // The watcher runs in the background, in no tab, and holds watch.pid.
+    assert!(
+        k.panes_labelled("kitchn watch").is_empty(),
+        "no watcher tab"
     );
+    wait_for("the watcher to claim watch.pid", || k.watcher_pid());
+    wait_for("the watcher to run its script", || {
+        k.rex_calls()
+            .iter()
+            .any(|c| c.first().is_some_and(|a| a == "do"))
+            .then_some(())
+    });
 
     // Again: everything is there, so nothing opens and the records stay.
     let opened = opens(&k);
-    assert_eq!(opened.len(), 3, "{opened:?}");
+    assert_eq!(opened.len(), 2, "{opened:?}");
     let again = k.start();
     assert!(
         again
@@ -86,5 +86,5 @@ fn new_opens_the_sous_chef_board_and_watcher_once() {
     let after = read_json(&k.kr_home().join("sous/shop/meta.json"));
     assert_eq!(after["block"], sous["block"]);
     assert_eq!(after["board_block"], sous["board_block"]);
-    assert_eq!(k.panes().len(), 4, "owner, watcher, sous-chef, board");
+    assert_eq!(k.panes().len(), 3, "owner, sous-chef, board");
 }

@@ -51,7 +51,7 @@ are never deleted.
 |---|---|---|---|
 | `palette.log` | each palette action's kitchn call and its output; why a pick gave up | redacted (`kitchn redact`, umask 077) | forever |
 | `disk.log` | time, free space, build output per task | none needed (numbers, task ids) | forever |
-| `watch.log`, `watch.log.1` | the watcher's events (`kitchn watch-log`), one line each; the board's System view shows the last ones | redacted | moved to `.1` past 1 MiB, one kept |
+| `watch.log`, `watch.log.1` | the watcher's events (`kitchn watch-log`), one line each, and, for a watcher started in the background, its start and each line `rex do` prints (in pieces of at most 4 KiB); the board's System view shows the last ones | redacted | moved to `.1` past 1 MiB, one kept |
 | `stops.log` | time, task, pid, run time, program | program only | forever |
 | `tasks/<id>/activity.jsonl` | pings, events, guard notes, the agent's last message (heartbeat) | redacted on write and on read | forever; 600 characters an entry |
 | `runs.jsonl` | the run ledger: role, agent, model, usage, verdict, a failure's cause line | redacted | forever |

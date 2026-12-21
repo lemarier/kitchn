@@ -181,6 +181,8 @@ pub fn claude_settings(kitchn: &str) -> String {
         // after every turn: tokens spent on a list nobody reads in a tab.
         "enabledPlugins": { "next-steps@claude-community": false },
         "hooks": {
+            // Says which pane is the agent's as soon as it starts.
+            "SessionStart": hook("start"),
             "PreToolUse": hook("pre"),
             "PostToolUse": hook("post"),
             "Stop": hook("stop"),

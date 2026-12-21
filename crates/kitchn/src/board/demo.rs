@@ -531,7 +531,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         .filter(|(n, _)| project.is_none_or(|p| p == *n))
         .map(|(name, fresh)| SousRow {
             name: name.into(),
-            alive: true,
+            alive: Some(true),
             fresh,
         })
         .collect();

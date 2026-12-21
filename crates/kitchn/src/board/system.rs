@@ -70,7 +70,7 @@ pub(super) fn size(bytes: u64) -> String {
 /// How the sous-chefs show in a header: "● sous-chef" for one, by name for
 /// several when `named`, else their dots and "sous-chefs".
 pub(super) fn sous_label(snap: &Snapshot, named: bool) -> String {
-    let dot = |alive| if alive { "●" } else { "○" };
+    let dot = super::rail::sous_dot;
     let fresh = |f| if f { " fresh" } else { "" };
     match snap.sous.as_slice() {
         [] => String::new(),
@@ -193,10 +193,12 @@ pub(super) fn system_lines(
         ]));
     }
     for (i, s) in snap.sous.iter().enumerate() {
-        let state = if s.alive {
-            Span::from(format!("● {} running", s.name)).fg(GOOD)
-        } else {
-            Span::from(format!("○ {} not running", s.name)).fg(BAD)
+        // Unknown when its pane's program has not said it is the agent:
+        // kitchn does nothing to it then.
+        let state = match s.alive {
+            Some(true) => Span::from(format!("● {} running", s.name)).fg(GOOD),
+            Some(false) => Span::from(format!("○ {} not running", s.name)).fg(BAD),
+            None => Span::from(format!("? {} unknown", s.name)).fg(WARN),
         };
         let mut row = vec![label(if i == 0 { "sous-chef" } else { "" }), state];
         if s.fresh {
@@ -222,6 +224,30 @@ pub(super) fn system_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sous_chef_kitchn_cannot_identify_shows_as_unknown() {
+        let row = |name: &str, alive| super::super::SousRow {
+            name: name.into(),
+            alive,
+            fresh: false,
+        };
+        let snap = Snapshot {
+            sous: vec![
+                row("eu", Some(true)),
+                row("shop", None),
+                row("cafe", Some(false)),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(sous_label(&snap, true), "● eu ? shop ○ cafe");
+        assert_eq!(sous_label(&snap, false), "●?○ sous-chefs");
+        let one = Snapshot {
+            sous: vec![row("shop", None)],
+            ..Snapshot::default()
+        };
+        assert_eq!(sous_label(&one, false), "? sous-chef");
+    }
 
     #[test]
     fn disk_reads_df_and_flags_under_a_tenth_free() {

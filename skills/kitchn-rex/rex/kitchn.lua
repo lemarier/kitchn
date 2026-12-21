@@ -38,7 +38,7 @@ local function notify(title, body)
 end
 
 -- The watcher (rex/watch.lua) notifies the owner and runs kitchn's timers. Any
--- palette action starts it, in its own tab, when it is not running.
+-- palette action starts it in the background when it is not running.
 local function ensure_watch(ctx)
   local f = io.open(KR_HOME .. "/watch.pid", "r")
   local pid = f and f:read("*l"); if f then f:close() end
@@ -46,7 +46,7 @@ local function ensure_watch(ctx)
     local r = rex.exec({ "kill", "-0", pid }, { timeout = 2 })
     if r and r.ok then return end
   end
-  rex.exec.start({ KITCHN, "watch", "--tab" }, { env = env({ KR_SESSION = ctx.session_id }), detach = true,
+  rex.exec.start({ KITCHN, "watch", "--background" }, { env = env({ KR_SESSION = ctx.session_id }), detach = true,
     stdout = false, stderr = false })
 end
 

@@ -147,7 +147,8 @@ fn branch_title(branch: &str) -> String {
 #[derive(Debug, Clone)]
 struct SousRow {
     name: String,
-    alive: bool,
+    /// Its agent identified running, down, or `None`: not known.
+    alive: Option<bool>,
     /// It last started fresh: its session could not be resumed.
     fresh: bool,
 }
@@ -241,11 +242,12 @@ fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
             let text = fs::read_to_string(d.path().join("meta.json")).ok()?;
             let v: serde_json::Value = serde_json::from_str(&text).ok()?;
             let name = v.get("name")?.as_str()?.to_owned();
-            let alive = v
+            let block = v
                 .get("block")
                 .and_then(|b| b.as_str())
-                .and_then(|b| kitchn_core::BlockId::new(b).ok())
-                .is_some_and(|b| rex.program_status(&b).ok().flatten().is_some());
+                .and_then(|b| kitchn_core::BlockId::new(b).ok());
+            // The reading `kitchn souschef list` gives, unknown included.
+            let alive = crate::board_keep::agent(rex, home, &name, block.as_ref()).alive();
             let off = d.path().join("off").exists();
             let fresh = v.get("fresh_start").is_some_and(|f| !f.is_null());
             (!off && project.is_none_or(|p| p == name)).then_some(SousRow { name, alive, fresh })
@@ -1908,6 +1910,10 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
         app.load_issues();
     }
     loop {
+        // Another board took this one's place while it hung: it leaves.
+        if crate::board_keep::superseded() {
+            return Ok(());
+        }
         while let Ok(snap) = rx.try_recv() {
             app.take(snap);
         }
@@ -2005,6 +2011,10 @@ pub fn run(project: Option<String>) -> Result<()> {
                 }
             );
         }
+    }
+    if let Some(p) = &project {
+        // kitchn's own board pane says so ([`crate::board_keep`]).
+        crate::board_keep::spawn_board_beat(Home::from_env()?, p.clone());
     }
     in_terminal(App::new(project))
 }
@@ -2240,6 +2250,63 @@ fn edit_file(terminal: &mut DefaultTerminal, path: &Path) -> std::result::Result
 mod tests {
     use super::*;
     use kitchn_core::{Agent, TaskId};
+
+    #[test]
+    fn the_rail_shows_each_sous_chef_as_souschef_list_does_unknown_included() {
+        // block:1 runs eu's agent (its own record says pid 5); block:2 a
+        // program with no record; block:3 a restored shell where shop's
+        // agent last recorded itself; block:4 nothing Rex can describe.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            concat!(
+                "  *block:1*process) echo '{\"foreground\":{\"pid\":5,\"name\":\"claude\"}}'; exit 0 ;;\n",
+                "  *block:2*process) echo '{\"foreground\":{\"pid\":9,\"name\":\"vim\"}}'; exit 0 ;;\n",
+                "  *block:3*process) echo '{\"child\":{\"pid\":7,\"name\":\"login\"},\"foreground\":{\"pid\":8,\"name\":\"zsh\",\"argv0\":\"-zsh\"}}'; exit 0 ;;\n",
+                "  *) exit 4 ;;",
+            ),
+        );
+        crate::test_rex::agent_said(&home, "eu", "block:1");
+        crate::test_rex::agent_said(&home, "cafe", "block:3");
+        for (name, block) in [
+            ("eu", "block:1"),
+            ("shop", "block:2"),
+            ("cafe", "block:3"),
+            ("deli", "block:4"),
+        ] {
+            let s = crate::sous::Sous::new(&home, name);
+            s.save(&crate::sous::SousMeta {
+                name: name.into(),
+                block: kitchn_core::BlockId::new(block).ok(),
+                ..crate::sous::SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let rail: Vec<(String, Option<bool>)> = sous(&home, &rex, None)
+            .into_iter()
+            .map(|r| (r.name, r.alive))
+            .collect();
+        for (name, alive) in &rail {
+            let block = crate::sous::Sous::new(&home, name)
+                .meta()
+                .and_then(|m| m.block);
+            let listed = crate::board_keep::agent(&rex, &home, name, block.as_ref()).alive();
+            assert_eq!(*alive, listed, "{name}");
+        }
+        assert_eq!(
+            rail,
+            [
+                ("cafe".to_owned(), Some(false)),
+                ("deli".to_owned(), None),
+                ("eu".to_owned(), Some(true)),
+                ("shop".to_owned(), None),
+            ]
+        );
+        // The rail draws each as it is: unknown is no ●.
+        let dots: Vec<&str> = rail.iter().map(|(_, a)| rail::sous_dot(*a)).collect();
+        assert_eq!(dots, ["○", "?", "●", "?"]);
+    }
 
     use super::snapshots;
 
@@ -4220,7 +4287,7 @@ mod tests {
         assert!(stuck_questions_of_off_sous(&home, Some("other"), &[]).is_empty());
         let shown = SousRow {
             name: "acme".into(),
-            alive: false,
+            alive: Some(false),
             fresh: false,
         };
         assert!(stuck_questions_of_off_sous(&home, None, &[shown]).is_empty());

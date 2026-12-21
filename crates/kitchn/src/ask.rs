@@ -3,7 +3,7 @@
 //! board's Questions tab) instead of every worker's terminal.
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
+use kitchn_core::{BlockId, Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
 
 use crate::util::now_utc;
 
@@ -407,6 +407,21 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
     )
 }
 
+/// Answers are typed only into a sous-chef agent that said it runs in
+/// `block`: a restored shell would run the answer as a command.
+fn sous_agent_runs(home: &Home, rex: &RexCli, name: &str, block: &BlockId) -> Result<()> {
+    use crate::board_keep::Running;
+    match crate::board_keep::agent(rex, home, name, Some(block)) {
+        Running::Ours => Ok(()),
+        Running::Missing => {
+            bail!("the sous-chef's tab is closed: kitchn souschef, then answer again")
+        }
+        running @ (Running::Idle { .. } | Running::Unidentified | Running::Unknown) => bail!(
+            "the sous-chef's pane shows {running}, not its agent: kitchn souschef, then answer again"
+        ),
+    }
+}
+
 /// [`run_answer`] in `home`, for `caller` (`KR_TASK`). A question whose
 /// answer was delivered is refused first, with its answer, and nothing is
 /// typed. Otherwise the answer is claimed (marked as being delivered),
@@ -445,9 +460,7 @@ fn answer_in(
         }
         let echo = if echo_to_sous(id, by, caller) {
             let block = sous.block.context("the sous-chef has no tab")?;
-            if !rex.pane_exists(&block)? {
-                bail!("the sous-chef's tab is closed: kitchn souschef, then answer again");
-            }
+            sous_agent_runs(home, rex, &sous.name, &block)?;
             Some(block)
         } else {
             None
@@ -667,8 +680,9 @@ mod tests {
         meta
     }
 
-    /// A house with the `eu` sous-chef in `block:9` holding Q1 and Q2, and a
-    /// fake `rex` where every pane is there.
+    /// A house with the `eu` sous-chef in `block:9` holding Q1 and Q2, its
+    /// agent recorded as pid 5 there, and a fake `rex` where every pane is
+    /// there and runs pid 5.
     fn sous_with_questions(dir: &std::path::Path) -> (Home, RexCli, TaskId) {
         let home = Home::new(dir.join("home"));
         crate::sous::Sous::new(&home, "eu")
@@ -692,7 +706,16 @@ mod tests {
             kitchn_core::record_question(&home, &id, asking, "t1")
                 .unwrap_or_else(|e| unreachable!("{e}"));
         }
-        (home, crate::test_rex::script(dir, "  *) exit 0 ;;"), id)
+        crate::test_rex::agent_said(&home, "eu", "block:9");
+        (home, agent_rex(dir, ""), id)
+    }
+
+    /// A fake `rex` whose panes run pid 5, after `arms`.
+    fn agent_rex(dir: &std::path::Path, arms: &str) -> RexCli {
+        crate::test_rex::script(
+            dir,
+            &format!("{arms}{}\n  *) exit 0 ;;", crate::test_rex::AGENT_RUNNING),
+        )
     }
 
     /// The lines typed into tabs, from the fake `rex`'s log.
@@ -1186,9 +1209,9 @@ mod tests {
     fn a_failed_delivery_is_retried_and_then_refused() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, _, id) = sous_with_questions(tmp.path());
-        let failing = crate::test_rex::script(tmp.path(), "  send\\ *) exit 1 ;;\n  *) exit 0 ;;");
+        let failing = agent_rex(tmp.path(), "  send\\ *) exit 1 ;;\n");
         std::fs::create_dir_all(tmp.path().join("ok")).unwrap_or_else(|e| unreachable!("{e}"));
-        let ok = crate::test_rex::script(&tmp.path().join("ok"), "  *) exit 0 ;;");
+        let ok = agent_rex(&tmp.path().join("ok"), "");
         let send = |rex: &RexCli| {
             answer_in(&home, rex, "eu-sous", Some(1), "yes", AnswerBy::Owner, None)
                 .map_err(|e| format!("{e:#}"))
@@ -1237,7 +1260,7 @@ mod tests {
         );
         let dir = tmp.path().join("closed");
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
-        let closed = crate::test_rex::script(&dir, "  'block inspect'*) exit 3 ;;");
+        let closed = crate::test_rex::script(&dir, "  'block inspect'*|*process) exit 3 ;;");
         let again = answer_in(
             &home,
             &closed,
@@ -1257,7 +1280,7 @@ mod tests {
     fn an_answer_to_a_closed_tab_records_nothing() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, _, id) = sous_with_questions(tmp.path());
-        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
+        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*|*process) exit 3 ;;");
         let sent = answer_in(
             &home,
             &rex,
@@ -1274,6 +1297,41 @@ mod tests {
                 .all(kitchn_core::Question::is_open)
         );
         assert!(typed(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn an_answer_is_never_typed_into_a_pane_its_agent_did_not_identify() {
+        // A restored shell, another program, a Rex that cannot say.
+        for arm in [
+            r#"  *process) echo '{"child":{"pid":7,"name":"login"},"foreground":{"pid":8,"name":"zsh","argv0":"-zsh"}}'; exit 0 ;;"#,
+            r#"  *process) echo '{"foreground":{"pid":9,"name":"vim"}}'; exit 0 ;;"#,
+            "  *process) exit 1 ;;",
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, _, id) = sous_with_questions(tmp.path());
+            let rex = crate::test_rex::script(tmp.path(), &format!("{arm}\n  *) exit 0 ;;"));
+            let sent = answer_in(
+                &home,
+                &rex,
+                "eu-sous",
+                Some(1),
+                "yes",
+                AnswerBy::Owner,
+                None,
+            )
+            .map_err(|e| format!("{e:#}"));
+            assert!(
+                sent.as_ref().is_err_and(|e| e.contains("not its agent")),
+                "{arm}: {sent:?}"
+            );
+            assert!(typed(tmp.path()).is_empty(), "{arm}");
+            assert!(
+                kitchn_core::questions(&home, &id)
+                    .iter()
+                    .all(|q| q.is_open() && !q.delivering),
+                "{arm}: still pending, unclaimed"
+            );
+        }
     }
 
     #[test]
@@ -1295,7 +1353,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
         let meta = marked_cook(&home);
-        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*) exit 3 ;;");
+        let rex = crate::test_rex::script(tmp.path(), "  'block inspect'*|*process) exit 3 ;;");
         assert!(tell_in(&home, &rex, "r-c1", "hello").is_err());
         assert!(tell_in(&home, &rex, "r-c1", "  ").is_err());
         assert!(home.load(&meta.id).is_ok_and(|m| m.done.is_some()));

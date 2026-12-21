@@ -39,7 +39,10 @@ They are Python scripts (`fakes/*.py`), written into the kitchen at the start.
 with its exit code, to `calls.jsonl`. It answers the calls kitchn makes:
 `new`, `window new`, `split`, `session ls`, `window ls`, `block ls`,
 `block inspect`, `block close`, `block call … program_status`, `process` and `size`,
-`capture`, `send`, `send-key`, `focus` and `do`. A pane runs its command as a
+`capture`, `send`, `send-key`, `focus` and `do`, and the tests' own
+`fake-restore` (`Kitchen::restore_as_shell`), which leaves a pane a bare
+login shell as Rex restores one after a restart; a line typed into it runs
+as its program, unless a word of it is in `quits` (`Kitchen::quits`). A pane runs its command as a
 real detached process: its output is the pane's screen (`panes/<n>/screen`),
 and what kitchn types into it is appended to `panes/<n>/input`. A pane's
 program status comes from the OSC 7501 records on its screen, as in Rex. A
@@ -48,7 +51,9 @@ command runs, else its last exit code. Calls starting with a line of `refuse`
 exit 1 (`Kitchen::refuse`); calls starting with a line of `unanswered` exit 0,
 print nothing and do nothing (`Kitchen::unanswer`), so kitchn cannot tell
 whether a pane opened; a pane whose command has a word in `norun` (default
-`board`, a TUI that needs a terminal) is recorded but not started.
+`board`, a TUI that needs a terminal) runs a stand-in that, for a board, writes
+the record kitchn's board writes. The watcher (`kitchn watch`) runs in no
+pane; dropping a `Kitchen` stops it too.
 
 **`claude` and `codex`** are one script (`agent.py`). It logs each run (agent,
 mode, task, working folder, arguments and brief) to `agents.jsonl` and follows

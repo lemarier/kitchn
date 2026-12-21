@@ -204,8 +204,16 @@ def main():
         finish_headless(result, out)
         return 0
     status("idle")
-    # Idle until its pane closes, as a process `ps` names like the agent:
-    # kitchn tells an agent from what it launched by its program's name.
+    # Its session-start hook, as Claude Code runs it (Codex has none): a
+    # sous-chef's records its pane. A failing hook does not stop the agent.
+    if NAME == "claude":
+        subprocess.run(
+            [os.environ["E2E_KITCHN"], "hook", "start"],
+            input=json.dumps({"hook_event_name": "SessionStart"}),
+            capture_output=True,
+            text=True,
+        )
+    # Idle until its pane closes, as a process named like the agent.
     os.execv(shutil.which("sleep"), [NAME, "86400"])
 
 

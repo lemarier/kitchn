@@ -593,6 +593,10 @@ fn announce_to(
     if announced(sous).is_some_and(|v| v >= current) {
         return Ok(false);
     }
+    // A start in progress gives the notes in its first message itself.
+    if sous.meta().is_some_and(|m| m.starting.is_some()) {
+        return Ok(false);
+    }
     let notes = Notes::gather(home, sous, Moment::Open, changes, current);
     news_to(home, rex, sous, &notes)
 }
@@ -777,7 +781,13 @@ mod tests {
     fn house(dir: &Path) -> (Home, RexCli) {
         let home = Home::new(dir.join("home"));
         fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
-        let rex = crate::test_rex::script(dir, "  'block inspect'*|send*) exit 0 ;;");
+        let rex = crate::test_rex::script(
+            dir,
+            &format!(
+                "{}\n  'block inspect'*|send*) exit 0 ;;",
+                crate::test_rex::AGENT_RUNNING
+            ),
+        );
         (home, rex)
     }
 
@@ -790,6 +800,10 @@ mod tests {
             ..SousMeta::default()
         })
         .unwrap_or_else(|e| unreachable!("{e}"));
+        // Its agent's own record: pid 5, the arm's.
+        if let Some(b) = block {
+            crate::test_rex::agent_said(home, name, b);
+        }
         sous
     }
 
@@ -1037,6 +1051,31 @@ mod tests {
     }
 
     #[test]
+    fn a_sous_chef_still_starting_is_not_announced_to() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(tmp.path());
+        let c = changes(THREE);
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let meta = shop.meta().unwrap_or_default();
+        shop.save(&SousMeta {
+            starting: Some("2026-12-21T10:00:00Z".into()),
+            ..meta.clone()
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        // Its start gives the notes: nothing typed, nothing queued.
+        assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (0, Vec::new()));
+        assert!(typed(tmp.path(), "block:1").is_empty());
+        assert!(!shop.dir().join("outbox").join("news.0.4.0.json").exists());
+        // Once started, it is told.
+        shop.save(&SousMeta {
+            starting: None,
+            ..meta
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (1, Vec::new()));
+    }
+
+    #[test]
     fn a_section_longer_than_a_note_is_told_once() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, rex) = house(tmp.path());
@@ -1098,7 +1137,10 @@ mod tests {
         let home = Home::new(tmp.path().join("home"));
         let refusing = crate::test_rex::script(
             tmp.path(),
-            "  'send -s block:2 '*) exit 1 ;;\n  'block inspect'*|send*) exit 0 ;;",
+            &format!(
+                "  'send -s block:2 '*) exit 1 ;;\n{}\n  'block inspect'*|send*) exit 0 ;;",
+                crate::test_rex::AGENT_RUNNING
+            ),
         );
         let c = changes(THREE);
         let shop = sous_chef(&home, "shop", Some("block:1"));
@@ -1401,7 +1443,10 @@ mod tests {
         let home = Home::new(tmp.path().join("home"));
         let no_enter = crate::test_rex::script(
             tmp.path(),
-            "  'send-key -s block:1 -b block:1 enter') exit 1 ;;\n  'block inspect'*|send*) exit 0 ;;",
+            &format!(
+                "  'send-key -s block:1 -b block:1 enter') exit 1 ;;\n{}\n  'block inspect'*|send*) exit 0 ;;",
+                crate::test_rex::AGENT_RUNNING
+            ),
         );
         let c = changes(THREE);
         let shop = sous_chef(&home, "shop", Some("block:1"));

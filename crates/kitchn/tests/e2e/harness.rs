@@ -366,6 +366,56 @@ impl Kitchen {
         assert!(out.status.success(), "closing {block}");
     }
 
+    /// Leaves a pane as Rex restores it after a restart: its process
+    /// stopped, a bare login shell in its place.
+    pub fn restore_as_shell(&self, block: &str) {
+        let out =
+            output_within(Command::new(self.fakes().join("rex")).args(["fake-restore", block]));
+        assert!(out.status.success(), "restoring {block}");
+    }
+
+    /// Stand-ins opened from now on whose command has one of `words` say
+    /// who they are once and exit at once.
+    pub fn quits(&self, words: &[&str]) {
+        write(&self.fakes().join("quits"), &(words.join("\n") + "\n"));
+    }
+
+    /// The running watcher's process id (watch.pid, when that process runs).
+    pub fn watcher_pid(&self) -> Option<i32> {
+        let pid: i32 = fs::read_to_string(self.kr_home().join("watch.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            .then_some(pid)
+    }
+
+    /// Stops the watcher (its process group) and waits until it is gone.
+    pub fn stop_watcher(&self) {
+        let Some(pid) = self.watcher_pid() else {
+            return;
+        };
+        let _ = Command::new("kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..200 {
+            if self.watcher_pid().is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
     /// A task's questions (`questions.jsonl`).
     pub fn questions(&self, id: &str) -> Vec<Value> {
         read_lines(
@@ -400,7 +450,7 @@ impl Kitchen {
     }
 
     /// The fake Rex's state.
-    fn rex_state(&self) -> Value {
+    pub fn rex_state(&self) -> Value {
         read_json(&self.fakes().join("state.json"))
     }
 
@@ -609,6 +659,8 @@ impl Drop for Kitchen {
                     .status();
             }
         }
+        // The watcher runs in no pane, in a process group of its own.
+        self.stop_watcher();
     }
 }
 

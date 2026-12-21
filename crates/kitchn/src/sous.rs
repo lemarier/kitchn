@@ -22,8 +22,9 @@ use kitchn_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::board_keep::{self, Relaunches, Running};
 use crate::changes::Moment;
-use crate::keepalive::{self, Cause, SousLock, Trigger, present};
+use crate::keepalive::{self, Cause, SousLock, Trigger, agent_open, present};
 use crate::launch::{Interactive, kitchn_exe, repo_place, tab_command, tab_env};
 use crate::repo::run;
 use crate::util::{now_utc, say};
@@ -90,6 +91,9 @@ pub struct SousMeta {
     /// The board pane under it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_block: Option<BlockId>,
+    /// The nonce its board was launched with, which the board reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_nonce: Option<String>,
     /// When it last started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -359,10 +363,6 @@ fn session_in(projects: &Path, uuid: &str) -> bool {
     })
 }
 
-fn alive(rex: &RexCli, block: Option<&BlockId>) -> bool {
-    block.is_some_and(|b| rex.pane_exists(b).unwrap_or(false))
-}
-
 /// The project behind a folder: its checkout, name, and GitHub name (from the
 /// sous-chef's record when there is one, to spare a `gh` call).
 fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
@@ -472,48 +472,237 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
     )?)
 }
 
+/// What [`ensure_board`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoardKept {
+    /// Running, left alone, or waiting out its back-off: nothing done.
+    Kept,
+    /// A new board pane was opened.
+    Added,
+}
+
+/// Why a board is being opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoardFor {
+    /// Keep-alive of a sous-chef already open: held by the board's back-off.
+    Keep,
+    /// The new tab of a sous-chef just started: that start was admitted
+    /// under the sous-chef's own cap, so the board comes with it at once
+    /// (still counted).
+    Start,
+}
+
 /// The project's board above the sous-chef, as the tab's main pane (the top
-/// two thirds; the agent keeps the bottom third); re-added when gone.
-/// Whether it was added.
-fn ensure_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta) -> Result<bool> {
+/// two thirds; the agent keeps the bottom third). A board that is gone, or
+/// idle in its pane (it exited, or Rex restored only a shell there), is
+/// replaced; one that has not identified itself for [`board_keep::GRACE`]
+/// gets a new board beside it, its pane left alone. Every opening is
+/// counted before anything is closed or opened and backs off; the
+/// sous-chef is told once when it keeps failing.
+fn ensure_board(
+    rex: &RexCli,
+    home: &Home,
+    sous: &Sous<'_>,
+    meta: &mut SousMeta,
+    why: BoardFor,
+) -> Result<BoardKept> {
     let (Some(block), Some(window)) = (meta.block.clone(), meta.window.clone()) else {
-        return Ok(false);
+        return Ok(BoardKept::Kept);
     };
-    if present(rex, meta.board_block.as_ref())? {
-        return Ok(false);
+    let dir = sous.dir();
+    let now = unix_now();
+    let mut relaunches = Relaunches::load(&dir)?;
+    let state = board_keep::board(
+        rex,
+        home,
+        sous.name(),
+        meta.board_block.as_ref(),
+        meta.board_nonce.as_deref(),
+        now,
+    );
+    let close_old = match state {
+        Running::Ours => {
+            relaunches.seen_running(now).save(&dir)?;
+            return Ok(BoardKept::Kept);
+        }
+        // Rex could not say: looked at again later.
+        Running::Unknown => {
+            relaunches.seen_not_running().save(&dir)?;
+            return Ok(BoardKept::Kept);
+        }
+        Running::Unidentified => {
+            relaunches = relaunches.seen_unidentified(now);
+            relaunches.save(&dir)?;
+            if !board_keep::board_overdue(
+                home,
+                sous.name(),
+                meta.board_block.as_ref(),
+                meta.board_nonce.as_deref(),
+                &relaunches,
+                now,
+            ) {
+                return Ok(BoardKept::Kept);
+            }
+            // Never closed on a guess: a new board opens beside it.
+            false
+        }
+        Running::Missing => false,
+        Running::Idle { .. } => true,
+    };
+    if why == BoardFor::Keep && !relaunches.may(now) {
+        return Ok(BoardKept::Kept);
+    }
+    let mut relaunches = relaunches.after_relaunch(now);
+    relaunches.save(&dir)?;
+    tell_board_keeps_exiting(home, sous, &relaunches)?;
+    if let Some(old) = meta.board_block.take() {
+        if close_old {
+            rex.close_block(&old)?;
+        }
+        meta.board_nonce = None;
+        sous.save(meta)?;
     }
     let share = kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90));
     let wait = std::time::Duration::from_secs(15);
     // Split a pane only once a window has sized it.
     rex.wait_laid_out(&block, wait)?;
-    let launch = Launch {
-        title: format!("board · {}", sous.name),
-        cwd: meta.root.clone(),
-        env: tab_env(home, &format!("{}-board", sous.name), &meta.root),
-        command: tab_command(&kitchn_exe(), &["board".into(), sous.name.clone()]),
-        place: Place::Split {
-            anchor: block.clone(),
-            window,
-            direction: SplitDirection::Above,
-            // Rex gives the new pane (the board) this share.
-            ratio: share,
-        },
-    };
-    let mut pane = rex.open(&launch)?;
+    let root = meta.root.clone();
+    let launch = |nonce: &str| board_launch(home, sous, &root, &block, &window, share, nonce);
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let pane = rex.open(&launch(&nonce))?;
+    record_board(rex, sous, meta, &pane.block, &nonce)?;
     // Rex sometimes splits a freshly made pane evenly whatever the share
-    // asked; then the board is added again once, which takes.
+    // asked; then the board is added again once, which takes, and counts.
     if let (Some(board), Some(agent)) = (
         rex.wait_laid_out(&pane.block, wait)?,
         rex.wait_laid_out(&block, wait)?,
     ) && !share_holds(board, agent, share)
     {
+        // Closed only once its board says it runs there; otherwise it is
+        // left as it is, at the size Rex gave it.
+        if !board_identified(rex, home, sous.name(), &pane.block, &nonce) {
+            keepalive::note(
+                home,
+                sous.name(),
+                kitchn_core::ActivityKind::Event,
+                "its new board pane was sized wrong but did not identify itself: left as it is",
+            );
+            return Ok(BoardKept::Added);
+        }
+        relaunches = relaunches.after_relaunch(unix_now());
+        relaunches.save(&dir)?;
         rex.close_block(&pane.block)?;
+        meta.board_block = None;
+        meta.board_nonce = None;
+        sous.save(meta)?;
         std::thread::sleep(std::time::Duration::from_millis(500));
-        pane = rex.open(&launch)?;
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let again = rex.open(&launch(&nonce))?;
+        record_board(rex, sous, meta, &again.block, &nonce)?;
     }
-    meta.board_block = Some(pane.block);
-    sous.save(meta)?;
-    Ok(true)
+    Ok(BoardKept::Added)
+}
+
+/// The board's pane, split above the agent's `block` at `share` percent,
+/// launched with `nonce`: each opening its own, so only the board launched
+/// with it can say it is this one.
+fn board_launch(
+    home: &Home,
+    sous: &Sous<'_>,
+    root: &Path,
+    block: &BlockId,
+    window: &str,
+    share: u8,
+    nonce: &str,
+) -> Launch {
+    let mut env = tab_env(home, &format!("{}-board", sous.name), root);
+    env.push((board_keep::BOARD_NONCE.to_owned(), nonce.to_owned()));
+    Launch {
+        title: format!("board · {}", sous.name),
+        cwd: root.to_owned(),
+        env,
+        command: tab_command(&kitchn_exe(), &["board".into(), sous.name.clone()]),
+        place: Place::Split {
+            anchor: block.clone(),
+            window: window.to_owned(),
+            direction: SplitDirection::Above,
+            // Rex gives the new pane (the board) this share.
+            ratio: share,
+        },
+    }
+}
+
+/// Records the board just opened in `block` with `nonce`, before anything
+/// else is asked of Rex: a run stopped from there finds this board, not a
+/// missing one. A pane that cannot be recorded is closed (that pane only),
+/// so no split is left behind unused.
+fn record_board(
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    meta: &mut SousMeta,
+    block: &BlockId,
+    nonce: &str,
+) -> Result<()> {
+    meta.board_block = Some(block.clone());
+    meta.board_nonce = Some(nonce.to_owned());
+    if let Err(e) = sous.save(meta) {
+        let _ = rex.close_block(block);
+        meta.board_block = None;
+        meta.board_nonce = None;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Whether the board just opened in `block` with `nonce` says it runs
+/// there, waiting up to a few seconds for its first record.
+fn board_identified(
+    rex: &RexCli,
+    home: &Home,
+    project: &str,
+    block: &BlockId,
+    nonce: &str,
+) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let state = board_keep::board(rex, home, project, Some(block), Some(nonce), unix_now());
+        if state == Running::Ours {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Once a board has been relaunched [`board_keep::TELL_AFTER`] times
+/// without running steadily, queues one line for the sous-chef saying so.
+fn tell_board_keeps_exiting(home: &Home, sous: &Sous<'_>, relaunches: &Relaunches) -> Result<()> {
+    if !relaunches.due_telling() {
+        return Ok(());
+    }
+    let line = format!(
+        "kitchn: the {name} board keeps exiting ({n} relaunches); the next try is in {m} min. Run kitchn board {name} in its pane to see why.",
+        name = sous.name(),
+        n = relaunches.attempts,
+        m = relaunches.next_in_minutes(),
+    );
+    // Keyed by the incident: should kitchn stop before `told` is saved, the
+    // next try queues the same key again, not a second line.
+    let key = crate::outbox::Key::board_exits(&task_id(sous.name())?, relaunches.since)?;
+    crate::outbox::queue(
+        home,
+        sous,
+        &key,
+        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Heartbeat),
+        &line,
+    )?;
+    Relaunches {
+        told: true,
+        ..relaunches.clone()
+    }
+    .save(&sous.dir())
 }
 
 /// Whether a board of `board` rows over an agent of `agent` rows is within
@@ -559,9 +748,15 @@ pub fn ensure_by(
     let untold = crate::memory::untold_events(&home, &name);
     let first_start = sous.meta().is_none();
     let mut meta = sous.meta().unwrap_or_default();
+    match board_keep::agent(&rex, &home, &name, meta.block.as_ref()) {
+        // Its own record, and Rex shows no program there now: recovered
+        // like a missing pane.
+        Running::Idle { .. } => close_idle_agent_pane(&rex, &home, &sous, &mut meta)?,
+        Running::Missing | Running::Ours | Running::Unidentified | Running::Unknown => {}
+    }
     if present(&rex, meta.block.as_ref())? {
         let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
-        ensure_watcher(&home, &rex, &meta)?;
+        ensure_watcher(&home, &meta, &kitchn_exe())?;
         tell_open(&home, &rex, &sous, &untold, &held)?;
         return Ok(ensured);
     }
@@ -574,7 +769,7 @@ pub fn ensure_by(
             meta.block = Some(pane.block);
             sous.save(&meta)?;
             let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
-            ensure_watcher(&home, &rex, &meta)?;
+            ensure_watcher(&home, &meta, &kitchn_exe())?;
             tell_open(&home, &rex, &sous, &untold, &held)?;
             return Ok(ensured);
         }
@@ -582,7 +777,7 @@ pub fn ensure_by(
     if !admit(&home, &sous, now, force, trigger)? {
         return Ok(Ensured::Capped);
     }
-    close_old_board(&rex, &mut meta)?;
+    close_old_board(&rex, &home, &sous, &mut meta)?;
     // Notes its last opening message gave, never seen received (its agent
     // exited at once, say): given again in this one.
     match crate::changes::settle_given(&home, &rex, &sous, None)? {
@@ -809,8 +1004,8 @@ impl Start<'_> {
         meta.started_at = Some(now_utc());
         sous.save(&meta)?;
         note_started(home, &name, self.trigger, ensured);
-        ensure_board(self.rex, home, sous, &mut meta)?;
-        ensure_watcher(home, self.rex, &meta)?;
+        ensure_board(self.rex, home, sous, &mut meta, BoardFor::Start)?;
+        ensure_watcher(home, &meta, &kitchn_exe())?;
         meta.starting = None;
         sous.save(&meta)?;
         say(&format!("Started the {name} sous-chef"));
@@ -849,13 +1044,12 @@ impl Start<'_> {
     }
 }
 
-/// The watcher carries the sous-chef's events: starts it in the sous-chef's
-/// session when it is not running, whether the sous-chef was just started or
-/// was already open.
-fn ensure_watcher(home: &Home, rex: &RexCli, meta: &SousMeta) -> Result<()> {
+/// The watcher carries the sous-chef's events: starts it in the background
+/// when it is not running, whether the sous-chef was just started or was
+/// already open.
+fn ensure_watcher(home: &Home, meta: &SousMeta, exe: &str) -> Result<()> {
     match &meta.block {
-        Some(b) => crate::watch::start_tab(home, rex, b.as_str())
-            .context("starting the watcher in the sous-chef's session"),
+        Some(_) => crate::watch::start_with(home, exe).context("starting the watcher"),
         None => Ok(()),
     }
 }
@@ -879,19 +1073,65 @@ fn keep_open(
         );
     }
     record_codex_session(sous, meta)?;
-    if !ensure_board(rex, home, sous, meta)? {
-        return Ok(Ensured::Open);
-    }
-    note_started(home, sous.name(), trigger, Ensured::BoardAdded);
-    Ok(Ensured::BoardAdded)
+    let ensured = match ensure_board(rex, home, sous, meta, BoardFor::Keep)? {
+        BoardKept::Kept => return Ok(Ensured::Open),
+        BoardKept::Added => Ensured::BoardAdded,
+    };
+    note_started(home, sous.name(), trigger, ensured);
+    Ok(ensured)
 }
 
-/// Closes the board recorded with a sous-chef whose own pane is gone: when
-/// only its pane closed, the board is left alone in that tab, and the new
-/// tab brings its own.
-fn close_old_board(rex: &RexCli, meta: &mut SousMeta) -> Result<()> {
-    if let Some(board) = meta.board_block.take() {
-        rex.close_block(&board)?;
+/// Closes the sous-chef's pane where Rex confirms nothing runs (restored as
+/// a bare login shell, or its agent exited), so the start that follows
+/// opens it again (its board, left alone in that tab, is closed by
+/// [`close_old_board`]).
+fn close_idle_agent_pane(
+    rex: &RexCli,
+    home: &Home,
+    sous: &Sous<'_>,
+    meta: &mut SousMeta,
+) -> Result<()> {
+    if let Some(b) = meta.block.take() {
+        rex.close_block(&b)?;
+        sous.save(meta)?;
+        keepalive::note(
+            home,
+            sous.name(),
+            kitchn_core::ActivityKind::Event,
+            "its pane holds no agent (restored as a shell, or exited): closed, to reopen it",
+        );
+    }
+    Ok(())
+}
+
+/// Forgets the board recorded with a sous-chef whose own pane is gone (the
+/// new tab brings its own), closing its pane only when that board
+/// identified itself (running, or idle by its own record): anything else
+/// there is left open.
+fn close_old_board(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
+    let state = board_keep::board(
+        rex,
+        home,
+        sous.name(),
+        meta.board_block.as_ref(),
+        meta.board_nonce.as_deref(),
+        unix_now(),
+    );
+    let Some(board) = meta.board_block.take() else {
+        return Ok(());
+    };
+    meta.board_nonce = None;
+    match state {
+        Running::Ours | Running::Idle { .. } => {
+            rex.close_block(&board)?;
+        }
+        Running::Missing => {}
+        Running::Unidentified | Running::Unknown => keepalive::note(
+            home,
+            sous.name(),
+            kitchn_core::ActivityKind::Event,
+            "its old board pane did not identify itself: left open",
+        ),
     }
     Ok(())
 }
@@ -1087,8 +1327,10 @@ pub fn tell_keyed(
         return Ok(Delivery::Off);
     }
     let name = sous.name();
+    // Typed only to an agent that is there; one Rex shows gone or exited
+    // is reopened with the line.
     let open = match sous.meta().and_then(|m| m.block) {
-        Some(b) => present(rex, Some(&b))?,
+        Some(b) => agent_open(rex, home, Some(&b), name),
         None => false,
     };
     let typed = |t: crate::outbox::Told| {
@@ -1159,7 +1401,7 @@ pub fn deliver_queued(dir: &Path) -> Result<()> {
     let (_, name, _) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
     let open = match sous.meta().and_then(|m| m.block) {
-        Some(b) => present(&rex, Some(&b))?,
+        Some(b) => agent_open(&rex, &home, Some(&b), &name),
         None => false,
     };
     if open {
@@ -1197,7 +1439,7 @@ pub fn switch(dir: &Path, on: bool) -> Result<()> {
         let _ = fs::remove_file(&off);
         ensure(dir, None, false).map(drop)
     } else {
-        turn_off(&rex, &sous)?;
+        turn_off(&rex, &home, &sous)?;
         say(&format!("The {name} sous-chef is off"));
         Ok(())
     }
@@ -1205,12 +1447,36 @@ pub fn switch(dir: &Path, on: bool) -> Result<()> {
 
 /// Marks it off and closes its panes, holding the lock a start holds: a
 /// start in progress finishes first, and its panes are the ones closed.
-fn turn_off(rex: &RexCli, sous: &Sous<'_>) -> Result<()> {
+fn turn_off(rex: &RexCli, home: &Home, sous: &Sous<'_>) -> Result<()> {
     let _lock = SousLock::for_trigger(&sous.dir(), Trigger::Owner)?;
     kitchn_core::private::write(sous.dir().join("off"), "").context("turning it off")?;
-    if let Some(m) = sous.meta() {
-        for b in [m.block, m.board_block].into_iter().flatten() {
-            rex.close_block(&b)?;
+    let Some(m) = sous.meta() else {
+        return Ok(());
+    };
+    // Closed only when its own program says it runs there now.
+    let agent = board_keep::agent(rex, home, sous.name(), m.block.as_ref());
+    let board = board_keep::board(
+        rex,
+        home,
+        sous.name(),
+        m.board_block.as_ref(),
+        m.board_nonce.as_deref(),
+        unix_now(),
+    );
+    for (what, block, state) in [
+        ("sous-chef", &m.block, agent),
+        ("board", &m.board_block, board),
+    ] {
+        let Some(b) = block else { continue };
+        match state {
+            Running::Ours => {
+                rex.close_block(b)?;
+            }
+            Running::Missing => {}
+            Running::Idle { .. } | Running::Unidentified | Running::Unknown => say(&format!(
+                "Left the {what} pane {} open: it shows {state}, not kitchn's {what}",
+                b.as_str()
+            )),
         }
     }
     Ok(())
@@ -1232,7 +1498,20 @@ pub fn list() -> Result<()> {
             let Some(m) = sous.meta() else { continue };
             let mut v = serde_json::to_value(&m)?;
             if let Some(o) = v.as_object_mut() {
-                o.insert("alive".into(), alive(&rex, m.block.as_ref()).into());
+                let now = unix_now();
+                let agent = board_keep::agent(&rex, &home, &n, m.block.as_ref());
+                let board = board_keep::board(
+                    &rex,
+                    &home,
+                    &n,
+                    m.board_block.as_ref(),
+                    m.board_nonce.as_deref(),
+                    now,
+                );
+                // true, false, or null when kitchn cannot tell.
+                o.insert("alive".into(), agent.alive().into());
+                o.insert("pane".into(), agent.to_string().into());
+                o.insert("board".into(), board.to_string().into());
                 o.insert("off".into(), sous.is_off().into());
             }
             all.push(v);
@@ -1872,16 +2151,12 @@ mod tests {
         assert!(pending(&unlisted, &unfinished(600), sweep).is_err());
     }
 
-    /// A home whose watch.pid holds `pid`, and a fake `rex` that opens tabs.
-    fn watch_fixture(dir: &Path, pid: &str) -> (Home, RexCli) {
+    /// A home whose watch.pid holds `pid`, and a stand-in kitchn.
+    fn watch_fixture(dir: &Path, pid: &str) -> (Home, String) {
         let home = Home::new(dir.join("home"));
         fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
         fs::write(home.root().join("watch.pid"), pid).unwrap_or_else(|e| unreachable!("{e}"));
-        let rex = crate::test_rex::script(
-            dir,
-            "  'block ls'*) echo '{\"blocks\":[]}'; exit 0 ;;\n  'window new'*) echo '{\"window_id\":\"window:9\",\"block_ids\":[\"block:9\"]}'; exit 0 ;;",
-        );
-        (home, rex)
+        (home, crate::watch::test_kitchn::stand_in(dir))
     }
 
     fn open_sous() -> SousMeta {
@@ -1893,45 +2168,41 @@ mod tests {
     }
 
     #[test]
-    fn an_open_sous_chef_starts_a_watcher_whose_pid_is_dead() {
+    fn an_open_sous_chef_starts_a_watcher_whose_pid_is_dead_without_a_tab() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, rex) = watch_fixture(tmp.path(), "999999999");
-        assert!(ensure_watcher(&home, &rex, &open_sous()).is_ok());
-        let calls = crate::test_rex::calls(tmp.path());
-        assert!(
-            calls
-                .lines()
-                .any(|l| l.starts_with("window new kitchn watch -s block:1 ")),
-            "{calls}"
-        );
+        let (home, exe) = watch_fixture(tmp.path(), "999999999");
+        assert!(ensure_watcher(&home, &open_sous(), &exe).is_ok());
+        let started = crate::watch::test_kitchn::starts(tmp.path(), 1);
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert!(started[0].starts_with("watch "), "{started:?}");
     }
 
     #[test]
     fn a_running_watcher_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, rex) = watch_fixture(tmp.path(), &std::process::id().to_string());
-        assert!(ensure_watcher(&home, &rex, &open_sous()).is_ok());
-        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+        let (home, exe) = watch_fixture(tmp.path(), &std::process::id().to_string());
+        assert!(ensure_watcher(&home, &open_sous(), &exe).is_ok());
+        assert!(crate::watch::test_kitchn::starts(tmp.path(), 0).is_empty());
     }
 
     #[test]
     fn without_a_pane_no_watcher_is_started() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, rex) = watch_fixture(tmp.path(), "999999999");
+        let (home, exe) = watch_fixture(tmp.path(), "999999999");
         let meta = SousMeta {
             block: None,
             ..open_sous()
         };
-        assert!(ensure_watcher(&home, &rex, &meta).is_ok());
-        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+        assert!(ensure_watcher(&home, &meta, &exe).is_ok());
+        assert!(crate::watch::test_kitchn::starts(tmp.path(), 0).is_empty());
     }
 
     #[test]
-    fn a_watcher_rex_cannot_open_is_an_error() {
+    fn a_watcher_that_cannot_start_is_an_error() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, _) = watch_fixture(tmp.path(), "999999999");
-        let down = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
-        let err = ensure_watcher(&home, &down, &open_sous())
+        let missing = tmp.path().join("nowhere").display().to_string();
+        let err = ensure_watcher(&home, &open_sous(), &missing)
             .err()
             .map(|e| format!("{e:#}"));
         assert!(
@@ -1939,6 +2210,337 @@ mod tests {
                 .is_some_and(|e| e.starts_with("starting the watcher")),
             "{err:?}"
         );
+    }
+
+    /// An open `eu` sous-chef (agent block:1, board block:2 launched with
+    /// nonce `n1`) whose board pane runs `board` (a `rex block call
+    /// process` answer); its board last said it runs as pid 6 now. A new
+    /// split is block:3, laid out at the share asked.
+    fn board_fixture(dir: &Path, board: &str) -> (Home, SousMeta, RexCli) {
+        let home = Home::new(dir.join("home"));
+        let meta = SousMeta {
+            name: "eu".into(),
+            root: dir.join("eu"),
+            window: Some("window:1".into()),
+            block: BlockId::new("block:1").ok(),
+            board_block: BlockId::new("block:2").ok(),
+            board_nonce: Some("n1".into()),
+            ..SousMeta::default()
+        };
+        Sous::new(&home, "eu")
+            .save(&meta)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_rex::board_said(&home, "eu", "block:2", "n1", 6, unix_now());
+        let rex = crate::test_rex::script(
+            dir,
+            &format!(
+                "  *block:2*process) echo '{board}'; exit 0 ;;\n  *block:1*size) echo '{{\"rows\":20,\"desired\":[{{}}]}}'; exit 0 ;;\n  *size) echo '{{\"rows\":80,\"desired\":[{{}}]}}'; exit 0 ;;\n  'block ls'*) echo '{{\"blocks\":[]}}'; exit 0 ;;\n  split*) echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n  'block close'*|send*) exit 0 ;;"
+            ),
+        );
+        (home, meta, rex)
+    }
+
+    /// `rex block call process` answers for the board pane.
+    const RESTORED_SHELL: &str =
+        r#"{"child":{"pid":7,"name":"login"},"foreground":{"pid":8,"name":"zsh","argv0":"-zsh"}}"#;
+    const RUNNING: &str = r#"{"foreground":{"pid":6,"name":"kitchn"}}"#;
+    const EXITED: &str = r#"{"last_exit":{"exit_code":1},"child":null,"foreground":null}"#;
+    const EDITOR: &str = r#"{"foreground":{"pid":9,"name":"vim"}}"#;
+
+    fn edit_rex(dir: &Path, first_arms: &str) -> RexCli {
+        let script = fs::read_to_string(dir.join("rex"))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .replacen(
+                "case \"$*\" in\n",
+                &format!("case \"$*\" in\n{first_arms}"),
+                1,
+            );
+        fs::write(dir.join("rex"), script).unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_rex::script_at(dir)
+    }
+
+    fn attempts(sous: &Sous<'_>) -> u32 {
+        Relaunches::load(&sous.dir()).map_or(u32::MAX, |r| r.attempts)
+    }
+
+    #[test]
+    fn an_idle_board_pane_is_closed_and_a_new_board_opened_with_a_new_nonce() {
+        for board in [RESTORED_SHELL, EXITED] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, mut meta, rex) = board_fixture(tmp.path(), board);
+            let sous = Sous::new(&home, "eu");
+            let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+            assert_eq!(kept.ok(), Some(BoardKept::Added), "{board}");
+            let calls = crate::test_rex::calls(tmp.path());
+            assert!(calls.contains("block close -s block:2 block:2"), "{calls}");
+            assert!(!calls.contains("send"), "nothing typed: {calls}");
+            let split = calls
+                .lines()
+                .find(|l| l.starts_with("split "))
+                .unwrap_or_default();
+            let nonce = meta.board_nonce.clone().unwrap_or_default();
+            assert!(!nonce.is_empty() && nonce != "n1");
+            assert!(
+                split.contains(&format!("KR_BOARD_NONCE={nonce}")),
+                "{split}"
+            );
+            assert_eq!(meta.board_block, BlockId::new("block:3").ok());
+            assert_eq!(attempts(&sous), 1, "counted");
+            // At once again: the back-off holds it.
+            meta.board_block = BlockId::new("block:2").ok();
+            meta.board_nonce = Some("n1".into());
+            fs::remove_file(tmp.path().join("calls")).unwrap_or_else(|e| unreachable!("{e}"));
+            let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+            assert_eq!(kept.ok(), Some(BoardKept::Kept));
+            assert!(!crate::test_rex::calls(tmp.path()).contains("split"));
+        }
+    }
+
+    #[test]
+    fn a_running_board_is_left_alone_and_ten_steady_minutes_clear_its_count() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, rex) = board_fixture(tmp.path(), RUNNING);
+        let sous = Sous::new(&home, "eu");
+        Relaunches::default()
+            .after_relaunch(0)
+            .save(&sous.dir())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+        assert_eq!(kept.ok(), Some(BoardKept::Kept));
+        let calls = crate::test_rex::calls(tmp.path());
+        assert_eq!(calls, "block call -s block:2 -b block:2 process\n");
+        let seen = Relaunches::load(&sous.dir()).unwrap_or_default();
+        assert_eq!(seen.attempts, 1, "seen running only now");
+        Relaunches {
+            healthy_since: Some(unix_now() - 600),
+            ..seen
+        }
+        .save(&sous.dir())
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+        assert_eq!(kept.ok(), Some(BoardKept::Kept));
+        assert_eq!(attempts(&sous), 0);
+    }
+
+    #[test]
+    fn a_board_that_keeps_failing_is_told_to_the_sous_chef_once() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, rex) = board_fixture(tmp.path(), RESTORED_SHELL);
+        let sous = Sous::new(&home, "eu");
+        let outbox = sous.dir().join("outbox");
+        let queued = || fs::read_dir(&outbox).map_or(0, Iterator::count);
+        let again = |meta: &mut SousMeta| {
+            // Long enough ago that the back-off lets the next one go, and
+            // the new board left a shell too.
+            let mut r = Relaunches::load(&sous.dir()).unwrap_or_default();
+            r.last = 0;
+            r.save(&sous.dir()).unwrap_or_else(|e| unreachable!("{e}"));
+            meta.board_block = BlockId::new("block:2").ok();
+            meta.board_nonce = Some("n1".into());
+            ensure_board(&rex, &home, &sous, meta, BoardFor::Keep).ok()
+        };
+        for n in 1..=board_keep::TELL_AFTER + 1 {
+            assert_eq!(again(&mut meta), Some(BoardKept::Added));
+            let expected = usize::from(n >= board_keep::TELL_AFTER);
+            assert_eq!(queued(), expected, "after opening {n}");
+        }
+        // kitchn stopped before `told` was saved: the next try queues the
+        // incident's key again, not a second line.
+        let mut lost = Relaunches::load(&sous.dir()).unwrap_or_default();
+        lost.told = false;
+        lost.save(&sous.dir())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(again(&mut meta), Some(BoardKept::Added));
+        assert_eq!(queued(), 1, "one line for the incident");
+    }
+
+    #[test]
+    fn a_board_pane_that_is_not_identified_is_never_closed_or_typed_into() {
+        // A program that never said it is the board, a report without a
+        // foreground or an exit, and a Rex that cannot say.
+        for (report, refused) in [(EDITOR, false), ("{}", false), ("", true)] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, mut meta, _) = board_fixture(tmp.path(), report);
+            let rex = if refused {
+                edit_rex(tmp.path(), "  *block:2*process) exit 4 ;;\n")
+            } else {
+                crate::test_rex::script_at(tmp.path())
+            };
+            let sous = Sous::new(&home, "eu");
+            // Within its grace (it said so just now): nothing.
+            let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+            assert_eq!(kept.ok(), Some(BoardKept::Kept), "{report}");
+            assert_eq!(
+                crate::test_rex::calls(tmp.path()),
+                "block call -s block:2 -b block:2 process\n"
+            );
+            // Silent past its grace, counted from the first sighting the
+            // first pass recorded: a new board opens beside it, the pane
+            // left as it is; a Rex that cannot say still gets nothing.
+            crate::test_rex::board_said(&home, "eu", "block:2", "n1", 6, 0);
+            if !refused {
+                let seen = Relaunches::load(&sous.dir()).unwrap_or_default();
+                assert!(
+                    seen.unidentified_since.is_some(),
+                    "{report}: first sighting"
+                );
+                Relaunches {
+                    unidentified_since: Some(unix_now() - board_keep::GRACE),
+                    ..seen
+                }
+                .save(&sous.dir())
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            }
+            let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
+            let calls = crate::test_rex::calls(tmp.path());
+            assert!(
+                !calls.contains("block close") && !calls.contains("send"),
+                "{calls}"
+            );
+            if refused {
+                assert_eq!(kept.ok(), Some(BoardKept::Kept));
+            } else {
+                assert_eq!(kept.ok(), Some(BoardKept::Added), "{report}");
+                assert_eq!(meta.board_block, BlockId::new("block:3").ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_board_is_replaced_with_the_back_off_and_a_start_brings_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, _) = board_fixture(tmp.path(), "");
+        let rex = edit_rex(tmp.path(), "  *block:2*) exit 3 ;;\n");
+        let sous = Sous::new(&home, "eu");
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep).ok(),
+            Some(BoardKept::Added),
+            "the first replacement is at once"
+        );
+        assert_eq!(attempts(&sous), 1, "counted");
+        // Gone again at once: held.
+        meta.board_block = BlockId::new("block:2").ok();
+        fs::remove_file(tmp.path().join("calls")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep).ok(),
+            Some(BoardKept::Kept)
+        );
+        let mut unrecorded = SousMeta {
+            board_block: None,
+            ..meta.clone()
+        };
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut unrecorded, BoardFor::Keep).ok(),
+            Some(BoardKept::Kept),
+            "no board recorded while a count is pending is no first setup"
+        );
+        assert!(!crate::test_rex::calls(tmp.path()).contains("split"));
+        // A sous-chef's own start brings its board at once, counted.
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut unrecorded.clone(), BoardFor::Start).ok(),
+            Some(BoardKept::Added)
+        );
+        assert_eq!(attempts(&sous), 2);
+        // A damaged record: nothing opened on it.
+        fs::write(sous.dir().join("board-relaunch.json"), "junk")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(ensure_board(&rex, &home, &sous, &mut unrecorded, BoardFor::Keep).is_err());
+    }
+
+    #[test]
+    fn a_failed_split_counts_and_a_new_board_is_recorded_before_anything_else() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+        let rex = edit_rex(tmp.path(), "  split*) exit 4 ;;\n");
+        let sous = Sous::new(&home, "eu");
+        assert!(ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep).is_err());
+        assert_eq!(attempts(&sous), 1, "recorded before the split");
+        let mut saved = sous.meta().unwrap_or_default();
+        assert_eq!(saved.board_block, None);
+        fs::remove_file(tmp.path().join("calls")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut saved, BoardFor::Keep).ok(),
+            Some(BoardKept::Kept),
+            "held by the back-off"
+        );
+        assert!(!crate::test_rex::calls(tmp.path()).contains("split"));
+
+        // When kitchn first asks Rex about the new board, it is already
+        // recorded on disk (the fake lays it out right only then), so a run
+        // stopped from there finds it.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+        let record = Sous::new(&home, "eu").dir().join("meta.json");
+        let rex = edit_rex(
+            tmp.path(),
+            &format!(
+                "  *block:3*size) grep -q block:3 '{}' && echo '{{\"rows\":80,\"desired\":[{{}}]}}' || echo '{{\"rows\":50,\"desired\":[{{}}]}}'; exit 0 ;;\n",
+                record.display()
+            ),
+        );
+        let sous = Sous::new(&home, "eu");
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep).ok(),
+            Some(BoardKept::Added)
+        );
+        let calls = crate::test_rex::calls(tmp.path());
+        assert_eq!(
+            calls.lines().filter(|l| l.starts_with("split ")).count(),
+            1,
+            "{calls}"
+        );
+        assert!(
+            sous.meta()
+                .and_then(|m| m.board_nonce)
+                .is_some_and(|n| n != "n1")
+        );
+
+        // Rex split it evenly, and the new board has not said it runs
+        // there: left as it is, not closed.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+        let even = "  *block:1*size) echo '{\"rows\":50,\"desired\":[{}]}'; exit 0 ;;\n  *block:3*size) echo '{\"rows\":50,\"desired\":[{}]}'; exit 0 ;;\n";
+        let rex = edit_rex(tmp.path(), even);
+        let sous = Sous::new(&home, "eu");
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep).ok(),
+            Some(BoardKept::Added)
+        );
+        let calls = crate::test_rex::calls(tmp.path());
+        assert_eq!(
+            calls.lines().filter(|l| l.starts_with("split ")).count(),
+            1,
+            "{calls}"
+        );
+        assert!(!calls.contains("block close -s block:3"), "{calls}");
+        assert_eq!(meta.board_block, BlockId::new("block:3").ok());
+
+        // Split evenly, and the new board says it runs there (the fake
+        // writes its record as the board would, with the nonce it was
+        // launched with): closed, opened again once, and that counts.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, _) = board_fixture(tmp.path(), EXITED);
+        let boards = home.root().join("boards").join("eu");
+        let rex = edit_rex(
+            tmp.path(),
+            &format!(
+                "{even}  *block:3*process) echo '{RUNNING}'; exit 0 ;;\n  split*) n=$(echo \"$*\" | sed -n 's/.*KR_BOARD_NONCE=\\([0-9a-f-]*\\).*/\\1/p'); mkdir -p '{b}'; echo \"{{\\\"block\\\":\\\"block:3\\\",\\\"nonce\\\":\\\"$n\\\",\\\"pid\\\":6,\\\"at\\\":$(date +%s)}}\" > '{b}/3.json'; echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n",
+                b = boards.display()
+            ),
+        );
+        let sous = Sous::new(&home, "eu");
+        assert_eq!(
+            ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep).ok(),
+            Some(BoardKept::Added)
+        );
+        assert_eq!(attempts(&sous), 2);
+        let calls = crate::test_rex::calls(tmp.path());
+        assert_eq!(
+            calls.lines().filter(|l| l.starts_with("split ")).count(),
+            2,
+            "{calls}"
+        );
+        assert!(calls.contains("block close -s block:3 block:3"), "{calls}");
     }
 
     #[test]
@@ -1961,8 +2563,10 @@ mod tests {
         assert_eq!(sous.meta().and_then(|m| m.starting), None);
         let calls = crate::test_rex::calls(tmp.path());
         assert!(
-            calls.lines().all(|l| l.starts_with("block inspect")),
-            "{calls}"
+            calls
+                .lines()
+                .all(|l| l.starts_with("block inspect") || l.ends_with(" process")),
+            "only reads: {calls}"
         );
         let feed = kitchn_core::recent_activity(
             &home,
@@ -1986,56 +2590,136 @@ mod tests {
             ..SousMeta::default()
         };
         sous.save(&old).unwrap_or_else(|e| unreachable!("{e}"));
-        let rex = crate::test_rex::script(tmp.path(), "  'block close'*) exit 0 ;;");
+        // The new agent runs pid 5 by its own record, the board pid 6 by its
+        // own.
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            &format!(
+                "  *block:board*process) echo '{RUNNING}'; exit 0 ;;\n  *block:new*process) echo '{{\"foreground\":{{\"pid\":5,\"name\":\"claude\"}}}}'; exit 0 ;;\n  'block close'*) exit 0 ;;"
+            ),
+        );
+        crate::test_rex::agent_said(&home, "eu", "block:new");
+        crate::test_rex::board_said(&home, "eu", "block:board", "n1", 6, unix_now());
         let start = SousLock::take(&sous.dir(), std::time::Duration::ZERO)
             .unwrap_or_else(|e| unreachable!("{e}"));
         let (h, r) = (home.clone(), rex.clone());
-        let off = std::thread::spawn(move || turn_off(&r, &Sous::new(&h, "eu")).is_ok());
+        let off = std::thread::spawn(move || turn_off(&r, &h, &Sous::new(&h, "eu")).is_ok());
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert!(!sous.is_off(), "off waits for the start");
         sous.save(&SousMeta {
             block: BlockId::new("block:new").ok(),
             board_block: BlockId::new("block:board").ok(),
+            board_nonce: Some("n1".into()),
             ..old
         })
         .unwrap_or_else(|e| unreachable!("{e}"));
         drop(start);
         assert!(off.join().unwrap_or(false));
         assert!(sous.is_off());
+        let closes: Vec<String> = crate::test_rex::calls(tmp.path())
+            .lines()
+            .filter(|l| l.starts_with("block close"))
+            .map(str::to_owned)
+            .collect();
         assert_eq!(
-            crate::test_rex::calls(tmp.path()),
-            "block close -s block:new block:new\nblock close -s block:board block:board\n"
+            closes,
+            [
+                "block close -s block:new block:new",
+                "block close -s block:board block:board"
+            ]
         );
     }
 
     #[test]
-    fn a_reopen_closes_the_board_left_alone_and_nothing_else() {
+    fn off_leaves_open_a_pane_whose_program_did_not_identify_itself() {
+        // (agent pane, board pane) as Rex shows them: no record matches.
+        for (agent, board) in [
+            (EDITOR, EDITOR),
+            (RESTORED_SHELL, RESTORED_SHELL),
+            ("{}", "{}"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let home = Home::new(tmp.path().join("home"));
+            let sous = Sous::new(&home, "eu");
+            sous.save(&SousMeta {
+                name: "eu".into(),
+                block: BlockId::new("block:1").ok(),
+                board_block: BlockId::new("block:2").ok(),
+                board_nonce: Some("n1".into()),
+                ..SousMeta::default()
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            crate::test_rex::agent_said(&home, "eu", "block:1");
+            let rex = crate::test_rex::script(
+                tmp.path(),
+                &format!(
+                    "  *block:1*process) echo '{agent}'; exit 0 ;;\n  *block:2*process) echo '{board}'; exit 0 ;;\n  'block close'*) exit 0 ;;"
+                ),
+            );
+            assert!(turn_off(&rex, &home, &sous).is_ok());
+            assert!(sous.is_off());
+            let calls = crate::test_rex::calls(tmp.path());
+            assert!(!calls.contains("block close"), "{agent} {board}: {calls}");
+        }
+    }
+
+    #[test]
+    fn a_reopen_closes_only_a_board_that_identified_itself() {
+        // (what Rex reports, closed?)
+        let cases = [
+            (RUNNING, true),
+            (RESTORED_SHELL, true),
+            (EXITED, true),
+            // A program that never said it is the board, a report with
+            // nothing in it, a Rex that cannot say: left open.
+            (EDITOR, false),
+            ("{}", false),
+            ("", false),
+        ];
+        for (report, closed) in cases {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let home = Home::new(tmp.path().join("home"));
+            let sous = Sous::new(&home, "eu");
+            let arm = if report.is_empty() {
+                "  *process) exit 4 ;;".to_owned()
+            } else {
+                format!("  *process) echo '{report}'; exit 0 ;;")
+            };
+            let rex =
+                crate::test_rex::script(tmp.path(), &format!("{arm}\n  'block close'*) exit 0 ;;"));
+            crate::test_rex::board_said(&home, "eu", "block:2", "n1", 6, unix_now());
+            let mut meta = SousMeta {
+                block: BlockId::new("block:1").ok(),
+                board_block: BlockId::new("block:2").ok(),
+                board_nonce: Some("n1".into()),
+                ..SousMeta::default()
+            };
+            assert!(close_old_board(&rex, &home, &sous, &mut meta).is_ok());
+            assert_eq!(meta.board_block, None, "forgotten either way");
+            assert_eq!(meta.board_nonce, None);
+            let calls = crate::test_rex::calls(tmp.path());
+            assert_eq!(calls.contains("block close"), closed, "{report}: {calls}");
+        }
+        // No board recorded: no call.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let rex = crate::test_rex::script(tmp.path(), "  'block close'*) exit 0 ;;");
-        let mut meta = SousMeta {
-            block: BlockId::new("block:1").ok(),
-            board_block: BlockId::new("block:2").ok(),
-            ..SousMeta::default()
-        };
-        assert!(close_old_board(&rex, &mut meta).is_ok());
-        assert_eq!(meta.board_block, None);
-        assert_eq!(
-            crate::test_rex::calls(tmp.path()),
-            "block close -s block:2 block:2\n"
+        let home = Home::new(tmp.path().join("home"));
+        let sous = Sous::new(&home, "eu");
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let mut meta = SousMeta::default();
+        assert!(close_old_board(&rex, &home, &sous, &mut meta).is_ok());
+        assert_eq!(crate::test_rex::calls(tmp.path()), "");
+        // A refused close of an idle board is an error.
+        let down = crate::test_rex::script(
+            tmp.path(),
+            &format!("  *process) echo '{EXITED}'; exit 0 ;;\n  *) exit 4 ;;"),
         );
-        assert!(close_old_board(&rex, &mut meta).is_ok());
-        assert_eq!(
-            crate::test_rex::calls(tmp.path()).lines().count(),
-            1,
-            "no board recorded: no call"
-        );
-        let refused = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let down = crate::test_rex::script(refused.path(), "  *) exit 4 ;;");
+        crate::test_rex::board_said(&home, "eu", "block:2", "n1", 6, 0);
         let mut meta = SousMeta {
             board_block: BlockId::new("block:2").ok(),
+            board_nonce: Some("n1".into()),
             ..SousMeta::default()
         };
-        assert!(close_old_board(&down, &mut meta).is_err());
+        assert!(close_old_board(&down, &home, &sous, &mut meta).is_err());
     }
 
     #[test]

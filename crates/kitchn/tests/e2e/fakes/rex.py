@@ -8,7 +8,15 @@ Text sent to a pane is appended to `panes/<n>/input`. A pane's program
 status is read from the OSC 7501 records on its screen, as Rex does.
 
 A pane whose command has a word listed in `norun` (default: `board`, a
-TUI that needs a terminal) is recorded without starting its process.
+TUI that needs a terminal) does not run its program: a stand-in process
+runs in its place. A board's stand-in does what kitchn's board does to
+identify itself: every two seconds it writes `boards/<project>/<pane id>.json`
+under `KR_HOME` with its pane, its launch's `KR_BOARD_NONCE` and its pid.
+When a word of the command is listed in `quits` (next to it), the
+stand-in writes that once and exits, as a board that fails at once.
+
+`fake-restore <block>` (the tests' own call) stops a pane's process and
+leaves it a login shell, as Rex restores a pane after a restart.
 
 Calls whose words start with a line of `refuse` (next to it) exit 1, as a
 Rex that refuses them would. Calls whose words start with a line of
@@ -163,8 +171,9 @@ def launch(state, session, window, label, args):
     env.update(REX_BLOCK=block_id, REX_SESSION=session, FAKE_REX_PANE=pane_dir)
     with open(os.path.join(pane_dir, "command.json"), "w") as f:
         json.dump({"command": command, "cwd": cwd, "env": env}, f, indent=1)
-    pid = 0
-    if not set(command) & norun():
+    if set(command) & norun():
+        pid = standin(program_words(command), env, cwd, quit=bool(set(command) & quits()))
+    else:
         with open(screen, "ab") as out:
             pid = subprocess.Popen(
                 command,
@@ -187,6 +196,55 @@ def launch(state, session, window, label, args):
         }
     )
     return block_id
+
+
+def program_words(words):
+    """The words of the program a pane command runs: from the one kitchn's
+    launcher execs (after `kr-tab`), else all of them."""
+    if "kr-tab" in words:
+        return words[words.index("kr-tab") + 1 :]
+    return words
+
+
+STANDIN = """
+import json, os, sys, time
+words, quit = sys.argv[2:], sys.argv[1] == "quit"
+home, block, nonce = (os.environ.get(k) for k in ("KR_HOME", "REX_BLOCK", "KR_BOARD_NONCE"))
+project = words[words.index("board") + 1] if "board" in words[:-1] else None
+while True:
+    if home and block and nonce and project:
+        # Owner-only, as kitchn writes its home.
+        for d in (os.path.join(home, "boards"), os.path.join(home, "boards", project)):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+        path = os.path.join(home, "boards", project, block.split(":", 1)[1] + ".json")
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"block": block, "nonce": nonce, "pid": os.getpid(), "at": int(time.time())}, f)
+        os.replace(path + ".tmp", path)
+    if quit:
+        # Its exit code, as Rex keeps a pane's last exit.
+        pane = os.environ.get("FAKE_REX_PANE")
+        if pane:
+            with open(os.path.join(pane, "exit"), "w") as f:
+                f.write("1")
+        break
+    time.sleep(2)
+"""
+
+
+def standin(words, env, cwd, quit=False):
+    """A process in place of `words`' program; a board's identifies itself
+    as kitchn's does."""
+    return subprocess.Popen(
+        [sys.executable, "-c", STANDIN, "quit" if quit else "stay", *words],
+        cwd=cwd if cwd and os.path.isdir(cwd) else None,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ).pid
 
 
 def norun():
@@ -219,6 +277,35 @@ def records(b):
                 rec["msg"] = fields["msg"]
         latest[rec.get("id")] = rec
     return list(latest.values())
+
+
+def process(b):
+    """The pane's processes, shaped as Rex's `process` method answers;
+    `pid` and `running` are the fake's own."""
+    shell = {"pid": 1, "user_id": 0, "name": "login"}, {"pid": 2, "user_id": 0, "name": "zsh", "argv0": "-zsh"}
+    if b.get("shell") and not (b["pid"] and alive(b["pid"])):
+        return {"last_exit": None, "child": shell[0], "foreground": shell[1], "pid": 0, "running": False}
+    if alive(b["pid"]):
+        comm = subprocess.run(["ps", "-o", "comm=", "-p", str(b["pid"])], capture_output=True, text=True)
+        fg = {"pid": b["pid"], "user_id": 0, "name": os.path.basename(comm.stdout.strip()) or "?"}
+        return {"last_exit": None, "child": fg, "foreground": fg, "pid": b["pid"], "running": True}
+    # As Rex: the last exit once the program ended. An ended program that
+    # left no exit code says nothing.
+    last_exit = None
+    try:
+        with open(os.path.join(b["dir"], "exit")) as f:
+            last_exit = {"exit_code": int(f.read().strip() or 0)}
+    except (FileNotFoundError, ValueError):
+        pass
+    return {"last_exit": last_exit, "child": None, "foreground": None, "pid": b["pid"], "running": False}
+
+
+def quits():
+    try:
+        with open(os.path.join(HERE, "quits")) as f:
+            return {l.strip() for l in f if l.strip()}
+    except FileNotFoundError:
+        return set()
 
 
 def close(b):
@@ -316,19 +403,7 @@ def run(state, argv):
         if args[:1] == ["program_status"]:
             return {"records": records(b)}
         if args[:1] == ["process"]:
-            # As Rex: the last exit once the program ended, its child while it
-            # runs. An ended program that left no exit code says nothing.
-            running = alive(b["pid"])
-            answer = {"pid": b["pid"], "running": running, "last_exit": None}
-            if running:
-                answer["child"] = {"pid": b["pid"]}
-            else:
-                try:
-                    with open(os.path.join(b["dir"], "exit")) as f:
-                        answer["last_exit"] = {"exit_code": int(f.read().strip() or 0)}
-                except (FileNotFoundError, ValueError):
-                    pass
-            return answer
+            return process(b)
         if args[:1] == ["size"]:
             rows = b.get("rows", 40)
             return {"rows": rows, "cols": 120, "desired": [{"rows": rows}]}
@@ -343,6 +418,11 @@ def run(state, argv):
         text = args[0] if cmd == ["send"] else {"enter": "\n"}.get(args[0], "")
         with open(os.path.join(b["dir"], "input"), "a") as f:
             f.write(text)
+        return None
+    if cmd == ["fake-restore"]:
+        b = block(state, args[0])
+        close(b)
+        b.update(pid=0, shell=True)
         return None
     if cmd == ["focus"]:
         block(state, args[0])

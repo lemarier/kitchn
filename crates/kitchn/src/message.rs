@@ -1016,12 +1016,16 @@ mod tests {
         ok(fs::create_dir_all(home.root()).map_err(anyhow::Error::from));
         let rex = crate::test_rex::script(
             dir,
-            &format!("{cases}\n  'block inspect'*|send*) exit 0 ;;"),
+            &format!(
+                "{cases}\n{}\n  'block inspect'*|send*) exit 0 ;;",
+                crate::test_rex::AGENT_RUNNING
+            ),
         );
         (home, rex)
     }
 
-    /// The sous-chef of `name`, open in `block` when given.
+    /// The sous-chef of `name`, open in `block` when given, its agent there
+    /// by its own record (pid 5, as the fake `rex` shows it).
     fn sous_chef(home: &Home, name: &str, block: Option<&str>) {
         ok(Sous::new(home, name).save(&SousMeta {
             name: name.into(),
@@ -1029,6 +1033,9 @@ mod tests {
             block: block.and_then(|b| BlockId::new(b).ok()),
             ..SousMeta::default()
         }));
+        if let Some(b) = block {
+            crate::test_rex::agent_said(home, name, b);
+        }
     }
 
     fn task(home: &Home, id: &str, block: Option<&str>) -> TaskId {

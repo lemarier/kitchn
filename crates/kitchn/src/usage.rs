@@ -527,6 +527,8 @@ pub fn run_status_line() {
         .lock()
         .take(4 * 1024 * 1024)
         .read_to_end(&mut payload);
+    // A sous-chef's status line says which pane is its own.
+    crate::board_keep::beat_from_agent();
     let windows = claude_payload_windows(&String::from_utf8_lossy(&payload), now_secs());
     if let Ok(home) = Home::from_env() {
         let _ = save_claude(&claude_path(&home), &windows);

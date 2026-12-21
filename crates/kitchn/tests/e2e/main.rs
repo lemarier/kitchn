@@ -17,6 +17,7 @@ mod memory;
 mod messages;
 mod new_project;
 mod questions;
+mod restart;
 mod safety;
 mod secrets;
 mod whats_new;

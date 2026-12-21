@@ -187,7 +187,10 @@ rex.every(60, function() kitchn_detached({ "watchdog", "--confirm" }) end)
 -- their sous-chef.
 rex.every(60, function() kitchn_detached({ "job", "sweep", "--confirm" }) end)
 -- Keep-alive: kitchn reopens each sous-chef that is on and closed (and its
--- board); all the deciding is kitchn's. A closed pane asks it at once.
+-- board, also when Rex restored its pane as a bare shell); all the deciding
+-- is kitchn's. Once at start (as after a Rex restart), then every minute; a
+-- closed pane asks it at once.
+kitchn_detached({ "souschef", "ensure", "--all" })
 rex.every(60, function() kitchn_detached({ "souschef", "ensure", "--all" }) end)
 rex.on("block_closed", function(ctx, ev)
   local id = (ev and ev.block_id) or (ctx and ctx.block_id)

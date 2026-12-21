@@ -45,14 +45,13 @@ fn watchers(k: &Kitchen) -> usize {
         .count()
 }
 
-/// Closes the running watcher, starts another and waits until it runs,
+/// Stops the running watcher, starts another and waits until it runs,
 /// which is after it announced.
 fn restart_watcher(k: &Kitchen) {
-    for pane in k.panes_labelled("kitchn watch") {
-        k.close_pane(&pane.block);
-    }
+    k.stop_watcher();
     let before = watchers(k);
-    k.kitchn(&["watch", "--tab"]).ok("kitchn watch --tab");
+    k.kitchn(&["watch", "--background"])
+        .ok("kitchn watch --background");
     wait_for("the new watcher", || (watchers(k) > before).then_some(()));
 }
 
@@ -77,7 +76,13 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
     assert!(!brief.contains(&note()), "{brief}");
     assert!(!sous_input(&k).contains(&note()), "{}", sous_input(&k));
 
-    // Updated from an older kitchn: the open sous-chef is told once.
+    // Updated from an older kitchn: the open sous-chef is told once, once
+    // kitchn sees its agent running (the fake one starts through a shell
+    // and an interpreter first; until then a note waits queued).
+    wait_for("the sous-chef's agent to run", || {
+        let list = k.kitchn(&["souschef", "list"]).ok("kitchn souschef list");
+        list.stdout.contains("\"pane\": \"running\"").then_some(())
+    });
     age(&k);
     restart_watcher(&k);
     let told = wait_for("the note in the sous-chef's pane", || {

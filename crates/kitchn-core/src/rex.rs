@@ -44,6 +44,44 @@ impl ProgramStatus {
     }
 }
 
+/// One process of a pane, as Rex's `process` method reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PaneProcessInfo {
+    /// The process id.
+    pub pid: u32,
+    /// The executable's file name, such as `zsh` or `kitchn`.
+    pub name: String,
+    /// The executable's absolute path, when Rex can read it.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The first argument as the process shows it now, such as `-zsh` for a
+    /// login shell.
+    #[serde(default)]
+    pub argv0: Option<String>,
+}
+
+/// How a pane's program exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PaneExit {
+    /// Its exit code, or -1 when it has none (a signal ended it).
+    pub exit_code: i64,
+}
+
+/// A pane's processes (`rex block call process`): the one the pane started
+/// and the one in the foreground of its terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PaneProcess {
+    /// How the pane's program exited; `None` while it runs.
+    #[serde(default)]
+    pub last_exit: Option<PaneExit>,
+    /// The process the pane started (on macOS, `login` for a login shell).
+    #[serde(default)]
+    pub child: Option<PaneProcessInfo>,
+    /// The process in the terminal's foreground.
+    #[serde(default)]
+    pub foreground: Option<PaneProcessInfo>,
+}
+
 /// The exit code `rex` gives when the block it was asked about does not exist.
 const PANE_NOT_FOUND: i32 = 3;
 
@@ -67,6 +105,18 @@ pub trait Rex {
     fn agent_process(&self, block: &BlockId) -> AgentProcess {
         let _ = block;
         AgentProcess::Running
+    }
+
+    /// The pane's processes, or `None` when the pane is gone.
+    ///
+    /// # Errors
+    /// When Rex cannot say; by default always (a reader that does not know
+    /// them).
+    fn pane_process(&self, _block: &BlockId) -> Result<Option<PaneProcess>> {
+        Err(Error::Rex {
+            command: "block call process".into(),
+            message: "not available".into(),
+        })
     }
 }
 
@@ -178,7 +228,7 @@ impl RexCli {
     #[must_use]
     pub fn from_env() -> Self {
         if let Some(bin) = std::env::var_os("REX_BIN").filter(|v| !v.is_empty()) {
-            return Self { bin: bin.into() };
+            return Self::with_bin(bin);
         }
         let on_path = std::env::var_os("PATH")
             .into_iter()
@@ -193,7 +243,7 @@ impl RexCli {
         let bin = on_path
             .or(app.filter(|p| p.is_file()))
             .unwrap_or_else(|| PathBuf::from("rex"));
-        Self { bin }
+        Self::with_bin(bin)
     }
 
     /// The `rex` program this client runs.
@@ -311,6 +361,28 @@ impl RexCli {
         Ok(self
             .on_pane("block inspect", &["block", "inspect", "-s", b, b])?
             .is_some())
+    }
+
+    /// The pane's processes; `None` only when Rex confirms the pane is gone.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run, refuses or fails (an older Rex without the
+    /// method included), or answers something that is not a process report.
+    pub fn pane_process(&self, block: &BlockId) -> Result<Option<PaneProcess>> {
+        let b = block.as_str();
+        let Some(text) = self.on_pane(
+            "block call process",
+            &["block", "call", "-s", b, "-b", b, "process"],
+        )?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| Error::Rex {
+                command: "block call process".into(),
+                message: e.to_string(),
+            })
     }
 
     /// Brings a pane's tab to the front; `false` when it is gone.
@@ -680,6 +752,10 @@ impl Rex for RexCli {
         }
     }
 
+    fn pane_process(&self, block: &BlockId) -> Result<Option<PaneProcess>> {
+        Self::pane_process(self, block)
+    }
+
     fn screen_tail(&self, block: &BlockId, lines: usize) -> Result<Option<String>> {
         let b = block.as_str();
         // Only a confirmed absent pane is `None`; a refused capture is an
@@ -747,6 +823,59 @@ mod tests {
     #[test]
     fn refuses_a_record_without_state() {
         assert!(serde_json::from_str::<ProgramStatus>(r#"{"records":[{"id":"x"}]}"#).is_err());
+    }
+
+    /// A board as Rex reports it while `kitchn board` runs in it.
+    const RUNNING_BOARD: &str = r#"{"last_exit":null,"child":{"pid":73360,"user_id":501,"name":"kitchn","path":"/u/.cargo/bin/kitchn","argv0":"/u/.cargo/bin/kitchn"},"foreground":{"pid":73360,"user_id":501,"name":"kitchn","path":"/u/.cargo/bin/kitchn","argv0":"/u/.cargo/bin/kitchn"},"home":"/u"}"#;
+    /// A pane Rex restored as a login shell.
+    const RESTORED_SHELL: &str = r#"{"last_exit":null,"child":{"pid":1367,"user_id":0,"user":"root","name":"login","path":"/usr/bin/login"},"foreground":{"pid":1685,"user_id":501,"name":"zsh","path":"/bin/zsh","argv0":"-zsh"},"ancestors":[{"pid":1367,"user_id":0,"name":"login"}],"home":"/u"}"#;
+
+    #[test]
+    fn a_pane_reports_its_processes() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let board = fake_rex(tmp.path(), 0, RUNNING_BOARD)
+            .pane_process(&block())
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!("the pane is there"));
+        assert_eq!(board.foreground.map(|f| f.name), Some("kitchn".into()));
+        assert_eq!(board.last_exit, None);
+        let shell = fake_rex(tmp.path(), 0, RESTORED_SHELL)
+            .pane_process(&block())
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .unwrap_or_else(|| unreachable!("the pane is there"));
+        assert_eq!(shell.child.map(|c| c.name), Some("login".into()));
+        assert_eq!(shell.foreground.and_then(|f| f.argv0), Some("-zsh".into()));
+    }
+
+    #[test]
+    fn an_exited_program_has_no_foreground() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let out = r#"{"last_exit":{"exit_code":1,"error":"exit status 1"},"child":null,"foreground":null}"#;
+        let p = fake_rex(tmp.path(), 0, out)
+            .pane_process(&block())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            p,
+            Some(PaneProcess {
+                last_exit: Some(PaneExit { exit_code: 1 }),
+                child: None,
+                foreground: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_gone_pane_is_none_and_a_refusal_or_junk_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let gone = fake_rex(tmp.path(), PANE_NOT_FOUND, "");
+        assert!(matches!(gone.pane_process(&block()), Ok(None)));
+        let old = fake_rex(tmp.path(), 1, "");
+        assert!(matches!(old.pane_process(&block()), Err(Error::Rex { .. })));
+        let junk = fake_rex(tmp.path(), 0, "not json");
+        assert!(matches!(
+            junk.pane_process(&block()),
+            Err(Error::Rex { .. })
+        ));
     }
 
     /// A `rex` that answers `program_status` and `block close` with `exit`,

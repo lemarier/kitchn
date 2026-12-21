@@ -513,6 +513,16 @@ fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
     );
 }
 
+/// A sous-chef on the rail: ● its agent runs, ○ it is down, ? kitchn
+/// cannot tell (nothing is done to it then).
+pub(super) fn sous_dot(alive: Option<bool>) -> &'static str {
+    match alive {
+        Some(true) => "●",
+        Some(false) => "○",
+        None => "?",
+    }
+}
+
 /// A phone's name line, right side: the sous-chef (by name, else as dots)
 /// and unreadable tasks; no disk, which the System view shows.
 fn phone_right(snap: &Snapshot, room: usize) -> Vec<Span<'static>> {

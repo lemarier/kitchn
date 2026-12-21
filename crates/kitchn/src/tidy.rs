@@ -14,8 +14,11 @@
 //! Live work always keeps a cook's tab, even marked done: a reopen or an
 //! order less than ten minutes old, a command or turn since its last report,
 //! an inspection still running or finished but not delivered, any process
-//! it left running apart from its agent and the agent's helpers, and a
-//! background job (`kitchn job`) of its own or in its worktree that runs.
+//! its pane still runs apart from its agent and the agent's helpers, and a
+//! background job (`kitchn job`) of its own that runs. What runs is read
+//! per pane (the process tree of the program Rex says the pane runs), never
+//! by worktree: a cook and its inspections share one, and a cook's check
+//! must not keep its finished inspection's pane open.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,8 +101,8 @@ pub fn asks_question(tail: &str) -> bool {
     }
 }
 
-/// What a task has running now, apart from its agents and their helpers
-/// ([`crate::procs::work_of`]); an error when it cannot be read.
+/// What a task's pane runs now, apart from its agents and their helpers
+/// ([`crate::procs::pane_work_of`]); an error when it cannot be read.
 pub type WorkProbe<'a> = &'a dyn Fn(&TaskMeta) -> Result<Vec<crate::procs::Proc>>;
 
 /// The cook's inspections (`<id>-inspect-<n>`), in order, as recorded now,
@@ -438,9 +441,11 @@ pub fn judge(
     if meta.block.is_none() || meta.extra_str("closed_at").is_some() {
         return Ok(Verdict::Keep("no pane".into()));
     }
-    // A background job of the task, or in its worktree, runs on its own:
-    // whatever the agent's state, the task is not finished while it runs.
-    if let Some(why) = crate::jobs::keeps(home, meta) {
+    // A background job of the task runs on its own: whatever the agent's
+    // state, the task is not finished while it runs. A job is the task's by
+    // its record, never by the worktree it runs in: a cook and its
+    // inspections share one.
+    if let Some(why) = crate::jobs::keeps_own(home, meta) {
         return Ok(Verdict::Keep(why));
     }
     let state = state_of(home, meta, rex)?;
@@ -450,8 +455,8 @@ pub fn judge(
     if meta.role == Role::Cook {
         return cook_verdict(home, rex, meta, work, clock());
     }
-    // An inspection shares its cook's worktree, so what runs there keeps its
-    // pane too: it may be the inspection's own.
+    // What runs in the inspection's own pane keeps it; what its cook runs in
+    // the worktree they share does not.
     Ok(unless_working(inspection_verdict(home, meta), meta, work))
 }
 
@@ -490,7 +495,13 @@ fn close_locked(
     };
     if fresh.extra_str("closed_at").is_some()
         || !matches!(
-            judge(home, rex, &fresh, &crate::procs::work_of, &SystemTime::now)?,
+            judge(
+                home,
+                rex,
+                &fresh,
+                &|m| crate::procs::pane_work_of(rex, m),
+                &SystemTime::now
+            )?,
             Verdict::Close(_)
         )
     {
@@ -520,7 +531,8 @@ pub fn run(confirm: bool) -> Result<()> {
         matches!(m.role, Role::Inspector | Role::Cook) && m.extra_str("closed_at").is_none()
     });
     for meta in live {
-        let verdict = judge(&home, &rex, meta, &crate::procs::work_of, &SystemTime::now)?;
+        let work = |m: &TaskMeta| crate::procs::pane_work_of(&rex, m);
+        let verdict = judge(&home, &rex, meta, &work, &SystemTime::now)?;
         let Verdict::Close(why) = verdict else {
             if let Verdict::Keep(why) = verdict {
                 println!("keep   {}  ({why})", meta.id);
@@ -878,6 +890,97 @@ mod tests {
         assert!(
             kept(judge(&home, &Gone, &m, unreadable, &fixed_now)).contains("could not be read")
         );
+    }
+
+    /// Panes by block: `block:cook` runs pid 100, `block:1` (the
+    /// inspection's) ran a program that ended.
+    struct Panes;
+    impl Rex for Panes {
+        fn program_status(
+            &self,
+            _: &kitchn_core::BlockId,
+        ) -> kitchn_core::Result<Option<ProgramStatus>> {
+            Ok(Some(ProgramStatus::default()))
+        }
+        fn screen_tail(
+            &self,
+            _: &kitchn_core::BlockId,
+            _: usize,
+        ) -> kitchn_core::Result<Option<String>> {
+            Ok(None)
+        }
+        fn pane_process(
+            &self,
+            block: &kitchn_core::BlockId,
+        ) -> kitchn_core::Result<Option<kitchn_core::PaneProcess>> {
+            // A pane whose program ended reports its exit and no child.
+            let child = (block.as_str() == "block:cook").then(|| kitchn_core::PaneProcessInfo {
+                pid: 100,
+                user_id: None,
+                name: "login".into(),
+                path: None,
+                argv0: None,
+            });
+            Ok(Some(kitchn_core::PaneProcess {
+                last_exit: child
+                    .is_none()
+                    .then_some(kitchn_core::PaneExit { exit_code: 0 }),
+                child,
+                foreground: None,
+                ancestors: Vec::new(),
+            }))
+        }
+    }
+
+    #[test]
+    fn an_inspection_closes_while_its_cook_runs_a_check_in_their_worktree() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut cook = meta("r-i1", Role::Cook);
+        cook.worktree = Some(wt.clone());
+        cook.block =
+            Some(kitchn_core::BlockId::new("block:cook").unwrap_or_else(|e| unreachable!("{e}")));
+        let mut insp = meta("r-i1-inspect-1", Role::Inspector);
+        insp.worktree = Some(wt);
+        insp.subject = Some(cook.id.clone());
+        insp.extra.insert("requested_by".into(), "r-i1".into());
+        finished(&home, &insp, "Verdict: sound\n");
+        // Everything below runs in the shared worktree: the cook's pane
+        // shell, its agent, and the check its Bash tool started.
+        let procs = [
+            (100, 1, "-zsh"),
+            (200, 100, "claude --settings {}"),
+            (210, 200, "/bin/sh -c just check"),
+            (220, 210, "cargo clippy --workspace"),
+        ]
+        .map(|(pid, ppid, command)| crate::procs::Proc {
+            pid,
+            ppid,
+            secs: 60,
+            cpu: 0.0,
+            mem_mib: 1,
+            command: command.into(),
+        });
+        let work: WorkProbe<'_> = &|m| {
+            let root = match m.block.as_ref() {
+                Some(b) => crate::procs::program_pid(Panes.pane_process(b)?),
+                None => None,
+            };
+            Ok(crate::procs::task_work(
+                &procs,
+                &std::collections::BTreeMap::new(),
+                root,
+                None,
+            ))
+        };
+        assert!(matches!(
+            judge(&home, &Panes, &insp, work, &fixed_now),
+            Ok(Verdict::Close("its cook reads the saved result"))
+        ));
+        // The cook's own pane runs the check: it would keep the cook.
+        assert!(work_keeps(&cook, work).is_some_and(|w| w.contains("pid 210")));
     }
 
     #[test]

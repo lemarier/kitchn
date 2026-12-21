@@ -8,7 +8,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
-use kitchn_core::{ActivityKind, Config, Home, RexCli, Role, TaskId, TaskMeta, TaskState, observe};
+use kitchn_core::{
+    ActivityKind, Config, Home, Rex, RexCli, Role, TaskId, TaskMeta, TaskState, observe,
+};
 use serde::Serialize;
 
 use crate::activity::note;
@@ -172,6 +174,33 @@ pub fn kill_tree(pid: u32) {
     let _ = kill.args(tree.iter().map(|p| p.pid.to_string())).status();
 }
 
+/// The work of a task whose pane runs `root` (`None`: its program ended):
+/// that process tree, and with `orphans_in`, every process started in that
+/// worktree whose parent is gone (adopted by launchd, pid 1), such as a
+/// command its agent left running in the background, with their
+/// descendants; never its agents and their helpers ([`work`]).
+pub(crate) fn task_work(
+    procs: &[Proc],
+    cwds: &BTreeMap<u32, PathBuf>,
+    root: Option<u32>,
+    orphans_in: Option<&Path>,
+) -> Vec<Proc> {
+    let mut roots: BTreeSet<u32> = root.into_iter().collect();
+    if let Some(wt) = orphans_in {
+        roots.extend(
+            procs
+                .iter()
+                .filter(|p| p.ppid == 1 && cwds.get(&p.pid).is_some_and(|c| c.starts_with(wt)))
+                .map(|p| p.pid),
+        );
+    }
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let mine = descendants(procs, roots);
+    work(&mine).into_iter().cloned().collect()
+}
+
 /// Every process on the machine and every working directory, as read at one
 /// time.
 struct Machine {
@@ -230,19 +259,36 @@ pub fn of_task(meta: &TaskMeta) -> Result<Vec<Proc>> {
     Ok(owned(&m.procs, &m.cwds, wt))
 }
 
-/// The work `meta` has running now: what it launched but its agents and
-/// their helpers ([`work`]). An error when the processes cannot all be
-/// read: a partial read could miss the one that matters.
-pub fn work_of(meta: &TaskMeta) -> Result<Vec<Proc>> {
-    let Some(wt) = meta.worktree.as_deref() else {
-        return Ok(Vec::new());
+/// The pid of the program a pane runs, from Rex's process report: what
+/// runs in the pane is that process and its descendants. `None` once it
+/// ended or the pane is gone.
+pub(crate) fn program_pid(pane: Option<kitchn_core::PaneProcess>) -> Option<u32> {
+    pane.and_then(|p| p.child).map(|c| c.pid)
+}
+
+/// The work `meta` runs now ([`task_work`]): what its pane runs, by the
+/// process tree of the program Rex says the pane runs, and for a cook what
+/// its agent left running in its worktree with no parent left. Never what
+/// merely runs in the worktree: a cook and its inspections share one, a
+/// cook's check is no inspection's, and a shell the owner opened there is
+/// no task's. An error when Rex or the process list cannot say.
+pub fn pane_work_of(rex: &impl Rex, meta: &TaskMeta) -> Result<Vec<Proc>> {
+    let root = match meta.block.as_ref() {
+        Some(block) => program_pid(rex.pane_process(block)?),
+        None => None,
     };
+    let orphans_in = match meta.role {
+        Role::Cook => meta.worktree.as_deref(),
+        Role::Inspector | Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter => None,
+    };
+    if root.is_none() && orphans_in.is_none() {
+        return Ok(Vec::new());
+    }
     let m = read_machine()?;
-    if !m.complete {
+    if orphans_in.is_some() && !m.complete {
         bail!("lsof could not read every process");
     }
-    let mine = owned(&m.procs, &m.cwds, wt);
-    Ok(work(&mine).into_iter().cloned().collect())
+    Ok(task_work(&m.procs, &m.cwds, root, orphans_in))
 }
 
 /// What runs for a worktree: its tasks' live agents, and the work that
@@ -978,6 +1024,45 @@ mod tests {
             .collect();
         assert_eq!(mine, [100, 200, 300, 301]);
         assert!(owned(&procs, &cwds(), Path::new("/w/none")).is_empty());
+    }
+
+    /// A cook and its inspections in one worktree, under Rex (pid 90): the
+    /// cook's pane (shell, claude, the shell its Bash tool opened, `just
+    /// check` and cargo), another inspection's pane, whose runner still runs codex; a `sleep`
+    /// the cook's agent left behind, adopted by launchd; and a shell the
+    /// owner opened in the worktree from a terminal of their own.
+    const SHARED: &str = "  100    90 01:00:00   0.0  1024 Ss   -zsh
+  200   100    59:00   1.0  1024 S+   claude --settings {}
+  210   200    02:00   0.0  1024 S    /bin/zsh -c just check
+  220   210    01:59  90.0  1024 R    cargo clippy --workspace
+  500    90    30:00   0.0  1024 Ss   kitchn headless --agent codex
+  510   500    30:00   5.0  1024 S    codex exec -s read-only --json
+  600     1    40:00   0.0  1024 S    sleep 300
+  700   650    10:00   0.0  1024 Ss   -fish";
+
+    #[test]
+    fn a_pane_owns_its_own_tree_not_its_worktree() {
+        let procs = parse_ps(SHARED);
+        let cwds = parse_cwds(
+            "p100\nn/w/i7\np200\nn/w/i7\np210\nn/w/i7\np220\nn/w/i7\np600\nn/w/i7\np700\nn/w/i7\n",
+        );
+        let wt = Some(Path::new("/w/i7"));
+        let pids = |v: Vec<Proc>| v.iter().map(|p| p.pid).collect::<Vec<_>>();
+        // By worktree alone, the cook's check is the inspection's too.
+        assert_eq!(owned(&procs, &cwds, Path::new("/w/i7")).len(), 6);
+        // By pane: the inspection's program ended, so nothing of it runs.
+        assert!(task_work(&procs, &cwds, None, None).is_empty());
+        // The cook's: its check, and the server its agent left behind; not
+        // the shell the owner opened in the worktree.
+        assert_eq!(
+            pids(task_work(&procs, &cwds, Some(100), wt)),
+            [210, 220, 600]
+        );
+        assert_eq!(pids(task_work(&procs, &cwds, None, wt)), [600]);
+        // A runner still in front: its agent and itself are no work.
+        assert!(task_work(&procs, &cwds, Some(500), None).is_empty());
+        // A pid that no longer runs has no tree.
+        assert!(task_work(&procs, &cwds, Some(999), None).is_empty());
     }
 
     #[test]

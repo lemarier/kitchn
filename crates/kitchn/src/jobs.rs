@@ -1004,6 +1004,19 @@ pub fn rows(home: &Home, project: Option<&str>) -> (Vec<JobRow>, Vec<String>) {
 /// is running; or the jobs cannot be read, so one may be.
 #[must_use]
 pub fn keeps(home: &Home, meta: &TaskMeta) -> Option<String> {
+    keeps_by(home, meta, true)
+}
+
+/// Why `meta`'s pane must stay: a job it owns is running, or the jobs
+/// cannot be read. Unlike [`keeps`], a job is not `meta`'s for running in
+/// its worktree: a cook and its inspections share one, and each pane
+/// closes on its own jobs.
+#[must_use]
+pub fn keeps_own(home: &Home, meta: &TaskMeta) -> Option<String> {
+    keeps_by(home, meta, false)
+}
+
+fn keeps_by(home: &Home, meta: &TaskMeta, by_worktree: bool) -> Option<String> {
     let (jobs, bad) = match load_all(home) {
         Ok(found) => found,
         Err(e) => return Some(format!("its jobs could not be read: {e:#}")),
@@ -1011,7 +1024,7 @@ pub fn keeps(home: &Home, meta: &TaskMeta) -> Option<String> {
     if let Some(why) = bad.first() {
         return Some(format!("a job record could not be read: {why}"));
     }
-    let wt = meta.worktree.as_deref();
+    let wt = meta.worktree.as_deref().filter(|_| by_worktree);
     jobs.iter()
         .filter(|j| j.owner == meta.id || wt.is_some_and(|w| j.cwd.starts_with(w)))
         .find_map(|j| match state(j) {
@@ -2543,6 +2556,12 @@ mod tests {
         assert_eq!(
             keeps(&home, &elsewhere).as_deref(),
             Some("its job 2 (poster) runs")
+        );
+        // A pane is kept only by the jobs its task owns.
+        assert_eq!(keeps_own(&home, &elsewhere), None);
+        assert_eq!(
+            keeps_own(&home, &owner).as_deref(),
+            Some("its job 1 (poster) runs")
         );
         drop(reaper);
         assert_eq!(wait_state(&job, JobState::Gone), JobState::Gone);

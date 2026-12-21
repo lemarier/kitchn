@@ -943,7 +943,8 @@ fn follow_in(
 /// open, one question to the owner, keyed by the run and when the hold was
 /// first seen.
 fn hold(home: &Home, meta: &TaskMeta, state: &TaskState, on: Stuck, now: &str) -> Result<()> {
-    if left_alone(meta) || open(meta).is_some() {
+    // A prompt filed as the worker's question waits on its sous-chef.
+    if left_alone(meta) || open(meta).is_some() || crate::dialog::relayed(home, meta) {
         return Ok(());
     }
     let Some(since) = crate::status::settled_since(home, &meta.id, state) else {

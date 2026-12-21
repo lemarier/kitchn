@@ -547,7 +547,11 @@ kitchn ask [options] <text>
 
 ### `kitchn answer`
 
-Answer a worker's open question: typed into its tab and recorded.
+Answer a worker's open question: typed into its tab and recorded. A question
+the worker asked in its agent's own dialog is answered in that dialog: the
+option by its number or name, then any order after a `:`, typed once the
+dialog has closed; the free-text option takes your own words. A permission
+prompt only the owner answers, with its one-time options.
 
 ```sh
 kitchn answer [options] <task> <text>

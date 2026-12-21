@@ -26,6 +26,7 @@ mod codex_session;
 mod context;
 mod cook;
 mod desk;
+mod dialog;
 mod dishwash;
 mod disk;
 mod done;

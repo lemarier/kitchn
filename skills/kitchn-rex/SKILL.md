@@ -95,6 +95,10 @@ second opinion on any result.
 the user approves, then `kitchn wait` in the background. On `10`, read the blocked
 tab with `kitchn peek <task>` and tell the user what it asks; answer only with
 their approval, through `kitchn answer <task> "…"` (orders: `kitchn tell`).
+A question kitchn read from a worker's own dialog is answered with an option's
+number or name, then any order text: kitchn selects it in the pane and types
+the rest once the dialog closes. A permission prompt read that way is the
+owner's to answer; kitchn never chooses a "don't ask again" option.
 Never type into a worker's tab with `rex send`: kitchn signs and records. On done, read `report.md` and `git log`/diff
 in the worktree, then ask before pushing the branch and opening the PR.
 Cooks stack by themselves: when an issue depends on an open issue whose work is

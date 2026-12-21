@@ -51,7 +51,9 @@ say so.
 
 ## Questions
 
-Nobody watches this terminal, so never ask here and never guess. Run
+Nobody watches this terminal, so never ask here and never guess. Your agent's
+own question dialogs (Claude's AskUserQuestion, a Codex choice prompt) reach
+nobody either: kitchn refuses them. Run
 
 `{{ kitchn }} ask "<question, with the context needed to decide>" --option "<short choice>" --option "<short choice>" --recommend <n> --action decision`
 

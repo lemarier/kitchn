@@ -1,6 +1,6 @@
 ---
 title: Questions
-description: How agents ask with kitchn ask, how answers go back once, and the guard that sends a stray question back.
+description: How agents ask with kitchn ask, how answers go back once, and the guard that sends a stray question back or brings it to the sous-chef.
 ---
 
 Nobody watches a cook's terminal, so an agent never asks a question there
@@ -72,6 +72,20 @@ the sous-chef, a cook, a gardener or an issue drafter does that without a
 It sends the agent back once per turn, never in a loop. The one-shot
 expediter, commis and inspector can't be answered mid-run (their briefs say
 to put open decisions in their output), so the guard leaves them alone.
+
+An agent's own question dialog (Claude's choice dialog, a Codex prompt)
+waits in the middle of a turn, where nobody sees it. For a cook, gardener or
+issue drafter, the guard refuses Claude's dialog before it opens and points
+the agent to `kitchn ask`; the sous-chef and your own sessions keep theirs.
+A dialog that opens anyway is read from the worker's tab and filed as its
+question to the sous-chef, once, with its options. The sous-chef answers it
+with `kitchn answer`: by the option's number or name, then any order after
+a `:`, typed once the dialog has closed. A dialog that is gone or has
+changed is refused, and nothing is typed.
+
+A permission prompt (may the agent run this command?) is yours to answer,
+as an approval is, and kitchn offers only its one-time yes and no: it never
+chooses "don't ask again" or any other lasting grant.
 
 The gardener and the issue drafter ask for your approval on the board too:
 kitchn writes the question, listing exactly what will be posted, with the

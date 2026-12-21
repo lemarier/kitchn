@@ -12,8 +12,9 @@ to need a design decision or a real fix, stop and say so in your report.{% else 
 `git log` and the diff against the base to learn what was done. Your scope is
 the findings below: verify each against the code, fix the real ones, and
 decline the others with a reason. Do not redo or widen the original work.{% endif %}
-Ask the sous-chef with `{{ kitchn }} ask`, never in this terminal: a turn that
-ends by asking here is sent back once, then carry on or wait for the answer.
+Ask the sous-chef with `{{ kitchn }} ask`, never in this terminal or your
+agent's own question dialog, which reaches nobody: a turn that ends by asking
+here is sent back once, then carry on or wait for the answer.
 {% include "parts/memory.md" %}
 ## The original brief
 

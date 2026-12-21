@@ -80,6 +80,14 @@ pub enum Key {
         /// The commit the checks ran on.
         head: String,
     },
+    /// A worker's question kitchn filed itself (read from its agent's own
+    /// dialog): said once, and only while the question is open.
+    Question {
+        /// The worker.
+        task: TaskId,
+        /// The question's number within the task.
+        n: u32,
+    },
 }
 
 impl Key {
@@ -196,6 +204,7 @@ impl fmt::Display for Key {
             Self::Line(id) => write!(f, "line.{id}"),
             Self::Message(id) => write!(f, "message.{id}"),
             Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
+            Self::Question { task, n } => write!(f, "question.{task}@{n}"),
         }
     }
 }
@@ -222,6 +231,13 @@ impl FromStr for Key {
                     _ => bail!("{s:?} is not a sous-chef message key"),
                 }
             }
+            "question" => match value.split_once('@') {
+                Some((task, n)) => Ok(Self::Question {
+                    task: TaskId::new(task)?,
+                    n: n.parse()?,
+                }),
+                None => bail!("{s:?} is not a sous-chef message key"),
+            },
             _ => bail!("{s:?} is not a sous-chef message key"),
         }
     }
@@ -336,7 +352,8 @@ impl Sender {
                 | Key::ContextStale(_)
                 | Key::ContextDraft(_)
                 | Key::Line(_)
-                | Key::CiFailed { .. },
+                | Key::CiFailed { .. }
+                | Key::Question { .. },
             ) => Ok(()),
         }
     }
@@ -686,7 +703,8 @@ fn deliver(
         | Key::ContextStale(_)
         | Key::ContextDraft(_)
         | Key::Line(_)
-        | Key::Message(_) => None,
+        | Key::Message(_)
+        | Key::Question { .. } => None,
     };
     let Some(line) = read_queued(&path)? else {
         // Unreadable: dropped rather than typed half-known.
@@ -722,7 +740,8 @@ fn deliver(
         | Key::ContextStale(_)
         | Key::ContextDraft(_)
         | Key::Line(_)
-        | Key::CiFailed { .. } => None,
+        | Key::CiFailed { .. }
+        | Key::Question { .. } => None,
     };
     let typed = rex
         .clear_input(block)
@@ -771,7 +790,11 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
             Ok(())
         }
         // The heartbeat records these when it finds the key delivered.
-        Key::ContextStale(_) | Key::ContextDraft(_) | Key::Line(_) | Key::CiFailed { .. } => Ok(()),
+        Key::ContextStale(_)
+        | Key::ContextDraft(_)
+        | Key::Line(_)
+        | Key::CiFailed { .. }
+        | Key::Question { .. } => Ok(()),
     }
 }
 
@@ -805,6 +828,15 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
             Err(e) => Err(anyhow::Error::new(e)
                 .context(format!("reading {task} for its CI alert: it stays queued"))),
         },
+        // Answered meanwhile: nothing to say. A record that cannot be read
+        // keeps the line queued.
+        Key::Question { task, n } => {
+            let open = kitchn_core::questions_checked(home, task)
+                .with_context(|| format!("reading {task}'s questions: Q{n} stays queued"))?
+                .iter()
+                .any(|q| q.n == *n && q.is_open());
+            Ok(!open)
+        }
         Key::ContextDraft(name) => {
             let memory = crate::memory::open(home, sous.name())?;
             Ok(memory
@@ -872,7 +904,8 @@ mod tests {
             | Key::ContextStale(_)
             | Key::ContextDraft(_)
             | Key::Line(_)
-            | Key::CiFailed { .. } => Sender::Kitchn(Source::Heartbeat),
+            | Key::CiFailed { .. }
+            | Key::Question { .. } => Sender::Kitchn(Source::Heartbeat),
         }
     }
 
@@ -957,6 +990,10 @@ mod tests {
                 42,
                 "d4349a69aa",
             )),
+            Key::Question {
+                task: ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)),
+                n: 3,
+            },
         ] {
             assert_eq!(ok(key.to_string().parse::<Key>()), key);
         }
@@ -971,12 +1008,70 @@ mod tests {
             "ci-failed.shop-i7@x@d4349a69aa",
             "ci-failed.shop/i7@42@d4349a69aa",
             "ci-failed.shop-i7@42@a@b",
+            "question.shop-i7",
+            "question.shop-i7@x",
+            "question.shop/i7@3",
         ] {
             assert!(bad.parse::<Key>().is_err(), "{bad:?} parsed");
         }
         assert!(Key::context_stale("../up").is_err());
         assert!(Key::context_draft(&"").is_err());
         assert_ne!(Key::line(), Key::line(), "unique per call");
+    }
+
+    #[test]
+    fn a_filed_question_is_typed_once_and_only_while_it_is_open() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let mut task: kitchn_core::TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "claude"
+        }))
+        .map_err(anyhow::Error::from));
+        ok(home.save(&task).map_err(anyhow::Error::from));
+        for text in ["Which base?", "Run the e2e tests?"] {
+            ok(
+                kitchn_core::ask(&home, &mut task, kitchn_core::Asking::text(text), "t1")
+                    .map_err(anyhow::Error::from),
+            );
+        }
+        let key = |n| Key::Question {
+            task: task.id.clone(),
+            n,
+        };
+        // Q1 is answered before its line goes out: dropped, never typed.
+        ok(queue(&home, &shop, &key(1), "Q1 line"));
+        {
+            let held = ok(home.lock().map_err(anyhow::Error::from));
+            let claimed = ok(kitchn_core::claim_answer(
+                &home,
+                &held,
+                &task.id,
+                kitchn_core::Pick::One(1),
+                "main",
+                "sous-chef",
+                "t2",
+            )
+            .map_err(anyhow::Error::from));
+            ok(
+                kitchn_core::answer_delivered(&home, &held, &task.id, &claimed)
+                    .map_err(anyhow::Error::from),
+            );
+        }
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        // Q2, told twice (a look that retried it): typed once.
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &shop, &key(2), "Q2 line")),
+            Told::Delivered
+        );
+        assert_eq!(
+            ok(tell_sous(&home, &rex, &shop, &key(2), "Q2 line")),
+            Told::Already
+        );
+        let sent = calls(tmp.path());
+        assert!(!sent.contains("Q1 line"), "{sent}");
+        assert_eq!(sent.matches("Q2 line").count(), 1, "{sent}");
     }
 
     #[test]

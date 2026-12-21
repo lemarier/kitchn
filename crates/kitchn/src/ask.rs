@@ -542,8 +542,14 @@ fn answer_in(
     if !rex.pane_exists(&block)? {
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
     }
+    let in_dialog = dialog_question(home, &meta, only, caller, by)?;
+    let only = in_dialog.or(only);
     let held = home.lock()?;
     let pick = for_relay(by, pick_under_lock(home, &held, &meta, only, caller, by)?);
+    // Read, and refused, before anything is recorded.
+    let plan = in_dialog
+        .map(|q| crate::dialog::plan_answer(rex, &meta, q, &text))
+        .transpose()?;
     let answered = answer(
         home,
         &held,
@@ -554,27 +560,104 @@ fn answer_in(
         &now_utc(),
     )?;
     let qs = numbered(&answered);
-    rex.send_line(&block, &format!("Answer from {who} ({qs}): {text}"))
-        .with_context(|| undelivered(&qs, &format!("{id}'s tab")))?;
+    let heading = format!("Answer from {who} ({qs})");
+    let order = match &plan {
+        Some((plan, _)) => crate::dialog::deliver(rex, meta.agent, &block, plan),
+        None => rex
+            .send_line(&block, &format!("{heading}: {text}"))
+            .map(|()| None)
+            .map_err(anyhow::Error::from),
+    }
+    .with_context(|| undelivered(&qs, &format!("{id}'s tab")))?;
     kitchn_core::answer_delivered(home, &held, &task, &answered)?;
     drop(held);
+    // The order follows its option once the dialog has closed: waited for
+    // without the house lock, and never typed into another dialog.
+    if let (Some(order), Some((_, asked))) = (order, &plan) {
+        order_after(home, rex, &block, &task, asked, &order, &heading);
+    }
+    say_answered(home, &meta, (&who, by), &qs, &text);
+    Ok(())
+}
+
+/// The question an answer to `meta`'s questions gives in its agent's own
+/// dialog, if any ([`crate::dialog::answering`]): a permission prompt
+/// only from the owner, as an approval.
+fn dialog_question(
+    home: &Home,
+    meta: &TaskMeta,
+    only: Option<u32>,
+    caller: Option<&str>,
+    by: AnswerBy,
+) -> Result<Option<u32>> {
+    let in_dialog = crate::dialog::answering(home, meta, only)?;
+    if let Some((n, crate::dialog::Prompt::Permission)) = in_dialog {
+        let project = crate::workspace::project_of(home, &meta.root);
+        owner_answers(home, &project, caller, by).with_context(|| {
+            format!(
+                "only the owner answers Q{n}, {}'s permission prompt; nothing typed",
+                meta.id
+            )
+        })?;
+    }
+    Ok(in_dialog.map(|(n, _)| n))
+}
+
+/// A worker's answered questions in its feed, told to its sous-chef when
+/// the owner answered, and said.
+fn say_answered(home: &Home, meta: &TaskMeta, (who, by): (&str, AnswerBy), qs: &str, text: &str) {
     crate::activity::note(
         home,
-        &meta,
+        meta,
         kitchn_core::ActivityKind::Question,
         &format!("{who} answered {qs}: {text}"),
     );
     let told = if by == AnswerBy::Owner {
-        told_sous(home, &meta, &qs, &text)
+        told_sous(home, meta, qs, text)
     } else {
         None
     };
-    let whom = crate::human::id_named(&meta);
+    let whom = crate::human::id_named(meta);
     print!(
         "{}",
-        answer_said(&crate::human::Look::stdout(), &whom, &qs, &text, told)
+        answer_said(&crate::human::Look::stdout(), &whom, qs, text, told)
     );
-    Ok(())
+}
+
+/// Types `order` once `asked`, the dialog just answered, has closed. When
+/// it does not close, or another question takes its place, the order is
+/// not typed: that question is filed in turn, and the answerer is told to
+/// send the order later. The answer was delivered either way.
+fn order_after(
+    home: &Home,
+    rex: &RexCli,
+    block: &kitchn_core::BlockId,
+    task: &TaskId,
+    asked: &crate::dialog::Dialog,
+    order: &str,
+    heading: &str,
+) {
+    let later = format!("send it with kitchn tell {task} once its dialog is answered");
+    match crate::dialog::type_order(rex, block, asked, order, heading) {
+        Ok(crate::dialog::Delivered::All) => {}
+        Ok(crate::dialog::Delivered::OrderHeld { next: None, .. }) => {
+            eprintln!("kitchn: the order was not typed: the dialog did not close; {later}");
+        }
+        Ok(crate::dialog::Delivered::OrderHeld {
+            next: Some(next), ..
+        }) => match crate::dialog::file_next(home, rex, task, &next) {
+            Ok(Some(n)) => eprintln!(
+                "kitchn: the order was not typed: the dialog asked another question, filed as Q{n}; {later}"
+            ),
+            Ok(None) => eprintln!(
+                "kitchn: the order was not typed: the dialog asked another question; {later}"
+            ),
+            Err(e) => eprintln!(
+                "kitchn: the order was not typed: the dialog asked another question, which could not be filed ({e:#}); {later}"
+            ),
+        },
+        Err(e) => eprintln!("kitchn: the order was not typed ({e:#}); {later}"),
+    }
 }
 
 /// The sous-chef's questions kitchn asked itself and acts on when the
@@ -1703,5 +1786,216 @@ mod tests {
             Some(crate::sous::Delivery::Queued),
         );
         assert!(queued.ends_with("\n  its sous-chef is told once it can take it\n"));
+    }
+
+    /// A house with the cook `acme-c1` (running `agent` in `block:1`)
+    /// whose dialog `asked` was filed as Q1, and a fake `rex` whose screen
+    /// shows `shown` one capture after another, the last one from then on.
+    fn dialog_asked(
+        dir: &std::path::Path,
+        agent: &str,
+        asked: &str,
+        shown: &[&str],
+    ) -> (Home, RexCli, TaskId) {
+        let home = Home::new(dir.join("home"));
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "acme-c1", "role": "cook", "repo": "acme/app", "root": "/r/app",
+            "agent": agent, "block": "block:1"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let dialog = crate::dialog::parse(asked).unwrap_or_else(|| unreachable!("no dialog"));
+        let filed = crate::dialog::file(&home, &meta.id, &dialog, "")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(filed.map(|(_, q)| q.n), Some(1));
+        for (n, screen) in (1..).zip(shown) {
+            std::fs::write(dir.join(format!("screen.{n}")), screen)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let last = shown.last().copied().unwrap_or_default();
+        std::fs::write(dir.join("screen.last"), last).unwrap_or_else(|e| unreachable!("{e}"));
+        let d = dir.display();
+        let rex = crate::test_rex::script(
+            dir,
+            &format!(
+                "  capture*) n=$(cat '{d}/count' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{d}/count'; \
+                 f='{d}/screen.'$n; [ -f \"$f\" ] || f='{d}/screen.last'; cat \"$f\"; exit 0 ;;\n  *) exit 0 ;;"
+            ),
+        );
+        (home, rex, meta.id)
+    }
+
+    const DIALOG: &str = include_str!("../tests/fixtures/dialogs/claude-question.txt");
+    const TWO_DIALOG: &str = include_str!("../tests/fixtures/dialogs/claude-two-questions.txt");
+    const NEXT_DIALOG: &str = include_str!("../tests/fixtures/dialogs/claude-second-question.txt");
+    const PERMISSION: &str = include_str!("../tests/fixtures/dialogs/claude-permission.txt");
+    const CODEX_DIALOG: &str = include_str!("../tests/fixtures/dialogs/codex-approval.txt");
+    /// Claude's prompt once its dialog has closed.
+    const PROMPT_FREE: &str = "⏺ Done.\n\n❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)";
+
+    /// Every key the fake `rex` was asked to type or press.
+    fn keys(dir: &std::path::Path) -> Vec<String> {
+        crate::test_rex::calls(dir)
+            .lines()
+            .filter(|l| l.starts_with("send"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn answer_dialog(home: &Home, rex: &RexCli, text: &str, by: AnswerBy) -> Result<(), String> {
+        answer_in(home, rex, "acme-c1", None, text, by, None).map_err(|e| format!("{e:#}"))
+    }
+
+    fn open_questions(home: &Home, id: &TaskId) -> Vec<u32> {
+        kitchn_core::questions(home, id)
+            .iter()
+            .filter(|q| q.is_open())
+            .map(|q| q.n)
+            .collect()
+    }
+
+    #[test]
+    fn an_answer_to_a_dialog_selects_its_option_by_number() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = dialog_asked(tmp.path(), "claude", DIALOG, &[DIALOG]);
+        assert_eq!(
+            answer_dialog(&home, &rex, "green", AnswerBy::SousChef),
+            Ok(())
+        );
+        // Claude's dialog takes the number alone: no Enter after it.
+        assert_eq!(keys(tmp.path()), ["send -s block:1 -b block:1 2"]);
+        let q = kitchn_core::questions(&home, &id);
+        assert_eq!(q.first().and_then(|q| q.delivered()), Some("green"));
+        let meta = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(meta.extra_str("question_at"), None, "nothing left waiting");
+    }
+
+    #[test]
+    fn an_answers_order_is_typed_once_its_dialog_has_closed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let screens = [DIALOG, DIALOG, PROMPT_FREE];
+        let (home, rex, _) = dialog_asked(tmp.path(), "claude", DIALOG, &screens);
+        let said = answer_dialog(
+            &home,
+            &rex,
+            "2: and use the darker shade",
+            AnswerBy::SousChef,
+        );
+        assert_eq!(said, Ok(()));
+        assert_eq!(
+            keys(tmp.path()),
+            [
+                "send -s block:1 -b block:1 2",
+                "send -s block:1 -b block:1 Answer from the sous-chef (Q1): and use the darker shade",
+                "send-key -s block:1 -b block:1 enter",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_order_is_never_typed_into_the_next_question() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let screens = [TWO_DIALOG, NEXT_DIALOG];
+        let (home, rex, id) = dialog_asked(tmp.path(), "claude", TWO_DIALOG, &screens);
+        let said = answer_dialog(&home, &rex, "1: and rebase first", AnswerBy::SousChef);
+        assert_eq!(said, Ok(()), "the option was delivered");
+        assert_eq!(keys(tmp.path()), ["send -s block:1 -b block:1 1"]);
+        // The question that took its place is filed in turn.
+        let qs = kitchn_core::questions(&home, &id);
+        let texts: Vec<(u32, &str, bool)> = qs
+            .iter()
+            .map(|q| (q.n, q.text.as_str(), q.is_open()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                (1, "Which base branch?", false),
+                (2, "Run the e2e tests?", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn free_text_goes_into_the_dialogs_own_field() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, _) = dialog_asked(tmp.path(), "claude", DIALOG, &[DIALOG]);
+        assert_eq!(
+            answer_dialog(&home, &rex, "acme teal", AnswerBy::SousChef),
+            Ok(())
+        );
+        assert_eq!(
+            keys(tmp.path()),
+            [
+                "send -s block:1 -b block:1 4",
+                "send -s block:1 -b block:1 acme teal",
+                "send-key -s block:1 -b block:1 enter",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_owner_answers_a_permission_prompt_and_never_for_good() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = dialog_asked(tmp.path(), "claude", PERMISSION, &[PERMISSION]);
+        let q = kitchn_core::questions(&home, &id);
+        assert_eq!(
+            q.first().map(|q| q.options.clone()),
+            Some(vec!["Yes".into(), "No".into()])
+        );
+        // The sous-chef, even naming a one-time option.
+        let sous = answer_dialog(&home, &rex, "yes", AnswerBy::SousChef);
+        assert!(sous.is_err_and(|e| e.contains("only the owner answers Q1")));
+        // The owner, naming a lasting one by number or by name.
+        for lasting in ["2", "3", "Yes, and don’t ask again for: git push *"] {
+            let said = answer_dialog(&home, &rex, lasting, AnswerBy::Owner);
+            assert!(said.is_err(), "{lasting}");
+        }
+        assert_eq!(keys(tmp.path()), Vec::<String>::new());
+        assert_eq!(open_questions(&home, &id), [1]);
+        assert_eq!(answer_dialog(&home, &rex, "yes", AnswerBy::Owner), Ok(()));
+        assert_eq!(keys(tmp.path()), ["send -s block:1 -b block:1 1"]);
+    }
+
+    #[test]
+    fn codex_confirms_the_chosen_option_with_enter() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, _) = dialog_asked(tmp.path(), "codex", CODEX_DIALOG, &[CODEX_DIALOG]);
+        assert_eq!(answer_dialog(&home, &rex, "1", AnswerBy::Owner), Ok(()));
+        assert_eq!(
+            keys(tmp.path()),
+            [
+                "send -s block:1 -b block:1 1",
+                "send-key -s block:1 -b block:1 enter",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_to_a_changed_or_gone_dialog_is_refused_and_nothing_typed() {
+        let shown = [
+            (NEXT_DIALOG, "changed since Q1 was asked"),
+            (PROMPT_FREE, "no longer on acme-c1's screen"),
+        ];
+        for (screen, why) in shown {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, rex, id) = dialog_asked(tmp.path(), "claude", DIALOG, &[screen]);
+            let said = answer_dialog(&home, &rex, "2", AnswerBy::SousChef);
+            assert!(said.as_ref().is_err_and(|e| e.contains(why)), "{said:?}");
+            assert!(said.is_err_and(|e| e.contains("nothing typed")));
+            assert_eq!(keys(tmp.path()), Vec::<String>::new());
+            // Still open, and not half-delivered.
+            let q = kitchn_core::questions(&home, &id);
+            assert!(q.first().is_some_and(|q| q.answered_at.is_none()), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_answer_the_dialog_cannot_take_records_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = dialog_asked(tmp.path(), "codex", CODEX_DIALOG, &[CODEX_DIALOG]);
+        let said = answer_dialog(&home, &rex, "maybe later", AnswerBy::Owner);
+        assert!(said.is_err_and(|e| e.contains("names none of the dialog's options")));
+        assert_eq!(keys(tmp.path()), Vec::<String>::new());
+        assert_eq!(open_questions(&home, &id), [1]);
     }
 }

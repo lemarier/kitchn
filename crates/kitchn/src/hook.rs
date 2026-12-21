@@ -14,6 +14,13 @@
 //! `{"decision":"block","reason":…}` and pass `stop_hook_active` on the
 //! stop that follows, which is let through.
 //!
+//! pre is the ask guard too, for a question asked in the agent's own
+//! dialog (Claude Code's `AskUserQuestion`): that dialog opens in the middle
+//! of a turn and waits there, so no stop ever comes for the guard above to
+//! read, and nobody sees the dialog. A covered worker's call is denied with
+//! the `kitchn ask` line instead ([`dialog_guard`]); the owner's and the
+//! sous-chefs' own sessions keep their dialogs.
+//!
 //! A hook must never get in the agent's way: it reads its input, appends one
 //! line, prints nothing but the ask guard's answer and always succeeds.
 
@@ -28,6 +35,9 @@ use serde::{Deserialize, Serialize};
 struct HookInput {
     #[serde(default)]
     tool_use_id: String,
+    /// The tool a pre or post hook is about.
+    #[serde(default)]
+    tool_name: String,
     #[serde(default)]
     tool_input: ToolInput,
     /// Stop: the turn's last message, when the agent passes it.
@@ -181,6 +191,26 @@ impl Asker {
             return Some(Self::Worker(meta.role));
         }
         crate::sous::of_task(home, task.as_str()).map(|_| Self::SousChef)
+    }
+}
+
+/// The tool through which Claude Code asks its user a question in a dialog.
+pub const DIALOG_TOOL: &str = "AskUserQuestion";
+
+/// What the ask guard tells a worker whose question went to its agent's own
+/// dialog.
+pub const DIALOG_RULE: &str = "Nobody sees this dialog. Ask with kitchn ask \"<question>\" --option \"<choice>\" --option \"<choice>\" (see your brief), then wait for the answer.";
+
+/// Why a pre-tool call to `tool` is denied, or `None` to let it run: a
+/// question dialog from a worker the ask guard covers, while the guard is
+/// on. A sous-chef keeps its dialog: the owner may be in its tab.
+fn dialog_guard(tool: &str, asker: Asker, enabled: bool) -> Option<&'static str> {
+    if !enabled || tool != DIALOG_TOOL {
+        return None;
+    }
+    match asker {
+        Asker::Worker(_) => asker.ask_rule().map(|_| DIALOG_RULE),
+        Asker::SousChef => None,
     }
 }
 
@@ -498,6 +528,28 @@ pub fn run_hook(phase: &str) {
         return;
     }
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
+    if phase == "pre" && input.tool_name == DIALOG_TOOL {
+        let reason = Asker::of(&home, &id).and_then(|asker| {
+            dialog_guard(
+                &input.tool_name,
+                asker,
+                kitchn_core::Config::load(&home).is_ok_and(|c| c.ask_guard),
+            )
+        });
+        if let Some(reason) = reason {
+            // Claude Code's PreToolUse answer: the call does not run, and
+            // the agent reads `reason`.
+            println!(
+                "{}",
+                serde_json::json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason
+                }})
+            );
+        }
+        return;
+    }
     if phase == "stop" {
         let message = input
             .last_assistant_message
@@ -559,6 +611,26 @@ pub fn run_hook(phase: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dialog_guard_denies_covered_workers_only() {
+        let cook = Asker::Worker(Role::Cook);
+        assert_eq!(dialog_guard(DIALOG_TOOL, cook, true), Some(DIALOG_RULE));
+        assert_eq!(
+            dialog_guard(DIALOG_TOOL, Asker::Worker(Role::Drafter), true),
+            Some(DIALOG_RULE)
+        );
+        // The sous-chef's own dialog may reach the owner in its tab.
+        assert_eq!(dialog_guard(DIALOG_TOOL, Asker::SousChef, true), None);
+        // One-shot roles run without kitchn's hooks; never covered.
+        assert_eq!(
+            dialog_guard(DIALOG_TOOL, Asker::Worker(Role::Inspector), true),
+            None
+        );
+        assert_eq!(dialog_guard(DIALOG_TOOL, cook, false), None, "guard off");
+        assert_eq!(dialog_guard("Bash", cook, true), None);
+        assert_eq!(dialog_guard("", cook, true), None);
+    }
 
     #[test]
     fn a_turn_ends_to_the_millisecond_with_its_message_cut() {

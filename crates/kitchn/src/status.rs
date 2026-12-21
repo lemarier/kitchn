@@ -140,6 +140,8 @@ fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskSta
     }
     // A failure is never left silent: retried once, or asked about.
     crate::incident::follow(home, rex, meta, &seen, &settled.state);
+    // A question in the worker's own dialog reaches its sous-chef.
+    crate::dialog::follow(home, rex, meta, &seen, &settled.state);
     Ok((settled.state, seen.to_string()))
 }
 

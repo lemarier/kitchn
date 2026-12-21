@@ -33,10 +33,20 @@ fn home_with_task(role: &str, id: &str) -> (tempfile::TempDir, String) {
 
 /// Runs the stop hook for `task` in `home` with `input` on stdin; its stdout.
 fn stop(home: &Path, task: &str, input: &serde_json::Value) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kitchn"))
-        .args(["hook", "stop"])
+    hook("stop", home, Some(task), input)
+}
+
+/// Runs the `phase` hook in `home`, as `task` when given (`KR_TASK`), with
+/// `input` on stdin; its stdout.
+fn hook(phase: &str, home: &Path, task: Option<&str>, input: &serde_json::Value) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kitchn"));
+    cmd.args(["hook", phase])
         .env("KR_HOME", home)
-        .env("KR_TASK", task)
+        .env_remove("KR_TASK");
+    if let Some(task) = task {
+        cmd.env("KR_TASK", task);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -201,4 +211,93 @@ fn a_tab_with_no_task_record_is_never_sent_back() {
         stop(empty.path(), "issue-draft", &input(QUESTION, false)),
         ""
     );
+}
+
+/// Claude Code's `PreToolUse` input for a question in its own dialog.
+fn dialog_call() -> serde_json::Value {
+    serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "AskUserQuestion",
+        "tool_use_id": "toolu_1",
+        "tool_input": {"questions": [{
+            "question": "Which base should the branch use?",
+            "header": "Base",
+            "options": [{"label": "main"}, {"label": "acme-release"}],
+            "multiSelect": false
+        }]}
+    })
+}
+
+/// The decision in a `PreToolUse` answer, and its reason.
+fn decision(out: &str) -> (String, String) {
+    let v: serde_json::Value =
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| unreachable!("{e}: {out}"));
+    let field = |k: &str| {
+        v.pointer(&format!("/hookSpecificOutput/{k}"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(field("hookEventName"), "PreToolUse");
+    (
+        field("permissionDecision"),
+        field("permissionDecisionReason"),
+    )
+}
+
+#[test]
+fn a_workers_question_dialog_is_denied_with_the_kitchn_ask_line() {
+    // The dialog opens mid-turn: no stop comes, so the guard reads the call.
+    for role in ["cook", "gardener", "drafter"] {
+        let (home, id) = home_with(role);
+        let (verdict, reason) = decision(&hook("pre", home.path(), Some(&id), &dialog_call()));
+        assert_eq!(verdict, "deny", "{role}");
+        assert!(
+            reason.starts_with("Nobody sees this dialog. Ask with kitchn ask \""),
+            "{reason}"
+        );
+        // Nothing is logged as a command the task runs.
+        assert!(
+            !home
+                .path()
+                .join("tasks")
+                .join(&id)
+                .join("runs.jsonl")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn the_owners_and_sous_chefs_dialogs_and_other_tools_run() {
+    let (home, id) = home_with("cook");
+    // The owner's own session: no KR_TASK.
+    assert_eq!(hook("pre", home.path(), None, &dialog_call()), "");
+    // A project's sous-chef.
+    let sous = home.path().join("sous").join("widgets");
+    fs::create_dir_all(&sous).unwrap_or_else(|e| unreachable!("{e}"));
+    fs::write(
+        sous.join("meta.json"),
+        r#"{"name":"widgets","root":"/nowhere/widgets"}"#,
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        hook("pre", home.path(), Some("widgets-sous"), &dialog_call()),
+        ""
+    );
+    // Another tool of a worker's.
+    let bash = serde_json::json!({
+        "tool_name": "Bash", "tool_use_id": "toolu_2",
+        "tool_input": {"command": "cargo test"}
+    });
+    assert_eq!(hook("pre", home.path(), Some(&id), &bash), "");
+    // A one-shot inspector, which the guard does not cover, and the guard off.
+    let (inspector, iid) = home_with("inspector");
+    assert_eq!(
+        hook("pre", inspector.path(), Some(&iid), &dialog_call()),
+        ""
+    );
+    fs::write(home.path().join("config.json"), r#"{"askGuard":false}"#)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(hook("pre", home.path(), Some(&id), &dialog_call()), "");
 }

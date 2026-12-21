@@ -471,6 +471,13 @@ enum Command {
         /// The event, in kitchn's own words.
         text: String,
     },
+    /// Mark a pane's tab unread in every Rex app connected. Run by the
+    /// watcher, not by hand.
+    #[command(hide = true)]
+    WatchUnread {
+        /// The pane (block:…) whose tab is marked.
+        block: String,
+    },
     /// Run kitchn's Rex watcher (events, hand-backs, tidy, disk).
     Watch(WatchArgs),
     /// Which open issue to cook next, and why the others wait.
@@ -1148,6 +1155,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Watch(w) => watch::run(w.background, w.relay),
         Command::WatchLog { level, text } => watch::run_log(level, &text),
+        Command::WatchUnread { block } => watch::run_unread(&block),
         Command::Sous { action, dir, force } => souschef(action, &dir, force),
         Command::Ask {
             task,

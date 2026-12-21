@@ -99,13 +99,15 @@ local function tell(t)
   rex.exec({ "osascript", "-e", "on run argv", "-e",
     "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
     title, body }, { timeout = 5 })
-  -- A client action: it needs Remote Control on in Rex.app (Settings > General).
-  if unread_ok then
-    local r = rex.exec({ "rex", "do", "client.tab.unread", "unread=true", "block_id=" .. t.block },
-      { env = ENV, timeout = 5 })
+  -- kitchn marks the tab in each Rex app connected (a Mac and a phone
+  -- both), naming each; it fails, in one line, only when none could. A
+  -- client action needs Remote Control on in Rex.app (Settings > General):
+  -- after one failure the watcher stops asking until it restarts.
+  if unread_ok and installed(KITCHN) then
+    local r = rex.exec({ KITCHN, "watch-unread", t.block }, { env = ENV, timeout = 15 })
     if not (r and r.ok) then
       unread_ok = false
-      log("warn", "cannot mark tabs unread (turn on Remote Control in Rex.app)", r and r.stderr or "")
+      log("warn", "tab not marked unread", r and r.stderr or "could not start kitchn")
     end
   end
   log(title)

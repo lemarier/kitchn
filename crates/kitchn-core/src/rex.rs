@@ -422,6 +422,87 @@ impl RexCli {
             }))
     }
 
+    /// The Rex apps connected to the server, by client id: an action only
+    /// a client does (marking a tab unread) must name one when several
+    /// are connected. Command-line clients are left out, and so is an app
+    /// whose connection was lost (Rex lists it for up to a minute).
+    ///
+    /// # Errors
+    /// When `rex` fails or answers something unexpected.
+    pub fn app_clients(&self) -> Result<Vec<String>> {
+        let text = self.must("client ls", &["client", "ls", "--json"])?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Rex {
+            command: "client ls".into(),
+            message: e.to_string(),
+        })?;
+        Ok(v.get("clients")
+            .and_then(|c| c.as_array())
+            .map(|all| {
+                all.iter()
+                    .filter(|c| c.pointer("/info/kind").and_then(|k| k.as_str()) == Some("app"))
+                    .filter(|c| c.get("connection_state").and_then(|s| s.as_str()) != Some("lost"))
+                    .filter_map(|c| c.get("client_id")?.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Whether app client `client` offers `action` (`client.tab.unread`):
+    /// the phone app does not offer every action the Mac app does.
+    ///
+    /// # Errors
+    /// When `rex` fails or answers something unexpected.
+    pub fn offers(&self, client: &str, action: &str) -> Result<bool> {
+        let text = self.must("client inspect", &["client", "inspect", client, "--json"])?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Rex {
+            command: "client inspect".into(),
+            message: e.to_string(),
+        })?;
+        Ok(v.get("actions")
+            .and_then(|a| a.as_array())
+            .is_some_and(|all| {
+                all.iter()
+                    .any(|a| a.get("name").and_then(|n| n.as_str()) == Some(action))
+            }))
+    }
+
+    /// Marks a pane's tab unread in app client `client`. Rex.app does it
+    /// only with Remote Control on (Settings > General).
+    ///
+    /// # Errors
+    /// [`Error::Rex`] with the first line Rex gave when it refuses;
+    /// [`Error::Spawn`] when `rex` cannot be run.
+    pub fn mark_unread(&self, client: &str, block: &BlockId) -> Result<()> {
+        let target = format!("block_id={}", block.as_str());
+        let out = Command::new(&self.bin)
+            .args([
+                "-C",
+                client,
+                "do",
+                "client.tab.unread",
+                "unread=true",
+                &target,
+            ])
+            .output()
+            .map_err(|source| Error::Spawn {
+                program: self.bin.display().to_string(),
+                source,
+            })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(Error::Rex {
+            command: "client.tab.unread".into(),
+            message: err
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("failed")
+                .to_owned(),
+        })
+    }
+
     /// Opens a program in Rex and returns its tab and pane.
     ///
     /// # Errors
@@ -930,6 +1011,84 @@ mod tests {
 
     fn block() -> BlockId {
         BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// A `rex` that lists two app clients and a command-line one, and marks
+    /// a tab unread in the clients named in `working` (space-separated),
+    /// refusing elsewhere; each call is appended to `calls`.
+    fn clients_rex(dir: &std::path::Path, working: &str) -> RexCli {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("rex");
+        let calls = dir.join("calls");
+        let list = r#"{"clients":[{"client_id":"client:cli"},{"client_id":"client:mac","info":{"kind":"app"},"connection_state":"connected"},{"client_id":"client:phone","info":{"kind":"app"}},{"client_id":"client:gone","info":{"kind":"app"},"connection_state":"lost"}]}"#;
+        let inspect = r#"{"client":{},"actions":[{"name":"client.window.new"},{"name":"client.tab.unread"}]}"#;
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{calls}'\n\
+                 if [ \"$1 $2\" = 'client ls' ]; then printf '%s' '{list}'; exit 0; fi\n\
+                 if [ \"$1 $2 $3\" = 'client inspect client:mac' ]; then printf '%s' '{inspect}'; exit 0; fi\n\
+                 if [ \"$1 $2\" = 'client inspect' ]; then printf '%s' '{{\"actions\":[]}}'; exit 0; fi\n\
+                 if [ \"$1\" = -C ]; then for ok in {working}; do [ \"$2\" = \"$ok\" ] && exit 0; done; fi\n\
+                 printf 'Error: client target default is ambiguous\\n  client:mac\\n' >&2\nexit 1\n",
+                calls = calls.display()
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        RexCli::with_bin(bin)
+    }
+
+    #[test]
+    fn only_app_clients_are_listed_and_each_is_named_when_marking_unread() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = clients_rex(tmp.path(), "client:mac");
+        assert_eq!(
+            rex.app_clients().unwrap_or_default(),
+            ["client:mac", "client:phone"]
+        );
+        // An app's actions say what it can do; the phone's lack unread.
+        assert!(
+            rex.offers("client:mac", "client.tab.unread")
+                .unwrap_or(false)
+        );
+        assert!(
+            !rex.offers("client:phone", "client.tab.unread")
+                .unwrap_or(true)
+        );
+        assert!(rex.mark_unread("client:mac", &block()).is_ok());
+        // A refusal is an error with Rex's first line, not its whole output.
+        match rex.mark_unread("client:phone", &block()) {
+            Err(Error::Rex { message, .. }) => {
+                assert_eq!(message, "Error: client target default is ambiguous");
+            }
+            other => unreachable!("{other:?}"),
+        }
+        let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap_or_default();
+        assert!(
+            calls.contains("-C client:mac do client.tab.unread unread=true block_id=block:1"),
+            "{calls}"
+        );
+    }
+
+    #[test]
+    fn no_app_client_is_an_empty_list_and_a_failed_listing_an_error() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let none = fake_rex(
+            tmp.path(),
+            0,
+            r#"{"clients":[{"client_id":"client:cli"},{"client_id":"client:x","info":{"kind":"app"},"connection_state":"lost"}]}"#,
+        );
+        assert!(
+            none.app_clients()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .is_empty()
+        );
+        let junk = fake_rex(tmp.path(), 0, "not json");
+        assert!(matches!(junk.app_clients(), Err(Error::Rex { .. })));
+        let refused = fake_rex(tmp.path(), 1, "");
+        assert!(matches!(refused.app_clients(), Err(Error::Rex { .. })));
     }
 
     #[test]

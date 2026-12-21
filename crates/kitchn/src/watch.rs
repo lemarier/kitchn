@@ -176,6 +176,51 @@ pub fn run_log(level: EventLevel, text: &str) -> Result<()> {
     append_event(&Home::from_env()?, level, text)
 }
 
+/// `kitchn watch-unread <block>`: marks the pane's tab unread in every
+/// Rex app connected ([`unread_everywhere`]).
+///
+/// # Errors
+/// When `block` is not a pane id, or no app could mark it.
+pub fn run_unread(block: &str) -> Result<()> {
+    let block = kitchn_core::BlockId::new(block)?;
+    unread_everywhere(&RexCli::from_env(), &block).map(drop)
+}
+
+/// Marks `block`'s tab unread in each Rex app connected that offers it,
+/// naming each one: with a Mac and a phone connected, Rex will not pick
+/// one by itself. Returns how many marked it; no app that offers it marks
+/// nothing and is fine.
+///
+/// # Errors
+/// One line, when the apps cannot be listed or every one that was asked
+/// failed (Remote Control off in Rex.app, most often), with the first
+/// failure.
+pub fn unread_everywhere(rex: &RexCli, block: &kitchn_core::BlockId) -> Result<usize> {
+    const UNREAD: &str = "client.tab.unread";
+    let clients = rex.app_clients().context("listing the Rex apps")?;
+    let mut marked = 0;
+    let mut first_error = None;
+    for client in &clients {
+        let done = match rex.offers(client, UNREAD) {
+            Ok(false) => continue,
+            Ok(true) => rex.mark_unread(client, block),
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(()) => marked += 1,
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) if marked == 0 => {
+            bail!("cannot mark tabs unread in any Rex app (turn on Remote Control in Rex.app): {e}")
+        }
+        Some(_) | None => Ok(marked),
+    }
+}
+
 /// The most of a log's end read for its last events.
 const LOG_TAIL: u64 = 64 * 1024;
 
@@ -530,6 +575,87 @@ mod tests {
         assert_eq!(stderr_level("Error: x"), Some(EventLevel::Warn));
         assert_eq!(stderr_level("running: 1 timer"), Some(EventLevel::Info));
         assert_eq!(stderr_level("information"), Some(EventLevel::Info));
+    }
+
+    /// A `rex` with the app clients `apps` connected (and a command-line
+    /// one), each offering unread but the phone, where `-C <client>` marks
+    /// a tab unread only for the clients in `working`; every call goes to
+    /// `calls`.
+    fn clients_rex(dir: &std::path::Path, apps: &str, working: &str) -> RexCli {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("rex");
+        let calls = dir.join("calls");
+        let list = format!(r#"{{"clients":[{{"client_id":"client:cli"}}{apps}]}}"#);
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{calls}'\n\
+                 if [ \"$1 $2\" = 'client ls' ]; then printf '%s' '{list}'; exit 0; fi\n\
+                 if [ \"$1 $2 $3\" = 'client inspect client:phone' ]; then printf '%s' '{{\"actions\":[]}}'; exit 0; fi\n\
+                 if [ \"$1 $2\" = 'client inspect' ]; then printf '%s' '{offers}'; exit 0; fi\n\
+                 if [ \"$1\" = -C ]; then for ok in {working}; do [ \"$2\" = \"$ok\" ] && exit 0; done; fi\n\
+                 printf 'Error: Remote Control is off\\n  more detail\\n' >&2\nexit 1\n",
+                calls = calls.display(),
+                offers = r#"{"actions":[{"name":"client.tab.unread"}]}"#,
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        RexCli::with_bin(bin)
+    }
+
+    const APPS: &str = r#",{"client_id":"client:mac","info":{"kind":"app"}},{"client_id":"client:ipad","info":{"kind":"app"}},{"client_id":"client:phone","info":{"kind":"app"}},{"client_id":"client:lost","info":{"kind":"app"},"connection_state":"lost"}"#;
+
+    #[test]
+    fn unread_names_each_app_and_fails_in_one_line_only_when_all_refuse() {
+        let block = kitchn_core::BlockId::new("block:7").unwrap_or_else(|e| unreachable!("{e}"));
+        // Both apps take it, each named: never Rex's ambiguous default.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = clients_rex(tmp.path(), APPS, "client:mac client:ipad");
+        assert_eq!(unread_everywhere(&rex, &block).ok(), Some(2));
+        let calls = fs::read_to_string(tmp.path().join("calls")).unwrap_or_default();
+        for app in ["client:mac", "client:ipad"] {
+            assert!(
+                calls.contains(&format!(
+                    "-C {app} do client.tab.unread unread=true block_id=block:7"
+                )),
+                "{calls}"
+            );
+        }
+        // Not the command-line client, not a lost one, not one that does
+        // not offer it (the phone), and never Rex's default.
+        for skipped in ["-C client:cli", "-C client:lost", "-C client:phone"] {
+            assert!(!calls.contains(skipped), "{calls}");
+        }
+        assert!(
+            calls
+                .lines()
+                .all(|l| l.starts_with("-C ") || l.starts_with("client ")),
+            "{calls}"
+        );
+        // One refuses (Remote Control off there): still marked.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = clients_rex(tmp.path(), APPS, "client:mac");
+        assert_eq!(unread_everywhere(&rex, &block).ok(), Some(1));
+        // Every one refuses: one line, saying why.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = clients_rex(tmp.path(), APPS, "");
+        let err = format!(
+            "{:#}",
+            unread_everywhere(&rex, &block)
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!(""))
+        );
+        assert!(
+            err.contains("turn on Remote Control") && err.contains("Error: Remote Control is off"),
+            "{err}"
+        );
+        assert!(!err.contains('\n') && !err.contains("more detail"), "{err}");
+        // No app connected: nothing to mark, nothing wrong.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = clients_rex(tmp.path(), "", "");
+        assert_eq!(unread_everywhere(&rex, &block).ok(), Some(0));
     }
 
     #[test]

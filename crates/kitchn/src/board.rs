@@ -2516,27 +2516,27 @@ fn focus(block: &str) -> String {
         .pointer("/block/window_id")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let apps: Vec<String> = json(&["client", "ls", "--json"])
-        .and_then(|c| c.get("clients").and_then(|c| c.as_array()).cloned())
-        .unwrap_or_default()
+    // Every app connected (a Mac and a phone) shows the tab: kitchn cannot
+    // tell which one the owner is looking at, and stopping at the first
+    // left the other where it was.
+    let apps = cli.app_clients().unwrap_or_default();
+    let shown = apps
         .iter()
-        .filter(|c| c.pointer("/info/kind").and_then(|k| k.as_str()) == Some("app"))
-        .filter_map(|c| c.get("client_id")?.as_str().map(str::to_owned))
-        .collect();
-    let shown = apps.iter().any(|app| {
-        Command::new(rex)
-            .args([
-                "-C",
-                app,
-                "do",
-                "session.select",
-                &format!("session_id={session}"),
-                &format!("window_id={window}"),
-            ])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    });
-    if shown {
+        .filter(|app| {
+            Command::new(rex)
+                .args([
+                    "-C",
+                    app,
+                    "do",
+                    "session.select",
+                    &format!("session_id={session}"),
+                    &format!("window_id={window}"),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .count();
+    if shown > 0 {
         String::new()
     } else {
         "focused in Rex, but the app did not switch: turn on Remote Control in Rex Settings › General".into()

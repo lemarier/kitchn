@@ -517,18 +517,23 @@ kitchn tidy [--confirm]
 Release finished tasks and move their worktrees to the trash, only with proof
 nothing in them would be lost: the work is pushed, or, without an origin, on
 another branch. HEAD is pinned at `refs/kitchn/kept/<task>-<time>` first.
-Nothing here deletes a checkout or a pin.
+`--empty` (`git worktree remove`) and `--trim` (`cargo clean`,
+`node_modules/`) delete from the trash; no pin is ever deleted.
 
 ```sh
 kitchn dishwash [--confirm] [<task>...]
 kitchn dishwash --restore <task>
+kitchn dishwash --empty [--confirm=<token>] [<entry>...]
+kitchn dishwash --trim [--confirm=<token>] [<entry or task>...]
 ```
 
 | Option | Does |
 | --- | --- |
 | `<task>...` | The tasks. Default: every open one. |
-| `--confirm` | Do it. Without it, only show what would be kept or released. |
-| `--restore <task>` | Move this task's latest trashed worktree back and open the task again, protected, so `kitchn reopen` works. |
+| `--confirm` | Do it. Without it, only show what would be kept or released. With `--empty` or `--trim`, give the token their preview printed: `--confirm=<token>`. |
+| `--restore <task>` | Move this task's latest trashed worktree back and open the task again, protected, so `kitchn reopen` works. For an emptied entry, check its work out again at its old path, if free, from its branch, or detached at the commit recorded when it was emptied. |
+| `--empty` | Remove trash entries (named by entry, default: all) whose task is released and unprotected and whose pin names their commit, `pin only` included, with `git worktree remove` (no `--force`: Git refuses changes, untracked files and locks). An ignored file that is not build output, such as a `.env`, keeps the entry. Without `--confirm`, preview each: age, size, rebuildable size, proof and verdict, and print the token that confirms exactly that. |
+| `--trim` | Run `cargo clean --target-dir` (cargo's own target folder, which must be inside the checkout) next to each tracked `Cargo.toml` with a `target/`, and remove `node_modules/` next to a tracked lockfile, in trash entries and released tasks' leftover worktrees. Checkouts stay, so `--restore` still works. |
 
 ### `kitchn deliver`
 

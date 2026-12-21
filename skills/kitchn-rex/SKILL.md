@@ -118,7 +118,10 @@ on its branch with them, then review again at the new head. Stop after two
 rounds and ask the user instead of looping.
 
 **Clean up.** `kitchn dishwash`, show the preview, `--confirm` only after the user
-approves that list. Never remove a worktree by hand.
+approves that list. The same for emptying the trash: `kitchn dishwash --trim`
+(build output only) and `kitchn dishwash --empty` (whole entries): each
+preview prints the `--confirm=<token>` that deletes exactly what it showed.
+Never remove a worktree by hand.
 
 ## Never
 

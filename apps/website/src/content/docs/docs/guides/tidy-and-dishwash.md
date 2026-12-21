@@ -10,9 +10,11 @@ them up in two separate steps, and both can be undone.
 | --- | --- | --- |
 | `kitchn tidy` | Finished panes and tabs. The worktree stays. | `kitchn reopen <task>`, for a cook |
 | `kitchn dishwash` | Finished tasks' worktrees, moved to the trash. | `kitchn dishwash --restore <task>` |
+| `kitchn dishwash --trim` | Build output in the trash and in released tasks' leftover worktrees. | Building again. |
+| `kitchn dishwash --empty` | Trash entries, for good. The pin of each commit stays. | The commands `--restore` prints. |
 | `kitchn clean` | `target/` in idle worktrees. Build output only. | Building again. |
 
-All three only show what they would do until you pass `--confirm`.
+All of them only show what they would do until you pass `--confirm`.
 
 ## Tidy: close finished tabs
 
@@ -56,7 +58,7 @@ must contain it, so the work stays until it is merged.
 When a task passes, dishwash first pins its commit at
 `refs/kitchn/kept/<task>-<time>`, then closes its pane, then moves the whole
 worktree (branch, build output, ignored files) into the trash. Emptying the
-trash is up to you.
+trash is up to you (see below).
 
 ```sh
 kitchn dishwash                    # what would be kept or released, and why
@@ -66,6 +68,60 @@ kitchn dishwash --restore <task>   # move it back and open the task again
 
 `--restore` moves the latest trashed worktree back and reopens the task,
 protected, so `kitchn reopen <task>` works. The pin stays either way.
+
+## Emptying the trash
+
+The trash keeps everything until you empty it. Two commands do. Each
+previews first and prints a token; only `--confirm=<token>` deletes, and only
+what that preview showed:
+
+```sh
+kitchn dishwash --trim [<entry or task>]                    # build output that would go
+kitchn dishwash --trim --confirm=<token> [<entry or task>]  # delete it; checkouts stay
+kitchn dishwash --empty [<entry>]                           # each entry: age, size, proof, verdict
+kitchn dishwash --empty --confirm=<token> [<entry>]         # delete the entries that pass
+```
+
+The token is a digest of what the preview would do: each entry, its paths and
+their real paths, its checkout (HEAD, branch, `git status`, Git's record and
+lock), its sizes, cargo's target folders and the environment cargo reads. If
+any of that changed, the confirmation deletes nothing and asks for a new
+preview. Each entry is also judged again right before its own command.
+
+`--trim` runs the tools' own cleanup and nothing else: `cargo clean
+--target-dir <dir>` in each folder with a tracked `Cargo.toml` and a
+`target/`, where `<dir>` is the target folder `cargo metadata` names there,
+and it removes each `node_modules/` next to a tracked lockfile that holds no
+tracked file. Every path must resolve to a real folder inside the checkout,
+with no symlink on the way, or the worktree is kept; so is one whose target
+folder cargo puts elsewhere (`CARGO_TARGET_DIR`, a shared `target-dir`). When
+one command succeeds and a later one is refused, the run is reported as
+partial and exits non-zero. It
+works on the trash and on worktrees that only released, unprotected tasks
+still name, never on an open or protected task's. The checkout stays, so
+`--restore` still works.
+
+`--empty` takes an entry only when its records hold: its manifest, its
+released and unprotected task record, and `git worktree list` still name it,
+it holds the checkout that was moved, no task uses it, and its pin names its
+commit. Work that is only in its pin (`pin only`) is eligible too. The
+preview says where the commits are besides the pin, from branches and
+remote-tracking branches only: `pushed`, `merged`, or `pin only`. The confirmation runs `git worktree remove` without
+`--force`, so Git refuses a tree with changes, untracked files or a lock; its
+refusal keeps the entry and is shown as the reason. Git would delete ignored
+files with the tree, so an entry is kept while any ignored path is not build
+output (`target/` next to a tracked `Cargo.toml`, `node_modules/` next to a
+tracked lockfile) or kitchn's report and plan as archived: the preview lists
+the first few, such as a `.env` or a local database.
+
+Pins and branches always stay. `kitchn dishwash --restore <task>` on an
+emptied entry checks the work out again at its old path, only when nothing is
+there: from its branch if it still exists (where the branch is now),
+otherwise detached at the commit recorded when it was emptied.
+`kitchn protect <task>` works on a trashed entry and keeps it from both
+commands. An unreadable task record anywhere in the house keeps every entry.
+`kitchn status` shows what the trash holds and what the last preview found
+it can free.
 
 ## Protection
 

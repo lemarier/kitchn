@@ -3,8 +3,26 @@
 `kitchn dishwash --confirm` pins a released worktree's HEAD under
 `refs/kitchn/kept/<entry>` and moves the checkout to `<home>/trash/<entry>`,
 with a manifest at `<home>/trash/<entry>.json`. Nothing deletes it afterwards.
-This document proposes how the trash is emptied. Nothing here is built yet.
-The owner picks an option.
+This document proposes how the trash is emptied. The owner chose option A
+with `--trim` (Q39); it is built as `kitchn dishwash --empty` and `--trim`.
+`--trim` reaches trash entries and released tasks' leftover worktrees, never
+an open or protected task's (Q40).
+
+**Chosen approach (Q42).** Kitchn deletes with the tools' own commands, not
+its own deletion engine. `--trim` runs `cargo clean --target-dir` on cargo's own
+target folder (from `cargo metadata`, refused unless it is a real folder
+inside the checkout) in each folder holding a tracked `Cargo.toml` and a
+`target/`, and removes `node_modules/` next to a
+tracked lockfile when Git tracks nothing in it. `--empty` checks only
+kitchn's records (manifest, released and unprotected task, Git's listing,
+the checkout, and a pin that names its HEAD), says whether the work is
+pushed, merged or only pinned, keeps it while any ignored path is not build
+output or kitchn's archived report and plan (Git would delete it), then runs `git worktree remove` without
+`--force` and reports Git's refusal as the reason to keep. Each preview
+prints a token over the exact entries and their state, and only
+`--confirm=<token>` acts. `--restore` checks an emptied entry out again, into a free path only, from
+its branch or at the commit recorded when it was emptied. The open-file, file-type and quarantine checks below
+were dropped: the sections that follow are the analysis that led here.
 
 ## What the real house holds (2026-12-21, read only)
 

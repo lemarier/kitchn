@@ -7,6 +7,8 @@ them.
 
 ## 0.2.0
 
+- `kitchn dishwash --empty` removes trash entries with `git worktree remove`
+  and `--trim` runs `cargo clean`; only a preview's token confirms.
 - After an update, kitchn tells each sous-chef what changed, once. The
   sous-chef passes what applies on to its active cooks with `kitchn tell`, in
   a line or two. `kitchn changes [--since <version>]` prints these notes.

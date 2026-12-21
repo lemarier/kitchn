@@ -458,25 +458,7 @@ enum Command {
     },
     /// A fresh agent fixes a cook's branch from inspections, a review, PR
     /// threads or your note (at most two rounds without --again).
-    Fix {
-        /// The cook's task id.
-        id: String,
-        /// claude or codex (default: the cook's).
-        #[arg(long)]
-        agent: Option<kitchn_core::Agent>,
-        /// A task whose output holds findings (repeatable).
-        #[arg(long)]
-        from: Vec<String>,
-        /// Add the open pull request's unresolved review threads.
-        #[arg(long)]
-        pr_threads: bool,
-        /// A note from you.
-        #[arg(long)]
-        note: Option<String>,
-        /// Allow a third round or more.
-        #[arg(long)]
-        again: bool,
-    },
+    Fix(fix::FixArgs),
     /// Set kitchn up: your settings, a check of the tools it needs, the
     /// standards, kitchn's skill, and (asked first) the agents' links to the
     /// skill and its palette in Rex.
@@ -1072,7 +1054,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Tell { task, text } => ask::run_tell(&task, &text),
         cmd @ Command::Setup { .. } => run_setup(cmd),
         Command::Config { edit } => setup::run_config(edit.is_some()),
-        cmd @ Command::Fix { .. } => run_fix(cmd),
+        Command::Fix(args) => fix::run_fix(&args),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Watch(w) => watch::run(w.background, w.relay),
@@ -1136,29 +1118,6 @@ fn run(cli: Cli) -> Result<()> {
         cmd @ Command::Dishwash { .. } => run_dishwash(cmd),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }
-}
-
-/// `kitchn fix`.
-fn run_fix(cmd: Command) -> Result<()> {
-    let Command::Fix {
-        id,
-        agent,
-        from,
-        pr_threads,
-        note,
-        again,
-    } = cmd
-    else {
-        anyhow::bail!("not a fix command");
-    };
-    fix::run_fix(&fix::FixArgs {
-        id,
-        agent,
-        from,
-        pr_threads,
-        note,
-        again,
-    })
 }
 
 /// `kitchn setup [<project>] [--yes | --check]`.

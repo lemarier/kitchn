@@ -26,19 +26,25 @@ pub const INSPECT_BY_HAND: &str = "inspect_by_hand";
 pub const ROUND_STARTED_AT: &str = "round_started_at";
 
 /// The options of `kitchn fix`.
+#[derive(Debug, clap::Args)]
 pub struct FixArgs {
     /// The cook's task id.
     pub id: String,
-    /// The fixing agent (default: the cook's).
+    /// claude or codex (default: the cook's).
+    #[arg(long)]
     pub agent: Option<Agent>,
-    /// Tasks whose output holds the findings (default: the latest inspection
-    /// and the latest review of the branch's open pull request).
+    /// A task whose output holds findings (repeatable; default: the latest
+    /// inspection and the latest review of the branch's open pull request).
+    #[arg(long)]
     pub from: Vec<String>,
-    /// Add the pull request's unresolved review threads.
+    /// Add the open pull request's unresolved review threads.
+    #[arg(long)]
     pub pr_threads: bool,
-    /// A note from the owner.
+    /// A note from you.
+    #[arg(long)]
     pub note: Option<String>,
-    /// Allow a round past [`MAX_ROUNDS`].
+    /// Allow a third round or more.
+    #[arg(long)]
     pub again: bool,
 }
 

@@ -31,10 +31,15 @@ local function run(argv, cwd)
   return r.stdout
 end
 
+-- The pane the palette was opened from: notifications are posted from it.
+local here = nil
+
+-- One notification, through Rex (kitchn notify writes it to the pane's
+-- terminal, so it carries Rex's icon and a click opens the pane).
 local function notify(title, body)
-  rex.exec({ "osascript", "-e", "on run argv", "-e",
-    "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
-    title, body or "" }, { timeout = 5 })
+  local argv = { KITCHN, "notify", "--title=" .. title, "--body=" .. (body or "") }
+  if here then argv[#argv + 1] = "--block=" .. here end
+  rex.exec(argv, { env = env(), timeout = 10 })
 end
 
 -- The watcher (rex/watch.lua) notifies the owner and runs kitchn's timers. Any
@@ -53,6 +58,7 @@ end
 local function kitchn_action(spec)
   local run_fn = spec.run
   spec.run = function(ctx)
+    here = ctx.block_id
     pcall(ensure_watch, ctx)
     return run_fn(ctx)
   end
@@ -76,13 +82,13 @@ local function kitchn_background(title, args, cwd, session, starting)
       [ -n "$msg" ] || msg=$(printf '%s\n' "$out" | tail -n 1)
     fi
     rm -f "$KR_SAY"
-    osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$t" "$msg"
+    "$1" notify --title="$t" --body="$msg" ${KR_BLOCK:+--block="$KR_BLOCK"}
   ]]
   local argv = { "/bin/bash", "-c", script, "kitchn", KITCHN }
   for _, a in ipairs(args) do argv[#argv + 1] = a end
   local h, err = rex.exec.start(argv, {
     cwd = cwd, detach = true, stdout = false, stderr = false,
-    env = env({ KR_SESSION = session, KR_LOG = LOG, KR_TITLE = title }),
+    env = env({ KR_SESSION = session, KR_LOG = LOG, KR_TITLE = title, KR_BLOCK = here or false }),
   })
   if not h then notify(title .. " failed", err) end
 end

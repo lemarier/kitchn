@@ -338,17 +338,8 @@ impl Outside for Live {
 
     fn notify(&self, title: &str, body: &str) {
         // Best effort: the sous-chefs and the System view are told anyway.
-        let _ = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-            ])
-            .args([title, body])
-            .status();
+        let notice = crate::notify::Notice::new(title, body);
+        let _posted = crate::notify::post(&kitchn_core::RexCli::from_env(), None, &notice);
     }
 }
 

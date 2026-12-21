@@ -51,6 +51,7 @@ mod model_picker;
 mod models;
 mod new;
 mod next;
+mod notify;
 mod ops;
 mod outbox;
 mod palette;
@@ -642,6 +643,26 @@ enum Command {
     /// (the Rex palette's palette.log).
     #[command(hide = true)]
     Redact,
+    /// Tells the owner, through Rex, what happened to a task or what a
+    /// palette action did. Run by kitchn's Rex scripts.
+    #[command(hide = true)]
+    Notify {
+        /// The task that reached --state.
+        #[arg(long, conflicts_with_all = ["title", "body"])]
+        task: Option<String>,
+        /// What the task reached, as `kitchn status` says it.
+        #[arg(long, requires = "task")]
+        state: Option<String>,
+        /// The title, without a task.
+        #[arg(long, requires = "body")]
+        title: Option<String>,
+        /// The line under it.
+        #[arg(long, requires = "title")]
+        body: Option<String>,
+        /// The pane to post it from; by default the task's.
+        #[arg(long)]
+        block: Option<String>,
+    },
     /// What an agent's tab runs: puts `KR_PATH` first in `PATH`, reports how Rex
     /// can resume the agent, and becomes it. Run by Rex, not by hand.
     #[command(hide = true)]
@@ -1192,11 +1213,35 @@ struct WatchArgs {
     relay: bool,
 }
 
-/// kitchn's launcher in an agent's tab (`tab-exec`), and the resume
-/// reporter it starts (`resume-report`).
+/// `kitchn notify`.
+fn run_notify(cmd: Command) -> Result<()> {
+    let Command::Notify {
+        task,
+        state,
+        title,
+        body,
+        block,
+    } = cmd
+    else {
+        anyhow::bail!("not a notify command");
+    };
+    notify::run_notify(
+        task.as_deref(),
+        state.as_deref(),
+        title.as_deref().zip(body.as_deref()),
+        block.as_deref(),
+    )
+}
+
+/// What kitchn runs of itself: its launcher in an agent's tab
+/// (`tab-exec`), the resume reporter it starts (`resume-report`), and the
+/// notifications its Rex scripts post (`notify`).
 fn run_launcher(cmd: Command) -> Result<()> {
     if let Command::TabExec { resume, argv } = cmd {
         return resume::tab_exec(resume.as_deref(), &argv);
+    }
+    if matches!(cmd, Command::Notify { .. }) {
+        return run_notify(cmd);
     }
     let Command::ResumeReport {
         pid,
@@ -1225,7 +1270,9 @@ fn run(cli: Cli) -> Result<()> {
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
         Command::Redact => util::run_redact(),
-        cmd @ (Command::TabExec { .. } | Command::ResumeReport { .. }) => run_launcher(cmd),
+        cmd @ (Command::TabExec { .. } | Command::ResumeReport { .. } | Command::Notify { .. }) => {
+            run_launcher(cmd)
+        }
         cmd @ (Command::Usage { .. } | Command::Stats { .. }) => run_numbers(&cmd),
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),

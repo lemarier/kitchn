@@ -1,7 +1,7 @@
 -- kitchn watcher. Start it with `kitchn watch` (it runs `rex do watch.lua --all`).
 -- It reacts to Rex's program-status events instead of polling, with a slow
 -- sweep as a backstop, and tells the owner when a worker finishes, fails or
--- is blocked: a macOS notification, and the worker's tab marked unread.
+-- is blocked: a notification through Rex, and the worker's tab marked unread.
 -- kitchn status decides what a state is. It also runs kitchn's timers: hand
 -- inspections back to cooks, send each repository's events to its sous-chef
 -- (kitchn souschef tell), refresh kitchn next, watch the disk.
@@ -95,10 +95,12 @@ end
 local unread_ok = true
 local function tell(t)
   local title = "kitchn: " .. what(t) .. " " .. t.state
-  local body = t.repo .. (t.branch and (" · " .. t.branch) or "")
-  rex.exec({ "osascript", "-e", "on run argv", "-e",
-    "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
-    title, body }, { timeout = 5 })
+  -- Through Rex, from the task's pane: the task's title, what happened and
+  -- its project; a click opens the pane.
+  if installed(KITCHN) then
+    rex.exec({ KITCHN, "notify", "--task=" .. t.id, "--state=" .. t.state, "--block=" .. t.block },
+      { env = ENV, timeout = 10 })
+  end
   -- kitchn marks the tab in each Rex app connected (a Mac and a phone
   -- both), naming each; it fails, in one line, only when none could. A
   -- client action needs Remote Control on in Rex.app (Settings > General):

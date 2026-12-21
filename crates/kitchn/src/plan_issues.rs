@@ -782,20 +782,11 @@ fn write_plan_file(pdir: &Path, name: &str, text: &str) -> Result<()> {
     crate::plan::write_own(&pdir.join(name), text)
 }
 
-/// A macOS notification; best effort (the pane says the same).
+/// A notification, through Rex from this pane; best effort (the pane says
+/// the same).
 fn notify(title: &str, body: &str) {
-    let _ = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 2 of argv) with title (item 1 of argv)",
-            "-e",
-            "end run",
-            title,
-            body,
-        ])
-        .output();
+    let notice = crate::notify::Notice::new(title, body);
+    let _posted = crate::notify::post(&kitchn_core::RexCli::from_env(), None, &notice);
 }
 
 /// Claims the plan's creation run: the record is made only if it is not

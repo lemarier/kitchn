@@ -80,6 +80,13 @@ inspected by the other agent, read only, before anything is pushed. The
 watcher keeps the board current, delivers inspections, and closes tabs that
 are done.
 
+Worktrees start warm on macOS (a cook's, new, adopted or reopened, a restored
+one, an expediter's): `target/` is a copy-on-write clone of the nearest warm
+build output (the project's `warmTarget`, a settled task's, or the one kept
+with `kitchn warm keep`), and unchanged files take the mtimes that build saw,
+so Cargo compiles only what differs. A target being built is passed over;
+where the disk cannot clone, it builds cold rather than copy.
+
 A folder of several checkouts (a client with many repositories, say) starts as
 one **workspace**: one sous-chef and board, cooks in whichever repository a
 task names.
@@ -173,6 +180,7 @@ default.
 | `trimIdleHours` | `2` | Build output in a worktree no agent or process works in, unchanged this long, is trimmed; 0: only when space is low. |
 | `releaseAfterDays` | `3` | A finished, protected cook whose branch is pushed and this old is offered for release; 0: only merged or closed ones. |
 | `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. `KR_LEAN_DEBUG` overrides. |
+| `warmDir` | `~/.kitchn-rex/warm` | Where `kitchn warm keep` keeps each repository's seed build output, as `<project>/<repo>/`. |
 | `boardShare` | `80` | The board's share of a sous-chef tab, in percent. |
 | `buildJobs` | `0` | Parallel compile jobs per agent tab; 0: half the cores. |
 | `testThreads` | `0` | Parallel tests per test binary; 0: a quarter of the cores. |

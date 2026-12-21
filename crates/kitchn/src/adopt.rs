@@ -900,6 +900,7 @@ fn launch(
         .worktree
         .clone()
         .context("an adopted task's record has its worktree")?;
+    crate::warm::start(id, &wt);
     let opened = (|| {
         let brief = fs::read_to_string(home.task_dir(id).join("brief.md"))
             .context("reading the adopted task's brief")?;

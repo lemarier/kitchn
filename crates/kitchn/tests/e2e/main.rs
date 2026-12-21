@@ -28,4 +28,5 @@ mod safety;
 mod secrets;
 mod ssh_alias;
 mod sync;
+mod warm;
 mod whats_new;

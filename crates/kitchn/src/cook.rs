@@ -564,6 +564,7 @@ fn start(
         (plan.stack.as_ref(), None),
     )?;
     kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
+    crate::warm::start(&meta.id, wt);
     Interactive {
         title: plan.order.tab(),
         cwd: wt,

@@ -683,6 +683,9 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         .clone()
         .filter(|w| w.is_dir())
         .with_context(|| format!("{id} has no worktree"))?;
+    // Its agent is not running: a target cleaned since is seeded before
+    // it starts again.
+    crate::warm::start(&meta.id, &wt);
     let mut resume: Vec<String> = match meta.agent {
         Agent::Claude => cook_session(&wt)
             .map_or_else(|| vec!["--continue".into()], |s| vec!["--resume".into(), s]),

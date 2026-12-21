@@ -40,6 +40,11 @@ pub struct Config {
     /// Line tables instead of full debug info in cooks' Rust builds.
     /// `KR_LEAN_DEBUG` overrides.
     pub lean_debug: bool,
+    /// Where each repository's kept warm build output lives, the seed a new
+    /// worktree's `target/` is cloned from: `<dir>/<project>/<repo>/`. None:
+    /// `<home>/warm` ([`Config::warm_dir`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warm_dir: Option<PathBuf>,
     /// The board's share of a sous-chef tab, in percent (the agent gets the
     /// rest, below it).
     pub board_share: u8,
@@ -563,6 +568,7 @@ impl Default for Config {
             trim_idle_hours: 2,
             release_after_days: 3,
             lean_debug: false,
+            warm_dir: None,
             board_share: 80,
             build_jobs: 0,
             test_threads: 0,
@@ -744,6 +750,12 @@ impl Config {
                 "landMinutes (default 120) and landBatch (default 8) must be at least 1".into(),
             ));
         }
+        if let Some(dir) = self.warm_dir.as_deref().filter(|d| !d.is_absolute()) {
+            return Err(Error::Invalid(format!(
+                "warmDir {} is not an absolute path",
+                dir.display()
+            )));
+        }
         let users = self
             .gh_user
             .iter()
@@ -754,6 +766,14 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Where kept warm build output lives: `warmDir`, else `<home>/warm`.
+    #[must_use]
+    pub fn warm_dir(&self, home: &Home) -> PathBuf {
+        self.warm_dir
+            .clone()
+            .unwrap_or_else(|| home.root().join("warm"))
     }
 
     /// The settings file.
@@ -950,6 +970,30 @@ mod tests {
                     Err(Error::Record { .. })
                 ),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_warm_dir_is_the_setting_else_under_the_home() {
+        let (_t, home) = house(Some("{}"));
+        let c = Config::read_with(&home, || "Dana".into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.warm_dir(&home), home.root().join("warm"));
+        let (_u, home) = house(Some(r#"{"warmDir":"/seeds"}"#));
+        let c = Config::read_with(&home, || "Dana".into()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.warm_dir(&home), Path::new("/seeds"));
+    }
+
+    #[test]
+    fn a_relative_warm_dir_is_refused() {
+        for dir in ["seeds", "./seeds", ""] {
+            let (_t, home) = house(Some(&format!(r#"{{"warmDir":"{dir}"}}"#)));
+            assert!(
+                matches!(
+                    Config::read_with(&home, || "Dana".into()),
+                    Err(Error::Invalid(m)) if m.contains("warmDir")
+                ),
+                "{dir:?}"
             );
         }
     }

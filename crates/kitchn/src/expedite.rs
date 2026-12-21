@@ -343,6 +343,19 @@ fn check_checkout(wt: &Path, head: &CommitSha) -> Result<()> {
     Ok(())
 }
 
+/// The review's worktree: a detached checkout at the head, its build
+/// output seeded warm.
+fn review_worktree(home: &Home, repo: &Repo, change: &ChangeHead, id: &TaskId) -> Result<PathBuf> {
+    let wt = home.root().join("worktrees").join(&repo.name).join(format!(
+        "pr{}-{}",
+        change.number,
+        change.head.short()
+    ));
+    detached_worktree(repo, &wt, &change.head)?;
+    crate::warm::start(id, &wt);
+    Ok(wt)
+}
+
 /// A detached checkout at the head; a kept one must still be exactly that.
 fn detached_worktree(repo: &Repo, wt: &Path, head: &CommitSha) -> Result<()> {
     if wt.exists() {
@@ -691,12 +704,7 @@ pub fn start(
         return Ok(id);
     }
     let previous = desk::previous_review(home, rex, &repo.slug, number, &change.head)?;
-    let wt = home.root().join("worktrees").join(&repo.name).join(format!(
-        "pr{}-{}",
-        change.number,
-        change.head.short()
-    ));
-    detached_worktree(repo, &wt, &change.head)?;
+    let wt = review_worktree(home, repo, &change, &id)?;
     let extras = Extras {
         parent: match &prepared.lineage {
             Lineage::Stacked(p) => Some(p.number),

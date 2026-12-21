@@ -86,6 +86,7 @@ mod usage;
 mod util;
 mod verdict;
 mod wait_proc;
+mod warm;
 mod watch;
 mod workspace;
 
@@ -765,6 +766,37 @@ enum Command {
         #[command(subcommand)]
         action: JobAction,
     },
+    /// Warm builds: new worktrees start from a clone of the nearest warm
+    /// build output (target/) instead of building from cold.
+    Warm {
+        #[command(subcommand)]
+        action: WarmAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WarmAction {
+    /// Keep a clone of this worktree's build output as its repository's
+    /// seed (under the warmDir setting), replacing the one kept before.
+    Keep {
+        /// A folder inside the worktree.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// Seed a new worktree's build output. Run by kitchn when it creates a
+    /// worktree, not by hand.
+    #[command(hide = true)]
+    Seed {
+        /// The task whose feed records what it did.
+        #[arg(long)]
+        task: Option<String>,
+        /// No file's mtime is set after this time (milliseconds since the
+        /// epoch).
+        #[arg(long)]
+        until_ms: Option<u64>,
+        /// The worktree.
+        worktree: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -831,6 +863,17 @@ enum JobAction {
         #[arg(long)]
         confirm: bool,
     },
+}
+
+fn run_warm(action: WarmAction) -> Result<()> {
+    match action {
+        WarmAction::Keep { dir } => warm::run_keep(&dir),
+        WarmAction::Seed {
+            task,
+            until_ms,
+            worktree,
+        } => warm::run_seed(&worktree, task.as_deref(), until_ms),
+    }
 }
 
 fn run_job(action: JobAction) -> Result<()> {
@@ -1180,6 +1223,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Ready { task } => ready::run(&task),
         Command::Clean { confirm } => ops::clean(confirm),
         Command::Job { action } => run_job(action),
+        Command::Warm { action } => run_warm(action),
         cmd @ Command::Dishwash { .. } => run_dishwash(cmd),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }

@@ -1882,7 +1882,9 @@ fn used(home: &Home, path: &Path) -> Option<Keep> {
 /// to another task.
 pub fn restore(task: &str) -> Result<()> {
     let home = Home::from_env()?;
-    let (to, opened) = restore_in(&home, &TaskId::new(task)?)?;
+    let id = TaskId::new(task)?;
+    let (to, opened) = restore_in(&home, &id)?;
+    crate::warm::start(&id, &to);
     let opened: Vec<String> = opened.iter().map(ToString::to_string).collect();
     say(&format!(
         "Restored {} to {} ({})",

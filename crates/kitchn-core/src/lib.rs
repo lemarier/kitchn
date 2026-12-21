@@ -41,7 +41,7 @@ pub use memory::{
 pub use question::{
     AskAction, Asking, Pick, Question, answer, answer_open as answer_open_questions, ask, ask_held,
     claim as claim_answer, delivered as answer_delivered, not_answered, open_questions, questions,
-    record as record_question,
+    questions_checked, record as record_question,
 };
 pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
 pub use state::{

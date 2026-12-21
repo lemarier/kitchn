@@ -164,10 +164,14 @@ fn save(home: &Home, task: &TaskId, request: &Request) -> Result<()> {
 }
 
 /// Question `n` of `task`.
-fn question(home: &Home, task: &TaskId, n: u32) -> Option<Question> {
-    kitchn_core::questions(home, task)
+///
+/// # Errors
+/// When the questions file cannot be read whole: never read as "no Q`n`".
+fn question(home: &Home, task: &TaskId, n: u32) -> Result<Option<Question>> {
+    Ok(kitchn_core::questions_checked(home, task)
+        .with_context(|| format!("{task}'s questions cannot be read; nothing done"))?
         .into_iter()
-        .find(|q| q.n == n)
+        .find(|q| q.n == n))
 }
 
 /// The number of `task`'s approval question while it waits for its answer
@@ -180,7 +184,7 @@ pub fn open_question(home: &Home, task: &TaskId) -> Result<Option<u32>> {
     let Some(request) = load(home, task)? else {
         return Ok(None);
     };
-    Ok(question(home, task, request.question)
+    Ok(question(home, task, request.question)?
         .filter(Question::is_open)
         .map(|q| q.n))
 }
@@ -245,20 +249,33 @@ pub fn request(
 /// When the request or the questions cannot be read or written.
 pub fn withdraw(home: &Home, task: &TaskId, why: &str) -> Result<Option<u32>> {
     let held = home.lock()?;
+    withdraw_held(home, &held, task, why)
+}
+
+/// [`withdraw`] while the caller holds the house lock (`held`).
+///
+/// # Errors
+/// When the request or the questions cannot be read or written.
+pub fn withdraw_held(
+    home: &Home,
+    held: &kitchn_core::HouseLock,
+    task: &TaskId,
+    why: &str,
+) -> Result<Option<u32>> {
     let Some(n) = open_question(home, task)? else {
         return Ok(None);
     };
     let note = format!("withdrawn: {why}");
     let ns = kitchn_core::claim_answer(
         home,
-        &held,
+        held,
         task,
         kitchn_core::Pick::One(n),
         &note,
         WITHDRAWN_BY,
         &now_utc(),
     )?;
-    kitchn_core::answer_delivered(home, &held, task, &ns)?;
+    kitchn_core::answer_delivered(home, held, task, &ns)?;
     Ok(Some(n))
 }
 
@@ -296,7 +313,7 @@ fn register(
             crate::ask::owner(home)
         );
     }
-    let next = kitchn_core::questions(home, &id)
+    let next = kitchn_core::questions_checked(home, &id)?
         .iter()
         .map(|q| q.n)
         .max()
@@ -339,6 +356,20 @@ pub fn consume(
     payload: &Value,
 ) -> Result<u32> {
     let task = &meta.id;
+    // Decided under the house lock, against the task as it is now: a task
+    // released or marked done since its caller loaded it approves nothing.
+    let _held = home.lock()?;
+    let current = home.load(task)?;
+    if !current.is_open() {
+        bail!("{task} was released: its approval is void; nothing was done");
+    }
+    if let Some(done) = &current.done {
+        bail!(
+            "{task} was marked done ({}): its approval is void; nothing was done",
+            done.why
+        );
+    }
+    let meta = &current;
     let request = load(home, task)?.with_context(|| {
         format!(
             "nothing was asked for {task}: ask for the owner's approval first; nothing was done"
@@ -366,7 +397,7 @@ pub fn consume(
             "these changes differ from those Q{n} asked about: ask again with the list as it is now; nothing was done"
         );
     }
-    let q = question(home, task, n)
+    let q = question(home, task, n)?
         .with_context(|| format!("{task} has no Q{n}: ask again; nothing was done"))?;
     if q.text != request.text {
         bail!("Q{n} is not the question asked for this approval: ask again; nothing was done");
@@ -507,12 +538,67 @@ mod tests {
     }
 
     #[test]
+    fn a_task_released_or_done_after_the_answer_approves_nothing() {
+        for settle in ["released", "done"] {
+            let (_tmp, home, mut meta) = house();
+            let (changes, payload) = list();
+            let n = asked(&home, &mut meta, &changes, payload.clone());
+            answer(&home, &mut meta, n, "do all of it", "owner");
+            // The caller still holds the record it loaded before.
+            let stale = meta.clone();
+            home.update(&meta.id, |m| match settle {
+                "released" => m.released_at = Some("2026-12-21T10:06:00Z".into()),
+                _ => {
+                    m.done = Some(kitchn_core::MarkedDone {
+                        at: "2026-12-21T10:06:00Z".into(),
+                        why: "settled".into(),
+                    });
+                }
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            let e = err(consume(&home, &stale, &dest(), &payload));
+            assert!(e.contains("approval is void"), "{settle}: {e}");
+            assert!(!used_path(&home, &meta.id, n).exists(), "not used up");
+        }
+    }
+
+    #[test]
+    fn a_damaged_question_history_refuses_and_stays_as_it_was() {
+        for damage in [&b"not json\n"[..], &b"\xff\n"[..]] {
+            let (_tmp, home, mut meta) = house();
+            let (changes, payload) = list();
+            let n = asked(&home, &mut meta, &changes, payload.clone());
+            answer(&home, &mut meta, n, "do all of it", "owner");
+            let qpath = home.task_dir(&meta.id).join("questions.jsonl");
+            let mut bytes = std::fs::read(&qpath).unwrap_or_default();
+            bytes.extend_from_slice(damage);
+            std::fs::write(&qpath, &bytes).unwrap_or_else(|e| unreachable!("{e}"));
+            let request = std::fs::read(request_path(&home, &meta.id)).unwrap_or_default();
+            // Nothing decided, asked again, withdrawn or approved from it.
+            assert!(open_question(&home, &meta.id).is_err());
+            let text = question_text("again", None, &changes);
+            assert!(register(&home, &mut meta, &text, &dest(), payload.clone()).is_err());
+            assert!(withdraw(&home, &meta.id, "x").is_err());
+            assert!(consume(&home, &meta, &dest(), &payload).is_err());
+            assert_eq!(std::fs::read(&qpath).unwrap_or_default(), bytes);
+            assert_eq!(
+                std::fs::read(request_path(&home, &meta.id)).unwrap_or_default(),
+                request
+            );
+            assert!(!used_path(&home, &meta.id, n).exists());
+        }
+    }
+
+    #[test]
     fn a_relaunch_withdraws_the_waiting_approval() {
         let (_tmp, home, mut meta) = house();
         let (changes, payload) = list();
         let n = asked(&home, &mut meta, &changes, payload.clone());
         assert_eq!(withdraw(&home, &meta.id, "relaunched").ok(), Some(Some(n)));
-        let q = question(&home, &meta.id, n).unwrap_or_else(|| unreachable!("asked"));
+        let q = question(&home, &meta.id, n)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!("asked"));
         assert!(!q.is_open(), "closed, so no answer reaches the new run");
         assert_eq!(q.answer.as_deref(), Some("withdrawn: relaunched"));
         assert_eq!(q.answered_by.as_deref(), Some(WITHDRAWN_BY));

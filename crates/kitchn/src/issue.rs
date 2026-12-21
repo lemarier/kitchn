@@ -97,7 +97,12 @@ fn check_title(title: &str) -> Result<&str> {
 
 /// Refuses a label that is empty or holds a separator: `gh` and GitLab split
 /// labels on commas, Azure DevOps tags on semicolons.
-fn check_labels(labels: &[String]) -> Result<()> {
+/// Refuses an empty label, or one holding a separator a code host's CLI
+/// would split into several labels.
+///
+/// # Errors
+/// When a label is empty or holds a comma or semicolon.
+pub fn check_labels(labels: &[String]) -> Result<()> {
     for label in labels {
         if label.trim().is_empty() {
             bail!("a label cannot be empty");
@@ -268,6 +273,7 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
         (Gate::Open, false) => None,
         (Gate::Drafter(mut meta), true) => {
             own_destination(&home, &meta, &here)?;
+            refuse_pending(&home, &meta.id)?;
             let (lines, payload) = changes(&repo, title, &body, args.labels);
             let what = format!("issue \"{title}\"");
             let q =
@@ -285,12 +291,26 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
         (Gate::Drafter(meta), false) => {
             let (_, payload) = changes(&repo, title, &body, args.labels);
             own_destination(&home, &meta, &here)?;
+            refuse_pending(&home, &meta.id)?;
             // Read once, before anything outward: no write without it.
-            crate::approval::consume(&home, &meta, &here, &payload)?;
+            let n = crate::approval::consume(&home, &meta, &here, &payload)?;
+            // Kept before the host is called: if its answer is lost, the
+            // issue may exist, and nothing is asked or created again.
+            begin_creation(&home, &meta.id, n, &here.repo, title)?;
             Some(meta)
         }
     };
-    let (number, url) = post(&repo.host, args.repo, title, &body, args.labels)?;
+    let posted = post(&repo.host, args.repo, title, &body, args.labels);
+    let (number, url) = match (posted, drafter.as_deref()) {
+        (Ok(created), _) => created,
+        (Err(e), None) => return Err(e),
+        (Err(e), Some(meta)) => {
+            return Err(e.context(format!(
+                "\"{title}\" may have been created in {}: check it there; {} asks and creates nothing more until the owner marks it done (kitchn done {} \"<why>\")",
+                here.repo, meta.id, meta.id
+            )));
+        }
+    };
     println!("{number}\t{url}");
     say(&format!("Created #{number} in {}: {title}", repo.name));
     if let Some(meta) = drafter.as_deref_mut() {
@@ -300,8 +320,57 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
             format!("Outcome: created #{number}\nIssue: {url}\nTitle: {title}\n"),
         )
         .with_context(|| format!("writing {}", outcome.display()))?;
+        end_creation(&home, &meta.id)?;
     }
     Ok(())
+}
+
+/// A drafter's creation in flight, in its task folder: written before the
+/// code host is called, removed once the issue's number is known.
+const CREATING: &str = "creating.json";
+
+/// Records that `task` is about to create `title` in `repo` under the
+/// approval in Q`n`: until removed, the result is unknown.
+fn begin_creation(home: &Home, task: &TaskId, n: u32, repo: &str, title: &str) -> Result<()> {
+    let path = home.task_dir(task).join(CREATING);
+    let record = serde_json::json!({
+        "question": n,
+        "repo": repo,
+        "title": title,
+        "state": format!("unknown: check {repo} for \"{title}\""),
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("{task} has a creation in flight: {}", path.display()))?;
+    std::io::Write::write_all(&mut file, serde_json::to_string_pretty(&record)?.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// The issue was created and recorded: nothing is in flight.
+fn end_creation(home: &Home, task: &TaskId) -> Result<()> {
+    let path = home.task_dir(task).join(CREATING);
+    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// Refuses while a creation of `task`'s may have posted without a known
+/// result: only the owner settles it, by marking the drafter done.
+fn refuse_pending(home: &Home, task: &TaskId) -> Result<()> {
+    let path = home.task_dir(task).join(CREATING);
+    match fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("reading {}; nothing done", path.display())),
+        Ok(text) => {
+            let state = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned());
+            bail!(
+                "an earlier creation's result is {state}; nothing is asked or created until the owner marks {task} done (kitchn done {task} \"<why>\")"
+            )
+        }
+    }
 }
 
 /// `arg` as one word for a POSIX shell: as it is when it is plain, else in
@@ -377,25 +446,58 @@ fn draft_task_id(checkout: &str, title: &str, now: &str) -> Result<TaskId> {
 /// # Errors
 /// When the id is held, or a record cannot be read or written.
 fn claim_draft(home: &Home, meta: &mut TaskMeta, now: &str) -> Result<()> {
-    let _lock = home.lock()?;
+    let lock = home.lock()?;
     let id = meta.id.clone();
     match home.load(&id) {
         Ok(stored) if stored.is_open() => {
             if let Some(block) = &stored.block {
                 bail!("{id} is already open in pane {block}: finish or dishwash it first");
             }
-            let at = stored.created_at.unwrap_or_default();
-            bail!(
-                "{id} is still starting (claimed at {at}): look for its pane; if none opened, release it with kitchn done {id}, then draft again"
-            );
+            if stored.done.is_none() {
+                let at = stored.created_at.unwrap_or_default();
+                bail!(
+                    "{id} is still starting (claimed at {at}): look for its pane; if none opened, mark it done with kitchn done {id} \"no pane opened\", then draft again"
+                );
+            }
+            // Marked done by the owner with no pane: this launch takes over.
         }
         Ok(_) | Err(kitchn_core::Error::NoTask(_)) => {}
         Err(e) => return Err(e.into()),
     }
-    meta.created_at = Some(now.to_owned());
     let tdir = home.task_dir(&id);
     fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    // The previous draft's waiting question is withdrawn and its files
+    // retired before this claim is saved: a failure leaves them as they were.
+    crate::approval::withdraw_held(home, &lock, &id, &format!("{id} was drafted again"))?;
+    retire_previous(&tdir, now)?;
+    meta.created_at = Some(now.to_owned());
     home.save(meta)?;
+    Ok(())
+}
+
+/// Retires what a previous draft under this id left: its approval, outcome
+/// and body go; a creation whose result was unknown, which the owner settled
+/// by marking that draft done, is kept beside as `creating-settled-<now>.json`.
+fn retire_previous(tdir: &Path, now: &str) -> Result<()> {
+    let creating = tdir.join(CREATING);
+    if creating.exists() {
+        let kept = tdir.join(format!("creating-settled-{}.json", now.replace(':', "-")));
+        fs::rename(&creating, &kept)
+            .with_context(|| format!("moving {} to {}", creating.display(), kept.display()))?;
+    }
+    for old in [
+        crate::approval::REQUEST,
+        Role::Drafter.output_file(),
+        DRAFT_BODY,
+    ] {
+        match fs::remove_file(tdir.join(old)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("removing {old} in {}", tdir.display()));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -445,17 +547,6 @@ pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
     // The claim: from here the id is this launch's, starting until its pane
     // is recorded; a second launch is refused, never given a second pane.
     claim_draft(&home, &mut meta, &now)?;
-    let tdir = home.task_dir(&id);
-    // A previous draft under this id: its approval and outcome are not this
-    // one's, and its waiting question is withdrawn.
-    crate::approval::withdraw(&home, &id, &format!("{id} was drafted again"))?;
-    for old in ["approval.json", Role::Drafter.output_file(), DRAFT_BODY] {
-        match fs::remove_file(tdir.join(old)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("removing {old} of {id}")),
-        }
-    }
     let opened = Interactive {
         title: tab.clone(),
         cwd: &repo.root,
@@ -744,30 +835,86 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_draft_keeps_its_claim_until_released() {
+    fn an_unconfirmed_draft_keeps_its_claim_until_the_owner_marks_it_done() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let mut first = a_draft(&home);
         assert!(claim_draft(&home, &mut first, "2026-12-21T10:00:00Z").is_ok());
-        assert_eq!(
-            home.load(&first.id).ok().and_then(|m| m.created_at),
-            Some("2026-12-21T10:00:00Z".to_owned())
-        );
-        // Soon after, and a day later: refused, the claim kept.
+        // Soon after, and a day later: refused, the claim kept, and the
+        // message names the command that releases it.
         for now in ["2026-12-21T10:09:00Z", "2026-12-22T10:00:00Z"] {
             let e = refused(claim_draft(&home, &mut a_draft(&home), now));
+            assert!(e.contains("still starting"), "{e}");
             assert!(
-                e.contains("still starting") && e.contains("kitchn done"),
+                e.contains("kitchn done shop-issue-export \"no pane opened\""),
                 "{e}"
             );
-            assert!(home.load(&first.id).is_ok_and(|m| m.is_open()));
         }
-        // Once the owner released it, the next launch claims it.
-        home.update(&first.id, |m| {
-            m.released_at = Some("2026-12-22T11:00:00Z".into());
-        })
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(claim_draft(&home, &mut a_draft(&home), "2026-12-22T11:01:00Z").is_ok());
+        // What `kitchn done` does: then the next launch takes over.
+        crate::done::mark(&home, &first.id, "no pane opened")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut next = a_draft(&home);
+        assert!(claim_draft(&home, &mut next, "2026-12-22T11:01:00Z").is_ok());
+        let stored = home.load(&next.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(stored.done.is_none() && stored.is_open(), "a fresh claim");
+        assert_eq!(
+            stored.extra_str(crate::approval::RUN),
+            next.extra_str(crate::approval::RUN)
+        );
+    }
+
+    #[test]
+    fn a_creation_without_a_known_result_stops_every_ask_until_settled() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut meta = a_draft(&home);
+        assert!(claim_draft(&home, &mut meta, "2026-12-21T10:00:00Z").is_ok());
+        assert!(refuse_pending(&home, &meta.id).is_ok());
+        // The host was called; its answer never came back.
+        begin_creation(&home, &meta.id, 1, "acme/shop", "Export")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let e = refused(refuse_pending(&home, &meta.id));
+        assert!(e.contains("unknown: check acme/shop for \"Export\""), "{e}");
+        assert!(e.contains("kitchn done shop-issue-export"), "{e}");
+        // A second creation cannot start either.
+        assert!(begin_creation(&home, &meta.id, 2, "acme/shop", "Export").is_err());
+        // The owner settles it; a new draft keeps the record beside.
+        crate::done::mark(&home, &meta.id, "checked: not created")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut next = a_draft(&home);
+        assert!(claim_draft(&home, &mut next, "2026-12-21T11:00:00Z").is_ok());
+        assert!(refuse_pending(&home, &next.id).is_ok());
+        assert!(
+            home.task_dir(&next.id)
+                .join("creating-settled-2026-12-21T11-00-00Z.json")
+                .exists()
+        );
+        // A known result clears it.
+        begin_creation(&home, &next.id, 1, "acme/shop", "Export")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(end_creation(&home, &next.id).is_ok());
+        assert!(refuse_pending(&home, &next.id).is_ok());
+    }
+
+    #[test]
+    fn a_failed_withdrawal_leaves_the_previous_draft_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut first = a_draft(&home);
+        assert!(claim_draft(&home, &mut first, "2026-12-21T10:00:00Z").is_ok());
+        crate::done::mark(&home, &first.id, "no pane").unwrap_or_else(|e| unreachable!("{e}"));
+        let tdir = home.task_dir(&first.id);
+        fs::write(tdir.join(crate::approval::REQUEST), "{").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(tdir.join(DRAFT_BODY), "body").unwrap_or_else(|e| unreachable!("{e}"));
+        let before = home.load(&first.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(claim_draft(&home, &mut a_draft(&home), "2026-12-21T11:00:00Z").is_err());
+        let after = home.load(&first.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            after.extra_str(crate::approval::RUN),
+            before.extra_str(crate::approval::RUN)
+        );
+        assert!(after.done.is_some(), "the old record stays");
+        assert!(tdir.join(DRAFT_BODY).exists() && tdir.join(crate::approval::REQUEST).exists());
     }
 
     #[test]

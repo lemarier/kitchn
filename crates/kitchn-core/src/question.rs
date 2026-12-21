@@ -161,6 +161,30 @@ pub fn questions(home: &Home, id: &TaskId) -> Vec<Question> {
         .collect()
 }
 
+/// A task's questions, oldest first, refusing a file that cannot be read
+/// whole: unreadable bytes or a line that is not a question. What decides
+/// an approval, or is rewritten, uses this, so nothing is lost or misread.
+///
+/// # Errors
+/// When the file cannot be read, is not UTF-8, or has a malformed line.
+pub fn questions_checked(home: &Home, id: &TaskId) -> Result<Vec<Question>> {
+    let p = path(home, id);
+    let text = match fs::read_to_string(&p) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(Error::Read { path: p, source }),
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str(l).map_err(|source| Error::Record {
+                path: p.clone(),
+                source,
+            })
+        })
+        .collect()
+}
+
 fn write_all(home: &Home, id: &TaskId, all: &[Question]) -> Result<()> {
     let p = path(home, id);
     if let Some(dir) = p.parent() {
@@ -235,14 +259,16 @@ pub fn record(home: &Home, id: &TaskId, asking: Asking<'_>, now: &str) -> Result
 
 /// The one way the questions file changes: read, change and write it
 /// while the house lock is held, so no writer saves a copy it read before
-/// another writer's change. Nothing is written when `change` fails.
+/// another writer's change. Nothing is written when `change` fails, or when
+/// the file cannot be read whole ([`questions_checked`]).
 fn edit<T>(
     home: &Home,
     _held: &HouseLock,
     id: &TaskId,
     change: impl FnOnce(&mut Vec<Question>) -> Result<T>,
 ) -> Result<T> {
-    let mut all = questions(home, id);
+    // A file it cannot read whole is never rewritten from what it could.
+    let mut all = questions_checked(home, id)?;
     let out = change(&mut all)?;
     write_all(home, id, &all)?;
     Ok(out)
@@ -707,19 +733,30 @@ mod tests {
     }
 
     #[test]
-    fn questions_number_up_and_skip_bad_lines() {
+    fn a_damaged_questions_file_is_read_around_but_never_rewritten() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let mut m = task(&home);
         ask(&home, &mut m, Asking::text("one"), "t1").unwrap_or_else(|e| unreachable!("{e}"));
-        let p = path(&home, &m.id);
-        let mut text = fs::read_to_string(&p).unwrap_or_default();
-        text.push_str("not json\n");
-        fs::write(&p, text).unwrap_or_else(|e| unreachable!("{e}"));
         let q =
             ask(&home, &mut m, Asking::text("two"), "t2").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(q.n, 2);
-        assert_eq!(questions(&home, &m.id).len(), 2);
+        assert_eq!(q.n, 2, "numbers go up");
+        let p = path(&home, &m.id);
+        let good = fs::read(&p).unwrap_or_default();
+        for damage in [&b"not json\n"[..], &b"\xff\xfe\n"[..]] {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(damage);
+            fs::write(&p, &bytes).unwrap_or_else(|e| unreachable!("{e}"));
+            // The lenient reader still shows what it can.
+            assert!(questions(&home, &m.id).len() <= 2);
+            // The strict one, and every write, refuse; the file is untouched.
+            assert!(questions_checked(&home, &m.id).is_err());
+            assert!(ask(&home, &mut m, Asking::text("three"), "t3").is_err());
+            let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(claim(&home, &held, &m.id, Pick::One(1), "a", "owner", "t4").is_err());
+            drop(held);
+            assert_eq!(fs::read(&p).unwrap_or_default(), bytes, "byte for byte");
+        }
     }
 
     #[test]

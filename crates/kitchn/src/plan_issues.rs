@@ -109,6 +109,9 @@ pub fn parse_issues(text: &str) -> Result<Vec<Planned>> {
         if item.title.contains(['\t', '\n', '\r']) {
             bail!("the title of {} has a tab or a line break", item.key);
         }
+        // One label approved is one label applied: never split by the host.
+        crate::issue::check_labels(&item.labels)
+            .with_context(|| format!("the labels of issue {}", item.key))?;
         if let Some(d) = item.depends_on.iter().find(|d| !seen.contains(d.as_str())) {
             bail!(
                 "issue {} depends on {d}, which is not an earlier issue in the list",
@@ -332,6 +335,14 @@ impl Plan {
                 "the plan already has an outcome: {}",
                 path.display()
             ));
+        }
+        match CodeHost::from_repo(&self.meta.repo, crate::account::gh_program()) {
+            CodeHost::Local { .. } => {
+                return Some(format!(
+                    "{id} plans a repository with no code host: there are no issues to create"
+                ));
+            }
+            CodeHost::GitHub { .. } | CodeHost::GitLab { .. } | CodeHost::Azure(_) => {}
         }
         let created = self.tdir.join(CREATED);
         if created.exists() {
@@ -1076,6 +1087,13 @@ mod tests {
                 .is_some_and(|w| w.contains("creation was interrupted"))
         );
         fs::remove_file(plan.tdir.join(CREATED)).unwrap_or_else(|e| unreachable!("{e}"));
+        // Local only: nothing to create, so never offered.
+        let repo = std::mem::replace(&mut plan.meta.repo, "local/app".into());
+        assert!(
+            plan.not_askable(true)
+                .is_some_and(|w| w.contains("no code host"))
+        );
+        plan.meta.repo = repo;
         // Released.
         plan.meta.released_at = Some("2026-12-21T10:00:00Z".into());
         assert!(
@@ -1143,6 +1161,19 @@ mod tests {
         let (_, every) = changes(&a_plan_task(), &all, true);
         let (_, first) = changes(&a_plan_task(), &one, true);
         assert_ne!(every, first);
+    }
+
+    #[test]
+    fn a_label_a_host_would_split_is_refused_at_parse() {
+        let list = |labels: &str| format!(r#"[{{"key":"1","title":"Export","labels":{labels}}}]"#);
+        assert!(parse_issues(&list(r#"["bug","help wanted"]"#)).is_ok());
+        for bad in [r#"["bug,help wanted"]"#, r#"["a;b"]"#, r#"[" "]"#] {
+            let e = parse_issues(&list(bad))
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+            assert!(e.contains("the labels of issue 1"), "{bad}: {e}");
+        }
     }
 
     #[test]

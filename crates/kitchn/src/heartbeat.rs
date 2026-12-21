@@ -312,9 +312,41 @@ fn idle_message(
     )
 }
 
+/// What a cook that looks idle waits on: work its pane runs (`work`, as
+/// [`crate::procs::pane_work_of`] reads it), else its own inspection still
+/// running. An error when its processes cannot be read and no inspection
+/// runs: it may be busy, so it is not reported idle.
+fn waiting_on(
+    work: Result<Vec<crate::procs::Proc>>,
+    inspection: Option<&TaskMeta>,
+) -> Result<Option<String>> {
+    let from_work = work.map(|w| crate::procs::waiting_on(&w));
+    match (from_work, inspection) {
+        (Ok(Some(what)), _) => Ok(Some(what)),
+        (Ok(None) | Err(_), Some(insp)) => Ok(Some(format!("its inspection {}", insp.id))),
+        (Ok(None), None) => Ok(None),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// The cook's own inspection that has not finished, if any.
+fn running_inspection(home: &Home, rex: &impl Rex, cook: &TaskMeta) -> Option<TaskMeta> {
+    crate::tidy::inspections_of(home, &cook.id)
+        .ok()?
+        .into_iter()
+        .filter(|i| i.is_open() && i.subject.as_ref() == Some(&cook.id))
+        .find(|i| match kitchn_core::observe(home, i, rex) {
+            Ok(TaskState::Starting | TaskState::Working | TaskState::Blocked(_)) => true,
+            Ok(TaskState::Done | TaskState::Failed) | Err(_) => false,
+        })
+}
+
 /// Cooks idle past [`IDLE_MINUTES`] since their last turn (from the stop
-/// hook), with no open question: their sous-chef is told once per turn.
-fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
+/// hook), with no open question: their sous-chef is told once per turn. A
+/// cook whose pane still runs something, or whose inspection still runs,
+/// is busy, not idle: its feed says what it waits on, once per turn, and
+/// the sous-chef is not told.
+fn check_idle(home: &Home, rex: &impl Rex, open: &[TaskMeta], confirm: bool) {
     let now = now_utc();
     for meta in open.iter().filter(|m| {
         m.role == Role::Cook
@@ -342,6 +374,21 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
         else {
             continue;
         };
+        let inspection = running_inspection(home, rex, meta);
+        match waiting_on(crate::procs::pane_work_of(rex, meta), inspection.as_ref()) {
+            Ok(None) => {}
+            Ok(Some(what)) => {
+                note_waiting(home, meta, &turn.at, &what, confirm);
+                continue;
+            }
+            Err(e) => {
+                eprintln!(
+                    "kitchn heartbeat: {}: what it runs is unknown: {e:#}",
+                    meta.id
+                );
+                continue;
+            }
+        }
         let unpushed =
             crate::push::preview(meta, String::new()).map(|p| (p.commits.len(), p.upstream));
         let no_remote = unpushed.is_none() && crate::push::remote_absent(meta);
@@ -372,6 +419,28 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
     }
 }
 
+/// Notes in a busy cook's feed what it waits on, once per turn.
+fn note_waiting(home: &Home, meta: &TaskMeta, turn_at: &str, what: &str, confirm: bool) {
+    let text = format!("waiting on {what}");
+    if !confirm {
+        println!("{}: {text}", meta.id);
+        return;
+    }
+    if meta.extra_str(WAITING_NOTED).as_deref() == Some(turn_at) {
+        return;
+    }
+    if let Err(e) = home.update(&meta.id, |m| {
+        m.extra.insert(WAITING_NOTED.into(), turn_at.into());
+    }) {
+        eprintln!("kitchn heartbeat: {}: {e}", meta.id);
+        return;
+    }
+    note(home, meta, ActivityKind::Event, &text);
+}
+
+/// The turn (its end time) whose wait the feed was told about.
+const WAITING_NOTED: &str = "waiting_noted";
+
 pub fn run_heartbeat(confirm: bool) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
@@ -386,7 +455,7 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
     let (open, _) = home.open_tasks()?;
     crate::ci::watch(&home, &open, confirm);
     let (open, _) = home.open_tasks()?;
-    check_idle(&home, &open, confirm);
+    check_idle(&home, &rex, &open, confirm);
     crate::desk::watch::heartbeat(&home, &rex, confirm);
     crate::desk::queue::pump(&home, &rex, confirm);
     crate::context::heartbeat(&home, &rex, confirm);
@@ -545,6 +614,71 @@ mod tests {
             ),
             Step::Request
         );
+    }
+
+    fn work(command: &str) -> Vec<crate::procs::Proc> {
+        vec![crate::procs::Proc {
+            pid: 211,
+            ppid: 210,
+            secs: 245,
+            cpu: 0.0,
+            mem_mib: 1,
+            command: command.into(),
+        }]
+    }
+
+    fn insp() -> TaskMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": "r-i1-inspect-1", "role": "inspector", "repo": "o/r", "root": "/r",
+            "agent": "codex", "subject": "r-i1",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn a_cook_running_a_command_waits_on_it_and_is_not_idle() {
+        assert_eq!(
+            waiting_on(Ok(work("just check")), None)
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("just check (4m)")
+        );
+        // Its command first, then its inspection.
+        let i = insp();
+        assert_eq!(
+            waiting_on(Ok(work("just check")), Some(&i))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("just check (4m)")
+        );
+    }
+
+    #[test]
+    fn a_cook_whose_inspection_runs_waits_on_it_and_is_not_idle() {
+        let i = insp();
+        assert_eq!(
+            waiting_on(Ok(Vec::new()), Some(&i))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("its inspection r-i1-inspect-1")
+        );
+        // An unreadable process list does not hide a running inspection.
+        assert_eq!(
+            waiting_on(Err(anyhow::anyhow!("ps failed")), Some(&i))
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("its inspection r-i1-inspect-1")
+        );
+    }
+
+    #[test]
+    fn only_a_cook_with_nothing_running_is_idle_and_unknown_is_not_idle() {
+        assert_eq!(waiting_on(Ok(Vec::new()), None).ok(), Some(None));
+        assert!(waiting_on(Err(anyhow::anyhow!("ps failed")), None).is_err());
     }
 
     #[test]

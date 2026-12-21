@@ -370,6 +370,23 @@ pub fn open_under(dir: &Path) -> Result<Option<(u32, PathBuf)>> {
     Ok(open_in(&String::from_utf8_lossy(&out.stdout), dir))
 }
 
+/// What a task waits on, from its work ([`pane_work_of`]): the longest
+/// running command that is not a shell (a shell only waits on what it
+/// runs), else the longest running process, as `just check (4m)`.
+#[must_use]
+pub fn waiting_on(work: &[Proc]) -> Option<String> {
+    let p = work
+        .iter()
+        .filter(|p| !is_shell(p))
+        .max_by_key(|p| p.secs)
+        .or_else(|| work.iter().max_by_key(|p| p.secs))?;
+    Some(format!(
+        "{} ({})",
+        one_line(&p.command, 60),
+        p.running_for()
+    ))
+}
+
 /// The tasks that own a worktree's processes: one per worktree, a cook ahead
 /// of the inspections that run in its worktree.
 fn owners(open: &[TaskMeta]) -> Vec<&TaskMeta> {
@@ -1063,6 +1080,22 @@ mod tests {
         assert!(task_work(&procs, &cwds, Some(500), None).is_empty());
         // A pid that no longer runs has no tree.
         assert!(task_work(&procs, &cwds, Some(999), None).is_empty());
+    }
+
+    #[test]
+    fn what_a_task_waits_on_is_its_oldest_command_past_the_shells() {
+        let work = [
+            proc(210, 200, 250, "/bin/zsh -c eval 'just check'"),
+            proc(211, 210, 245, "just check"),
+            proc(212, 211, 30, "cargo clippy --workspace"),
+        ];
+        assert_eq!(waiting_on(&work).as_deref(), Some("just check (4m)"));
+        let shell = [proc(300, 1, 40, "/bin/sh ./backfill.sh")];
+        assert_eq!(
+            waiting_on(&shell).as_deref(),
+            Some("/bin/sh ./backfill.sh (40s)")
+        );
+        assert_eq!(waiting_on(&[]), None);
     }
 
     #[test]

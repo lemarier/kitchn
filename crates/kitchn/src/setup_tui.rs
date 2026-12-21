@@ -82,7 +82,7 @@ impl Field {
             Self::Prefix => "Branch prefix",
             Self::GhUser => "GitHub account",
             Self::MinFree => "Warn below (GB free)",
-            Self::Palette => "kitchn palette in Rex",
+            Self::Palette => "Skill and palette",
             Self::Station(p) => p.label(),
         }
     }
@@ -93,7 +93,9 @@ impl Field {
             Self::Prefix => "New branches start with this, e.g. dana/fix-login.",
             Self::GhUser => "The gh login kitchn and its agents use (gh auth login adds one).",
             Self::MinFree => "Below this, kitchn warns you and cleans idle worktrees.",
-            Self::Palette => "Adds a marked block to ~/.config/rex/init.lua (backed up).",
+            Self::Palette => {
+                "Links kitchn's skill for Claude and Codex, and loads its palette from ~/.config/rex/init.lua (backed up; an older kitchn line is commented out)."
+            }
             Self::Station(p) => p.what(),
         }
     }
@@ -197,6 +199,9 @@ pub struct Form {
     base: Stations,
     min_free: String,
     palette: Palette,
+    /// What loading the palette changes in init.lua (`-`/`+` lines), shown
+    /// under its row while it is set to load.
+    palette_change: Vec<String>,
     focus: usize,
     error: Option<String>,
     tools: Vec<Tool>,
@@ -278,6 +283,7 @@ impl Form {
             } else {
                 Palette::Load
             },
+            palette_change: Vec::new(),
             focus: 0,
             error: None,
             tools: tools.to_vec(),
@@ -343,6 +349,14 @@ impl Form {
             .map_or_else(|| global.clone(), |p| global.for_project(p));
         self.opened = Opened::of(&current, &self.accounts, self.project.as_deref());
         self.follow(global);
+    }
+
+    /// The init.lua lines loading the palette would change, shown before
+    /// the owner chooses.
+    #[must_use]
+    pub fn palette_change(mut self, lines: Vec<String>) -> Self {
+        self.palette_change = lines;
+        self
     }
 
     /// Stations pick their model from `catalog` (Enter opens the list)
@@ -955,6 +969,11 @@ impl Form {
             ];
             row.extend(value.spans);
             lines.push(Line::from(row));
+            if f == Field::Palette && self.palette == Palette::Load {
+                lines.extend(self.palette_change.iter().map(|l| {
+                    Line::from(Span::styled(format!("      {l}"), crate::palette::quiet()))
+                }));
+            }
             if !station {
                 lines.push(Line::raw(""));
             }
@@ -1860,6 +1879,25 @@ mod tests {
                 c.min_free_gb
             ),
             (Some("luna"), Some("sol"), 99)
+        );
+    }
+
+    #[test]
+    fn the_init_lua_change_shows_under_its_row_until_skipped() {
+        let mut f = form().palette_change(vec![
+            "- dofile(\"old.lua\")".into(),
+            "+ dofile(\"new.lua\")".into(),
+        ]);
+        let shown = screen(&f, 104, 40);
+        assert!(shown.contains("- dofile(\"old.lua\")"), "{shown}");
+        assert!(shown.contains("+ dofile(\"new.lua\")"), "{shown}");
+        while f.field() != Field::Palette {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Char(' '));
+        assert!(
+            !screen(&f, 104, 40).contains("old.lua"),
+            "skipped: no preview"
         );
     }
 

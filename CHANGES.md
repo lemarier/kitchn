@@ -11,6 +11,9 @@ them.
   with `--stack`; pushes go only to its branch. Also in the palette and `a`
   on Issues.
 - `kitchn new` offers to fast-forward a checkout behind origin, on your yes.
+- `kitchn setup` installs kitchn's skill from the binary and links it for
+  Claude and Codex; no hand-made link. `kitchn setup --check` says when it
+  needs updating.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - Usage shows what is left, as bars, on the board and in `kitchn usage`. `u`
   opens System: usage, disk, the watcher and its last events, the sous-chef.

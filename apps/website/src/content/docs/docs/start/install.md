@@ -38,8 +38,7 @@ just install
 ```
 
 `cargo install --path crates/kitchn --locked` works in place of
-`just install`. Then [link the skill](#link-the-skill) from this clone, and
-run `kitchn setup` and `kitchn new` as below.
+`just install`. Then run `kitchn setup` and `kitchn new` as below.
 :::
 
 ```sh
@@ -78,16 +77,6 @@ just install
 This builds `kitchn` into `~/.cargo/bin`. rustup installs the toolchain
 pinned in the repository's `rust-toolchain.toml`.
 
-## Link the skill
-
-kitchn's agents read the `kitchn-rex` skill. From a clone of the
-repository:
-
-```sh
-mkdir -p ~/.claude/skills
-ln -s "$PWD/skills/kitchn-rex" ~/.claude/skills/kitchn-rex
-```
-
 ## Set up
 
 Run this once, in a Rex tab:
@@ -97,11 +86,21 @@ kitchn setup
 ```
 
 It writes your settings to `~/.kitchn-rex/config.json`, checks the tools
-above, and installs the engineering standards briefs refer to. It writes
-kitchn's Rex palette to `~/.kitchn-rex/rex/kitchn.lua` and asks before adding
-a line that loads it to Rex's `init.lua` (keeping the old one as
-`init.lua.before-kitchn`). Its Stations section picks which agent and model
-work each station. [Settings](/docs/reference/settings/) lists every field.
+above, and installs the engineering standards briefs refer to.
+
+It also installs kitchn's own skill, `kitchn-rex`, which is built into the
+binary: its instructions for the agents and its Rex scripts go into
+`~/.kitchn-rex/skill/current`. Once you say yes, it links Claude Code's
+`~/.claude/skills/kitchn-rex` to it, and Codex's `~/.codex/skills/kitchn-rex`
+when Codex is installed, and adds a block to Rex's `init.lua` that loads the
+palette from it (keeping the old file as `init.lua.before-kitchn`). A folder
+or link of your own at either path is left alone: setup says what it found
+and how to clear it.
+
+After you upgrade kitchn, `kitchn setup --check` shows the installed skill
+next to the new binary's version, and `kitchn setup` updates it. Its Stations
+section picks which agent and model work each station.
+[Settings](/docs/reference/settings/) lists every field.
 
 ## Start kitchn in a project
 

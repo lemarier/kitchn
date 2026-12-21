@@ -1,5 +1,5 @@
--- kitchn-rex palette actions. kitchn setup writes this file to its home's
--- rex/kitchn.lua and loads it from ~/.config/rex/init.lua.
+-- kitchn-rex palette actions. kitchn setup installs this file in its home
+-- (skill/current/rex/kitchn.lua) and loads it from ~/.config/rex/init.lua.
 -- Each action works on the repository of the focused pane and calls kitchn.
 -- Picking an item is the owner's go-ahead for that one launch or release;
 -- nothing here pushes, posts or merges.

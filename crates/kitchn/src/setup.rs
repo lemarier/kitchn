@@ -1,6 +1,7 @@
 //! `kitchn setup` and `kitchn config`: settings, a check of the tools kitchn
-//! needs, the standards, and kitchn's palette in Rex.
+//! needs, the standards, kitchn's skill for the agents, and its palette in Rex.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -10,9 +11,8 @@ use anyhow::{Context, Result, bail};
 use kitchn_core::{Agent, Config, Home, Post, ProjectConfig, install_standards};
 
 use crate::repo::on_path;
+use crate::skill::{self, Snapshot};
 
-/// The palette script, built into the binary.
-const PALETTE_LUA: &str = include_str!("../../../skills/kitchn-rex/rex/kitchn.lua");
 /// Marks the block `kitchn setup` manages in Rex's init.lua.
 const BEGIN: &str = "-- >>> kitchn (managed by kitchn setup; edit outside this block)";
 const END: &str = "-- <<< kitchn";
@@ -220,57 +220,318 @@ fn rex_init() -> PathBuf {
         .join(".config/rex/init.lua")
 }
 
-/// Writes the palette script and, when `load`, kitchn's block in Rex's
-/// init.lua (backing up the old file). Returns what happened, for the user.
-fn install_palette(home: &Home, load: bool) -> Result<String> {
-    let palette = write_palette(home, &crate::launch::kitchn_exe())?;
-    let init_path = rex_init();
-    let init = fs::read_to_string(&init_path).unwrap_or_default();
-    let updated = with_palette_block(&init, &palette);
-    if updated == init {
-        return Ok(format!("already loaded from {}", init_path.display()));
-    }
-    if !load {
-        return Ok("skipped".into());
-    }
-    if let Some(dir) = init_path.parent() {
-        kitchn_core::private::create_dir_all(dir)?;
-    }
-    if !init.is_empty() {
-        kitchn_core::private::write(init_path.with_extension("lua.before-kitchn"), &init)
-            .context("backing up init.lua")?;
-    }
-    kitchn_core::private::write(&init_path, updated)
-        .with_context(|| format!("writing {}", init_path.display()))?;
-    Ok(format!(
-        "added to {} (reload Rex's config to see it)",
-        init_path.display()
-    ))
+/// A backup path next to `init` that does not exist yet: the first backup
+/// keeps the owner's original file, later ones get a number. `None` once
+/// the numbers run out.
+fn backup_path(init: &Path) -> Option<PathBuf> {
+    (1..1000u32)
+        .map(|n| {
+            if n == 1 {
+                init.with_extension("lua.before-kitchn")
+            } else {
+                init.with_extension(format!("lua.before-kitchn.{n}"))
+            }
+        })
+        .find(|p| fs::symlink_metadata(p).is_err())
 }
 
-/// Writes the palette script under `home`, set to call `exe`.
-fn write_palette(home: &Home, exe: &str) -> Result<PathBuf> {
-    let palette = home.root().join("rex").join("kitchn.lua");
-    if let Some(dir) = palette.parent() {
-        kitchn_core::private::create_dir_all(dir)?;
-    }
-    kitchn_core::private::write(&palette, crate::launch::with_kitchn_self(PALETTE_LUA, exe))
-        .with_context(|| format!("writing {}", palette.display()))?;
-    Ok(palette)
+/// The lines `updated` changes in `init`: `-` removed, `+` added, to show
+/// before asking.
+fn init_change(init: &str, updated: &str) -> Vec<String> {
+    let old: Vec<&str> = init.lines().collect();
+    let new: Vec<&str> = updated.lines().collect();
+    old.iter()
+        .filter(|l| !new.contains(l))
+        .map(|l| format!("- {l}"))
+        .chain(
+            new.iter()
+                .filter(|l| !old.contains(l) && !l.is_empty())
+                .map(|l| format!("+ {l}")),
+        )
+        .collect()
 }
 
-/// Whether Rex's init.lua already loads this palette.
-fn palette_loaded(home: &Home) -> bool {
-    let palette = home.root().join("rex").join("kitchn.lua");
-    let init = fs::read_to_string(rex_init()).unwrap_or_default();
-    with_palette_block(&init, &palette) == init
+/// Where setup puts kitchn's skill and who reads it: kitchn's skill root,
+/// the agents' links and Rex's init.lua, with the binary the Lua scripts
+/// call. Read from the environment once ([`Places::from_env`]).
+struct Places {
+    root: PathBuf,
+    targets: Vec<skill::Target>,
+    init: PathBuf,
+    exe: String,
+}
+
+impl Places {
+    fn from_env(home: &Home) -> Self {
+        Self {
+            root: skill::root(home),
+            targets: skill::targets(),
+            init: rex_init(),
+            exe: crate::launch::kitchn_exe(),
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot::for_exe(&self.exe)
+    }
+
+    fn palette(&self) -> PathBuf {
+        skill::palette_path(&self.root)
+    }
+
+    /// Rex's init.lua: empty when there is none. A file that cannot be
+    /// read, or is not UTF-8, is an error: kitchn never rewrites what it
+    /// could not read.
+    fn init_text(&self) -> Result<String> {
+        match fs::read(&self.init) {
+            Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
+                anyhow::anyhow!(
+                    "{} is not UTF-8 text; kitchn leaves it alone (add its block by hand)",
+                    self.init.display()
+                )
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.init.display())),
+        }
+    }
+
+    /// The lines loading the palette would change in init.lua.
+    fn init_change(&self) -> Result<Vec<String>> {
+        let init = self.init_text()?;
+        Ok(init_change(
+            &init,
+            &with_palette_block(&init, &self.palette()),
+        ))
+    }
+
+    /// The agents that are installed, each with its link.
+    fn agents(&self) -> impl Iterator<Item = &skill::Target> {
+        self.targets.iter().filter(|t| t.installed)
+    }
+
+    /// Whether Rex's init.lua loads the palette from the installed skill.
+    fn palette_loaded(&self) -> bool {
+        self.init_text()
+            .is_ok_and(|init| with_palette_block(&init, &self.palette()) == init)
+    }
+
+    /// Whether setup has nothing to do: this binary's snapshot is current,
+    /// every installed agent links to it, and Rex loads its palette.
+    fn ready(&self) -> bool {
+        skill::state(&self.root, &self.snapshot()) == skill::State::Current
+            && self
+                .agents()
+                .all(|t| skill::link_state(&t.link, &self.root) == skill::Link::Ours)
+            && self.palette_loaded()
+    }
+
+    /// Sets kitchn's block in init.lua to load the installed palette,
+    /// backing up the old file. Returns what happened.
+    fn load_palette(&self) -> Result<String> {
+        let init = self.init_text()?;
+        let updated = with_palette_block(&init, &self.palette());
+        if updated == init {
+            return Ok(format!("already loaded from {}", self.init.display()));
+        }
+        if let Some(dir) = self.init.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let backup = if init.is_empty() {
+            None
+        } else {
+            let path = backup_path(&self.init)
+                .with_context(|| format!("too many backups next to {}", self.init.display()))?;
+            kitchn_core::private::write(&path, &init)
+                .with_context(|| format!("backing up init.lua to {}", path.display()))?;
+            Some(path)
+        };
+        replace_file(&self.init, &updated)?;
+        Ok(format!(
+            "loaded from {}{} (reload Rex's config to see it)",
+            self.init.display(),
+            backup.map_or_else(String::new, |b| format!(", old file in {}", b.display()))
+        ))
+    }
+
+    /// Installs this binary's skill snapshot and, when `connect`, links the
+    /// agents' skill folders to it and loads its palette in Rex. One line
+    /// per step; a path kitchn did not make is described, never replaced.
+    fn install(&self, connect: bool, out: &mut impl Write) -> Result<()> {
+        let snap = self.snapshot();
+        let done = match skill::install(&self.root, &snap)? {
+            skill::Installed::Current => "up to date".to_owned(),
+            skill::Installed::Switched { was: None } => "installed".to_owned(),
+            skill::Installed::Switched { was: Some(was) } if was == snap.name() => {
+                "restored (its files had changed)".to_owned()
+            }
+            skill::Installed::Switched { was: Some(was) } => format!("updated from {was}"),
+        };
+        writeln!(
+            out,
+            "  skill     {} {done} ({})",
+            skill::VERSION,
+            self.root.join("current").display()
+        )?;
+        if !connect {
+            writeln!(out, "  links     skipped (kitchn setup links them)")?;
+            writeln!(out, "  palette   skipped")?;
+            return Ok(());
+        }
+        for t in &self.targets {
+            let line = if t.installed {
+                match skill::link(&t.link, &self.root) {
+                    Ok(skill::Linked::Already) => format!("✓ {}", t.link.display()),
+                    Ok(skill::Linked::Made) => format!("✓ {} (linked)", t.link.display()),
+                    Ok(skill::Linked::Refused(what)) => {
+                        format!("✗ {}", skill::resolve_hint(&t.link, &what))
+                    }
+                    Err(e) => format!("✗ {e:#}"),
+                }
+            } else {
+                "· not installed".to_owned()
+            };
+            writeln!(out, "  {:<9} {line}", t.agent.label())?;
+        }
+        writeln!(out, "  palette   {}", self.load_palette()?)?;
+        Ok(())
+    }
+
+    /// The skill's state next to this binary's, the links and the palette,
+    /// one line each. Changes nothing.
+    fn report(&self, out: &mut impl Write) -> Result<()> {
+        writeln!(out, "Skill ({}):", skill::NAME)?;
+        let installed = match skill::state(&self.root, &self.snapshot()) {
+            skill::State::Current => format!("✓ {} installed, as this kitchn", skill::VERSION),
+            skill::State::Missing => "✗ not installed: kitchn setup installs it".to_owned(),
+            skill::State::Other { version } if version == skill::VERSION => {
+                format!("✗ {version} installed from another kitchn build: kitchn setup updates it")
+            }
+            skill::State::Other { version } => format!(
+                "✗ {version} installed, this kitchn is {}: kitchn setup updates it",
+                skill::VERSION
+            ),
+            skill::State::Changed => {
+                "✗ its files changed since setup: kitchn setup puts them back".to_owned()
+            }
+            skill::State::Foreign(what) => format!(
+                "✗ {} is {what}, not kitchn's: move it away, then kitchn setup",
+                self.root.join("current").display()
+            ),
+        };
+        writeln!(
+            out,
+            "  {installed} ({})",
+            self.root.join("current").display()
+        )?;
+        for t in &self.targets {
+            let line = if t.installed {
+                match skill::link_state(&t.link, &self.root) {
+                    skill::Link::Ours => format!("✓ {}", t.link.display()),
+                    skill::Link::Stale | skill::Link::Missing => {
+                        format!("✗ {} not linked: kitchn setup links it", t.link.display())
+                    }
+                    skill::Link::Foreign(what) => {
+                        format!("✗ {}", skill::resolve_hint(&t.link, &what))
+                    }
+                }
+            } else {
+                "· not installed".to_owned()
+            };
+            writeln!(out, "  {:<9} {line}", t.agent.label())?;
+        }
+        let palette = if let Err(e) = self.init_text() {
+            format!("✗ {e:#}")
+        } else if self.palette_loaded() {
+            format!("✓ loaded from {}", self.init.display())
+        } else {
+            format!(
+                "✗ not loaded from {}: kitchn setup adds it",
+                self.init.display()
+            )
+        };
+        writeln!(out, "  palette   {palette}")?;
+        Ok(())
+    }
+
+    /// The question setup asks before linking the skill and loading the
+    /// palette, with the lines it would change in init.lua.
+    fn question(&self) -> String {
+        let links: Vec<String> = self
+            .agents()
+            .map(|t| t.link.display().to_string())
+            .collect();
+        let mut q = format!(
+            "Link kitchn's skill for your agents ({}) and load its palette in Rex?",
+            links.join(", ")
+        );
+        let change = match self.init_change() {
+            Ok(change) => change,
+            Err(e) => vec![format!("{e:#}")],
+        };
+        if !change.is_empty() {
+            let _ = write!(
+                q,
+                "\n{} would change (the old file is backed up):\n  {}\n",
+                self.init.display(),
+                change.join("\n  ")
+            );
+        }
+        q
+    }
+}
+
+/// Replaces `path`'s contents with `text` through a temporary file in the
+/// same folder and a rename, so a failed write leaves the old file whole. A
+/// linked file (init.lua kept in dotfiles) is replaced where it points; the
+/// link stays.
+fn replace_file(path: &Path, text: &str) -> Result<()> {
+    let real = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(path).with_context(|| format!("following {}", path.display()))?
+    } else {
+        path.to_path_buf()
+    };
+    let dir = real.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".kitchn-")
+        .tempfile_in(dir)
+        .with_context(|| format!("writing next to {}", real.display()))?;
+    tmp.write_all(text.as_bytes())
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("writing next to {}", real.display()))?;
+    if let Ok(meta) = fs::metadata(&real) {
+        fs::set_permissions(tmp.path(), meta.permissions())
+            .with_context(|| format!("keeping {}'s mode", real.display()))?;
+    }
+    tmp.persist(&real)
+        .map_err(|e| e.error)
+        .with_context(|| format!("replacing {}", real.display()))?;
+    Ok(())
+}
+
+/// `kitchn setup --check`: the tools and the skill. Changes nothing.
+fn check(places: &Places, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "Tools:")?;
+    let tools_ok = print_tools(out, &tool_checks())?;
+    writeln!(out)?;
+    places.report(out)?;
+    if !tools_ok {
+        bail!("a required tool is missing (✗ above)");
+    }
+    Ok(())
+}
+
+/// `kitchn setup --check`: the tools and the skill. Changes nothing.
+pub fn run_check() -> Result<()> {
+    let home = Home::from_env()?;
+    check(&Places::from_env(&home), &mut std::io::stdout())
 }
 
 /// `kitchn setup`: a form on a terminal, questions otherwise; `--yes` keeps
-/// the current settings and loads the palette.
+/// the current settings, links the skill and loads the palette.
 pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
     use std::io::IsTerminal;
     let home = Home::from_env()?;
+    let places = Places::from_env(&home);
     let current = Config::read(&home).with_context(|| {
         format!(
             "{} is broken; fix it (kitchn config edit) before setup",
@@ -281,17 +542,19 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
         return setup_project(&home, current, p);
     }
     let tools = tool_checks();
-    let (config, load_palette) = if assume_yes {
+    let ready = places.ready();
+    let (config, connect) = if assume_yes {
         (current, true)
     } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         let form = crate::setup_tui::Form::new(
             &current,
             &tools,
             home.root(),
-            palette_loaded(&home),
+            ready,
             &crate::account::accounts(),
             None,
-        );
+        )
+        .palette_change(places.init_change()?);
         let Some(done) = crate::setup_tui::run(form, &current)? else {
             println!("setup cancelled; nothing changed");
             return Ok(());
@@ -302,12 +565,8 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
         let mut input = stdin.lock();
         let mut out = std::io::stdout();
         let c = ask_settings(&mut input, &mut out, &current)?;
-        let load = yes(
-            &mut input,
-            &mut out,
-            &format!("Load kitchn's palette in Rex ({})?", rex_init().display()),
-        )?;
-        (c, load)
+        let connect = ready || yes(&mut input, &mut out, &places.question())?;
+        (c, connect)
     };
     let mut out = std::io::stdout();
     writeln!(out, "kitchn setup · {}", home.root().display())?;
@@ -315,7 +574,7 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
     writeln!(out, "  settings  {} (kitchn config edit)", path.display())?;
     let standards = install_standards(home.root())?;
     writeln!(out, "  standards {}", standards.display())?;
-    writeln!(out, "  palette   {}", install_palette(&home, load_palette)?)?;
+    places.install(connect || ready, &mut out)?;
     writeln!(out, "\nTools:")?;
     if !print_tools(&mut out, &tools)? {
         bail!("a required tool is missing (✗ above)");
@@ -580,28 +839,225 @@ mod tests {
         assert!(out.ends_with("dofile(\"/k.lua\")\n-- <<< kitchn\n"));
     }
 
-    #[test]
-    fn palette_calls_the_binary_that_wrote_it() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let home = Home::new(tmp.path().join("kitchn-rex"));
-        let exe = tmp.path().join(".local/bin/kitchn").display().to_string();
-        let path = write_palette(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
-        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(written.starts_with(&format!("local KITCHN_SELF = \"{exe}\"\n")));
-        assert!(written.ends_with(PALETTE_LUA));
-        assert!(!written.contains(".cargo/bin"));
+    /// Places under a scratch folder: kitchn's home, Claude's and Codex's
+    /// skill folders, and Rex's init.lua.
+    fn scratch(dir: &Path, codex: bool) -> Places {
+        Places {
+            root: dir.join(".kitchn-rex/skill"),
+            targets: vec![
+                skill::Target {
+                    agent: skill::Agent::Claude,
+                    link: dir.join(".claude/skills").join(skill::NAME),
+                    installed: true,
+                },
+                skill::Target {
+                    agent: skill::Agent::Codex,
+                    link: dir.join(".codex/skills").join(skill::NAME),
+                    installed: codex,
+                },
+            ],
+            init: dir.join(".config/rex/init.lua"),
+            exe: dir.join(".local/bin/kitchn").display().to_string(),
+        }
+    }
+
+    fn run_install(p: &Places, connect: bool) -> String {
+        let mut out = Vec::new();
+        p.install(connect, &mut out)
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        String::from_utf8(out).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn report(p: &Places) -> String {
+        let mut out = Vec::new();
+        p.report(&mut out).unwrap_or_else(|e| unreachable!("{e:#}"));
+        String::from_utf8(out).unwrap_or_else(|e| unreachable!("{e}"))
     }
 
     #[test]
-    fn palette_is_rewritten_for_a_new_binary() {
+    fn a_fresh_setup_installs_links_and_loads_the_skill() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let home = Home::new(tmp.path());
-        write_palette(&home, "/old/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
-        let path =
-            write_palette(&home, "/h/.local/bin/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
-        let written = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(written.starts_with("local KITCHN_SELF = \"/h/.local/bin/kitchn\"\n"));
-        assert!(!written.contains("/old/kitchn"));
+        let p = scratch(tmp.path(), true);
+        assert!(!p.ready());
+        assert!(report(&p).contains("✗ not installed"));
+        let said = run_install(&p, true);
+        assert!(
+            said.contains(&format!("{} installed", skill::VERSION)),
+            "{said}"
+        );
+        assert!(said.contains("(linked)"), "{said}");
+        for t in &p.targets {
+            let skill_md =
+                fs::read_to_string(t.link.join("SKILL.md")).unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(skill_md.contains("kitchn"));
+        }
+        let init = fs::read_to_string(&p.init).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(init.contains(&format!("{:?}", p.palette().display().to_string())));
+        assert!(p.palette().is_file(), "init.lua loads a file that exists");
+        let lua = fs::read_to_string(p.palette()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(lua.starts_with(&format!("local KITCHN_SELF = {:?}\n", p.exe)));
+        assert!(p.ready());
+        assert!(!report(&p).contains('✗'), "{}", report(&p));
+        assert!(run_install(&p, true).contains("up to date"));
+        let skill_md = p.root.join("current/SKILL.md");
+        fs::write(&skill_md, "edited").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(report(&p).contains("files changed since setup"));
+        assert!(run_install(&p, true).contains("restored"));
+        assert!(p.ready());
+    }
+
+    #[test]
+    fn without_codex_only_claude_is_linked_and_skipping_links_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = scratch(tmp.path(), false);
+        let said = run_install(&p, false);
+        assert!(said.contains("links     skipped"), "{said}");
+        assert!(fs::symlink_metadata(&p.targets[0].link).is_err());
+        assert!(!p.init.exists(), "init.lua is left alone");
+        let said = run_install(&p, true);
+        assert!(said.contains("Codex     · not installed"), "{said}");
+        assert!(fs::symlink_metadata(&p.targets[1].link).is_err());
+        assert!(p.ready());
+    }
+
+    #[test]
+    fn an_upgrade_is_reported_then_switched_and_links_need_no_change() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut p = scratch(tmp.path(), true);
+        let _ = run_install(&p, true);
+        let first = fs::read_link(&p.targets[0].link).ok();
+        p.exe = "/new/place/kitchn".into();
+        assert!(!p.ready());
+        assert!(
+            report(&p).contains("installed from another kitchn build: kitchn setup updates it"),
+            "{}",
+            report(&p)
+        );
+        let said = run_install(&p, true);
+        assert!(said.contains("updated from"), "{said}");
+        assert_eq!(fs::read_link(&p.targets[0].link).ok(), first, "same link");
+        let lua = fs::read_to_string(p.palette()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(lua.starts_with("local KITCHN_SELF = \"/new/place/kitchn\"\n"));
+        assert!(p.ready());
+    }
+
+    #[test]
+    fn a_foreign_skill_folder_is_left_alone_and_explained() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = scratch(tmp.path(), false);
+        let clone = tmp.path().join("src/kitchn/skills/kitchn-rex");
+        fs::create_dir_all(&clone).unwrap_or_else(|e| unreachable!("{e}"));
+        let link = &p.targets[0].link;
+        fs::create_dir_all(link.parent().unwrap_or(link)).unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&clone, link).unwrap_or_else(|e| unreachable!("{e}"));
+        let said = run_install(&p, true);
+        assert!(
+            said.contains("✗") && said.contains("leaves it alone"),
+            "{said}"
+        );
+        assert_eq!(fs::read_link(link).ok(), Some(clone));
+        assert!(!p.ready());
+        assert!(report(&p).contains("move it away"));
+    }
+
+    #[test]
+    fn the_old_init_line_is_migrated_once_with_a_backup() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = scratch(tmp.path(), false);
+        let old = "rex.theme = 'x'\n-- kitchn-rex: palette\n\
+                   dofile(os.getenv(\"HOME\") .. \"/.claude/skills/kitchn-rex/rex/kitchn.lua\")\n";
+        fs::create_dir_all(p.init.parent().unwrap_or(&p.init))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(&p.init, old).unwrap_or_else(|e| unreachable!("{e}"));
+        let q = p.question();
+        assert!(q.contains("- dofile(os.getenv"), "{q}");
+        assert!(q.contains("+ -- (replaced by kitchn setup) dofile("), "{q}");
+        assert!(q.contains(&format!(
+            "+ dofile({:?})",
+            p.palette().display().to_string()
+        )));
+        let said = run_install(&p, true);
+        assert!(said.contains("old file in"), "{said}");
+        let backup = p.init.with_extension("lua.before-kitchn");
+        assert_eq!(fs::read_to_string(&backup).ok().as_deref(), Some(old));
+        let migrated = fs::read_to_string(&p.init).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(migrated.starts_with("rex.theme = 'x'\n"));
+        assert_eq!(migrated.matches(BEGIN).count(), 1);
+        assert!(
+            run_install(&p, true).contains("already loaded"),
+            "once only"
+        );
+        assert!(
+            !p.init.with_extension("lua.before-kitchn.2").exists(),
+            "no second backup"
+        );
+    }
+
+    #[test]
+    fn a_block_from_an_older_setup_is_pointed_at_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = scratch(tmp.path(), false);
+        let older = with_palette_block("", Path::new("/h/.kitchn-rex/rex/kitchn.lua"));
+        fs::create_dir_all(p.init.parent().unwrap_or(&p.init))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(&p.init, &older).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(p.init.with_extension("lua.before-kitchn"), "original")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = run_install(&p, true);
+        let now = fs::read_to_string(&p.init).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!now.contains("/h/.kitchn-rex/rex/") && now.contains("skill/current/rex"));
+        assert_eq!(
+            fs::read_to_string(p.init.with_extension("lua.before-kitchn"))
+                .ok()
+                .as_deref(),
+            Some("original"),
+            "an earlier backup is never overwritten"
+        );
+        assert_eq!(
+            fs::read_to_string(p.init.with_extension("lua.before-kitchn.2"))
+                .ok()
+                .as_deref(),
+            Some(older.as_str())
+        );
+    }
+
+    #[test]
+    fn an_init_lua_kitchn_cannot_read_is_left_whole() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = scratch(tmp.path(), false);
+        fs::create_dir_all(p.init.parent().unwrap_or(&p.init))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let bytes = b"rex.theme = '\xff'\n".to_vec();
+        fs::write(&p.init, &bytes).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut out = Vec::new();
+        let failed = p.install(true, &mut out);
+        assert!(
+            failed.is_err_and(|e| format!("{e:#}").contains("not UTF-8")),
+            "refused"
+        );
+        assert_eq!(fs::read(&p.init).ok(), Some(bytes), "untouched");
+        assert!(!p.init.with_extension("lua.before-kitchn").exists());
+        assert!(report(&p).contains("not UTF-8"));
+        assert!(p.question().contains("not UTF-8"));
+    }
+
+    #[test]
+    fn a_redirected_init_lua_keeps_its_link() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let p = scratch(tmp.path(), false);
+        let real = tmp.path().join("dotfiles/init.lua");
+        fs::create_dir_all(real.parent().unwrap_or(&real)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(p.init.parent().unwrap_or(&p.init))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(&real, "rex.theme = 'x'\n").unwrap_or_else(|e| unreachable!("{e}"));
+        std::os::unix::fs::symlink(&real, &p.init).unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = run_install(&p, true);
+        assert!(
+            fs::symlink_metadata(&p.init).is_ok_and(|m| m.file_type().is_symlink()),
+            "init.lua is still the owner's link"
+        );
+        let text = fs::read_to_string(&real).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains(BEGIN));
     }
 
     #[test]

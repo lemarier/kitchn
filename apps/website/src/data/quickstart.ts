@@ -82,26 +82,9 @@ export const steps: Step[] = [
     ],
   },
   {
-    id: "skill",
-    title: "Link the skill",
-    lede: "kitchn's agents read the `kitchn-rex` skill. Link it into Claude Code's skills from a clone of the repository (the one you built from, if you did).",
-    blocks: [
-      {
-        kind: "term",
-        label: "In a clone of lemarier/kitchn",
-        lines: [
-          cmd(
-            'mkdir -p ~/.claude/skills && ln -s "$PWD/skills/kitchn-rex" ~/.claude/skills/kitchn-rex',
-          ),
-        ],
-      },
-    ],
-    worked: ["`~/.claude/skills/kitchn-rex/SKILL.md` exists."],
-  },
-  {
     id: "setup",
     title: "Set up",
-    lede: "Run `kitchn setup` in a Rex tab. It writes your settings, checks the tools kitchn needs, and asks before adding its palette to Rex.",
+    lede: "Run `kitchn setup` in a Rex tab. It writes your settings, checks the tools kitchn needs, installs kitchn's skill, and asks before linking it for your agents and adding its palette to Rex.",
     blocks: [
       {
         kind: "term",
@@ -111,12 +94,14 @@ export const steps: Step[] = [
           dim("Your name, branch prefix and which agent works each station,"),
           dim("saved to ~/.kitchn-rex/config.json."),
           dim("A check of claude, codex, git and your code host's CLI."),
-          dim("Rex's palette is changed only if you say yes."),
+          dim("The kitchn-rex skill, linked for Claude and Codex if you say yes,"),
+          dim("and Rex's palette, changed only if you say yes."),
         ],
       },
     ],
     worked: [
       "`kitchn config` shows your settings and where they are stored; `kitchn config edit` opens them in your editor.",
+      "`kitchn setup --check` shows the skill as installed, linked and loaded.",
       "`kitchn setup --yes` keeps the current settings and answers yes, for scripts.",
     ],
   },

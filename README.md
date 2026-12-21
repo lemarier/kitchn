@@ -138,17 +138,13 @@ git clone https://github.com/lemarier/kitchn && cd kitchn
 just install
 ```
 
-**3. Link the skill.** kitchn's agents read it; the commands need nothing from it.
-From a clone of the repository:
-
-```sh
-mkdir -p ~/.claude/skills
-ln -s "$PWD/skills/kitchn-rex" ~/.claude/skills/kitchn-rex
-```
-
-**4. Set up.** Run this in a Rex tab. It writes your settings to
-`~/.kitchn-rex/config.json`, checks the tools above, and asks before adding
-its palette to Rex.
+**3. Set up.** Run this in a Rex tab. It writes your settings to
+`~/.kitchn-rex/config.json`, checks the tools above, and installs kitchn's
+skill (built into the binary) under `~/.kitchn-rex/skill`. It asks before
+linking `~/.claude/skills/kitchn-rex` (and Codex's, if installed) to it and
+before adding its palette to Rex; a folder or link of your own there is left
+alone. After an upgrade, `kitchn setup --check` shows whether the skill
+matches the binary and `kitchn setup` updates it.
 
 ```sh
 kitchn setup
@@ -191,7 +187,7 @@ default.
 | `skills` | none | Skills the briefs tell agents to use. |
 | `projects` | none | Per-project overrides (stations, skills, `warmTarget`: a worktree whose build output is never trimmed), by the checkout's folder name. |
 
-**5. Start a repository.**
+**4. Start a repository.**
 
 ```sh
 cd /path/to/your/repository

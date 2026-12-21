@@ -61,6 +61,7 @@ mod repo;
 mod research;
 mod setup;
 mod setup_tui;
+mod skill;
 mod sous;
 mod stats;
 mod status;
@@ -475,7 +476,8 @@ enum Command {
         again: bool,
     },
     /// Set kitchn up: your settings, a check of the tools it needs, the
-    /// standards, and its palette in Rex (asked first).
+    /// standards, kitchn's skill, and (asked first) the agents' links to the
+    /// skill and its palette in Rex.
     Setup {
         /// A project (its checkout's folder name, as on the board): set its
         /// GitHub account, branch prefix and agent.
@@ -483,6 +485,10 @@ enum Command {
         /// Keep current settings and answer yes (for scripts).
         #[arg(long)]
         yes: bool,
+        /// Only report: the tools, and the installed skill next to this
+        /// kitchn's, its links and the palette. Changes nothing.
+        #[arg(long, conflicts_with_all = ["project", "yes"])]
+        check: bool,
     },
     /// Show the settings, or open them in your editor.
     Config {
@@ -1062,7 +1068,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Procs { id, json } => procs::run_procs(id.as_deref(), json),
         Command::Stop { task, pid } => procs::run_stop(&task, pid),
         Command::Tell { task, text } => ask::run_tell(&task, &text),
-        Command::Setup { project, yes } => setup::run_setup(yes, project.as_deref()),
+        cmd @ Command::Setup { .. } => run_setup(cmd),
         Command::Config { edit } => setup::run_config(edit.is_some()),
         cmd @ Command::Fix { .. } => run_fix(cmd),
         Command::Next { dir, json } => next::run_next(&dir, json),
@@ -1151,6 +1157,22 @@ fn run_fix(cmd: Command) -> Result<()> {
         note,
         again,
     })
+}
+
+/// `kitchn setup [<project>] [--yes | --check]`.
+fn run_setup(cmd: Command) -> Result<()> {
+    let Command::Setup {
+        project,
+        yes,
+        check,
+    } = cmd
+    else {
+        anyhow::bail!("not a setup command");
+    };
+    if check {
+        return setup::run_check();
+    }
+    setup::run_setup(yes, project.as_deref())
 }
 
 /// `kitchn dishwash`: release, `--restore`, `--empty` or `--trim`.

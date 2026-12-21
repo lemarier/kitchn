@@ -81,7 +81,7 @@ Setup does not change the other fields. Set them with `kitchn config edit`.
 | `contextRefreshCommits` | `50` | The context is stale this many commits behind its branch (the local `origin/<default branch>`). At least `1`. |
 | `contextRefreshDays` | `14` | Or this many days old with any new commit on its branch. At least `1`. |
 | `denyNames` | none | Names that must never leave the house, such as clients: `kitchn land` refuses a commit whose message or added lines contain one, case ignored. Example: `["Acme Corp"]`. |
-| `checkCommand` | none | The command `kitchn land` runs with `sh -c` in a clean checkout of the head when the repository's justfile has no `check` recipe. Without either, nothing lands. A project can set its own. |
+| `checkCommand` | none | The command `kitchn land` runs with `sh -c` in a clean checkout of the head when the repository's justfile has no `check` recipe. Without either, nothing lands. A background job (`kitchn job`) running it, or one whose name or command says `check`, is a check: its sous-chef is told how it ended. A project can set its own. |
 | `commitCheckCommand` | none | The fast check `kitchn land` runs with `sh -c` on every commit before the pass, in a clean checkout. Unset, a repository with a `Cargo.toml` gets `cargo fmt --all --check && cargo check --all-targets -q`, and others get none. An empty string turns it off. A project can set its own. |
 | `landBatch` | `8` | The most tasks one `kitchn land` lands together. `--ready` leaves the others for the next batch. At least `1`. |
 | `landMinutes` | `120` | The longest one `kitchn land` runs, checks and pass included. Past it, what still runs is stopped and nothing is pushed. At least `1`. |

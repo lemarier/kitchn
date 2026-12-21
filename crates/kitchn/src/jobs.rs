@@ -14,6 +14,12 @@
 //! failed by the exit code kitchn captured, else by its log's last lines
 //! when it was given a done or fail pattern, else gone. A progress pattern
 //! reads how far it is from the same lines.
+//!
+//! The watcher's sweep (`kitchn job sweep`) tells how each job ended once:
+//! typed into the pane of the task that started it, and through the
+//! outbox to its project's sous-chef when it started it, when it failed,
+//! or when it is a check. The record keeps when each was told, so a line
+//! not delivered stays due until it is.
 
 use std::fmt;
 use std::fs;
@@ -25,7 +31,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use kitchn_core::{Config, Home, TaskId, TaskMeta};
+use kitchn_core::{Config, Home, RexCli, TaskId, TaskMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::job_log::{self, Count, LogEnd, Watch};
@@ -117,9 +123,15 @@ pub struct Job {
     /// When `kitchn job stop` stopped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<String>,
-    /// When its sous-chef was told it failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_told: Option<String>,
+    /// When the task or sous-chef that started it was told how it ended.
+    /// A record without it was made before kitchn told every end, and
+    /// counts as told: an update never tells the house's old ends.
+    #[serde(default = "told_before")]
+    pub owner_told: Option<String>,
+    /// When its project's sous-chef was told how it ended: a failure, or
+    /// any end of a check. Read as `owner_told`.
+    #[serde(default = "told_before")]
+    pub sous_told: Option<String>,
     /// The log's change time (seconds since 1970) when its sous-chef was
     /// told it went quiet: told again only once the log changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +146,14 @@ pub struct Job {
     /// it was recorded, and its newest count wins.)
     #[serde(default)]
     pub log_from: u64,
+}
+
+/// What a record made before kitchn told every end has for its marks.
+const TOLD_BEFORE: Option<&str> = Some("before kitchn told job ends");
+
+/// [`TOLD_BEFORE`], for serde.
+fn told_before() -> Option<String> {
+    TOLD_BEFORE.map(str::to_owned)
 }
 
 /// What a job is doing now.
@@ -525,7 +545,8 @@ pub(crate) fn start_in(
         cwd: cwd.to_path_buf(),
         exit_file: Some(exit),
         stopped_at: None,
-        failure_told: None,
+        owner_told: None,
+        sous_told: None,
         quiet_told: None,
         watch,
         log_from,
@@ -612,7 +633,8 @@ fn add_in(
         cwd,
         exit_file: None,
         stopped_at: None,
-        failure_told: None,
+        owner_told: None,
+        sous_told: None,
         quiet_told: None,
         watch,
         log_from,
@@ -999,59 +1021,169 @@ pub fn keeps(home: &Home, meta: &TaskMeta) -> Option<String> {
         })
 }
 
-/// The line to tell `job`'s sous-chef now, if one is due, and the record
-/// to save once it is told.
-fn alert(job: &Job, r: &JobRow) -> Option<(String, Job)> {
-    let mut told = job.clone();
+/// Who hears a line about a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hearer {
+    /// The task, or the sous-chef, that started it.
+    Owner,
+    /// Its project's sous-chef.
+    Sous,
+}
+
+/// Where the sweep types a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum To<'a> {
+    /// The sous-chef of the project rooted here, through its outbox.
+    Sous(&'a Path),
+    /// This task's pane.
+    Task(&'a TaskId),
+}
+
+/// What became of a line for a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Typed, or kept in the sous-chef's outbox until it can take it.
+    Told,
+    /// Its tab is closed: it stays due until the task is reopened.
+    Later,
+    /// The task is gone or closed: nobody is left to tell.
+    Nobody,
+}
+
+/// A line due about a job, and its record once the line is told.
+#[derive(Debug)]
+struct Note {
+    to: Hearer,
+    text: String,
+    told: Job,
+}
+
+/// How `st` ended, in a few words; `None` while it runs.
+fn end_words(st: JobState) -> Option<String> {
+    match st {
+        JobState::Running => None,
+        JobState::Ended(EndedBy::Exit) => Some("ended: exit 0".into()),
+        JobState::Ended(EndedBy::DoneLine) => Some("ended: its done line".into()),
+        JobState::Failed(FailedBy::Exit(code)) => Some(format!("failed: exit {code}")),
+        JobState::Failed(FailedBy::FailLine) => Some("failed: its fail line".into()),
+        JobState::Gone => Some("gone: no exit code or end line".into()),
+    }
+}
+
+/// Whether `job` checks its project: its name or command says `check`, or
+/// its command holds the project's `checkCommand`.
+fn is_check(job: &Job, check_command: Option<&str>) -> bool {
+    let command = job.command.join(" ");
+    let says = |s: &str| s.to_lowercase().contains("check");
+    says(&job.name)
+        || says(&command)
+        || check_command
+            .map(str::trim)
+            .is_some_and(|c| !c.is_empty() && command.contains(c))
+}
+
+/// The lines due now about `job`, shown as `r`: how it ended, once to the
+/// task or sous-chef that started it (`owner_is_sous`: the sous-chef) and
+/// once to its sous-chef when it failed or is a check (`check`); or that it
+/// went quiet, to its sous-chef. A job `kitchn job stop` ended is told to
+/// nobody: whoever stopped it knows.
+fn notes(job: &Job, r: &JobRow, check: bool, owner_is_sous: bool) -> Vec<Note> {
+    let last = r.last_line.as_deref().unwrap_or("(empty)");
     match r.state {
-        Some(st @ JobState::Failed(_))
-            if job.failure_told.is_none() && job.stopped_at.is_none() =>
-        {
-            told.failure_told = Some(crate::util::now_utc());
-            Some((
-                format!(
-                    "kitchn job: job {} ({}) of {} {st}; last line: {}; log: {}. kitchn job list shows it.",
-                    job.id,
-                    job.name,
-                    job.owner,
-                    r.last_line.as_deref().unwrap_or("(empty)"),
-                    job.log.display()
-                ),
-                told,
-            ))
-        }
         Some(JobState::Running) if r.quiet => {
             let changed = modified_secs(&job.log).unwrap_or(job.started);
             if job.quiet_told == Some(changed) {
-                return None;
+                return Vec::new();
             }
+            let mut told = job.clone();
             told.quiet_told = Some(changed);
-            Some((
-                format!(
-                    "kitchn job: job {} ({}) of {} has written nothing to its log for {}m; last line: {}. kitchn job stop {} --confirm stops it.",
+            vec![Note {
+                to: Hearer::Sous,
+                text: format!(
+                    "kitchn job: job {} ({}) of {} has written nothing to its log for {}m; last line: {last}. kitchn job stop {} --confirm stops it.",
                     job.id,
                     job.name,
                     job.owner,
                     r.log_age / 60,
-                    r.last_line.as_deref().unwrap_or("(empty)"),
                     job.id
                 ),
                 told,
-            ))
+            }]
+        }
+        Some(st @ (JobState::Ended(_) | JobState::Failed(_) | JobState::Gone))
+            if job.stopped_at.is_none() =>
+        {
+            let Some(how) = end_words(st) else {
+                return Vec::new();
+            };
+            let log = job.log.display();
+            let for_sous = format!(
+                "kitchn job: job {} ({}) of {} {how}; last line: {last}; log: {log}. kitchn job list shows it.",
+                job.id, job.name, job.owner
+            );
+            let owner_due = job.owner_told.is_none();
+            let sous_due = job.sous_told.is_none() && (check || matches!(st, JobState::Failed(_)));
+            let now = crate::util::now_utc();
+            let mut notes = Vec::new();
+            if owner_is_sous {
+                // One line: the sous-chef started it.
+                if owner_due || sous_due {
+                    let mut told = job.clone();
+                    told.owner_told = Some(now.clone());
+                    told.sous_told = Some(now);
+                    notes.push(Note {
+                        to: Hearer::Owner,
+                        text: for_sous,
+                        told,
+                    });
+                }
+                return notes;
+            }
+            if owner_due {
+                let mut told = job.clone();
+                told.owner_told = Some(now.clone());
+                notes.push(Note {
+                    to: Hearer::Owner,
+                    text: format!(
+                        "kitchn job: your job {} ({}) {how}; last line: {last}; log: {log}",
+                        job.id, job.name
+                    ),
+                    told,
+                });
+            }
+            if sous_due {
+                let mut told = job.clone();
+                told.sous_told = Some(now);
+                notes.push(Note {
+                    to: Hearer::Sous,
+                    text: for_sous,
+                    told,
+                });
+            }
+            notes
         }
         Some(JobState::Running | JobState::Ended(_) | JobState::Failed(_) | JobState::Gone)
-        | None => None,
+        | None => Vec::new(),
     }
 }
 
-/// One sweep: each job that failed or went quiet is told to its owner's
-/// sous-chef once, through `tell` (its project's root, the line). Without
-/// `confirm`, prints what it would tell. Holds `jobs/sweep.lock` so two
-/// sweeps never tell the same line; another holding it skips this one.
+/// The `checkCommand` of `project` (its own, else the global one), from
+/// the settings.
+fn check_command(config: Option<&Config>, project: &str) -> Option<String> {
+    config?.for_project(project).check_command
+}
+
+/// One sweep: how each job ended is told once to the task or sous-chef
+/// that started it, and to its project's sous-chef when it failed or is a
+/// check; a job gone quiet is told to its sous-chef. Each line goes through
+/// `tell`; a record notes it only once told, so one not told stays due.
+/// Without `confirm`, prints what it would tell. Holds `jobs/sweep.lock`
+/// so two sweeps never tell the same line; another holding it skips this
+/// one.
 fn sweep_in(
     home: &Home,
     confirm: bool,
-    tell: &mut impl FnMut(&Path, &str) -> Result<()>,
+    tell: &mut impl FnMut(To<'_>, &str) -> Result<Reach>,
 ) -> Result<()> {
     let (jobs, bad) = load_all(home)?;
     for why in bad {
@@ -1075,6 +1207,7 @@ fn sweep_in(
         }
     };
     let quiet = quiet_after(home);
+    let config = Config::load(home).ok();
     let now = now_secs();
     for job in jobs {
         // As recorded now, under the lock.
@@ -1089,24 +1222,41 @@ fn sweep_in(
             }
         };
         let r = row(home, &job, Some(st), now, quiet);
-        let Some((text, told)) = alert(&job, &r) else {
-            continue;
-        };
-        if !confirm {
-            println!("would tell: {text}");
-            continue;
-        }
-        let Some(root) = owner_root(home, &job.owner) else {
-            eprintln!(
-                "kitchn job: job {}: its owner {} is unknown",
-                job.id, job.owner
-            );
-            continue;
-        };
-        // Recorded only once told: a line that failed stays due.
-        match tell(&root, &text) {
-            Ok(()) => note_told(home, &told)?,
-            Err(e) => eprintln!("kitchn job: job {}: not told: {e:#}", job.id),
+        let check = is_check(&job, check_command(config.as_ref(), &r.project).as_deref());
+        let owner_is_sous = crate::sous::of_task(home, job.owner.as_str()).is_some();
+        for note in notes(&job, &r, check, owner_is_sous) {
+            let whom = match (note.to, owner_is_sous) {
+                (Hearer::Owner, false) => job.owner.to_string(),
+                (Hearer::Owner, true) | (Hearer::Sous, _) => "its sous-chef".into(),
+            };
+            if !confirm {
+                println!("would tell {whom}: {}", note.text);
+                continue;
+            }
+            let root = owner_root(home, &job.owner);
+            let to = match (note.to, owner_is_sous, root.as_deref()) {
+                (Hearer::Owner, false, _) => To::Task(&job.owner),
+                (Hearer::Owner, true, Some(root)) | (Hearer::Sous, _, Some(root)) => To::Sous(root),
+                (Hearer::Owner, true, None) | (Hearer::Sous, _, None) => {
+                    eprintln!(
+                        "kitchn job: job {}: its owner {} is unknown",
+                        job.id, job.owner
+                    );
+                    continue;
+                }
+            };
+            match tell(to, &note.text) {
+                Ok(Reach::Told) => note_told(home, &note.told)?,
+                Ok(Reach::Nobody) => {
+                    eprintln!(
+                        "kitchn job: job {}: {whom} is gone or closed: nobody was told how it ended",
+                        job.id
+                    );
+                    note_told(home, &note.told)?;
+                }
+                Ok(Reach::Later) => {}
+                Err(e) => eprintln!("kitchn job: job {}: {whom} not told: {e:#}", job.id),
+            }
         }
     }
     Ok(())
@@ -1125,15 +1275,57 @@ impl Drop for SweepLock {
 }
 
 /// Records what `told` says was told, on the record as it is now, under
-/// the house lock; a record forgotten meanwhile stays forgotten.
+/// the house lock: a mark it sets is kept, one it lacks is left as it is.
+/// A record forgotten meanwhile stays forgotten.
 fn note_told(home: &Home, told: &Job) -> Result<()> {
     let _lock = home.lock()?;
     let Ok(mut fresh) = load(home, told.id) else {
         return Ok(());
     };
-    fresh.failure_told.clone_from(&told.failure_told);
-    fresh.quiet_told = told.quiet_told;
+    if told.owner_told.is_some() {
+        fresh.owner_told.clone_from(&told.owner_told);
+    }
+    if told.sous_told.is_some() {
+        fresh.sous_told.clone_from(&told.sous_told);
+    }
+    if told.quiet_told.is_some() {
+        fresh.quiet_told = told.quiet_told;
+    }
     save(home, &fresh)
+}
+
+/// Types `text` into `task`'s pane, under the house lock as `kitchn tell`
+/// does, so tidy never closes the pane between this look and the line; the
+/// task is stamped as ordered, so its state reads working while it lands.
+fn type_into_task(home: &Home, rex: &RexCli, task: &TaskId, text: &str) -> Result<Reach> {
+    let lock = home
+        .lock()
+        .context("the house is busy (another kitchn holds its lock)")?;
+    let meta = match home.load(task) {
+        Ok(m) => m,
+        Err(kitchn_core::Error::NoTask(_)) => return Ok(Reach::Nobody),
+        Err(e) => return Err(e).with_context(|| format!("reading task {task}")),
+    };
+    if !meta.is_open() {
+        return Ok(Reach::Nobody);
+    }
+    let Some(block) = meta.block.clone() else {
+        return Ok(Reach::Later);
+    };
+    if !rex.pane_exists(&block)? {
+        return Ok(Reach::Later);
+    }
+    rex.clear_input(&block)
+        .and_then(|()| rex.send_line(&block, text))
+        .with_context(|| format!("Rex refused the line for task {task}"))?;
+    let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
+        m.extra.insert(
+            kitchn_core::ORDER_AT.into(),
+            kitchn_core::now_utc_precise().into(),
+        );
+    })?;
+    crate::activity::note(home, &meta, kitchn_core::ActivityKind::Event, text);
+    Ok(Reach::Told)
 }
 
 /// `kitchn job start`.
@@ -1279,19 +1471,24 @@ pub fn run_forget(id: JobId) -> Result<()> {
     Ok(())
 }
 
-/// `kitchn job sweep [--confirm]` (the watcher's): tells each sous-chef once
-/// about a job of its project that failed or went quiet.
+/// `kitchn job sweep [--confirm]` (the watcher's): tells once how each
+/// job ended, to the task or sous-chef that started it and, for a failure
+/// or a check, to its sous-chef; and a sous-chef once about a job of its
+/// project gone quiet.
 ///
 /// # Errors
 /// When the jobs cannot be listed or a record cannot be saved.
 pub fn run_sweep(confirm: bool) -> Result<()> {
     let home = Home::from_env()?;
-    sweep_in(&home, confirm, &mut |root, text| {
-        crate::sous::tell(
+    let rex = RexCli::from_env();
+    sweep_in(&home, confirm, &mut |to, text| match to {
+        To::Sous(root) => crate::sous::tell(
             root,
             &crate::outbox::Sender::Kitchn(crate::outbox::Source::Job),
             text,
         )
+        .map(|()| Reach::Told),
+        To::Task(task) => type_into_task(&home, &rex, task, text),
     })
 }
 
@@ -1646,7 +1843,8 @@ mod tests {
         let (failed, mut c1) = start(&home, tmp.path(), &["false"]);
         reap(&mut c1);
         wait_state(&failed, JobState::Failed(FailedBy::Exit(1)));
-        let mut forget_meanwhile = |_: &Path, _: &str| forget_in(&home, failed.id).map(drop);
+        let mut forget_meanwhile =
+            |_: To<'_>, _: &str| forget_in(&home, failed.id).map(|_| Reach::Told);
         sweep_in(&home, true, &mut forget_meanwhile).unwrap_or_else(|e| unreachable!("{e:#}"));
         assert!(load(&home, failed.id).is_err(), "the sweep brought it back");
         assert!(!record_path(&home, failed.id).exists());
@@ -1777,7 +1975,8 @@ mod tests {
                 cwd: PathBuf::from("/elsewhere"),
                 exit_file: None,
                 stopped_at: None,
-                failure_told: None,
+                owner_told: None,
+                sous_told: None,
                 quiet_told: None,
                 watch: Watch::default(),
                 log_from: 0,
@@ -2005,14 +2204,249 @@ mod tests {
         let job = watched(&home, &log, 1, patterns(None, Some("^ERROR"), None));
         let st = state(&job).unwrap_or_else(|e| unreachable!("{e:#}"));
         let r = row(&home, &job, Some(st), 100, None);
-        let (text, told) = alert(&job, &r).unwrap_or_else(|| unreachable!("not told"));
+        let due = notes(&job, &r, false, false);
+        let texts: Vec<(Hearer, &str)> = due.iter().map(|n| (n.to, n.text.as_str())).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(
-            text.starts_with(
-                "kitchn job: job 1 (poster) of t1 failed (fail line); last line: ERROR: quota;"
-            ),
-            "{text}"
+            texts.iter().any(|(to, t)| *to == Hearer::Owner
+                && t.starts_with(
+                    "kitchn job: your job 1 (poster) failed: its fail line; last line: ERROR: quota;"
+                )),
+            "{texts:?}"
         );
-        assert!(alert(&told, &r).is_none(), "told twice");
+        assert!(
+            texts.iter().any(|(to, t)| *to == Hearer::Sous
+                && t.starts_with(
+                    "kitchn job: job 1 (poster) of t1 failed: its fail line; last line: ERROR: quota;"
+                )),
+            "{texts:?}"
+        );
+        let mut told = job.clone();
+        for n in &due {
+            told.owner_told = told.owner_told.or_else(|| n.told.owner_told.clone());
+            told.sous_told = told.sous_told.or_else(|| n.told.sous_told.clone());
+        }
+        assert!(notes(&told, &r, false, false).is_empty(), "told twice");
+    }
+
+    /// Every sweep line, with where it went.
+    type Heard = std::cell::RefCell<Vec<(String, String)>>;
+
+    /// A teller that records each line in `heard` and answers `reach`.
+    fn hears<'a>(
+        heard: &'a Heard,
+        reach: &'a std::cell::Cell<Reach>,
+    ) -> impl FnMut(To<'_>, &str) -> Result<Reach> + 'a {
+        |to, text| {
+            let whom = match to {
+                To::Sous(root) => format!("sous {}", root.display()),
+                To::Task(task) => format!("task {task}"),
+            };
+            heard.borrow_mut().push((whom, text.to_owned()));
+            Ok(reach.get())
+        }
+    }
+
+    #[test]
+    fn every_end_is_told_once_to_its_starter_and_a_check_s_to_its_sous_chef() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let mut config = Config::default();
+        config.projects.insert(
+            "shop".into(),
+            serde_json::from_value(serde_json::json!({ "checkCommand": "cargo xtest" }))
+                .unwrap_or_else(|e| unreachable!("{e}")),
+        );
+        config.save(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        let done = patterns(Some("^DONE"), Some("^ERROR"), None);
+        let ended = |name: &str, command: &[&str], n: &str| {
+            let log = tmp.path().join(format!("{n}.log"));
+            fs::write(&log, "DONE all 12\n").unwrap_or_else(|e| unreachable!("{e}"));
+            let mut job = watched(&home, &log, 1, done.clone());
+            job.name = name.into();
+            job.command = words(command);
+            save(&home, &job).unwrap_or_else(|e| unreachable!("{e:#}"));
+            job
+        };
+        let poster = ended("poster", &["python3", "post.py"], "a");
+        let check = ended("just check", &["just", "check"], "b");
+        let named = ended("tests", &["cargo", "xtest", "--all"], "c");
+        let mut stopped = ended("lint", &["cargo", "check"], "d");
+        stopped.stopped_at = Some(utc_from_unix(5));
+        save(&home, &stopped).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let heard = Heard::default();
+        let reach = std::cell::Cell::new(Reach::Told);
+        sweep_in(&home, false, &mut hears(&heard, &reach))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(heard.borrow().is_empty(), "a preview tells nothing");
+        for _ in 0..2 {
+            sweep_in(&home, true, &mut hears(&heard, &reach))
+                .unwrap_or_else(|e| unreachable!("{e:#}"));
+        }
+        let heard = heard.into_inner();
+        let to_task: Vec<&str> = heard
+            .iter()
+            .filter(|(w, _)| w == "task t1")
+            .map(|(_, t)| t.as_str())
+            .collect();
+        let to_sous: Vec<&str> = heard
+            .iter()
+            .filter(|(w, _)| w == "sous /src/shop")
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(heard.len(), 5, "{heard:?}");
+        // Each end its starter hears once, a stopped one never.
+        for job in [&poster, &check, &named] {
+            let line = format!(
+                "kitchn job: your job {} ({}) ended: its done line; last line: DONE all 12; log: {}",
+                job.id,
+                job.name,
+                job.log.display()
+            );
+            assert!(to_task.contains(&line.as_str()), "{line}\n{to_task:?}");
+        }
+        // A check, by its words or the project's checkCommand, reaches the
+        // sous-chef too; a plain job that ended well does not.
+        assert_eq!(to_sous.len(), 2, "{to_sous:?}");
+        assert!(to_sous.iter().any(|t| t.starts_with(&format!(
+            "kitchn job: job {} (just check) of t1 ended: its done line;",
+            check.id
+        ))));
+        assert!(to_sous.iter().any(|t| t.contains("(tests) of t1 ended")));
+        assert!(load(&home, stopped.id).is_ok_and(|j| j.owner_told.is_none()));
+    }
+
+    #[test]
+    fn an_end_waits_for_its_task_s_tab_and_a_gone_task_is_not_waited_for() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let log = tmp.path().join("w.log");
+        fs::write(&log, "DONE\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let job = watched(&home, &log, 1, patterns(Some("^DONE"), None, None));
+        let heard = Heard::default();
+        let reach = std::cell::Cell::new(Reach::Later);
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            load(&home, job.id).is_ok_and(|j| j.owner_told.is_none()),
+            "still due"
+        );
+        reach.set(Reach::Nobody);
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(load(&home, job.id).is_ok_and(|j| j.owner_told.is_some()));
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(heard.borrow().len(), 2, "nobody left: not tried again");
+    }
+
+    #[test]
+    fn a_job_the_sous_chef_started_is_told_to_it_once() {
+        let (tmp, home) = home();
+        let log = tmp.path().join("w.log");
+        fs::write(&log, "ERROR: quota\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut job = watched(&home, &log, 1, patterns(None, Some("^ERROR"), None));
+        job.owner = id("shop-sous");
+        let r = row(&home, &job, state(&job).ok(), 100, None);
+        for check in [false, true] {
+            let due = notes(&job, &r, check, true);
+            assert_eq!(due.len(), 1, "{due:?}");
+            assert!(due.first().is_some_and(|n| n.to == Hearer::Owner
+                && n.text.contains("of shop-sous failed: its fail line")
+                && n.told.owner_told.is_some()
+                && n.told.sous_told.is_some()));
+        }
+    }
+
+    #[test]
+    fn a_record_from_before_ends_were_told_tells_none() {
+        let (tmp, home) = home();
+        let log = tmp.path().join("w.log");
+        let job = record(&home, "t1", &log, 1);
+        let mut value = serde_json::to_value(&job).unwrap_or_else(|e| unreachable!("{e}"));
+        if let Some(o) = value.as_object_mut() {
+            o.remove("ownerTold");
+            o.remove("sousTold");
+        }
+        let old: Job = serde_json::from_value(value).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(old.owner_told.is_some() && old.sous_told.is_some());
+        let r = row(
+            &home,
+            &old,
+            Some(JobState::Failed(FailedBy::Exit(1))),
+            100,
+            None,
+        );
+        assert!(notes(&old, &r, true, false).is_empty());
+        // A new record keeps its marks unset, written out.
+        let text = serde_json::to_string(&job).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("\"ownerTold\":null") && text.contains("\"sousTold\":null"));
+    }
+
+    #[test]
+    fn checks_are_told_by_name_command_or_check_command() {
+        let (tmp, home) = home();
+        let mut job = record(&home, "t1", &tmp.path().join("w.log"), 1);
+        assert!(!is_check(&job, None));
+        assert!(
+            !is_check(&job, Some("  ")),
+            "an empty checkCommand matches nothing"
+        );
+        assert!(is_check(&job, Some("post.py")));
+        job.name = "Typecheck".into();
+        assert!(is_check(&job, None));
+        job.name = "poster".into();
+        job.command = words(&["cargo", "clippy-check"]);
+        assert!(is_check(&job, None));
+        // A project's own checkCommand, else the global one.
+        let config: Config = serde_json::from_str(
+            r#"{"checkCommand":"make test","projects":{"shop":{"checkCommand":"npm test"}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            check_command(Some(&config), "shop").as_deref(),
+            Some("npm test")
+        );
+        assert_eq!(
+            check_command(Some(&config), "blog").as_deref(),
+            Some("make test")
+        );
+        assert_eq!(check_command(None, "shop"), None);
+    }
+
+    #[test]
+    fn an_end_is_typed_into_its_task_s_open_tab() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "t1", "role": "cook", "repo": "acme/shop", "root": "/src/shop",
+            "agent": "claude", "block": "block:1",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let open_dir = tmp.path().join("open");
+        fs::create_dir_all(&open_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let open = crate::test_rex::script(&open_dir, "  *) exit 0 ;;");
+        let line = "kitchn job: your job 21 (just check) ended: exit 0; last line: ok";
+        let typed = type_into_task(&home, &open, &id("t1"), line);
+        assert_eq!(typed.ok(), Some(Reach::Told));
+        assert!(
+            crate::test_rex::calls(&open_dir)
+                .contains(&format!("send -s block:1 -b block:1 {line}"))
+        );
+        assert!(
+            home.load(&id("t1"))
+                .is_ok_and(|m| m.extra.contains_key(kitchn_core::ORDER_AT))
+        );
+        let closed_dir = tmp.path().join("closed");
+        fs::create_dir_all(&closed_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let closed = crate::test_rex::script(&closed_dir, "  'block inspect'*|*process) exit 3 ;;");
+        assert_eq!(
+            type_into_task(&home, &closed, &id("t1"), line).ok(),
+            Some(Reach::Later)
+        );
+        assert!(!crate::test_rex::calls(&closed_dir).contains("send "));
+        assert_eq!(
+            type_into_task(&home, &open, &id("t9"), line).ok(),
+            Some(Reach::Nobody)
+        );
     }
 
     fn set_age(path: &Path, secs: u64) {
@@ -2131,43 +2565,53 @@ mod tests {
         reap(&mut c3);
         wait_state(&ended, JobState::Ended(EndedBy::Exit));
         set_age(&quiet.log, 3 * 3600);
-        let told: std::cell::RefCell<Vec<(PathBuf, String)>> = std::cell::RefCell::default();
-        let mut tell = |root: &Path, text: &str| {
-            told.borrow_mut()
-                .push((root.to_path_buf(), text.to_owned()));
-            Ok(())
-        };
-        sweep_in(&home, false, &mut tell).unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert!(told.borrow().is_empty(), "a preview tells nothing");
-        sweep_in(&home, true, &mut tell).unwrap_or_else(|e| unreachable!("{e:#}"));
-        sweep_in(&home, true, &mut tell).unwrap_or_else(|e| unreachable!("{e:#}"));
-        let texts: Vec<String> = told.borrow().iter().map(|(_, t)| t.clone()).collect();
-        assert_eq!(texts.len(), 2, "{texts:?}");
+        let heard = Heard::default();
+        let reach = std::cell::Cell::new(Reach::Told);
+        sweep_in(&home, false, &mut hears(&heard, &reach))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(heard.borrow().is_empty(), "a preview tells nothing");
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let sous: Vec<String> = heard
+            .borrow()
+            .iter()
+            .filter(|(w, _)| w == "sous /src/shop")
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert_eq!(sous.len(), 2, "{sous:?}");
         assert!(
-            texts
-                .iter()
+            sous.iter()
                 .all(|t| t.contains("job") && t.contains("of t1"))
         );
         assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("failed (exit 2)") && t.contains("bad gateway"))
+            sous.iter()
+                .any(|t| t.contains("failed: exit 2") && t.contains("bad gateway"))
         );
         assert!(
-            texts
-                .iter()
+            sous.iter()
                 .any(|t| t.contains("written nothing to its log for 180m"))
         );
+        // Its task hears how each of its ended jobs ended.
+        let task: Vec<String> = heard
+            .borrow()
+            .iter()
+            .filter(|(w, _)| w == "task t1")
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert_eq!(task.len(), 2, "{task:?}");
         assert!(
-            told.borrow()
-                .iter()
-                .all(|(r, _)| r == Path::new("/src/shop"))
+            task.iter()
+                .any(|t| t.contains(&format!("your job {} (sh) failed: exit 2", failed.id)))
+        );
+        assert!(
+            task.iter()
+                .any(|t| t.contains(&format!("your job {} (true) ended: exit 0", ended.id)))
         );
         // Its log changes, then goes quiet again: told again.
         fs::write(&quiet.log, "alive\n").unwrap_or_else(|e| unreachable!("{e}"));
         set_age(&quiet.log, 2 * 3600);
-        sweep_in(&home, true, &mut tell).unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert_eq!(told.borrow().len(), 3);
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(heard.borrow().len(), 5);
     }
 
     #[test]
@@ -2176,16 +2620,18 @@ mod tests {
         let (failed, mut c1) = start(&home, tmp.path(), &["false"]);
         reap(&mut c1);
         wait_state(&failed, JobState::Failed(FailedBy::Exit(1)));
-        let mut fail = |_: &Path, _: &str| -> Result<()> { bail!("rex is down") };
+        let mut fail = |_: To<'_>, _: &str| -> Result<Reach> { bail!("rex is down") };
         sweep_in(&home, true, &mut fail).unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert!(load(&home, failed.id).is_ok_and(|j| j.failure_told.is_none()));
+        assert!(
+            load(&home, failed.id).is_ok_and(|j| j.owner_told.is_none() && j.sous_told.is_none())
+        );
         let mut n = 0;
-        let mut count = |_: &Path, _: &str| {
+        let mut count = |_: To<'_>, _: &str| {
             n += 1;
-            Ok(())
+            Ok(Reach::Told)
         };
         sweep_in(&home, true, &mut count).unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert_eq!(n, 1);
+        assert_eq!(n, 2, "its task and its sous-chef");
     }
 
     #[test]

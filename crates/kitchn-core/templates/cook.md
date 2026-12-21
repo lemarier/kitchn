@@ -93,7 +93,10 @@ that runs for hours, a keep-alive loop) with
 with `nohup` or `&`: the board then shows it, and your tab stays open while it
 runs. `{{ kitchn }} job list` shows it; `{{ kitchn }} job stop <n> --confirm`
 stops it. Add `--progress-pattern '<re with (\d+)>' --total <n>` when its log
-counts what it does, so the board shows how far it is.
+counts what it does, so the board shows how far it is. When it ends, kitchn
+types a line starting `kitchn job: your job` into this terminal saying how
+(`ended: exit 0`, `failed: exit 2`, `gone`) and its last line: act on it, as
+on an order.
 
 {% include "parts/fan-out.md" %}
 ## Progress

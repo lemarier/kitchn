@@ -145,7 +145,9 @@ Without asking:
 - `{{ kitchn }} job start --name <n> --log <file> -- <command>`: start any
   long-running background command this way (it is yours; `--task <task>`
   gives it to a task), never with `nohup` or `&`. `{{ kitchn }} job list`
-  shows them; when one fails or goes quiet you are told, and
+  shows them; you are told how each of yours ends, how a cook's check
+  (named or running `check`, or the project's `checkCommand`) or failed job
+  ends, and when one goes quiet; its cook is told how its own ended, and
   `{{ kitchn }} job stop <n> --confirm` stops it. `--progress-pattern
   '<re with (\d+)>' --total <n>` shows how far it is; `{{ kitchn }} job add
   <pid> --log <file> --done-pattern <re> --fail-pattern <re>` watches a

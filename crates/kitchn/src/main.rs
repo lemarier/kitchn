@@ -922,8 +922,9 @@ enum JobAction {
         /// The job, from kitchn job list.
         id: jobs::JobId,
     },
-    /// Tell each sous-chef once about a job that failed or went quiet (the
-    /// watcher runs it; a preview without --confirm).
+    /// Tell once how each job ended, to the task that started it and, for a
+    /// check or a failure, to its sous-chef; and a sous-chef about a job gone
+    /// quiet (the watcher runs it; a preview without --confirm).
     #[command(hide = true)]
     Sweep {
         /// Tell; without this, only print.

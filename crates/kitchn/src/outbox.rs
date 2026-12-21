@@ -263,7 +263,7 @@ pub enum Source {
     Board,
     /// A run that failed: retried once, or asked about.
     Incident,
-    /// A background job that failed or went quiet.
+    /// A background job that ended or went quiet.
     Job,
     /// A branch sent back while landing: by the pass, or by its batch's
     /// checks.

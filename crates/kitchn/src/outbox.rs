@@ -115,6 +115,18 @@ impl Key {
         Ok(Self::Line(checked(&format!("board-exits-{digest:016x}"))?))
     }
 
+    /// The key of the answer to `task`'s questions `ns`: a fixed-length
+    /// hash of both, so an answer queued again after a stop keeps one
+    /// line, typed once.
+    ///
+    /// # Errors
+    /// Never in practice: the key is hex digits.
+    pub fn answer(task: &TaskId, ns: &[u32]) -> Result<Self> {
+        let ns: Vec<String> = ns.iter().map(u32::to_string).collect();
+        let digest = fnv1a(format!("{task}\0{}", ns.join(",")).as_bytes());
+        Ok(Self::Line(checked(&format!("answer-{digest:016x}"))?))
+    }
+
     /// A CI-failure key for `task`'s pull request `pr` at `head`.
     ///
     /// # Errors
@@ -894,6 +906,17 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_key_is_the_same_for_the_same_questions_only() {
+        let task = |t: &str| ok(TaskId::new(t).map_err(anyhow::Error::from));
+        let key = |t: &str, ns: &[u32]| ok(Key::answer(&task(t), ns));
+        assert_eq!(key("shop-sous", &[1]), key("shop-sous", &[1]));
+        assert_ne!(key("shop-sous", &[1]), key("shop-sous", &[2]));
+        assert_ne!(key("shop-sous", &[1, 2]), key("shop-sous", &[12]));
+        assert_ne!(key("shop-sous", &[1]), key("cafe-sous", &[1]));
+        assert_ne!(key("shop-sous", &[]), key("shop-sous", &[1]));
+    }
+
+    #[test]
     fn keys_round_trip_and_unsafe_names_are_refused() {
         for key in [
             news(),
@@ -901,6 +924,10 @@ mod tests {
             ok(Key::context_stale("abc123")),
             ok(Key::context_draft(&"shop-context-1@0123456789abcdef")),
             Key::line(),
+            ok(Key::answer(
+                &ok(TaskId::new("shop-sous").map_err(anyhow::Error::from)),
+                &[3, 4],
+            )),
             ok(Key::ci_failed(
                 &ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)),
                 42,

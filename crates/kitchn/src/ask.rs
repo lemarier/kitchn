@@ -407,16 +407,29 @@ pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Resu
     )
 }
 
-/// Answers are typed only into a sous-chef agent that said it runs in
-/// `block`: a restored shell would run the answer as a command.
-fn sous_agent_runs(home: &Home, rex: &RexCli, name: &str, block: &BlockId) -> Result<()> {
+/// What `kitchn answer` says when the sous-chef gets the answer later.
+pub const QUEUED: &str = "queued: delivered when the sous-chef is identified";
+
+/// How the sous-chef gets an answer.
+enum Echo {
+    /// Typed into its agent, in this pane, now.
+    Typed(BlockId),
+    /// Kept in its outbox, typed once its agent is identified.
+    Queued,
+}
+
+/// Answers are typed only into a sous-chef agent identified in `block`: a
+/// restored shell would run the answer as a command. A program not
+/// identified (yet) gets it through the outbox, which types it once it is.
+fn sous_echo(home: &Home, rex: &RexCli, name: &str, block: BlockId) -> Result<Echo> {
     use crate::board_keep::Running;
-    match crate::board_keep::agent(rex, home, name, Some(block)) {
-        Running::Ours => Ok(()),
+    match crate::board_keep::agent(rex, home, name, Some(&block)) {
+        Running::Ours => Ok(Echo::Typed(block)),
+        Running::Unidentified | Running::Unknown => Ok(Echo::Queued),
         Running::Missing => {
             bail!("the sous-chef's tab is closed: kitchn souschef, then answer again")
         }
-        running @ (Running::Idle { .. } | Running::Unidentified | Running::Unknown) => bail!(
+        running @ Running::Idle { .. } => bail!(
             "the sous-chef's pane shows {running}, not its agent: kitchn souschef, then answer again"
         ),
     }
@@ -459,9 +472,8 @@ fn answer_in(
             return Ok(());
         }
         let echo = if echo_to_sous(id, by, caller) {
-            let block = sous.block.context("the sous-chef has no tab")?;
-            sous_agent_runs(home, rex, &sous.name, &block)?;
-            Some(block)
+            let block = sous.block.clone().context("the sous-chef has no tab")?;
+            Some(sous_echo(home, rex, &sous.name, block)?)
         } else {
             None
         };
@@ -470,9 +482,23 @@ fn answer_in(
         let answered =
             kitchn_core::claim_answer(home, &held, &task, pick, &text, by.recorded(), &now_utc())?;
         let qs = numbered(&answered);
-        if let Some(block) = echo {
-            rex.send_line(&block, &format!("Answer from {who} ({qs}): {text}"))
-                .with_context(|| undelivered(&qs, "the sous-chef's tab"))?;
+        let line = format!("Answer from {who} ({qs}): {text}");
+        match &echo {
+            Some(Echo::Typed(block)) => rex
+                .send_line(block, &line)
+                .with_context(|| undelivered(&qs, "the sous-chef's tab"))?,
+            // Handed to the outbox, it is delivered once: the answer counts
+            // as delivered, so answering again cannot queue it twice, and a
+            // retry after a stop here replaces the line under its key.
+            Some(Echo::Queued) => crate::outbox::queue(
+                home,
+                &crate::sous::Sous::new(home, &sous.name),
+                &crate::outbox::Key::answer(&task, &answered)?,
+                &crate::outbox::Sender::Kitchn(crate::outbox::Source::Board),
+                &line,
+            )
+            .with_context(|| format!("{qs} was not queued for the sous-chef; answer again"))?,
+            None => {}
         }
         kitchn_core::answer_delivered(home, &held, &task, &answered)?;
         print!(
@@ -485,6 +511,9 @@ fn answer_in(
                 None
             )
         );
+        if matches!(echo, Some(Echo::Queued)) {
+            println!("  {QUEUED}");
+        }
         return Ok(());
     }
     let mut meta = home.load(&task)?;
@@ -765,6 +794,52 @@ mod tests {
             .map(|q| q.n)
             .collect();
         assert_eq!(open, [2], "Q2 is untouched");
+    }
+
+    #[test]
+    fn an_answer_to_a_sous_chef_not_identified_is_recorded_and_queued() {
+        // A sous-chef started before agent records: no record, and the
+        // pane's program (pid 5, not this user's) shows no KR_TASK.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = sous_with_questions(tmp.path());
+        std::fs::remove_file(home.root().join("beats/eu-sous.json"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let choice = "yes, after the switch-over";
+        let sent = answer_in(
+            &home,
+            &rex,
+            "eu-sous",
+            Some(1),
+            choice,
+            AnswerBy::Owner,
+            None,
+        );
+        assert!(sent.is_ok(), "{sent:?}");
+        assert!(typed(tmp.path()).is_empty(), "nothing typed");
+        let q1 = kitchn_core::questions(&home, &id)
+            .into_iter()
+            .find(|q| q.n == 1)
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(q1.delivered(), Some(choice), "recorded");
+        let outbox = home.root().join("sous/eu/outbox");
+        let queued: Vec<String> = std::fs::read_dir(&outbox)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+            .collect();
+        let line = format!("Answer from {} (Q1): {choice}", owner(&home));
+        assert!(
+            matches!(queued.as_slice(), [one] if one.contains(&line)),
+            "{queued:?}"
+        );
+        // Under the question's own key: queued again after a stop, it is
+        // the same line, not a second one.
+        let key = crate::outbox::Key::answer(&id, &[1]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(outbox.join(format!("{key}.json")).is_file());
+        // Answered again: refused, and not queued twice.
+        let again = answer_in(&home, &rex, "eu-sous", Some(1), "no", AnswerBy::Owner, None);
+        assert!(again.is_err());
+        let count = std::fs::read_dir(&outbox).map_or(0, Iterator::count);
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1301,12 +1376,9 @@ mod tests {
 
     #[test]
     fn an_answer_is_never_typed_into_a_pane_its_agent_did_not_identify() {
-        // A restored shell, another program, a Rex that cannot say.
-        for arm in [
-            r#"  *process) echo '{"child":{"pid":7,"name":"login"},"foreground":{"pid":8,"name":"zsh","argv0":"-zsh"}}'; exit 0 ;;"#,
-            r#"  *process) echo '{"foreground":{"pid":9,"name":"vim"}}'; exit 0 ;;"#,
-            "  *process) exit 1 ;;",
-        ] {
+        // A restored shell: refused, the answer left open.
+        {
+            let arm = r#"  *process) echo '{"child":{"pid":7,"name":"login"},"foreground":{"pid":8,"name":"zsh","argv0":"-zsh"}}'; exit 0 ;;"#;
             let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
             let (home, _, id) = sous_with_questions(tmp.path());
             let rex = crate::test_rex::script(tmp.path(), &format!("{arm}\n  *) exit 0 ;;"));
@@ -1331,6 +1403,36 @@ mod tests {
                     .all(|q| q.is_open() && !q.delivering),
                 "{arm}: still pending, unclaimed"
             );
+        }
+        // Another program, a Rex that cannot say: recorded, and queued
+        // for when the agent is identified.
+        for arm in [
+            r#"  *process) echo '{"foreground":{"pid":9,"name":"vim"}}'; exit 0 ;;"#,
+            "  *process) exit 1 ;;",
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, _, id) = sous_with_questions(tmp.path());
+            let rex = crate::test_rex::script(tmp.path(), &format!("{arm}\n  *) exit 0 ;;"));
+            let sent = answer_in(
+                &home,
+                &rex,
+                "eu-sous",
+                Some(1),
+                "yes",
+                AnswerBy::Owner,
+                None,
+            );
+            assert!(sent.is_ok(), "{arm}: {sent:?}");
+            assert!(typed(tmp.path()).is_empty(), "{arm}");
+            assert!(
+                kitchn_core::questions(&home, &id)
+                    .iter()
+                    .any(|q| q.n == 1 && q.delivered() == Some("yes")),
+                "{arm}: recorded"
+            );
+            let queued =
+                std::fs::read_dir(home.root().join("sous/eu/outbox")).map_or(0, Iterator::count);
+            assert_eq!(queued, 1, "{arm}");
         }
     }
 

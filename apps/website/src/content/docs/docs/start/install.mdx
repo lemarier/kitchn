@@ -1,0 +1,137 @@
+---
+title: Install
+description: What kitchn needs, how to install it on macOS, and how to start it in a project.
+---
+
+import { Code } from "@astrojs/starlight/components";
+import { agentPrompt, build, check, setup, start } from "../../../../data/install";
+
+kitchn runs on macOS (Apple Silicon or Intel) with the Rex terminal app.
+There is no Linux build and no crates.io release. kitchn is in development:
+build it from source today.
+
+## Install with your agent
+
+Paste this into Claude Code or Codex:
+
+<Code code={agentPrompt} lang="text" />
+
+The agent reads [install.txt](/install.txt), the steps on this page written
+for an agent. It checks your Mac and says what is missing, gives you the Rex
+download link instead of installing anything itself, builds kitchn, has you
+answer `kitchn setup`'s questions, starts your first project, and asks what
+you want done first, which it hands to the sous-chef. Then it stops with a
+summary. To answer your questions along the way it reads
+[llms-full.txt](/llms-full.txt), these docs as plain text
+([llms.txt](/llms.txt) points to smaller parts). It asks before every install or change, never uses `sudo`, never
+edits your shell or editor configuration, and never touches your
+credentials.
+
+## What you need
+
+- macOS with the Rex terminal app installed.
+- [Claude Code](https://claude.com/claude-code) (`claude`), logged in.
+  [Codex](https://github.com/openai/codex) is optional: it inspects Claude's
+  work and reviews pull requests.
+- git.
+- The CLI for where your code lives, logged in:
+
+  | Code host | CLI |
+  | --- | --- |
+  | GitHub | `gh` |
+  | GitLab (gitlab.com or self-hosted) | `glab` |
+  | Azure DevOps | `az` with the `azure-devops` extension |
+
+  A repository without a remote works too, with written tasks only.
+- To build from source: rustup and [just](https://just.systems).
+
+## Install the binary
+
+:::caution[In development]
+kitchn has no published release yet, and install.sh has nothing to download
+until the first one. Build from source for now.
+:::
+
+### Build from source
+
+<Code code={build.join("\n")} lang="sh" />
+
+`just install` runs `cargo install --path crates/kitchn --locked --force` and
+puts `kitchn` in `~/.cargo/bin`. Run that command yourself if you do not use
+just. rustup installs the toolchain the repository pins in
+`rust-toolchain.toml`. Make sure `~/.cargo/bin` is on your `PATH`.
+
+To update, pull and run `just install` again.
+
+### The curl installer (once releases exist)
+
+When the first release is published, this installs it:
+
+```sh
+curl -fsSL https://getkitchn.com/install.sh | sh
+```
+
+To read the script before it runs:
+
+```sh
+curl -fsSLO https://getkitchn.com/install.sh
+less install.sh
+sh install.sh
+```
+
+The script picks the Apple Silicon or Intel build, checks it against the
+release's `SHA256SUMS`, and puts `kitchn` in `~/.local/bin`. If that folder
+is not on your `PATH`, it says how to add it. It stops if Rex or git is
+missing, and it never uses `sudo`.
+
+| Variable | Does |
+| --- | --- |
+| `KITCHN_VERSION` | Install this release, such as `0.3.0`, instead of the latest. |
+| `KITCHN_INSTALL_DIR` | Install into this folder instead of `~/.local/bin`. |
+
+## Set up
+
+Run this once, in a Rex tab:
+
+<Code code={setup} lang="sh" />
+
+On a terminal it opens a form; piped, it asks plain questions. It writes your
+settings to `~/.kitchn-rex/config.json`, checks the tools above (Rex, git,
+claude and codex, and gh or glab when they are there), and installs the
+engineering standards briefs refer to.
+
+It also installs kitchn's own skill, `kitchn-rex`, which is built into the
+binary: its instructions for the agents and its Rex scripts go into
+`~/.kitchn-rex/skill/current`. Once you say yes, it links Claude Code's
+`~/.claude/skills/kitchn-rex` to it, and Codex's `~/.codex/skills/kitchn-rex`
+when Codex is installed, and adds a block to Rex's `init.lua` that loads the
+palette from it (keeping the old file as `init.lua.before-kitchn`). A folder
+or link of your own at either path is left alone: setup says what it found
+and how to clear it.
+
+After you upgrade kitchn, `kitchn setup --check` shows the installed skill
+next to the new binary's version, and `kitchn setup` updates it. Its Stations
+section picks which agent and model work each station.
+[Settings](/docs/reference/settings/) lists every field.
+
+## Start kitchn in a project
+
+<Code code={["cd ~/dev/acme-web", start].join("\n")} lang="sh" />
+
+kitchn says where the repository is hosted (GitHub, GitLab, Azure DevOps or
+git only), starts its watcher, and opens the sous-chef in a Rex tab with the
+board above it. If Claude Code or Codex has not trusted the repository yet, it
+tells you to open that agent there once and accept the trust prompt. Run it in a folder that
+holds several checkouts to start a
+[workspace](/docs/guides/code-hosts/#workspaces). Run `kitchn new` again any
+time to reopen what was closed.
+
+Nothing starts an agent before this, and the sous-chef asks before every cook
+it starts.
+
+## Check the install
+
+<Code code={[check.version, check.help].join("\n")} lang="sh" />
+
+Next: [your first kitchen](/docs/start/quickstart/) walks through setup, a
+first cook, its inspection and landing.

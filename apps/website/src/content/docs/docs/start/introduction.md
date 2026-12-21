@@ -3,6 +3,9 @@ title: Introduction
 description: What kitchn is, how it works on Rex, and what it never does on its own.
 ---
 
+kitchn is in development and has no published release yet; you build it from
+source. See [Install](/docs/start/install/).
+
 kitchn turns your coding agents into a brigade. Each task goes to one cook
 with its own worktree and branch, the other agent checks the result read only,
 and nothing leaves your machine until you say yes to that one action.
@@ -23,8 +26,8 @@ or your words.
 When a cook has a question, it asks the sous-chef with `kitchn ask`. What
 the sous-chef can't answer lands on the board's Questions view for you.
 Finished work is inspected by the other agent, read only, before anything is
-pushed. The watcher keeps
-the board current, delivers inspections to their cooks, and closes tabs that
+pushed; `kitchn land` then pushes a reviewed branch through fixed checks. The
+watcher keeps the board current, delivers inspections to their cooks, and closes tabs that
 are done.
 
 A folder of several checkouts starts as one **workspace**: one sous-chef and
@@ -59,6 +62,6 @@ cooks work in their own worktrees and commit on their own branches.
 ## Next
 
 - [Install](/docs/start/install/) kitchn and what it needs.
-- [Two-minute setup](/docs/start/quickstart/): set up, start kitchn in a
-  repository and start your first cook.
+- [Your first kitchen](/docs/start/quickstart/): set up, start kitchn in a
+  repository, cook, inspect and land.
 - [The brigade](/docs/concepts/roles/): who does what.

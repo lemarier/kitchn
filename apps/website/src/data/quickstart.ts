@@ -1,4 +1,4 @@
-// The two-minute setup at /docs/start/quickstart/, one entry per step.
+// Your first kitchen, at /docs/start/quickstart/: one entry per step.
 //
 // Each terminal block holds at most one command, so its Copy button never
 // starts two things at once; conversation blocks have no Copy button.
@@ -11,11 +11,11 @@
 // Blocks marked `planned: true` show the intended behavior of features that
 // are still being built; deploys list any that remain.
 
+import { build, check, setup, start } from "./install";
 import type { TermLine } from "./terminal";
 
 const cmd = (text: string): TermLine => ({ tone: "cmd", text });
 const dim = (text: string): TermLine => ({ tone: "dim", text });
-const ok = (text: string): TermLine => ({ tone: "ok", text });
 const you = (text: string): TermLine => ({ tone: "you", text });
 
 /** Terminal session: a command and what it prints. */
@@ -50,57 +50,52 @@ export const steps: Step[] = [
   {
     id: "install",
     title: "Install kitchn",
-    lede: "Install the `kitchn` binary for your Mac, Apple Silicon or Intel. It goes into `~/.local/bin` and starts nothing on its own.",
+    lede: "kitchn has no published release yet, so build it from source. This needs rustup and just. It puts `kitchn` in `~/.cargo/bin` and starts nothing.",
     blocks: [
       {
         kind: "term",
         label: "In any terminal",
         lines: [
-          cmd("curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh"),
-          dim("Picks your Mac's build and checks it against the release's SHA256SUMS."),
-        ],
-      },
-      {
-        kind: "term",
-        label: "Before the first release: build from source",
-        lines: [
-          cmd(
-            "git clone --branch david/kitchn-rex-house https://github.com/lemarier/kitchn && cd kitchn && just install",
+          cmd(build.join(" && ")),
+          dim(
+            "Builds kitchn with the toolchain the repository pins. Make sure ~/.cargo/bin is on your PATH.",
           ),
-          dim("Builds kitchn into ~/.cargo/bin. Needs rustup and just."),
         ],
       },
       {
         kind: "term",
         label: "Check it",
-        lines: [cmd("kitchn --version"), ok("kitchn 0.2.0")],
+        lines: [cmd(check.version)],
       },
     ],
     worked: [
       "`kitchn --version` prints a version.",
-      "`kitchn --help` lists `new`, `cook` and `setup`.",
+      "`kitchn --help` lists `new`, `cook`, `land` and `setup`.",
+      "The curl installer at getkitchn.com/install.sh works once the first release is published.",
     ],
   },
   {
     id: "setup",
     title: "Set up",
-    lede: "Run `kitchn setup` in a Rex tab. It writes your settings, checks the tools kitchn needs, installs kitchn's skill, and asks before linking it for your agents and adding its palette to Rex.",
+    lede: "Run `kitchn setup` in a Rex tab. It writes your settings, checks the tools kitchn uses, and asks before adding its palette to Rex's `init.lua`.",
     blocks: [
       {
         kind: "term",
         label: "In a Rex tab",
         lines: [
-          cmd("kitchn setup"),
-          dim("Your name, branch prefix and which agent works each station,"),
-          dim("saved to ~/.kitchn-rex/config.json."),
-          dim("A check of claude, codex, git and your code host's CLI."),
-          dim("The kitchn-rex skill, linked for Claude and Codex if you say yes,"),
-          dim("and Rex's palette, changed only if you say yes."),
+          cmd(setup),
+          dim(
+            "A form for your name, branch prefix, the cooks' agent, and which agent and model work each station.",
+          ),
+          dim("Saved to ~/.kitchn-rex/config.json."),
+          dim("A check of Rex, gh, glab, claude and codex. Codex is optional."),
+          dim("kitchn's skill, linked for Claude and Codex if you say yes,"),
+          dim("and Rex's palette, added only if you say yes."),
         ],
       },
     ],
     worked: [
-      "`kitchn config` shows your settings and where they are stored; `kitchn config edit` opens them in your editor.",
+      "`kitchn config` shows your settings; `kitchn config edit` opens them in your editor.",
       "`kitchn setup --check` shows the skill as installed, linked and loaded.",
       "`kitchn setup --yes` keeps the current settings and answers yes, for scripts.",
     ],
@@ -114,7 +109,7 @@ export const steps: Step[] = [
         kind: "term",
         label: "In your repository, such as ~/dev/acme-web",
         lines: [
-          cmd("kitchn new"),
+          cmd(start),
           dim("Says where it is hosted: GitHub through gh, GitLab through glab,"),
           dim("Azure DevOps through az, or git only."),
           dim("Opens the sous-chef's tab, with the board above it."),
@@ -123,14 +118,14 @@ export const steps: Step[] = [
     ],
     worked: [
       "A Rex tab shows the board on top and the sous-chef below it.",
-      "The sous-chef tells you in a few lines what is running, what needs you, and what it suggests next.",
-      "Run `kitchn new` again any time to reopen them.",
+      "If Claude Code or Codex does not trust the repository yet, kitchn says so. Open that agent in the repository once and accept the trust prompt; it covers every kitchn worktree of the repository.",
+      "Run `kitchn new` again any time to reopen what was closed.",
     ],
   },
   {
     id: "cook",
     title: "Start a cook",
-    lede: "Tell the sous-chef what you want, or press `n` on the board. It asks before it starts anything, then a cook gets its own worktree, branch and tab.",
+    lede: "Tell the sous-chef what you want, or press `n` on the board. The sous-chef asks before it starts anything. A cook then gets its own worktree, branch and Rex tab, briefed with the issue or your words.",
     blocks: [
       {
         kind: "term",
@@ -148,10 +143,52 @@ export const steps: Step[] = [
       },
     ],
     worked: [
-      "A new tab runs the cook in a fresh worktree on a new branch, briefed with the issue or your words.",
-      "The board lists the task, and `kitchn status` shows its state.",
-      "When the cook finishes, the other agent inspects it read only before anything is pushed.",
-      "Pushing and opening the pull request wait for your yes on the board's Questions view or in the sous-chef's tab.",
+      "A new tab runs the cook on a new branch named with your branch prefix.",
+      "The cook edits and commits only in its own worktree. It never pushes or opens pull requests.",
+      "A repository without a code host takes written tasks only.",
+    ],
+  },
+  {
+    id: "board",
+    title: "Watch it on the board",
+    lede: "The board above the sous-chef lists each task and its stage, with what needs you first. You do not need to read the cook's terminal.",
+    blocks: [
+      {
+        kind: "term",
+        label: "In a shell",
+        lines: [
+          cmd("kitchn status"),
+          dim(
+            "Open tasks and their state. kitchn peek <task> shows a task's latest activity and screen.",
+          ),
+        ],
+      },
+    ],
+    worked: [
+      "On the board, `j` and `k` move through the list, Enter opens the focused task, and `o` jumps to its tab.",
+      "When a cook has a question it runs `kitchn ask` and stops. The sous-chef answers what its authority covers; the rest lands on the Questions view for you. Pick an option with its digit and confirm with Enter.",
+      "`q` quits the board. The agents keep running.",
+    ],
+  },
+  {
+    id: "inspect",
+    title: "Inspection and landing",
+    lede: "When a cook believes it is done, the other agent (Codex for a Claude cook) checks its commits read only, in a pane under the cook's tab. The cook fixes what is real. After you and the sous-chef have reviewed the branch, `kitchn land` pushes it.",
+    blocks: [
+      {
+        kind: "term",
+        label: "In the sous-chef's tab or a shell",
+        lines: [
+          cmd("kitchn land <task> --dry-run"),
+          dim("Runs the fixed checks on every commit and the read-only pass. Pushes nothing."),
+        ],
+      },
+    ],
+    worked: [
+      "An inspection ends in a verdict: `sound`, `revise` or `blocked`, with findings.",
+      "`kitchn land` refuses a branch with no recorded review of its exact tree. Only the project's sous-chef records one, with `kitchn land <task> --reviewed <sha>`.",
+      "Pushing and opening a pull request wait for your yes, one action at a time.",
+      "`kitchn tidy` and `kitchn dishwash` clean up finished tabs and worktrees, only with proof that nothing would be lost.",
     ],
   },
 ];

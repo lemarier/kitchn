@@ -8,7 +8,24 @@ them; `kitchn config` shows them, and `kitchn config edit` opens them in
 `$VISUAL`, `$EDITOR`, VS Code or the system's editor. Without the file, kitchn
 takes your first name and branch prefix from git's `user.name`, and so does a
 file that leaves `owner` or `branchPrefix` out. Any other missing key keeps
-its default. The board's Setup view edits the same file.
+its default. A key kitchn does not know is ignored, and dropped the next time
+kitchn saves the file. The board's Setup view edits the same file.
+
+The file is JSON with camelCase keys. It lives in kitchn's home, `~/.kitchn-rex`
+unless `KR_HOME` names another folder. kitchn refuses a file that is not valid
+JSON, or whose values it cannot use safely (see [Checks](#checks)).
+
+## Edit the settings
+
+| Command | Does |
+| --- | --- |
+| `kitchn setup` | A form on a terminal (questions otherwise): your name, branch prefix, GitHub account, the low-disk warning, the station agents and models, and the Rex palette. Nothing is saved until you confirm. |
+| `kitchn setup --yes` | Keeps the current settings and answers yes, for scripts. |
+| `kitchn setup <project>` | Sets one project's GitHub account, branch prefix and agent. |
+| `kitchn config` | Prints the file, its path and who works each station. If there is no file yet, it first writes one from git's defaults. |
+| `kitchn config edit` | Opens the file in `$VISUAL`, `$EDITOR`, VS Code (`code --wait`) or the system's text editor, then checks it and says `saved` or why it is not valid. |
+
+Setup does not change the other fields. Set them with `kitchn config edit`.
 
 ```json
 {
@@ -45,16 +62,16 @@ its default. The board's Setup view edits the same file.
 | `owner` | your first name from git's `user.name` | The owner's name, as briefs and messages use it ("ask Dana"). |
 | `branchPrefix` | `<first name>/`, else `kitchn/` | New branches start with this. |
 | `stations` | see below | Which agent and model work each station (below). |
-| `ghUser` | `gh`'s active account | The GitHub account kitchn and its agents use. |
+| `ghUser` | `gh`'s active account | The GitHub account (a login from `gh auth status`) kitchn and its agents use. A project with its own account gets a `gh` wrapper in its tabs. |
 | `skills` | none | Skills the briefs tell agents to use. A project's list replaces this one. |
 | `minFreeGb` | `50` | Below this many GB free, or a tenth of the disk, idle build output is trimmed after 15 minutes instead of `trimIdleHours`, largest first. |
 | `diskFloorGb` | `10` | Below this many GB free, every sous-chef and the System view are warned, with the biggest worktrees, at most every six hours. |
 | `trimIdleHours` | `2` | Build output in a kitchn worktree where no agent runs, no process works, and no file changed for this many hours is trimmed. `0`: only when space is low. |
 | `releaseAfterDays` | `3` | A finished, protected cook whose branch is pushed and this many days old is offered to the owner for release, with those whose pull request merged or closed. `0`: only merged or closed ones. |
 | `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. |
-| `boardShare` | `80` | The board's share of the sous-chef's tab, in percent; the agent gets the rest, below it. |
-| `buildJobs` | `0` | Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`). `0`: half the cores. |
-| `testThreads` | `0` | Parallel tests per test binary (`RUST_TEST_THREADS`). `0`: a quarter of the cores. |
+| `boardShare` | `80` | The board's share of the sous-chef's tab, in percent; the agent gets the rest, below it. Values are held between `20` and `90`. |
+| `buildJobs` | `0` | Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`). `0`: half the cores, at least 2. |
+| `testThreads` | `0` | Parallel tests per test binary (`RUST_TEST_THREADS`). `0`: a quarter of the cores, at least 2. |
 | `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef, once. Nothing is stopped automatically. `0`: never. |
 | `jobQuietMinutes` | `30` | A running background job (`kitchn job`) whose log has not changed for this long shows quiet on the board, and its sous-chef is told once. `0`: never. |
 | `quietMinutes` | `30` | A working cook with no ping, screen change or question for this long is asked for a status; still quiet after as long again, its sous-chef is told. `0`: never. |
@@ -68,7 +85,7 @@ its default. The board's Setup view edits the same file.
 | `commitCheckCommand` | none | The fast check `kitchn land` runs with `sh -c` on every commit before the pass, in a clean checkout. Unset, a repository with a `Cargo.toml` gets `cargo fmt --all --check && cargo check --all-targets -q`, and others get none. An empty string turns it off. A project can set its own. |
 | `landBatch` | `8` | The most tasks one `kitchn land` lands together. `--ready` leaves the others for the next batch. At least `1`. |
 | `landMinutes` | `120` | The longest one `kitchn land` runs, checks and pass included. Past it, what still runs is stopped and nothing is pushed. At least `1`. |
-| `projects` | none | Per-project overrides, keyed by the checkout's folder name (below). |
+| `projects` | none | Per-project overrides, keyed by the checkout's folder name ([below](#projects)). |
 
 ## Stations
 
@@ -130,12 +147,37 @@ is passed and no global model is taken. Setup only reads those files.
 ## Projects
 
 `projects` overrides settings for one project, keyed by its checkout's folder
-name the name the board shows. A project can set `ghUser`, `branchPrefix`,
-`stations`, `skills`, `checkCommand` and `commitCheckCommand`; anything it leaves out keeps the global value.
-`kitchn setup <project>` sets a project's GitHub account, branch prefix,
-review guide and agents for you. `warmTarget` names one of the project's
-worktrees whose build output the disk pass never trims, kept warm as a seed for
-new cooks.
+name, the name the board shows. Anything a project leaves out keeps the global
+value. These are the only fields a project can set:
+
+| Field | Overrides | Notes |
+| --- | --- | --- |
+| `ghUser` | `ghUser` | |
+| `branchPrefix` | `branchPrefix` | |
+| `stations` | `stations` | Merged station by station and field by field, as above. |
+| `skills` | `skills` | Replaces the global list; an empty list means no skills. |
+| `checkCommand` | `checkCommand` | |
+| `commitCheckCommand` | `commitCheckCommand` | |
+| `reviewGuide` | none | A skill's name or a file's absolute path that the project's reviews follow. Project only; see below. |
+| `warmTarget` | none | A path to one of the project's worktrees whose build output the disk pass never trims, kept warm as a seed for new cooks. Project only. |
+
+Every other field is global. `kitchn setup <project>` sets a project's GitHub
+account, branch prefix, review guide and agents for you.
+
+```json
+{
+  "projects": {
+    "acme-web": {
+      "ghUser": "dana-acme",
+      "branchPrefix": "acme/",
+      "stations": { "cook": { "agent": "codex", "model": "gpt-6-sol" } },
+      "skills": ["drafting"],
+      "checkCommand": "npm test",
+      "warmTarget": "/path/to/acme-web-warm"
+    }
+  }
+}
+```
 
 `reviewGuide` is a project's alone (default: none): a skill's name, or a file's
 absolute path, that the project's reviews follow for their voice and for what
@@ -150,12 +192,42 @@ nothing carries attribution.
 "projects": { "shop": { "reviewGuide": "team-review" } }
 ```
 
+## Checks
+
+kitchn refuses to load settings when:
+
+- a station's `model` does not look like a model name (letters, digits and
+  `- . _ : [ ]`, at most 80 characters);
+- `memoryMaxBytes` is `0`;
+- `contextRefreshCommits` or `contextRefreshDays` is `0` (set `contextRefresh`
+  to `false` to stop refreshes instead);
+- `ghUser`, global or in a project, is not a GitHub login (letters, digits and
+  single inner dashes, at most 39 characters).
+
 ## Environment
 
-These variables override the file:
+These variables override the file. They apply when kitchn loads its settings;
+`kitchn config` shows the file as stored, without them.
 
-| Variable | Overrides |
+| Variable | Overrides | Notes |
+| --- | --- | --- |
+| `KR_BRANCH_PREFIX` | `branchPrefix` | An empty value is ignored. |
+| `KR_MIN_FREE_GB` | `minFreeGb` | A value that is not a whole number is ignored. |
+| `KR_LEAN_DEBUG` | `leanDebug` | Any non-empty value turns it on. It cannot turn it off. |
+
+kitchn reads these others. None of them has a settings field.
+
+| Variable | Does |
 | --- | --- |
-| `KR_BRANCH_PREFIX` | `branchPrefix` |
-| `KR_MIN_FREE_GB` | `minFreeGb` |
-| `KR_LEAN_DEBUG` | `leanDebug` (any non-empty value turns it on) |
+| `KR_HOME` | kitchn's home, where `config.json`, task records and logs live. Default `~/.kitchn-rex`. Tabs and the watcher kitchn starts get it too. |
+| `REX_BIN` | The `rex` program kitchn runs. Default: `rex` on `PATH`, then the copy inside Rex.app. See [Rex integration](/docs/reference/rex/). |
+| `KR_CLAUDE_BIN`, `KR_CODEX_BIN` | The `claude` or `codex` program, by absolute path. Default: the first one on `PATH`. |
+| `KR_NO_COW` | A non-empty value makes cook worktrees plain git worktrees even when `git-cow` is installed. |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where kitchn looks for Claude Code's and Codex's own settings, sessions and usage. Defaults `~/.claude` and `~/.codex`. |
+| `VISUAL`, `EDITOR` | The editor `kitchn config edit` opens. |
+| `NO_COLOR` | Plain output, no colour. |
+
+kitchn sets some variables for the agents and scripts it starts, such as
+`KR_TASK`, `KR_PATH`, `KR_GH_DIR`, `KR_BOARD_NONCE` and `KITCHN_CALLER`. They
+are internal: do not set them yourself. `kitchn land` removes every `KR_*`,
+`REX_*`, `KITCHN_*` and `GIT_CONFIG_*` variable before it runs the checks.

@@ -1018,4 +1018,55 @@ mod tests {
              next: it pings at each milestone; kitchn board follows it\n"
         );
     }
+
+    #[test]
+    fn the_cook_brief_reads_the_installed_standards() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        let git =
+            |args: &[&str]| run("git", args, Some(&wt)).unwrap_or_else(|e| unreachable!("{e}"));
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "a",
+        ]);
+        let repo = Repo {
+            root: wt.clone(),
+            name: "app".into(),
+            project: "app".into(),
+            slug: "acme/app".into(),
+            host: crate::code_host::CodeHost::from_repo("acme/app", PathBuf::from("gh")),
+        };
+        let id = TaskId::new("app-fix-it").unwrap_or_else(|e| unreachable!("{e}"));
+        let text = render_brief(
+            &home,
+            &repo,
+            &written_issue("Fix it"),
+            &id,
+            &wt,
+            ("acme/fix-it", "origin/main"),
+            None,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = tmp.path().join("home").join("standards");
+        assert!(dir.join("working.md").is_file());
+        assert!(
+            text.contains(&format!("{}/working.md", dir.display())),
+            "the brief lists the installed standards: {text}"
+        );
+        for gone in ["skills-sync", ".origin89", "origin89-"] {
+            assert!(!text.contains(gone), "brief still names {gone:?}");
+        }
+    }
 }

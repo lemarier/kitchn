@@ -331,20 +331,8 @@ enum Command {
         task: Option<String>,
         /// The question.
         text: String,
-        /// An answer to offer (repeat it: --option "push it" --option "not yet").
-        /// The board shows them as one-key picks.
-        #[arg(long = "option")]
-        options: Vec<String>,
-        /// Which option you recommend, from 1.
-        #[arg(long)]
-        recommend: Option<u32>,
-        /// What a yes would do: push, pr, restart, cleanup or decision. The
-        /// board shows what it touches (for push and pr: the commits and files).
-        #[arg(long)]
-        action: Option<kitchn_core::AskAction>,
-        /// The task it is about, when not your own (a sous-chef asking about a cook).
-        #[arg(long)]
-        about: Option<String>,
+        #[command(flatten)]
+        offer: ask::Offer,
     },
     /// Remember a fact about this project for later briefs. From the owner's
     /// terminal or the sous-chef it is kept at once; from another worker it
@@ -1157,23 +1145,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::WatchLog { level, text } => watch::run_log(level, &text),
         Command::WatchUnread { block } => watch::run_unread(&block),
         Command::Sous { action, dir, force } => souschef(action, &dir, force),
-        Command::Ask {
-            task,
-            text,
-            options,
-            recommend,
-            action,
-            about,
-        } => ask::run_ask(
-            task.as_deref(),
-            &text,
-            &ask::Offer {
-                options,
-                recommend,
-                action,
-                about,
-            },
-        ),
+        Command::Ask { task, text, offer } => ask::run_ask(task.as_deref(), &text, &offer),
         Command::Attach { id, pr } => ci::attach(&id, pr),
         cmd @ Command::Adopt { .. } => run_adopt(cmd),
         cmd @ (Command::Remember { .. } | Command::Memory { .. }) => run_memory(cmd),

@@ -82,16 +82,22 @@ fn options_line(options: &[String], recommend: Option<u32>) -> String {
         .join(" · ")
 }
 
-/// What a question offers beside its text.
-#[derive(Debug, Default)]
+/// What a question offers beside its text: `kitchn ask`'s flags.
+#[derive(Debug, Default, clap::Args)]
 pub struct Offer {
-    /// The answers offered.
+    /// An answer to offer (repeat it: --option "push it" --option "not yet").
+    /// The board shows them as one-key picks.
+    #[arg(long = "option")]
     pub options: Vec<String>,
-    /// Which one is recommended, from 1.
+    /// Which option you recommend, from 1.
+    #[arg(long)]
     pub recommend: Option<u32>,
-    /// What a yes would do.
+    /// What a yes would do: push, pr, restart, cleanup or decision. The
+    /// board shows what it touches (for push and pr: the commits and files).
+    #[arg(long)]
     pub action: Option<kitchn_core::AskAction>,
-    /// The task it is about, when not the asker.
+    /// The task it is about, when not your own (a sous-chef asking about a cook).
+    #[arg(long)]
     pub about: Option<String>,
 }
 
@@ -137,23 +143,28 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
         return Ok(());
     }
     let mut meta = home.load(&TaskId::new(&raw)?)?;
-    let (who, id) = (label(&meta), meta.id.clone());
-    let q = ask_worker(&home, &mut meta, asking, |q| {
-        format!(
-            "kitchn question from {who} ({id}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {id} \"<answer>\"",
-            q.n,
-            q.text,
-            if options.is_empty() {
-                String::new()
-            } else {
-                format!(" | options: {}", options_line(&options, recommend))
-            },
-            owner(&home),
-        )
-    })?;
+    let asker = meta.clone();
+    let q = ask_worker(&home, &mut meta, asking, |q| sous_line(&home, &asker, q))?;
     let to = format!("the sous-chef as Q{}", q.n);
     print!("{}", asked(&crate::human::Look::stdout(), &to));
     Ok(())
+}
+
+/// What a worker's sous-chef reads of its question `q`.
+pub fn sous_line(home: &Home, meta: &TaskMeta, q: &kitchn_core::Question) -> String {
+    let id = &meta.id;
+    format!(
+        "kitchn question from {} ({id}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {id} \"<answer>\"",
+        label(meta),
+        q.n,
+        q.text,
+        if q.options.is_empty() {
+            String::new()
+        } else {
+            format!(" | options: {}", options_line(&q.options, q.recommended))
+        },
+        owner(home),
+    )
 }
 
 /// Records a worker's question, notes it in its feed and tells its

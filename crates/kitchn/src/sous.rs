@@ -1365,9 +1365,24 @@ pub fn tell_once(
 ) -> Result<Delivery> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    let (_, name, _) = project(&home, dir)?;
-    let sous = Sous::new(&home, &name);
-    let delivery = tell_keyed(&home, &rex, &sous, dir, key, from, text)?;
+    tell_key(&home, &rex, dir, key, from, text)
+}
+
+/// [`tell_once`] in `home` through `rex`.
+///
+/// # Errors
+/// As [`tell`].
+pub fn tell_key(
+    home: &Home,
+    rex: &RexCli,
+    dir: &Path,
+    key: &crate::outbox::Key,
+    from: &crate::outbox::Sender,
+    text: &str,
+) -> Result<Delivery> {
+    let (_, name, _) = project(home, dir)?;
+    let sous = Sous::new(home, &name);
+    let delivery = tell_keyed(home, rex, &sous, dir, key, from, text)?;
     if delivery == Delivery::Queued {
         told(&name, crate::outbox::Told::Queued);
     }

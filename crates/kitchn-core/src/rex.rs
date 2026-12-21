@@ -313,8 +313,27 @@ impl RexCli {
     /// # Errors
     /// [`Error::Rex`] when the pane is gone or Rex refuses.
     pub fn send_line(&self, block: &BlockId, text: &str) -> Result<()> {
+        self.send_text(block, text)?;
+        self.press_enter(block)
+    }
+
+    /// Types `text` into a pane as keys, without Enter: a dialog's option
+    /// number, or text for its answer field.
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when the pane is gone or Rex refuses.
+    pub fn send_text(&self, block: &BlockId, text: &str) -> Result<()> {
         let b = block.as_str();
         self.must("send", &["send", "-s", b, "-b", b, text])?;
+        Ok(())
+    }
+
+    /// Presses Enter in a pane.
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when the pane is gone or Rex refuses.
+    pub fn press_enter(&self, block: &BlockId) -> Result<()> {
+        let b = block.as_str();
         self.must("send-key", &["send-key", "-s", b, "-b", b, "enter"])?;
         Ok(())
     }

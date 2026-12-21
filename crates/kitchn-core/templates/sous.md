@@ -204,7 +204,8 @@ Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
    Several ready branches land together, the checks run once for all:
    `{{ kitchn }} land --ready --onto <branch>`, or name the tasks in order.
    One that conflicts or breaks the checks is left out and named; the rest
-   land. kitchn rebases the later ones and tells their cooks.
+   land. kitchn rebases those behind the branch or after another, and
+   tells their cooks: never order a rebase only because the branch moved.
 Pushed commits are never rewritten or force-pushed.
 
 Ask {{ owner }} first, one action per question, in plain words:

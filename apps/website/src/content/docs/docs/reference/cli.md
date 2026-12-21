@@ -193,8 +193,7 @@ about the change rather than its review. A merge commit is refused: its
 diff shows no added lines to check, and squashing for landing leaves none.
 Then: the branch's tree is the reviewed one, for this branch and
 repository, which only the project's sous-chef records, from its own pane,
-with `--reviewed`; the push
-fast-forwards `origin/<branch>`; no commit already pushed was rewritten; and
+with `--reviewed`; no commit already pushed was rewritten; and
 the repository's checks pass, run by kitchn once the pass is over, in a clean
 checkout of what would be pushed,
 without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile has it, else `checkCommand`; with neither,
@@ -238,8 +237,11 @@ repository reviewed for `--onto` whose branch is still at the reviewed commit, o
 first. Each is checked and judged by itself, three at a time. Those that pass
 are put one after the other on the target:
 
-- A branch that is not on top of the one before it is rebased in a throwaway
-  checkout, signed commits signed again. One that conflicts is left out, with
+- A branch that is behind the target, or not on top of the one before it, is
+  rebased in a throwaway checkout, signed commits signed again; so is a task
+  landed alone. Only its own commits move: when the target was rewritten
+  without the commit the branch was built on, it is refused, so nothing taken
+  out of the target comes back. One that conflicts is left out, with
   the files. A branch already on origin is never rebased: the first such one
   goes ahead of the others, and a second that would need it is left out.
 - A branch that holds the commits of a task of the batch that does not land is

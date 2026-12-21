@@ -305,6 +305,8 @@ impl Left {
 /// The branches put one after the other on the target.
 struct Chain<'a> {
     b: &'a Batch<'a>,
+    /// The branch of origin they land on.
+    onto: &'a str,
     target: &'a str,
     ready: &'a [Ready<'a>],
     /// The tasks that do not land since they were judged, and their heads.
@@ -386,7 +388,7 @@ impl Chain<'_> {
             {
                 return Ok(Err(Left::Out(format!(
                     "its commits are on origin, and landing it after {} would rewrite them: pushed commits are never rewritten",
-                    self.names(self.links.len())
+                    self.end()
                 ))));
             }
             let dir = self.b.home.task_dir(&r.cook.id).join("land-chain");
@@ -401,7 +403,7 @@ impl Chain<'_> {
                 Err(why) => {
                     return Ok(Err(Left::Out(format!(
                         "left out of the batch, after {}: {why}",
-                        self.names(self.links.len())
+                        self.end()
                     ))));
                 }
             }
@@ -416,11 +418,21 @@ impl Chain<'_> {
         .context("counting its commits")?;
         if count == 0 {
             return Ok(Err(Left::Held(format!(
-                "nothing left to land: {} already hold its changes",
-                self.names(self.links.len())
+                "nothing left to land: its changes are already in {}",
+                self.end()
             ))));
         }
         Ok(Ok((tip, count)))
+    }
+
+    /// What the next branch goes on: the tasks before it, by id, or the
+    /// target.
+    fn end(&self) -> String {
+        if self.links.is_empty() {
+            format!("origin/{}", self.onto)
+        } else {
+            self.names(self.links.len())
+        }
     }
 
     /// The tasks of the first `len` branches, by id.
@@ -489,6 +501,7 @@ fn combine(
 ) -> Result<BTreeMap<usize, Result<Outcome>>> {
     let mut chain = Chain {
         b,
+        onto,
         target,
         ready,
         out,
@@ -846,13 +859,6 @@ mod tests {
                     base,
                 ],
             );
-            for (key, value) in [
-                ("user.name", "t"),
-                ("user.email", "t@t"),
-                ("commit.gpgsign", "false"),
-            ] {
-                sh(&k.wt, &["config", key, value]);
-            }
             fs::write(wt.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
             sh(&wt, &["add", file]);
             sh(

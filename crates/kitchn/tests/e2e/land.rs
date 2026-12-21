@@ -363,6 +363,50 @@ fn ready_branches_land_together_with_one_check_and_one_push() {
 }
 
 #[test]
+fn branches_behind_their_target_are_rebased_and_land_together() {
+    let t = three(["lamp.txt", "rug.txt", "sofa.txt"], "test -f news.txt");
+    let k = &t.k;
+    // Someone lands on main after the cooks started: one file is new, one
+    // is the rug's.
+    k.git(&k.root(), &["clone", "-q", "remote/shop.git", "other"]);
+    let other = k.root().join("other");
+    for (file, text) in [("news.txt", "news\n"), ("rug.txt", "their rug\n")] {
+        std::fs::write(other.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    k.git(&other, &["add", "."]);
+    k.git(&other, &["commit", "-q", "-m", "feat: add the news"]);
+    k.git(&other, &["push", "-q", "origin", "HEAD:main"]);
+    let theirs = origin_main(k);
+
+    let run = k.kitchn(&["land", "--ready", "--onto", "main"]);
+    assert_eq!(run.code, Some(1), "the rug does not land: {}", run.stdout);
+    let rug = t.id(1);
+    assert!(
+        run.stderr.contains(&format!("{rug} does not land"))
+            && run.stderr.contains("conflicts in rug.txt"),
+        "{}",
+        run.stderr
+    );
+    assert!(k.task(rug)["landed"].is_null());
+    assert_eq!(
+        t.files_on_main(),
+        "README.md lamp.txt news.txt rug.txt sofa.txt"
+    );
+    assert_eq!(t.pushes(), 2, "theirs, and one for the batch");
+    let mut below = theirs;
+    for n in [0, 2] {
+        let (id, _, wt, head) = &t.cooks[n];
+        let landed = k.task(id)["landed"].clone();
+        assert_eq!(landed["from"], head.as_str(), "{id} was rebased");
+        let at = landed["head"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(k.git(wt, &["rev-parse", "HEAD~1"]), below);
+        assert_eq!(k.git(wt, &["rev-parse", "HEAD"]), at, "its branch follows");
+        below = at;
+    }
+    assert_eq!(origin_main(k), below);
+}
+
+#[test]
 fn a_task_that_conflicts_is_dropped_from_the_batch() {
     let t = three(["corner.txt", "corner.txt", "sofa.txt"], "true");
     let (lamp, rug, sofa) = (t.id(0), t.id(1), t.id(2));

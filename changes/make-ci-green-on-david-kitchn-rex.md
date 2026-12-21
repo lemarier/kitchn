@@ -3,3 +3,5 @@
 - Tests that write a fake program (`rex`, `gh`, `cargo`) no longer fail now
   and then on Linux with "Text file busy". A new one goes through
   `test_exe::write`.
+- `kitchn land` accepts a branch that is only behind its target and rebases
+  it, alone or in a batch; only a conflict leaves it out.

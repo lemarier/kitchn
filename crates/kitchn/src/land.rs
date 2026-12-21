@@ -1,7 +1,7 @@
 //! `kitchn land`: pushes cooks' reviewed branches onto their target, but
 //! only through the pass. Each branch is judged by itself: the fixed checks
 //! (each commit's subject, attribution, deny-listed names, secrets and
-//! body; the reviewed tree; a fast-forward; nothing pushed rewritten), the
+//! body; the reviewed tree; nothing pushed rewritten), the
 //! per-commit check ([`commits`]), then a read-only agent on the history,
 //! its earlier verdicts on the task in hand. Those that pass land together
 //! ([`batch`]): the repository's checks run once, here, in a clean checkout
@@ -65,6 +65,9 @@ pub struct LandArgs {
 pub const REVIEWED_HEAD: &str = "reviewed_head";
 /// The branch of origin the review approved landing on.
 pub const REVIEWED_ONTO: &str = "reviewed_onto";
+/// The commit of that branch the reviewed head was built on ([`built_on`]):
+/// what is above it is the cook's own.
+const REVIEWED_BASE: &str = "reviewed_base";
 /// The repository it was reviewed in: origin's URL then.
 pub const REVIEWED_REPO: &str = "reviewed_repo";
 /// Who recorded it.
@@ -946,13 +949,82 @@ pub fn record_reviewed(
     let sha = commit_of(&wt, rev)?;
     let onto = target_branch(&meta, onto)?;
     let repo = origin_url(&wt)?;
+    let base = built_on(&wt, &onto, &sha)?;
     home.update(cook, |m| {
+        match &base {
+            Some(b) => m.extra.insert(REVIEWED_BASE.into(), b.clone().into()),
+            None => m.extra.remove(REVIEWED_BASE),
+        };
         m.extra.insert(REVIEWED_HEAD.into(), sha.clone().into());
         m.extra.insert(REVIEWED_ONTO.into(), onto.clone().into());
         m.extra.insert(REVIEWED_REPO.into(), repo.clone().into());
         m.extra.insert(REVIEWED_BY.into(), BY_SOUS.into());
     })?;
     Ok(sha)
+}
+
+/// The commit of origin's `onto` that `head` was built on: the last head git
+/// saw that branch have (its reflog) that `head` holds, even one the branch
+/// was since rewritten without; else where the two part. `None` when `onto`
+/// was never fetched, or they share nothing.
+fn built_on(wt: &Path, onto: &str, head: &str) -> Result<Option<String>> {
+    let target = format!("refs/remotes/origin/{onto}");
+    let found = |args: &[&str]| -> Result<Option<String>> {
+        let out = kitchn_core::child::output(
+            Command::new("git").args(args).current_dir(wt),
+            crate::repo::RUN_LIMIT,
+        )
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+            Some(1) => Ok(None),
+            _ => bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    };
+    if found(&["rev-parse", "--verify", "-q", &target])?.is_none() {
+        return Ok(None);
+    }
+    match found(&["merge-base", "--fork-point", &target, head])? {
+        Some(at) => Ok(Some(at)),
+        None => found(&["merge-base", &target, head]),
+    }
+}
+
+/// Why landing `head` could bring back commits origin's `onto`, now at
+/// `target`, no longer has: the one it was built on is gone from there, or
+/// is not known for a branch that has to be rebased.
+fn brings_back(
+    cook: &TaskMeta,
+    wt: &Path,
+    (onto, target): (&str, &str),
+    head: &str,
+) -> Result<Option<String>> {
+    let base = cook.extra_str(REVIEWED_BASE);
+    if let Some(base) = &base
+        && is_ancestor(wt, base, head)?
+    {
+        return Ok((!is_ancestor(wt, base, target)?).then(|| {
+            format!(
+                "origin/{onto} ({}) no longer has {}, which {} was built on: landing it would bring back what was taken out. Put its own commits on the branch (git rebase --onto origin/{onto} {}), then review it again",
+                short(target),
+                short(base),
+                short(head),
+                short(base)
+            )
+        }));
+    }
+    Ok((!is_ancestor(wt, target, head)?).then(|| {
+        format!(
+            "{} is behind origin/{onto} ({}), and its review does not say which commits are its own: review it again, then kitchn land {} --reviewed <sha>",
+            short(head),
+            short(target),
+            cook.id
+        )
+    }))
 }
 
 /// The reviewed head of `cook`, when its review approved landing on `onto`
@@ -1067,14 +1139,6 @@ fn fixed_layer(
             cook.id
         ));
     }
-    let fast_forward = is_ancestor(&wt, &target, &head)?;
-    if !fast_forward {
-        refused.push(format!(
-            "{} is not a fast-forward of origin/{onto} ({}): squash for landing rebases onto it",
-            short(&head),
-            short(&target)
-        ));
-    }
     if let Some(p) = &pushed
         && !is_ancestor(&wt, p, &head)?
     {
@@ -1084,18 +1148,27 @@ fn fixed_layer(
             short(&head)
         ));
     }
-    let merges = if fast_forward {
-        merges_in(&wt, &target, &head)?
-    } else {
-        Vec::new()
-    };
+    refused.extend(brings_back(cook, &wt, (onto, &target), &head)?);
+    // A branch behind the target is rebased onto it with the batch, unless
+    // that would rewrite commits on origin: said before an agent runs.
+    if let Some(p) = &pushed
+        && !is_ancestor(&wt, &target, &head)?
+        && !is_ancestor(&wt, p, &target)?
+    {
+        refused.push(format!(
+            "{} is behind origin/{onto} ({}) and its commits are on origin/{branch}, so it cannot be rebased: pushed commits are never rewritten",
+            short(&head),
+            short(&target)
+        ));
+    }
+    let merges = merges_in(&wt, &target, &head)?;
     refused.extend(merges.iter().cloned());
-    let commits = if fast_forward && merges.is_empty() {
+    let commits = if merges.is_empty() {
         read_commits(&wt, &target, &head)?
     } else {
         Vec::new()
     };
-    if fast_forward && merges.is_empty() && commits.is_empty() {
+    if merges.is_empty() && commits.is_empty() {
         refused.push(format!(
             "origin/{onto} already has {}: nothing to land",
             short(&head)
@@ -1723,6 +1796,15 @@ mod tests {
             sh(&remote, &["init", "-q", "--bare"]);
             fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
             sh(&wt, &["init", "-q"]);
+            // Landing runs git itself, without [`sh`]'s settings: the
+            // machine may have no identity, or sign by default.
+            for (key, value) in [
+                ("user.name", "t"),
+                ("user.email", "t@t"),
+                ("commit.gpgsign", "false"),
+            ] {
+                sh(&wt, &["config", key, value]);
+            }
             sh(
                 &wt,
                 &["remote", "add", "origin", &remote.display().to_string()],
@@ -1810,6 +1892,13 @@ mod tests {
                 },
             )
             .unwrap_or_else(|e| unreachable!("{e:#}"))
+        }
+
+        /// The cook's record as saved now.
+        fn reload(&self) -> TaskMeta {
+            self.home
+                .load(&self.cook.id)
+                .unwrap_or_else(|e| unreachable!("{e}"))
         }
 
         fn refused(&self) -> Vec<String> {
@@ -2150,25 +2239,162 @@ mod tests {
         assert!(matches!(out, Outcome::Landed(_)), "{out:?}");
     }
 
+    impl Kit {
+        /// Someone else lands `file` on main first; main's new head.
+        pub(super) fn main_moves(&self, file: &str, text: &str) -> String {
+            let other = self.wt.with_file_name("other");
+            sh(
+                self.wt.parent().unwrap_or(&self.wt),
+                &["clone", "-q", &self.remote.display().to_string(), "other"],
+            );
+            fs::write(other.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
+            sh(&other, &["add", file]);
+            sh(&other, &["commit", "-q", "-m", "docs: add the news"]);
+            sh(&other, &["push", "-q", "origin", "main"]);
+            self.remote_main()
+        }
+    }
+
     #[test]
-    fn a_push_that_is_not_a_fast_forward_is_refused() {
+    fn a_branch_behind_its_target_is_rebased_to_land() {
         let k = Kit::new();
-        // Someone else lands on main first.
-        let other = k.wt.parent().map(|p| p.join("other")).unwrap_or_default();
-        sh(
-            k.wt.parent().unwrap_or(&k.wt),
-            &["clone", "-q", &k.remote.display().to_string(), "other"],
-        );
+        let head = k.head();
+        let theirs = k.main_moves("news.txt", "news\n");
+        let out = k.land(false, "Verdict: pass");
+        let Outcome::Landed(l) = &out else {
+            unreachable!("a branch that is only behind lands: {out:?}")
+        };
+        assert_eq!((l.count, l.from.as_ref()), (1, Some(&head)));
+        assert_eq!(k.remote_main(), l.head);
+        assert_eq!(sh(&k.remote, &["rev-parse", "main~1"]), theirs);
+        assert_eq!(k.head(), head, "landing moves no branch by itself");
+    }
+
+    /// Main at `O-A`, the cook's own commit C on A, then main replaced by
+    /// `O-B`: the kit, A and B. The review comes before the replacement, or
+    /// after it was fetched.
+    fn target_replaced(reviewed_after: bool) -> (Kit, String, String) {
+        let k = Kit::new();
+        let a = k.main_moves("leak.txt", "a leak\n");
+        sh(&k.wt, &["fetch", "-q", "origin"]);
+        sh(&k.wt, &["rebase", "-q", "origin/main"]);
+        k.reviewed();
+        let other = k.wt.with_file_name("other");
+        sh(&other, &["reset", "-q", "--hard", "HEAD~1"]);
         fs::write(other.join("news.txt"), "news\n").unwrap_or_else(|e| unreachable!("{e}"));
         sh(&other, &["add", "news.txt"]);
-        sh(&other, &["commit", "-q", "-m", "docs: add the news"]);
-        sh(&other, &["push", "-q", "origin", "main"]);
-        let theirs = k.remote_main();
+        sh(&other, &["commit", "-q", "-m", "docs: start again"]);
+        sh(&other, &["push", "-q", "--force", "origin", "HEAD:main"]);
+        if reviewed_after {
+            sh(&k.wt, &["fetch", "-q", "origin"]);
+            k.reviewed();
+        }
+        let b = k.remote_main();
+        (k, a, b)
+    }
+
+    #[test]
+    fn commits_taken_out_of_the_target_never_come_back() {
+        for reviewed_after in [false, true] {
+            let (k, a, b) = target_replaced(reviewed_after);
+            let why = k.refused();
+            assert!(
+                matches!(why.as_slice(), [w] if w.contains(&format!("no longer has {}", short(&a)))),
+                "reviewed after: {reviewed_after}: {why:?}"
+            );
+            assert_eq!(k.remote_main(), b);
+        }
+        // Main only cut back to O: the branch is on top of it, A included.
+        let (k, a, _) = target_replaced(false);
+        sh(
+            &k.remote,
+            &["update-ref", "refs/heads/main", &format!("{a}~1")],
+        );
+        let why = k.refused();
+        assert!(why.iter().any(|w| w.contains("no longer has")), "{why:?}");
+        assert_eq!(
+            k.remote_main(),
+            sh(&k.remote, &["rev-parse", &format!("{a}~1")])
+        );
+    }
+
+    #[test]
+    fn a_branch_moved_off_a_replaced_target_lands_its_own_commit_only() {
+        let (k, a, b) = target_replaced(true);
+        sh(&k.wt, &["rebase", "-q", "--onto", "origin/main", &a]);
+        k.reviewed();
+        // Main moves on again: the branch is behind, on a base main has.
+        let other = k.wt.with_file_name("other");
+        sh(
+            &other,
+            &["commit", "-q", "--allow-empty", "-m", "docs: more"],
+        );
+        sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let out = k.land(false, "Verdict: pass");
+        assert!(
+            matches!(&out, Outcome::Landed(l) if l.count == 1 && l.from.is_some()),
+            "{out:?}"
+        );
+        let log = sh(&k.remote, &["rev-list", "main"]);
+        assert!(log.contains(&b) && !log.contains(&a), "{log}");
+        let files = sh(&k.remote, &["ls-tree", "--name-only", "main"]);
+        assert_eq!(files, "basket.txt\nnews.txt");
+    }
+
+    #[test]
+    fn a_branch_behind_whose_review_names_no_base_is_reviewed_again() {
+        let k = Kit::new();
+        k.home
+            .update(&k.cook.id, |m| m.extra.remove(REVIEWED_BASE))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let theirs = k.main_moves("news.txt", "news\n");
         let why = k.refused();
         assert!(
-            why.iter()
-                .any(|w| w.contains("is not a fast-forward of origin/main")),
+            matches!(why.as_slice(), [w] if w.contains("which commits are its own")),
             "{why:?}"
+        );
+        assert_eq!(k.remote_main(), theirs);
+    }
+
+    #[test]
+    fn a_branch_that_conflicts_with_its_target_is_refused() {
+        let k = Kit::new();
+        let theirs = k.main_moves("basket.txt", "their basket\n");
+        let why = k.refused();
+        assert!(
+            matches!(why.as_slice(), [w] if w.contains("after origin/main: ")
+                && w.contains("conflicts in basket.txt")),
+            "{why:?}"
+        );
+        assert_eq!(k.remote_main(), theirs);
+    }
+
+    #[test]
+    fn a_branch_whose_changes_the_target_has_lands_nothing() {
+        let k = Kit::new();
+        let theirs = k.main_moves("basket.txt", "a basket\n");
+        let why = k.refused();
+        assert_eq!(
+            why,
+            ["nothing left to land: its changes are already in origin/main"]
+        );
+        assert_eq!(k.remote_main(), theirs);
+    }
+
+    #[test]
+    fn a_branch_on_origin_that_is_behind_is_refused_before_the_pass() {
+        let k = Kit::new();
+        sh(&k.wt, &["push", "-q", "origin", "cook"]);
+        let theirs = k.main_moves("news.txt", "news\n");
+        let out = land_in(&k.home, &k.reload(), None, false, &policy(), &[], |_, _| {
+            unreachable!("the pass never runs")
+        })
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.len() == 1
+                && w[0].contains("is behind origin/main")
+                && w[0].contains("never rewritten")),
+            "{out:?}"
         );
         assert_eq!(k.remote_main(), theirs);
     }

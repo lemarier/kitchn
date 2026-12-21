@@ -23,5 +23,6 @@ mod questions;
 mod restart;
 mod safety;
 mod secrets;
+mod ssh_alias;
 mod sync;
 mod whats_new;

@@ -2378,19 +2378,59 @@ fn focus(block: &str) -> String {
     }
 }
 
-/// Where a project is hosted, when it is not GitHub (from its sous-chef's record).
-fn not_github(home: &Home, project: &str) -> Option<String> {
-    let meta = crate::sous::Sous::new(home, project).meta()?;
+/// Where a project is hosted, from its sous-chef's record: found again and
+/// saved when the record is git only or has none recorded yet, so a
+/// project once seen as git only gets its code host without a step.
+fn hosting(home: &Home, project: &str) -> Hosting {
+    let Some(meta) = crate::sous::refresh_host(home, project).ok().flatten() else {
+        return Hosting::default();
+    };
     if meta.repo.starts_with(crate::workspace::PREFIX) {
-        return Some(format!(
-            "a workspace of {} repositories, each with its own code host",
-            crate::workspace::members(&meta.root).len()
-        ));
+        return Hosting {
+            note: Some(format!(
+                "a workspace of {} repositories, each with its own code host",
+                crate::workspace::members(&meta.root).len()
+            )),
+            source: None,
+        };
     }
-    let repo = meta.repo;
-    match crate::code_host::CodeHost::from_repo(&repo, "gh".into()) {
-        crate::code_host::CodeHost::GitHub { .. } => None,
-        other => Some(other.describe()),
+    let host = crate::code_host::CodeHost::from_repo(&meta.repo, crate::account::gh_program());
+    Hosting::of(&host, meta.detected.as_ref())
+}
+
+/// What the Setup tab says of a project's code host.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Hosting {
+    /// Where it is hosted, when not on GitHub, with why it has no code
+    /// host and the fix: shown instead of gh's accounts.
+    note: Option<String>,
+    /// Where a GitHub host was found, when an SSH alias names it.
+    source: Option<String>,
+}
+
+impl Hosting {
+    fn of(host: &crate::code_host::CodeHost, found: Option<&crate::remote_host::Detected>) -> Self {
+        use crate::code_host::CodeHost;
+        let alias = found.and_then(crate::remote_host::Detected::alias);
+        match host {
+            CodeHost::GitHub { .. } => Self {
+                note: None,
+                source: alias.and(found).map(crate::remote_host::Detected::source),
+            },
+            CodeHost::GitLab { .. } | CodeHost::Azure(_) | CodeHost::Local { .. } => {
+                let from = alias
+                    .map(|a| format!(", from the SSH alias {a}"))
+                    .unwrap_or_default();
+                let why = found
+                    .and_then(crate::remote_host::Detected::reason)
+                    .map(|w| format!(". {w}"))
+                    .unwrap_or_default();
+                Self {
+                    note: Some(format!("{}{from}{why}", host.describe())),
+                    source: None,
+                }
+            }
+        }
     }
 }
 
@@ -2411,6 +2451,7 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     let home = Home::from_env().unwrap_or_else(|_| Home::new("/"));
     let global = kitchn_core::Config::read(&home).unwrap_or_default();
     let shown = project.map_or_else(|| global.clone(), |p| global.for_project(p));
+    let hosting = project.map(|p| hosting(&home, p)).unwrap_or_default();
     crate::setup_tui::Form::new(
         &shown,
         &crate::setup::tool_checks(),
@@ -2419,7 +2460,8 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
         &crate::account::accounts(),
         project,
     )
-    .hosted_on(project.and_then(|p| not_github(&home, p)))
+    .hosted_on(hosting.note)
+    .found_at(hosting.source)
     .checkout(project.and_then(|p| checkout_note(&home, p)))
     .under(&global.stations)
     .against(&global)
@@ -3477,6 +3519,47 @@ mod tests {
             Some("not yet")
         );
         crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn setup_says_where_the_code_host_was_found() {
+        use crate::code_host::CodeHost;
+        use crate::remote_host::{Detected, GitOnly};
+        let via = |named: &str, host: &str, git_only| Detected {
+            named: named.into(),
+            host: host.into(),
+            git_only,
+        };
+        let gh = CodeHost::GitHub {
+            slug: "acme/shop".into(),
+            gh: "gh".into(),
+        };
+        assert_eq!(
+            Hosting::of(&gh, Some(&via("acmegh", "github.com", None))),
+            Hosting {
+                note: None,
+                source: Some("github.com, from the SSH alias acmegh".into()),
+            }
+        );
+        assert_eq!(
+            Hosting::of(&gh, Some(&via("github.com", "github.com", None))),
+            Hosting::default()
+        );
+        let local = CodeHost::Local {
+            name: "specs".into(),
+        };
+        let found = via("acmelab", "git.example.org", Some(GitOnly::GlabLoggedOut));
+        let note = Hosting::of(&local, Some(&found)).note.unwrap_or_default();
+        assert!(note.starts_with("specs · git only"), "{note}");
+        assert!(note.contains("from the SSH alias acmelab"), "{note}");
+        assert!(
+            note.ends_with("glab auth login --hostname git.example.org"),
+            "{note}"
+        );
+        assert_eq!(
+            Hosting::of(&local, None).note.as_deref(),
+            Some("specs · git only (no issues, pull requests or CI)")
+        );
     }
 
     #[test]

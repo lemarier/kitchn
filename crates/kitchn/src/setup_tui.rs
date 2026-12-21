@@ -216,6 +216,9 @@ pub struct Form {
     /// How far the project's checkout is behind origin: `main is 78 behind
     /// origin`, and whether a fast-forward can run.
     checkout_note: Option<String>,
+    /// Where a GitHub project's host was found, when its origin names an
+    /// SSH alias: `github.com, from the SSH alias acmegh`.
+    host_source: Option<String>,
     /// Inside the board: no palette field, Esc discards.
     embedded: bool,
     /// For a project's form, which of its settings it sets itself rather
@@ -265,6 +268,7 @@ impl Form {
             project: project.map(str::to_owned),
             host_note: None,
             checkout_note: None,
+            host_source: None,
             embedded: false,
             sets: ProjectSets::default(),
             rows: RefCell::default(),
@@ -307,6 +311,14 @@ impl Form {
     #[must_use]
     pub fn checkout(mut self, note: Option<String>) -> Self {
         self.checkout_note = note;
+        self
+    }
+
+    /// For a GitHub project's form: where its host was found (an SSH
+    /// alias), said above its accounts.
+    #[must_use]
+    pub fn found_at(mut self, source: Option<String>) -> Self {
+        self.host_source = source;
         self
     }
 
@@ -1308,8 +1320,18 @@ impl Form {
         }
         if let (Some(_), Some(note)) = (&self.project, &self.host_note) {
             lines.push(heading("CODE HOST", Vec::new()));
-            lines.push(Line::from(format!("    {}", look::cut(note, room))));
+            for row in look::wrapped(note, room.saturating_sub(4)) {
+                lines.push(Line::from(format!("    {row}")));
+            }
         } else {
+            if let (Some(_), Some(source)) = (&self.project, &self.host_source) {
+                lines.push(heading("CODE HOST", Vec::new()));
+                lines.push(Line::from(format!(
+                    "    {}",
+                    look::cut(&format!("GitHub on {source}"), room.saturating_sub(4))
+                )));
+                lines.push(Line::default());
+            }
             {
                 lines.push(heading(
                     "GITHUB ACCOUNTS",
@@ -2024,6 +2046,24 @@ mod tests {
         let lines = board_screen(&hosted, 100, 30);
         assert!(lines.iter().any(|l| l.contains("CODE HOST")), "{lines:#?}");
         assert!(!lines.iter().any(|l| l.contains("GITHUB ACCOUNTS")));
+        // A GitHub project reached through an SSH alias says so, above its
+        // accounts.
+        let aliased = project_form(&global)
+            .found_at(Some("github.com, from the SSH alias acmegh".into()))
+            .embedded();
+        let lines = board_screen(&aliased, 100, 40);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("GitHub on github.com, from the SSH alias acmegh")),
+            "{lines:#?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("GITHUB ACCOUNTS")));
+        // A long reason wraps rather than being cut.
+        let why = "specs · git only. git.example.org is not github.com, nor a GitLab glab is logged in to: if it is one, glab auth login --hostname git.example.org";
+        let lost = project_form(&global).hosted_on(Some(why.into())).embedded();
+        let text = board_screen(&lost, 100, 40).join(" ");
+        assert!(text.contains("--hostname git.example.org"), "{text}");
     }
 
     #[test]

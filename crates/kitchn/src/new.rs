@@ -8,9 +8,10 @@ use std::path::Path;
 use anyhow::Result;
 use kitchn_core::Home;
 
-use crate::code_host::{CodeHost, parse_remote};
+use crate::code_host::CodeHost;
 use crate::human::{Glyph, Look, report};
-use crate::repo::{Repo, probe};
+use crate::remote_host::Detected;
+use crate::repo::Repo;
 use crate::trust::{TrustFiles, station_agents, untrusted_lines};
 
 /// A line for each agent of `project`'s stations that does not trust the
@@ -53,12 +54,19 @@ fn first_time(home: &Home) -> Option<(&'static str, String)> {
     })
 }
 
-/// What to tell the owner about a repository kitchn treats as git only.
-fn local_hint(remote: Option<&str>) -> Option<String> {
-    let (host, _) = parse_remote(remote?)?;
-    Some(format!(
-        "if {host} is a GitLab, log glab in to it (glab auth login --hostname {host}) and run kitchn new again: issues, merge requests and CI then show"
-    ))
+/// The repository row: where it is hosted, and the SSH alias that host
+/// came from, if any.
+fn hosted(host: &CodeHost, found: Option<&Detected>) -> String {
+    match found.and_then(Detected::alias) {
+        Some(alias) => format!("{}, from the SSH alias {alias}", host.describe()),
+        None => host.describe(),
+    }
+}
+
+/// What to tell the owner about a repository kitchn treats as git only:
+/// why, and the command that gives it a code host.
+fn local_hint(found: Option<&Detected>) -> Option<String> {
+    found.and_then(Detected::reason)
 }
 
 /// One line per kind of code host: `21 on Azure DevOps · az`.
@@ -126,10 +134,10 @@ pub fn run_new(dir: &Path) -> Result<()> {
         return boot_workspace(&home, &dir, &members);
     }
     let repo = Repo::resolve(&dir)?;
-    let mut facts = vec![("repository", repo.host.describe())];
+    let (_, found) = CodeHost::detection(&repo.root, crate::account::gh_program());
+    let mut facts = vec![("repository", hosted(&repo.host, found.as_ref()))];
     if let CodeHost::Local { .. } = repo.host {
-        let remote = probe("git", &["remote", "get-url", "origin"], Some(&repo.root));
-        if let Some(hint) = local_hint(remote.as_deref()) {
+        if let Some(hint) = local_hint(found.as_ref()) {
             facts.push(("hint", hint));
         }
         facts.push((
@@ -180,11 +188,36 @@ pub fn run_new(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_host::GitOnly;
 
     #[test]
     fn a_hosted_remote_gets_a_glab_hint() {
-        let hint = local_hint(Some("git@git.example.org:team/notes.git"));
+        let found = Detected {
+            named: "git.example.org".into(),
+            host: "git.example.org".into(),
+            git_only: Some(GitOnly::GlabLoggedOut),
+        };
+        let hint = local_hint(Some(&found));
         assert!(hint.is_some_and(|h| h.contains("glab auth login --hostname git.example.org")));
+    }
+
+    #[test]
+    fn an_aliased_host_names_its_alias() {
+        let gh = CodeHost::GitHub {
+            slug: "acme/shop".into(),
+            gh: "gh".into(),
+        };
+        let found = Detected {
+            named: "acmegh".into(),
+            host: "github.com".into(),
+            git_only: None,
+        };
+        assert_eq!(
+            hosted(&gh, Some(&found)),
+            "GitHub acme/shop · gh, from the SSH alias acmegh"
+        );
+        assert_eq!(hosted(&gh, None), "GitHub acme/shop · gh");
+        assert_eq!(local_hint(Some(&found)), None);
     }
 
     #[test]
@@ -207,7 +240,6 @@ mod tests {
     #[test]
     fn no_remote_gets_no_hint() {
         assert_eq!(local_hint(None), None);
-        assert_eq!(local_hint(Some("/srv/notes.git")), None);
     }
 
     #[test]

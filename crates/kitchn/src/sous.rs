@@ -106,9 +106,55 @@ pub struct SousMeta {
     /// resumed; cleared when it next resumes. The board shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_start: Option<String>,
+    /// Where its code host was found: the host its origin names (an SSH
+    /// alias, say), the host that is, or why it has none. None for a
+    /// workspace, and until the project's code host is first found (the
+    /// owner's house holds records without it: each is found and saved
+    /// once, on its next start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected: Option<crate::remote_host::Detected>,
     /// Fields this version does not know, kept as they are.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SousMeta {
+    /// Whether its code host is to be found and saved: none recorded yet,
+    /// or git only (an SSH alias added to ssh's config, or glab set up
+    /// since, may give it one).
+    #[must_use]
+    pub fn host_stale(&self) -> bool {
+        !self.repo.starts_with(crate::workspace::PREFIX)
+            && (self.detected.is_none() || self.repo.is_empty() || self.repo.starts_with("local/"))
+    }
+}
+
+/// The project's record with its code host found again when it is stale
+/// (see [`SousMeta::host_stale`]), saved under the project's lock: the
+/// board's Setup fixes a record once seen as git only without a step. When
+/// another kitchn holds the lock it is not waited for: the record is found
+/// again unsaved, and the next start saves it.
+pub fn refresh_host(home: &Home, name: &str) -> Result<Option<SousMeta>> {
+    let sous = Sous::new(home, name);
+    let Some(mut meta) = sous.meta().filter(SousMeta::host_stale) else {
+        return Ok(sous.meta());
+    };
+    let lock = SousLock::for_trigger(&sous.dir(), Trigger::Auto(Cause::Sweep))?;
+    // Read again under the lock: a start may have saved it meanwhile.
+    if lock.is_some() {
+        match sous.meta() {
+            Some(m) if m.host_stale() => meta = m,
+            other => return Ok(other),
+        }
+    }
+    let (host, found) =
+        crate::code_host::CodeHost::detection(&meta.root, crate::account::gh_program());
+    meta.repo = host.repo();
+    meta.detected = found;
+    if lock.is_some() {
+        sous.save(&meta)?;
+    }
+    Ok(Some(meta))
 }
 
 /// A Codex sous-chef's session: Codex picks its id, so kitchn tags the first
@@ -396,10 +442,11 @@ fn project(home: &Home, dir: &Path) -> Result<(PathBuf, String, String)> {
         .context("checkout has no folder name")?
         .to_owned();
     crate::account::use_project(home, &name)?;
+    // A git-only record is found again: it may have a code host now.
     let slug = match Sous::new(home, &name)
         .meta()
+        .filter(|m| !m.repo.is_empty() && !m.repo.starts_with("local/"))
         .map(|m| m.repo)
-        .filter(|r| !r.is_empty())
     {
         Some(s) => s,
         None => crate::code_host::CodeHost::detect(&root, crate::account::gh_program()).repo(),
@@ -748,6 +795,21 @@ pub fn ensure_by(
     let untold = crate::memory::untold_events(&home, &name);
     let first_start = sous.meta().is_none();
     let mut meta = sous.meta().unwrap_or_default();
+    let slug = if slug.starts_with(crate::workspace::PREFIX) || !(first_start || meta.host_stale())
+    {
+        slug
+    } else {
+        // Found again and recorded, under the lock: a project once seen as
+        // git only gets its code host without a manual step.
+        let (host, found) =
+            crate::code_host::CodeHost::detection(&root, crate::account::gh_program());
+        meta.repo = host.repo();
+        meta.detected = found;
+        if !first_start {
+            sous.save(&meta)?;
+        }
+        meta.repo.clone()
+    };
     match board_keep::agent(&rex, &home, &name, meta.block.as_ref()) {
         // Its own record, and Rex shows no program there now: recovered
         // like a missing pane.
@@ -1524,6 +1586,32 @@ pub fn list() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_git_only_or_older_record_finds_its_host_again() {
+        let found = crate::remote_host::Detected {
+            named: "acmegh".into(),
+            host: "github.com".into(),
+            git_only: None,
+        };
+        let meta = |repo: &str, detected: Option<&crate::remote_host::Detected>| SousMeta {
+            repo: repo.into(),
+            detected: detected.cloned(),
+            ..SousMeta::default()
+        };
+        assert!(meta("local/shop", Some(&found)).host_stale());
+        assert!(meta("acme/shop", None).host_stale(), "none recorded yet");
+        assert!(meta("", None).host_stale());
+        assert!(!meta("acme/shop", Some(&found)).host_stale());
+        let workspace = format!("{}acme", crate::workspace::PREFIX);
+        assert!(!meta(&workspace, None).host_stale());
+        // A record the owner's house holds without it is found again.
+        let old: SousMeta = serde_json::from_str(
+            r#"{"name":"shop","root":"/src/shop","repo":"local/shop","uuid":"u"}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(old.detected.is_none() && old.host_stale());
+    }
 
     #[test]
     fn only_the_kitchn_process_of_a_source_sends_its_notice() {

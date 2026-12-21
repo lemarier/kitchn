@@ -15,6 +15,8 @@ them.
   Claude and Codex; no hand-made link. `kitchn setup --check` says when it
   needs updating.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
+- A remote on an SSH alias finds its code host through ssh's config, and
+  Setup says which alias it came from.
 - Usage shows what is left, as bars, on the board and in `kitchn usage`. `u`
   opens System: usage, disk, the watcher and its last events, the sous-chef.
 - On a phone the header keeps three lines; Jobs, Memory, Setup and System

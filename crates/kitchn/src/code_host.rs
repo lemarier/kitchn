@@ -13,6 +13,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::azure::AzureRepo;
+use crate::remote_host::{Detected, GitOnly, Glab, Lookup, over_ssh};
+
 /// The host a [`CodeHost::GitHub`] repository is on: kitchn names it to `gh`
 /// so `GH_HOST` cannot send a call to another host.
 pub const GITHUB_HOST: &str = "github.com";
@@ -156,6 +159,61 @@ pub fn parse_remote(url: &str) -> Option<(String, String)> {
     (!host.is_empty() && path.contains('/')).then_some((host, path))
 }
 
+/// The code host a checkout named `name` with `remote` as its origin is on,
+/// and where it was found. A host that is no known code host and reached
+/// over SSH is looked up in ssh's config first: `git@acmegh:acme/shop.git`
+/// with `Host acmegh` / `HostName github.com` is GitHub `acme/shop`.
+pub fn classify(
+    remote: Option<&str>,
+    name: String,
+    gh: PathBuf,
+    look: &impl Lookup,
+) -> (CodeHost, Option<Detected>) {
+    let Some((named, path)) = remote.and_then(parse_remote) else {
+        return (CodeHost::Local { name }, None);
+    };
+    let known = |host: &str| host == GITHUB_HOST || AzureRepo::from_remote(host, &path).is_some();
+    let host = if !known(&named) && remote.is_some_and(over_ssh) {
+        look.ssh_hostname(&named)
+            .unwrap_or_else(|| named.clone())
+            .to_ascii_lowercase()
+    } else {
+        named.clone()
+    };
+    let detected = |git_only| Detected {
+        named: named.clone(),
+        host: host.clone(),
+        git_only,
+    };
+    if let Some(az) = AzureRepo::from_remote(&host, &path) {
+        return (CodeHost::Azure(az), Some(detected(None)));
+    }
+    if host == GITHUB_HOST {
+        let found = detected(None);
+        return (CodeHost::GitHub { slug: path, gh }, Some(found));
+    }
+    // An alias ssh does not know names no host glab could be set up for.
+    let glab = if host.contains('.') {
+        look.glab(&host)
+    } else {
+        Glab::LoggedOut
+    };
+    match glab {
+        Glab::Knows => {
+            let found = detected(None);
+            (CodeHost::GitLab { host, path }, Some(found))
+        }
+        Glab::LoggedOut => (
+            CodeHost::Local { name },
+            Some(detected(Some(GitOnly::GlabLoggedOut))),
+        ),
+        Glab::Missing => (
+            CodeHost::Local { name },
+            Some(detected(Some(GitOnly::NoGlab))),
+        ),
+    }
+}
+
 pub(crate) fn output(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -184,8 +242,14 @@ fn project(path: &str) -> String {
 impl CodeHost {
     /// The code host of the checkout at `root`, from its `origin`: github.com is
     /// GitHub, a host `glab` is logged in to is GitLab, anything else is git
-    /// only. `gh` is the program GitHub calls run.
+    /// only. An SSH alias is resolved first. `gh` is the program GitHub calls run.
     pub fn detect(root: &Path, gh: PathBuf) -> Self {
+        Self::detection(root, gh).0
+    }
+
+    /// [`CodeHost::detect`], with where the host came from (none without a
+    /// remote kitchn can read).
+    pub fn detection(root: &Path, gh: PathBuf) -> (Self, Option<Detected>) {
         let name = root
             .file_name()
             .and_then(|n| n.to_str())
@@ -197,18 +261,12 @@ impl CodeHost {
             Some(root),
         )
         .ok();
-        let parsed = remote.as_deref().and_then(parse_remote);
-        if let Some(az) = parsed
-            .as_ref()
-            .and_then(|(host, path)| crate::azure::AzureRepo::from_remote(host, path))
-        {
-            return Self::Azure(az);
-        }
-        match parsed {
-            Some((host, slug)) if host == GITHUB_HOST => Self::GitHub { slug, gh },
-            Some((host, path)) if glab_knows(&host) => Self::GitLab { host, path },
-            _ => Self::Local { name },
-        }
+        classify(
+            remote.as_deref(),
+            name,
+            gh,
+            &crate::remote_host::System::default(),
+        )
     }
 
     /// The code host a task's `repo` names (see the module docs).
@@ -646,13 +704,6 @@ pub fn fake_gh_elsewhere(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// Whether `glab` is logged in to `host`.
-fn glab_knows(host: &str) -> bool {
-    Command::new("glab")
-        .args(["auth", "status", "--hostname", host])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 fn text(v: &serde_json::Value, key: &str) -> String {
     v.get(key)
         .and_then(serde_json::Value::as_str)
@@ -926,6 +977,123 @@ mod tests {
         );
         assert_eq!(r("/srv/repo.git"), None);
         assert_eq!(r(""), None);
+    }
+
+    /// Lookups answered from tables: ssh aliases and the hosts glab knows.
+    struct Fake {
+        aliases: &'static [(&'static str, &'static str)],
+        glab: Option<&'static [&'static str]>,
+    }
+
+    impl Lookup for Fake {
+        fn ssh_hostname(&self, alias: &str) -> Option<String> {
+            let found = self.aliases.iter().find(|(a, _)| *a == alias);
+            Some(found.map_or(alias, |(_, h)| *h).to_owned())
+        }
+
+        fn glab(&self, host: &str) -> Glab {
+            match self.glab {
+                None => Glab::Missing,
+                Some(hosts) if hosts.contains(&host) => Glab::Knows,
+                Some(_) => Glab::LoggedOut,
+            }
+        }
+    }
+
+    const FAKE: Fake = Fake {
+        aliases: &[("acmegh", "github.com"), ("acmelab", "git.example.org")],
+        glab: Some(&["git.example.org"]),
+    };
+
+    fn classified(remote: &str, look: &Fake) -> (CodeHost, Option<Detected>) {
+        classify(Some(remote), "shop".into(), "gh".into(), look)
+    }
+
+    #[test]
+    fn an_ssh_alias_of_github_is_github() {
+        let (host, found) = classified("git@acmegh:acme/shop.git", &FAKE);
+        assert_eq!(host.repo(), "acme/shop");
+        assert_eq!(host.kind(), "github");
+        let found = found.unwrap_or_else(|| unreachable!("detected"));
+        assert_eq!(found.alias(), Some("acmegh"));
+        assert_eq!(found.host, "github.com");
+        assert_eq!(found.reason(), None);
+    }
+
+    #[test]
+    fn an_ssh_url_with_a_port_and_user_resolves_its_alias() {
+        let (host, found) = classified("ssh://git@acmegh:2222/acme/shop.git", &FAKE);
+        assert_eq!(host.repo(), "acme/shop");
+        assert_eq!(
+            found.and_then(|d| d.alias().map(str::to_owned)).as_deref(),
+            Some("acmegh")
+        );
+        // A self-hosted GitLab on its own ssh port, through an alias.
+        let (host, found) = classified("ssh://git@acmelab:29419/acme/specs.git", &FAKE);
+        assert_eq!(host.repo(), "git.example.org/acme/specs");
+        assert_eq!(
+            found.map(|d| d.source()).as_deref(),
+            Some("git.example.org, from the SSH alias acmelab")
+        );
+    }
+
+    #[test]
+    fn an_unknown_alias_stays_git_only_and_says_why() {
+        let (host, found) = classified("git@acmeother:acme/shop.git", &FAKE);
+        assert_eq!(
+            host,
+            CodeHost::Local {
+                name: "shop".into()
+            }
+        );
+        let reason = found.and_then(|d| d.reason()).unwrap_or_default();
+        assert!(
+            reason.contains("Host acmeother in ~/.ssh/config"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_gitlab_host_glab_is_not_set_up_for_says_the_fix() {
+        let (host, found) = classified("ssh://git@git.acme.test:29419/acme/specs.git", &FAKE);
+        assert_eq!(host.kind(), "local");
+        let reason = found.clone().and_then(|d| d.reason()).unwrap_or_default();
+        assert!(
+            reason.ends_with("glab auth login --hostname git.acme.test"),
+            "{reason}"
+        );
+        let missing = Fake { glab: None, ..FAKE };
+        let (_, found) = classified("ssh://git@git.acme.test:29419/acme/specs.git", &missing);
+        let reason = found.and_then(|d| d.reason()).unwrap_or_default();
+        assert!(reason.contains("glab is not installed"), "{reason}");
+        assert!(reason.contains("brew install glab"), "{reason}");
+    }
+
+    #[test]
+    fn known_hosts_and_https_never_ask_ssh() {
+        // An alias table that would mislead: only an SSH remote may use it.
+        let odd = Fake {
+            aliases: &[("github.com", "elsewhere.test"), ("acmegh", "github.com")],
+            ..FAKE
+        };
+        assert_eq!(
+            classified("git@github.com:acme/shop.git", &odd).0.kind(),
+            "github"
+        );
+        assert_eq!(
+            classified("https://acmegh/acme/shop", &odd).0.kind(),
+            "local"
+        );
+        assert_eq!(
+            classify(None, "shop".into(), "gh".into(), &odd),
+            (
+                CodeHost::Local {
+                    name: "shop".into()
+                },
+                None
+            )
+        );
+        assert_eq!(classified("/srv/shop.git", &odd).1, None);
     }
 
     #[test]

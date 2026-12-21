@@ -234,26 +234,34 @@ next: kitchn tidy closes its tab
 
 ## `kitchn usage`
 
-Today (`usage.rs`): the board's usage line, the same on a terminal and in a
-pipe except for width.
+Today (`usage.rs`): one provider per line, every window tightest first, with
+a bar of what is left, the share left and the reset; `—` for a provider or a
+reset not read yet. On a terminal with colour the bars are green above 50%
+left, yellow from 20% to 50%, red below 20%; in a pipe or with `NO_COLOR` the
+same text comes out plain. `--json` gives the readings, each window with
+`remainingPercent` beside `usedPercent`.
 
 ```text
-claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00
+claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35 · ▕███▊░░░░░░▏ 38% left wk · resets Mon 15:00
+codex  ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00 · ▕█████▉░░░░▏ 59% left 5h · resets 18:20
 ```
 
-Proposed, on a terminal:
+The board's header shows the same in the most detail that fits, down to
+`claude ▕▌░░░▏13% · codex ▕▏░░░▏4%`; when even that does not fit beside the
+tabs it takes a row of its own. `u`, or a tap on it, opens the System
+view: each window's bar, what is left and used, its reset and the time
+until it; disk free (in the warning colour under 10%); the watcher's pid,
+start and last 20 events from `watch.log`; each sous-chef; kitchn's version.
 
-```text
-codex is near its weekly limit: 96% used, resets Sat 20:00
+The watcher writes its events through `kitchn watch-log`, which keeps only
+kitchn's own words: it strips URL user info and queries and replaces
+anything named or shaped like a token, keeps the file `0600`, and moves it
+to `watch.log.1` past 1 MB.
 
-            5 hours        week           resets
-  claude    87%  ▮▮▮▮▮▮▮▮▯  62%  ▮▮▮▮▮▮▯▯▯  16:35
-  codex     41%  ▮▮▮▮▯▯▯▯▯  96%  ▮▮▮▮▮▮▮▮▮  Sat 20:00
-```
-
-The summary names the tightest limit; the bars repeat the percentages for a
-glance and turn magenta at 80% and red at 95%. In a pipe, today's single
-line stays.
+Below 60 columns the header is three lines: `kitchn · <project>` with
+`● sous-chef`, then `Tasks · Issues · Questions · More ›` (More names the
+view behind it, `More › Jobs`), then the shortest usage line. More opens a
+page with Jobs, Memory, Setup and System, each one key (1-4) or one tap.
 
 ## `kitchn memory`
 

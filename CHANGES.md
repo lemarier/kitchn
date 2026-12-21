@@ -7,6 +7,10 @@ them.
 
 ## 0.2.0
 
+- Usage shows what is left, as bars, on the board and in `kitchn usage`. `u`
+  opens System: usage, disk, the watcher and its last events, the sous-chef.
+- On a phone the header keeps three lines; Jobs, Memory, Setup and System
+  sit behind More.
 - A failed run says why; it is retried once or asked about. `kitchn park`
   sets one aside.
 - Start long background commands with `kitchn job start`: the board's Jobs

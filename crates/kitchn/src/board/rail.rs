@@ -13,6 +13,7 @@ use super::look::{
     spread, title,
 };
 use super::{App, Hit, Item, Snapshot, TaskRow, View, Waiting};
+use crate::palette::WARN;
 use kitchn_core::TaskState;
 
 use crate::board_detail::Detail;
@@ -239,12 +240,23 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
-/// The board's name: ` kitchn acme`, or ` kitchn · acme` on a phone.
-fn board_name(app: &App, phone: bool) -> Vec<Span<'static>> {
+/// The board's name, only on the board of every project: ` kitchn all
+/// projects`. A project's board has none, as Rex's pane title names it, and
+/// a phone never shows one.
+fn board_name(app: &App) -> Vec<Span<'static>> {
+    if app.project.is_some() {
+        return Vec::new();
+    }
     vec![
-        Span::from(if phone { " kitchn · " } else { " kitchn " }).bold(),
+        Span::from(" kitchn ").bold(),
         Span::from(app.title.clone()).fg(ACCENT).bold(),
     ]
+}
+
+/// The columns between the board's name and the tabs beside it: none
+/// without a name.
+fn name_gap(app: &App) -> usize {
+    if board_name(app).is_empty() { 0 } else { 3 }
 }
 
 /// One entry of a tab row: what a tap on it does (none for a separator)
@@ -259,23 +271,34 @@ pub(super) struct HeadPlan {
     /// The views have rows of their own above the board's name: the line
     /// was too narrow for both.
     pub(super) stacked: bool,
-    /// A phone: the board's name and the sous-chef first, then the tabs
-    /// (the views that do not fit behind More), then usage.
-    pub(super) phone: bool,
+    /// A phone: the tabs (the views that do not fit behind More), a blank
+    /// row, then usage.
+    pub(super) phone: Option<PhoneHead>,
     /// Usage has a row of its own: it did not fit beside the name, or this
     /// is a phone.
     pub(super) usage_row: bool,
 }
 
+/// What a phone's header holds beyond its tabs, blank row and usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PhoneHead {
+    /// The sous-chef is not running (or tasks are unreadable): a row under
+    /// usage, flush right, says so.
+    pub(super) notice: bool,
+}
+
 impl HeadPlan {
     /// The header's rows, its rule under them included.
     fn height(&self) -> u16 {
-        let rows = if self.stacked || self.phone {
+        // The board's name, or a phone's blank row above usage.
+        let rows = if self.stacked || self.phone.is_some() {
             self.rows.len().saturating_add(1)
         } else {
             1
         };
-        let rows = rows.saturating_add(usize::from(self.usage_row));
+        let rows = rows
+            .saturating_add(usize::from(self.usage_row))
+            .saturating_add(usize::from(self.phone.is_some_and(|p| p.notice)));
         u16::try_from(rows.saturating_add(1)).unwrap_or(u16::MAX)
     }
 }
@@ -283,20 +306,25 @@ impl HeadPlan {
 /// The header at `width` columns. Wide: the board's name and every view
 /// on one line when they fit, else the views on rows of their own above
 /// the name; usage beside the name when it fits, else on a row of its own.
-/// On a phone: the name and the sous-chef, then Tasks, Issues, Questions
-/// and More (the other views and System), then usage. Usage and every view
-/// are always on screen, or one tap away behind More.
+/// On a phone: Tasks, Issues, Questions and More (the other views and
+/// System), More flush right; a blank row; usage spread from edge to
+/// edge; then a sous-chef that is not running. Usage and every view are
+/// always on screen, or one tap away behind More.
 pub(super) fn head_plan(app: &App, width: u16) -> HeadPlan {
     if width < look::PHONE {
         return HeadPlan {
             rows: phone_rows(app, usize::from(width)),
             stacked: false,
-            phone: true,
+            phone: Some(PhoneHead {
+                notice: app.snap.as_ref().is_some_and(|s| {
+                    !phone_tail(s, usize::from(width).saturating_sub(2)).is_empty()
+                }),
+            }),
             usage_row: true,
         };
     }
     let mut plan = tab_plan(app, width);
-    let name = spans_width(&board_name(app, false));
+    let name = spans_width(&board_name(app));
     let left = if plan.stacked {
         name
     } else {
@@ -306,7 +334,7 @@ pub(super) fn head_plan(app: &App, width: u16) -> HeadPlan {
             .flatten()
             .map(|(_, t)| spans_width(t))
             .sum();
-        name + 3 + tabs
+        name + name_gap(app) + tabs
     };
     let room = usize::from(width).saturating_sub(left + 2);
     plan.usage_row = app
@@ -372,8 +400,14 @@ fn phone_rows(app: &App, width: usize) -> Vec<Vec<Tab>> {
     };
     let mut tightest = Vec::new();
     for form in forms {
-        let row = entries(form);
-        if row.iter().map(|(_, s)| spans_width(s)).sum::<usize>() < width {
+        let mut row = entries(form);
+        let used = row.iter().map(|(_, s)| spans_width(s)).sum::<usize>();
+        if used < width {
+            // More flush right: the gap before it takes the spare columns.
+            let spare = width.saturating_sub(used + 1);
+            if let Some(gap) = row.iter_mut().rev().nth(1) {
+                *gap = (None, vec![Span::raw(" ".repeat(3 + spare))]);
+            }
             return wrap(row, width);
         }
         tightest = row;
@@ -389,11 +423,16 @@ fn tab_plan(app: &App, width: u16) -> HeadPlan {
         .map(|v| (Some(Hit::View(v)), view_tab(app, v)))
         .collect();
     let tabs_w: usize = tabs.iter().map(|(_, t)| spans_width(t)).sum();
-    if spans_width(&board_name(app, false)) + 3 + tabs_w <= width {
+    // The sous-chef's dots, at least, must fit beside them.
+    let sous = app
+        .snap
+        .as_ref()
+        .map_or(0, |s| look::width(&super::system::sous_label(s, false)) + 3);
+    if spans_width(&board_name(app)) + name_gap(app) + tabs_w + sous <= width {
         return HeadPlan {
             rows: vec![tabs],
             stacked: false,
-            phone: false,
+            phone: None,
             usage_row: false,
         };
     }
@@ -415,7 +454,7 @@ fn tab_plan(app: &App, width: u16) -> HeadPlan {
     HeadPlan {
         rows,
         stacked: true,
-        phone: false,
+        phone: None,
         usage_row: false,
     }
 }
@@ -443,8 +482,9 @@ fn tab_lines(rows: &[Vec<Tab>], x: u16, y: u16, hits: &mut Vec<(Rect, Hit)>) -> 
 
 /// The header: the board, the views with their counts, then the
 /// sous-chefs, usage, disk and the read's age, against the right edge (on
-/// a phone: the board and the sous-chef, the tabs, then usage). Each tab's
-/// and the usage's place is kept for taps.
+/// a phone: the tabs, a blank row, usage, a sous-chef that is down). Each
+/// tab's and the usage's
+/// place is kept for taps.
 fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
     let width = usize::from(area.width);
     let mut lines = Vec::new();
@@ -452,21 +492,15 @@ fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
     let row = |n: usize| area.y.saturating_add(u16::try_from(n).unwrap_or(u16::MAX));
     let column = |n: usize| area.x.saturating_add(u16::try_from(n).unwrap_or(u16::MAX));
     let cells = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-    if plan.phone {
-        let left = board_name(app, true);
-        let right = app
-            .snap
-            .as_ref()
-            .map(|s| phone_right(s, width.saturating_sub(spans_width(&left) + 2)))
-            .unwrap_or_default();
-        lines.push(spread(left, right, width));
-        lines.extend(tab_lines(&plan.rows, area.x, row(1), &mut hits));
+    if plan.phone.is_some() {
+        lines.extend(tab_lines(&plan.rows, area.x, area.y, &mut hits));
+        lines.push(Line::default());
     } else {
-        let mut left = board_name(app, false);
+        let mut left = board_name(app);
         if plan.stacked {
             lines.extend(tab_lines(&plan.rows, area.x, area.y, &mut hits));
         } else {
-            left.push(Span::raw("   "));
+            left.push(Span::raw(" ".repeat(name_gap(app))));
             let x = column(spans_width(&left));
             let tabs = tab_lines(&plan.rows, x, area.y, &mut hits);
             left.extend(tabs.into_iter().flat_map(|l| l.spans));
@@ -494,19 +528,39 @@ fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
         lines.push(spread(left, right.spans, width));
     }
     if plan.usage_row {
-        let usage = app
+        let usage = app.snap.as_ref().and_then(|s| {
+            if plan.phone.is_some() {
+                phone_usage(app, s, width)
+            } else {
+                crate::usage::line(&s.usage, width.saturating_sub(2), app.zone)
+                    .map(|u| Line::from([vec![Span::raw(" ")], u.spans].concat()))
+            }
+        });
+        match usage {
+            Some(usage) => {
+                // A tap anywhere on it, its first column of margin aside.
+                hits.push((
+                    Rect::new(
+                        column(1),
+                        row(lines.len()),
+                        cells(usage.width().saturating_sub(1)),
+                        1,
+                    ),
+                    Hit::System,
+                ));
+                lines.push(usage);
+            }
+            None => lines.push(Line::raw(" ")),
+        }
+    }
+    if plan.phone.is_some_and(|p| p.notice) {
+        // A phone's sous-chef that is not running, flush right under usage.
+        let end = app
             .snap
             .as_ref()
-            .and_then(|s| crate::usage::line(&s.usage, width.saturating_sub(2), app.zone));
-        let mut line = Line::raw(" ");
-        if let Some(usage) = usage {
-            hits.push((
-                Rect::new(column(1), row(lines.len()), cells(usage.width()), 1),
-                Hit::System,
-            ));
-            line.spans.extend(usage.spans);
-        }
-        lines.push(line);
+            .map(|s| phone_tail(s, width.saturating_sub(2)))
+            .unwrap_or_default();
+        lines.push(spread(Vec::new(), end, width));
     }
     app.hits.borrow_mut().extend(hits);
     frame.render_widget(
@@ -529,28 +583,90 @@ pub(super) fn sous_dot(alive: Option<bool>) -> &'static str {
     }
 }
 
-/// A phone's name line, right side: the sous-chef (by name, else as dots)
-/// and unreadable tasks; no disk, which the System view shows.
-fn phone_right(snap: &Snapshot, room: usize) -> Vec<Span<'static>> {
+/// A sous-chef's state in a word: running, off, or unknown when kitchn
+/// cannot tell.
+const fn sous_word(alive: Option<bool>) -> &'static str {
+    match alive {
+        Some(true) => "running",
+        Some(false) => "off",
+        None => "unknown",
+    }
+}
+
+/// A phone's usage row in `width` columns: the first provider at the
+/// left edge, the others flush right; `None` when even the shortest form
+/// does not fit.
+fn phone_usage(app: &App, snap: &Snapshot, width: usize) -> Option<Line<'static>> {
+    let mut parts = crate::usage::parts(&snap.usage, width.saturating_sub(1), app.zone)?;
+    if parts.is_empty() {
+        return None;
+    }
+    let first = parts.remove(0);
+    let mut right: Vec<Span<'static>> = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            right.push(Span::styled(" · ", quiet()));
+        }
+        right.extend(part.spans);
+    }
+    let left = [vec![Span::raw(" ")], first.spans].concat();
+    let pad = width.saturating_sub(spans_width(&left) + spans_width(&right));
+    Some(Line::from(
+        [left, vec![Span::raw(" ".repeat(pad))], right].concat(),
+    ))
+}
+
+/// The phone's notice under usage in at most `room` columns: the
+/// sous-chef when it is not running (none at all counts as off), by name
+/// when there are several, and unreadable tasks; nothing when all is well.
+fn phone_tail(snap: &Snapshot, room: usize) -> Vec<Span<'static>> {
+    let mut tail = Vec::new();
+    let down: Vec<&super::SousRow> = snap.sous.iter().filter(|s| s.alive != Some(true)).collect();
+    // Most said first; the shortest last, so a narrow phone still shows it.
+    let forms = match (snap.sous.as_slice(), down.as_slice()) {
+        ([], _) => vec![
+            format!("{} sous-chef off", sous_dot(Some(false))),
+            format!("{} off", sous_dot(Some(false))),
+        ],
+        (_, []) => Vec::new(),
+        ([_], [one]) => vec![
+            format!("{} sous-chef {}", sous_dot(one.alive), sous_word(one.alive)),
+            format!("{} {}", sous_dot(one.alive), sous_word(one.alive)),
+        ],
+        (_, many) => vec![
+            many.iter()
+                .map(|s| format!("{} {} {}", sous_dot(s.alive), s.name, sous_word(s.alive)))
+                .collect::<Vec<_>>()
+                .join("  "),
+            format!(
+                "{} sous-chefs not running",
+                many.iter().map(|s| sous_dot(s.alive)).collect::<String>()
+            ),
+            format!(
+                "{} down",
+                many.iter().map(|s| sous_dot(s.alive)).collect::<String>()
+            ),
+        ],
+    };
     let unreadable = if snap.errors.is_empty() {
         String::new()
     } else {
-        format!("  {} unreadable", snap.errors.len())
+        format!("{} unreadable", snap.errors.len())
     };
-    let sous = [true, false]
+    let gap = if unreadable.is_empty() { 0 } else { 2 };
+    if let Some(sous) = forms
         .into_iter()
-        .map(|named| super::system::sous_label(snap, named))
-        .find(|s| look::width(s) + unreadable.len() < room)
-        .unwrap_or_default();
-    let mut right = vec![Span::from(sous).fg(GOOD)];
-    if !unreadable.is_empty() {
-        right.push(Span::from(unreadable).fg(BAD).bold());
+        .find(|f| look::width(f) + gap + unreadable.len() <= room)
+    {
+        tail.push(Span::from(sous).fg(WARN));
+        if gap > 0 {
+            tail.push(Span::raw("  "));
+        }
     }
-    right.push(Span::raw(" "));
-    if spans_width(&right) > room {
-        return Vec::new();
+    if !unreadable.is_empty() && spans_width(&tail) + unreadable.len() <= room {
+        tail.push(Span::from(unreadable).fg(BAD).bold());
     }
-    right
+    tail
 }
 
 /// The header's right side, and where its usage is in it.

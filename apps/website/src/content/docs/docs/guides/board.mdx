@@ -17,9 +17,10 @@ leaves the agents running. `kitchn board --demo` opens it over a made-up
 house, to look at and try: nothing is read from your projects and nothing
 starts. The recordings on this page are of it.
 
-The top line names the project, the views with their counts (open tasks,
-ready issues, open questions, running jobs, pending memory), the sous-chefs, usage and
-free disk. Below it the view; then a status line with
+The top line has the views with their counts (open tasks, ready issues,
+open questions, running jobs, pending memory), the sous-chefs, usage and
+free disk; Rex's pane title already names the project, so only the board of
+every project starts with its name. Below it the view; then a status line with
 the last action's outcome; then the key bar, which lists the keys that work
 on what is focused, and only those.
 
@@ -177,11 +178,17 @@ picker: ↑ ↓ or a click select, Enter confirms, Esc closes it.
 
 ## On a phone
 
-On a screen narrower than the header (Rex on a phone held upright is about
-44 columns), the views take a row of their own above the project's name,
-with short names (`Q` for Questions, `J` for Jobs, `Mem` for Memory) when the full ones do
-not fit, so each one stays on screen. Usage, then the rest of the header's
-right side, go first when space runs out. Below 60 columns the key bar shows
+On a pane narrower than the header, the views take a row of their own, with
+short names (`Q` for Questions, `J` for Jobs, `Mem` for Memory) when the full
+ones do not fit, so each one stays on screen.
+
+Below 60 columns (Rex on a phone held upright is about 44) the header is
+the menu, `Tasks · Issues · Questions · More ›` with More at the right edge
+(it names the view behind it, `More › Jobs`), a blank line, then usage:
+claude's at the left edge, codex's at the right, under More. More opens a
+page with Jobs, Memory, Setup and System. A sous-chef that is not running
+says so under usage, in the warning colour (`○ sous-chef off`, `? sous-chef
+unknown`); a running one shows nothing. Below 60 columns the key bar shows
 every key, on as many rows as it takes, the keys a tap can press first; a
 message wraps onto up to three rows, and a line being typed keeps its end
 in sight on two rows.

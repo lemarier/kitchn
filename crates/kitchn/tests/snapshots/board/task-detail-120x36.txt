@@ -1,5 +1,4 @@
- kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup                    ● sous-chef      182 GB free
- claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00
+ Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup   ● sous-chef   claude ▕▌░░░▏13% · codex ▕▏░░░▏4%  182 GB free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                    3 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
   ? Q3  cook #35 is sound. Push dana/pag…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR
@@ -22,6 +21,7 @@
                                                 │            40m ◆ inspection: revise · 2 findings
                                                 │             1h ? Q1 answered by owner: no, remove it
                                                 │             1h ? Q1: Keep the old redirect helper for the admin app?
+                                                │
                                                 │
                                                 │
                                                 │

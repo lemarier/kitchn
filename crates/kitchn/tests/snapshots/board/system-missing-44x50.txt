@@ -1,6 +1,6 @@
- kitchn · acme                  ● sous-chef
- Tasks 8 · Issues 3 · Questions 2 · › System
- claude ▕▊░░░░░▏ 13% 5h   codex —
+ Tasks 8 · Issues 3 · Questions 2   › System
+
+ claude ▕▊░░░░░▏ 13% 5h              codex —
 ────────────────────────────────────────────
  Usage
  claude · read 1m ago

@@ -1021,6 +1021,25 @@ pub fn shortest(readings: &[Reading]) -> usize {
     width(&pieces(readings, 0, Zone::utc(), Detail::Bare))
 }
 
+/// Each provider's part of a usage line in `room` columns, at the most
+/// detail that fits with at least ` · ` between parts; `None` when even
+/// the shortest form does not fit.
+fn fitted_parts(
+    readings: &[Reading],
+    now: u64,
+    zone: Zone,
+    room: usize,
+) -> Option<Vec<Vec<Piece>>> {
+    Detail::ALL.into_iter().find_map(|d| {
+        let parts: Vec<Vec<Piece>> = by_provider(readings)
+            .map(|(provider, reading)| provider_pieces(provider, reading, now, zone, d))
+            .collect();
+        let gaps = parts.len().saturating_sub(1).saturating_mul(3);
+        let used = parts.iter().map(|p| width(p)).sum::<usize>() + gaps;
+        (used <= room).then_some(parts)
+    })
+}
+
 /// Whether the board colours usage: unless `NO_COLOR` is set, as for the
 /// CLI (the board always draws on a terminal).
 fn board_colour() -> bool {
@@ -1053,6 +1072,19 @@ fn styled(pieces: Vec<Piece>, colour: bool) -> Line<'static> {
 #[must_use]
 pub fn line(readings: &[Reading], room: usize, zone: Zone) -> Option<Line<'static>> {
     fitted(readings, now_secs(), zone, room).map(|p| styled(p, board_colour()))
+}
+
+/// The board's usage line in `room` columns as one line per provider, for
+/// a caller that spreads them out; `None` when even the shortest form does
+/// not fit.
+#[must_use]
+pub fn parts(readings: &[Reading], room: usize, zone: Zone) -> Option<Vec<Line<'static>>> {
+    fitted_parts(readings, now_secs(), zone, room).map(|parts| {
+        parts
+            .into_iter()
+            .map(|p| styled(p, board_colour()))
+            .collect()
+    })
 }
 
 /// "in 45m", "in 3h 20m", "in 2d 5h".
@@ -1864,6 +1896,29 @@ mod tests {
 
     fn text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn parts_split_the_line_by_provider_at_the_detail_that_fits() {
+        let r = readings(20.0, NOW);
+        let wide = fitted_parts(&r, NOW, UTC, 200).unwrap_or_default();
+        assert_eq!(wide.len(), Provider::ALL.len());
+        assert!(plain(wide.first().map_or(&[][..], Vec::as_slice)).starts_with("claude "));
+        assert!(plain(wide.get(1).map_or(&[][..], Vec::as_slice)).starts_with("codex "));
+        // The parts are the line's providers, without its gaps.
+        let line = fitted(&r, NOW, UTC, 200).map_or_else(String::new, |p| plain(&p));
+        for part in &wide {
+            assert!(line.contains(&plain(part)), "{line}");
+        }
+        // Narrow: less detail, never wider than the room with its gaps.
+        let shortest = fitted(&r, NOW, UTC, 0).is_none().then(|| shortest(&r));
+        let room = shortest.unwrap_or_default();
+        let narrow = fitted_parts(&r, NOW, UTC, room).unwrap_or_default();
+        let used: usize = narrow.iter().map(|p| width(p)).sum::<usize>() + 3;
+        assert!(used <= room, "{used} > {room}");
+        // Too narrow for even the shortest form.
+        assert!(fitted_parts(&r, NOW, UTC, room.saturating_sub(1)).is_none());
+        assert!(fitted_parts(&r, NOW, UTC, 0).is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
- kitchn · acme                  ● sous-chef
- Tasks · Issues 3 · Questions · More ›
- claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
+ Tasks · Issues 3 · Questions         More ›
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
 ────────────────────────────────────────────
   Nothing needs you and nothing is cooking
 

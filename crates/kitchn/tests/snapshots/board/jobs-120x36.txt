@@ -1,5 +1,4 @@
- kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup                    ● sous-chef      182 GB free
- claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00
+ Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup   ● sous-chef   claude ▕▌░░░▏13% · codex ▕▏░░░▏4%  182 GB free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  RUNNING                                                                                                              2
  quiet 42m   #4   poster                                   acme-sous                3h
@@ -10,6 +9,7 @@
  ENDED                                                                                                                1
  failed 1    #2   backfill                                 acme-i41                 5h
                   error: connection refused (db:5432)
+
 
 
 

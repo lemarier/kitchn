@@ -1,6 +1,6 @@
- kitchn · acme                  ● sous-chef
- Tasks 8 · Issues 3 · Questions 2 · More ›
- claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
+ Tasks 8 · Issues 3 · Questions 2     More ›
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  NEEDS YOU                                3
  ▌? Q3  cook #35 is sound. Push dana…   24m

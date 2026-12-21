@@ -258,10 +258,17 @@ kitchn's own words: it strips URL user info and queries and replaces
 anything named or shaped like a token, keeps the file `0600`, and moves it
 to `watch.log.1` past 1 MB.
 
-Below 60 columns the header is three lines: `kitchn · <project>` with
-`● sous-chef`, then `Tasks · Issues · Questions · More ›` (More names the
-view behind it, `More › Jobs`), then the shortest usage line. More opens a
-page with Jobs, Memory, Setup and System, each one key (1-4) or one tap.
+A project's board header starts with its views: Rex's pane title already
+names the project. The board of every project keeps `kitchn all projects`.
+
+Below 60 columns the header is `Tasks · Issues · Questions · More ›` with
+More flush right (it names the view behind it, `More › Jobs`), a blank
+line, then usage spread across the width, claude's at the left edge and
+codex's flush right under More. A sous-chef that is not running adds a row
+under usage, flush right in the warning colour: `○ sous-chef off` or
+`? sous-chef unknown` (`? unknown` when even that does not fit); a running
+one adds nothing. More opens a page with Jobs, Memory, Setup and System,
+each one key (1-4) or one tap.
 
 ## `kitchn memory`
 

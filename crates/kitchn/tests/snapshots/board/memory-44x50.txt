@@ -1,6 +1,6 @@
- kitchn · acme                  ● sous-chef
- Tasks 8 · Issues 3 · Questions 2 · › Memory
- claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
+ Tasks 8 · Issues 3 · Questions 2   › Memory
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  PROJECT MEMORY  notes from earlier work, …
 

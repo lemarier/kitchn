@@ -3771,7 +3771,7 @@ mod tests {
         for (width, own_row) in [
             (200, false),
             (140, false),
-            (120, true),
+            (120, false),
             (90, true),
             (44, true),
         ] {
@@ -3876,8 +3876,8 @@ mod tests {
         app.switch(View::Memory);
         let head = screen(&app, w, h);
         assert_eq!(
-            head.get(1).map(String::as_str),
-            Some(" Tasks 8 · Issues 3 · Questions 2 · › Memory")
+            head.first().map(String::as_str),
+            Some(" Tasks 8 · Issues 3 · Questions 2   › Memory")
         );
         // Esc and the back row leave the page; a digit past the list does nothing.
         app.overlay = Overlay::More;
@@ -3902,14 +3902,115 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_shows_a_sous_chef_that_is_not_running_under_usage() {
+        let (_house, mut app) = demo_board(false);
+        let rows = |app: &App| screen(app, 44, 50);
+        // Running: nothing, the System view has it; the rule follows usage.
+        let running = rows(&app);
+        let head = running.get(..3).unwrap_or_default();
+        assert!(!head.iter().any(|l| l.contains("sous-chef")), "{head:?}");
+        assert!(running.get(3).is_some_and(|l| l.starts_with('─')));
+        let set = |app: &mut App, state| {
+            if let Some(snap) = app.snap.as_mut() {
+                for s in &mut snap.sous {
+                    s.alive = state;
+                }
+            }
+        };
+        let flush_right =
+            |line: &str, notice: &str| line.ends_with(notice) && line.chars().count() == 44;
+        set(&mut app, Some(false));
+        // Wide layouts keep the sous-chef beside the tabs, no notice row.
+        let wide = screen(&app, 120, 36);
+        assert!(wide.first().is_some_and(|l| l.contains("○ sous-chef")));
+        assert!(!wide.iter().any(|l| l.contains("sous-chef off")));
+        let off = rows(&app);
+        assert!(
+            off.get(2).is_some_and(|l| l.starts_with(" claude ")),
+            "{off:?}"
+        );
+        assert!(
+            off.get(3)
+                .is_some_and(|l| flush_right(l, "○ sous-chef off")),
+            "{off:?}"
+        );
+        assert!(off.get(4).is_some_and(|l| l.starts_with('─')));
+        set(&mut app, None);
+        // Too narrow for the words: the short form, never nothing.
+        let tiny = screen(&app, 20, 30);
+        assert!(tiny.iter().any(|l| l.trim() == "? unknown"), "{tiny:?}");
+        let unknown = rows(&app);
+        assert!(
+            unknown
+                .get(3)
+                .is_some_and(|l| flush_right(l, "? sous-chef unknown")),
+            "{unknown:?}"
+        );
+        // No sous-chef at all is off too.
+        if let Some(snap) = app.snap.as_mut() {
+            snap.sous.clear();
+        }
+        assert!(
+            rows(&app)
+                .get(3)
+                .is_some_and(|l| flush_right(l, "○ sous-chef off"))
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn only_the_board_of_every_project_names_itself_in_a_wide_header() {
+        // Rex's pane title names a project's board: its header starts with
+        // the tabs.
+        let (_house, app) = demo_board(false);
+        for (w, h) in [(200, 50), (120, 36), (90, 30), (60, 40)] {
+            let lines = screen(&app, w, h);
+            assert!(
+                !lines.iter().take(3).any(|l| l.contains("kitchn")),
+                "{w}: {lines:?}"
+            );
+        }
+        let first = screen(&app, 120, 36).first().cloned().unwrap_or_default();
+        assert!(first.starts_with(" Tasks 8  Issues 3"), "{first}");
+        assert!(drawn(&app, Hit::View(View::Tasks)).is_some_and(|r| r.x == 0));
+        crate::util::freeze_clock(None);
+        let (_house, all) = demo_board(true);
+        let first = screen(&all, 120, 36).first().cloned().unwrap_or_default();
+        assert!(
+            first.starts_with(" kitchn all projects    Tasks 9"),
+            "{first}"
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_phone_names_each_sous_chef_down_on_the_all_projects_board() {
+        let (_house, mut app) = demo_board(true);
+        if let Some(s) = app.snap.as_mut().and_then(|s| s.sous.first_mut()) {
+            s.alive = None;
+        }
+        let lines = screen(&app, 44, 50);
+        let row = lines.get(3).cloned().unwrap_or_default();
+        assert!(row.ends_with("? acme unknown"), "{lines:?}");
+        assert!(!row.contains("demo"), "a running one is left out: {row}");
+        // Narrower still: never cut.
+        let tiny = screen(&app, 20, 30);
+        assert!(
+            tiny.iter().any(|l| l.trim() == "? acme unknown"),
+            "{tiny:?}"
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
     fn the_header_keeps_one_line_while_it_fits_stacks_then_goes_phone() {
         let (_house, app) = demo_board(false);
         let wide = rail::head_plan(&app, 120);
-        assert!(!wide.stacked && !wide.phone);
+        assert!(!wide.stacked && wide.phone.is_none());
         let narrow = rail::head_plan(&app, 60);
-        assert!(narrow.stacked && !narrow.phone);
+        assert!(narrow.stacked && narrow.phone.is_none());
         let phone = rail::head_plan(&app, 44);
-        assert!(phone.phone);
+        assert_eq!(phone.phone, Some(rail::PhoneHead { notice: false }));
         assert_eq!(
             phone.rows.len(),
             1,
@@ -3919,9 +4020,9 @@ mod tests {
         assert_eq!(
             head.get(..3).map(<[String]>::to_vec),
             Some(vec![
-                " kitchn · acme                  ● sous-chef".to_owned(),
-                " Tasks 8 · Issues 3 · Questions 2 · More ›".to_owned(),
-                " claude ▕▌░░░▏13% · codex ▕▏░░░▏4%".to_owned(),
+                " Tasks 8 · Issues 3 · Questions 2     More ›".to_owned(),
+                String::new(),
+                " claude ▕▌░░░▏13%             codex ▕▏░░░▏4%".to_owned(),
             ])
         );
         // No abbreviation and no bare "sous" anywhere in a header.

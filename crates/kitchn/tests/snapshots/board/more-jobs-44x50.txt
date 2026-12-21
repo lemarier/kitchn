@@ -1,6 +1,6 @@
- kitchn · acme                  ● sous-chef
- Tasks 8 · Issues 3 · Questions 2 · › Jobs
- claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
+ Tasks 8 · Issues 3 · Questions 2     › Jobs
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  RUNNING                                  2
  quiet 42m poster                        3h

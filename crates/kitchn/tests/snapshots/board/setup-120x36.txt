@@ -1,5 +1,4 @@
- kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup                    ● sous-chef      182 GB free
- claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00
+ Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup   ● sous-chef   claude ▕▌░░░▏13% · codex ▕▏░░░▏4%  182 GB free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   YOU
   ▌ GitHub account  ‹ dana-acme ›                                                                               global
@@ -23,6 +22,7 @@
   GITHUB ACCOUNTS  2
     ● dana-acme  gh's active account
     ○ dana-personal
+
 
 
 

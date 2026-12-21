@@ -1,6 +1,6 @@
- kitchn · all projects  ● acme ● demo fresh
- Tasks 9 · Issues · Questions 3 · More ›
- claude ▕▌░░░▏13% · codex ▕▏░░░▏4%
+ Tasks 9 · Issues · Questions 3       More ›
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
 ────────────────────────────────────────────
  NEEDS YOU                                4
  ▌? demo Q1  The onboarding plan has…   48m

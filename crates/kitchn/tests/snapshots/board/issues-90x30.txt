@@ -1,4 +1,4 @@
- kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup
+ Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup     ● sous-chef      182 GB free
  claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
  READY TO COOK                                                                          3

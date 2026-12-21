@@ -11,7 +11,9 @@ mod config;
 mod error;
 mod home;
 mod memory;
+pub mod private;
 mod question;
+mod redact;
 mod rex;
 mod runs;
 mod state;
@@ -46,6 +48,7 @@ pub use question::{
     open_questions, questions, questions_checked, record as record_question,
     record_held as record_question_held,
 };
+pub use redact::{REDACTED, redact};
 pub use rex::{
     AgentProcess, Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord,
 };

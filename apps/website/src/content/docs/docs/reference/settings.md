@@ -75,17 +75,40 @@ An unset field falls back: the project's station, then the global one, then
 kitchn's default. A `model` must look like a model name (`opus`,
 `claude-opus-5-5`, `gpt-5.5`); kitchn refuses settings with anything else.
 
+When no setting names a model, kitchn passes its own default for the station
+and the agent that runs it:
+
+| Station | On Claude | On Codex |
+| --- | --- | --- |
+| `sousChef` | `opus` | `gpt-6-sol` |
+| `cook` | `opus` | `gpt-6-sol` |
+| `inspector` | `opus` | `gpt-6-sol` |
+| `expediter` | `sonnet` | `gpt-6-sol` |
+| `commis` | `sonnet` | `gpt-6-sol` |
+| `gardener` | `sonnet` | `gpt-6-sol` |
+| issue drafter (`kitchn issue draft`, no station) | `sonnet` | — |
+
+A station's model goes only with the station's agent: when `--agent` or the
+inspector's choice runs the other agent, that agent gets its kitchn default.
+Each run (a launch, a fix round, a reopened tab, a fallback to Claude) goes
+in the house's run ledger (`runs.jsonl`) with its role, agent and model,
+which `kitchn stats models` reads. When Codex cannot run a headless worker
+and Claude takes over, Claude gets the station's Claude model.
+
 `kitchn cook`, `inspect`, `expedite`, `research`, `plan` and `context` take
 `--agent` and `--model` to override a station for one task; `kitchn fix`
 takes `--agent` only. `kitchn new` takes neither: the sous-chef always comes
 from the `sousChef` station.
 `kitchn fix` uses the cook station's model when its agent is the station's.
 The board's Setup view picks a model from Codex's `models_cache.json` or
-Claude's aliases, shows the agent default that `ANTHROPIC_MODEL` or the
+Claude's aliases, and says where each station's value comes from, such as
+`kitchn default (opus)`. Its "kitchn default" entry leaves the model unset; a
+project whose global station names a model stores `"model": "kitchn"`, which
+passes kitchn's default for whichever agent runs and takes no global model.
+Its "agent default" entry, which shows the model that `ANTHROPIC_MODEL` or the
 `model` key of Codex's `config.toml` or Claude's `settings.json` (under
-`CLAUDE_CONFIG_DIR` when set) names, and only reads those files; a project
-that picks the agent default stores `"model": "default"`, which passes no
-`--model` and takes no global model.
+`CLAUDE_CONFIG_DIR` when set) names, stores `"model": "default"`: no `--model`
+is passed and no global model is taken. Setup only reads those files.
 
 ## Projects
 

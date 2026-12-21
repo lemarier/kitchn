@@ -600,3 +600,19 @@ kitchn usage [--json]
 ```
 
 `--json` prints the readings as JSON.
+
+### `kitchn stats models`
+
+How each role did with each model, from the house's run ledger: runs,
+inspections of their work and how many passed, the rounds a task took to
+pass, findings inspections raised against the work by severity, and the
+tokens agents reported. An inspection counts for the run it inspected, so a
+fix round on another model gets its own verdict. Headless Claude and Codex
+runs report tokens; a row with none (interactive sessions) shows `—`, and
+nothing is estimated. Ledger lines that do not read are counted and named.
+
+```sh
+kitchn stats models [--json]
+```
+
+`--json` prints `{"rows": [...], "unreadableLines": N}`.

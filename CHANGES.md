@@ -39,3 +39,4 @@ them.
   are unchanged, and an error is one line (`--verbose` for its causes).
 - The gardener and the issue drafter ask the owner on the board before
   creating issues, and create them only after "do all of it", once.
+- Default models per station; `kitchn stats models`.

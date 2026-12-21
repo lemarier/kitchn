@@ -20,7 +20,7 @@ const PROTECTED_AT: &str = "protected_at";
 #[must_use = "the lock is released when this is dropped"]
 pub struct HouseLock {
     /// The locked file.
-    _file: fs::File,
+    file: fs::File,
     /// The home it locks.
     root: PathBuf,
 }
@@ -33,6 +33,10 @@ thread_local! {
 
 impl Drop for HouseLock {
     fn drop(&mut self) {
+        // Unlocked here, not only by closing: a child forked meanwhile by
+        // another thread shares this open file, and flock keeps the lock
+        // until every copy is closed.
+        let _ = self.file.unlock();
         HELD.with_borrow_mut(|held| held.retain(|r| *r != self.root));
     }
 }
@@ -278,7 +282,7 @@ impl Home {
             .map_err(|source| Error::Write { path, source })?;
         HELD.with_borrow_mut(|held| held.push(self.root.clone()));
         Ok(HouseLock {
-            _file: file,
+            file,
             root: self.root.clone(),
         })
     }
@@ -324,7 +328,7 @@ impl Home {
         }
         HELD.with_borrow_mut(|held| held.push(self.root.clone()));
         Ok(Some(HouseLock {
-            _file: file,
+            file,
             root: self.root.clone(),
         }))
     }

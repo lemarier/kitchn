@@ -1091,7 +1091,16 @@ fn carry_out(home: &Home, meta: &TaskMeta, cause: &Cause, on: &Stuck, act: &Act)
 /// its last, so a second one waits its turn or is refused rather than
 /// acting twice. The operating system releases it when the process ends.
 struct TaskClaim {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for TaskClaim {
+    fn drop(&mut self) {
+        // Unlocked here, not only by closing: a child forked meanwhile by
+        // another thread shares this open file, and flock keeps the lock
+        // until every copy is closed.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Claims `id` for a recover or an answer, refusing when another holds it.
@@ -1107,7 +1116,7 @@ fn claim_task(home: &Home, id: &TaskId) -> Result<TaskClaim> {
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(TaskClaim { _file: file }),
+        Ok(()) => Ok(TaskClaim { file }),
         Err(std::fs::TryLockError::WouldBlock) => bail!(
             "{id} is being recovered, parked or closed by another command: wait for it, then look again"
         ),

@@ -74,7 +74,16 @@ impl Trigger {
 /// kitchns never open the same sous-chef or board twice.
 #[must_use = "the lock is released when this is dropped"]
 pub struct SousLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for SousLock {
+    fn drop(&mut self) {
+        // Unlocked here, not only by closing: a child forked meanwhile by
+        // another thread shares this open file, and flock keeps the lock
+        // until every copy is closed.
+        let _ = self.file.unlock();
+    }
 }
 
 impl SousLock {
@@ -106,7 +115,7 @@ impl SousLock {
         file.set_len(0)
             .and_then(|()| writeln!(file, "{}", std::process::id()))
             .with_context(|| format!("writing {}", path.display()))?;
-        Ok(Some(Self { _file: file }))
+        Ok(Some(Self { file }))
     }
 
     /// [`Self::take`] with the trigger's patience: keep-alive gets `None`

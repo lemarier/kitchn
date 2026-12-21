@@ -914,13 +914,13 @@ fn sweep_in(
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    match lock.try_lock() {
-        Ok(()) => {}
+    let _held = match lock.try_lock() {
+        Ok(()) => SweepLock(lock),
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(e)) => {
             return Err(anyhow!("locking {}: {e}", lock_path.display()));
         }
-    }
+    };
     let quiet = quiet_after(home);
     let now = now_secs();
     for job in jobs {
@@ -957,6 +957,18 @@ fn sweep_in(
         }
     }
     Ok(())
+}
+
+/// The held sweep lock, unlocked when dropped.
+struct SweepLock(fs::File);
+
+impl Drop for SweepLock {
+    fn drop(&mut self) {
+        // Unlocked here, not only by closing: a child forked meanwhile by
+        // another thread shares this open file, and flock keeps the lock
+        // until every copy is closed.
+        let _ = self.0.unlock();
+    }
 }
 
 /// Records what `told` says was told, on the record as it is now, under

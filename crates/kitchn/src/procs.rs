@@ -737,7 +737,16 @@ fn alerts(
 /// live sweep keeps it however long it runs. The file stays; it names the
 /// holder's pid and start for whoever looks.
 struct SweepLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for SweepLock {
+    fn drop(&mut self) {
+        // Unlocked here, not only by closing: a child forked meanwhile by
+        // another thread shares this open file, and flock keeps the lock
+        // until every copy is closed.
+        let _ = self.file.unlock();
+    }
 }
 
 impl SweepLock {
@@ -760,7 +769,7 @@ impl SweepLock {
         file.set_len(0)
             .and_then(|()| writeln!(file, "{} {}", std::process::id(), unix_now()))
             .map_err(|e| anyhow!("writing {}: {e}", path.display()))?;
-        Ok(Some(Self { _file: file }))
+        Ok(Some(Self { file }))
     }
 }
 

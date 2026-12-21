@@ -277,6 +277,43 @@ impl Kitchen {
         ))
     }
 
+    /// A second project `name` (git only) beside the first: its main
+    /// checkout, after `kitchn new` ran in it.
+    pub fn add_project(&self, name: &str) -> PathBuf {
+        let repo = make_named_repo(&self.root(), name, false);
+        Run::from(&output_within(self.cmd().current_dir(&repo).arg("new")))
+            .ok(&format!("kitchn new in {name}"));
+        repo
+    }
+
+    /// Runs `kitchn args` from the checkout `dir`, as the task `task`
+    /// (`KR_TASK`) when given, else as the owner.
+    pub fn kitchn_in(&self, dir: &Path, task: Option<&str>, args: &[&str]) -> Run {
+        let mut cmd = self.cmd();
+        cmd.current_dir(dir);
+        if let Some(task) = task {
+            cmd.env("KR_TASK", task);
+        }
+        Run::from(&output_within(cmd.args(args)))
+    }
+
+    /// [`Kitchen::kitchn_in`] as the task `task` from its own pane `block`
+    /// (`REX_BLOCK`).
+    pub fn kitchn_in_pane(&self, dir: &Path, task: &str, block: &str, args: &[&str]) -> Run {
+        Run::from(&output_within(
+            self.cmd()
+                .current_dir(dir)
+                .env("KR_TASK", task)
+                .env("REX_BLOCK", block)
+                .args(args),
+        ))
+    }
+
+    /// The record of project `name`'s sous-chef.
+    pub fn sous_of(&self, name: &str) -> Value {
+        read_json(&self.kr_home().join("sous").join(name).join("meta.json"))
+    }
+
     /// Runs `kitchn args` as the worker `task` would from its tab.
     pub fn kitchn_as(&self, task: &str, args: &[&str]) -> Run {
         Run::from(&output_within(self.cmd().env("KR_TASK", task).args(args)))
@@ -685,9 +722,14 @@ fn write_fakes(fakes: &Path) {
 /// its bare origin `root/remote/shop.git`; on GitHub, see
 /// [`Kitchen::on_github`].
 fn make_repo(root: &Path, github: bool) -> PathBuf {
+    make_named_repo(root, PROJECT, github)
+}
+
+/// [`make_repo`] for the project `name`.
+fn make_named_repo(root: &Path, name: &str, github: bool) -> PathBuf {
     let fakes = root.join("fakes");
-    let bare = root.join("remote").join("shop.git");
-    let repo = root.join("src").join(PROJECT);
+    let bare = root.join("remote").join(format!("{name}.git"));
+    let repo = root.join("src").join(name);
     fs::create_dir_all(&bare).unwrap_or_else(|e| unreachable!("{e}"));
     let git = |dir: &Path, args: &[&str]| {
         let out = output_within(git_command(root, dir).args(args));
@@ -700,7 +742,7 @@ fn make_repo(root: &Path, github: bool) -> PathBuf {
     git(&bare, &["init", "-q", "--bare", "-b", "main"]);
     fs::create_dir_all(&repo).unwrap_or_else(|e| unreachable!("{e}"));
     git(&repo, &["init", "-q", "-b", "main"]);
-    write(&repo.join("README.md"), "# shop\n");
+    write(&repo.join("README.md"), &format!("# {name}\n"));
     git(&repo, &["add", "README.md"]);
     git(&repo, &["commit", "-q", "-m", "chore: start"]);
     let bare_url = bare.display().to_string();

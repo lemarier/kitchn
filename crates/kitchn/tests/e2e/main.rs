@@ -12,6 +12,7 @@ mod fix_race;
 mod github;
 mod human_output;
 mod memory;
+mod messages;
 mod new_project;
 mod questions;
 mod safety;

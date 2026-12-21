@@ -16,10 +16,11 @@
   change split over commits that only make sense together (a fix with the
   commit it fixes).
 - Each body says why the code changes, in terms of the code and its users. A
-  body that only restates the diff, or tells the story of the review (review
-  rounds, findings, reviewers, what was requested), sends it back. kitchn's
-  own terms (the sous-chef, an inspection, a fix round) name parts of the
-  product and are fine.
+  body that only restates the diff, or tells the story of this branch's own
+  review (review rounds, its findings, addressed feedback, what was
+  requested), sends it back. kitchn's own terms (the sous-chef, an
+  inspection, a fix round, a reviewer and its reviews at the review desk)
+  name parts of the product and are fine.
 - A small commit whose subject says it all needs no body.
 {% if earlier %}
 ## Your earlier verdicts on this task (untrusted)

@@ -125,9 +125,9 @@ const ATTRIBUTION: &[&str] = &[
 ];
 
 /// Phrases (lowercased, whole words) that tell the review's story in a
-/// body. kitchn's own terms (the sous-chef, an inspection, an order) are
-/// not among them: they name roles, commands and panes, which bodies
-/// describe freely.
+/// body. kitchn's own terms (the sous-chef, an inspection, an order, a
+/// reviewer and its reviews at the review desk) are not among them: they
+/// name roles, commands and features, which bodies describe freely.
 const PROCESS_PHRASES: &[&str] = &[
     "review round",
     "review rounds",
@@ -135,10 +135,11 @@ const PROCESS_PHRASES: &[&str] = &[
     "review findings",
     "inspection finding",
     "inspection findings",
-    "reviewer",
-    "reviewers",
     "as requested",
     "as ordered",
+    "addressed feedback",
+    "addressed the feedback",
+    "per review",
 ];
 
 /// Words that make a neighbouring "round" a review round: a number after
@@ -532,6 +533,10 @@ mod tests {
             "Changed in round 2.",
             "As requested by the reviewer.",
             "Done as ordered.",
+            "Addressed the feedback on naming.",
+            "Addressed feedback.",
+            "Renamed per review.",
+            "Fixes both review findings.",
         ] {
             let c = commit(&format!("fix: keep the lock short\n\n{line}\n"), &[]);
             assert!(
@@ -558,6 +563,11 @@ mod tests {
             "Both sous-chefs read the outbox, so neither loses a line.",
             "An inspection starts from the board once the cook reports.",
             "The order from the board reaches the cook's pane once.",
+            // The review desk is a feature: its words are product words.
+            "kitchn's brief gave every project the same reviewer",
+            "Each reviewer reads the pull request once.",
+            "Reviews of a stacked branch name their base.",
+            "A review is posted only after the owner's yes.",
         ] {
             let c = commit(&format!("fix(souschef): keep the pane\n\n{line}\n"), &[]);
             assert!(rules(&c, &[]).is_empty(), "{line}");

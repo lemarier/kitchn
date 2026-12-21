@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::home::Home;
-use crate::rex::Rex;
-use crate::task::{Agent, Role, TaskMeta};
+use crate::rex::{AgentProcess, Rex};
+use crate::task::{Agent, BlockId, Role, TaskMeta};
 
 /// A cook's report inside its worktree, which Git ignores.
 pub const COOK_REPORT: &str = ".kr-report.md";
@@ -59,6 +59,10 @@ impl fmt::Display for TaskState {
         }
     }
 }
+
+/// The blocked kind of a worker whose program Rex cannot report: it is
+/// neither known to work nor known to have ended, so someone looks.
+pub const UNKNOWN: &str = "unknown";
 
 /// How long a worker given new work counts as working again, whatever its
 /// pane says, unless it writes its final result after the new work came.
@@ -396,6 +400,10 @@ pub enum Cause {
     CommandCenter,
     /// The agent's Rex status (`none` when it reports none).
     RexStatus(String),
+    /// The agent's program ended, with this exit code, in a pane kept open.
+    AgentExited(i32),
+    /// Rex could not say whether the agent's program runs: why.
+    ProcessUnknown(String),
 }
 
 impl fmt::Display for Cause {
@@ -409,6 +417,8 @@ impl fmt::Display for Cause {
             Self::TrustDialog => f.write_str("folder-trust dialog"),
             Self::CommandCenter => f.write_str("codex command center"),
             Self::RexStatus(state) => write!(f, "rex status {state}"),
+            Self::AgentExited(code) => write!(f, "agent exited with code {code}"),
+            Self::ProcessUnknown(why) => write!(f, "agent process unknown: {why}"),
         }
     }
 }
@@ -504,28 +514,7 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
     };
 
     if meta.role.is_headless() {
-        let result = if non_empty(&out) {
-            Mark::Final
-        } else {
-            Mark::Missing
-        };
-        // Its runner (kitchn headless) writes exit.code when the agent ends.
-        if let Ok(code) = fs::read_to_string(dir.join("exit.code")) {
-            let code = code.trim().to_owned();
-            let state = if code == "0" && result == Mark::Final {
-                TaskState::Done
-            } else {
-                TaskState::Failed
-            };
-            return Ok(seen(state, Cause::ExitCode(code), result));
-        }
-        let open = rex.program_status(block)?.is_some();
-        let state = if open {
-            TaskState::Working
-        } else {
-            TaskState::Failed
-        };
-        return Ok(seen(state, Cause::Runner { open }, result));
+        return observe_headless(&dir, &out, block, rex);
     }
 
     // Marked done by hand (`kitchn done`): the sous-chef judged it finished,
@@ -578,6 +567,24 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
             return Ok(seen(TaskState::Blocked(kind.into()), cause, result));
         }
     }
+    // Its agent reports nothing: it may have ended, its pane kept open.
+    // Unfinished, that is a failure, whatever the exit code. When Rex
+    // cannot say, the state is unknown: neither working nor ended.
+    if !finished && state == "none" {
+        match rex.agent_process(block) {
+            AgentProcess::Running => {}
+            AgentProcess::Exited(code) => {
+                return Ok(seen(TaskState::Failed, Cause::AgentExited(code), result));
+            }
+            AgentProcess::Unknown(why) => {
+                return Ok(seen(
+                    TaskState::Blocked(UNKNOWN.into()),
+                    Cause::ProcessUnknown(why),
+                    result,
+                ));
+            }
+        }
+    }
     let decided = match state {
         "blocked" => TaskState::Blocked(kind.unwrap_or_else(|| "unknown".into())),
         "error" => TaskState::Failed,
@@ -593,6 +600,42 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
         _ => TaskState::Working,
     };
     Ok(seen(decided, Cause::RexStatus(state.to_owned()), result))
+}
+
+/// A headless worker's state: its runner (kitchn headless) writes
+/// `exit.code` in `dir` when the agent ends, and its result to `out`.
+fn observe_headless(
+    dir: &Path,
+    out: &Path,
+    block: &BlockId,
+    rex: &impl Rex,
+) -> Result<Observation> {
+    let result = if non_empty(out) {
+        Mark::Final
+    } else {
+        Mark::Missing
+    };
+    let seen = |state, cause| Observation {
+        state,
+        cause,
+        result,
+    };
+    if let Ok(code) = fs::read_to_string(dir.join("exit.code")) {
+        let code = code.trim().to_owned();
+        let state = if code == "0" && result == Mark::Final {
+            TaskState::Done
+        } else {
+            TaskState::Failed
+        };
+        return Ok(seen(state, Cause::ExitCode(code)));
+    }
+    let open = rex.program_status(block)?.is_some();
+    let state = if open {
+        TaskState::Working
+    } else {
+        TaskState::Failed
+    };
+    Ok(seen(state, Cause::Runner { open }))
 }
 
 /// How much of an agent's screen [`stalled_screen`] reads: Claude's trust
@@ -765,6 +808,80 @@ mod tests {
         let wt = tmp.path().join("wt");
         fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
         (tmp, home, wt)
+    }
+
+    /// A kept-open pane whose agent reports nothing, its program as given.
+    struct Ended(AgentProcess);
+
+    impl Rex for Ended {
+        fn program_status(&self, _: &BlockId) -> Result<Option<ProgramStatus>> {
+            Ok(Some(ProgramStatus::default()))
+        }
+        fn screen_tail(&self, _: &BlockId, _: usize) -> Result<Option<String>> {
+            Ok(Some(String::new()))
+        }
+        fn agent_process(&self, _: &BlockId) -> AgentProcess {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn an_agent_that_ended_without_its_result_failed() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        let read = |p: AgentProcess| observe_why(&home, &m, &Ended(p)).ok();
+        let failed = read(AgentProcess::Exited(1));
+        assert_eq!(
+            failed.as_ref().map(|o| (&o.state, &o.cause)),
+            Some((&TaskState::Failed, &Cause::AgentExited(1)))
+        );
+        // Ended cleanly but with no report: failed all the same.
+        assert_eq!(
+            read(AgentProcess::Exited(0)).map(|o| o.state),
+            Some(TaskState::Failed)
+        );
+        // Still running: working.
+        assert_eq!(
+            read(AgentProcess::Running).map(|o| o.state),
+            Some(TaskState::Working)
+        );
+        // A draft report is not its result.
+        fs::write(wt.join(COOK_REPORT), "Outcome: draft\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read(AgentProcess::Exited(0)).map(|o| o.state),
+            Some(TaskState::Failed)
+        );
+        // Its final report stands, however it ended.
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read(AgentProcess::Exited(1)).map(|o| o.state),
+            Some(TaskState::Done)
+        );
+    }
+
+    #[test]
+    fn a_process_rex_cannot_report_is_unknown_not_working_or_ended() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        let seen = observe_why(
+            &home,
+            &m,
+            &Ended(AgentProcess::Unknown("exit Some(2): refused".into())),
+        )
+        .ok();
+        assert_eq!(
+            seen.as_ref().map(|o| (&o.state, &o.cause)),
+            Some((
+                &TaskState::Blocked(UNKNOWN.into()),
+                &Cause::ProcessUnknown("exit Some(2): refused".into())
+            ))
+        );
+        // A finished cook's result stands whatever Rex says.
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let done = observe_why(&home, &m, &Ended(AgentProcess::Unknown("x".into())))
+            .ok()
+            .map(|o| o.state);
+        assert_eq!(done, Some(TaskState::Done));
     }
 
     #[test]

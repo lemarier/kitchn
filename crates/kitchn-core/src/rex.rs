@@ -60,6 +60,58 @@ pub trait Rex {
     /// # Errors
     /// When `rex` cannot be run.
     fn screen_tail(&self, block: &BlockId, lines: usize) -> Result<Option<String>>;
+
+    /// What became of the program a kept-open pane ran: still running,
+    /// exited with its code, or unknown when Rex does not say. Rex versions
+    /// without the process call answer running.
+    fn agent_process(&self, block: &BlockId) -> AgentProcess {
+        let _ = block;
+        AgentProcess::Running
+    }
+}
+
+/// The program in a kept-open pane, as Rex reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentProcess {
+    /// It runs.
+    Running,
+    /// It ended with this exit code.
+    Exited(i32),
+    /// Rex's answer was refused or did not read: why.
+    Unknown(String),
+}
+
+/// A pane's process record, as `block call process` gives it: the last
+/// exit once its program ended, and its child while it runs.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ProcessRecord {
+    #[serde(default)]
+    last_exit: Option<LastExit>,
+    #[serde(default)]
+    child: Option<serde_json::Value>,
+}
+
+/// How a pane's program ended.
+#[derive(Debug, Clone, Deserialize)]
+struct LastExit {
+    exit_code: i32,
+}
+
+/// What a `block call process` answer says: running while a child runs,
+/// else exited with its last exit; unknown when it does not read or names
+/// neither.
+fn process_of(answer: &str) -> AgentProcess {
+    let record: ProcessRecord = match serde_json::from_str(answer) {
+        Ok(r) => r,
+        Err(e) => return AgentProcess::Unknown(format!("block call process: {e}")),
+    };
+    if record.child.is_some() {
+        return AgentProcess::Running;
+    }
+    record.last_exit.map_or_else(
+        || AgentProcess::Unknown("block call process names no program".into()),
+        |e| AgentProcess::Exited(e.exit_code),
+    )
 }
 
 /// The real Rex, through its `rex` command.
@@ -616,6 +668,18 @@ impl Rex for RexCli {
             })
     }
 
+    fn agent_process(&self, block: &BlockId) -> AgentProcess {
+        let b = block.as_str();
+        match self.on_pane(
+            "block call process",
+            &["block", "call", "-s", b, "-b", b, "process"],
+        ) {
+            Ok(Some(answer)) => process_of(&answer),
+            Ok(None) => AgentProcess::Unknown("its pane is gone".into()),
+            Err(e) => AgentProcess::Unknown(e.to_string()),
+        }
+    }
+
     fn screen_tail(&self, block: &BlockId, lines: usize) -> Result<Option<String>> {
         let b = block.as_str();
         // Only a confirmed absent pane is `None`; a refused capture is an
@@ -633,6 +697,24 @@ impl Rex for RexCli {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_program_gives_its_exit_code_a_running_one_none_and_else_unknown() {
+        // As Rex answered for a kept-open pane whose command exited 1, and
+        // for one still running.
+        let ended = r#"{"last_exit":{"exit_code":1,"error":"exit status 1"},"home":"/h"}"#;
+        assert_eq!(process_of(ended), AgentProcess::Exited(1));
+        let clean = r#"{"last_exit":{"exit_code":0},"home":"/h"}"#;
+        assert_eq!(process_of(clean), AgentProcess::Exited(0));
+        let running = r#"{"last_exit":null,"child":{"pid":4,"name":"sleep"},"home":"/h"}"#;
+        assert_eq!(process_of(running), AgentProcess::Running);
+        // A relaunched program with an older exit still runs.
+        let again = r#"{"last_exit":{"exit_code":1},"child":{"pid":5}}"#;
+        assert_eq!(process_of(again), AgentProcess::Running);
+        // Neither running nor exited: not known.
+        assert!(matches!(process_of("not json"), AgentProcess::Unknown(_)));
+        assert!(matches!(process_of("{}"), AgentProcess::Unknown(_)));
+    }
 
     #[test]
     fn a_pane_is_laid_out_once_a_window_sized_it() {

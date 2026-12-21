@@ -45,7 +45,9 @@ pub use question::{
     claim as claim_answer, delivered as answer_delivered, not_answered, open_questions, questions,
     questions_checked, record as record_question,
 };
-pub use rex::{Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord};
+pub use rex::{
+    AgentProcess, Launch, Pane, Place, ProgramStatus, Rex, RexCli, SplitDirection, StatusRecord,
+};
 pub use runs::{
     Ended as RunEnded, Findings, Ledger as RunLedger, RunEntry, RunId, RunRole,
     Started as RunStarted, Usage, Verdict, parse as parse_runs, read as read_runs,

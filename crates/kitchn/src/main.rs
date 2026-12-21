@@ -330,7 +330,7 @@ enum Command {
         /// The asking task (default: `KR_TASK`).
         #[arg(long)]
         task: Option<String>,
-        /// The question.
+        /// The question: one short line.
         text: String,
         #[command(flatten)]
         offer: ask::Offer,

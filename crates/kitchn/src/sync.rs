@@ -212,6 +212,8 @@ pub fn offer(home: &Home, name: &str, s: &Standing) -> Result<Option<u32>> {
         home,
         &crate::sous::task_id(name)?,
         Asking {
+            why: None,
+            notes: &[],
             text: &text,
             options: &options,
             recommended: Some(1),

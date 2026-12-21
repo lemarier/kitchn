@@ -36,6 +36,10 @@ pub struct QuestionRow {
     /// The quick answers: the asker's own (`--option`), else read from the
     /// text. A recommended one starts with ★.
     pub options: Vec<String>,
+    /// What each option does, in the options' order, when the asker said.
+    pub notes: Vec<Option<String>>,
+    /// The background the asker gave apart from the question.
+    pub why: Option<String>,
     /// Whether the options were read from the text (so the text lists them).
     pub parsed: bool,
     /// What a yes would do, as the asker said.
@@ -85,6 +89,11 @@ impl QuestionRow {
                     })
                     .collect()
             },
+            notes: (1..)
+                .zip(&q.options)
+                .map(|(n, _)| q.notes.get(&n).cloned())
+                .collect(),
+            why: q.why.clone(),
             parsed: q.options.is_empty(),
             action: q.action,
             about: q.about.clone(),
@@ -106,6 +115,8 @@ pub enum Click {
     Question(usize),
     /// A row of the answer picker: an option, or the typed answer.
     Pick(usize),
+    /// The "more" under a background cut short: shows it whole.
+    More,
 }
 
 /// An answer waiting for its confirmation, fixed when the box opened: a
@@ -502,6 +513,8 @@ pub struct Inbox {
     room: std::cell::Cell<(u16, bool)>,
     /// Where the last frame drew the question's card, for the wheel.
     card: std::cell::Cell<Rect>,
+    /// The question whose background shows whole on a phone (`more`).
+    why_open: Option<(String, u32)>,
 }
 
 impl Inbox {
@@ -588,6 +601,16 @@ impl Inbox {
             .iter()
             .find(|(r, _)| r.contains(ratatui::layout::Position::new(column, row)))
             .map(|(_, c)| *c)
+    }
+
+    /// Shows question `q`'s background whole, or cut short again.
+    pub fn show_why(&mut self, q: &QuestionRow) {
+        let this = (q.task.clone(), q.n);
+        self.why_open = if self.why_open.as_ref() == Some(&this) {
+            None
+        } else {
+            Some(this)
+        };
     }
 
     /// Scrolls question `q`'s card a row down or up, when it is longer
@@ -725,6 +748,8 @@ impl Inbox {
                 self.cursor = typed;
                 self.draft_mut(&q).pop();
             }
+            // On an option: m shows a background cut short whole.
+            KeyCode::Char('m') if self.cursor < typed => self.show_why(&q),
             // On an option: a digit picks, the one after them opens your
             // own answer; other keys type nothing.
             KeyCode::Char(c) if self.cursor < typed => {
@@ -888,6 +913,27 @@ impl Inbox {
         shown
     }
 
+    /// The card's top: the ask, its background (folded on a phone until
+    /// `more`), then what a yes sends; with how many rows the ask and the
+    /// background take.
+    fn card_head(&self, q: &QuestionRow, room: usize) -> (Vec<Line<'static>>, usize) {
+        let mut head = hang_all(render(&q.text, q.parsed && !q.options.is_empty()), room);
+        if let Some(why) = &q.why {
+            let whole = !phone(room) || self.why_open.as_ref() == Some(&(q.task.clone(), q.n));
+            head.push(Line::raw(""));
+            head.extend(why_lines(why, room, whole));
+        }
+        let asked = head.len();
+        if let Some(push) = &q.push {
+            head.extend([
+                Line::raw(""),
+                section("what a yes sends", crate::palette::ASK),
+            ]);
+            head.extend(hang_all(push_lines(push, room, usize::MAX), room));
+        }
+        (head, asked)
+    }
+
     /// The selected question filling the pane: who asks and when, what it
     /// asks, its context and what a yes sends, then the answers right
     /// after them.
@@ -936,15 +982,7 @@ impl Inbox {
         // The ask, then what a yes sends, in full when they fit. When they
         // do not, the card scrolls (⇧↓ ⇧↑) above a line saying so, and the
         // branch and its counts stay in sight just before the answers.
-        let mut head = hang_all(render(&q.text, q.parsed && !options.is_empty()), room);
-        let asked = head.len();
-        if let Some(push) = &q.push {
-            head.extend([
-                Line::raw(""),
-                section("what a yes sends", crate::palette::ASK),
-            ]);
-            head.extend(hang_all(push_lines(push, room, usize::MAX), room));
-        }
+        let (head, asked) = self.card_head(q, room);
         let head = self.fit_card(head, asked, q, top.height, room);
         // The answers follow what is asked, not the foot of the pane.
         let used = u16::try_from(head.len())
@@ -958,6 +996,13 @@ impl Inbox {
             y: top.y.saturating_add(used),
             ..bottom
         };
+        // A tap on "more" shows the background whole.
+        if let Some(at) = head.iter().position(|l| l.to_string() == MORE) {
+            let y = top.y.saturating_add(u16::try_from(at).unwrap_or(u16::MAX));
+            self.hits
+                .borrow_mut()
+                .push((Rect::new(top.x, y, top.width, 1), Click::More));
+        }
         frame.render_widget(Paragraph::new(head), top);
         // Each answer line is one row (wrapped above), so clicks and the
         // cursor map directly. Picker rows start after the blank and heading.
@@ -1131,8 +1176,9 @@ impl Inbox {
                 },
                 Span::from(format!("{}. ", i + 1)).dim(),
             ];
-            spans.extend(label.into_iter().map(|s| {
-                if on {
+            spans.extend(label.into_iter().enumerate().map(|(k, s)| {
+                // The pick lights up; what follows it stays as it is.
+                if on && k == 0 {
                     s.fg(crate::palette::ACCENT).bold()
                 } else {
                     s
@@ -1143,15 +1189,19 @@ impl Inbox {
         let mut lines: Vec<Line<'static>> = options
             .iter()
             .enumerate()
-            .map(|(i, o)| match o.strip_prefix("★ ") {
-                Some(rec) => row(
-                    i,
-                    vec![
+            .map(|(i, o)| {
+                let mut label = match o.strip_prefix("★ ") {
+                    Some(rec) => vec![
                         Span::from(rec.to_owned()),
                         Span::from("  recommended").dim(),
                     ],
-                ),
-                None => row(i, vec![Span::from(o.clone())]),
+                    None => vec![Span::from(o.clone())],
+                };
+                // What it does, dimmed after the pick, wrapping under it.
+                if let Some(note) = q.notes.get(i).and_then(Option::as_ref) {
+                    label.push(Span::from(format!(" · {note}")).dim());
+                }
+                row(i, label)
             })
             .collect();
         let draft = self.draft(q);
@@ -1167,6 +1217,35 @@ impl Inbox {
         });
         lines
     }
+}
+
+/// What stands under a background cut short on a phone.
+const MORE: &str = "more ▾";
+
+/// How many rows of a background a phone shows before "more".
+const WHY_ROWS: usize = 2;
+
+/// Whether a card `room` columns wide is on a phone.
+fn phone(room: usize) -> bool {
+    room < usize::from(look::PHONE)
+}
+
+/// A question's background, dimmed and wrapped to `room`, its line breaks
+/// kept: whole, or its first [`WHY_ROWS`] rows then [`MORE`].
+fn why_lines(why: &str, room: usize, whole: bool) -> Vec<Line<'static>> {
+    let rows: Vec<Line<'static>> = why
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .flat_map(|l| wrap_chars(l, room))
+        .map(|r| Line::from(r).dim())
+        .collect();
+    if whole || rows.len() <= WHY_ROWS {
+        return rows;
+    }
+    let mut cut: Vec<Line<'static>> = rows.into_iter().take(WHY_ROWS).collect();
+    cut.push(Line::from(MORE).fg(crate::palette::ASK));
+    cut
 }
 
 /// What a question asks: its first line, up to its first question mark.
@@ -1514,6 +1593,8 @@ mod tests {
             text: text.into(),
             answer: None,
             options: picks(text),
+            notes: Vec::new(),
+            why: None,
             parsed: true,
             action: None,
             about: None,
@@ -1739,7 +1820,7 @@ mod tests {
             .iter()
             .filter_map(|(_, c)| match c {
                 Click::Pick(i) => Some(*i),
-                Click::Question(_) => None,
+                Click::Question(_) | Click::More => None,
             })
             .collect();
         picks.dedup();
@@ -2164,5 +2245,193 @@ mod tests {
             "12m ago"
         );
         assert_eq!(ago_phrase("bad", "2026-12-17T10:00:00Z"), "");
+    }
+
+    /// A structured question: one short line, its background apart, and
+    /// options labelled in a few words with what each does.
+    fn structured() -> QuestionRow {
+        let mut row = q(7, "Which identity fix goes in first?");
+        row.why = Some(
+            "Commits on the acme repository show the wrong author: the global git identity is a client's. \
+             The fix has two parts, a repository identity set today and a per-project identity kitchn sets for each cook."
+                .into(),
+        );
+        row.options = vec!["★ A now and B".into(), "only A".into(), "neither".into()];
+        row.notes = vec![
+            Some(
+                "set the repo identity today, and build per-project identity in a later cook"
+                    .into(),
+            ),
+            Some("set the repo identity today".into()),
+            None,
+        ];
+        row.parsed = false;
+        row
+    }
+
+    /// The card's rows at `width` × `height`, right of the list or under
+    /// it, from its header row on, trimmed; and the buffer to read styles.
+    fn card_rows(
+        inbox: &Inbox,
+        qs: &[QuestionRow],
+        width: u16,
+        height: u16,
+    ) -> (Vec<String>, ratatui::buffer::Buffer) {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        term.draw(|f| inbox.draw(f, f.area(), qs, 0, "2026-12-17T10:05:00Z"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let buf = term.backend().buffer().clone();
+        let card = inbox.card.get();
+        let rows = (card.y..card.y + card.height)
+            .map(|y| {
+                (card.x..card.x + card.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        (rows, buf)
+    }
+
+    /// Whether the text `needle` on the card's row `at` is drawn dim.
+    fn dim_at(buf: &ratatui::buffer::Buffer, card: Rect, row: usize, needle: &str) -> bool {
+        let y = card.y + u16::try_from(row).unwrap_or(0);
+        let line: String = (card.x..card.x + card.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        let Some(col) = line.find(needle).map(|b| line[..b].chars().count()) else {
+            return false;
+        };
+        let x = card.x + u16::try_from(col).unwrap_or(0);
+        buf[(x, y)].modifier.contains(ratatui::style::Modifier::DIM)
+    }
+
+    #[test]
+    fn a_structured_question_reads_as_question_background_and_described_picks_wide() {
+        let qs = [structured()];
+        let inbox = Inbox::default();
+        let (rows, buf) = card_rows(&inbox, &qs, 140, 30);
+        let card = inbox.card.get();
+        assert_eq!(
+            rows.get(2..14).map(<[String]>::to_vec).unwrap_or_default(),
+            [
+                "Which identity fix goes in first?",
+                "",
+                "Commits on the acme repository show the wrong author: the global git identity is",
+                "a client's. The fix has two parts, a repository identity set today and a",
+                "per-project identity kitchn sets for each cook.",
+                "",
+                "── your answer",
+                "❯ 1. A now and B  recommended · set the repo identity today, and build",
+                "     per-project identity in a later cook",
+                "  2. only A · set the repo identity today",
+                "  3. neither",
+                "  4. type your own answer",
+            ]
+        );
+        // The question bold, the background and the descriptions dim, the
+        // picks not.
+        let y = card.y + 2;
+        assert!(
+            buf[(card.x, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        assert!(dim_at(&buf, card, 4, "Commits"));
+        assert!(dim_at(&buf, card, 9, "· set the repo"));
+        assert!(dim_at(&buf, card, 10, "per-project"));
+        assert!(!dim_at(&buf, card, 11, "only A"));
+        assert!(dim_at(&buf, card, 11, "· set the repo"));
+        // A wide card shows the background whole: no "more".
+        assert!(!rows.iter().any(|r| r == MORE));
+    }
+
+    #[test]
+    fn on_a_phone_the_background_folds_to_two_rows_until_more() {
+        let qs = [structured()];
+        let mut inbox = Inbox::default();
+        let (rows, buf) = card_rows(&inbox, &qs, 44, 40);
+        let card = inbox.card.get();
+        assert_eq!(
+            rows.get(2..15).map(<[String]>::to_vec).unwrap_or_default(),
+            [
+                "Which identity fix goes in first?",
+                "",
+                "Commits on the acme repository show the",
+                "wrong author: the global git identity is a",
+                MORE,
+                "",
+                "── your answer",
+                "❯ 1. A now and B  recommended · set the",
+                "     repo identity today, and build",
+                "     per-project identity in a later cook",
+                "  2. only A · set the repo identity today",
+                "  3. neither",
+                "  4. type your own answer",
+            ]
+        );
+        assert!(dim_at(&buf, card, 4, "Commits"));
+        // A tap on "more" (or m on an option) shows it whole.
+        let more_y = card.y + 6;
+        assert_eq!(inbox.hit(card.x + 1, more_y), Some(Click::More));
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Char('m')), Action::None);
+        let (rows, _) = card_rows(&inbox, &qs, 44, 40);
+        assert_eq!(
+            rows.get(4..10).map(<[String]>::to_vec).unwrap_or_default(),
+            [
+                "Commits on the acme repository show the",
+                "wrong author: the global git identity is a",
+                "client's. The fix has two parts, a",
+                "repository identity set today and a",
+                "per-project identity kitchn sets for each",
+                "cook.",
+            ]
+        );
+        assert!(!rows.iter().any(|r| r == MORE));
+        // m again folds it; a short background never folds.
+        press(&mut inbox, &qs, KeyCode::Char('m'));
+        assert!(card_rows(&inbox, &qs, 44, 40).0.iter().any(|r| r == MORE));
+        let mut short = structured();
+        short.why = Some("The global identity is a client's.".into());
+        let (rows, _) = card_rows(&Inbox::default(), &[short], 44, 40);
+        assert_eq!(
+            rows.get(4).map(String::as_str),
+            Some("The global identity is a client's.")
+        );
+        assert!(!rows.iter().any(|r| r == MORE));
+    }
+
+    #[test]
+    fn picking_a_described_option_sends_its_label_alone() {
+        let qs = [structured()];
+        let mut inbox = Inbox::default();
+        press(&mut inbox, &qs, KeyCode::Char('2'));
+        assert_eq!(
+            confirm(&mut inbox, &qs),
+            Action::Send {
+                task: "eu-sous".into(),
+                n: 7,
+                text: "only A".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_stored_questions_notes_and_why_reach_its_row() {
+        let q: kitchn_core::Question = serde_json::from_value(serde_json::json!({
+            "n": 3, "task": "acme-sous", "asked_at": "t", "text": "Which fix?",
+            "options": ["A", "B", "C"], "notes": {"1": "does a", "3": "does c"},
+            "why": "Two parts.", "recommended": 2
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let row = QuestionRow::new(&q, "sous-chef · acme".into());
+        assert_eq!(row.options, ["A", "★ B", "C"]);
+        assert_eq!(
+            row.notes,
+            [Some("does a".into()), None, Some("does c".into())]
+        );
+        assert_eq!(row.why.as_deref(), Some("Two parts."));
     }
 }

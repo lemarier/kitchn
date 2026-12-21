@@ -307,6 +307,8 @@ fn register(
         action: Some(AskAction::Decision),
         about: Some(id.as_str()),
         incident: None,
+        why: None,
+        notes: &[],
     };
     let held = home.lock()?;
     if let Some(n) = open_question(home, &id)? {

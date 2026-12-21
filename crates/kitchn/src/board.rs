@@ -2259,6 +2259,20 @@ impl App {
                 }
                 self.inbox.choose(i);
             }
+            Some(Click::More) => {
+                let shown = if self.view == View::Questions {
+                    self.snap.as_ref().and_then(|s| {
+                        self.inbox
+                            .current(self.inbox.shown(&s.questions, &s.answered))
+                            .cloned()
+                    })
+                } else {
+                    self.current_question().cloned()
+                };
+                if let Some(q) = shown {
+                    self.inbox.show_why(&q);
+                }
+            }
             Some(Click::Question(_)) | None => {}
         }
     }
@@ -3078,6 +3092,8 @@ mod tests {
             text: format!("question {n}? (yes / no)"),
             answer: None,
             options: vec!["yes".into(), "no".into()],
+            notes: Vec::new(),
+            why: None,
             parsed: true,
             action: None,
             about: about.map(str::to_owned),
@@ -5082,6 +5098,8 @@ mod tests {
                     action: Some(kitchn_core::AskAction::Restart),
                     about: Some("acme-i1"),
                     incident,
+                    why: None,
+                    notes: &[],
                 },
                 "2026-12-21T10:01:00Z",
             )

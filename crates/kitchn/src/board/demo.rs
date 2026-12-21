@@ -428,6 +428,8 @@ fn question(task: &str, n: u32, minutes: u64, text: &str) -> Option<Question> {
         answer: None,
         answered_by: None,
         options: Vec::new(),
+        notes: std::collections::BTreeMap::new(),
+        why: None,
         recommended: None,
         action: None,
         about: None,

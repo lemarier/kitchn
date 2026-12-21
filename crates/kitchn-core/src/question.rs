@@ -3,6 +3,7 @@
 //! Each task keeps `questions.jsonl`: one record per question, rewritten when
 //! it is answered. A task's `question_at` field marks one still open.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -32,9 +33,16 @@ pub struct Question {
     /// Who answered: `sous-chef` or `owner`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
-    /// The answers the asker offers, in order.
+    /// The answers the asker offers, in order: each the pick itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// What an option does, by its number from 1, for those the asker
+    /// described.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<u32, String>,
+    /// The background the asker gives, apart from the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     /// Which option the asker recommends, from 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended: Option<u32>,
@@ -131,6 +139,11 @@ pub struct Asking<'a> {
     pub text: &'a str,
     /// The answers offered, in order (may be empty: a free answer).
     pub options: &'a [String],
+    /// What each option does, in the options' order: `None` for one the
+    /// asker did not describe; may be shorter than the options.
+    pub notes: &'a [Option<String>],
+    /// The background, apart from the question.
+    pub why: Option<&'a str>,
     /// Which option is recommended, from 1.
     pub recommended: Option<u32>,
     /// What answering yes would do.
@@ -148,6 +161,8 @@ impl<'a> Asking<'a> {
         Self {
             text,
             options: &[],
+            notes: &[],
+            why: None,
             recommended: None,
             action: None,
             about: None,
@@ -316,6 +331,22 @@ fn edit<T>(
 /// Adds a new question to `all`, numbered after the last.
 fn push(all: &mut Vec<Question>, id: &TaskId, asking: Asking<'_>, now: &str) -> Question {
     let n = all.iter().map(|q| q.n).max().unwrap_or(0).saturating_add(1);
+    // Each option with its note, the empty ones dropped together.
+    let offered: Vec<(&str, Option<&str>)> = asking
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let note = asking
+                .notes
+                .get(i)
+                .and_then(Option::as_deref)
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            (o.trim(), note)
+        })
+        .filter(|(o, _)| !o.is_empty())
+        .collect();
     let q = Question {
         n,
         task: id.clone(),
@@ -324,12 +355,16 @@ fn push(all: &mut Vec<Question>, id: &TaskId, asking: Asking<'_>, now: &str) -> 
         answered_at: None,
         answer: None,
         answered_by: None,
-        options: asking
-            .options
-            .iter()
-            .map(|o| o.trim().to_owned())
-            .filter(|o| !o.is_empty())
+        options: offered.iter().map(|(o, _)| (*o).to_owned()).collect(),
+        notes: (1..)
+            .zip(&offered)
+            .filter_map(|(n, (_, note))| Some((n, (*note)?.to_owned())))
             .collect(),
+        why: asking
+            .why
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned),
         recommended: asking.recommended,
         action: asking.action,
         about: asking.about.map(str::to_owned),
@@ -971,6 +1006,8 @@ mod tests {
             action: Some(AskAction::Push),
             about: Some("eu-i107"),
             incident: None,
+            why: None,
+            notes: &[],
         };
         let q = record(&home, &id, asking, "t1").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(q.options, ["push it", "not yet"]);
@@ -985,5 +1022,46 @@ mod tests {
             serde_json::from_str(r#"{"n":1,"task":"eu-sous","asked_at":"t","text":"Go?"}"#)
                 .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(old.options.is_empty() && old.recommended.is_none());
+    }
+
+    #[test]
+    fn notes_keep_their_options_numbers_and_the_why_is_kept_apart() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let options = [
+            "A now and B".to_owned(),
+            String::new(),
+            "only A".to_owned(),
+            "neither".to_owned(),
+        ];
+        // The empty option goes with its note; a blank note is no note.
+        let notes = [
+            Some("set the repo identity today".to_owned()),
+            Some("dropped with its option".to_owned()),
+            Some("  ".to_owned()),
+        ];
+        let asking = Asking {
+            options: &options,
+            notes: &notes,
+            why: Some("  Commits show the wrong author.\nThe fix has two parts. "),
+            ..Asking::text("Which identity fix?")
+        };
+        let q = record(&home, &id, asking, "t1").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(q.options, ["A now and B", "only A", "neither"]);
+        assert_eq!(
+            q.notes,
+            BTreeMap::from([(1, "set the repo identity today".to_owned())])
+        );
+        assert_eq!(
+            q.why.as_deref(),
+            Some("Commits show the wrong author.\nThe fix has two parts.")
+        );
+        assert_eq!(questions(&home, &id), [q]);
+        // Nothing given, nothing kept.
+        let plain =
+            record(&home, &id, Asking::text("Go?"), "t2").unwrap_or_else(|e| unreachable!("{e}"));
+        let line = serde_json::to_string(&plain).unwrap_or_default();
+        assert!(!line.contains("notes") && !line.contains("why"), "{line}");
     }
 }

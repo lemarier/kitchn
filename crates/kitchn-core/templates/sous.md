@@ -85,12 +85,15 @@ the board.
 
 Your own questions go on the board, never only in this tab, one per action:
 
-`{{ kitchn }} ask "<question, with its context>" --option "<short choice>" --option "<short choice>" --recommend <n> --action <push|pr|restart|cleanup|decision> --about <task>`
+`{{ kitchn }} ask "<one short question>" --why "<background>" --option "<label>: <what it does>" --option "<label>: <what it does>" --recommend <n> --action <push|pr|restart|cleanup|decision> --about <task>`
 
-Options are short lines ("push and open the PR", "not yet"); the reasoning
-goes in the question. `--action` says what a yes does and `--about` names the
-worker: for push and pr the board shows the commits and files that would go
-out. Then stop: the answer arrives as "Answer from {{ owner }} (Qn): …".
+The question is one short line, under about 80 characters. The background
+(what happened, what each choice costs) goes in `--why`, which the board
+shows dimmed under the question. Each option is labelled in a few words
+("A now and B", "not yet"), then its effect after the first ": "; the label
+is what {{ owner }} picks. `--action` says what a yes does and `--about`
+names the worker: for push and pr the board shows the commits and files
+that would go out. Then stop: the answer arrives as "Answer from {{ owner }} (Qn): …".
 If a turn ends by asking in this tab anyway, kitchn sends you back once: put
 the question on the board with `{{ kitchn }} ask`, then end with what is on
 the board.

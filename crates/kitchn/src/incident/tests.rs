@@ -553,6 +553,8 @@ fn plain_question(home: &Home, text: &str, about: &str) -> u32 {
             action: Some(AskAction::Restart),
             about: Some(about),
             incident: None,
+            why: None,
+            notes: &[],
         },
         T1,
     )
@@ -638,6 +640,8 @@ fn a_task_of_another_project_is_never_acted_on() {
             action: Some(AskAction::Restart),
             about: q.about.as_deref(),
             incident: q.incident.as_ref(),
+            why: None,
+            notes: &[],
         },
         T1,
     )

@@ -14,15 +14,23 @@ tab that asked.
 | A cook | The sous-chef | The sous-chef, when its authority and journal cover it. Otherwise it asks you. |
 | The sous-chef | You, on the board's Questions view | You. |
 
-A question is one line of reasoning and a few short options:
+A question is one short line, its background apart, and a few labelled
+options:
 
 ```sh
-kitchn ask "The footer links 404 on staging. Fix them here or file an issue?" \
-  --option "fix here" --option "file an issue" --recommend 1 --action decision
+kitchn ask "Fix the footer links here or file an issue?" \
+  --why "The footer links 404 on staging since the docs moved." \
+  --option "fix here: point them at the new docs in this branch" \
+  --option "file an issue: leave the footer as it is for now" \
+  --recommend 1 --action decision
 ```
 
+- `--why` holds the background. The board shows it dimmed under the
+  question; on a phone, two lines and "more".
 - `--option` adds a quick answer; the board offers each one under a single
-  key. `--recommend` marks the one the asker suggests.
+  key. Its label comes first; after the first `: `, what it does, shown
+  dimmed beside it. Picking it answers with the label. `--recommend` marks
+  the one the asker suggests.
 - `--action` says what a yes would do: `push`, `pr`, `restart`, `cleanup` or
   `decision`. For `push` and `pr`, the board shows the commits and files that
   would go out.

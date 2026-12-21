@@ -624,6 +624,8 @@ fn ask_held(
                 action: Some(AskAction::Restart),
                 about: Some(meta.id.as_str()),
                 incident: Some(&key),
+                why: None,
+                notes: &[],
             },
             now,
         )?

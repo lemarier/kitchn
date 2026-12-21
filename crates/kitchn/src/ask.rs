@@ -42,40 +42,97 @@ fn tell_sous(meta: &TaskMeta, text: &str) -> Result<()> {
     .context("the sous-chef did not get it")
 }
 
-/// `kitchn ask`: records the question, marks the task as waiting, and hands
-/// the question to the sous-chef. The task is `--task`, else `KR_TASK`.
-/// The offered answers, each on one line, checked: at most nine, each short,
-/// and a recommendation that names one of them.
-fn checked_options(options: &[String], recommend: Option<u32>) -> Result<Vec<String>> {
-    let options: Vec<String> = options.iter().map(|o| one_line(o)).collect();
-    if options.iter().any(String::is_empty) {
-        bail!("an --option is empty");
+/// The longest option label, in characters: a pick.
+const MAX_LABEL: usize = 120;
+
+/// The longest option description, in characters.
+const MAX_NOTE: usize = 300;
+
+/// The longest background (`--why`), in characters.
+const MAX_WHY: usize = 2000;
+
+/// The offered answers as `kitchn ask` takes them: each pick, with what it
+/// does when the asker said.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Offered {
+    /// The picks.
+    labels: Vec<String>,
+    /// What each does, in the same order.
+    notes: Vec<Option<String>>,
+}
+
+/// The offered answers, each on one line, checked: at most nine, each
+/// label short, and a recommendation that names one of them. An option
+/// "label: what it does" is split at its first ": " into the pick and its
+/// description.
+fn checked_options(options: &[String], recommend: Option<u32>) -> Result<Offered> {
+    let split: Vec<(String, Option<String>)> = options
+        .iter()
+        .map(|o| {
+            let o = one_line(o);
+            match o.split_once(": ") {
+                Some((label, note)) if !note.trim().is_empty() => {
+                    (label.trim().to_owned(), Some(note.trim().to_owned()))
+                }
+                Some(_) | None => (o.trim_end_matches(':').trim().to_owned(), None),
+            }
+        })
+        .collect();
+    if split.iter().any(|(label, _)| label.is_empty()) {
+        bail!("an --option is empty, or has a description but no label before its \": \"");
     }
-    if options.len() > 9 {
-        bail!("at most 9 options (one key each); got {}", options.len());
+    if split.len() > 9 {
+        bail!("at most 9 options (one key each); got {}", split.len());
     }
-    if let Some(long) = options.iter().find(|o| o.chars().count() > 120) {
-        bail!("an option is longer than 120 characters; keep the detail in the question: {long}");
+    if let Some((long, _)) = split.iter().find(|(l, _)| l.chars().count() > MAX_LABEL) {
+        bail!(
+            "an option's label is longer than {MAX_LABEL} characters; label it in a few words and put its effect after \": \": {long}"
+        );
+    }
+    if let Some((label, _)) = split
+        .iter()
+        .find(|(_, n)| n.as_ref().is_some_and(|n| n.chars().count() > MAX_NOTE))
+    {
+        bail!(
+            "the description of \"{label}\" is longer than {MAX_NOTE} characters; keep the background in --why"
+        );
     }
     if let Some(n) = recommend {
-        let count = u32::try_from(options.len()).unwrap_or(u32::MAX);
+        let count = u32::try_from(split.len()).unwrap_or(u32::MAX);
         if n == 0 || n > count {
             bail!("--recommend {n} names no option (there are {count})");
         }
     }
-    Ok(options)
+    let (labels, notes) = split.into_iter().unzip();
+    Ok(Offered { labels, notes })
 }
 
-/// "1) push it (recommended) · 2) not yet", for the sous-chef's message.
-fn options_line(options: &[String], recommend: Option<u32>) -> String {
-    options
+/// The background, trimmed, its line breaks kept; `None` when empty.
+fn checked_why(why: Option<&str>) -> Result<Option<String>> {
+    let Some(why) = why.map(str::trim).filter(|w| !w.is_empty()) else {
+        return Ok(None);
+    };
+    if why.chars().count() > MAX_WHY {
+        bail!("--why is longer than {MAX_WHY} characters; keep the detail in a file and name it");
+    }
+    Ok(Some(why.to_owned()))
+}
+
+/// "1) push it (recommended) · 2) not yet: wait for CI", for the
+/// sous-chef's message.
+fn options_line(q: &kitchn_core::Question) -> String {
+    q.options
         .iter()
         .zip(1..)
         .map(|(o, n)| {
-            if recommend == Some(n) {
-                format!("{n}) {o} (recommended)")
+            let rec = if q.recommended == Some(n) {
+                " (recommended)"
             } else {
-                format!("{n}) {o}")
+                ""
+            };
+            match q.notes.get(&n) {
+                Some(note) => format!("{n}) {o}{rec}: {note}"),
+                None => format!("{n}) {o}{rec}"),
             }
         })
         .collect::<Vec<_>>()
@@ -85,8 +142,14 @@ fn options_line(options: &[String], recommend: Option<u32>) -> String {
 /// What a question offers beside its text: `kitchn ask`'s flags.
 #[derive(Debug, Default, clap::Args)]
 pub struct Offer {
+    /// The background, apart from the question: the board shows it dimmed
+    /// under it.
+    #[arg(long)]
+    pub why: Option<String>,
     /// An answer to offer (repeat it: --option "push it" --option "not yet").
-    /// The board shows them as one-key picks.
+    /// The board shows them as one-key picks. "label: what it does" adds a
+    /// description: the label is the pick, the rest is shown dimmed after it
+    /// (split at the first ": ").
     #[arg(long = "option")]
     pub options: Vec<String>,
     /// Which option you recommend, from 1.
@@ -112,7 +175,8 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
     if text.is_empty() {
         bail!("the question is empty");
     }
-    let options = checked_options(options, recommend)?;
+    let offered = checked_options(options, recommend)?;
+    let why = checked_why(offer.why.as_deref())?;
     if offer.action == Some(kitchn_core::AskAction::Post) {
         bail!("only kitchn expedite --post asks to post a review: run it for the pull request");
     }
@@ -129,11 +193,13 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
     }
     let asking = kitchn_core::Asking {
         text: &text,
-        options: &options,
+        options: &offered.labels,
         recommended: recommend,
         action: offer.action,
         about: offer.about.as_deref(),
         incident: None,
+        why: why.as_deref(),
+        notes: &offered.notes,
     };
     if crate::sous::of_task(&home, &raw).is_some() {
         // The sous-chef asks the owner: on the board, not in its terminal.
@@ -154,14 +220,17 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
 pub fn sous_line(home: &Home, meta: &TaskMeta, q: &kitchn_core::Question) -> String {
     let id = &meta.id;
     format!(
-        "kitchn question from {} ({id}), Q{}: {}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {id} \"<answer>\"",
+        "kitchn question from {} ({id}), Q{}: {}{}{} | Answer it if your authority and the journal's decisions cover it, else ask {}; then reply with: kitchn answer {id} \"<answer>\"",
         label(meta),
         q.n,
         q.text,
+        q.why
+            .as_deref()
+            .map_or_else(String::new, |w| format!(" | why: {}", one_line(w))),
         if q.options.is_empty() {
             String::new()
         } else {
-            format!(" | options: {}", options_line(&q.options, q.recommended))
+            format!(" | options: {}", options_line(q))
         },
         owner(home),
     )
@@ -1666,28 +1735,116 @@ mod tests {
         list.iter().map(|o| (*o).to_owned()).collect()
     }
 
+    fn offered(list: &[&str], recommend: Option<u32>) -> Offered {
+        checked_options(&opts(list), recommend).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn question(o: &Offered, recommended: Option<u32>, why: Option<&str>) -> kitchn_core::Question {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("acme-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let asking = kitchn_core::Asking {
+            options: &o.labels,
+            notes: &o.notes,
+            recommended,
+            why,
+            ..kitchn_core::Asking::text("Which identity fix?")
+        };
+        kitchn_core::record_question(&home, &id, asking, "t1")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
     #[test]
     fn options_are_kept_on_one_line_with_their_recommendation() {
-        let o = checked_options(&opts(&["push\n it", "not yet"]), Some(1))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(o, ["push it", "not yet"]);
+        let o = offered(&["push\n it", "not yet"], Some(1));
+        assert_eq!(o.labels, ["push it", "not yet"]);
+        assert_eq!(o.notes, [None, None]);
         assert_eq!(
-            options_line(&o, Some(1)),
+            options_line(&question(&o, Some(1), None)),
             "1) push it (recommended) · 2) not yet"
         );
+        assert_eq!(offered(&[], None), Offered::default());
+    }
+
+    #[test]
+    fn an_option_is_split_into_its_pick_and_what_it_does() {
+        let o = offered(
+            &[
+                "A now and B: set the repo identity today, and build per-project identity",
+                "only A:  set the repo identity today ",
+                "neither",
+                // The first ": " splits; later ones stay in the description.
+                "B: per-project identity: a later cook",
+                // A colon with nothing after it is no description.
+                "wait:",
+            ],
+            Some(1),
+        );
+        assert_eq!(o.labels, ["A now and B", "only A", "neither", "B", "wait"]);
         assert_eq!(
-            checked_options(&[], None).unwrap_or_else(|e| unreachable!("{e}")),
-            Vec::<String>::new()
+            o.notes,
+            [
+                Some("set the repo identity today, and build per-project identity".into()),
+                Some("set the repo identity today".into()),
+                None,
+                Some("per-project identity: a later cook".into()),
+                None,
+            ]
+        );
+        let q = question(
+            &o,
+            Some(1),
+            Some("Commits show the wrong author.\nTwo parts."),
+        );
+        assert_eq!(
+            options_line(&q),
+            "1) A now and B (recommended): set the repo identity today, and build per-project identity \
+             · 2) only A: set the repo identity today · 3) neither \
+             · 4) B: per-project identity: a later cook · 5) wait"
+        );
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "acme-c1", "role": "cook", "repo": "acme/app", "root": "/r/app",
+            "agent": "claude"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let line = sous_line(&Home::new(tmp.path()), &meta, &q);
+        assert!(
+            line.starts_with(
+                "kitchn question from acme-c1 (acme-c1), Q1: Which identity fix? | why: Commits show the wrong author. Two parts. | options: 1) A now and B (recommended): "
+            ),
+            "{line}"
         );
     }
 
     #[test]
     fn bad_options_are_refused() {
-        assert!(checked_options(&opts(&["a", " "]), None).is_err());
-        assert!(checked_options(&opts(&["a", "b"]), Some(3)).is_err());
-        assert!(checked_options(&opts(&["a", "b"]), Some(0)).is_err());
-        assert!(checked_options(&opts(&["a"; 10]), None).is_err());
-        assert!(checked_options(&["x".repeat(121)], None).is_err());
+        let refused = |list: &[String], rec| {
+            checked_options(list, rec)
+                .map_err(|e| e.to_string())
+                .err()
+                .unwrap_or_default()
+        };
+        assert!(refused(&opts(&["a", " "]), None).contains("is empty"));
+        assert!(refused(&opts(&["a", ": does a thing"]), None).contains("no label"));
+        assert!(refused(&opts(&["a", "b"]), Some(3)).contains("names no option"));
+        assert!(refused(&opts(&["a", "b"]), Some(0)).contains("names no option"));
+        assert!(refused(&opts(&["a"; 10]), None).contains("at most 9"));
+        assert!(refused(&["x".repeat(121)], None).contains("label is longer"));
+        // A long description is fine up to its own bound.
+        assert!(checked_options(&[format!("x: {}", "y".repeat(300))], None).is_ok());
+        assert!(refused(&[format!("x: {}", "y".repeat(301))], None).contains("--why"));
+    }
+
+    #[test]
+    fn the_why_is_trimmed_bounded_and_keeps_its_lines() {
+        assert_eq!(checked_why(None).ok(), Some(None));
+        assert_eq!(checked_why(Some("  \n ")).ok(), Some(None));
+        assert_eq!(
+            checked_why(Some(" Two parts.\nFirst A. ")).ok(),
+            Some(Some("Two parts.\nFirst A.".into()))
+        );
+        assert!(checked_why(Some(&"w".repeat(2001))).is_err());
     }
 
     #[test]

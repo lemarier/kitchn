@@ -919,6 +919,8 @@ fn ask_release(home: &Home, outside: &impl Outside, cfg: &Config, now: u64) -> R
             &held,
             &crate::sous::task_id(&project)?,
             Asking {
+                why: None,
+                notes: &[],
                 text: &text,
                 options: &options,
                 recommended: Some(1),

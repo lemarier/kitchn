@@ -201,6 +201,8 @@ fn ask(home: &Home, slug: &str, meta: &TaskMeta, uncertain: Option<&str>) -> Res
         &lock,
         &sous,
         Asking {
+            why: None,
+            notes: &[],
             text: &text,
             options: &options,
             recommended: None,

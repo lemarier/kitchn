@@ -517,6 +517,8 @@ pub fn raise_notice(home: &Home, name: &str) -> Result<Option<u32>> {
             action: Some(AskAction::Restart),
             about: None,
             incident: None,
+            why: None,
+            notes: &[],
         },
         &now_utc(),
     )?;
@@ -1105,6 +1107,8 @@ mod tests {
                 action: Some(AskAction::Restart),
                 about: None,
                 incident: None,
+                why: None,
+                notes: &[],
             },
             "t",
         )

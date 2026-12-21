@@ -347,6 +347,8 @@ fn ask(home: &Home, name: &str) -> Result<u32> {
         &held,
         &id,
         Asking {
+            why: None,
+            notes: &[],
             text: &text,
             options: &options,
             recommended: Some(1),
@@ -795,6 +797,8 @@ mod tests {
 
     fn asking<'a>(text: &'a str, options: &'a [String]) -> Asking<'a> {
         Asking {
+            why: None,
+            notes: &[],
             text,
             options,
             recommended: None,

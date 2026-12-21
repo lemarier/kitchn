@@ -78,6 +78,8 @@ pub fn offer(home: &Home, meta: &TaskMeta, head: &str) -> Result<u32> {
         &lock,
         &sous,
         Asking {
+            why: None,
+            notes: &[],
             text: &text,
             options: &options,
             recommended: Some(1),

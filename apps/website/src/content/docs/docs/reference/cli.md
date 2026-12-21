@@ -540,7 +540,8 @@ kitchn ask [options] <text>
 | Option | Does |
 | --- | --- |
 | `--task <task>` | The asking task. Default: `KR_TASK`. |
-| `--option <text>` | An answer to offer. Repeat it: `--option "push it" --option "not yet"`. The board shows them as one-key picks. |
+| `--why <text>` | The background, apart from the question: the board shows it dimmed under the question. |
+| `--option <text>` | An answer to offer. Repeat it: `--option "push it" --option "not yet"`. The board shows them as one-key picks. `"label: what it does"` adds a description, split at the first `: `: the label is the pick, the rest is shown dimmed beside it. |
 | `--recommend <n>` | Which option you recommend, from 1. |
 | `--action <action>` | What a yes would do: `push`, `pr`, `restart`, `cleanup` or `decision`. For `push` and `pr`, the board shows the commits and files. |
 | `--about <task>` | The task it is about, when not your own (a sous-chef asking about a cook). |

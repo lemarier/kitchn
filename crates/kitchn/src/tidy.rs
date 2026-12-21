@@ -1,9 +1,12 @@
-//! `kitchn tidy`: close inspection panes that have exited with a saved result.
+//! `kitchn tidy`: close inspection and research panes that have exited with
+//! a saved result.
 //!
 //! The cook that asked for an inspection reads its saved file, not the pane,
 //! and a delivery types the file into the cook's tab. So a finished pane can
 //! close once its result is on disk, except an inspection started by hand
 //! (its reader is the owner) before it is delivered. The result stays.
+//! A research's pane closes the same way once its runner exited with its
+//! result saved: the board shows the result from the task folder.
 //!
 //! A finished cook's tab closes too, more carefully: a final report whose
 //! head is the worktree's head, quiet for ten minutes, and a screen that does
@@ -438,8 +441,10 @@ pub fn judge(
     work: WorkProbe<'_>,
     clock: &dyn Fn() -> SystemTime,
 ) -> Result<Verdict> {
-    if !matches!(meta.role, Role::Inspector | Role::Cook) {
-        return Ok(Verdict::Keep("not an inspection or a cook".into()));
+    if !matches!(meta.role, Role::Inspector | Role::Cook | Role::Commis) {
+        return Ok(Verdict::Keep(
+            "not an inspection, a research or a cook".into(),
+        ));
     }
     if meta.block.is_none() || meta.extra_str("closed_at").is_some() {
         return Ok(Verdict::Keep("no pane".into()));
@@ -469,9 +474,24 @@ pub fn judge(
         // What runs in the pane keeps it; what its cook runs in the
         // worktree they share does not.
         Role::Inspector => Ok(unless_working(inspection_verdict(home, meta), meta, work)),
-        Role::Commis | Role::Expediter | Role::Gardener | Role::Drafter => {
-            Ok(Verdict::Keep("not an inspection or a cook".into()))
-        }
+        Role::Commis => Ok(unless_working(research_verdict(home, meta), meta, work)),
+        Role::Expediter | Role::Gardener | Role::Drafter => Ok(Verdict::Keep(
+            "not an inspection, a research or a cook".into(),
+        )),
+    }
+}
+
+/// Whether a finished research's pane may close, its processes aside: its
+/// result is saved in its task folder, where the board shows it.
+fn research_verdict(home: &Home, meta: &TaskMeta) -> Verdict {
+    if meta.done.is_some() {
+        return Verdict::Close("marked done");
+    }
+    let saved = fs::read_to_string(output_path(home, meta)).is_ok_and(|t| !t.trim().is_empty());
+    if saved {
+        Verdict::Close("its result is saved")
+    } else {
+        Verdict::Keep("no saved result".into())
     }
 }
 
@@ -546,7 +566,8 @@ pub fn run(confirm: bool) -> Result<()> {
     let (tasks, _) = home.open_tasks()?;
     let mut closed = 0_u32;
     let live = tasks.iter().filter(|m| {
-        matches!(m.role, Role::Inspector | Role::Cook) && m.extra_str("closed_at").is_none()
+        matches!(m.role, Role::Inspector | Role::Cook | Role::Commis)
+            && m.extra_str("closed_at").is_none()
     });
     for meta in live {
         let work = |m: &TaskMeta| crate::procs::pane_work_of(&rex, m);
@@ -1499,6 +1520,37 @@ mod tests {
             kept(judge(&home, &Working, &insp, no_work(), &fixed_now)),
             "it is working"
         );
+    }
+
+    #[test]
+    fn a_research_closes_once_its_result_is_saved() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let r = meta("r-research-why", Role::Commis);
+        let dir = home.task_dir(&r.id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&r).unwrap_or_else(|e| unreachable!("{e}"));
+        // Still running: kept.
+        assert!(kept(judge(&home, &Working, &r, no_work(), &fixed_now)).starts_with("it is"));
+        // Its runner exited 0 with research.md written: closed.
+        finished(&home, &r, "# Findings\n");
+        assert!(output_path(&home, &r).ends_with("research.md"));
+        assert!(matches!(
+            judge(&home, &Gone, &r, no_work(), &fixed_now),
+            Ok(Verdict::Close("its result is saved"))
+        ));
+        // Something still runs in its pane: kept.
+        let child: WorkProbe<'_> = &|_| {
+            Ok(vec![crate::procs::Proc {
+                pid: 77,
+                ppid: 1,
+                secs: 60,
+                cpu: 0.0,
+                mem_mib: 1,
+                command: "cargo build".into(),
+            }])
+        };
+        assert!(kept(judge(&home, &Gone, &r, child, &fixed_now)).contains("pid 77"));
     }
 
     #[test]

@@ -628,9 +628,63 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         house_read: true,
         jobs: Some(jobs(project)),
         desk: Vec::new(),
+        todos: todos(project),
         errors: Vec::new(),
         round: 0,
     }
+}
+
+/// The owner's to-dos: one overdue, one due later today, one undated and
+/// one done.
+fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
+    use crate::todo::{Adder, Todo, TodoRow};
+    let todo = |id: u32, text: &str, about: Option<&str>, due: Option<i64>, done: bool| {
+        let at = |minutes: i64| {
+            crate::util::utc_from_unix(NOW_SECS.saturating_add_signed(minutes.saturating_mul(60)))
+        };
+        let parsed: Option<Todo> = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "text": text,
+            "about": about,
+            "due": due.map(at),
+            "addedAt": ago(600),
+            "addedBy": Adder::SousChef,
+            "doneAt": done.then(|| ago(30)),
+        }))
+        .ok();
+        parsed.map(|todo| TodoRow {
+            project: "acme".into(),
+            todo,
+        })
+    };
+    [
+        todo(
+            3,
+            "renew the acme.dev domain (expires tonight)",
+            None,
+            Some(-120),
+            false,
+        ),
+        todo(
+            1,
+            "approve the staging database invoice",
+            Some("acme-i41"),
+            Some(180),
+            false,
+        ),
+        todo(
+            4,
+            "sign in to the package registry",
+            Some("acme-i37"),
+            None,
+            false,
+        ),
+        todo(2, "rotate the deploy key", None, None, true),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|r| project.is_none_or(|p| p == r.project))
+    .collect()
 }
 
 /// Background jobs: a posting run gone quiet, a keep-alive loop, and a

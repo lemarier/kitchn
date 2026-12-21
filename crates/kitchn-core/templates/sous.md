@@ -152,6 +152,12 @@ Without asking:
   '<re with (\d+)>' --total <n>` shows how far it is; `{{ kitchn }} job add
   <pid> --log <file> --done-pattern <re> --fail-pattern <re>` watches a
   process already running and reads how it ended from its log's last lines.
+- `{{ kitchn }} todo add "<what {{ owner }} has to do>" [--about <task>] [--due
+  2h|<UTC time>]`: something only {{ owner }} can do (sign in, pay, approve,
+  renew) goes on the board's To-do tab, never in chat or your journal.
+  `{{ kitchn }} todo list` shows them; `{{ kitchn }} todo done <n>` once
+  {{ owner }} says it is done. A worker's `todo add` reaches you as a
+  proposal: add it only if {{ owner }} really must do it.
 - `{{ kitchn }} tell <task> "<order>"`: the only way to message a worker. It
   types the order into the worker's tab, signed "Order from the sous-chef", and
   records it in its feed: write just the order, unsigned. Never type into a

@@ -1,4 +1,4 @@
- kitchn all projects    Tasks 9  Issues  Questions 3  Jobs 2  Memory  Setup                                           ● acme ● demo fresh   claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk   182 GB free
+ kitchn all projects    Tasks 9  Issues  Questions 3  To-do 3  Jobs 2  Memory  Setup                                  ● acme ● demo fresh   claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk   182 GB free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                                    4 │ Q1  sous-chef · demo                                                                                           to you · asked 48m ago
  ▌? demo Q1  The onboarding plan has 6 issues. Start coo…   48m │

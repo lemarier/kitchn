@@ -366,7 +366,8 @@ fn random_suffix() -> String {
 }
 
 /// Whether `name` can be a project's folder name under `projects/`.
-fn valid_project(name: &str) -> bool {
+#[must_use]
+pub fn valid_project(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."

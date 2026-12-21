@@ -75,6 +75,7 @@ are never deleted.
 | `tasks/<id>/change.json`, `approval.json`, `draft.md`, `issues-created.json` | pull request and issue titles, URLs, numbers | none | forever |
 | `jobs/<n>.json` | a job's name, command words, log path, its done, fail and progress patterns, when its end was told | command redacted | until `kitchn job forget` |
 | a job's log (where the agent says) | the job's output | agent's own; its last whole line, as the board, `job list` and alerts show it, redacted (a line longer than the 8 KiB read is not shown) | the agent's |
+| `projects/<p>/todos.json` | the owner's to-dos: text, task, due time | redacted | open ones until done (at most 100); the newest 50 done |
 | `projects/<p>/memory/…` | project facts, proposals, decision ledgers | none (facts the owner accepts) | forever |
 | `config.json`, `standards/`, `rex/*.lua`, `next/`, `last-root`, `usage/`, `dishwash-preview.json`, `trash/*.json` | settings, fixed assets, issue lists, numbers, paths | none needed | — |
 | `gh/<login>/gh` | a wrapper that asks `gh` for the token when run; stores none | — | 0755, a program |

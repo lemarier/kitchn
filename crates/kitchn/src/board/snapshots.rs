@@ -36,6 +36,8 @@ pub(super) enum Screen {
     Brief,
     Issues,
     Questions,
+    /// The owner's to-dos: one overdue, one due, one undated, one done.
+    Todo,
     /// Background jobs: one quiet, one running, one failed, one ended.
     Jobs,
     Memory,
@@ -57,7 +59,7 @@ pub(super) enum Screen {
 }
 
 impl Screen {
-    const EVERY: [Self; 18] = [
+    const EVERY: [Self; 19] = [
         Self::Active,
         Self::NeedsYou,
         Self::Everything,
@@ -66,6 +68,7 @@ impl Screen {
         Self::Brief,
         Self::Issues,
         Self::Questions,
+        Self::Todo,
         Self::Jobs,
         Self::Memory,
         Self::Setup,
@@ -96,6 +99,7 @@ impl Screen {
             | Self::Brief
             | Self::Issues
             | Self::Questions
+            | Self::Todo
             | Self::Jobs
             | Self::Memory
             | Self::Setup
@@ -115,6 +119,7 @@ impl Screen {
             Self::Brief => "brief",
             Self::Issues => "issues",
             Self::Questions => "questions",
+            Self::Todo => "todo",
             Self::Jobs => "jobs",
             Self::Memory => "memory",
             Self::Setup => "setup",
@@ -176,8 +181,13 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
             press(&mut app, KeyCode::Tab);
             press(&mut app, KeyCode::Tab);
         }
-        Screen::Jobs => {
+        Screen::Todo => {
             for _ in 0..3 {
+                press(&mut app, KeyCode::Tab);
+            }
+        }
+        Screen::Jobs => {
+            for _ in 0..4 {
                 press(&mut app, KeyCode::Tab);
             }
         }
@@ -208,7 +218,7 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
         Screen::More => app.overlay = super::Overlay::More,
         Screen::MoreJobs => {
             app.overlay = super::Overlay::More;
-            press(&mut app, KeyCode::Char('1'));
+            press(&mut app, KeyCode::Char('2'));
         }
         Screen::SystemMissing => {
             let mut snap = house.snap.clone();

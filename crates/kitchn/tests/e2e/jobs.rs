@@ -1,5 +1,6 @@
 //! A background job a cook starts: it shows in the board's data, keeps tidy
-//! from closing the cook's tab while it runs, and stops with its group.
+//! from closing the cook's tab while it runs, and stops with its group. And
+//! the owner's to-dos, which a cook proposes rather than adds.
 
 use std::process::Command;
 
@@ -175,4 +176,64 @@ fn a_watched_job_says_how_far_it_got_and_that_it_ended() {
     assert_eq!(row["progress"]["done"], 2);
     let list = k.kitchn(&["job", "list"]).ok("kitchn job list");
     assert!(list.stdout.contains("  ended  "), "{}", list.stdout);
+}
+
+#[test]
+fn the_owner_s_to_dos_are_kept_and_a_cook_s_are_proposed() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": WATCH_TASK, "do": [
+        {"report": "done"},
+        {"status": "idle"}
+    ]}]));
+    let (id, _block, _wt) = k.cook(WATCH_TASK);
+
+    let add = k
+        .kitchn(&[
+            "todo",
+            "add",
+            "renew the acme.dev domain",
+            "--due",
+            "2h",
+            "--about",
+            &id,
+        ])
+        .ok("kitchn todo add");
+    assert_eq!(
+        add.stdout.trim(),
+        "to-do 1 for shop: renew the acme.dev domain (due in 2h)"
+    );
+    // A cook proposes; it may not tick.
+    let proposed = k
+        .kitchn_as(&id, &["todo", "add", "approve the invoice"])
+        .ok("a cook's kitchn todo add");
+    assert!(
+        proposed.stdout.starts_with("proposed to shop's sous-chef"),
+        "{}",
+        proposed.stdout
+    );
+    let tick = k.kitchn_as(&id, &["todo", "done", "1"]);
+    assert_ne!(tick.code, Some(0));
+    assert!(tick.stderr.contains("cannot tick"), "{}", tick.stderr);
+
+    let list = k.kitchn(&["todo", "list", "--json"]).ok("kitchn todo list");
+    let todos: Value = serde_json::from_str(&list.stdout).unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(todos.as_array().map(Vec::len), Some(1), "{todos}");
+    assert_eq!(todos[0]["text"], "renew the acme.dev domain");
+    assert_eq!(todos[0]["about"], id.as_str());
+    assert_eq!(todos[0]["addedBy"], "owner");
+
+    k.kitchn(&["todo", "done", "1"]).ok("kitchn todo done");
+    let left = k.kitchn(&["todo", "list"]).ok("kitchn todo list");
+    assert_eq!(
+        left.stdout,
+        "no to-dos for shop\n     (1 done: kitchn todo list --all)\n"
+    );
+    let file = k.kr_home().join("projects/shop/todos.json");
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&file)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o600);
 }

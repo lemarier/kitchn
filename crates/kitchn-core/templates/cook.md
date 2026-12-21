@@ -99,6 +99,11 @@ types a line starting `kitchn job: your job` into this terminal saying how
 on an order.
 
 {% include "parts/fan-out.md" %}
+
+When something only {{ owner }} can do (sign in, pay, approve) stands in your
+way, propose it with `{{ kitchn }} todo add "<what to do>" --about <your task>`:
+the sous-chef puts it on {{ owner }}'s to-do list.
+
 ## Progress
 
 At each milestone (plan made, a part working, tests green, committed, blocked)

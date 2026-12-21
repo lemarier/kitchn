@@ -43,7 +43,7 @@ pub use memory::{
     AcceptedContext, Busy as ContextBusy, ContextDraft, ContextRun, DiffLine,
     DraftKey as ContextDraftKey, Fact, FileState as MemoryFileState, MAX_FACT_CHARS, Memory,
     MemoryFile, Proposal, ProposalId, RunStart as ContextRunStart, RunState as ContextRunState,
-    entry_line, line_diff,
+    entry_line, line_diff, valid_project,
 };
 pub use question::{
     AskAction, Asking, IncidentRef, Pick, Question, answer, answer_open as answer_open_questions,

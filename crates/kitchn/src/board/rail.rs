@@ -89,6 +89,16 @@ fn view(app: &App, frame: &mut Frame, body: Rect, now: &str) {
             }
             None => quiet_text(frame, body, "reading questions…"),
         },
+        View::Todo => match &app.snap {
+            Some(s) => super::todo::draw(
+                frame,
+                look::inset(body, 1),
+                &s.todos,
+                app.project.is_none(),
+                now,
+            ),
+            None => quiet_text(frame, body, "reading to-dos…"),
+        },
         View::Jobs => match &app.snap {
             Some(super::Snapshot {
                 jobs: Some(jobs), ..
@@ -168,9 +178,10 @@ fn quiet_text(frame: &mut Frame, area: Rect, text: &str) {
 }
 
 /// A view's name and its count, unpadded (Tasks: the open ones, settled
-/// aside; Issues: ready ones; Questions: open ones; Jobs: running ones;
-/// Memory: proposals and drafts); a count shows only when nonzero. `on`
-/// marks the shown view in the accent.
+/// aside; Issues: ready ones; Questions: open ones; To-do: open ones, in
+/// red when one is overdue; Jobs: running ones; Memory: proposals and
+/// drafts); a count shows only when nonzero. `on` marks the shown view in
+/// the accent.
 pub(super) fn view_label(app: &App, view: View) -> Vec<Span<'static>> {
     let snap = app.snap.as_ref();
     let mut label = vec![Span::from(view.name())];
@@ -187,6 +198,13 @@ pub(super) fn view_label(app: &App, view: View) -> Vec<Span<'static>> {
         View::Issues if app.issues.failed() => label.push(Span::from(" !").fg(BAD).bold()),
         View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
         View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
+        View::Todo => {
+            let todos = snap.map_or(&[][..], |s| s.todos.as_slice());
+            let now = crate::util::now_secs();
+            let open = todos.iter().filter(|t| t.todo.open());
+            let overdue = open.clone().any(|t| super::todo::overdue(t, now));
+            label.extend(count(open.count(), if overdue { BAD } else { ASK }));
+        }
         // The running jobs, in the asking colour when one has gone quiet.
         // Not read yet is not zero.
         View::Jobs if snap.is_none_or(|s| s.jobs.is_none()) => {
@@ -376,12 +394,15 @@ fn phone_rows(app: &App, width: usize) -> Vec<Vec<Tab>> {
         Overlay::System => Some("System"),
         Overlay::More => None,
         Overlay::Shut => match app.view {
-            View::Jobs | View::Memory | View::Setup => Some(app.view.name()),
+            View::Todo | View::Jobs | View::Memory | View::Setup => Some(app.view.name()),
             View::Tasks | View::Issues | View::Questions => None,
         },
     };
-    let more_on =
-        app.overlay != Overlay::Shut || matches!(app.view, View::Jobs | View::Memory | View::Setup);
+    let more_on = app.overlay != Overlay::Shut
+        || matches!(
+            app.view,
+            View::Todo | View::Jobs | View::Memory | View::Setup
+        );
     let entries = |more: String| {
         let mut list: Vec<Tab> = Vec::new();
         for view in [View::Tasks, View::Issues, View::Questions] {

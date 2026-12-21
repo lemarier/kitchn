@@ -1,4 +1,4 @@
- Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup                  ● sous-chef   claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00   182 GB free
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup         ● sous-chef   claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00   182 GB free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                                    3 │ ‹ back                                                                                                               brief · acme-i37
   ? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │

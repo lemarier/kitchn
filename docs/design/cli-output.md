@@ -269,8 +269,8 @@ line, then usage spread across the width, claude's at the left edge and
 codex's flush right under More. A sous-chef that is not running adds a row
 under usage, flush right in the warning colour: `○ sous-chef off` or
 `? sous-chef unknown` (`? unknown` when even that does not fit); a running
-one adds nothing. More opens a page with Jobs, Memory, Setup and System,
-each one key (1-4) or one tap.
+one adds nothing. More opens a page with To-do, Jobs, Memory, Setup and
+System, each one key (1-5) or one tap.
 
 ## `kitchn memory`
 

@@ -1,4 +1,4 @@
- Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup          ● sous-chef   claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk   182 GB free
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup             ● sous-chef   claude ▕▌░░░▏13% · codex ▕▏░░░▏4%   182 GB free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  Usage
  claude · read 1m ago

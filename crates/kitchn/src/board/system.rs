@@ -50,7 +50,8 @@ pub(super) const EVENTS: usize = 20;
 
 /// The More page's entries, in order: the views the phone's tab row
 /// leaves out, then System.
-pub(super) const MORE: [Hit; 4] = [
+pub(super) const MORE: [Hit; 5] = [
+    Hit::View(View::Todo),
     Hit::View(View::Jobs),
     Hit::View(View::Memory),
     Hit::View(View::Setup),

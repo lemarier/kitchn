@@ -39,6 +39,7 @@ mod reader;
 #[cfg(test)]
 mod snapshots;
 mod system;
+mod todo;
 
 /// The board's title when it shows every project.
 const ALL_PROJECTS: &str = "all projects";
@@ -209,6 +210,8 @@ struct Snapshot {
     jobs: Option<Vec<crate::jobs::JobRow>>,
     /// The review queue's waiting entries, and why they wait.
     desk: Vec<String>,
+    /// The owner's to-dos (`kitchn todo`), open ones first.
+    todos: Vec<crate::todo::TodoRow>,
     errors: Vec<String>,
     /// Which round of reads it comes from: the records were read again
     /// when it changes.
@@ -489,6 +492,8 @@ struct Records {
     questions: Vec<QuestionRow>,
     answered: Vec<QuestionRow>,
     sous: Vec<SousRow>,
+    /// The owner's to-dos, read from their file.
+    todos: Vec<crate::todo::TodoRow>,
     events: Vec<String>,
     /// The review queue's waiting entries, and why they wait.
     desk: Vec<String>,
@@ -508,6 +513,9 @@ fn read_records(home: &Home, project: Option<&str>) -> Records {
         Ok(q) => records.desk = crate::desk::queue::lines(&q, crate::util::now_secs()),
         Err(e) => records.errors.push(format!("{e:#}")),
     }
+    let (todos, todo_errors) = crate::todo::rows(home, project);
+    records.todos = todos;
+    records.errors.extend(todo_errors);
     match home.open_tasks() {
         Ok((open, bad)) => {
             records.errors.extend(bad.iter().map(ToString::to_string));
@@ -646,6 +654,7 @@ fn assemble(records: &Records, found: &reader::Found) -> Snapshot {
         errors: records.errors.clone(),
         round: records.round,
         answered: records.answered.clone(),
+        todos: records.todos.clone(),
         questions: records
             .questions
             .iter()
@@ -897,6 +906,7 @@ enum View {
     Tasks,
     Issues,
     Questions,
+    Todo,
     Jobs,
     Memory,
     Setup,
@@ -904,10 +914,11 @@ enum View {
 
 impl View {
     /// The views in the header's order.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Tasks,
         Self::Issues,
         Self::Questions,
+        Self::Todo,
         Self::Jobs,
         Self::Memory,
         Self::Setup,
@@ -919,6 +930,7 @@ impl View {
             Self::Tasks => "Tasks",
             Self::Issues => "Issues",
             Self::Questions => "Questions",
+            Self::Todo => "To-do",
             Self::Jobs => "Jobs",
             Self::Memory => "Memory",
             Self::Setup => "Setup",
@@ -929,7 +941,8 @@ impl View {
         match self {
             Self::Tasks => Self::Issues,
             Self::Issues => Self::Questions,
-            Self::Questions => Self::Jobs,
+            Self::Questions => Self::Todo,
+            Self::Todo => Self::Jobs,
             Self::Jobs => Self::Memory,
             Self::Memory => Self::Setup,
             Self::Setup => Self::Tasks,
@@ -941,7 +954,8 @@ impl View {
             Self::Tasks => Self::Setup,
             Self::Issues => Self::Tasks,
             Self::Questions => Self::Issues,
-            Self::Jobs => Self::Questions,
+            Self::Todo => Self::Questions,
+            Self::Jobs => Self::Todo,
             Self::Memory => Self::Jobs,
             Self::Setup => Self::Memory,
         }
@@ -1334,6 +1348,7 @@ impl App {
                 }
             }
             View::Jobs => Mode::Jobs,
+            View::Todo => Mode::Todo,
             View::Memory => self.memory.mode(),
             View::Setup => {
                 let (text, choose) = self
@@ -1379,7 +1394,7 @@ impl App {
                 Item::Question(q) => self.block_of(&q.task),
             },
             View::Questions => self.block_of(&self.selected_question()?.task),
-            View::Issues | View::Jobs | View::Memory | View::Setup => None,
+            View::Issues | View::Todo | View::Jobs | View::Memory | View::Setup => None,
         }
     }
 
@@ -1446,7 +1461,7 @@ impl App {
             }
             View::Issues => self.issues_key(key.code),
             View::Questions => self.questions_key(key, refresh),
-            View::Jobs => self.jobs_key(key, refresh),
+            View::Jobs | View::Todo => self.shown_key(key, refresh),
             View::Memory => self.memory_key(key.code),
             View::Tasks if confirming => self.questions_key(key, refresh),
             View::Tasks if self.searching => {
@@ -2199,7 +2214,7 @@ impl App {
                         View::Memory => {
                             self.memory.tap(m.column, m.row);
                         }
-                        View::Jobs => {}
+                        View::Jobs | View::Todo => {}
                         // The open picker's entry, else the field's row.
                         View::Setup => {
                             if let Some(form) = self.setup.as_mut()
@@ -2277,9 +2292,9 @@ impl App {
         }
     }
 
-    /// A key on the Jobs tab: it only shows, so `r` reads it again and
-    /// `q` quits.
-    fn jobs_key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
+    /// A key on the Jobs or To-do tab: they only show, so `r` reads them
+    /// again and `q` quits.
+    fn shown_key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => Step::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Step::Quit,
@@ -3219,17 +3234,19 @@ mod tests {
     fn tabs_cycle_both_ways() {
         assert_eq!(View::Tasks.next(), View::Issues);
         assert_eq!(View::Issues.next(), View::Questions);
-        assert_eq!(View::Questions.next(), View::Jobs);
+        assert_eq!(View::Questions.next(), View::Todo);
+        assert_eq!(View::Todo.next(), View::Jobs);
         assert_eq!(View::Jobs.next(), View::Memory);
         assert_eq!(View::Memory.next(), View::Setup);
         assert_eq!(
-            View::Tasks.next().next().next().next().next().next(),
+            View::Tasks.next().next().next().next().next().next().next(),
             View::Tasks
         );
         assert_eq!(View::Tasks.previous(), View::Setup);
         assert_eq!(View::Setup.previous(), View::Memory);
         assert_eq!(View::Memory.previous(), View::Jobs);
-        assert_eq!(View::Jobs.previous(), View::Questions);
+        assert_eq!(View::Jobs.previous(), View::Todo);
+        assert_eq!(View::Todo.previous(), View::Questions);
         assert_eq!(View::Questions.previous(), View::Issues);
     }
 
@@ -3840,7 +3857,7 @@ mod tests {
         for view in View::ALL {
             app.switch(View::Tasks);
             let mut lines = screen(&app, w, h);
-            // Jobs, Memory and Setup wait behind More.
+            // To-do, Jobs, Memory and Setup wait behind More.
             if drawn(&app, Hit::View(view)).is_none() {
                 let more = drawn(&app, Hit::More)
                     .unwrap_or_else(|| unreachable!("More drawn: {lines:#?}"));
@@ -3871,7 +3888,8 @@ mod tests {
         for (width, own_row) in [
             (200, false),
             (140, false),
-            (120, false),
+            (129, false),
+            (128, true),
             (90, true),
             (44, true),
         ] {
@@ -3959,10 +3977,11 @@ mod tests {
         let (_house, mut app) = demo_board(false);
         let (w, h) = PHONE;
         for (digit, want) in [
-            ('1', (View::Jobs, Overlay::Shut)),
-            ('2', (View::Memory, Overlay::Shut)),
-            ('3', (View::Setup, Overlay::Shut)),
-            ('4', (View::Tasks, Overlay::System)),
+            ('1', (View::Todo, Overlay::Shut)),
+            ('2', (View::Jobs, Overlay::Shut)),
+            ('3', (View::Memory, Overlay::Shut)),
+            ('4', (View::Setup, Overlay::Shut)),
+            ('5', (View::Tasks, Overlay::System)),
         ] {
             app.switch(View::Tasks);
             screen(&app, w, h);
@@ -4321,9 +4340,9 @@ mod tests {
         press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.view, View::Questions);
         press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.view, View::Jobs);
+        assert_eq!(app.view, View::Todo);
         press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.view, View::Memory);
+        assert_eq!(app.view, View::Jobs);
         press(&mut app, KeyCode::Char('['));
         press(&mut app, KeyCode::Char('['));
         press(&mut app, KeyCode::Char('3'));
@@ -4336,7 +4355,7 @@ mod tests {
         // With nothing to answer, the brackets move on.
         app.inbox.history = true;
         press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.view, View::Jobs);
+        assert_eq!(app.view, View::Todo);
         // A search and a new cook take them as text.
         app.switch(View::Tasks);
         press(&mut app, KeyCode::Char('/'));
@@ -4602,7 +4621,7 @@ mod tests {
     #[test]
     fn the_header_keeps_every_view_whole_at_an_exact_fit() {
         let (_house, app) = demo_board(false);
-        let line = screen(&app, 64, 30).swap_remove(0);
+        let line = screen(&app, 73, 30).swap_remove(0);
         assert!(line.ends_with(" Setup"), "{line:?}");
         assert!(!line.contains('…'), "{line:?}");
         crate::util::freeze_clock(None);

@@ -185,6 +185,8 @@ pub enum Mode {
     },
     /// The Jobs tab: it only shows.
     Jobs,
+    /// The To-do tab: it only shows.
+    Todo,
     /// The Memory tab.
     Memory {
         /// The board shows one project (memory belongs to one).
@@ -288,6 +290,7 @@ impl Mode {
             | Self::Brief { .. }
             | Self::Issues { .. }
             | Self::Jobs
+            | Self::Todo
             | Self::System
             | Self::More => true,
             // Typing goes into the selected question's answer.
@@ -349,7 +352,7 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         Mode::Detail { .. } => detail_keys(mode, views),
         Mode::Issues { .. } => issue_keys(mode, views),
         Mode::Questions { .. } => question_keys(mode, views),
-        Mode::Jobs => jobs_keys(views),
+        Mode::Jobs | Mode::Todo => jobs_keys(views),
         Mode::Memory { .. } => memory_keys(mode, views),
         Mode::Setup {
             ready: true,
@@ -430,7 +433,7 @@ fn issue_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
     ]
 }
 
-/// The Jobs tab's keys: it only shows.
+/// The Jobs and To-do tabs' keys: they only show.
 fn jobs_keys(views: Key) -> Vec<Option<Key>> {
     vec![
         Some(key("r", "refresh", 2)),
@@ -607,6 +610,7 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
         | Mode::Brief { .. }
         | Mode::Issues { .. }
         | Mode::Jobs
+        | Mode::Todo
         | Mode::Memory { .. }
         | Mode::System
         | Mode::More

@@ -84,6 +84,7 @@ mod sync;
 mod test_rex;
 mod tidy;
 mod time_use;
+mod todo;
 mod trust;
 mod usage;
 mod util;
@@ -352,6 +353,17 @@ enum Command {
         /// A folder inside the project (the owner's terminal only; workers
         /// use their own project).
         #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// Things only the owner can do, on the board's To-do tab. The owner
+    /// and the sous-chef add and tick them; a worker's add is proposed to
+    /// its sous-chef.
+    Todo {
+        #[command(subcommand)]
+        action: TodoAction,
+        /// A folder inside the project (the owner's terminal only; workers
+        /// and the sous-chef use their own project).
+        #[arg(short = 'C', default_value = ".", global = true)]
         dir: std::path::PathBuf,
     },
     /// The project's memory: list it, or accept or reject a proposed fact.
@@ -865,6 +877,46 @@ enum WarmAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum TodoAction {
+    /// Add a to-do for the owner (from a worker: propose it).
+    Add {
+        /// What to do, one line.
+        text: String,
+        /// The task it is about.
+        #[arg(long)]
+        about: Option<String>,
+        /// When it is due: a span (45m, 2h, 3d) or a UTC time
+        /// (2026-12-22T09:00Z).
+        #[arg(long)]
+        due: Option<String>,
+    },
+    /// Tick a to-do.
+    Done {
+        /// The to-do, from kitchn todo list.
+        id: todo::TodoId,
+    },
+    /// The open to-dos, the soonest due first.
+    List {
+        /// The done ones too.
+        #[arg(long)]
+        all: bool,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn run_todo(action: TodoAction, dir: &std::path::Path) -> Result<()> {
+    match action {
+        TodoAction::Add { text, about, due } => {
+            todo::run_add(&text, about.as_deref(), due.as_deref(), dir)
+        }
+        TodoAction::Done { id } => todo::run_done(id, dir),
+        TodoAction::List { all, json } => todo::run_list(all, json, dir),
+    }
+}
+
+#[derive(Debug, Subcommand)]
 enum JobAction {
     /// Start a command detached: its own process group, its output to the
     /// log, recorded for its task or sous-chef.
@@ -1353,6 +1405,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Attach { id, pr } => ci::attach(&id, pr),
         cmd @ Command::Adopt { .. } => run_adopt(cmd),
         cmd @ (Command::Remember { .. } | Command::Memory { .. }) => run_memory(cmd),
+        Command::Todo { action, dir } => run_todo(action, &dir),
         cmd @ Command::Context { .. } => run_context(cmd),
         Command::Answer {
             by,

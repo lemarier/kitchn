@@ -147,10 +147,12 @@ kitchn inspect [--agent <claude|codex>] [--model <model>] <task>
 
 `--agent` defaults to the agent that did not write it.
 
-A cook's inspection starts only once its branch is on its target's current
-head: kitchn runs `kitchn rebase` first and tells the inspector the exact base
-commit. When the branch does not rebase cleanly, nothing is inspected and the
-cook gets the order to rebase it itself; nor when its base cannot be fetched.
+A cook's inspection starts only when its report answers each self-check
+question (`Self-check:`, one `- Label: …` line per question of its brief),
+and only once its branch is on its target's current head: kitchn runs
+`kitchn rebase` first and tells the inspector the exact base commit. When the
+branch does not rebase cleanly, nothing is inspected and the cook gets the
+order to rebase it itself; nor when its base cannot be fetched.
 
 ### `kitchn rebase`
 

@@ -119,6 +119,26 @@ fn inspectable(subject: &TaskMeta, artifact_path: &Path) -> Result<String> {
     Ok(artifact)
 }
 
+/// Refuses a cook's report that leaves a self-check question unanswered:
+/// the inspection is for what the cook could not catch itself.
+fn self_checked(subject: &TaskMeta, report: &str, path: &Path) -> Result<()> {
+    if subject.role != Role::Cook {
+        return Ok(());
+    }
+    let missing = kitchn_core::self_check_missing(report);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{}'s report answers no self-check question for {}: answer each under `{}:` in {}, one line each (- {}: …), then inspect again",
+        subject.id,
+        missing.join(", "),
+        kitchn_core::SELF_CHECK_FIELD,
+        path.display(),
+        missing.first().copied().unwrap_or_default(),
+    )
+}
+
 /// The commit an inspection of a cook reviews: its branch's current head
 /// (full SHA), and the commit its report names when that is another one.
 /// A report written before the newer commits must not send the inspector
@@ -304,6 +324,7 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     crate::account::use_root(&home, &subject.root)?;
     let artifact_path = output_path(&home, &subject);
     let artifact = inspectable(&subject, &artifact_path)?;
+    self_checked(&subject, &artifact, &artifact_path)?;
     let requester = std::env::var("KR_TASK").unwrap_or_default();
     if let Some(why) = self_inspection_refused(&home, &subject, &requester) {
         bail!(why);
@@ -696,6 +717,40 @@ mod tests {
             self_inspection_refused(&home, &commis, "app-research-z"),
             None
         );
+    }
+
+    #[test]
+    fn a_cook_report_without_its_self_check_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cook = cook_with_inspections(&home, 0, "2026-12-18T01:00:00Z");
+        let path = Path::new("/w/.kr-report.md");
+        let err = self_checked(&cook, "Outcome: draft\n", path)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("no self-check question for Base, Races"),
+            "{err}"
+        );
+        assert!(err.contains("/w/.kr-report.md"), "{err}");
+        let answers = kitchn_core::self_check_labels()
+            .iter()
+            .map(|l| format!("- {l}: nothing found"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full = format!("Outcome: draft\nSelf-check:\n{answers}\n");
+        assert!(self_checked(&cook, &full, path).is_ok());
+        // One left blank still refuses, naming only it.
+        let partial = full.replace("- Load: nothing found", "- Load:");
+        let err = self_checked(&cook, &partial, path)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("question for Load:"), "{err}");
+        // Other roles have no self-check.
+        let commis = commis(&home, "app-research-s");
+        assert!(self_checked(&commis, "Findings.\n", path).is_ok());
     }
 
     #[test]

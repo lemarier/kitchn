@@ -111,7 +111,15 @@ def parse(argv):
     return "interactive", brief, os.getcwd(), None
 
 
-def step(action, cwd, result):
+def self_check(brief):
+    """The report's Self-check field: one answer per `- **Label**:` question
+    of the brief, so the fake reads the questions as a cook would."""
+    labels = [l[4:].split("**:")[0] for l in brief.splitlines()
+              if l.startswith("- **") and "**:" in l]
+    return "Self-check:\n" + "".join(f"- {l}: checked (fake agent)\n" for l in labels)
+
+
+def step(action, cwd, result, brief=""):
     if "commit" in action:
         path = os.path.join(cwd, action["commit"])
         with open(path, "a") as f:
@@ -129,6 +137,7 @@ def step(action, cwd, result):
             f.write(
                 f"Outcome: {action['report']}\nHead: {head}\n"
                 "Acceptance: met\nChecks: none (fake agent)\n"
+                + self_check(brief)
             )
     elif "kitchn" in action:
         run_kitchn(action["kitchn"], action.get("hooked", False))
@@ -195,7 +204,7 @@ def main():
     )
     result = []
     for action in rule["do"] if rule else []:
-        code = step(action, cwd, result)
+        code = step(action, cwd, result, brief)
         if code is not None:
             if mode == "headless" and code == 0:
                 finish_headless(result, out)

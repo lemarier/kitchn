@@ -37,7 +37,7 @@ Its finish steps are replaced by the ones at the end of this brief.
 ### From the owner
 
 {{ note }}
-{% endif %}{% if inspect_by_hand %}
+{% endif %}{% if inspect_by_hand %}{% include "parts/self-check.md" %}
 ## Finish: report, then stop
 
 This round is past the round limit. Do not start an inspection: when you have
@@ -50,10 +50,11 @@ Outcome: done | partial | blocked
 Head: <40-hex sha of your last commit>
 Acceptance: <each criterion: met / not met, with evidence>
 Checks: <commands run and their results>
+Self-check: <one line per question above: - Base: …>
 Inspection: <none this round: the sous-chef starts it>
 Limitations: <what is unverified or left out>
 ```
 
-When the work is committed, run `{{ kitchn }} rebase {{ task_id }}`, then write
-the report with the head it printed. Then stop.
+When the work is committed, run `{{ kitchn }} rebase {{ task_id }}`, answer the
+self-check, and write the report with the head it printed. Then stop.
 {% else %}{% include "parts/cook-finish.md" %}{% endif %}{% include "parts/landing.md" %}

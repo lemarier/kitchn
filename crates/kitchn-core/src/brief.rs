@@ -32,6 +32,10 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/parts/standards.md"),
     ),
     (
+        "parts/self-check.md",
+        include_str!("../templates/parts/self-check.md"),
+    ),
+    (
         "parts/cook-finish.md",
         include_str!("../templates/parts/cook-finish.md"),
     ),
@@ -581,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn cook_and_fix_briefs_rebase_before_the_report() {
+    fn cook_and_fix_briefs_carry_the_self_check_and_its_report_field() {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let cook_text = b
             .render("cook.md", &cook(None), &Notes::default())
@@ -594,6 +598,13 @@ mod tests {
         ];
         for text in std::iter::once(Ok(cook_text)).chain(fixes) {
             let text = text.unwrap_or_else(|e| unreachable!("{e}"));
+            for label in crate::self_check_labels() {
+                assert!(
+                    text.contains(&format!("- **{label}**: ")),
+                    "{label}: {text}"
+                );
+            }
+            assert!(text.contains("\nSelf-check: <one line per question above"));
             assert!(text.contains("/bin/kitchn rebase r-i7"), "{text}");
         }
     }

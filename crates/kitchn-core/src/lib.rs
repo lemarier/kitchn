@@ -17,6 +17,7 @@ mod question;
 mod redact;
 mod rex;
 mod runs;
+mod self_check;
 mod state;
 mod task;
 mod time;
@@ -59,6 +60,7 @@ pub use runs::{
     RunRole, Started as RunStarted, Usage, Verdict, parse as parse_runs, read as read_runs,
     record as record_run,
 };
+pub use self_check::{SELF_CHECK_FIELD, self_check_labels, self_check_missing};
 pub use state::{
     COOK_REPORT, Cause, Mark, ORDER_AT, Observation, PLAN_DIR, RESUME_GRACE_SECS, RESUMED_AT,
     Staged, TaskState, collect, modified_secs, new_work_at, observe, observe_why, output_path,

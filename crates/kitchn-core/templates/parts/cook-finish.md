@@ -1,4 +1,5 @@
 
+{% include "parts/self-check.md" %}
 ## Finish: inspection, then report
 
 The report lives at {{ worktree }}/{{ report_name }} (Git ignores it; never commit it). Its shape:
@@ -8,6 +9,7 @@ Outcome: draft | done | partial | blocked
 Head: <40-hex sha of your last commit>
 Acceptance: <each criterion: met / not met, with evidence>
 Checks: <commands run and their results>
+Self-check: <one line per question above: - Base: …>
 Inspection: <per round: the verdict, then each finding fixed (commit) or declined (why)>
 Limitations: <what is unverified or left out>
 ```
@@ -15,7 +17,9 @@ Limitations: <what is unverified or left out>
 1. When you believe the work is done and committed, run
    `{{ kitchn }} rebase {{ task_id }}`: it puts your branch on its target's
    current head when that rebases cleanly, and says what to do on a conflict.
-   Then write the report with `Outcome: draft` and the head it printed.
+   Then answer the self-check and write the report with `Outcome: draft` and
+   the head it printed. `kitchn inspect` refuses a report without an answer
+   to each self-check question.
 2. Ask for an adversarial inspection: run `{{ kitchn }} inspect {{ task_id }}`. It prints the
    inspection's id. The other agent reviews your commits read-only in a pane
    under this tab; it falls back to Claude if Codex is out of credits. Wait for

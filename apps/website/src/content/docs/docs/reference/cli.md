@@ -509,6 +509,26 @@ comes from `kitchn procs`.
 kitchn stop <task> <pid>
 ```
 
+### `kitchn job`
+
+Long-running background commands. `start` runs one detached, in its own
+process group with its output appended to the log, and records it for its
+task or sous-chef (`--task`, else `KR_TASK`); `add` records a process
+already running, of your own user, and only watches it. A job is running
+while its pid lives with the start time recorded, so a reused pid never
+passes for it. `stop` stops only a job kitchn started: TERM to the process
+group it made, then KILL after 10 seconds (a preview without `--confirm`).
+`list` fails and names what it could not read when a record is unreadable;
+`forget` drops a job that no longer runs. See [the board](/docs/guides/board/#jobs).
+
+```sh
+kitchn job start [--task <id>] [--name <n>] --log <file> -- <command>...
+kitchn job add <pid> --log <file> [--task <id>] [--name <n>]
+kitchn job list [--json]
+kitchn job stop <n> [--confirm]
+kitchn job forget <n>
+```
+
 ## Upkeep
 
 The watcher runs most of these for you.

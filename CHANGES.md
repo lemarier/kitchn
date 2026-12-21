@@ -7,6 +7,9 @@ them.
 
 ## 0.2.0
 
+- Start long background commands with `kitchn job start`: the board's Jobs
+  tab shows them, the sous-chef hears once when one fails or goes quiet, and
+  tidy and dishwash keep its task while it runs.
 - `kitchn dishwash --empty` removes trash entries with `git worktree remove`
   and `--trim` runs `cargo clean`; only a preview's token confirms.
 - After an update, kitchn tells each sous-chef what changed, once. The

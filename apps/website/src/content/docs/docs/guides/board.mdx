@@ -18,7 +18,7 @@ house, to look at and try: nothing is read from your projects and nothing
 starts. The recordings on this page are of it.
 
 The top line names the project, the views with their counts (open tasks,
-ready issues, open questions, pending memory), the sous-chefs, usage and
+ready issues, open questions, running jobs, pending memory), the sous-chefs, usage and
 free disk. Below it the view; then a status line with
 the last action's outcome; then the key bar, which lists the keys that work
 on what is focused, and only those.
@@ -33,6 +33,7 @@ views in this order; a click on a view's name opens it:
 | Tasks | What needs you, what works and what settled, beside the focused item. |
 | Issues | What `kitchn next` ranks: ready issues first, then the ones that wait and why. |
 | Questions | Open questions for you, one at a time, with an answer box. |
+| Jobs | Background commands the agents started with `kitchn job start`. |
 | Memory | The project context, its memory files and the facts workers proposed. |
 | Setup | Your settings, as a form. |
 
@@ -126,6 +127,25 @@ same (and are taps on the key bar).
 See [Questions](/docs/guides/questions/) for how questions reach the board
 and why each is answered once.
 
+## Jobs
+
+Agents start long background commands (a script that posts for hours, a
+keep-alive loop) with `kitchn job start`, never with `nohup` or `&`, so each
+one shows here: its state, name, owner, how long ago it started, and the
+last line of its log. Running jobs come first, then the ones that ended,
+failed (with the exit code) or are gone.
+
+A running job whose log has not changed for `jobQuietMinutes` (30 by
+default) shows `quiet` and how long; the Jobs count turns to the question
+colour. The owner's sous-chef is told once when a job fails or goes quiet.
+While a job of a task runs, or one runs in its worktree, tidy keeps the
+task's tab and dishwash keeps its worktree.
+
+The view only shows: `r` reads it again. `kitchn job stop <n> --confirm`
+stops a job kitchn started (TERM to its process group, KILL after 10
+seconds); one recorded with `kitchn job add` is only watched.
+`kitchn job list` lists them in a terminal.
+
 ## Memory
 
 The Memory view shows what every brief of this project carries: the
@@ -155,7 +175,7 @@ picker: ↑ ↓ or a click select, Enter confirms, Esc closes it.
 
 On a screen narrower than the header (Rex on a phone held upright is about
 44 columns), the views take a row of their own above the project's name,
-with short names (`Q` for Questions, `Mem` for Memory) when the full ones do
+with short names (`Q` for Questions, `J` for Jobs, `Mem` for Memory) when the full ones do
 not fit, so each one stays on screen. Usage, then the rest of the header's
 right side, go first when space runs out. Below 60 columns the key bar shows
 every key, on as many rows as it takes, the keys a tap can press first; a

@@ -19,6 +19,7 @@ its default. The board's Setup view edits the same file.
   },
   "minFreeGb": 30,
   "processAlertMinutes": 30,
+  "jobQuietMinutes": 30,
   "quietMinutes": 30,
   "askGuard": true,
   "memoryMaxBytes": 4096,
@@ -49,6 +50,7 @@ its default. The board's Setup view edits the same file.
 | `buildJobs` | `0` | Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`). `0`: half the cores. |
 | `testThreads` | `0` | Parallel tests per test binary (`RUST_TEST_THREADS`). `0`: a quarter of the cores. |
 | `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef, once. Nothing is stopped automatically. `0`: never. |
+| `jobQuietMinutes` | `30` | A running background job (`kitchn job`) whose log has not changed for this long shows quiet on the board, and its sous-chef is told once. `0`: never. |
 | `quietMinutes` | `30` | A working cook with no ping, screen change or question for this long is asked for a status; still quiet after as long again, its sous-chef is told. `0`: never. |
 | `askGuard` | `true` | When the sous-chef or a cook ends a turn by asking in its terminal without `kitchn ask`, its stop hook sends it back once to ask through kitchn. `false`: never sent back. See [Questions](/docs/guides/questions/#the-ask-guard). |
 | `memoryMaxBytes` | `4096` | The size cap of each project memory file and of the project context, in bytes. Past it, accepting an entry is refused and briefs include only this much. Must be above `0`. |

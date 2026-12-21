@@ -28,7 +28,8 @@ All of them only show what they would do until you pass `--confirm`.
 
 Live work always keeps a tab open, even for a cook marked done: an order or
 reopen in the last ten minutes, a command since its last report, an
-inspection not yet delivered, or a process it left running. Before closing a
+inspection not yet delivered, a process it left running, or a background job
+(`kitchn job`) of its own or in its worktree that runs. Before closing a
 cook's tab, tidy saves its last screen.
 
 The watcher runs tidy for you. `kitchn reopen <task>` brings a closed cook's
@@ -46,6 +47,7 @@ settled but it sits idle, so tidy can close it.
 `~/.kitchn-rex/trash/`. It never deletes a checkout. A task stays when:
 
 - its worker is still working, starting or waiting on someone;
+- a background job of its own, or one in its worktree, runs;
 - it is protected (new cooks start protected; see below);
 - its worktree has uncommitted or untracked changes, or a Git lock;
 - its commits are not proven safe elsewhere.

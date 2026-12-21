@@ -17,8 +17,10 @@ const GH: &str = include_str!("fakes/gh.py");
 /// The project every scenario works on (the checkout's folder name).
 pub const PROJECT: &str = "shop";
 
-/// How long a wait for a fake agent or a background kitchn may take.
-pub const PATIENCE: Duration = Duration::from_secs(20);
+/// How long a wait for a fake agent or a background kitchn may take: a
+/// bound on waiting for a condition, never a wait in itself, so it is
+/// generous for a machine busy with other builds.
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A scratch kitchen; dropping it closes every pane it opened.
 pub struct Kitchen {
@@ -333,6 +335,32 @@ impl Kitchen {
     /// What the fake agents do: rules matched against their briefs.
     pub fn agents(&self, rules: &Value) {
         write(&self.fakes().join("agents.json"), &rules.to_string());
+    }
+
+    /// Waits until project `name`'s sous-chef has named its own pane (its
+    /// agent's start hook): kitchn types into that pane only then, and
+    /// queues what comes before.
+    #[track_caller]
+    pub fn sous_ready(&self, name: &str) {
+        let beat = self
+            .kr_home()
+            .join("beats")
+            .join(format!("{name}-sous.json"));
+        wait_for(&format!("{name}'s sous-chef to name its pane"), || {
+            beat.is_file().then_some(())
+        });
+    }
+
+    /// The brief the fake agent was given for `task`, once its run is
+    /// logged: the agent starts in its pane after `kitchn` returns.
+    #[track_caller]
+    pub fn brief_of(&self, task: &str) -> String {
+        wait_for(&format!("{task}'s agent"), || {
+            self.agent_runs()
+                .into_iter()
+                .find(|r| r["task"] == task)
+                .and_then(|r| r["brief"].as_str().map(str::to_owned))
+        })
     }
 
     /// Every agent run so far, in order.

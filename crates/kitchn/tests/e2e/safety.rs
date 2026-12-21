@@ -222,6 +222,8 @@ fn two_cooks_of_one_brief_at_once_make_one_cook() {
     });
     assert_eq!(tasks, 1);
     assert_eq!(k.panes_labelled("cook: Count the shop's").len(), 1);
+    // The agent starts in its pane after kitchn returns.
+    k.brief_of("shop-count-the-shop-s-visitors");
     let cooks = k
         .agent_runs()
         .iter()

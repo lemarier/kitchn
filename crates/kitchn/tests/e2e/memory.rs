@@ -14,12 +14,7 @@ const COOK_FACT: &str = "Run the cart tests before reporting";
 
 /// The brief the fake agent was given for `task`.
 fn brief_of(k: &Kitchen, task: &str) -> String {
-    wait_for(&format!("{task}'s agent"), || {
-        k.agent_runs()
-            .into_iter()
-            .find(|r| r["task"] == task)
-            .and_then(|r| r["brief"].as_str().map(str::to_owned))
-    })
+    k.brief_of(task)
 }
 
 #[test]

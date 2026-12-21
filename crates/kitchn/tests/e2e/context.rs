@@ -179,13 +179,7 @@ fn a_draft_from_origin_reaches_briefs_only_once_accepted_and_refreshes_when_stal
 
     // Pending: a cook's brief has no context, and a worker cannot accept.
     let (cook, _, cook_wt) = k.cook("Show the cart total");
-    let brief = |task: &str| {
-        k.agent_runs()
-            .into_iter()
-            .find(|r| r["task"] == task)
-            .and_then(|r| r["brief"].as_str().map(str::to_owned))
-            .unwrap_or_default()
-    };
+    let brief = |task: &str| k.brief_of(task);
     assert!(!brief(&cook).contains("## Project context"));
     let key = draft_key(&shown);
     assert!(key.starts_with(&format!("{first_task}@")), "{key}");

@@ -100,11 +100,8 @@ fn a_sous_chef_tells_another_which_reads_and_replies() {
     let mill = k.add_project("mill");
     let shop = k.repo.clone();
     let shop_dir = shop.display().to_string();
-    wait_for("both sous-chefs' agents", || {
-        let runs = k.agent_runs();
-        let started = |t: &str| runs.iter().any(|r| r["task"] == t);
-        (started("shop-sous") && started("mill-sous")).then_some(())
-    });
+    k.sous_ready("shop");
+    k.sous_ready("mill");
 
     // mill's sous-chef tells shop's: it says where it went, with an id.
     let told = k
@@ -220,12 +217,7 @@ fn the_watchers_events_reach_the_sous_chef_as_kitchns_own_line() {
     let k = Kitchen::new();
     k.start();
     let shop_dir = k.repo.display().to_string();
-    wait_for("shop's sous-chef agent", || {
-        k.agent_runs()
-            .iter()
-            .any(|r| r["task"] == "shop-sous")
-            .then_some(())
-    });
+    k.sous_ready("shop");
 
     // A task cannot speak as kitchn, even with the watcher's marker, and
     // nothing without the marker can either.

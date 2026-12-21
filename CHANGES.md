@@ -38,6 +38,10 @@ them.
   every thread, resolved ones marked, with the author's replies.
 - `kitchn expedite 610 604 --by …` queues reviews, a stack bottom first, two
   at a time and only while usage allows.
+- `kitchn expedite --post <n>`, or `p` on a settled review, posts it as your
+  own, only on your yes, once.
+- A draft that escapes a backtick with a backslash inside a code span, which
+  GitHub shows broken, is refused before posting with its line and the fix.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

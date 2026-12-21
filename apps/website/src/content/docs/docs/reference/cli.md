@@ -339,6 +339,7 @@ kitchn expedite [options] [<number>...]
 | `--again` | Review again at a head already reviewed. |
 | `--repo <owner/name>` | The repository the request was picked from, as the code host names it. Refused when origin resolves to another. |
 | `--by <when>` | When you need the reviews, with a zone: `"2026-12-23 16:30 CET"`. |
+| `--post` | Ask you, on the board, to post the settled review as your own: post, edit or don't post. |
 
 ### `kitchn verdict`
 

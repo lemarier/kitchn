@@ -107,6 +107,9 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
         bail!("the question is empty");
     }
     let options = checked_options(options, recommend)?;
+    if offer.action == Some(kitchn_core::AskAction::Post) {
+        bail!("only kitchn expedite --post asks to post a review: run it for the pull request");
+    }
     let subject = match &offer.about {
         Some(about) => Some(
             home.load(&TaskId::new(about)?)
@@ -612,6 +615,12 @@ fn answer_kitchn_asked(
         crate::disk::answer_release(home, sous, n, text, by.recorded())?;
         return Ok(true);
     }
+    if let Some((n, about)) = crate::desk::answered(home, sous, only) {
+        owner_answers(home, sous, caller, by)
+            .with_context(|| format!("only the owner answers Q{n}, about the review {about}"))?;
+        crate::desk::answer(home, sous, n, text, by.recorded())?;
+        return Ok(true);
+    }
     if only.is_none()
         && let Some(n) = crate::refresh::open_request(home, sous)
     {
@@ -622,6 +631,13 @@ fn answer_kitchn_asked(
         );
     }
     if only.is_none() {
+        let desk = crate::desk::open_questions(home, sous);
+        if !desk.is_empty() {
+            bail!(
+                "name the question with --q: {} ask about reviews and take one of their options",
+                numbered(&desk)
+            );
+        }
         if let Some(n) = crate::disk::open_release(home, sous) {
             bail!("name the question with --q: Q{n} asks which finished cooks to release");
         }

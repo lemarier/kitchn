@@ -1,18 +1,57 @@
 ---
 title: Review desk
-description: Review other people's pull requests end to end with kitchn expedite.
+description: Review other people's pull requests end to end with kitchn expedite, and post only with your yes.
 ---
 
 The review desk is `kitchn expedite` used on a team's pull requests: a stack
-reviewed from the bottom up, a second read after the author's fixes, and a
-queue with a deadline. Reviewers run read only, in a detached worktree at the
-exact head.
+reviewed from the bottom up, a second read after the author's fixes, and
+reviews posted as your own inline comments, only when you say yes. Reviewers
+run read only, in a detached worktree at the exact head.
 
 ```sh
 kitchn expedite 604                     # review one now
 kitchn expedite 610 604 585 --by "2026-12-23 16:30 CET"   # queue several
 kitchn expedite                         # show the queue
+kitchn expedite --post 604              # ask to post the settled review
 ```
+
+## Posting a review
+
+`kitchn expedite --post <n>`, or `p` on a settled review in the board's task
+detail, puts the draft on the board as a question: the event (approve,
+comment or request changes), the review's body, and each inline comment with
+its file and line. The answers are:
+
+- **post**: kitchn posts it as one review with its inline comments through
+  `gh`, pinned to the reviewed head, and keeps the posted review's id. It is
+  refused when the pull request's head moved since the review: run
+  `kitchn expedite <n>` for a second read.
+- **edit**: kitchn writes the draft to `draft.md` in the review's task
+  folder. Change it (the `Event:` line, the summary, the findings), then run
+  `kitchn expedite --post <n>` again.
+- **don't post**: nothing goes out.
+
+Only your answer posts: kitchn asks the question itself, and a worker can
+neither ask it nor answer it. Posting the same review twice is refused.
+
+A posted review's body ends with an HTML comment naming its review, which
+GitHub does not show. When a post's outcome is unknown (`gh` failed, or
+kitchn stopped mid-call), nothing is sent again blindly: kitchn looks for
+that comment among the pull request's reviews at the reviewed head. Found,
+the review is recorded as posted. Not found, the post is marked uncertain
+and you are asked again, with what kitchn saw. Unreadable, nothing is sent
+and `kitchn expedite --post <n>` looks again. Posting is supported on
+GitHub; other code hosts refuse it.
+
+A finding becomes an inline comment when it starts with `path:line:`; any
+other finding goes in the review's body. The reviewer's `Gaps:` stay private.
+
+GitHub does not let a backslash escape a backtick inside a code span: the
+span ends there and the comment shows broken. A draft that does it is
+refused when you answer **post**, with the line, and the question stays open
+for **edit**. Code that holds a backtick goes in a double-backtick span with
+a space inside each end (`` html`<p>${s}</p>` ``), a longer run when it holds
+a double backtick, or a fenced block.
 
 ## Second read
 
@@ -22,7 +61,8 @@ author's replies (resolved ones too, marked resolved; Azure DevOps gives
 open ones only), and what changed since (`git diff old..new`, or a
 `git range-diff` hint when the branch was rewritten). The reviewer reads the
 change first, then the whole pull request briefly, and reports each earlier
-point as fixed, still open or disputed, plus anything new.
+point as fixed, still open or disputed, plus anything new. The post question
+shows those points.
 
 ## Stacks and re-cuts
 
@@ -34,9 +74,9 @@ such a change is reviewed against its target branch with a warning.
 Each review keeps the `git patch-id` of its diff. When a pull request is
 re-cut (rebased, or moved off its parent onto the default branch) with the
 same patch, its earlier review carries over: no reviewer runs, and the board
-says "re-cut, review carries over". Only the same pull request's earlier
-heads count: the same patch in another pull request is reviewed on its own.
-`--again` reviews it afresh.
+says "re-cut, review carries over". A posted review stays posted. Only the
+same pull request's earlier heads count: the same patch in another pull
+request is reviewed on its own. `--again` reviews it afresh.
 
 ## Queue and deadline
 

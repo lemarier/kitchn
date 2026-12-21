@@ -70,6 +70,15 @@ pub enum Threads {
     All,
 }
 
+/// A review kitchn posted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostedReview {
+    /// Its id on the code host.
+    pub id: u64,
+    /// Its page, when the code host gave one.
+    pub url: String,
+}
+
 /// A pull or merge request as kitchn keeps it (the board's panel, the CI
 /// watch), whatever the code host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -692,6 +701,76 @@ impl CodeHost {
     /// When this is not GitLab, `glab` fails or its answer is not JSON.
     pub fn gitlab_api(&self, endpoint: &str) -> Result<serde_json::Value> {
         self.gitlab(endpoint)
+    }
+
+    /// Posts `review` (GitHub's review JSON: commit, event, body and inline
+    /// comments) on pull request `number` as one review, as the account
+    /// `gh` runs as; returns the new review's id and page. Outward-facing:
+    /// run it only on the owner's yes. GitHub only for now.
+    ///
+    /// # Errors
+    /// When this is not GitHub, `gh` fails, or its answer names no review.
+    pub fn post_review(&self, number: u64, review: &serde_json::Value) -> Result<PostedReview> {
+        let Self::GitHub { slug, .. } = self else {
+            bail!(
+                "posting a review is supported on GitHub only; {} has no review posting in kitchn yet: nothing posted",
+                self.describe()
+            );
+        };
+        let mut file = tempfile::NamedTempFile::new().context("making the review's file")?;
+        std::io::Write::write_all(&mut file, review.to_string().as_bytes())
+            .context("writing the review's file")?;
+        let input = file.path().display().to_string();
+        let out = self.gh_api(&[
+            "--method",
+            "POST",
+            &format!("repos/{slug}/pulls/{number}/reviews"),
+            "--input",
+            &input,
+        ])?;
+        let v: serde_json::Value =
+            serde_json::from_str(&out).context("reading GitHub's answer to the review")?;
+        let id = v
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .context("GitHub's answer names no review id")?;
+        Ok(PostedReview {
+            id,
+            url: text(&v, "html_url"),
+        })
+    }
+
+    /// The review on pull request `number` at commit `head` whose body
+    /// carries `marker`, if GitHub has one: how kitchn learns whether a post
+    /// whose answer it lost went out. GitHub only.
+    ///
+    /// # Errors
+    /// When this is not GitHub, `gh` fails, or its answer does not read.
+    pub fn find_review(
+        &self,
+        number: u64,
+        head: &str,
+        marker: &str,
+    ) -> Result<Option<PostedReview>> {
+        let Self::GitHub { slug, .. } = self else {
+            bail!("{} has no review posting in kitchn", self.describe());
+        };
+        let out = self.gh_api(&[
+            "--method",
+            "GET",
+            &format!("repos/{slug}/pulls/{number}/reviews?per_page=100"),
+        ])?;
+        let all: Vec<serde_json::Value> =
+            serde_json::from_str(&out).context("reading the pull request's reviews")?;
+        Ok(all
+            .iter()
+            .find(|r| text(r, "commit_id") == head && text(r, "body").contains(marker))
+            .and_then(|r| {
+                Some(PostedReview {
+                    id: r.get("id")?.as_u64()?,
+                    url: text(r, "html_url"),
+                })
+            }))
     }
 
     /// Runs `gh api --hostname github.com` with `args` (GitHub only): the

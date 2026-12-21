@@ -33,6 +33,8 @@ pub struct ExpediteArgs<'a> {
     pub model: Option<String>,
     /// Review again at a head already reviewed.
     pub again: bool,
+    /// Ask the owner to post the settled review.
+    pub post: bool,
     /// When the owner needs the reviews (`--by`).
     pub by: Option<String>,
 }
@@ -67,7 +69,7 @@ pub enum Started {
 
 /// Refuses a review when the request was picked from another repository
 /// than the one origin resolves to: the same number there is another change.
-fn same_repo(have: &str, picked: Option<&str>) -> Result<()> {
+pub(crate) fn same_repo(have: &str, picked: Option<&str>) -> Result<()> {
     match picked {
         Some(want) if want != have => bail!(
             "origin resolves to {have}, not {want}: no review started; pick the request in {have}"
@@ -509,6 +511,9 @@ fn second_read(
     Ok(kitchn_core::PreviousReview {
         head,
         text: quoted(&text),
+        posted: desk::posted(previous)
+            .map(|p| format!("review {} {}", p.id, p.url).trim_end().to_owned())
+            .unwrap_or_default(),
         delta,
         threads,
     })
@@ -566,9 +571,16 @@ fn unopened(home: &Home, earlier: Option<&TaskMeta>, meta: &mut TaskMeta) -> Res
     }
 }
 
-/// `kitchn expedite`: no number shows the queue; several numbers or `--by`
-/// queue them; one starts its review now.
+/// `kitchn expedite`: no number shows the queue; `--post` asks the owner
+/// to post a settled review; several numbers or `--by` queue them; one
+/// starts its review now.
 pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
+    if args.post {
+        let [number] = args.numbers.as_slice() else {
+            bail!("--post takes one pull request");
+        };
+        return desk::post::run_post(args.dir, args.repo, *number);
+    }
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let due = args.by.as_deref().map(desk::due::parse).transpose()?;

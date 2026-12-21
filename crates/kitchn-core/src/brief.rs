@@ -310,6 +310,8 @@ pub struct PreviousReview {
     pub head: String,
     /// Its text, quoted (untrusted).
     pub text: String,
+    /// Where it was posted, or empty when it was not.
+    pub posted: String,
     /// The command that shows what changed since that head.
     pub delta: String,
     /// The review threads and the author's replies, quoted (untrusted).
@@ -1342,6 +1344,7 @@ mod tests {
         ctx.previous = Some(PreviousReview {
             head: "c".repeat(40),
             text: quoted("Verdict: changes-requested\n1. a.rs:3: off by one"),
+            posted: "review 77".into(),
             delta: "git diff c..a".into(),
             threads: quoted("ana: fixed in a.rs"),
         });
@@ -1353,6 +1356,7 @@ mod tests {
             "review its own diff\n  only",
             "- Due: 2026-12-23 15:30 UTC (in 2d 3h)",
             "## Second read",
+            "posted as review 77",
             "> Verdict: changes-requested\n> 1. a.rs:3: off by one",
             "> ana: fixed in a.rs",
             "Earlier points:\n1. fixed | still open | disputed",

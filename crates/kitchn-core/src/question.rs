@@ -81,6 +81,9 @@ pub enum AskAction {
     Cleanup,
     /// A choice that changes no outside state.
     Decision,
+    /// Post a review on a pull request as the owner's own: only kitchn
+    /// asks it, about a settled review.
+    Post,
 }
 
 impl AskAction {
@@ -93,6 +96,7 @@ impl AskAction {
             Self::Restart => "restart",
             Self::Cleanup => "cleanup",
             Self::Decision => "decision",
+            Self::Post => "post",
         }
     }
 }
@@ -112,8 +116,9 @@ impl std::str::FromStr for AskAction {
             "restart" => Ok(Self::Restart),
             "cleanup" => Ok(Self::Cleanup),
             "decision" => Ok(Self::Decision),
+            "post" => Ok(Self::Post),
             other => Err(Error::Invalid(format!(
-                "unknown action {other:?}: use push, pr, restart, cleanup or decision"
+                "unknown action {other:?}: use push, pr, restart, cleanup, decision or post"
             ))),
         }
     }

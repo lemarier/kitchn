@@ -5,9 +5,13 @@ It serves issues and pull requests from `issues.json` and `pulls.json`
 (next to it; lists of the objects `gh ... --json` prints) and logs every
 call to `gh-calls.jsonl`. Writes (issue or pull request create, edit,
 comment, close; an `api` call whose method is not GET, given or implied by
-fields as gh does, but a GraphQL query) are recorded in `gh-writes.jsonl`
-and succeed when they go to the fixtures' repository; any other write is
-refused. A `--jq` filter is not evaluated: such a
+fields as gh does, but a GraphQL query) are recorded in `gh-writes.jsonl`,
+with the JSON of an `--input` file, and succeed when they go to the
+fixtures' repository; any other write is refused. A posted pull request
+review answers with its id (9000 and the count of writes) and page, and
+`api .../reviews` lists the reviews posted. With a file `gh-refuse` beside
+it a write fails untaken; with `gh-lose` it is taken but its answer is
+lost. A `--jq` filter is not evaluated: such a
 call answers from `answers.json` (a list of {"args": [...], "out": "..."},
 matched when every listed word is in the call), else fails like gh with no
 network would.
@@ -136,6 +140,23 @@ def view(items, argv, what):
     return 0
 
 
+def reviews(endpoint):
+    """The reviews posted to `endpoint`, as GitHub lists them."""
+    found = []
+    try:
+        lines = open(os.path.join(HERE, "gh-writes.jsonl")).read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for at, line in enumerate(lines, start=1):
+        w = json.loads(line)
+        if endpoint in w["argv"] and "input" in w:
+            found.append({"id": 9000 + at, "commit_id": w["input"]["commit_id"],
+                          "body": w["input"]["body"], "user": {"login": "owner"},
+                          "html_url": f"https://github.com/acme/shop/pull/{endpoint.split('/')[-2]}#pullrequestreview-{9000 + at}"})
+    print(json.dumps(found))
+    return 0
+
+
 def main():
     argv = sys.argv[1:]
     append("gh-calls.jsonl", {"argv": argv})
@@ -149,11 +170,27 @@ def main():
         repo = destination(argv)
         if repo != REPO:
             return fail(f"a write to {repo or 'no repository'}, not {REPO}")
-        append("gh-writes.jsonl", {"argv": argv, "repo": repo})
+        entry = {"argv": argv, "repo": repo}
+        given = value(argv, "--input")
+        if given is not None:
+            with open(given) as f:
+                entry["input"] = json.load(f)
+        if os.path.exists(os.path.join(HERE, "gh-refuse")):
+            return fail("HTTP 502: the write did not go through")
+        append("gh-writes.jsonl", entry)
+        count = sum(1 for _ in open(os.path.join(HERE, "gh-writes.jsonl")))
+        if os.path.exists(os.path.join(HERE, "gh-lose")):
+            return fail("the connection closed before an answer came")
         if argv[:2] == ["issue", "create"]:
-            number = 1000 + sum(1 for _ in open(os.path.join(HERE, "gh-writes.jsonl")))
-            print(f"https://github.com/acme/shop/issues/{number}")
+            print(f"https://github.com/acme/shop/issues/{1000 + count}")
+        elif argv[:1] == ["api"] and api_parts(argv)[0].endswith("/reviews"):
+            number = api_parts(argv)[0].split("/")[-2]
+            review = 9000 + count
+            print(json.dumps({"id": review, "html_url":
+                f"https://github.com/acme/shop/pull/{number}#pullrequestreview-{review}"}))
         return 0
+    if argv[:1] == ["api"] and api_parts(argv)[0].split("?")[0].endswith("/reviews"):
+        return reviews(api_parts(argv)[0].split("?")[0])
     if "--jq" in argv:
         return fail("no answer for a --jq call: " + " ".join(argv))
     if argv[:2] == ["issue", "view"]:

@@ -77,7 +77,10 @@ and exits; with no rule it approves.
 (`Kitchen::gh_issues`), logs every call to `gh-calls.jsonl` and records writes
 (create, edit, comment, close, and `api` calls whose method is not GET, given
 or implied by fields, but a GraphQL query) in `gh-writes.jsonl`, with the
-repository each went to; it refuses a write to any repository but
+repository each went to and the JSON of an `--input` file; a posted review
+answers with an id and a page, and listing a pull request's reviews shows the
+posted ones; a file `gh-refuse` makes writes fail untaken, `gh-lose` makes
+them go through with their answer lost; it refuses a write to any repository but
 `acme/shop`, and a GraphQL mutation that names none. It does not evaluate
 `--jq`: such a call answers from `answers.json` or fails, as
 gh without a network would.

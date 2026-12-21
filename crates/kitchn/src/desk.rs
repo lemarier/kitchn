@@ -4,10 +4,14 @@
 //! an owner needs around it: a stacked change is reviewed against its
 //! parent's head ([`stack`]); a change re-cut with the same patch keeps its
 //! review ([`carried_from`]); a new head after a review is read again
-//! against the earlier one; and several changes queue with a deadline and
-//! start one or two at a time within the usage limits ([`queue`], [`due`]).
+//! against the earlier one; several changes queue with a deadline and
+//! start one or two at a time within the usage limits ([`queue`], [`due`]);
+//! and a settled review is posted as the owner's own only on their yes
+//! ([`post`]).
 
+pub mod draft;
 pub mod due;
+pub mod post;
 pub mod queue;
 pub mod stack;
 
@@ -15,6 +19,7 @@ use std::fs;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, MarkedDone, RexCli, TaskMeta, TaskState, output_path, state_of};
+use serde::{Deserialize, Serialize};
 
 use crate::change_head::ChangeHead;
 use crate::expedite::Prepared;
@@ -32,13 +37,46 @@ pub const DUE: &str = "due";
 pub const PREVIOUS: &str = "previous";
 /// The review a re-cut change's record carries over.
 pub const CARRIED_FROM: &str = "carried_from";
+/// The review posted from this record.
+pub const POSTED: &str = "posted_review";
+/// The owner's edit of a review's draft, in its task folder.
+pub const DRAFT: &str = "draft.md";
 
-/// The review's text: the reviewer's output.
+/// A review kitchn posted for the owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Posted {
+    /// Its id on the code host.
+    pub id: u64,
+    /// Its page.
+    pub url: String,
+    /// When (UTC).
+    pub at: String,
+    /// The head it was posted at.
+    pub head: String,
+    /// The owner's question that approved it.
+    pub q: u32,
+}
+
+/// The review posted from `meta`, if one was.
+#[must_use]
+pub fn posted(meta: &TaskMeta) -> Option<Posted> {
+    meta.extra
+        .get(POSTED)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// The review's text as it would be posted: the owner's edit when there is
+/// one, else the reviewer's output.
 ///
 /// # Errors
-/// When it cannot be read or is empty.
+/// When neither can be read or the text is empty.
 pub fn review_text(home: &Home, meta: &TaskMeta) -> Result<String> {
-    let path = output_path(home, meta);
+    let edited = home.task_dir(&meta.id).join(DRAFT);
+    let path = if edited.is_file() {
+        edited
+    } else {
+        output_path(home, meta)
+    };
     let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     if text.trim().is_empty() {
         bail!("{} is empty: {} has no review", path.display(), meta.id);
@@ -66,6 +104,14 @@ pub fn reviews_of(home: &Home, slug: &str, number: u64) -> Result<Vec<TaskMeta>>
         .collect();
     all.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     Ok(all)
+}
+
+/// The latest review of change `number`, whatever its state.
+///
+/// # Errors
+/// When the tasks folder cannot be listed.
+pub fn latest_review(home: &Home, slug: &str, number: u64) -> Result<Option<TaskMeta>> {
+    Ok(reviews_of(home, slug, number)?.pop())
 }
 
 /// The latest settled review of change `number` at another head than
@@ -121,7 +167,8 @@ pub fn carried_from(
 
 /// Saves `meta`, the review record of a re-cut change's new head, as
 /// carrying `from` (an earlier head of the same change) over: its result
-/// is copied and it is marked done.
+/// and any edit are copied, it is marked done, and a posted review stays
+/// posted (posting it again is refused).
 ///
 /// # Errors
 /// When `from` reviews another change (nothing is written then), a file
@@ -139,8 +186,16 @@ pub fn carry(home: &Home, from: &TaskMeta, meta: &mut TaskMeta) -> Result<()> {
     let out = output_path(home, meta);
     kitchn_core::private::copy(output_path(home, from), &out)
         .with_context(|| format!("copying {}'s review", from.id))?;
+    let edited = home.task_dir(&from.id).join(DRAFT);
+    if edited.is_file() {
+        kitchn_core::private::copy(&edited, dir.join(DRAFT))
+            .with_context(|| format!("copying {}", edited.display()))?;
+    }
     meta.extra
         .insert(CARRIED_FROM.into(), from.id.as_str().into());
+    if let Some(p) = from.extra.get(POSTED) {
+        meta.extra.insert(POSTED.into(), p.clone());
+    }
     meta.done = Some(MarkedDone {
         at: kitchn_core::now_utc_millis(),
         why: format!("re-cut, review carries over from {}", from.id),
@@ -149,8 +204,8 @@ pub fn carry(home: &Home, from: &TaskMeta, meta: &mut TaskMeta) -> Result<()> {
     Ok(home.save(meta)?)
 }
 
-/// What the board adds to a review's line: carried over, stacked, a second
-/// read, and its deadline's countdown.
+/// What the board adds to a review's line: carried over, stacked, posted,
+/// and its deadline's countdown.
 #[must_use]
 pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     let mut out = Vec::new();
@@ -163,10 +218,74 @@ pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     if meta.extra.contains_key(PREVIOUS) {
         out.push("second read".to_owned());
     }
-    if let Some(due) = meta.extra.get(DUE).and_then(serde_json::Value::as_u64) {
+    if let Some(p) = posted(meta) {
+        out.push(format!("posted {}", p.id));
+    }
+    if let Some(due) = meta.extra.get(DUE).and_then(serde_json::Value::as_u64)
+        && posted(meta).is_none()
+    {
         out.push(due::countdown(due, now));
     }
     out
+}
+
+/// Whether question `only` (or the one open question) of the sous-chef
+/// `name` is the desk's (a post), with the review it is about.
+#[must_use]
+pub fn answered(home: &Home, name: &str, only: Option<u32>) -> Option<(u32, kitchn_core::TaskId)> {
+    post::answered(home, name, only)
+}
+
+/// The numbers of the sous-chef `name`'s open desk questions.
+#[must_use]
+pub fn open_questions(home: &Home, name: &str) -> Vec<u32> {
+    let Ok(sous) = crate::sous::task_id(name) else {
+        return Vec::new();
+    };
+    kitchn_core::questions(home, &sous)
+        .iter()
+        .filter(|q| q.is_open())
+        .filter(|q| answered(home, name, Some(q.n)).is_some())
+        .map(|q| q.n)
+        .collect()
+}
+
+/// Acts on the owner's answer to the desk's question `n` of the sous-chef
+/// `name`.
+///
+/// # Errors
+/// When the question is no longer the desk's or its action fails.
+pub fn answer(home: &Home, name: &str, n: u32, text: &str, by: &str) -> Result<()> {
+    if post::answered(home, name, Some(n)).is_some() {
+        post::answer(home, name, n, text, by)
+    } else {
+        bail!("Q{n} is not a review desk question")
+    }
+}
+
+/// The option `text` picks among `options`: by its words (any case, a
+/// final period dropped) or its number from 1.
+///
+/// # Errors
+/// When it is none of them.
+fn pick<'a>(text: &str, options: &'a [String]) -> Result<&'a str> {
+    let said = text.trim().trim_end_matches('.').to_lowercase();
+    let found = match said.parse::<usize>() {
+        Ok(k) => k.checked_sub(1).and_then(|i| options.get(i)),
+        Err(_) => options.iter().find(|o| o.to_lowercase() == said),
+    };
+    found.map(String::as_str).with_context(|| {
+        format!(
+            "answer one of {}, by its words or its number, not \"{}\"",
+            options
+                .iter()
+                .zip(1..)
+                .map(|(o, k)| format!("{k}) {o}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            text.trim()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -212,14 +331,31 @@ mod tests {
     }
 
     #[test]
-    fn the_board_counts_down_to_the_deadline() {
+    fn the_board_counts_down_to_the_deadline_until_posted() {
         let m = meta(serde_json::json!({"due": 7_200}));
         assert_eq!(note(&m, 0), ["due in 2h 0m"]);
+        let posted = meta(serde_json::json!({"due": 7_200, "posted_review": {
+            "id": 9, "url": "", "at": "t", "head": "h", "q": 1}}));
+        assert_eq!(note(&posted, 0), ["posted 9"]);
         assert!(note(&meta(serde_json::json!({})), 0).is_empty());
     }
 
     #[test]
-    fn a_review_s_text_is_the_reviewer_s_output() {
+    fn options_are_picked_by_words_or_number() {
+        let options = [
+            post::POST.to_owned(),
+            post::EDIT.to_owned(),
+            post::SKIP.to_owned(),
+        ];
+        assert_eq!(pick("Post.", &options).ok(), Some("post"));
+        assert_eq!(pick("3", &options).ok(), Some("don't post"));
+        assert!(pick("4", &options).is_err());
+        assert!(pick("0", &options).is_err());
+        assert!(pick("yes please", &options).is_err());
+    }
+
+    #[test]
+    fn a_review_s_text_is_the_owner_s_edit_when_there_is_one() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let m = meta(serde_json::json!({}));
@@ -232,7 +368,12 @@ mod tests {
             review_text(&home, &m).ok().as_deref(),
             Some("Verdict: approve\n")
         );
-        fs::write(output_path(&home, &m), " \n").unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(review_text(&home, &m).is_err(), "an empty review");
+        fs::write(dir.join(DRAFT), "Event: comment\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            review_text(&home, &m).ok().as_deref(),
+            Some("Event: comment\n")
+        );
+        fs::write(dir.join(DRAFT), " \n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(review_text(&home, &m).is_err(), "an emptied edit");
     }
 }

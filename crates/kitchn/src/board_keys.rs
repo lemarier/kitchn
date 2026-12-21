@@ -141,6 +141,8 @@ pub enum Mode {
         terminal: bool,
         /// It has a pull request to ask the code host about.
         pr: bool,
+        /// It is a settled review the owner may post.
+        post: bool,
     },
     /// The Issues list.
     Issues {
@@ -331,9 +333,10 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(views),
             Some(key("q", "quit", 3)),
         ],
-        Mode::Detail { terminal, pr } => vec![
+        Mode::Detail { terminal, pr, post } => vec![
             only(terminal, key("o", "its terminal", 1)),
             only(pr, key("g", "refresh PR", 2)),
+            only(post, key("p", "post review", 1)),
             Some(key("r", "refresh", 3)),
             Some(key("esc", "back", 0)),
             Some(views),
@@ -859,14 +862,24 @@ mod tests {
         assert_eq!(
             line(Mode::Detail {
                 terminal: true,
-                pr: true
+                pr: true,
+                post: false,
             }),
             "o its terminal   g refresh PR   r refresh   esc back   [ ] views   u system   q quit"
         );
         assert_eq!(
             line(Mode::Detail {
                 terminal: false,
-                pr: false
+                pr: true,
+                post: true,
+            }),
+            "g refresh PR   p post review   r refresh   esc back   [ ] views   u system   q quit"
+        );
+        assert_eq!(
+            line(Mode::Detail {
+                terminal: false,
+                pr: false,
+                post: false,
             }),
             "r refresh   esc back   [ ] views   u system   q quit"
         );
@@ -1101,6 +1114,7 @@ mod tests {
             Mode::Detail {
                 terminal: true,
                 pr: true,
+                post: true,
             },
             issues(4, Some(true), false),
             questions(false, 3, true, true),

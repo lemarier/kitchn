@@ -1262,6 +1262,7 @@ impl App {
                 Mode::Detail {
                     terminal: r.is_some_and(|r| r.block.is_some()),
                     pr: r.is_some_and(has_pr),
+                    post: r.is_some_and(postable),
                 }
             }
             View::Tasks => Mode::Tasks {
@@ -1370,6 +1371,11 @@ impl App {
 /// Whether a task has a pull request to ask the code host about.
 const fn has_pr(r: &TaskRow) -> bool {
     r.pr.is_some()
+}
+
+/// Whether a row is a settled review the owner may ask to post.
+fn postable(r: &TaskRow) -> bool {
+    !r.is_cook && r.what.starts_with("PR #") && r.pr.is_some() && r.state == TaskState::Done
 }
 
 impl App {
@@ -1590,10 +1596,65 @@ impl App {
                 }
             }
             KeyCode::Char('g') => self.refresh_pr(),
+            KeyCode::Char('p') => self.ask_to_post(),
             KeyCode::Char('q') => return Step::Quit,
             _ => {}
         }
         Step::Continue
+    }
+
+    /// Asks the owner, as a question on this board, to post the opened
+    /// settled review: `kitchn expedite --post`, in the background; its
+    /// answer shows below.
+    fn ask_to_post(&mut self) {
+        let Some((id, number)) = self
+            .current_task()
+            .filter(|r| postable(r))
+            .and_then(|r| r.pr.map(|n| (r.id.clone(), n)))
+        else {
+            self.message = "only a settled review is posted".into();
+            return;
+        };
+        if self.demo.is_some() {
+            self.message = format!("demo: would ask to post the review of #{number}");
+            return;
+        }
+        if self.cook_rx.is_some() {
+            self.message = "a command is still running: wait for its answer".into();
+            return;
+        }
+        let root = Home::from_env()
+            .ok()
+            .and_then(|h| {
+                kitchn_core::TaskId::new(&id)
+                    .ok()
+                    .and_then(|t| h.load(&t).ok())
+            })
+            .map(|m| m.root);
+        let Some(root) = root else {
+            self.message = format!("{id} cannot be read");
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.cook_rx = Some(rx);
+        self.message = format!("asking to post the review of #{number}…");
+        std::thread::spawn(move || {
+            let exe = std::env::current_exe()
+                .map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
+            let out = Command::new(exe)
+                .arg("expedite")
+                .arg("-C")
+                .arg(&root)
+                .arg("--post")
+                .arg(number.to_string())
+                .output();
+            let text = match out {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+                Err(e) => format!("not asked: {e}"),
+            };
+            let _ = tx.send(text);
+        });
     }
 
     /// Takes what finished loading, and starts the detail read the focus

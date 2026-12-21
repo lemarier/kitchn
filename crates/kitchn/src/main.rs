@@ -211,7 +211,7 @@ enum Command {
     /// Review pull or merge requests at their exact heads, read only, in
     /// detached worktrees (once per head without --again). One starts now;
     /// several (or --by) are queued bottom of stack first; none shows the
-    /// queue.
+    /// queue; --post asks the owner to post a settled review.
     Expedite {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -229,6 +229,10 @@ enum Command {
         /// code host names it): refused when origin resolves to another.
         #[arg(long)]
         repo: Option<String>,
+        /// Ask the owner, on the board, to post the settled review as their
+        /// own (post, edit or don't post).
+        #[arg(long, conflicts_with_all = ["again", "by", "agent", "model"])]
+        post: bool,
         /// When the owner needs the reviews, with its zone:
         /// "2026-12-23 16:30 CET". Shown on the board and in each brief.
         #[arg(long)]
@@ -1409,6 +1413,7 @@ fn run_expedite(cmd: Command) -> Result<()> {
         model,
         again,
         repo,
+        post,
         by,
         numbers,
     } = cmd
@@ -1422,6 +1427,7 @@ fn run_expedite(cmd: Command) -> Result<()> {
         agent,
         model,
         again,
+        post,
         by,
     })
 }

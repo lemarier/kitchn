@@ -165,6 +165,9 @@ end)
 rex.every(60, function() kitchn_detached({ "tidy", "--confirm" }) end)
 -- Long runs a task launched: one alert each to its sous-chef (nothing stopped).
 rex.every(60, function() kitchn_detached({ "watchdog", "--confirm" }) end)
+-- Background jobs (kitchn job) that failed or went quiet: one line each to
+-- their sous-chef.
+rex.every(60, function() kitchn_detached({ "job", "sweep", "--confirm" }) end)
 -- Keep-alive: kitchn reopens each sous-chef that is on and closed (and its
 -- board); all the deciding is kitchn's. A closed pane asks it at once.
 rex.every(60, function() kitchn_detached({ "souschef", "ensure", "--all" }) end)

@@ -223,7 +223,10 @@ fn check_checkout(wt: &Path, head: &CommitSha) -> Result<()> {
     if at(&["symbolic-ref", "-q", "HEAD"]).is_ok() {
         bail!("{} is on a branch, not detached at the head", wt.display());
     }
-    if !at(&["status", "--porcelain"])?.trim().is_empty() {
+    if !at(&["--no-optional-locks", "status", "--porcelain"])?
+        .trim()
+        .is_empty()
+    {
         bail!(
             "{} has local changes: move them away to review again",
             wt.display()

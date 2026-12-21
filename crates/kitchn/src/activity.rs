@@ -13,7 +13,12 @@ fn checkpoint(worktree: &Path) -> Option<(String, bool)> {
     let head = probe("git", &["rev-parse", "--short", "HEAD"], Some(worktree))?;
     let dirty = probe(
         "git",
-        &["status", "--porcelain", "--untracked-files=no"],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
         Some(worktree),
     )
     .is_some_and(|s| !s.trim().is_empty());
@@ -117,6 +122,48 @@ mod tests {
             feed.first()
                 .is_some_and(|a| a.head.as_ref().is_some_and(|h| h.len() >= 7) && !a.dirty)
         );
+    }
+
+    #[test]
+    fn a_checkpoint_leaves_the_index_to_the_agent() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let wt = tmp.path();
+        let git = |args: &[&str]| {
+            crate::repo::run("git", args, Some(wt)).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        git(&["init", "-q"]);
+        std::fs::write(wt.join("a.txt"), "a\n").unwrap_or_else(|e| unreachable!("{e}"));
+        git(&["add", "a.txt"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ]);
+        // Same content, another time: the index's stat data is stale, so a
+        // plain `git status` would lock the index and write it again.
+        std::fs::File::options()
+            .write(true)
+            .open(wt.join("a.txt"))
+            .and_then(|f| {
+                f.set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000),
+                )
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let index = || std::fs::read(wt.join(".git/index")).unwrap_or_default();
+        let before = index();
+
+        let (head, dirty) = checkpoint(wt).unwrap_or_else(|| unreachable!("no checkpoint"));
+
+        assert!(head.len() >= 7 && !dirty, "{head} {dirty}");
+        assert_eq!(index(), before, "the index was written");
     }
 
     #[test]

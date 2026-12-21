@@ -416,7 +416,11 @@ fn changed_files(wt: &Path, base: &str) -> BTreeSet<String> {
     {
         out.extend(diff.lines().map(str::to_owned));
     }
-    if let Some(st) = probe("git", &["-C", &w, "status", "--porcelain"], None) {
+    if let Some(st) = probe(
+        "git",
+        &["--no-optional-locks", "-C", &w, "status", "--porcelain"],
+        None,
+    ) {
         out.extend(st.lines().filter_map(|l| l.get(3..)).map(str::to_owned));
     }
     out.retain(|p| is_file_key(p));

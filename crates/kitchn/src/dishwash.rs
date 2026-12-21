@@ -848,9 +848,17 @@ fn unlocked(checkout: &Checkout) -> std::result::Result<(), Keep> {
 /// Whether the worktree is clean (untracked files count, explicitly:
 /// `status.showUntrackedFiles=no` would hide them).
 fn clean(wt: &Path) -> std::result::Result<(), Keep> {
-    if git_ok(wt, &["status", "--porcelain", "--untracked-files=all"])?
-        .trim()
-        .is_empty()
+    if git_ok(
+        wt,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ],
+    )?
+    .trim()
+    .is_empty()
     {
         Ok(())
     } else {

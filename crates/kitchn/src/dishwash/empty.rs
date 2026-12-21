@@ -204,7 +204,13 @@ pub fn size_of(path: &Path) -> u64 {
 fn status(at: &Path) -> std::result::Result<String, Stay> {
     git_ok(
         at,
-        &["status", "--porcelain", "--branch", "--untracked-files=all"],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--branch",
+            "--untracked-files=all",
+        ],
     )
     .map_err(Stay::Check)
 }

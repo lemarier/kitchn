@@ -97,9 +97,14 @@ fn reusable(repo: &Repo, wt: &Path, sha: &str) -> Result<()> {
             head.trim()
         );
     }
-    if !git(&["status", "--porcelain", "--untracked-files=no"])?
-        .trim()
-        .is_empty()
+    if !git(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+    ])?
+    .trim()
+    .is_empty()
     {
         bail!("{path} has changed files; dishwash the task that used it");
     }

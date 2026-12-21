@@ -1792,30 +1792,43 @@ mod tests {
         let (tmp, home) = home();
         task(&home, "t1", &tmp.path().join("wt"));
         let ps = Command::new("ps")
-            .args(["-axo", "pid=,uid="])
+            .args(["-axo", "pid=,uid=,etime="])
             .output()
             .unwrap_or_else(|e| unreachable!("{e}"));
-        // A process of root's, past launchd: there always is one.
-        let root_pid = String::from_utf8_lossy(&ps.stdout)
+        // Root's processes past launchd (pid 1 is refused before ownership
+        // is read), the longest running first: they are the least likely
+        // to end during the test. One that ends before it is read anyway
+        // is skipped; the first still running must be refused as root's.
+        let mut roots: Vec<(u64, u32)> = String::from_utf8_lossy(&ps.stdout)
             .lines()
             .filter_map(|l| {
                 let mut w = l.split_whitespace();
-                Some((
-                    w.next()?.parse::<u32>().ok()?,
-                    w.next()?.parse::<u32>().ok()?,
-                ))
+                let pid = w.next()?.parse::<u32>().ok()?;
+                let uid = w.next()?.parse::<u32>().ok()?;
+                let secs = crate::procs::etime_secs(w.next()?)?;
+                (pid > 1 && uid == 0).then_some((secs, pid))
             })
-            .find(|&(pid, uid)| pid > 1 && uid == 0)
-            .map_or_else(|| unreachable!("no process of root's"), |(pid, _)| pid);
-        let refused = add_in(
-            &home,
-            id("t1"),
-            root_pid,
-            None,
-            Path::new("l"),
-            tmp.path(),
-            Watch::default(),
-        );
+            .collect();
+        roots.sort_unstable_by(|a, b| b.cmp(a));
+        assert!(!roots.is_empty(), "no process of root's");
+        let refused = roots
+            .iter()
+            .map(|&(_, pid)| {
+                add_in(
+                    &home,
+                    id("t1"),
+                    pid,
+                    None,
+                    Path::new("l"),
+                    tmp.path(),
+                    Watch::default(),
+                )
+            })
+            .find(|r| {
+                !r.as_ref()
+                    .is_err_and(|e| e.to_string().contains("is not running"))
+            })
+            .unwrap_or_else(|| unreachable!("every process of root's ended"));
         assert!(
             refused
                 .as_ref()

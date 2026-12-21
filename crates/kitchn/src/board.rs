@@ -2394,6 +2394,18 @@ fn not_github(home: &Home, project: &str) -> Option<String> {
     }
 }
 
+/// How far the project's checkout is behind origin, as last fetched (the
+/// board fetches nothing): what `kitchn new` would offer, or why not.
+fn checkout_note(home: &Home, project: &str) -> Option<String> {
+    let root = crate::sous::Sous::new(home, project).meta()?.root;
+    let s = crate::sync::standing(&root, false).ok()??;
+    let line = s.line()?;
+    Some(match s.refusal() {
+        None => format!("{line}: kitchn new offers a fast-forward on the board"),
+        Some(why) => format!("{line}; no fast-forward: {why}"),
+    })
+}
+
 /// The Setup tab's form: this project's overrides, or the global settings.
 fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
     let home = Home::from_env().unwrap_or_else(|_| Home::new("/"));
@@ -2408,6 +2420,7 @@ fn setup_form(project: Option<&str>) -> crate::setup_tui::Form {
         project,
     )
     .hosted_on(project.and_then(|p| not_github(&home, p)))
+    .checkout(project.and_then(|p| checkout_note(&home, p)))
     .under(&global.stations)
     .against(&global)
     .models(crate::models::Catalog::read())

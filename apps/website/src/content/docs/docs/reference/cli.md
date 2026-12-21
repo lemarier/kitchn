@@ -55,6 +55,12 @@ reopen them.
 kitchn new [-C <dir>]
 ```
 
+It also says when the checkout's default branch is behind origin ("main is 78
+behind origin") and puts a fast-forward question on the board. Only your
+"fast-forward" runs it, and only on the default branch with no uncommitted
+changes and nothing origin lacks (`git merge --ff-only`); otherwise kitchn says
+why it will not. No other branch is touched.
+
 ### `kitchn souschef`
 
 The project's sous-chef: start or reopen it (the default), say something to

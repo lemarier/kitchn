@@ -10,6 +10,7 @@ them.
 - `kitchn adopt <pr>` takes an open pull request on as a task, a stack
   with `--stack`; pushes go only to its branch. Also in the palette and `a`
   on Issues.
+- `kitchn new` offers to fast-forward a checkout behind origin, on your yes.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - Usage shows what is left, as bars, on the board and in `kitchn usage`. `u`
   opens System: usage, disk, the watcher and its last events, the sous-chef.

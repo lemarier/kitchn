@@ -108,6 +108,11 @@ impl Repo {
         default_base(&self.root)
     }
 
+    /// [`Self::default_base`] of the checkout at `root`.
+    pub fn default_base_of(root: &Path) -> String {
+        default_base(root)
+    }
+
     /// Open issues this issue waits on: GitHub's "blocked by" links, else
     /// "Depends on: #N" lines in its body that name open issues.
     pub fn issue_deps(&self, issue: u64, body: &str) -> Vec<u64> {

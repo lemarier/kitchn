@@ -143,8 +143,23 @@ pub fn run_new(dir: &Path) -> Result<()> {
             .into_iter()
             .map(|l| ("trust", l)),
     );
+    // The owner's checkout against origin: said, and a fast-forward offered
+    // on the board once the sous-chef is there to hold the question.
+    let standing = crate::sync::standing(&repo.root, true);
+    match &standing {
+        Ok(s) => facts.extend(
+            s.as_ref()
+                .and_then(crate::sync::Standing::summary)
+                .map(|l| ("checkout", l)),
+        ),
+        Err(e) => facts.push(("checkout", format!("could not compare with origin: {e:#}"))),
+    }
     crate::watch::ensure_running(&home)?;
-    let text = if crate::sous::ensure(&repo.root, None, false)? {
+    let ready = crate::sous::ensure(&repo.root, None, false)?;
+    if let Ok(Some(s)) = &standing {
+        crate::sync::offer(&home, &repo.project, s)?;
+    }
+    let text = if ready {
         report(
             &Look::stdout(),
             Glyph::Done,

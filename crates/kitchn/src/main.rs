@@ -64,6 +64,7 @@ mod setup_tui;
 mod sous;
 mod stats;
 mod status;
+mod sync;
 #[cfg(test)]
 mod test_rex;
 mod tidy;

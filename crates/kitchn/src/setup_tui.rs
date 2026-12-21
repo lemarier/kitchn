@@ -208,6 +208,9 @@ pub struct Form {
     project: Option<String>,
     /// Where a project not on GitHub is hosted, for its side panel.
     host_note: Option<String>,
+    /// How far the project's checkout is behind origin: `main is 78 behind
+    /// origin`, and whether a fast-forward can run.
+    checkout_note: Option<String>,
     /// Inside the board: no palette field, Esc discards.
     embedded: bool,
     /// For a project's form, which of its settings it sets itself rather
@@ -256,6 +259,7 @@ impl Form {
             gh,
             project: project.map(str::to_owned),
             host_note: None,
+            checkout_note: None,
             embedded: false,
             sets: ProjectSets::default(),
             rows: RefCell::default(),
@@ -290,6 +294,13 @@ impl Form {
             self.focus = 0;
         }
         self.host_note = note;
+        self
+    }
+
+    /// For a project's form: how far its checkout is behind origin.
+    #[must_use]
+    pub fn checkout(mut self, note: Option<String>) -> Self {
+        self.checkout_note = note;
         self
     }
 
@@ -1268,6 +1279,14 @@ impl Form {
         }
         lines.push(Line::from(tools));
         lines.push(Line::default());
+        if let (Some(_), Some(note)) = (&self.project, &self.checkout_note) {
+            lines.push(heading("CHECKOUT", Vec::new()));
+            lines.push(Line::from(Span::styled(
+                format!("    {}", look::cut(note, room.saturating_sub(4))),
+                Style::new().fg(look::ASK),
+            )));
+            lines.push(Line::default());
+        }
         if let (Some(_), Some(note)) = (&self.project, &self.host_note) {
             lines.push(heading("CODE HOST", Vec::new()));
             lines.push(Line::from(format!("    {}", look::cut(note, room))));
@@ -1902,6 +1921,31 @@ mod tests {
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect()
+    }
+
+    #[test]
+    fn the_board_view_says_how_far_the_checkout_is_behind() {
+        let global = global_with_eu();
+        let note = "main is 78 behind origin: kitchn new offers a fast-forward on the board";
+        let form = project_form(&global)
+            .against(&global)
+            .embedded()
+            .checkout(Some(note.into()));
+        let lines = board_screen(&form, 100, 60);
+        let at = lines.iter().position(|l| l.contains("CHECKOUT"));
+        assert!(at.is_some(), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.contains(note)), "{lines:#?}");
+        // Without a note, no heading; nor on the global form.
+        let plain = board_screen(&project_form(&global).against(&global).embedded(), 100, 60);
+        assert!(!plain.iter().any(|l| l.contains("CHECKOUT")));
+        let global_form = Form::new(&global, &[], Path::new("/h"), true, &accounts(), None)
+            .embedded()
+            .checkout(Some(note.into()));
+        assert!(
+            !board_screen(&global_form, 100, 60)
+                .iter()
+                .any(|l| l.contains("CHECKOUT"))
+        );
     }
 
     #[test]

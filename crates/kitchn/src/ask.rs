@@ -585,6 +585,13 @@ fn answer_kitchn_asked(
         crate::keepalive::answer_notice(home, sous, &sous_meta.root, n, text, by.recorded())?;
         return Ok(true);
     }
+    // The checkout's fast-forward: only the owner's answer runs it.
+    if let Some(n) = crate::sync::answered(home, sous, only) {
+        owner_answers(home, sous, caller, by)
+            .with_context(|| format!("only the owner answers Q{n}, the checkout's fast-forward"))?;
+        crate::sync::answer(home, sous, &sous_meta.root, n, text, by.recorded())?;
+        return Ok(true);
+    }
     if let Some((n, about)) = crate::incident::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about {about} being stuck"))?;
@@ -600,6 +607,13 @@ fn answer_kitchn_asked(
     if only.is_none() {
         if let Some(n) = crate::disk::open_release(home, sous) {
             bail!("name the question with --q: Q{n} asks which finished cooks to release");
+        }
+        if let Some(n) = crate::sync::is_open(home, sous) {
+            bail!(
+                "name the question with --q: Q{n} asks about fast-forwarding the checkout and takes \"{}\" or \"{}\"",
+                crate::sync::FAST_FORWARD,
+                crate::sync::NOT_NOW
+            );
         }
         let stuck = crate::incident::open_stuck_questions(home, sous);
         if !stuck.is_empty() {

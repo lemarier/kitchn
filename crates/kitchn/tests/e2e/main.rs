@@ -23,4 +23,5 @@ mod questions;
 mod restart;
 mod safety;
 mod secrets;
+mod sync;
 mod whats_new;

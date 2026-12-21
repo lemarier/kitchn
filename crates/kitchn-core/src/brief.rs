@@ -657,6 +657,10 @@ mod tests {
             }
             assert!(text.contains("\nSelf-check: <one line per question above"));
             assert!(text.contains("/bin/kitchn rebase r-i7"), "{text}");
+            assert!(
+                text.contains("the entry is a file `changes/<branch>.md`"),
+                "{text}"
+            );
         }
     }
 
@@ -1188,6 +1192,8 @@ mod tests {
             "- Read only.",
             "git log --reverse -p aaa..bbb",
             "Judge\n  the history, not the code",
+            "`changes/<branch>.md`\n  is the changelog entry",
+            "Never ask\n  for an edit to CHANGES.md",
             "Verdict: pass | send back",
             "{{ not a tag }}",
         ] {

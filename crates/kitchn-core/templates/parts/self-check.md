@@ -13,5 +13,5 @@ line under the report's `Self-check:` (`- Base: …`, one line per question):
 - **Load**: Does any test depend on timing (a sleep, a deadline, a race won) instead of a fixed clock or a signal?
 - **Untrusted**: Does text from issues, agents, panes or files reach a brief, a command line or a terminal without being labelled untrusted or validated?
 - **Tests**: Would each new test fail if the code were wrong, and are invalid input, boundaries and failure paths covered?
-- **Claims**: Does every claim in the report, docs and CHANGES.md match the commits, and does the diff stay within the task?
-- **History**: Does each commit hold one logical change, with the refactors the feature needs first in their own commits, and each feature's docs and CHANGES.md line in that feature's commit rather than a separate docs commit?
+- **Claims**: Does every claim in the report, docs and changelog entry match the commits, and does the diff stay within the task?
+- **History**: Does each commit hold one logical change, with the refactors the feature needs first in their own commits, and each feature's docs and changelog entry in that feature's commit rather than a separate docs commit? Where the repository has a `changes/` folder, the entry is a file `changes/<branch>.md` (the branch's last path part), never an edit to CHANGES.md.

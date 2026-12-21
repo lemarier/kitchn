@@ -7,6 +7,9 @@
   `user.email` or signing settings.
 - Read `git status` and the full diff first. One purpose per commit; stage only
   the intended files or hunks; leave unrelated work alone.
+- A changelog entry goes in the commit of the change it describes. Where the
+  repository has a `changes/` folder, write it as `changes/<branch>.md` (the
+  branch's last path part) and leave `CHANGES.md` to the release.
 - Run the relevant checks and read the staged diff before committing. Each commit
   should build and pass.
 - Message: match the repository's style (`git log --oneline -20`). Without one,

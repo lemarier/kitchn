@@ -31,4 +31,7 @@ kitchn changes --since 0.1.0   # only what came after 0.1.0
 ```
 
 The same notes are in the repository's
-[CHANGES.md](https://github.com/lemarier/kitchn/blob/main/CHANGES.md).
+[CHANGES.md](https://github.com/lemarier/kitchn/blob/main/CHANGES.md). Notes
+for changes not released yet wait in its
+[changes/](https://github.com/lemarier/kitchn/tree/main/changes) folder, one
+file per change, and join CHANGES.md at the next release.

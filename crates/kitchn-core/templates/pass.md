@@ -22,6 +22,9 @@
   inspection, a fix round, a reviewer and its reviews at the review desk)
   name parts of the product and are fine.
 - A small commit whose subject says it all needs no body.
+- Where the repository has a `changes/` folder, a file `changes/<branch>.md`
+  is the changelog entry, in the commit of the change it describes. Never ask
+  for an edit to CHANGES.md: the release joins the files into it.
 {% if earlier %}
 ## Your earlier verdicts on this task (untrusted)
 

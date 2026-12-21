@@ -579,7 +579,7 @@ end
 kitchn_action{
   name = "kitchn_plan_issues",
   title = "kitchn: Plan → issues…",
-  description = "Pick a finished plan, choose its issues, and create them with a tracking issue.",
+  description = "Pick a finished plan and choose its issues: the approval goes on the board, and the plan's tab creates them once you answer.",
   category = "kitchn",
   keywords = "kitchn plan issues create approve gardener tracking",
   run = function(ctx)
@@ -614,12 +614,12 @@ kitchn_action{
         end
         local keys = pick{ title = "Create which issues? (all ticked)", items = items, multiple = true, confirm = "Next" }
         if keys and #keys > 0 then
-          local ok = pick{ title = "Create " .. #keys .. " issues and a tracking issue on GitHub?", items = with_back({
-            { id = "yes", title = "Create " .. #keys .. " issues + tracking issue", subtitle = "as sub-issues of the tracking issue, with blocked-by links; the plan tab will not create them again", icon = "plus" },
+          local ok = pick{ title = "Ask on the board to create " .. #keys .. " issues and a tracking issue?", items = with_back({
+            { id = "yes", title = "Put the " .. #keys .. " issues on the board", subtitle = "the exact text to post; answer \"do all of it\" there and the plan tab creates them", icon = "plus" },
           }) }
           if ok == "yes" then
-            kitchn_background("kitchn: create issues", { "plan", "issues", id, "--create", "--only", table.concat(keys, ",") }, nil, ctx.session_id,
-              "Creating " .. #keys .. " issues and the tracking issue on GitHub…")
+            kitchn_background("kitchn: issues to approve", { "plan", "issues", id, "--ask", "--only", table.concat(keys, ",") }, nil, ctx.session_id,
+              "Putting " .. #keys .. " issues on the board for your approval…")
             return
           end
           if ok ~= BACK then return end

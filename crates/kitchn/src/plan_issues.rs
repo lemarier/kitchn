@@ -170,24 +170,30 @@ pub fn parse_only(text: &str) -> Result<BTreeSet<String>> {
     Ok(keys)
 }
 
-/// Each dependency as the issue it became (`#12`), else as the plan item
+/// A dependency as the issue it became (`#12`), else as the plan item
 /// that was not created.
+fn named_after(d: &str, created: &[Created]) -> String {
+    created.iter().find(|c| c.key == d).map_or_else(
+        || format!("plan item {d} (not created)"),
+        |c| format!("#{}", c.number),
+    )
+}
+
+/// Each dependency as the issue it became, else as the plan item that was
+/// not created.
 fn after(depends_on: &[String], created: &[Created]) -> Vec<String> {
-    depends_on
-        .iter()
-        .map(|d| {
-            created.iter().find(|c| &c.key == d).map_or_else(
-                || format!("plan item {d} (not created)"),
-                |c| format!("#{}", c.number),
-            )
-        })
-        .collect()
+    depends_on.iter().map(|d| named_after(d, created)).collect()
 }
 
 /// An issue's text: the plan's body, then its "Depends on" line.
 #[must_use]
 pub fn issue_body(item: &Planned, created: &[Created]) -> String {
-    let deps = after(&item.depends_on, created);
+    body_with(item, |d| named_after(d, created))
+}
+
+/// [`issue_body`] with each dependency named by `name`.
+fn body_with(item: &Planned, name: impl Fn(&str) -> String) -> String {
+    let deps: Vec<String> = item.depends_on.iter().map(|d| name(d)).collect();
     let body = item.body.trim_end();
     match (body.is_empty(), deps.is_empty()) {
         (_, true) => body.to_owned(),
@@ -213,21 +219,44 @@ pub fn tracking_title(goal: &str) -> String {
 /// The tracking issue's text: the goal and a checklist of the issues.
 #[must_use]
 pub fn tracking_body(goal: &str, created: &[Created]) -> String {
-    let lines = created
+    let rows: Vec<(String, &str, Vec<String>)> = created
         .iter()
         .map(|c| {
-            let deps = after(&c.depends_on, created);
+            (
+                format!("#{}", c.number),
+                c.title.as_str(),
+                after(&c.depends_on, created),
+            )
+        })
+        .collect();
+    tracking_text(goal, &rows)
+}
+
+/// The tracking issue's text from its rows: each issue's number, title and
+/// what it comes after.
+fn tracking_text(goal: &str, rows: &[(String, &str, Vec<String>)]) -> String {
+    let lines = rows
+        .iter()
+        .map(|(number, title, deps)| {
             let after = if deps.is_empty() {
                 String::new()
             } else {
                 format!(" (after {})", deps.join(", "))
             };
-            format!("- [ ] #{} {}{after}\n", c.number, c.title)
+            format!("- [ ] {number} {title}{after}\n")
         })
         .collect::<Vec<_>>()
         .concat();
     format!("{}\n\n## Issues\n\n{lines}", goal.trim_end())
 }
+
+/// How the approval names an issue before it has a number.
+fn placeholder(key: &str) -> String {
+    format!("#<issue {key}>")
+}
+
+/// What [`placeholder`] means, for the owner.
+const LEGEND: &str = "#<issue K> stands for the number plan issue K gets once created.";
 
 /// `outcome.md` after the issues are created.
 #[must_use]
@@ -328,17 +357,40 @@ pub fn run(id: &str, mode: Mode, only: Option<&str>) -> Result<()> {
             ask(&home, plan, only.as_ref())
         }
         Mode::Create => {
-            let only = only.map(parse_only).transpose()?;
-            create(&home, &plan, only.as_ref())
+            if only.is_some() {
+                bail!(
+                    "--create makes exactly the issues the owner approved; choose them with --ask --only"
+                );
+            }
+            create(&home, &plan)
         }
     }
 }
 
-/// The changes creating `picked` makes, one line each for the owner, and
-/// as the approval compares them.
+/// The changes creating `picked` makes, each with the full text it posts
+/// (issue numbers as [`placeholder`]s), for the owner; and the same as the
+/// approval compares them.
 fn changes(plan: &Plan, picked: &[&Planned], github: bool) -> (Vec<String>, serde_json::Value) {
     let goal = plan.meta.extra_str("goal").unwrap_or_default();
-    let tracking = tracking_title(&goal);
+    let keys: BTreeSet<&str> = picked.iter().map(|i| i.key.as_str()).collect();
+    let name = |d: &str| {
+        if keys.contains(d) {
+            placeholder(d)
+        } else {
+            format!("plan item {d} (not created)")
+        }
+    };
+    let issues: Vec<serde_json::Value> = picked
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "key": i.key,
+                "title": i.title,
+                "labels": i.labels,
+                "body": body_with(i, name),
+            })
+        })
+        .collect();
     let mut lines: Vec<String> = picked
         .iter()
         .map(|i| {
@@ -347,58 +399,83 @@ fn changes(plan: &Plan, picked: &[&Planned], github: bool) -> (Vec<String>, serd
             } else {
                 format!(" with labels {}", i.labels.join(", "))
             };
-            let after = if i.depends_on.is_empty() {
-                String::new()
+            let body = body_with(i, name);
+            let body = if body.trim().is_empty() {
+                ", with no body".to_owned()
             } else {
-                format!(" after plan items {}", i.depends_on.join(", "))
-            };
-            let body = i.body.trim();
-            let body = if body.is_empty() {
-                "no body".to_owned()
-            } else {
-                format!("body: {body}")
+                format!(", with this body:\n\n{body}")
             };
             format!(
-                "create issue {} \"{}\"{labels}{after}, {body}",
-                i.key, i.title
+                "create issue {} \"{}\"{labels}{body}",
+                placeholder(&i.key),
+                i.title
             )
         })
         .collect();
+    let rows: Vec<(String, &str, Vec<String>)> = picked
+        .iter()
+        .map(|i| {
+            (
+                placeholder(&i.key),
+                i.title.as_str(),
+                i.depends_on.iter().map(|d| name(d)).collect(),
+            )
+        })
+        .collect();
+    let tracking = tracking_title(&goal);
+    let tracking_text = tracking_text(&goal, &rows);
     lines.push(format!(
-        "create the tracking issue \"{tracking}\": the goal and a checklist of these issues"
+        "create the tracking issue \"{tracking}\", with this body:\n\n{tracking_text}"
     ));
-    if github {
-        lines.push(
-            "make each one a sub-issue of the tracking issue and link it as blocked by the items it comes after"
-                .to_owned(),
-        );
-    }
+    let github_links: Vec<String> = if github {
+        picked
+            .iter()
+            .flat_map(|i| {
+                let child = placeholder(&i.key);
+                std::iter::once(format!("make {child} a sub-issue of the tracking issue")).chain(
+                    i.depends_on
+                        .iter()
+                        .filter(|d| keys.contains(d.as_str()))
+                        .map(move |d| format!("mark {child} as blocked by {}", placeholder(d))),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    lines.extend(github_links.iter().cloned());
     let payload = serde_json::json!({
         "repo": plan.meta.repo,
-        "issues": picked,
-        "tracking": {"title": tracking, "goal": goal},
-        "github_links": github,
+        "issues": issues,
+        "tracking": {"title": tracking, "body": tracking_text},
+        "links": github_links,
     });
     (lines, payload)
 }
 
-/// Who runs a plan's creation: the owner, or anyone else (the gardener, the
-/// sous-chef), who needs the owner's answer to the plan's approval request.
-fn owner_runs(home: &Home) -> Result<bool> {
+/// Whether the caller is `plan`'s own gardener: its tab names the plan's
+/// task (the run is checked against the request).
+fn is_gardener(home: &Home, plan: &Plan) -> Result<bool> {
     let caller = crate::memory::Caller::of(home, std::env::var("KR_TASK").ok().as_deref())?;
     Ok(match caller {
-        crate::memory::Caller::Owner => true,
-        crate::memory::Caller::SousChef { .. } | crate::memory::Caller::Worker(_) => false,
+        crate::memory::Caller::Worker(meta) => meta.id == plan.meta.id,
+        crate::memory::Caller::Owner | crate::memory::Caller::SousChef { .. } => false,
     })
 }
 
-/// `--ask`: the plan's gardener asks the owner, on the board, to approve
-/// creating the selected issues; it then stops for the answer.
+/// `--ask`: the plan's gardener, or the owner from the palette, asks for
+/// the owner's approval of the selected issues on the board. The answer is
+/// typed into the gardener's tab, which creates them on "do all of it".
 fn ask(home: &Home, mut plan: Plan, only: Option<&BTreeSet<String>>) -> Result<()> {
-    let caller = std::env::var("KR_TASK").ok();
-    if caller.as_deref() != Some(plan.meta.id.as_str()) {
+    let caller = crate::memory::Caller::of(home, std::env::var("KR_TASK").ok().as_deref())?;
+    let allowed = match &caller {
+        crate::memory::Caller::Owner => true,
+        crate::memory::Caller::Worker(meta) => meta.id == plan.meta.id,
+        crate::memory::Caller::SousChef { .. } => false,
+    };
+    if !allowed {
         bail!(
-            "only {}'s gardener asks for its approval, from its tab; the owner creates the issues from the palette",
+            "only {}'s gardener or the owner asks for approval of its issues",
             plan.meta.id
         );
     }
@@ -426,7 +503,7 @@ fn ask(home: &Home, mut plan: Plan, only: Option<&BTreeSet<String>>) -> Result<(
         plan.meta.id,
         plan.meta.repo
     );
-    let q = crate::approval::request(home, &mut plan.meta, &what, &lines, payload)?;
+    let q = crate::approval::request(home, &mut plan.meta, (&what, Some(LEGEND)), &lines, payload)?;
     print!(
         "{}",
         crate::ask::asked_line(&format!(
@@ -436,6 +513,26 @@ fn ask(home: &Home, mut plan: Plan, only: Option<&BTreeSet<String>>) -> Result<(
         ))
     );
     Ok(())
+}
+
+/// The plan keys the latest approval request names.
+fn requested_keys(home: &Home, plan: &Plan) -> Result<BTreeSet<String>> {
+    let asked = crate::approval::requested(home, &plan.meta.id)?;
+    let keys: BTreeSet<String> = asked["issues"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i["key"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if keys.is_empty() {
+        bail!(
+            "the approval request of {} names no issue: ask again",
+            plan.meta.id
+        );
+    }
+    Ok(keys)
 }
 
 /// Opens the extraction beside the plan, where the owner can watch it.
@@ -612,9 +709,17 @@ fn save_record(path: &Path, record: &Record) -> Result<()> {
     fs::write(path, format!("{json}\n")).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Creates the selected issues, then the tracking issue, then (on GitHub)
-/// the sub-issue and blocked-by links.
-fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<()> {
+/// Creates the issues the owner approved, then the tracking issue, then
+/// (on GitHub) the sub-issue and blocked-by links: only from the plan's own
+/// gardener, and only once the owner answered "do all of it" to them, in
+/// this run of the plan.
+fn create(home: &Home, plan: &Plan) -> Result<()> {
+    if !is_gardener(home, plan)? {
+        bail!(
+            "only {}'s gardener creates its issues, from its tab, once the owner answered \"do all of it\" on the board",
+            plan.meta.id
+        );
+    }
     if !plan.meta.is_open() {
         bail!(
             "{} is released: its plan can no longer create issues",
@@ -628,7 +733,8 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
         }
     }
     let items = plan.issues()?;
-    let picked = select(&items, only)?;
+    let only = requested_keys(home, plan)?;
+    let picked = select(&items, Some(&only))?;
     crate::account::use_root(home, &plan.meta.root)?;
     let host = CodeHost::from_repo(&plan.meta.repo, crate::account::gh_program());
     let github = match host {
@@ -639,11 +745,9 @@ fn create(home: &Home, plan: &Plan, only: Option<&BTreeSet<String>>) -> Result<(
             plan.meta.repo
         ),
     };
-    if !owner_runs(home)? {
-        // Read once, before anything outward: no write without it.
-        let (_, payload) = changes(plan, &picked, github);
-        crate::approval::consume(home, &plan.meta.id, &payload)?;
-    }
+    // Read once, before anything outward: no write without it.
+    let (_, payload) = changes(plan, &picked, github);
+    crate::approval::consume(home, &plan.meta, &payload)?;
 
     let record_path = plan.tdir.join("issues-created.json");
     reserve(&record_path, &plan.meta.id)?;
@@ -828,7 +932,7 @@ mod tests {
     fn a_plan_task() -> Plan {
         let meta: TaskMeta = serde_json::from_value(serde_json::json!({
             "id": "app-plan-export", "role": "gardener", "repo": "acme/app", "root": "/r/app",
-            "agent": "claude", "goal": "Export reports as CSV"
+            "agent": "claude", "goal": "Export reports as CSV\nfrom the admin page, see https://example.com/spec"
         }))
         .unwrap_or_else(|e| unreachable!("{e}"));
         Plan {
@@ -839,26 +943,53 @@ mod tests {
     }
 
     #[test]
-    fn the_approval_lists_every_issue_the_tracking_issue_and_the_links() {
+    fn the_approval_shows_every_text_the_creation_posts() {
         let items = plan();
         let picked: Vec<&Planned> = items.iter().collect();
         let (lines, payload) = changes(&a_plan_task(), &picked, true);
         assert_eq!(
             lines,
             [
-                "create issue 1 \"Add the export model\" with labels export, body: Scope: model.",
-                "create issue 2 \"Export page\" after plan items 1, body: Scope: page.",
-                "create issue 3 \"Docs\" after plan items 1, 2, no body",
-                "create the tracking issue \"Plan: Export reports as CSV\": the goal and a checklist of these issues",
-                "make each one a sub-issue of the tracking issue and link it as blocked by the items it comes after",
+                "create issue #<issue 1> \"Add the export model\" with labels export, with this body:\n\nScope: model.",
+                "create issue #<issue 2> \"Export page\", with this body:\n\nScope: page.\n\nDepends on: #<issue 1>\n",
+                "create issue #<issue 3> \"Docs\", with this body:\n\nDepends on: #<issue 1>, #<issue 2>\n",
+                "create the tracking issue \"Plan: Export reports as CSV\", with this body:\n\nExport reports as CSV\nfrom the admin page, see https://example.com/spec\n\n## Issues\n\n- [ ] #<issue 1> Add the export model\n- [ ] #<issue 2> Export page (after #<issue 1>)\n- [ ] #<issue 3> Docs (after #<issue 1>, #<issue 2>)\n",
+                "make #<issue 1> a sub-issue of the tracking issue",
+                "make #<issue 2> a sub-issue of the tracking issue",
+                "mark #<issue 2> as blocked by #<issue 1>",
+                "make #<issue 3> a sub-issue of the tracking issue",
+                "mark #<issue 3> as blocked by #<issue 1>",
+                "mark #<issue 3> as blocked by #<issue 2>",
             ]
         );
         assert_eq!(payload["repo"], "acme/app");
         assert_eq!(payload["issues"].as_array().map(Vec::len), Some(3));
+        // The posted bodies are the shown ones, numbers aside.
+        let created = [made("1", 11, &[]), made("2", 12, &["1"])];
+        assert_eq!(
+            issue_body(&items[1], &created),
+            "Scope: page.\n\nDepends on: #11\n"
+        );
         // Off GitHub there are no links to make.
         let (off, other) = changes(&a_plan_task(), &picked, false);
         assert_eq!(off.len(), 4);
         assert_ne!(payload, other);
+    }
+
+    #[test]
+    fn an_unselected_dependency_is_shown_as_not_created() {
+        let items = plan();
+        let only: BTreeSet<String> = ["2".to_owned()].into();
+        let picked = select(&items, Some(&only)).unwrap_or_else(|e| unreachable!("{e}"));
+        let (lines, payload) = changes(&a_plan_task(), &picked, true);
+        assert!(
+            lines[0].ends_with("Depends on: plan item 1 (not created)\n"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            payload["links"],
+            serde_json::json!(["make #<issue 2> a sub-issue of the tracking issue"])
+        );
     }
 
     #[test]

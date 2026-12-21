@@ -66,14 +66,15 @@
    labels, bodies, dependencies, the tracking issue and its links) on the
    board's Questions tab, offering "do all of it" and "none of it". Then
    stop: the answer arrives in this terminal.
-5. The owner may create the issues from the Rex palette instead
-   (kitchn: Plan → issues). If {{ plan_dir }}/outcome.md exists, they did: create
-   nothing, read it and report. Otherwise:
-   - "do all of it": run `{{ kitchn }} plan issues {{ task_id }} --create`, with
-     the same `--only` as the `--ask`. It creates the issues in dependency
-     order with "Depends on" lines, then a tracking issue that lists them,
-     and writes {{ plan_dir }}/outcome.md. It reads the answer once: do not
-     run it again.
+5. If {{ plan_dir }}/outcome.md exists, the issues were created already:
+   create nothing, read it and report. Otherwise, when the answer arrives
+   (to your `--ask`, or to one the owner made by picking issues in the Rex
+   palette, kitchn: Plan → issues; it reaches you the same way):
+   - "do all of it": run `{{ kitchn }} plan issues {{ task_id }} --create`. It
+     creates exactly the issues that question listed, in dependency order
+     with "Depends on" lines, then a tracking issue that lists them, and
+     writes {{ plan_dir }}/outcome.md. It reads the answer once: do not run
+     it again.
    - "none of it": create nothing and write {{ plan_dir }}/outcome.md
      yourself: declined, and the owner's words.
    - anything else asks for changes: revise through step 2 (and step 3 if

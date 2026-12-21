@@ -195,14 +195,13 @@ fn changes(
     } else {
         format!(" with labels {}", labels.join(", "))
     };
-    let text = body.trim();
-    let text = if text.is_empty() {
-        "no body".to_owned()
+    let text = if body.trim().is_empty() {
+        ", with no body".to_owned()
     } else {
-        format!("body: {text}")
+        format!(", with this body:\n\n{}", body.trim_end())
     };
     let mut lines = vec![format!(
-        "create issue \"{title}\" in {}{with}, {text}",
+        "create issue \"{title}\" in {}{with}{text}",
         repo.slug
     )];
     if cook {
@@ -249,7 +248,7 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
         (Gate::Drafter(mut meta), true) => {
             let (lines, payload) = changes(&repo, title, &body, args.labels, args.cook);
             let what = format!("issue \"{title}\" for {}", repo.slug);
-            let q = crate::approval::request(&home, &mut meta, &what, &lines, payload)?;
+            let q = crate::approval::request(&home, &mut meta, (&what, None), &lines, payload)?;
             print!(
                 "{}",
                 crate::ask::asked_line(&format!(
@@ -263,7 +262,7 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
         (Gate::Drafter(meta), false) => {
             let (_, payload) = changes(&repo, title, &body, args.labels, args.cook);
             // Read once, before anything outward: no write without it.
-            crate::approval::consume(&home, &meta.id, &payload)?;
+            crate::approval::consume(&home, &meta, &payload)?;
             Some(meta)
         }
     };
@@ -348,11 +347,24 @@ fn render_draft(home: &Home, repo: &Repo, id: &TaskId, title: &str) -> Result<St
     )?)
 }
 
+/// The drafter's task id: `<checkout>-issue-<title words>`, the checkout's
+/// name made a slug (`My App` → `my-app`).
+fn draft_task_id(checkout: &str, title: &str, now: &str) -> Result<TaskId> {
+    let name = slugify(checkout, 40);
+    let name = if name.is_empty() { "repo" } else { &name };
+    let slug = crate::plan::plan_slug(title, now);
+    Ok(TaskId::fresh(&format!("{name}-issue-{slug}"))?)
+}
+
 /// The drafter's task record, before its pane opens: no worktree of its
 /// own, it reads the main checkout.
 fn drafter_meta(repo: &Repo, id: &TaskId, title: &str) -> TaskMeta {
     let mut extra = BTreeMap::new();
     extra.insert("title".into(), title.into());
+    extra.insert(
+        crate::approval::RUN.into(),
+        crate::approval::new_run().into(),
+    );
     TaskMeta {
         id: id.clone(),
         role: Role::Drafter,
@@ -381,8 +393,7 @@ pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(dir)?;
-    let slug = crate::plan::plan_slug(&title, &now_utc());
-    let id = TaskId::fresh(&format!("{}-issue-{slug}", repo.name))?;
+    let id = draft_task_id(&repo.name, &title, &now_utc())?;
     crate::cook::refuse_open(&home, &rex, &id)?;
     let brief = render_draft(&home, &repo, &id, &title)?;
     let tab = tab_title(&title);
@@ -627,15 +638,35 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "create issue \"Export\" in acme/shop with labels export, ui, body: ## Goal\nCSV",
+                "create issue \"Export\" in acme/shop with labels export, ui, with this body:\n\n## Goal\nCSV",
                 "then start a cook on it (kitchn cook)"
             ]
         );
         assert_eq!(payload["body"], "## Goal\nCSV\n");
         assert_eq!(payload["cook"], true);
         let (bare, other) = changes(&repo, "Export", " ", &[], false);
-        assert_eq!(bare, ["create issue \"Export\" in acme/shop, no body"]);
+        assert_eq!(bare, ["create issue \"Export\" in acme/shop, with no body"]);
         assert_ne!(payload, other, "another issue is another approval");
+    }
+
+    #[test]
+    fn a_drafters_task_id_is_a_slug_of_its_checkout_and_title() {
+        let now = "2026-12-21T10:00:00Z";
+        let id = |checkout: &str, title: &str| {
+            draft_task_id(checkout, title, now).map(|t| t.to_string())
+        };
+        assert_eq!(
+            id("My App", "Export as CSV").ok().as_deref(),
+            Some("my-app-issue-export-as-csv")
+        );
+        assert_eq!(
+            id("shop", "Export").ok().as_deref(),
+            Some("shop-issue-export")
+        );
+        // Nothing usable in the name: still a valid id.
+        let odd = id("???", "???").unwrap_or_default();
+        assert!(odd.starts_with("repo-issue-"), "{odd}");
+        assert!(TaskId::new(&odd).is_ok());
     }
 
     #[test]

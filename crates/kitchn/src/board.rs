@@ -333,6 +333,15 @@ fn answered_questions(home: &Home, open: &[TaskMeta], sous: &[SousRow]) -> Vec<Q
     answered
 }
 
+/// A worker's open question as the board shows it: an approval request
+/// (see [`crate::approval`]) waits on the owner, any other on the
+/// sous-chef.
+fn worker_row(home: &Home, q: &kitchn_core::Question, who: String) -> QuestionRow {
+    let mut row = QuestionRow::new(q, who);
+    row.to_owner = crate::approval::open_question(home, &q.task) == Some(q.n);
+    row
+}
+
 fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
     let mut snap = Snapshot {
         free: free_disk(home),
@@ -351,7 +360,7 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                         .iter()
                         .find(|m| m.id == q.task)
                         .map_or_else(|| q.task.to_string(), what);
-                    QuestionRow::new(&q, who)
+                    worker_row(home, &q, who)
                 })
                 .collect();
             snap.questions.extend(sous_questions(home, &snap.sous));
@@ -2070,6 +2079,39 @@ mod tests {
     use kitchn_core::{Agent, TaskId};
 
     use super::snapshots;
+
+    #[test]
+    fn a_gardeners_or_drafters_approval_request_waits_on_the_owner() {
+        for role in ["gardener", "drafter"] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let home = Home::new(tmp.path());
+            let mut meta: TaskMeta = serde_json::from_value(serde_json::json!({
+                "id": "shop-w", "role": role, "repo": "acme/shop", "root": "/r/shop",
+                "agent": "claude", "block": "block:1"
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+            kitchn_core::ask(
+                &home,
+                &mut meta,
+                kitchn_core::Asking::text("Which base?"),
+                "t1",
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            crate::approval::testing::asked(
+                &home,
+                &mut meta,
+                &["create issue \"Export\"".into()],
+                serde_json::json!({"issues": ["Export"]}),
+            );
+            let rows: Vec<QuestionRow> = kitchn_core::questions(&home, &meta.id)
+                .iter()
+                .map(|q| worker_row(&home, q, role.to_owned()))
+                .collect();
+            let to_owner: Vec<(u32, bool)> = rows.iter().map(|r| (r.n, r.to_owner)).collect();
+            assert_eq!(to_owner, [(1, false), (2, true)], "{role}");
+        }
+    }
 
     fn task(root: &str) -> TaskMeta {
         TaskMeta {

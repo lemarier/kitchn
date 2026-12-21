@@ -1,14 +1,17 @@
 //! The owner's approval of a gardener's or an issue drafter's outward
-//! steps, through the board's questions.
+//! steps, through the board's questions: the one gate every creation goes
+//! through.
 //!
-//! kitchn composes the question itself from the exact list of changes and
-//! asks it as `kitchn ask` would (`--action decision`, about the asking
-//! task, the options [`DO_ALL`] and [`NONE`], or free text). The changes
-//! are kept beside the question number in the task's folder. The outward
-//! command then reads the owner's answer once: it goes ahead only on
-//! [`DO_ALL`] for that very list, given by the owner, and never twice. A
-//! free-text answer is never an approval: the worker revises and asks again,
-//! which makes a new question for a new list.
+//! kitchn composes the question itself from the exact changes, with the
+//! full text each would post, and asks it as `kitchn ask` would
+//! (`--action decision`, about the task, the options [`DO_ALL`] and
+//! [`NONE`], or free text). The request (question number, text, the task's
+//! run and the changes) is kept in the task's folder before the question is
+//! recorded or announced, so only the owner can ever answer it. The
+//! outward command then reads the owner's answer once: it goes ahead only
+//! on [`DO_ALL`] for that very list in that very run of the task, and never
+//! twice. A free-text answer is never an approval: the worker revises and
+//! asks again, which makes a new question for a new list.
 
 use std::fs;
 use std::path::PathBuf;
@@ -24,8 +27,27 @@ pub const DO_ALL: &str = "do all of it";
 /// The answer that declines every listed change.
 pub const NONE: &str = "none of it";
 
-/// The request's file in the task's folder.
-const REQUEST: &str = "approval.json";
+/// The request's file in the task's folder. A relaunch under the same task
+/// id moves it away with the previous run's files.
+pub const REQUEST: &str = "approval.json";
+
+/// The task record's field naming its run: set at each launch, so an
+/// approval from an earlier run of the same task id never counts.
+pub const RUN: &str = "run";
+
+/// A new run's name: the time to the nanosecond and the launching process.
+#[must_use]
+pub fn new_run() -> String {
+    format!("{}-{}", kitchn_core::now_utc_precise(), std::process::id())
+}
+
+/// The run `meta` is in: its [`RUN`] field, else (records from before it)
+/// its creation time.
+fn run_of(meta: &TaskMeta) -> String {
+    meta.extra_str(RUN)
+        .or_else(|| meta.created_at.clone())
+        .unwrap_or_default()
+}
 
 /// What was asked: the question and the changes it lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +56,8 @@ struct Request {
     question: u32,
     /// Its text, as asked.
     text: String,
+    /// The run of the task it was asked in.
+    run: String,
     /// The changes, as the outward command will make them.
     changes: Value,
 }
@@ -69,21 +93,23 @@ impl Verdict {
     }
 }
 
-/// The question for `changes`, on one line: what they are for, then each
-/// change numbered.
+/// The question for `changes`: what they are for, the `legend` if any,
+/// then each change numbered with the full text it posts, as it will be
+/// posted (the board wraps and scrolls a long one).
 #[must_use]
-pub fn question_text(what: &str, changes: &[String]) -> String {
+pub fn question_text(what: &str, legend: Option<&str>, changes: &[String]) -> String {
     let list = changes
         .iter()
         .zip(1..)
-        .map(|(c, n)| format!("({n}) {c}"))
+        .map(|(c, n)| format!("({n}) {}", c.trim_end()))
         .collect::<Vec<_>>()
-        .join(" ");
-    let text = format!(
-        "Approve {what}? Exactly these changes: {list} Answer \"{DO_ALL}\" or \"{NONE}\", \
-         or say what to change: the list is then revised and asked again."
-    );
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .join("\n\n");
+    let legend = legend.map_or_else(String::new, |l| format!(" {}", l.trim()));
+    format!(
+        "Approve {what}?\n\nExactly these changes, as they will be posted.{legend}\n\n{list}\n\n\
+         Answer \"{DO_ALL}\" or \"{NONE}\", or say what to change: the list is then revised \
+         and asked again."
+    )
 }
 
 fn request_path(home: &Home, task: &TaskId) -> PathBuf {
@@ -133,9 +159,22 @@ pub fn open_question(home: &Home, task: &TaskId) -> Option<u32> {
         .map(|q| q.n)
 }
 
+/// The changes `task`'s latest request asked about.
+///
+/// # Errors
+/// When it made none, or its request cannot be read.
+pub fn requested(home: &Home, task: &TaskId) -> Result<Value> {
+    load(home, task)?.map(|r| r.changes).with_context(|| {
+        format!(
+            "nothing was asked for {task}: ask for the owner's approval first; nothing was done"
+        )
+    })
+}
+
 /// Asks the owner, through the board's questions, to approve `changes`
-/// (one line each) for `meta`'s task; `payload` is the same changes as the
-/// outward command will make them, which [`consume`] compares. Refused
+/// (one each, with the text it posts) for `meta`'s task, in its current
+/// run; `legend` explains placeholders; `payload` is the same changes as
+/// the outward command will make them, which [`consume`] compares. Refused
 /// while an earlier request still waits for its answer.
 ///
 /// # Errors
@@ -144,7 +183,7 @@ pub fn open_question(home: &Home, task: &TaskId) -> Option<u32> {
 pub fn request(
     home: &Home,
     meta: &mut TaskMeta,
-    what: &str,
+    (what, legend): (&str, Option<&str>),
     changes: &[String],
     payload: Value,
 ) -> Result<Question> {
@@ -155,10 +194,11 @@ pub fn request(
     if let Some(n) = open_question(home, &meta.id) {
         bail!("Q{n} still waits for {owner}'s answer: wait for it before asking again");
     }
-    let text = question_text(what, changes);
+    let text = question_text(what, legend, changes);
     let options = [DO_ALL.to_owned(), NONE.to_owned()];
     let id = meta.id.clone();
     let who = crate::ask::label(meta);
+    let run = run_of(meta);
     let asking = Asking {
         text: &text,
         options: &options,
@@ -180,6 +220,7 @@ pub fn request(
     let mut request = Request {
         question: next,
         text: text.clone(),
+        run,
         changes: payload,
     };
     save(home, &id, &request)?;
@@ -197,22 +238,31 @@ pub fn request(
     Ok(q)
 }
 
-/// Reads the owner's answer to `task`'s request for `payload`, once: `Ok`
-/// with the question's number only when the owner answered [`DO_ALL`] to a
-/// question that listed exactly `payload`, and only the first time. Every
-/// other case is an error, and the caller makes no change.
+/// Reads the owner's answer to the request of `meta`'s task for
+/// `payload`, once: `Ok` with the question's number only when the owner
+/// answered [`DO_ALL`] to a question that listed exactly `payload`, asked
+/// in the task's current run, and only the first time. Every other case is
+/// an error, and the caller makes no change. The caller checks that it is
+/// that task.
 ///
 /// # Errors
-/// When nothing was asked, the changes differ from those asked about, the
-/// question is unanswered or was answered by someone else than the owner,
-/// the answer is not [`DO_ALL`], or the approval was used already.
-pub fn consume(home: &Home, task: &TaskId, payload: &Value) -> Result<u32> {
+/// When nothing was asked, it was asked in an earlier run, the changes
+/// differ from those asked about, the question is unanswered or was
+/// answered by someone else than the owner, the answer is not [`DO_ALL`],
+/// or the approval was used already.
+pub fn consume(home: &Home, meta: &TaskMeta, payload: &Value) -> Result<u32> {
+    let task = &meta.id;
     let request = load(home, task)?.with_context(|| {
         format!(
             "nothing was asked for {task}: ask for the owner's approval first; nothing was done"
         )
     })?;
     let n = request.question;
+    if request.run != run_of(meta) {
+        bail!(
+            "Q{n} was asked in an earlier run of {task}: ask again in this one; nothing was done"
+        );
+    }
     if &request.changes != payload {
         bail!(
             "these changes differ from those Q{n} asked about: ask again with the list as it is now; nothing was done"
@@ -265,7 +315,7 @@ pub(crate) mod testing {
         changes: &[String],
         payload: Value,
     ) -> u32 {
-        let text = question_text("the plan's issues", changes);
+        let text = question_text("the plan's issues", None, changes);
         let options = [DO_ALL.to_owned(), NONE.to_owned()];
         let id = meta.id.clone();
         let asking = Asking {
@@ -283,6 +333,7 @@ pub(crate) mod testing {
             &Request {
                 question: q.n,
                 text: q.text.clone(),
+                run: run_of(meta),
                 changes: payload,
             },
         )
@@ -338,15 +389,35 @@ mod tests {
     }
 
     #[test]
-    fn the_question_lists_each_change_on_one_line() {
+    fn the_question_shows_each_change_with_its_whole_text() {
         let text = question_text(
             "the plan's issues for acme/shop",
-            &["create \"A\"\nwith a body".into(), "create \"B\"".into()],
+            Some("#<issue K> stands for the number issue K gets."),
+            &[
+                "create \"A\", with this body:\n\n## Goal\n\n- one\n".into(),
+                "create \"B\"".into(),
+            ],
         );
         assert_eq!(
             text,
-            "Approve the plan's issues for acme/shop? Exactly these changes: (1) create \"A\" with a body (2) create \"B\" Answer \"do all of it\" or \"none of it\", or say what to change: the list is then revised and asked again."
+            "Approve the plan's issues for acme/shop?\n\nExactly these changes, as they will be posted. #<issue K> stands for the number issue K gets.\n\n(1) create \"A\", with this body:\n\n## Goal\n\n- one\n\n(2) create \"B\"\n\nAnswer \"do all of it\" or \"none of it\", or say what to change: the list is then revised and asked again."
         );
+    }
+
+    #[test]
+    fn an_approval_from_an_earlier_run_of_the_task_is_refused() {
+        let (_tmp, home, mut meta) = house();
+        let (changes, payload) = list();
+        let n = asked(&home, &mut meta, &changes, payload.clone());
+        answer(&home, &mut meta, n, "do all of it", "owner");
+        // Launched again under the same id: a new run.
+        let (relaunched, ()) = home
+            .update(&meta.id, |m| {
+                m.extra.insert(RUN.into(), "run-2".into());
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(err(consume(&home, &relaunched, &payload)).contains("earlier run"));
+        assert!(!used_path(&home, &meta.id, n).exists(), "not used up");
     }
 
     #[test]
@@ -367,9 +438,9 @@ mod tests {
         assert_eq!(open_question(&home, &meta.id), Some(n));
         answer(&home, &mut meta, n, "do all of it", "owner");
         assert_eq!(open_question(&home, &meta.id), None);
-        assert_eq!(consume(&home, &meta.id, &payload).ok(), Some(n));
+        assert_eq!(consume(&home, &meta, &payload).ok(), Some(n));
         assert!(
-            err(consume(&home, &meta.id, &payload)).contains("was used already"),
+            err(consume(&home, &meta, &payload)).contains("was used already"),
             "read once"
         );
     }
@@ -378,10 +449,10 @@ mod tests {
     fn nothing_is_approved_before_the_answer_or_without_a_request() {
         let (_tmp, home, mut meta) = house();
         let (changes, payload) = list();
-        assert!(err(consume(&home, &meta.id, &payload)).contains("nothing was asked"));
+        assert!(err(consume(&home, &meta, &payload)).contains("nothing was asked"));
         let n = asked(&home, &mut meta, &changes, payload.clone());
         assert!(
-            err(consume(&home, &meta.id, &payload)).contains(&format!("Q{n} is not answered yet"))
+            err(consume(&home, &meta, &payload)).contains(&format!("Q{n} is not answered yet"))
         );
     }
 
@@ -395,7 +466,7 @@ mod tests {
             let (changes, payload) = list();
             let n = asked(&home, &mut meta, &changes, payload.clone());
             answer(&home, &mut meta, n, said, "owner");
-            let e = err(consume(&home, &meta.id, &payload));
+            let e = err(consume(&home, &meta, &payload));
             assert!(e.contains(why) && e.contains("nothing was done"), "{e}");
             assert!(!used_path(&home, &meta.id, n).exists());
         }
@@ -407,7 +478,7 @@ mod tests {
         let (changes, payload) = list();
         let n = asked(&home, &mut meta, &changes, payload.clone());
         answer(&home, &mut meta, n, "do all of it", "sous-chef");
-        assert!(err(consume(&home, &meta.id, &payload)).contains("only the owner approves it"));
+        assert!(err(consume(&home, &meta, &payload)).contains("only the owner approves it"));
     }
 
     #[test]
@@ -417,7 +488,7 @@ mod tests {
         let n = asked(&home, &mut meta, &changes, payload);
         answer(&home, &mut meta, n, "do all of it", "owner");
         let other = json!({"issues": ["Export", "Import"]});
-        assert!(err(consume(&home, &meta.id, &other)).contains("differ from those Q1 asked about"));
+        assert!(err(consume(&home, &meta, &other)).contains("differ from those Q1 asked about"));
     }
 
     #[test]
@@ -432,6 +503,6 @@ mod tests {
             .unwrap_or_else(|| unreachable!("saved"));
         request.text = "Approve something else?".into();
         save(&home, &meta.id, &request).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(err(consume(&home, &meta.id, &payload)).contains("not the question asked"));
+        assert!(err(consume(&home, &meta, &payload)).contains("not the question asked"));
     }
 }

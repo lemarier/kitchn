@@ -167,21 +167,33 @@ pub fn request(
         about: Some(id.as_str()),
     };
     let count = changes.len();
+    // Kept before the question is recorded, under the number it will get
+    // (only this task asks its own questions), so the question is never
+    // open without its request: only the owner may answer it from the
+    // start, and a retry after a failed notice is refused as still open.
+    let next = kitchn_core::questions(home, &id)
+        .iter()
+        .map(|q| q.n)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut request = Request {
+        question: next,
+        text: text.clone(),
+        changes: payload,
+    };
+    save(home, &id, &request)?;
     let q = crate::ask::ask_worker(home, meta, asking, |q| {
         format!(
             "kitchn approval request from {who} ({id}), Q{n}: {what}, {count} change(s), listed on the board's Questions tab. Only {owner} answers it there; if they answer you in your tab, relay their words with: kitchn answer {id} --q {n} --by owner --relayed \"<their words>\"",
             n = q.n
         )
     })?;
-    save(
-        home,
-        &id,
-        &Request {
-            question: q.n,
-            text: q.text.clone(),
-            changes: payload,
-        },
-    )?;
+    if q.n != request.question || q.text != request.text {
+        request.question = q.n;
+        request.text.clone_from(&q.text);
+        save(home, &id, &request)?;
+    }
     Ok(q)
 }
 

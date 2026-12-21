@@ -28,11 +28,11 @@ fn asking_gardener(k: &Kitchen) -> String {
         .ok("kitchn plan");
     let id = run.stdout.split('\t').next().unwrap_or_default().to_owned();
     assert!(id.starts_with("shop-plan-"), "{}", run.stdout);
-    // The question first, then the list kept beside it.
     let request = k.kr_home().join("tasks").join(&id).join("approval.json");
     wait_for("the gardener's approval request", || {
-        (k.questions(&id).len() == 1 && request.is_file()).then_some(())
+        (k.questions(&id).len() == 1).then_some(())
     });
+    assert!(request.is_file(), "kept before the question went up");
     id
 }
 

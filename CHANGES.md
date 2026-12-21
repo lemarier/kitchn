@@ -22,6 +22,8 @@ them.
   test, think, wait, idle.
 - `kitchn wait-proc <pid>` wakes a cook when its own process exits, instead
   of a sleep loop.
+- A research, review or inspection run that ends tells its sous-chef in one
+  line.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

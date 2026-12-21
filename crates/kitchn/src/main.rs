@@ -63,6 +63,7 @@ mod refresh;
 mod remote_host;
 mod repo;
 mod research;
+mod run_notice;
 mod setup;
 mod setup_tui;
 mod skill;

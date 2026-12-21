@@ -1350,19 +1350,24 @@ pub enum Delivery {
 /// # Errors
 /// As [`tell`].
 pub fn tell_how(dir: &Path, from: &crate::outbox::Sender, text: &str) -> Result<Delivery> {
+    tell_once(dir, &crate::outbox::Key::line(), from, text)
+}
+
+/// [`tell_how`] under `key`: a key already delivered is not typed again.
+///
+/// # Errors
+/// As [`tell`].
+pub fn tell_once(
+    dir: &Path,
+    key: &crate::outbox::Key,
+    from: &crate::outbox::Sender,
+    text: &str,
+) -> Result<Delivery> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let (_, name, _) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
-    let delivery = tell_keyed(
-        &home,
-        &rex,
-        &sous,
-        dir,
-        &crate::outbox::Key::line(),
-        from,
-        text,
-    )?;
+    let delivery = tell_keyed(&home, &rex, &sous, dir, key, from, text)?;
     if delivery == Delivery::Queued {
         told(&name, crate::outbox::Told::Queued);
     }

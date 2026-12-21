@@ -22,6 +22,7 @@ mod new_project;
 mod questions;
 mod refresh;
 mod restart;
+mod run_ends;
 mod safety;
 mod secrets;
 mod ssh_alias;

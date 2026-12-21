@@ -621,6 +621,10 @@ pub fn main(run: &Run) -> Result<()> {
             note_ended(run, 1, (run.agent, model_in(&run.extra)));
             let _ = kitchn_core::private::write(&run.exit_file, "1\n");
             status("error", &format!("{}: failed to start", run.label));
+            if let Some(meta) = task_of(run) {
+                let why = format!("it could not start: {e:#}");
+                crate::run_notice::tell(run, &meta, &crate::run_notice::Outcome::Failed(why));
+            }
             return Err(e);
         }
     };
@@ -632,6 +636,13 @@ pub fn main(run: &Run) -> Result<()> {
     print!("\r\x1b[K");
     let result = fs::read_to_string(&run.out).unwrap_or_default();
     let t = began.elapsed().as_secs();
+    // The sous-chef is told last: what the pane shows is read for the
+    // cause of a failure once the exit code is written.
+    let tell = |outcome: &crate::run_notice::Outcome<'_>| {
+        if let Some(meta) = task_of(run) {
+            crate::run_notice::tell(run, &meta, outcome);
+        }
+    };
     if code == 0 && !result.trim().is_empty() {
         let word = verdict_word(&result).unwrap_or("finished");
         status("done", &format!("{}: {word}", run.label));
@@ -641,6 +652,10 @@ pub fn main(run: &Run) -> Result<()> {
             t % 60,
             run.out.display()
         );
+        tell(&crate::run_notice::Outcome::Done {
+            out: &run.out,
+            verdict: verdict_word(&result),
+        });
         Ok(())
     } else {
         status("error", &format!("{}: failed (exit {code})", run.label));
@@ -657,6 +672,9 @@ pub fn main(run: &Run) -> Result<()> {
         for l in lines.iter().skip(lines.len().saturating_sub(30)) {
             println!("{l}");
         }
+        tell(&crate::run_notice::Outcome::Failed(
+            crate::run_notice::reason(code, &log),
+        ));
         Err(crate::util::Exit(u8::try_from(code.clamp(1, 255)).unwrap_or(1)).into())
     }
 }

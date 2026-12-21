@@ -237,6 +237,9 @@ kitchn context show      # the accepted one and the draft, as a diff
 kitchn context accept <task>@<hash>   # or: kitchn context reject <task>@<hash> --why '...'
 ```
 
+A research, review or inspection run that ends tells its sous-chef in one
+line.
+
 `kitchn --help` lists every command.
 
 ## Repository layout

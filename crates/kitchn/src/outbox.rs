@@ -127,6 +127,17 @@ impl Key {
         Ok(Self::Line(checked(&format!("answer-{digest:016x}"))?))
     }
 
+    /// The key of a line said once about `what` (a run's end, a head ready
+    /// to land): a fixed-length hash of it, so it is told once however
+    /// often it is retried.
+    ///
+    /// # Errors
+    /// Never in practice: the key is hex digits.
+    pub fn once(what: &str) -> Result<Self> {
+        let digest = fnv1a(what.as_bytes());
+        Ok(Self::Line(checked(&format!("once-{digest:016x}"))?))
+    }
+
     /// A CI-failure key for `task`'s pull request `pr` at `head`.
     ///
     /// # Errors
@@ -242,6 +253,8 @@ pub enum Source {
     Pass,
     /// A fresh conversation's handoff (`kitchn souschef refresh`).
     Refresh,
+    /// A headless run (research, review, inspection) that ended.
+    Run,
 }
 
 impl fmt::Display for Source {
@@ -258,6 +271,7 @@ impl fmt::Display for Source {
             Self::Job => "job",
             Self::Pass => "pass",
             Self::Refresh => "refresh",
+            Self::Run => "run",
         })
     }
 }
@@ -277,6 +291,7 @@ impl FromStr for Source {
             "job" => Ok(Self::Job),
             "pass" => Ok(Self::Pass),
             "refresh" => Ok(Self::Refresh),
+            "run" => Ok(Self::Run),
             _ => bail!("{s:?} is not a kitchn source"),
         }
     }
@@ -1249,6 +1264,7 @@ mod tests {
             Source::Job,
             Source::Pass,
             Source::Refresh,
+            Source::Run,
         ] {
             let kitchn = Sender::Kitchn(source);
             ok(kitchn.check(&Key::line()));

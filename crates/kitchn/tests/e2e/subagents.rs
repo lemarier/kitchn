@@ -85,8 +85,15 @@ fn a_cooks_subagent_is_logged_under_its_id_and_its_question_not_sent_back() {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     assert_eq!(turn["message"], "Prices shown.");
-    // kitchn's default cap reached the agent.
-    assert_eq!(cook_run(&k, &id)["subagent_cap"], "3");
+    // kitchn's default cap reached the agent, and the brief says when to fan out.
+    let run = cook_run(&k, &id);
+    assert_eq!(run["subagent_cap"], "3");
+    assert!(
+        run["brief"]
+            .as_str()
+            .is_some_and(|b| b.contains("At most 3 subagents at once")),
+        "{run}"
+    );
 }
 
 #[test]

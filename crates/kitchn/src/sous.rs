@@ -488,6 +488,7 @@ fn brief(home: &Home, sous: &Sous<'_>, root: &Path, slug: &str) -> Result<String
     Ok(Briefs::new()?.render(
         "sous.md",
         &SousBrief {
+            subagent_cap: crate::launch::subagent_cap(home, root, kitchn_core::RunRole::SousChef),
             owner: kitchn_core::Config::load(home)?.owner,
             slug: slug.to_owned(),
             name: sous.name.clone(),

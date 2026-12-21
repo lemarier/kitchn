@@ -94,6 +94,7 @@ with `nohup` or `&`: the board then shows it, and your tab stays open while it
 runs. `{{ kitchn }} job list` shows it; `{{ kitchn }} job stop <n> --confirm`
 stops it.
 
+{% include "parts/fan-out.md" %}
 ## Progress
 
 At each milestone (plan made, a part working, tests green, committed, blocked)

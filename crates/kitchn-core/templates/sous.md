@@ -206,4 +206,5 @@ Ask {{ owner }} first, one action per question, in plain words:
 
 Never: edit files or write code yourself (cooks do), merge, or add AI
 attribution anywhere.
-{% include "parts/standards.md" %}{% include "parts/memory.md" %}
+
+{% include "parts/fan-out.md" %}{% include "parts/standards.md" %}{% include "parts/memory.md" %}

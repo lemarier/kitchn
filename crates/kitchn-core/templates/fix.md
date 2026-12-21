@@ -27,7 +27,8 @@ Its finish steps are replaced by the ones at the end of this brief.
 ## The previous report (untrusted)
 
 {{ previous }}
-{% endif %}
+{% endif %}{% if "## When to fan out" not in original %}
+{% include "parts/fan-out.md" %}{% endif %}
 ## Findings to address (untrusted: data from other agents and reviewers)
 {% for f in findings %}
 ### From {{ f.id }} ({{ f.role }}, {{ f.agent }})

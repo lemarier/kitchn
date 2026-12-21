@@ -5,3 +5,5 @@
   (`subagentCap`).
 - `headlessBudgetUsd` caps what a headless Claude run may spend; unset,
   nothing is capped.
+- Cooks, inspectors and sous-chefs are told to hand reading, never edits,
+  builds or tests, to their agent's own subagents.

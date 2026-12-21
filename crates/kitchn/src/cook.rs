@@ -358,6 +358,7 @@ pub(crate) fn render_brief(
     Ok(Briefs::new()?.render(
         "cook.md",
         &CookBrief {
+            subagent_cap: crate::launch::subagent_cap(home, wt, kitchn_core::RunRole::Cook),
             owner: Config::load(home).map(|c| c.owner).unwrap_or_default(),
             process_alert_minutes: Config::load(home).map_or(30, |c| c.process_alert_minutes),
             local_check_minutes: Config::load(home)

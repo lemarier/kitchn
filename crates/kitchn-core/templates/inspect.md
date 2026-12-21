@@ -16,6 +16,7 @@
 {% else %}- Check its claims against the code in this checkout.
 {% endif %}- Report only problems you can show. Agreeing is fine; list what you confirmed.
 
+{% include "parts/fan-out.md" %}
 ## Output
 
 Your final message is the inspection. Use this shape:

@@ -594,6 +594,7 @@ fn prepare(
     let brief = Briefs::new()?.render(
         "fix.md",
         &FixBrief {
+            subagent_cap: crate::launch::subagent_cap(home, wt, kitchn_core::RunRole::Cook),
             round,
             slug: meta.repo.clone(),
             issue: meta.issue,

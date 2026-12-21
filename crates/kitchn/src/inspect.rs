@@ -299,6 +299,7 @@ fn render_brief(
     let brief = Briefs::new()?.render(
         "inspect.md",
         &InspectBrief {
+            subagent_cap: crate::launch::subagent_cap(home, wt, kitchn_core::RunRole::Inspector),
             subject: subject.id.to_string(),
             subject_role: subject.role.to_string(),
             subject_agent: subject.agent.to_string(),

@@ -44,6 +44,10 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/parts/memory.md"),
     ),
     ("parts/host.md", include_str!("../templates/parts/host.md")),
+    (
+        "parts/fan-out.md",
+        include_str!("../templates/parts/fan-out.md"),
+    ),
     ("cook.md", include_str!("../templates/cook.md")),
     ("inspect.md", include_str!("../templates/inspect.md")),
     ("sous.md", include_str!("../templates/sous.md")),
@@ -127,6 +131,8 @@ pub struct StackInfo {
 /// What a cook's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct CookBrief {
+    /// How many subagents the agent may run at once (its station's cap).
+    pub subagent_cap: u8,
     /// The owner's name.
     pub owner: String,
     /// The watchdog's limit for one test run, in minutes.
@@ -195,6 +201,8 @@ pub struct AdoptedBrief {
 /// What an inspector's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct InspectBrief {
+    /// How many subagents the agent may run at once (its station's cap).
+    pub subagent_cap: u8,
     /// The inspected task's id.
     pub subject: String,
     /// Its role, which picks the focus (`cook`, `gardener`, …).
@@ -343,6 +351,8 @@ pub fn quoted(text: &str) -> String {
 /// What a sous-chef's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct SousBrief {
+    /// How many subagents the agent may run at once (its station's cap).
+    pub subagent_cap: u8,
     /// The owner's name.
     pub owner: String,
     /// `owner/name`.
@@ -386,6 +396,8 @@ pub struct Finding {
 /// What a fix round's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct FixBrief {
+    /// How many subagents the agent may run at once (its station's cap).
+    pub subagent_cap: u8,
     /// The round, from 1.
     pub round: u32,
     /// `owner/name`.
@@ -564,6 +576,7 @@ mod tests {
 
     fn cook(stack: Option<StackInfo>) -> CookBrief {
         CookBrief {
+            subagent_cap: 3,
             owner: "Dana".into(),
             process_alert_minutes: 30,
             local_check_minutes: 15,
@@ -800,6 +813,7 @@ mod tests {
 
     fn inspect(role: &str) -> InspectBrief {
         InspectBrief {
+            subagent_cap: 3,
             subject: "r-i7".into(),
             subject_role: role.into(),
             subject_agent: "claude".into(),
@@ -984,6 +998,7 @@ mod tests {
                 b.render(
                     "sous.md",
                     &SousBrief {
+                        subagent_cap: 3,
                         owner: "Dana".into(),
                         slug: "o/eu".into(),
                         name: "eu".into(),
@@ -1070,6 +1085,7 @@ mod tests {
 
     fn fix(findings: Vec<Finding>, note: &str) -> FixBrief {
         FixBrief {
+            subagent_cap: 3,
             round: 2,
             slug: "o/r".into(),
             issue: Some(7),
@@ -1525,6 +1541,7 @@ mod tests {
             outcome: "/h/draft.md".into(),
         };
         let sous = SousBrief {
+            subagent_cap: 3,
             owner: "Dana".into(),
             slug: "o/eu".into(),
             name: "eu".into(),
@@ -1574,6 +1591,57 @@ mod tests {
             log: "commit bbb\n\n    feat: x {{ not a tag }}".into(),
             earlier: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_cook_fix_inspection_and_sous_chef_briefs_say_when_to_fan_out() {
+        for (name, text) in every_brief("") {
+            let fans = matches!(name, "cook.md" | "fix.md" | "inspect.md" | "sous.md");
+            assert_eq!(
+                text.matches("## When to fan out").count(),
+                usize::from(fans),
+                "{name}"
+            );
+            if fans {
+                for rule in [
+                    "Fan out reading only",
+                    "no subagent edits files, commits, or builds or tests",
+                    "At most 3 subagents at once",
+                    "Only you run kitchn's commands (`ask`, `tell`, `ping`, `done`, `push`",
+                ] {
+                    assert!(text.contains(rule), "{name}: {rule}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_fan_out_section_carries_the_stations_cap() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut brief = cook(None);
+        brief.subagent_cap = 7;
+        let text = b
+            .render("cook.md", &brief, &Notes::default())
+            .unwrap_or_default();
+        assert!(text.contains("At most 7 subagents at once"), "{text}");
+    }
+
+    #[test]
+    fn a_fix_round_says_it_once_whether_its_original_brief_did_or_not() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        // The original cook brief, its headings one level down, already has it.
+        let mut brief = fix(vec![], "");
+        brief.original = "### When to fan out\n\nAt most 3 subagents at once".into();
+        let text = b
+            .render("fix.md", &brief, &Notes::default())
+            .unwrap_or_default();
+        assert_eq!(text.matches("When to fan out").count(), 1, "{text}");
+        // An original from before the section: the round adds it.
+        brief.original = "### Your role\n\n# Cook".into();
+        let text = b
+            .render("fix.md", &brief, &Notes::default())
+            .unwrap_or_default();
+        assert_eq!(text.matches("## When to fan out").count(), 1, "{text}");
     }
 
     #[test]

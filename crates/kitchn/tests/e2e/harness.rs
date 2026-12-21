@@ -721,6 +721,27 @@ impl Kitchen {
             .collect()
     }
 
+    /// Every call the fake gh was given, with the token it ran with.
+    pub fn gh_calls_with_tokens(&self) -> Vec<(Vec<String>, String)> {
+        read_lines(&self.fakes().join("gh-calls.jsonl"))
+            .iter()
+            .map(|c| {
+                let argv = c["argv"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                (argv, c["token"].as_str().unwrap_or_default().to_owned())
+            })
+            .collect()
+    }
+
+    /// The GitHub accounts the fake gh is logged in to (see fakes/gh.py).
+    pub fn gh_accounts(&self, accounts: &Value) {
+        write(&self.fakes().join("accounts.json"), &accounts.to_string());
+    }
+
     /// Has the fake gh print `out` for every call with all of `args`.
     pub fn gh_answer(&self, args: &[&str], out: &str) {
         write(

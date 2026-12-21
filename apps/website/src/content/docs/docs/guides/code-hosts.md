@@ -25,10 +25,15 @@ treats the repository as git only and tells you how to log in:
 
 ### GitHub accounts
 
-When you use more than one GitHub account, set which one kitchn and its agents
-use with `ghUser` in your [settings](/docs/reference/settings/), globally or
-per project. `kitchn setup <project>` sets a project's account, branch prefix
-and agent. Without it, kitchn uses `gh`'s active account.
+When you use more than one GitHub account (say a personal one and a work one,
+both logged in to `gh`), each project gets one identity: the account that can
+push to it, and that account's name and email for its commits. `kitchn new`
+infers it, and asks on the board when several accounts can push;
+`kitchn identity set` changes it. Every `gh` call kitchn makes for the project
+runs as that account, kitchn's tabs commit as it, and a push is not asked for
+while a commit on the branch is by someone else. Your global git config and
+`gh`'s active account stay as they are. See
+[`kitchn identity`](/docs/reference/cli/#kitchn-identity).
 
 ## Workspaces
 

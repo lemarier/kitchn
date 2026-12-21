@@ -11,6 +11,7 @@ pub mod child;
 mod config;
 mod error;
 mod home;
+mod identity;
 mod memory;
 pub mod private;
 mod question;
@@ -37,10 +38,11 @@ pub use brief::{
 pub use config::{
     AGENT_DEFAULT, CODEX_DEFAULT_MODEL, CODEX_QUICK_MODEL, Config, DEFAULT_SUBAGENT_CAP,
     KITCHN_DEFAULT, MAX_SUBAGENT_CAP, Post, ProjectConfig, ReviewGuide, Station, Stations,
-    UsdBudget, valid_login, valid_model,
+    UsdBudget, WorkersGh, valid_login, valid_model,
 };
 pub use error::{Error, Result};
 pub use home::{Home, HouseLock};
+pub use identity::CommitIdentity;
 pub use memory::{
     AcceptedContext, Busy as ContextBusy, ContextDraft, ContextRun, DiffLine,
     DraftKey as ContextDraftKey, Fact, FileState as MemoryFileState, MAX_FACT_CHARS, Memory,

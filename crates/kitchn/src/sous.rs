@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::board_keep::{self, Relaunches, Running};
 use crate::changes::Moment;
 use crate::keepalive::{self, Cause, SousLock, Trigger, agent_open, present};
-use crate::launch::{Interactive, kitchn_exe, repo_place, tab_command, tab_env};
+use crate::launch::{Interactive, kitchn_exe, repo_place, sous_tab_env, tab_command};
 use crate::repo::run;
 use crate::util::{now_utc, say};
 
@@ -663,7 +663,7 @@ fn board_launch(
     share: u8,
     nonce: &str,
 ) -> Launch {
-    let mut env = tab_env(home, &format!("{}-board", sous.name), root);
+    let mut env = sous_tab_env(home, &format!("{}-board", sous.name), root);
     env.push((board_keep::BOARD_NONCE.to_owned(), nonce.to_owned()));
     Launch {
         title: format!("board · {}", sous.name),

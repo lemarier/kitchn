@@ -191,6 +191,18 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
     if let (Some(m), Some(action)) = (&subject, offer.action) {
         crate::adopt::push_gate(m, action)?;
     }
+    // A push is asked for only when every commit it would send is by the
+    // project's identity.
+    if let (Some(about), Some(m)) = (&offer.about, &subject)
+        && matches!(
+            offer.action,
+            Some(kitchn_core::AskAction::Push | kitchn_core::AskAction::Pr)
+        )
+        && m.role == kitchn_core::Role::Cook
+    {
+        crate::identity::guard_push(&home, m)
+            .with_context(|| format!("not asking to push {about}"))?;
+    }
     let asking = kitchn_core::Asking {
         text: &text,
         options: &offered.labels,

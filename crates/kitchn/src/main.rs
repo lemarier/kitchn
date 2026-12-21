@@ -36,6 +36,7 @@ mod headless;
 mod heartbeat;
 mod hook;
 mod human;
+mod identity;
 mod incident;
 mod inspect;
 mod issue;
@@ -847,11 +848,70 @@ enum Command {
         #[command(subcommand)]
         action: JobAction,
     },
+    /// The project's identity: the GitHub account kitchn uses for it and
+    /// who its commits are by.
+    Identity {
+        #[command(subcommand)]
+        action: IdentityAction,
+    },
     /// Warm builds: new worktrees start from a clone of the nearest warm
     /// build output (target/) instead of building from cold.
     Warm {
         #[command(subcommand)]
         action: WarmAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IdentityAction {
+    /// The project's account, commit identity and worktree settings.
+    Show {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// Infer what the project's identity lacks: the logged-in gh account
+    /// that can push, then its name and email. Several: asks on the board.
+    Infer {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// Set the project's identity. An account alone takes its name and
+    /// email from GitHub.
+    Set {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// The gh account (as `gh auth status` lists it).
+        #[arg(long)]
+        account: Option<String>,
+        /// The commit name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The commit email.
+        #[arg(long)]
+        email: Option<String>,
+    },
+    /// Check that every commit unique to a branch is by the project's
+    /// identity, as author and committer.
+    Check {
+        /// A cook task (default: the branch checked out in -C, against the
+        /// default base).
+        task: Option<String>,
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+    },
+    /// Let each kitchn worktree of the repository carry the identity in
+    /// its own config.worktree (sets extensions.worktreeConfig).
+    WorktreeConfig {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// Do it; without this, only show what would change.
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -987,6 +1047,32 @@ enum JobAction {
         #[arg(long)]
         confirm: bool,
     },
+}
+
+/// `kitchn job` and `kitchn identity`.
+fn run_jobs_or_identity(cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Job { action } => run_job(action),
+        Command::Identity { action } => run_identity(action),
+        _ => anyhow::bail!("not a job or identity command"),
+    }
+}
+
+fn run_identity(action: IdentityAction) -> Result<()> {
+    match action {
+        IdentityAction::Show { dir } => identity::run_show(&dir),
+        IdentityAction::Infer { dir } => identity::run_infer(&dir),
+        IdentityAction::Set {
+            dir,
+            account,
+            name,
+            email,
+        } => identity::run_set(&dir, account.as_deref(), name.as_deref(), email.as_deref()),
+        IdentityAction::Check { task, dir } => identity::run_check(task.as_deref(), &dir),
+        IdentityAction::WorktreeConfig { dir, confirm } => {
+            identity::run_worktree_config(&dir, confirm)
+        }
+    }
 }
 
 fn run_warm(action: WarmAction) -> Result<()> {
@@ -1439,7 +1525,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Disk { tend } => disk::run(tend),
         Command::Ready { task } => ready::run(&task),
         Command::Clean { confirm } => ops::clean(confirm),
-        Command::Job { action } => run_job(action),
+        cmd @ (Command::Job { .. } | Command::Identity { .. }) => run_jobs_or_identity(cmd),
         Command::Warm { action } => run_warm(action),
         cmd @ Command::Dishwash { .. } => run_dishwash(cmd),
         cmd @ Command::Headless { .. } => run_headless(cmd),

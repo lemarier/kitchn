@@ -146,6 +146,11 @@ pub fn run_new(dir: &Path) -> Result<()> {
         ));
     }
     facts.extend(first_time(&home));
+    match crate::identity::settle_repo(&home, &repo) {
+        Ok(Some(s)) => facts.push(("identity", s.line())),
+        Ok(None) => {}
+        Err(e) => facts.push(("identity", format!("not inferred: {e:#}"))),
+    }
     facts.extend(
         trust_lines(&home, &repo.project, &repo.root)
             .into_iter()

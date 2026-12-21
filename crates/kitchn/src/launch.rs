@@ -65,25 +65,82 @@ fn lua_string(s: &str) -> String {
     out
 }
 
-/// Environment every worker tab gets.
-/// PATH for tabs: this one, after the project's gh wrapper when it has one.
-fn kr_path() -> String {
+/// PATH for tabs: this one, after the project's gh wrapper when the tab
+/// may use it.
+fn kr_path(gh: Option<&Path>) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
-    match crate::account::current_dir() {
+    match gh {
         Some(dir) => format!("{}:{path}", dir.display()),
         None => path,
     }
 }
 
+/// Whose tab it is: gh rules differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// The project's sous-chef and board.
+    SousChef,
+    /// Any worker (cook, inspector, commis, …).
+    Worker,
+}
+
+/// Environment for a tab whose gh must have no account: an empty gh
+/// settings folder, and no token from the environment.
+fn no_gh_env(home: &Home) -> Vec<(String, String)> {
+    let dir = home.root().join("gh").join("none");
+    if let Err(e) = kitchn_core::private::create_dir_all(&dir) {
+        eprintln!("kitchn: creating {}: {e}", dir.display());
+    }
+    vec![
+        ("GH_CONFIG_DIR".into(), dir.display().to_string()),
+        ("GH_TOKEN".into(), String::new()),
+        ("GITHUB_TOKEN".into(), String::new()),
+    ]
+}
+
+/// Environment a worker's tab gets: its task, kitchn's home, gh as the
+/// project's account when the project allows workers it (`workersGh`), git
+/// committing as the project's identity, and build limits.
 pub fn tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
+    env_for_tab(home, Tab::Worker, task_id, cwd)
+}
+
+/// [`tab_env`] for the sous-chef's tab, which always has gh as the account.
+pub fn sous_tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
+    env_for_tab(home, Tab::SousChef, task_id, cwd)
+}
+
+/// The environment for `w`'s tab: the sous-chef's when it runs as the
+/// sous-chef, else a worker's.
+fn worker_env(home: &Home, w: &Worker, cwd: &Path) -> Vec<(String, String)> {
+    let tab = if w.role == RunRole::SousChef {
+        Tab::SousChef
+    } else {
+        Tab::Worker
+    };
+    env_for_tab(home, tab, w.task_id(), cwd)
+}
+
+fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Vec<(String, String)> {
+    let project = crate::workspace::project_of(home, cwd);
+    let gh_ok = tab == Tab::SousChef
+        || kitchn_core::Config::load(home)
+            .unwrap_or_default()
+            .for_project(&project)
+            .workers_gh
+            == kitchn_core::WorkersGh::Account;
+    let gh = crate::account::current_dir().filter(|_| gh_ok);
     let mut env = vec![
         ("KR_TASK".to_owned(), task_id.to_owned()),
-        ("KR_PATH".to_owned(), kr_path()),
+        ("KR_PATH".to_owned(), kr_path(gh.as_deref())),
         ("KR_HOME".to_owned(), home.root().display().to_string()),
     ];
-    if let Some(dir) = crate::account::current_dir() {
-        env.extend(crate::account::tab_env(&dir));
+    match (&gh, gh_ok) {
+        (Some(dir), _) => env.extend(crate::account::tab_env(dir)),
+        (None, false) => env.extend(no_gh_env(home)),
+        (None, true) => {}
     }
+    env.extend(crate::identity::tab_env(home, cwd));
 
     // lean debug (settings, or KR_LEAN_DEBUG=1): line tables instead of full debug info, the bulk of a dev
     // target/. Opt-in: a profile different from the main checkout's makes Cargo
@@ -454,10 +511,11 @@ impl Worker {
         subagent_cap(home, cwd, self.role)
     }
 
-    /// The environment of its tab: [`tab_env`] and its subagent cap.
+    /// The environment of its tab: a worker's ([`tab_env`]), or the
+    /// sous-chef's when it runs as one, and its subagent cap.
     #[must_use]
     pub fn env(&self, home: &Home, cwd: &Path) -> Vec<(String, String)> {
-        let mut env = tab_env(home, self.task_id(), cwd);
+        let mut env = worker_env(home, self, cwd);
         env.push(subagent_env(self.subagent_cap(home, cwd)));
         env
     }
@@ -1172,6 +1230,48 @@ mod tests {
         std::fs::write(kitchn_core::Config::path(&home), "{not json")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(cap(RunRole::Cook), kitchn_core::DEFAULT_SUBAGENT_CAP);
+    }
+
+    #[test]
+    fn workers_get_a_gh_without_an_account_when_the_project_says_so() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        std::fs::write(
+            kitchn_core::Config::path(&home),
+            r#"{"workersGh":"none","projects":{"shop":{"commit":{"name":"Acme Dev","email":"dev@acme.test"}}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let cwd = tmp.path().join("shop");
+        std::fs::create_dir_all(&cwd).unwrap_or_else(|e| unreachable!("{e}"));
+        // A worker whose id ends like the sous-chef's tab is still a worker.
+        let worker = tab_env(&home, "shop-board", &cwd);
+        let none = tmp.path().join("gh").join("none").display().to_string();
+        assert!(worker.contains(&("GH_CONFIG_DIR".into(), none)));
+        assert!(worker.contains(&("GH_TOKEN".into(), String::new())));
+        assert!(worker.contains(&("GIT_AUTHOR_EMAIL".into(), "dev@acme.test".into())));
+        assert!(worker.contains(&("GIT_COMMITTER_NAME".into(), "Acme Dev".into())));
+        // The sous-chef's agent, run as the sous-chef, keeps gh too.
+        let task = kitchn_core::TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let agent = Worker::new(&task, kitchn_core::RunRole::SousChef, Agent::Claude, None);
+        assert!(
+            !worker_env(&home, &agent, &cwd)
+                .iter()
+                .any(|(k, _)| k == "GH_CONFIG_DIR")
+        );
+        let cook = Worker::new(&task, kitchn_core::RunRole::Cook, Agent::Claude, None);
+        assert!(
+            worker_env(&home, &cook, &cwd)
+                .iter()
+                .any(|(k, _)| k == "GH_CONFIG_DIR")
+        );
+        // The sous-chef's tab keeps gh.
+        let sous = sous_tab_env(&home, "shop-board", &cwd);
+        assert!(
+            !sous
+                .iter()
+                .any(|(k, _)| k == "GH_CONFIG_DIR" || k == "GH_TOKEN")
+        );
+        assert!(sous.contains(&("GIT_AUTHOR_NAME".into(), "Acme Dev".into())));
     }
 
     #[test]

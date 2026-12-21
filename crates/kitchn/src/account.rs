@@ -86,7 +86,7 @@ fn wrapper_script(login: &str, real: &Path) -> String {
     format!(
         "#!/bin/sh\n# kitchn: gh as {login}, for this project's tabs (kitchn setup).\n\
          REAL='{real}'\n\
-         GH_TOKEN=\"$(env -u GH_TOKEN -u GITHUB_TOKEN \"$REAL\" auth token --user {login})\" || exit 1\n\
+         GH_TOKEN=\"$(env -u GH_TOKEN -u GITHUB_TOKEN \"$REAL\" auth token --hostname github.com --user {login})\" || exit 1\n\
          export GH_TOKEN\n\
          exec \"$REAL\" \"$@\"\n"
     )
@@ -161,6 +161,32 @@ pub fn tab_env(dir: &Path) -> Vec<(String, String)> {
     ]
 }
 
+/// A fake gh: `auth token --user <login>` prints `for-<login>@<host>` (and
+/// fails when a token is already in its environment); `api <path>` prints
+/// the token it was given, the path and the host: `--hostname`, else
+/// `GH_HOST`, else `unpinned` (gh's own default would follow `GH_HOST`).
+#[cfg(test)]
+pub(crate) fn fake_gh(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("gh");
+    std::fs::write(
+        &path,
+        concat!(
+            "#!/bin/sh\n",
+            "host=\"${GH_HOST:-unpinned}\"; user=\"\"; prev=\"\"\n",
+            "for a in \"$@\"; do case \"$prev\" in --hostname) host=\"$a\";; --user) user=\"$a\";; esac; prev=\"$a\"; done\n",
+            "case \"$1 $2\" in\n",
+            "\"auth token\") [ -z \"$GH_TOKEN$GITHUB_TOKEN\" ] || exit 9; echo \"for-$user@$host\";;\n",
+            "\"api \"*) printf '{\"token\":\"%s\",\"path\":\"%s\",\"host\":\"%s\"}\\n' \"$GH_TOKEN\" \"$2\" \"$host\";;\n",
+            "*) exit 2;;\nesac\n",
+        ),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,8 +211,31 @@ mod tests {
         let s = wrapper_script("lemarier", Path::new("/opt/homebrew/bin/gh"));
         assert!(s.starts_with("#!/bin/sh\n"));
         assert!(s.contains("REAL='/opt/homebrew/bin/gh'"));
-        assert!(s.contains("auth token --user lemarier)\" || exit 1"));
+        assert!(s.contains("auth token --hostname github.com --user lemarier)\" || exit 1"));
         assert!(s.ends_with("exec \"$REAL\" \"$@\"\n"));
+    }
+
+    #[test]
+    fn the_wrapper_runs_gh_with_the_accounts_token_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let real = fake_gh(tmp.path());
+        let wrapper = tmp.path().join("wrapper");
+        fs::write(&wrapper, wrapper_script("acme-work", &real))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        // A token already in the caller's environment is not the account's.
+        let out = std::process::Command::new(&wrapper)
+            .args(["api", "user"])
+            .env("GH_TOKEN", "for-someone-else")
+            .env("GH_HOST", "ghe.acme.test")
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"token":"for-acme-work@github.com","path":"user","host":"ghe.acme.test"}"#
+        );
     }
 
     #[test]

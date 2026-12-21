@@ -343,8 +343,8 @@ fn check_checkout(wt: &Path, head: &CommitSha) -> Result<()> {
     Ok(())
 }
 
-/// The review's worktree: a detached checkout at the head, its build
-/// output seeded warm.
+/// The review's worktree: a detached checkout at the head, committing as
+/// the project's identity, its build output seeded warm.
 fn review_worktree(home: &Home, repo: &Repo, change: &ChangeHead, id: &TaskId) -> Result<PathBuf> {
     let wt = home.root().join("worktrees").join(&repo.name).join(format!(
         "pr{}-{}",
@@ -352,6 +352,7 @@ fn review_worktree(home: &Home, repo: &Repo, change: &ChangeHead, id: &TaskId) -
         change.head.short()
     ));
     detached_worktree(repo, &wt, &change.head)?;
+    crate::identity::give_worktree(home, &wt);
     crate::warm::start(id, &wt);
     Ok(wt)
 }

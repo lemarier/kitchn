@@ -16,6 +16,7 @@ mod failed_start;
 mod fix_race;
 mod github;
 mod human_output;
+mod identity;
 mod inspection_ends;
 mod jobs;
 mod land;

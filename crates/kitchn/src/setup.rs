@@ -818,10 +818,15 @@ pub fn run_setup(assume_yes: bool, project: Option<&str>) -> Result<()> {
 /// (skills) as stored.
 fn overrides(global: &Config, project: &str, chosen: &Config) -> ProjectConfig {
     let mut p = global.projects.get(project).cloned().unwrap_or_default();
-    p.gh_user = chosen
+    let account = chosen
         .gh_user
         .clone()
         .filter(|_| chosen.gh_user != global.gh_user);
+    // Another account: who its commits are by is inferred again.
+    if account != p.gh_user {
+        p.commit = None;
+    }
+    p.gh_user = account;
     p.branch_prefix = Some(chosen.branch_prefix.clone()).filter(|b| *b != global.branch_prefix);
     p.review_guide = chosen
         .projects
@@ -862,6 +867,10 @@ pub fn save_choice(
         eff.cook_agent(),
         path.display()
     );
+    if let Some(line) = crate::identity::settle_project(home, project) {
+        said.push_str(" · ");
+        said.push_str(&line);
+    }
     if eff.gh_user.is_some() {
         said.push_str("; new tabs use it, open ones keep theirs");
     }

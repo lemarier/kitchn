@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::home::Home;
+use crate::identity::CommitIdentity;
 use crate::task::Agent;
 
 /// kitchn's settings.
@@ -89,6 +90,12 @@ pub struct Config {
     /// spend, in US dollars, passed as `--max-budget-usd`; none: no cap.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headless_budget_usd: Option<UsdBudget>,
+    /// Who commits are by, with `gh_user` the identity (`kitchn identity`);
+    /// none: git's own settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitIdentity>,
+    /// What gh is in workers' tabs (not the sous-chef's).
+    pub workers_gh: WorkersGh,
     /// Skills the briefs tell agents to use (`drafting`, …); a project's list
     /// replaces this one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -116,6 +123,17 @@ pub struct Config {
     /// Per-project overrides, by the checkout's folder name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectConfig>,
+}
+
+/// What gh is in workers' tabs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkersGh {
+    /// gh as the project's account, like the sous-chef's.
+    #[default]
+    Account,
+    /// A gh with no account: workers cannot reach GitHub through it.
+    None,
 }
 
 /// Who works one post: an agent and, optionally, its model. Unset fields
@@ -451,6 +469,12 @@ pub struct ProjectConfig {
     /// The GitHub account for this project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gh_user: Option<String>,
+    /// Who this project's commits are by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitIdentity>,
+    /// What gh is in this project's workers' tabs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers_gh: Option<WorkersGh>,
     /// Branch prefix for this project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_prefix: Option<String>,
@@ -646,6 +670,8 @@ impl Default for Config {
             context_refresh_days: 14,
             gh_user: None,
             headless_budget_usd: None,
+            commit: None,
+            workers_gh: WorkersGh::Account,
             skills: Vec::new(),
             deny_names: Vec::new(),
             check_command: None,
@@ -695,6 +721,12 @@ impl Config {
         if let Some(p) = self.projects.get(project) {
             if p.gh_user.is_some() {
                 c.gh_user.clone_from(&p.gh_user);
+            }
+            if p.commit.is_some() {
+                c.commit.clone_from(&p.commit);
+            }
+            if let Some(w) = p.workers_gh {
+                c.workers_gh = w;
             }
             if let Some(b) = &p.branch_prefix {
                 c.branch_prefix.clone_from(b);
@@ -850,6 +882,13 @@ impl Config {
             if !valid_login(u) {
                 return Err(Error::Invalid(format!("{u:?} is not a GitHub login")));
             }
+        }
+        let commits = self
+            .commit
+            .iter()
+            .chain(self.projects.values().filter_map(|p| p.commit.as_ref()));
+        for c in commits {
+            c.validate()?;
         }
         Ok(())
     }
@@ -1659,6 +1698,32 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_projects_identity_and_gh_rule_override_the_global_ones() {
+        let (_tmp, home) = house(Some(
+            r#"{"owner":"Dana","branchPrefix":"dana/","projects":{"shop":{"ghUser":"acme-bot",
+                "commit":{"name":"Acme Bot","email":"7+acme-bot@users.noreply.github.com"},
+                "workersGh":"none"}}}"#,
+        ));
+        let c = Config::read(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        let shop = c.for_project("shop");
+        assert_eq!(
+            shop.commit.as_ref().map(CommitIdentity::display).as_deref(),
+            Some("Acme Bot <7+acme-bot@users.noreply.github.com>")
+        );
+        assert_eq!(shop.workers_gh, WorkersGh::None);
+        let other = c.for_project("other");
+        assert_eq!((other.commit, other.workers_gh), (None, WorkersGh::Account));
+    }
+
+    #[test]
+    fn a_bad_commit_identity_is_refused_when_read() {
+        let (_tmp, home) = house(Some(
+            r#"{"projects":{"shop":{"commit":{"name":"Acme","email":"not an address"}}}}"#,
+        ));
+        assert!(matches!(Config::read(&home), Err(Error::Invalid(_))));
     }
 
     #[test]

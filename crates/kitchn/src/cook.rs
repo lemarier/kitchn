@@ -546,6 +546,7 @@ fn start(
     }
     disk_check(home);
     cook_worktree(repo, wt, branch, &plan.base)?;
+    crate::identity::give_worktree(home, wt);
     exclude_add(wt, &format!("/{COOK_REPORT}"))?;
     let brief = render_brief(
         home,

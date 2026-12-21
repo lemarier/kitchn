@@ -209,6 +209,8 @@ Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
    One that conflicts or breaks the checks is left out and named; the rest
    land. kitchn rebases those behind the branch or after another, and
    tells their cooks: never order a rebase only because the branch moved.
+Every commit must match the project's identity: `{{ kitchn }} identity check <task>`
+lists the ones that do not, and asking to push refuses them.
 Pushed commits are never rewritten or force-pushed.
 
 Ask {{ owner }} first, one action per question, in plain words:

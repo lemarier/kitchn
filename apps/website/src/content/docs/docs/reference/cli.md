@@ -52,7 +52,8 @@ kitchn config [edit]
 Start kitchn on this repository, or on a folder of repositories as a
 [workspace](/docs/guides/code-hosts/#workspaces): say where it is hosted, start
 the watcher, and open its sous-chef with the board in Rex. Run it again to
-reopen them.
+reopen them. On GitHub it also infers the project's
+[identity](#kitchn-identity) when it has none.
 
 ```sh
 kitchn new [-C <dir>]
@@ -63,6 +64,33 @@ behind origin") and puts a fast-forward question on the board. Only your
 "fast-forward" runs it, and only on the default branch with no uncommitted
 changes and nothing origin lacks (`git merge --ff-only`); otherwise kitchn says
 why it will not. No other branch is touched.
+
+### `kitchn identity`
+
+The project's identity: the GitHub account kitchn uses for it and who its
+commits are by. `kitchn new` and the board's Setup infer it: the logged-in
+`gh` account that can push to the repository, that account's primary verified
+email (else its `<id>+<login>@users.noreply.github.com` address) and its name.
+When several accounts can push, the board asks which. kitchn never runs
+`gh auth switch` and never writes your global git config: each `gh` call gets
+the account's token for that call only, and kitchn's tabs commit as the
+identity.
+
+```sh
+kitchn identity show [-C <dir>]
+kitchn identity infer [-C <dir>]
+kitchn identity set [-C <dir>] [--account <login>] [--name <name>] [--email <email>]
+kitchn identity check [<task>] [-C <dir>]
+kitchn identity worktree-config [-C <dir>] [--confirm]
+```
+
+| Command | Does |
+| --- | --- |
+| `show` | The account, the commit name and email, how worktrees get them, and whether workers may use `gh`. |
+| `infer` | Fills in what the identity lacks; asks on the board when several accounts can push. |
+| `set` | Sets it. An account alone takes its name and email from GitHub. |
+| `check` | Lists commits unique to the branch whose author or committer is not the identity, and fails if any. Without a task: the checked-out branch against the default base. |
+| `worktree-config` | Shows, then with `--confirm` does: sets `extensions.worktreeConfig` in this repository so each kitchn worktree keeps the identity in its own `config.worktree`. Until then, kitchn's tabs get it through `GIT_AUTHOR_*` and `GIT_COMMITTER_*`. |
 
 ### `kitchn souschef`
 
@@ -550,7 +578,7 @@ kitchn ask [options] <text>
 | `--option <text>` | An answer to offer. Repeat it: `--option "push it" --option "not yet"`. The board shows them as one-key picks. `"label: what it does"` adds a description, split at the first `: `: the label is the pick, the rest is shown dimmed beside it. |
 | `--recommend <n>` | Which option you recommend, from 1. |
 | `--action <action>` | What a yes would do: `push`, `pr`, `restart`, `cleanup` or `decision`. For `push` and `pr`, the board shows the commits and files. |
-| `--about <task>` | The task it is about, when not your own (a sous-chef asking about a cook). |
+| `--about <task>` | The task it is about, when not your own (a sous-chef asking about a cook). With `push` or `pr` about a cook, it is refused until the project has an identity and every commit on the branch matches it (`kitchn identity check`). |
 
 ### `kitchn answer`
 

@@ -87,6 +87,11 @@ them go through with their answer lost; it refuses a write to any repository but
 `acme/shop`, and a GraphQL mutation that names none. It does not evaluate
 `--jq`: such a call answers from `answers.json` or fails, as
 gh without a network would.
+Accounts come from `accounts.json` (`Kitchen::gh_accounts`): `auth status`
+lists them, `auth token --user <login>` prints a stand-in `for-<login>`, and
+`api repos/acme/shop`, `api user` and `api user/emails` answer as the account
+whose token is in `GH_TOKEN` (`"user": false` makes `api user` fail). Each
+logged call keeps that token.
 
 ## Adding a scenario
 

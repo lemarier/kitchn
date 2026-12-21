@@ -7,11 +7,15 @@ call to `gh-calls.jsonl`. Writes (issue or pull request create, edit,
 comment, close; an `api` call whose method is not GET, given or implied by
 fields as gh does, but a GraphQL query) are recorded in `gh-writes.jsonl`,
 with the JSON of an `--input` file, and succeed when they go to the
-fixtures' repository; any other write is refused. A posted pull request
-review answers with its id (9000 and the count of writes) and page, and
-`api .../reviews` lists the reviews posted. With a file `gh-refuse` beside
-it a write fails untaken; with `gh-lose` it is taken but its answer is
-lost. A `--jq` filter is not evaluated: such a
+fixtures' repository; any other write is refused. Accounts come from
+`accounts.json` (login -> {"push", "id", "name", "emails"}): `auth status
+--json hosts` lists them, `auth token --user <login>` prints the stand-in
+token `for-<login>`, and `api repos/acme/shop`, `api user` and `api
+user/emails` answer as the account whose token is in GH_TOKEN. A posted
+pull request review answers with its id (9000 and the count of writes) and
+page, and `api .../reviews` lists the reviews posted. With a file
+`gh-refuse` beside it a write fails untaken; with `gh-lose` it is taken but
+its answer is lost. A `--jq` filter is not evaluated: such a
 call answers from `answers.json` (a list of {"args": [...], "out": "..."},
 matched when every listed word is in the call), else fails like gh with no
 network would.
@@ -129,6 +133,45 @@ def destination(argv):
     return repo.removesuffix(".git")
 
 
+def accounts_call(argv):
+    """Answers a call about accounts, or returns None for any other."""
+    accounts = fixture("accounts.json") or {}
+    if argv[:2] == ["auth", "status"] and "--json" in argv:
+        listed = [{"login": l, "active": i == 0, "state": "success"}
+                  for i, l in enumerate(accounts)]
+        print(json.dumps({"hosts": {"github.com": listed}}))
+        return 0
+    if argv[:2] == ["auth", "token"]:
+        login = value(argv, "--user")
+        if login not in accounts:
+            return fail(f"not logged in to {login}")
+        print(f"for-{login}")
+        return 0
+    if argv[:1] != ["api"] or not accounts:
+        return None
+    token = os.environ.get("GH_TOKEN", "")
+    login = token.removeprefix("for-")
+    account = accounts.get(login)
+    endpoint = argv[1] if len(argv) > 1 else ""
+    if endpoint not in (f"repos/{REPO}", "user", "user/emails"):
+        return None
+    if account is None:
+        return fail("api call without an account's token")
+    if endpoint == f"repos/{REPO}":
+        print(json.dumps({"full_name": REPO, "permissions": {"push": account.get("push", False), "pull": True}}))
+    elif endpoint == "user":
+        if account.get("user") is False:
+            return fail("HTTP 502: GitHub did not answer")
+        print(json.dumps({"id": account.get("id", 1), "login": login, "name": account.get("name")}))
+    elif endpoint == "user/emails":
+        if "emails" not in account:
+            return fail("HTTP 404: the token has no user:email scope")
+        print(json.dumps(account["emails"]))
+    else:
+        return None
+    return 0
+
+
 def view(items, argv, what):
     number = int(argv[2])
     item = next((i for i in items if i.get("number") == number), None)
@@ -159,7 +202,10 @@ def reviews(endpoint):
 
 def main():
     argv = sys.argv[1:]
-    append("gh-calls.jsonl", {"argv": argv})
+    append("gh-calls.jsonl", {"argv": argv, "token": os.environ.get("GH_TOKEN", "")})
+    answered = accounts_call(argv)
+    if answered is not None:
+        return answered
     for answer in fixture("answers.json"):
         if all(word in argv for word in answer["args"]):
             sys.stdout.write(answer["out"])

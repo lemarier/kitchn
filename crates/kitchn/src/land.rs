@@ -1,0 +1,2220 @@
+//! `kitchn land`: pushes a cook's reviewed branch onto its target, but only
+//! through the pass. First the fixed checks (each commit's subject,
+//! attribution, deny-listed names, secrets and body; the reviewed tree; a
+//! fast-forward; nothing pushed rewritten; the repository's checks, run here
+//! in a clean checkout of the head), then
+//! a read-only agent judges the history, its earlier verdicts on the task
+//! in hand. A send back blocks the push and tells the sous-chef; after two,
+//! the sous-chef decides (`--decided`). Nothing is installed here: kitchn
+//! prints what to install.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use kitchn_core::{
+    Agent, Briefs, Card, Config, EarlierVerdict, Home, PassBrief, Post, Role, TaskId, TaskMeta,
+    role_card,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::land_checks::{self, Commit, Verdict};
+
+/// The options of `kitchn land`.
+#[derive(Debug, clap::Args)]
+pub struct LandArgs {
+    /// Land on this branch of origin (default: the cook's base).
+    #[arg(long)]
+    pub onto: Option<String>,
+    /// Record this commit as the reviewed head for `--onto` (default: the
+    /// cook's base) in this repository, and land nothing. Only the
+    /// project's own sous-chef records a review.
+    #[arg(long, value_name = "SHA", conflicts_with = "dry_run")]
+    pub reviewed: Option<String>,
+    /// Run the checks and the pass; push nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Land over the pass's send back, saying why. Only the project's own
+    /// sous-chef decides, and only once the pass has sent this task back
+    /// twice: before that the pass decides.
+    #[arg(long, value_name = "WHY", conflicts_with = "reviewed")]
+    pub decided: Option<String>,
+    /// The cook.
+    pub task: String,
+}
+
+/// The cook record's reviewed head: only ever the one the sous-chef named
+/// with `kitchn land <task> --reviewed <sha>`.
+pub const REVIEWED_HEAD: &str = "reviewed_head";
+/// The branch of origin the review approved landing on.
+pub const REVIEWED_ONTO: &str = "reviewed_onto";
+/// The repository it was reviewed in: origin's URL then.
+pub const REVIEWED_REPO: &str = "reviewed_repo";
+/// Who recorded it.
+pub const REVIEWED_BY: &str = "reviewed_by";
+/// [`REVIEWED_BY`]'s value: the project's sous-chef, checked by
+/// [`review_caller`].
+pub const BY_SOUS: &str = "sous-chef";
+
+/// What a landing holds the branch to, from the project's settings.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    /// Names no commit may carry (`denyNames`).
+    pub deny_names: Vec<String>,
+    /// The check command when the justfile has no `check` (`checkCommand`).
+    pub check_command: Option<String>,
+    /// The environment the checks start from: `kitchn land`'s own. The
+    /// checks get it without kitchn's variables (see [`check_env`]).
+    pub env: Vec<(OsString, OsString)>,
+    /// The sous-chef's reason to land over the pass (`--decided`), once the
+    /// pass has spent its send backs on the task.
+    pub decided: Option<String>,
+}
+
+/// `ambient` without what kitchn and its panes set: every `KR_*`, `REX_*`
+/// and `KITCHN_*` variable, the account's `GIT_CONFIG_*` credential
+/// settings, the agents' config homes, and anything that would point git
+/// away from the clean checkout. `PATH`, `HOME`, the toolchain's variables
+/// and the rest stay: the checks run as in a plain terminal, never against
+/// the caller's task or kitchn home.
+fn check_env(ambient: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    const PREFIXES: &[&str] = &["KR_", "REX_", "KITCHN_", "GIT_CONFIG_"];
+    const NAMES: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ];
+    ambient
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            !PREFIXES.iter().any(|p| name.starts_with(p)) && !NAMES.contains(&name.as_ref())
+        })
+        .cloned()
+        .collect()
+}
+/// What the last landing pushed.
+const LANDED: &str = "landed";
+
+/// The most commits one landing reads.
+const MAX_COMMITS: usize = 500;
+/// The most of `git log -p` the pass's brief carries, in bytes.
+const MAX_LOG_BYTES: usize = 200_000;
+/// The send backs the pass gives one task on its own. After them it no
+/// longer blocks by itself: the sous-chef decides, and says why.
+const MAX_SEND_BACKS: usize = 2;
+/// The most earlier verdicts a pass brief carries, the newest.
+const EARLIER_SHOWN: usize = 5;
+/// The most of one earlier verdict's reasons a brief carries, in bytes.
+const EARLIER_BYTES: usize = 600;
+
+/// What one run of the pass came to, for the task's verdict history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Judgement {
+    /// The history read well.
+    Pass,
+    /// It sent the history back.
+    SendBack,
+    /// It gave no verdict: a send back too.
+    NoVerdict,
+    /// It sent the history back, and the sous-chef landed it over that.
+    Decided,
+}
+
+impl Judgement {
+    /// How the pass's next brief names it.
+    const fn said(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::SendBack => "send back",
+            Self::NoVerdict => "no verdict (counted as a send back)",
+            Self::Decided => "send back, landed over it by the sous-chef",
+        }
+    }
+
+    /// Whether it counts toward [`MAX_SEND_BACKS`].
+    const fn sent_back(self) -> bool {
+        match self {
+            Self::SendBack | Self::NoVerdict => true,
+            Self::Pass | Self::Decided => false,
+        }
+    }
+}
+
+/// One line of a task's verdict history (`pass/verdicts.jsonl`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Judged {
+    at: String,
+    head: String,
+    judgement: Judgement,
+    /// The reasons, or the sous-chef's for a decision.
+    reasons: String,
+}
+
+fn verdicts_path(home: &Home, cook: &TaskId) -> PathBuf {
+    home.task_dir(cook).join("pass").join("verdicts.jsonl")
+}
+
+/// The pass's verdicts on `cook`, oldest first. A line that does not read
+/// is an error: the count of send backs is never guessed.
+fn judged(home: &Home, cook: &TaskId) -> Result<Vec<Judged>> {
+    let path = verdicts_path(home, cook);
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).with_context(|| format!("reading {}", path.display())))
+        .collect()
+}
+
+/// Adds `j` to `cook`'s verdict history.
+fn note_judged(home: &Home, cook: &TaskId, j: &Judged) -> Result<()> {
+    let path = verdicts_path(home, cook);
+    if let Some(dir) = path.parent() {
+        kitchn_core::private::create_dir_all(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut f = kitchn_core::private::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let line = serde_json::to_string(j)?;
+    std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// `text` cut to `max` bytes on a character boundary, each line indented.
+fn brief_reasons(text: &str, max: usize) -> String {
+    let mut cut = text.len().min(max);
+    while !text.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    let kept = text.get(..cut).unwrap_or_default();
+    let mut out = kept
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!("  {}", l.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if cut < text.len() {
+        out.push_str(" …");
+    }
+    out
+}
+
+/// The newest of `history` for the pass's brief.
+fn earlier_for_brief(history: &[Judged]) -> Vec<EarlierVerdict> {
+    let skip = history.len().saturating_sub(EARLIER_SHOWN);
+    history
+        .iter()
+        .skip(skip)
+        .map(|j| EarlierVerdict {
+            head: short(&j.head).to_owned(),
+            verdict: j.judgement.said().to_owned(),
+            reasons: brief_reasons(&j.reasons, EARLIER_BYTES),
+        })
+        .collect()
+}
+
+/// What a landing came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// A fixed check failed: each reason names the commit and the line.
+    Refused(Vec<String>),
+    /// The pass sent the history back, with its reasons.
+    SentBack(String),
+    /// The pass sent it back again after [`MAX_SEND_BACKS`]: nothing was
+    /// pushed, and the sous-chef decides. Its reasons.
+    Undecided(String),
+    /// Both layers passed; nothing pushed (`--dry-run`).
+    Ready(Landing),
+    /// Pushed, and the remote serves it.
+    Landed(Landing),
+}
+
+/// What lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landing {
+    /// The commit pushed.
+    pub head: String,
+    /// The branch it lands on.
+    pub onto: String,
+    /// How many commits it adds.
+    pub count: usize,
+}
+
+/// The git environment for pushes and fetches: the project's account.
+type Env = [(String, String)];
+
+fn git(wt: &Path, env: &Env, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .output()
+        .context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether `a` is an ancestor of `b` (or the same commit).
+fn is_ancestor(wt: &Path, a: &str, b: &str) -> Result<bool> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["merge-base", "--is-ancestor", a, b])
+        .status()
+        .context("running git merge-base")?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        Some(_) | None => bail!("git merge-base --is-ancestor {a} {b} failed"),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// The full hash `rev` names in `wt`, as a commit.
+fn commit_of(wt: &Path, rev: &str) -> Result<String> {
+    let sha = git(
+        wt,
+        &[],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .with_context(|| format!("{rev} names no commit in {}", wt.display()))?;
+    Ok(sha.trim().to_owned())
+}
+
+fn tree_of(wt: &Path, sha: &str) -> Result<String> {
+    Ok(git(wt, &[], &["rev-parse", &format!("{sha}^{{tree}}")])?
+        .trim()
+        .to_owned())
+}
+
+/// The branch a cook lands on by default: its base, without `origin/`.
+fn default_onto(cook: &TaskMeta) -> Option<String> {
+    cook.extra_str("base")?
+        .strip_prefix("origin/")
+        .map(str::to_owned)
+}
+
+/// The heads origin serves for these branches, by branch (absent: none).
+fn remote_heads(wt: &Path, env: &Env, branches: &[&str]) -> Result<Vec<Option<String>>> {
+    let mut args = vec!["ls-remote".to_owned(), "origin".to_owned()];
+    args.extend(branches.iter().map(|b| format!("refs/heads/{b}")));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git(wt, env, &refs).context("asking origin for its branches")?;
+    Ok(branches
+        .iter()
+        .map(|b| {
+            let want = format!("refs/heads/{b}");
+            out.lines().find_map(|l| {
+                let (sha, name) = l.split_once('\t')?;
+                (name == want).then(|| sha.to_owned())
+            })
+        })
+        .collect())
+}
+
+/// Fetches `onto`, and `branch` when origin has it, into their
+/// remote-tracking refs.
+fn fetch(wt: &Path, env: &Env, onto: &str, branch: Option<&str>) -> Result<()> {
+    let mut args = vec![
+        "fetch".to_owned(),
+        "-q".to_owned(),
+        "origin".to_owned(),
+        format!("+refs/heads/{onto}:refs/remotes/origin/{onto}"),
+    ];
+    if let Some(b) = branch {
+        args.push(format!("+refs/heads/{b}:refs/remotes/origin/{b}"));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    git(wt, env, &args).context("fetching from origin")?;
+    Ok(())
+}
+
+/// The commits `target..head`, oldest first, with their messages and added
+/// lines; at most [`MAX_COMMITS`].
+fn read_commits(wt: &Path, target: &str, head: &str) -> Result<Vec<Commit>> {
+    let list = git(
+        wt,
+        &[],
+        &["rev-list", "--reverse", &format!("{target}..{head}")],
+    )?;
+    let shas: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
+    if shas.len() > MAX_COMMITS {
+        bail!(
+            "{} commits to land; landing reads at most {MAX_COMMITS}",
+            shas.len()
+        );
+    }
+    shas.into_iter()
+        .map(|sha| {
+            let message = git(wt, &[], &["log", "-1", "--format=%B", sha])?;
+            let diff = git(
+                wt,
+                &[],
+                &[
+                    "diff-tree",
+                    "-p",
+                    "-r",
+                    "--root",
+                    "--no-commit-id",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--unified=0",
+                    sha,
+                ],
+            )?;
+            Ok(Commit {
+                sha: sha.to_owned(),
+                message: message.trim_end().to_owned(),
+                added: land_checks::parse_diff(&diff),
+            })
+        })
+        .collect()
+}
+
+/// Whether `dir` itself holds a justfile (`justfile` in any case, or
+/// `.justfile`); one in a parent folder does not count.
+fn has_justfile(dir: &Path) -> Result<bool> {
+    let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    for entry in entries {
+        let name = entry
+            .with_context(|| format!("reading {}", dir.display()))?
+            .file_name();
+        let name = name.to_string_lossy();
+        if name.eq_ignore_ascii_case("justfile") || name.eq_ignore_ascii_case(".justfile") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The recipes of the justfile in `dir`: empty when it has none. `Err`
+/// says why they could not be read (no `just`, a justfile it rejects):
+/// that is never taken for "no recipes".
+fn just_recipes(dir: &Path) -> std::result::Result<Vec<String>, String> {
+    if !has_justfile(dir).map_err(|e| format!("{e:#}"))? {
+        return Ok(Vec::new());
+    }
+    let out = Command::new("just")
+        .arg("--summary")
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("the justfile could not be read: just did not start ({e})"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "the justfile could not be read: just --summary failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// A detached worktree of one commit, removed when dropped.
+struct Scratch {
+    repo: PathBuf,
+    dir: PathBuf,
+}
+
+impl Scratch {
+    /// A clean checkout of `head` at `dir`, from the repository at `repo`;
+    /// a leftover from an earlier run there goes first.
+    fn new(repo: &Path, dir: &Path, head: &str) -> Result<Self> {
+        let at = dir.display().to_string();
+        if dir.exists() {
+            let _ = git(repo, &[], &["worktree", "remove", "--force", &at]);
+            fs::remove_dir_all(dir)
+                .or_else(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(e),
+                })
+                .with_context(|| format!("removing {}", dir.display()))?;
+        }
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        git(repo, &[], &["worktree", "add", "-q", "--detach", &at, head])
+            .context("checking out the head to run the checks")?;
+        Ok(Self {
+            repo: repo.to_path_buf(),
+            dir: dir.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let at = self.dir.display().to_string();
+        let _ = git(&self.repo, &[], &["worktree", "remove", "--force", &at]);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Runs the repository's checks on `head` in a clean checkout at `dir`:
+/// `just check` when its justfile has the recipe, else `command` with
+/// `sh -c`. `Err` says why they did not pass, and any failure to find or
+/// run them is one; report text is never taken for a result.
+fn run_checks(
+    wt: &Path,
+    dir: &Path,
+    head: &str,
+    command: Option<&str>,
+    env: &[(OsString, OsString)],
+) -> std::result::Result<(), String> {
+    let scratch = Scratch::new(wt, dir, head)
+        .map_err(|e| format!("the checks could not run on {}: {e:#}", short(head)))?;
+    let recipes = just_recipes(&scratch.dir)
+        .map_err(|e| format!("the checks could not run on {}: {e}", short(head)))?;
+    let mut cmd = if recipes.iter().any(|r| r == "check") {
+        let mut c = Command::new("just");
+        c.arg("check");
+        c
+    } else if let Some(command) = command.filter(|c| !c.trim().is_empty()) {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    } else {
+        return Err(format!(
+            "no check to run on {}: the justfile has no `check` recipe and no checkCommand is set (kitchn config edit: \"checkCommand\": \"<command>\", globally or under projects.<name>)",
+            short(head)
+        ));
+    };
+    eprintln!(
+        "kitchn: running the checks on {} in {}",
+        short(head),
+        scratch.dir.display()
+    );
+    let status = cmd
+        .env_clear()
+        .envs(check_env(env))
+        .current_dir(&scratch.dir)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("the checks could not start on {}: {e}", short(head)))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the checks failed on {} ({status})", short(head)))
+    }
+}
+
+/// The pass's run for one head: its folder, and its verdict file there.
+fn pass_dir(home: &Home, cook: &TaskId, target: &str, head: &str) -> PathBuf {
+    home.task_dir(cook)
+        .join("pass")
+        .join(format!("{}-{}", short(target), short(head)))
+}
+
+/// The pass's brief for `target..head`.
+fn pass_brief(
+    cook: &TaskMeta,
+    wt: &Path,
+    onto: &str,
+    target: &str,
+    head: &str,
+    count: usize,
+    earlier: Vec<EarlierVerdict>,
+) -> Result<PassBrief> {
+    let mut log = git(
+        wt,
+        &[],
+        &[
+            "log",
+            "--reverse",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            &format!("{target}..{head}"),
+        ],
+    )?;
+    if log.len() > MAX_LOG_BYTES {
+        let mut cut = MAX_LOG_BYTES;
+        while !log.is_char_boundary(cut) {
+            cut = cut.saturating_sub(1);
+        }
+        log.truncate(cut);
+        let _ = write!(
+            log,
+            "\n\n(cut at {MAX_LOG_BYTES} bytes: read the rest with git log)"
+        );
+    }
+    Ok(PassBrief {
+        subject: cook.id.to_string(),
+        worktree: wt.display().to_string(),
+        onto: onto.to_owned(),
+        target: target.to_owned(),
+        head: head.to_owned(),
+        count,
+        role_card: role_card(Card::Pass),
+        log,
+        earlier,
+    })
+}
+
+/// Runs the pass's agent, read only, to the end; its final message.
+fn run_pass(home: &Home, cook: &TaskMeta, brief: &PassBrief, dir: &Path) -> Result<String> {
+    let prompt = Briefs::new()?.render(
+        "pass.md",
+        brief,
+        &crate::memory::for_brief(home, &cook.root, kitchn_core::MemoryFile::Inspector),
+    )?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::write(dir.join("brief.md"), &prompt).context("writing the pass's brief")?;
+    let config = crate::launch::project_config(home, &cook.root)?;
+    let worker =
+        crate::launch::Worker::at_post(&config, Post::Pass, &cook.id, (None, None), Agent::Claude);
+    let out = dir.join("verdict.md");
+    let run = crate::headless::Run {
+        agent: worker.agent,
+        id: Some(worker.run.clone()),
+        worktree: PathBuf::from(&brief.worktree),
+        out: out.clone(),
+        prompt,
+        exit_file: dir.join("exit.code"),
+        bin: crate::launch::agent_bin(worker.agent)?,
+        label: format!("pass {}", cook.id),
+        extra: worker.model_args(),
+    };
+    worker.note_started(home);
+    let (code, ran) = match crate::headless::run_agent(&run, Instant::now()) {
+        Ok(done) => done,
+        Err(e) => {
+            crate::headless::note_ended(&run, 1, (worker.agent, worker.model.clone()));
+            return Err(e);
+        }
+    };
+    crate::headless::note_ended(&run, code, ran);
+    println!();
+    Ok(verdict_of_run(code, &out, &dir.join("agent.log")))
+}
+
+/// What a finished pass run said: its verdict file when the agent exited 0,
+/// else a send back naming the failure. A missing or garbled file is
+/// judged by [`land_checks::verdict`] as no verdict, which also sends back.
+fn verdict_of_run(code: i32, out: &Path, log: &Path) -> String {
+    if code != 0 {
+        return format!(
+            "Verdict: send back\nReasons:\n- the pass's agent failed (exit {code}); its log: {}",
+            log.display()
+        );
+    }
+    fs::read_to_string(out).unwrap_or_default()
+}
+
+/// The repository a worktree pushes to: origin's URL.
+fn origin_url(wt: &Path) -> Result<String> {
+    Ok(git(wt, &[], &["remote", "get-url", "origin"])
+        .context("reading origin's URL")?
+        .trim()
+        .to_owned())
+}
+
+/// The branch of origin `cook` lands on: `onto`, else its base.
+fn target_branch(cook: &TaskMeta, onto: Option<&str>) -> Result<String> {
+    let onto = match onto {
+        Some(o) => o.to_owned(),
+        None => default_onto(cook).with_context(|| {
+            format!(
+                "{} names no origin base: say where with --onto <branch>",
+                cook.id
+            )
+        })?,
+    };
+    let wt = cook
+        .worktree
+        .as_deref()
+        .with_context(|| format!("{} has no worktree", cook.id))?;
+    git(wt, &[], &["check-ref-format", "--branch", &onto])
+        .with_context(|| format!("{onto:?} is not a branch name"))?;
+    Ok(onto)
+}
+
+/// Refuses a review unless `kr_task` (`KR_TASK`) is the sous-chef of
+/// `cook`'s project and, when `rex_block` (`REX_BLOCK`) is set, the call
+/// comes from that sous-chef's recorded pane.
+///
+/// # Errors
+/// For the owner's terminal, a worker, another project's sous-chef, or the
+/// right sous-chef's id from some other pane.
+pub fn review_caller(
+    home: &Home,
+    cook: &TaskMeta,
+    kr_task: Option<&str>,
+    rex_block: Option<&str>,
+) -> Result<()> {
+    use crate::memory::Caller;
+    let project = crate::workspace::project_of(home, &cook.root);
+    let refuse = || {
+        anyhow::anyhow!(
+            "only {project}'s sous-chef records a review, from its own pane: kitchn land {} --reviewed <sha>",
+            cook.id
+        )
+    };
+    match Caller::of(home, kr_task)? {
+        Caller::SousChef { project: p } if p == project => {}
+        Caller::Owner | Caller::SousChef { .. } | Caller::Worker(_) => return Err(refuse()),
+    }
+    let Some(block) = rex_block.filter(|b| !b.is_empty()) else {
+        return Ok(());
+    };
+    let recorded = crate::sous::Sous::new(home, &project)
+        .meta()
+        .and_then(|m| m.block);
+    if recorded.as_ref().map(kitchn_core::BlockId::as_str) == Some(block) {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
+}
+
+/// Records `rev` as `cook`'s reviewed head for landing on `onto` (default:
+/// its base) in its worktree's repository; the full hash. The caller is
+/// checked first, by [`review_caller`].
+///
+/// # Errors
+/// When `rev` names no commit in the cook's worktree, `onto` is no branch
+/// name, or the record cannot be saved.
+pub fn record_reviewed(
+    home: &Home,
+    cook: &TaskId,
+    rev: &str,
+    onto: Option<&str>,
+) -> Result<String> {
+    let meta = home.load(cook)?;
+    let wt = meta
+        .worktree
+        .clone()
+        .with_context(|| format!("{cook} has no worktree"))?;
+    let sha = commit_of(&wt, rev)?;
+    let onto = target_branch(&meta, onto)?;
+    let repo = origin_url(&wt)?;
+    home.update(cook, |m| {
+        m.extra.insert(REVIEWED_HEAD.into(), sha.clone().into());
+        m.extra.insert(REVIEWED_ONTO.into(), onto.clone().into());
+        m.extra.insert(REVIEWED_REPO.into(), repo.clone().into());
+        m.extra.insert(REVIEWED_BY.into(), BY_SOUS.into());
+    })?;
+    Ok(sha)
+}
+
+/// The reviewed head of `cook`, when its review approved landing on `onto`
+/// in the repository behind `wt`'s origin; `Err` inside says why not.
+fn review_for(
+    cook: &TaskMeta,
+    wt: &Path,
+    onto: &str,
+) -> Result<std::result::Result<String, Vec<String>>> {
+    let (Some(reviewed), Some(reviewed_onto), Some(reviewed_repo)) = (
+        cook.extra_str(REVIEWED_HEAD),
+        cook.extra_str(REVIEWED_ONTO),
+        cook.extra_str(REVIEWED_REPO),
+    ) else {
+        return Ok(Err(vec![format!(
+            "{} has no reviewed head: once you have reviewed it, record it with kitchn land {} --reviewed <sha> [--onto <branch>]",
+            cook.id, cook.id
+        )]));
+    };
+    let repo = origin_url(wt)?;
+    let mut elsewhere = Vec::new();
+    if reviewed_onto != onto {
+        elsewhere.push(format!(
+            "the review approved landing on {reviewed_onto}, not {onto}: review it for {onto}, then kitchn land {} --reviewed <sha> --onto {onto}",
+            cook.id
+        ));
+    }
+    if reviewed_repo != repo {
+        elsewhere.push(format!(
+            "the review was for the repository at {reviewed_repo}; origin is now {repo}"
+        ));
+    }
+    Ok(if elsewhere.is_empty() {
+        Ok(reviewed)
+    } else {
+        Err(elsewhere)
+    })
+}
+
+/// A refusal for each merge commit in `target..head`: a merge's diff shows
+/// no added lines to check, and squash for landing leaves none.
+fn merges_in(wt: &Path, target: &str, head: &str) -> Result<Vec<String>> {
+    let list = git(
+        wt,
+        &[],
+        &["rev-list", "--merges", &format!("{target}..{head}")],
+    )?;
+    Ok(list
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|m| {
+            format!(
+                "{} is a merge commit: squash for landing leaves none, so every added line is checked",
+                short(m)
+            )
+        })
+        .collect())
+}
+
+/// A branch that passed the fixed checks.
+struct Checked {
+    wt: PathBuf,
+    onto: String,
+    head: String,
+    target: String,
+    commits: Vec<Commit>,
+}
+
+/// The fixed layer: everything kitchn checks itself before the pass. `Err`
+/// inside holds the reasons it is refused.
+fn fixed_layer(
+    home: &Home,
+    cook: &TaskMeta,
+    onto: Option<&str>,
+    policy: &Policy,
+    env: &Env,
+) -> Result<std::result::Result<Checked, Vec<String>>> {
+    let wt = cook
+        .worktree
+        .clone()
+        .with_context(|| format!("{} has no worktree", cook.id))?;
+    let branch = cook
+        .branch
+        .clone()
+        .with_context(|| format!("{} has no branch", cook.id))?;
+    let onto = target_branch(cook, onto)?;
+    let head = commit_of(&wt, &format!("refs/heads/{branch}"))?;
+    let reviewed = match review_for(cook, &wt, &onto)? {
+        Ok(r) => r,
+        Err(why) => return Ok(Err(why)),
+    };
+    let heads = remote_heads(&wt, env, &[&onto, &branch])?;
+    let Some(Some(target)) = heads.first().cloned() else {
+        return Ok(Err(vec![format!(
+            "origin has no branch {onto}: landing creates no branch"
+        )]));
+    };
+    let pushed = heads.get(1).cloned().flatten();
+    fetch(&wt, env, &onto, pushed.is_some().then_some(branch.as_str()))?;
+
+    let mut refused = Vec::new();
+    if tree_of(&wt, &head)? != tree_of(&wt, &reviewed)? {
+        refused.push(format!(
+            "the tree at {} is not the reviewed one ({}): review it again, then kitchn land {} --reviewed <sha>",
+            short(&head),
+            short(&reviewed),
+            cook.id
+        ));
+    }
+    let fast_forward = is_ancestor(&wt, &target, &head)?;
+    if !fast_forward {
+        refused.push(format!(
+            "{} is not a fast-forward of origin/{onto} ({}): squash for landing rebases onto it",
+            short(&head),
+            short(&target)
+        ));
+    }
+    if let Some(p) = &pushed
+        && !is_ancestor(&wt, p, &head)?
+    {
+        refused.push(format!(
+            "origin/{branch} ({}) has commits {} rewrote: pushed commits are never rewritten",
+            short(p),
+            short(&head)
+        ));
+    }
+    let merges = if fast_forward {
+        merges_in(&wt, &target, &head)?
+    } else {
+        Vec::new()
+    };
+    refused.extend(merges.iter().cloned());
+    let commits = if fast_forward && merges.is_empty() {
+        read_commits(&wt, &target, &head)?
+    } else {
+        Vec::new()
+    };
+    if fast_forward && merges.is_empty() && commits.is_empty() {
+        refused.push(format!(
+            "origin/{onto} already has {}: nothing to land",
+            short(&head)
+        ));
+    }
+    refused.extend(
+        land_checks::check(&commits, &policy.deny_names)
+            .iter()
+            .map(ToString::to_string),
+    );
+    if refused.is_empty() {
+        let dir = home.task_dir(&cook.id).join("land-check");
+        if let Err(why) = run_checks(
+            &wt,
+            &dir,
+            &head,
+            policy.check_command.as_deref(),
+            &policy.env,
+        ) {
+            refused.push(why);
+        }
+    }
+    if !refused.is_empty() {
+        return Ok(Err(refused));
+    }
+    Ok(Ok(Checked {
+        wt,
+        onto,
+        head,
+        target,
+        commits,
+    }))
+}
+
+/// The verdict of a new run of `pass` on `c`, kept in its folder. Any
+/// verdict file from an earlier run goes first: a landing never pushes on
+/// a verdict this run did not give.
+fn pass_verdict(
+    home: &Home,
+    cook: &TaskMeta,
+    c: &Checked,
+    history: &[Judged],
+    pass: impl FnOnce(&PassBrief, &Path) -> Result<String>,
+) -> Result<(String, PathBuf)> {
+    let dir = pass_dir(home, &cook.id, &c.target, &c.head);
+    let kept = dir.join("verdict.md");
+    match fs::remove_file(&kept) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("removing the old {}", kept.display()));
+        }
+    }
+    let brief = pass_brief(
+        cook,
+        &c.wt,
+        &c.onto,
+        &c.target,
+        &c.head,
+        c.commits.len(),
+        earlier_for_brief(history),
+    )?;
+    let t = pass(&brief, &dir)?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::write(&kept, &t).with_context(|| format!("writing {}", kept.display()))?;
+    Ok((t, kept))
+}
+
+/// Pushes `c` without force, checks origin serves it, and records it.
+fn push(home: &Home, cook: &TaskMeta, c: &Checked, env: &Env) -> Result<()> {
+    let (head, onto) = (&c.head, &c.onto);
+    // No force: a target that moved since the fetch refuses the push.
+    git(
+        &c.wt,
+        env,
+        &["push", "-q", "origin", &format!("{head}:refs/heads/{onto}")],
+    )
+    .with_context(|| format!("pushing {} to origin/{onto}", short(head)))?;
+    let served = remote_heads(&c.wt, env, &[onto])?
+        .first()
+        .cloned()
+        .flatten();
+    if served.as_deref() != Some(head.as_str()) {
+        bail!(
+            "pushed {}, but origin/{onto} now serves {served:?}",
+            short(head)
+        );
+    }
+    home.update(&cook.id, |m| {
+        m.extra.insert(
+            LANDED.into(),
+            serde_json::json!({ "head": head, "onto": onto, "at": crate::util::now_utc() }),
+        );
+    })?;
+    Ok(())
+}
+
+/// Lands `cook` in `home`: the fixed checks, then the pass (`pass` runs
+/// it, every time; no verdict is a send back), then the push unless
+/// `dry_run`. `env` carries the project's git credentials.
+///
+/// # Errors
+/// When git, the record or the pass cannot run: never a silent success.
+pub fn land_in(
+    home: &Home,
+    cook: &TaskMeta,
+    onto: Option<&str>,
+    dry_run: bool,
+    policy: &Policy,
+    env: &Env,
+    pass: impl FnOnce(&PassBrief, &Path) -> Result<String>,
+) -> Result<Outcome> {
+    if cook.role != Role::Cook {
+        bail!("{} is a {}; only a cook's branch lands", cook.id, cook.role);
+    }
+    let c = match fixed_layer(home, cook, onto, policy, env)? {
+        Ok(c) => c,
+        Err(why) => return Ok(Outcome::Refused(why)),
+    };
+    let history = judged(home, &cook.id)?;
+    let spent = history.iter().filter(|j| j.judgement.sent_back()).count() >= MAX_SEND_BACKS;
+    let decided = policy
+        .decided
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty());
+    if policy.decided.is_some() && decided.is_none() {
+        return Ok(Outcome::Refused(vec![
+            "--decided needs the reason you land over the pass".to_owned(),
+        ]));
+    }
+    if decided.is_some() && !spent {
+        return Ok(Outcome::Refused(vec![format!(
+            "the pass still decides: --decided is for after it has sent {} back {MAX_SEND_BACKS} times",
+            cook.id
+        )]));
+    }
+    let (text, kept) = pass_verdict(home, cook, &c, &history, pass)?;
+    let landing = Landing {
+        head: c.head.clone(),
+        onto: c.onto.clone(),
+        count: c.commits.len(),
+    };
+    let (judgement, reasons) = match land_checks::verdict(&text) {
+        None => (
+            Judgement::NoVerdict,
+            format!("the pass gave no verdict: read {}", kept.display()),
+        ),
+        Some(Verdict::SendBack(reasons)) => (Judgement::SendBack, reasons),
+        Some(Verdict::Pass) => (Judgement::Pass, String::new()),
+    };
+    let judged_now = |judgement, reasons: &str| Judged {
+        at: crate::util::now_utc(),
+        head: c.head.clone(),
+        judgement,
+        reasons: reasons.to_owned(),
+    };
+    note_judged(home, &cook.id, &judged_now(judgement, &reasons))?;
+    if judgement.sent_back() {
+        let Some(why) = decided else {
+            return Ok(if spent {
+                Outcome::Undecided(reasons)
+            } else {
+                Outcome::SentBack(reasons)
+            });
+        };
+        if !dry_run {
+            note_judged(home, &cook.id, &judged_now(Judgement::Decided, why))?;
+        }
+    }
+    if dry_run {
+        return Ok(Outcome::Ready(landing));
+    }
+    push(home, cook, &c, env)?;
+    Ok(Outcome::Landed(landing))
+}
+
+/// What to install from the landed commit, as commands for the owner.
+fn install_hint(wt: &Path) -> Vec<String> {
+    if just_recipes(wt).is_ok_and(|r| r.iter().any(|r| r == "install")) {
+        return vec!["just install".to_owned()];
+    }
+    let Ok(crates) = fs::read_dir(wt.join("crates")) else {
+        return Vec::new();
+    };
+    let mut bins: Vec<String> = crates
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join("src/main.rs").is_file())
+        .map(|e| {
+            format!(
+                "cargo install --locked --path crates/{}",
+                e.file_name().to_string_lossy()
+            )
+        })
+        .collect();
+    bins.sort();
+    bins
+}
+
+/// Says the pass sent `cook` back, on stderr, in its activity and to the
+/// sous-chef; a failed delivery is a warning. `undecided`: it has spent its
+/// send backs, so the sous-chef decides and says so.
+fn sent_back(home: &Home, cook: &TaskMeta, reasons: &str, undecided: bool) {
+    let id = &cook.id;
+    let text = if undecided {
+        format!(
+            "kitchn: the pass sent back {id} again, after {MAX_SEND_BACKS} send backs; nothing \
+             was pushed, and it no longer decides alone. You decide, and say so: tell the cook \
+             what to change, or land it over the pass with `kitchn land {id} --decided \"<why>\"`. \
+             Its reasons:\n{reasons}"
+        )
+    } else {
+        format!("kitchn: the pass sent back {id}; nothing was pushed. Its reasons:\n{reasons}")
+    };
+    eprintln!("{text}");
+    crate::activity::note(
+        home,
+        cook,
+        kitchn_core::ActivityKind::Guard,
+        if undecided {
+            "the pass sent the history back again; the sous-chef decides"
+        } else {
+            "the pass sent the history back; nothing was pushed"
+        },
+    );
+    if let Err(e) = crate::sous::tell(
+        &cook.root,
+        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Pass),
+        &text,
+    ) {
+        eprintln!("kitchn: the sous-chef was not told: {e:#}");
+    }
+}
+
+/// Says `cook` landed as `l` (with the sous-chef's decision, if any), in its
+/// activity and on stdout, and what to install.
+fn landed(home: &Home, cook: &TaskMeta, l: &Landing, decided: Option<&str>) {
+    let id = &cook.id;
+    crate::activity::note(
+        home,
+        cook,
+        kitchn_core::ActivityKind::Event,
+        &match decided {
+            Some(why) => format!(
+                "landed {} on {}, the sous-chef's decision after the pass's send backs: {why}",
+                short(&l.head),
+                l.onto
+            ),
+            None => format!("landed {} on {}", short(&l.head), l.onto),
+        },
+    );
+    println!(
+        "{id} landed: {} commit{} onto {} at {}",
+        l.count,
+        if l.count == 1 { "" } else { "s" },
+        l.onto,
+        l.head
+    );
+    let wt = cook.worktree.clone().unwrap_or_default();
+    let hint = install_hint(&wt);
+    if hint.is_empty() {
+        println!("Nothing to install: the repository names no install step.");
+    } else {
+        println!(
+            "To install it, in a checkout of {} at {}:",
+            l.onto,
+            short(&l.head)
+        );
+        for h in hint {
+            println!("  {h}");
+        }
+    }
+}
+
+/// `kitchn land`.
+///
+/// # Errors
+/// When the landing is refused or sent back (exit 1), or cannot run.
+pub fn run(args: &LandArgs) -> Result<()> {
+    let home = Home::from_env()?;
+    let id = TaskId::new(&args.task)?;
+    let cook = home.load(&id)?;
+    if let Some(rev) = &args.reviewed {
+        review_caller(
+            &home,
+            &cook,
+            std::env::var("KR_TASK").ok().as_deref(),
+            std::env::var("REX_BLOCK").ok().as_deref(),
+        )?;
+        let sha = record_reviewed(&home, &id, rev, args.onto.as_deref())?;
+        let onto = home.load(&id)?.extra_str(REVIEWED_ONTO).unwrap_or_default();
+        println!("{id}: reviewed head {sha} for {onto}; kitchn land {id} lands it");
+        return Ok(());
+    }
+    if args.decided.is_some() {
+        review_caller(
+            &home,
+            &cook,
+            std::env::var("KR_TASK").ok().as_deref(),
+            std::env::var("REX_BLOCK").ok().as_deref(),
+        )
+        .context("only the project's sous-chef lands over the pass")?;
+    }
+    crate::account::use_root(&home, &cook.root)?;
+    let project = crate::workspace::project_of(&home, &cook.root);
+    let env = crate::account::wrapper_dir(&home, &project)?
+        .map(|d| crate::account::tab_env(&d))
+        .unwrap_or_default();
+    let config = Config::load(&home)?.for_project(&project);
+    let policy = Policy {
+        deny_names: config.deny_names.clone(),
+        check_command: config.check_command.clone(),
+        env: std::env::vars_os().collect(),
+        decided: args.decided.clone(),
+    };
+    let outcome = land_in(
+        &home,
+        &cook,
+        args.onto.as_deref(),
+        args.dry_run,
+        &policy,
+        &env,
+        |brief, dir| run_pass(&home, &cook, brief, dir),
+    )?;
+    match outcome {
+        Outcome::Refused(why) => {
+            eprintln!("kitchn: {id} does not land:");
+            for w in &why {
+                eprintln!("  - {w}");
+            }
+            Err(crate::util::Exit(1).into())
+        }
+        Outcome::SentBack(reasons) => {
+            sent_back(&home, &cook, &reasons, false);
+            Err(crate::util::Exit(1).into())
+        }
+        Outcome::Undecided(reasons) => {
+            sent_back(&home, &cook, &reasons, true);
+            Err(crate::util::Exit(1).into())
+        }
+        Outcome::Ready(l) => {
+            println!(
+                "{id} would land: {} commit{} onto {} at {} (dry run: nothing pushed)",
+                l.count,
+                if l.count == 1 { "" } else { "s" },
+                l.onto,
+                short(&l.head)
+            );
+            Ok(())
+        }
+        Outcome::Landed(l) => {
+            landed(&home, &cook, &l, args.decided.as_deref());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kitchn_core::Agent;
+
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        crate::repo::run(
+            "git",
+            &[
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ],
+                args,
+            ]
+            .concat(),
+            Some(dir),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"))
+        .trim()
+        .to_owned()
+    }
+
+    /// A house with one cook on branch `cook` from `origin/main`, its
+    /// remote a bare repository, its work committed and reviewed.
+    struct Kit {
+        _tmp: tempfile::TempDir,
+        home: Home,
+        wt: PathBuf,
+        remote: PathBuf,
+        cook: TaskMeta,
+    }
+
+    /// The policy every kit lands under: a check that reads the head's
+    /// checkout, so it fails on a checkout without the basket.
+    fn policy() -> Policy {
+        Policy {
+            deny_names: Vec::new(),
+            check_command: Some("test -f basket.txt".into()),
+            env: plain_env(),
+            decided: None,
+        }
+    }
+
+    /// `PATH` and `HOME` from the test's own environment, and nothing else.
+    fn plain_env() -> Vec<(OsString, OsString)> {
+        ["PATH", "HOME"]
+            .into_iter()
+            .filter_map(|n| std::env::var_os(n).map(|v| (n.into(), v)))
+            .collect()
+    }
+
+    fn pairs(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        vars.iter()
+            .map(|(n, v)| ((*n).into(), (*v).into()))
+            .collect()
+    }
+
+    const GOOD: &str =
+        "feat(shop): add the basket\n\nShoppers keep what they picked between pages.";
+
+    impl Kit {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let remote = tmp.path().join("remote.git");
+            let wt = tmp.path().join("wt");
+            fs::create_dir_all(&remote).unwrap_or_else(|e| unreachable!("{e}"));
+            sh(&remote, &["init", "-q", "--bare"]);
+            fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+            sh(&wt, &["init", "-q"]);
+            sh(
+                &wt,
+                &["remote", "add", "origin", &remote.display().to_string()],
+            );
+            sh(
+                &wt,
+                &["commit", "-q", "--allow-empty", "-m", "chore: start"],
+            );
+            sh(&wt, &["push", "-q", "origin", "main"]);
+            sh(&wt, &["switch", "-q", "-c", "cook"]);
+            let home = Home::new(tmp.path().join("kr"));
+            let mut extra = BTreeMap::new();
+            extra.insert("base".into(), "origin/main".into());
+            let cook = TaskMeta {
+                id: TaskId::new("shop-basket").unwrap_or_else(|e| unreachable!("{e}")),
+                role: Role::Cook,
+                repo: "acme/shop".into(),
+                root: wt.clone(),
+                worktree: Some(wt.clone()),
+                agent: Agent::Claude,
+                window: None,
+                block: None,
+                issue: None,
+                pr: None,
+                branch: Some("cook".into()),
+                subject: None,
+                created_at: None,
+                released_at: None,
+                done: None,
+                extra,
+            };
+            home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+            let kit = Self {
+                _tmp: tmp,
+                home,
+                wt,
+                remote,
+                cook,
+            };
+            kit.commit("basket.txt", "a basket\n", GOOD);
+            kit.reviewed();
+            kit
+        }
+
+        fn commit(&self, file: &str, text: &str, message: &str) -> String {
+            fs::write(self.wt.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
+            sh(&self.wt, &["add", file]);
+            sh(&self.wt, &["commit", "-q", "-m", message]);
+            self.head()
+        }
+
+        fn head(&self) -> String {
+            sh(&self.wt, &["rev-parse", "HEAD"])
+        }
+
+        /// Records the head as reviewed, as the sous-chef does.
+        fn reviewed(&self) {
+            record_reviewed(&self.home, &self.cook.id, &self.head(), None)
+                .unwrap_or_else(|e| unreachable!("{e:#}"));
+        }
+
+        fn remote_main(&self) -> String {
+            sh(&self.remote, &["rev-parse", "main"])
+        }
+
+        fn land(&self, dry_run: bool, verdict: &str) -> Outcome {
+            let cook = self
+                .home
+                .load(&self.cook.id)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            land_in(
+                &self.home,
+                &cook,
+                None,
+                dry_run,
+                &policy(),
+                &[],
+                |brief, _| {
+                    assert!(
+                        brief.log.contains("feat(shop): add the basket"),
+                        "{}",
+                        brief.log
+                    );
+                    Ok(verdict.to_owned())
+                },
+            )
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+        }
+
+        fn refused(&self) -> Vec<String> {
+            match self.land(false, "Verdict: pass") {
+                Outcome::Refused(why) => why,
+                other => unreachable!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_reviewed_branch_lands_on_the_bare_remote() {
+        let k = Kit::new();
+        let head = k.head();
+        let before = k.remote_main();
+        assert_eq!(
+            k.land(true, "Verdict: pass"),
+            Outcome::Ready(Landing {
+                head: head.clone(),
+                onto: "main".into(),
+                count: 1
+            })
+        );
+        assert_eq!(k.remote_main(), before, "a dry run pushes nothing");
+        assert_eq!(
+            k.land(false, "Verdict: pass"),
+            Outcome::Landed(Landing {
+                head: head.clone(),
+                onto: "main".into(),
+                count: 1
+            })
+        );
+        assert_eq!(k.remote_main(), head);
+        let saved = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(saved.extra.get(LANDED).is_some_and(|l| l["head"] == head));
+    }
+
+    #[test]
+    fn every_landing_runs_the_pass_and_an_old_verdict_counts_for_nothing() {
+        let k = Kit::new();
+        assert!(matches!(k.land(true, "Verdict: pass"), Outcome::Ready(_)));
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let before = k.remote_main();
+        // The earlier pass left "Verdict: pass"; this run writes nothing.
+        let mut saw_old = None;
+        let again = land_in(&k.home, &cook, None, false, &policy(), &[], |_, dir| {
+            saw_old = Some(dir.join("verdict.md").exists());
+            Ok(String::new())
+        })
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(
+            saw_old,
+            Some(false),
+            "the old verdict is gone before the run"
+        );
+        assert!(
+            matches!(&again, Outcome::SentBack(r) if r.contains("no verdict")),
+            "{again:?}"
+        );
+        assert_eq!(k.remote_main(), before);
+        // A garbled verdict sends back too.
+        let garbled = k.land(false, "Looks fine to me.");
+        assert!(matches!(garbled, Outcome::SentBack(_)), "{garbled:?}");
+        assert_eq!(k.remote_main(), before);
+    }
+
+    #[test]
+    fn a_failed_pass_run_is_a_send_back_whatever_it_wrote() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let out = tmp.path().join("verdict.md");
+        let log = tmp.path().join("agent.log");
+        fs::write(&out, "Verdict: pass\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let failed = verdict_of_run(2, &out, &log);
+        assert!(
+            matches!(land_checks::verdict(&failed), Some(Verdict::SendBack(r)) if r.contains("exit 2")),
+            "{failed}"
+        );
+        assert_eq!(
+            land_checks::verdict(&verdict_of_run(0, &out, &log)),
+            Some(Verdict::Pass)
+        );
+        let missing = verdict_of_run(0, &tmp.path().join("none.md"), &log);
+        assert_eq!(land_checks::verdict(&missing), None);
+    }
+
+    #[test]
+    fn a_merge_commit_in_the_range_is_refused() {
+        let k = Kit::new();
+        sh(&k.wt, &["switch", "-q", "-c", "side", "main"]);
+        k.commit(
+            "side.txt",
+            "side\n",
+            "feat(shop): add a side\n\nShoppers asked.",
+        );
+        sh(&k.wt, &["switch", "-q", "cook"]);
+        sh(
+            &k.wt,
+            &["merge", "-q", "--no-ff", "-m", "chore: merge side", "side"],
+        );
+        let merge = k.head();
+        k.reviewed();
+        let before = k.remote_main();
+        let why = k.refused();
+        assert!(
+            why.iter()
+                .any(|w| w.starts_with(short(&merge)) && w.contains("is a merge commit")),
+            "{why:?}"
+        );
+        assert_eq!(k.remote_main(), before);
+    }
+
+    #[test]
+    fn a_send_back_blocks_the_push() {
+        let k = Kit::new();
+        let before = k.remote_main();
+        let back = "Verdict: send back\nReasons:\n- abc: two changes in one commit";
+        assert_eq!(k.land(false, back), Outcome::SentBack(back.into()));
+        assert_eq!(k.remote_main(), before);
+        // A verdict the pass did not give is a send back.
+        let k = Kit::new();
+        let before = k.remote_main();
+        assert!(matches!(
+            k.land(false, "Looks fine."),
+            Outcome::SentBack(why) if why.contains("no verdict")
+        ));
+        assert_eq!(k.remote_main(), before);
+    }
+
+    /// Lands `k` with `decided`, the pass saying `verdict`; the brief it got.
+    fn land_deciding(
+        k: &Kit,
+        dry_run: bool,
+        decided: Option<&str>,
+        verdict: &str,
+    ) -> (Outcome, Option<PassBrief>) {
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut seen = None;
+        let out = land_in(
+            &k.home,
+            &cook,
+            None,
+            dry_run,
+            &Policy {
+                decided: decided.map(str::to_owned),
+                ..policy()
+            },
+            &[],
+            |brief, _| {
+                seen = Some(brief.clone());
+                Ok(verdict.to_owned())
+            },
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        (out, seen)
+    }
+
+    #[test]
+    fn the_pass_reads_its_earlier_verdicts_on_the_task() {
+        let k = Kit::new();
+        let (_, first) = land_deciding(&k, true, None, "Verdict: send back\nReasons:\n- split it");
+        assert!(first.is_some_and(|b| b.earlier.is_empty()));
+        let (_, second) = land_deciding(&k, true, None, "Verdict: pass");
+        let earlier = second.map(|b| b.earlier).unwrap_or_default();
+        assert_eq!(earlier.len(), 1, "{earlier:?}");
+        assert_eq!(
+            earlier.first().map(|e| e.verdict.as_str()),
+            Some("send back")
+        );
+        assert!(
+            earlier
+                .first()
+                .is_some_and(|e| e.reasons.contains("  - split it")),
+            "{earlier:?}"
+        );
+        let (_, third) = land_deciding(&k, true, None, "Verdict: pass");
+        let said: Vec<_> = third
+            .map(|b| b.earlier.into_iter().map(|e| e.verdict).collect())
+            .unwrap_or_default();
+        assert_eq!(said, ["send back", "pass"]);
+    }
+
+    #[test]
+    fn earlier_verdicts_in_a_brief_are_the_newest_and_cut_short() {
+        let history: Vec<Judged> = (0..8)
+            .map(|n| Judged {
+                at: String::new(),
+                head: format!("{n}{}", "a".repeat(39)),
+                judgement: Judgement::SendBack,
+                reasons: "é".repeat(EARLIER_BYTES),
+            })
+            .collect();
+        let shown = earlier_for_brief(&history);
+        let heads: Vec<_> = shown.iter().map(|e| e.head.as_str()).collect();
+        assert_eq!(
+            heads,
+            [
+                "3aaaaaaaaaaa",
+                "4aaaaaaaaaaa",
+                "5aaaaaaaaaaa",
+                "6aaaaaaaaaaa",
+                "7aaaaaaaaaaa"
+            ]
+        );
+        // Cut on a character boundary, indented, marked as cut.
+        assert!(
+            shown
+                .iter()
+                .all(|e| e.reasons.starts_with("  é") && e.reasons.ends_with(" …")),
+            "{shown:?}"
+        );
+        assert!(earlier_for_brief(&[]).is_empty());
+        assert_eq!(brief_reasons("- a\n\n- b", 100), "  - a\n  - b");
+    }
+
+    #[test]
+    fn after_two_send_backs_the_pass_stops_deciding_alone() {
+        let k = Kit::new();
+        let before = k.remote_main();
+        let back = "Verdict: send back\nReasons:\n- abc: two changes in one commit";
+        assert!(matches!(
+            land_deciding(&k, false, None, back).0,
+            Outcome::SentBack(_)
+        ));
+        // No verdict counts as a send back.
+        assert!(matches!(
+            land_deciding(&k, false, None, "fine").0,
+            Outcome::SentBack(_)
+        ));
+        let third = land_deciding(&k, false, None, back).0;
+        assert_eq!(third, Outcome::Undecided(back.into()));
+        assert_eq!(k.remote_main(), before, "nothing pushed without a decision");
+        // A pass still lands on its own.
+        let k2 = Kit::new();
+        for _ in 0..2 {
+            land_deciding(&k2, true, None, back);
+        }
+        assert!(matches!(
+            land_deciding(&k2, false, None, "Verdict: pass").0,
+            Outcome::Landed(_)
+        ));
+    }
+
+    #[test]
+    fn the_sous_chef_decides_only_once_the_pass_has_spent_its_send_backs() {
+        let k = Kit::new();
+        let before = k.remote_main();
+        let back = "Verdict: send back\nReasons:\n- abc: split it";
+        let early = land_deciding(&k, false, Some("the split costs more than it gives"), back).0;
+        assert!(
+            matches!(&early, Outcome::Refused(w) if w.iter().any(|w| w.contains("the pass still decides"))),
+            "{early:?}"
+        );
+        for _ in 0..2 {
+            land_deciding(&k, false, None, back);
+        }
+        let blank = land_deciding(&k, false, Some("  "), back).0;
+        assert!(
+            matches!(&blank, Outcome::Refused(w) if w.iter().any(|w| w.contains("needs the reason"))),
+            "{blank:?}"
+        );
+        assert_eq!(k.remote_main(), before);
+        let dry = land_deciding(&k, true, Some("one change, says why"), back).0;
+        assert!(matches!(dry, Outcome::Ready(_)), "{dry:?}");
+        assert_eq!(k.remote_main(), before, "a dry run pushes nothing");
+        let landed = land_deciding(&k, false, Some("one change, says why"), back).0;
+        assert!(matches!(landed, Outcome::Landed(_)), "{landed:?}");
+        assert_eq!(k.remote_main(), k.head());
+        let history = judged(&k.home, &k.cook.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(
+            history.last().map(|j| (j.judgement, j.reasons.as_str())),
+            Some((Judgement::Decided, "one change, says why"))
+        );
+    }
+
+    #[test]
+    fn a_verdict_history_that_does_not_read_is_an_error() {
+        let k = Kit::new();
+        let path = verdicts_path(&k.home, &k.cook.id);
+        fs::create_dir_all(path.parent().unwrap_or(&path)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(&path, "not json\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(judged(&k.home, &k.cook.id).is_err());
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            land_in(&k.home, &cook, None, true, &policy(), &[], |_, _| Ok(
+                "Verdict: pass".into()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_tree_other_than_the_reviewed_one_is_refused() {
+        let k = Kit::new();
+        k.commit(
+            "basket.txt",
+            "a bigger basket\n",
+            "fix(shop): keep the basket's size",
+        );
+        let why = k.refused();
+        assert!(
+            why.iter().any(|w| w.contains("is not the reviewed one")),
+            "{why:?}"
+        );
+        // The same tree under a reworded commit lands: the tree is what was reviewed.
+        let k = Kit::new();
+        sh(
+            &k.wt,
+            &[
+                "commit",
+                "-q",
+                "--amend",
+                "-m",
+                "feat(shop): add a basket\n\nShoppers keep their picks.",
+            ],
+        );
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let out = land_in(&k.home, &cook, None, false, &policy(), &[], |_, _| {
+            Ok("Verdict: pass".into())
+        })
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(matches!(out, Outcome::Landed(_)), "{out:?}");
+    }
+
+    #[test]
+    fn a_push_that_is_not_a_fast_forward_is_refused() {
+        let k = Kit::new();
+        // Someone else lands on main first.
+        let other = k.wt.parent().map(|p| p.join("other")).unwrap_or_default();
+        sh(
+            k.wt.parent().unwrap_or(&k.wt),
+            &["clone", "-q", &k.remote.display().to_string(), "other"],
+        );
+        fs::write(other.join("news.txt"), "news\n").unwrap_or_else(|e| unreachable!("{e}"));
+        sh(&other, &["add", "news.txt"]);
+        sh(&other, &["commit", "-q", "-m", "docs: add the news"]);
+        sh(&other, &["push", "-q", "origin", "main"]);
+        let theirs = k.remote_main();
+        let why = k.refused();
+        assert!(
+            why.iter()
+                .any(|w| w.contains("is not a fast-forward of origin/main")),
+            "{why:?}"
+        );
+        assert_eq!(k.remote_main(), theirs);
+    }
+
+    #[test]
+    fn a_rewritten_pushed_commit_is_refused() {
+        let k = Kit::new();
+        sh(&k.wt, &["push", "-q", "origin", "cook"]);
+        sh(
+            &k.wt,
+            &[
+                "commit",
+                "-q",
+                "--amend",
+                "-m",
+                "feat(shop): add a basket\n\nShoppers keep their picks.",
+            ],
+        );
+        k.reviewed();
+        let before = k.remote_main();
+        let why = k.refused();
+        assert!(
+            why.iter()
+                .any(|w| w.contains("pushed commits are never rewritten")),
+            "{why:?}"
+        );
+        assert_eq!(k.remote_main(), before);
+    }
+
+    #[test]
+    fn fixed_check_failures_name_the_commit_and_line() {
+        let k = Kit::new();
+        let bad = k.commit("b.txt", "b\n", "Add more stuff");
+        k.reviewed();
+        let why = k.refused();
+        assert_eq!(
+            why,
+            [format!(
+                "{} message line 1: not a Conventional Commit subject of at most 72 characters: Add more stuff",
+                short(&bad)
+            )]
+        );
+        // The deny list reaches added lines.
+        let k = Kit::new();
+        k.commit(
+            "c.txt",
+            "for Initech\n",
+            "feat(shop): add a note\n\nThe shop needs one.",
+        );
+        k.reviewed();
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let out = land_in(
+            &k.home,
+            &cook,
+            None,
+            false,
+            &Policy {
+                deny_names: vec!["initech".into()],
+                ..policy()
+            },
+            &[],
+            |_, _| Ok("Verdict: pass".into()),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            matches!(&out, Outcome::Refused(why) if why.iter().any(|w| w.contains("c.txt:1"))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn no_reviewed_head_no_checks_or_nothing_new_is_refused() {
+        let k = Kit::new();
+        k.home
+            .update(&k.cook.id, |m| {
+                m.extra.remove(REVIEWED_HEAD);
+            })
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            k.refused()
+                .iter()
+                .any(|w| w.contains("has no reviewed head"))
+        );
+
+        let k = Kit::new();
+        assert!(matches!(k.land(false, "Verdict: pass"), Outcome::Landed(_)));
+        assert!(k.refused().iter().any(|w| w.contains("nothing to land")));
+    }
+
+    #[test]
+    fn only_a_cook_lands_and_the_target_must_exist() {
+        let k = Kit::new();
+        let mut not_cook = k.cook.clone();
+        not_cook.role = Role::Commis;
+        assert!(
+            land_in(
+                &k.home,
+                &not_cook,
+                None,
+                false,
+                &policy(),
+                &[],
+                |_, _| unreachable!()
+            )
+            .is_err()
+        );
+        // Reviewed for a branch origin does not have.
+        record_reviewed(&k.home, &k.cook.id, "HEAD", Some("release"))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let out = land_in(
+            &k.home,
+            &cook,
+            Some("release"),
+            false,
+            &policy(),
+            &[],
+            |_, _| unreachable!(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("no branch release"))),
+            "{out:?}"
+        );
+        assert!(
+            land_in(
+                &k.home,
+                &cook,
+                Some("bad..name"),
+                false,
+                &policy(),
+                &[],
+                |_, _| unreachable!()
+            )
+            .is_err()
+        );
+    }
+
+    fn land_with(k: &Kit, policy: &Policy) -> Outcome {
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        land_in(&k.home, &cook, None, false, policy, &[], |_, _| {
+            Ok("Verdict: pass".into())
+        })
+        .unwrap_or_else(|e| unreachable!("{e:#}"))
+    }
+
+    #[test]
+    fn failing_checks_refuse_whatever_the_report_says() {
+        let k = Kit::new();
+        let before = k.remote_main();
+        let head = k.head();
+        // A report claiming a pass at the head counts for nothing.
+        fs::write(
+            k.wt.join(kitchn_core::COOK_REPORT),
+            format!("Head: {head}\nChecks (at {head}): passed\n"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let failing = Policy {
+            check_command: Some("exit 3".into()),
+            ..policy()
+        };
+        let out = land_with(&k, &failing);
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("the checks failed on"))),
+            "{out:?}"
+        );
+        assert_eq!(k.remote_main(), before);
+    }
+
+    #[test]
+    fn the_checks_run_in_a_clean_checkout_of_the_head_and_leave_none() {
+        let k = Kit::new();
+        // Untracked and uncommitted work in the cook's worktree is not the head.
+        fs::write(k.wt.join("scratch.txt"), "not committed\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let clean = Policy {
+            check_command: Some("test -f basket.txt && test ! -f scratch.txt".into()),
+            ..policy()
+        };
+        assert!(matches!(land_with(&k, &clean), Outcome::Landed(_)));
+        let dir = k.home.task_dir(&k.cook.id).join("land-check");
+        assert!(!dir.exists(), "the checkout is removed");
+        let list = sh(&k.wt, &["worktree", "list", "--porcelain"]);
+        assert!(!list.contains("land-check"), "{list}");
+    }
+
+    #[test]
+    fn the_checks_run_without_kitchns_variables() {
+        let k = Kit::new();
+        let mut env = plain_env();
+        env.extend(pairs(&[
+            ("KR_TASK", "sentinel-task"),
+            ("KR_HOME", "/sentinel/kr-home"),
+            ("REX_BLOCK", "block:sentinel"),
+            ("KEEP_ME", "kept"),
+        ]));
+        // The variables are gone, not empty; the rest is there.
+        let clean = Policy {
+            check_command: Some(
+                r#"test -z "${KR_TASK+x}" && test -z "${KR_HOME+x}" && test -z "${REX_BLOCK+x}" && test "$KEEP_ME" = kept && test -n "$PATH" && test -n "$HOME""#
+                    .into(),
+            ),
+            env: env.clone(),
+            ..policy()
+        };
+        let out = land_with(&k, &clean);
+        assert!(matches!(out, Outcome::Landed(_)), "{out:?}");
+        // The control: a check that needs the caller's task is refused.
+        let k = Kit::new();
+        let leaky = Policy {
+            check_command: Some(r#"test "$KR_TASK" = sentinel-task"#.into()),
+            env,
+            ..policy()
+        };
+        let out = land_with(&k, &leaky);
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("the checks failed on"))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn check_env_drops_what_kitchn_sets_and_keeps_the_toolchain() {
+        let ambient = pairs(&[
+            ("KR_TASK", "t"),
+            ("KR_HOME", "/h"),
+            ("KR_PATH", "/p"),
+            ("KR_GH_DIR", "/g"),
+            ("REX_BLOCK", "block:1"),
+            ("REX_SERVER", "unix:///s"),
+            ("KITCHN_UPDATE_SNAPSHOTS", "1"),
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_DIR", "/elsewhere/.git"),
+            ("GIT_WORK_TREE", "/elsewhere"),
+            ("GIT_INDEX_FILE", "/elsewhere/index"),
+            ("CLAUDE_CONFIG_DIR", "/c"),
+            ("CODEX_HOME", "/x"),
+            ("PATH", "/usr/bin"),
+            ("HOME", "/Users/a"),
+            ("CARGO_HOME", "/Users/a/.cargo"),
+            ("RUSTUP_TOOLCHAIN", "stable"),
+            ("RUSTFLAGS", "-D warnings"),
+            ("GIT_AUTHOR_NAME", "A"),
+            ("KRILL", "not a prefix match"),
+            ("LANG", "en_CA.UTF-8"),
+        ]);
+        let kept: Vec<String> = check_env(&ambient)
+            .into_iter()
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "PATH",
+                "HOME",
+                "CARGO_HOME",
+                "RUSTUP_TOOLCHAIN",
+                "RUSTFLAGS",
+                "GIT_AUTHOR_NAME",
+                "KRILL",
+                "LANG"
+            ]
+        );
+        assert!(check_env(&[]).is_empty());
+    }
+
+    #[test]
+    fn no_check_to_run_is_refused_with_how_to_set_one() {
+        let k = Kit::new();
+        let none = Policy {
+            check_command: None,
+            ..policy()
+        };
+        let out = land_with(&k, &none);
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("no checkCommand is set") && w.contains("kitchn config edit"))),
+            "{out:?}"
+        );
+        let blank = Policy {
+            check_command: Some("  ".into()),
+            ..policy()
+        };
+        assert!(matches!(land_with(&k, &blank), Outcome::Refused(_)));
+    }
+
+    #[test]
+    fn a_justfile_check_recipe_runs_before_the_configured_command() {
+        // kitchn's own checks run through just, so it is there.
+        assert!(
+            Command::new("just").arg("--version").output().is_ok(),
+            "just is not on PATH"
+        );
+        let k = Kit::new();
+        k.commit(
+            "justfile",
+            "check:\n    exit 4\n",
+            "build: add a check recipe\n\nThe shop's checks run the same way everywhere.",
+        );
+        k.reviewed();
+        // The configured command would pass; the recipe fails and wins.
+        let out = land_with(&k, &policy());
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("the checks failed on"))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_justfile_just_cannot_read_is_refused_not_skipped() {
+        let k = Kit::new();
+        k.commit(
+            "justfile",
+            "check: (((\n",
+            "build: add a check recipe\n\nThe shop's checks run the same way everywhere.",
+        );
+        k.reviewed();
+        // checkCommand would pass; a broken justfile still refuses.
+        let out = land_with(&k, &policy());
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("the justfile could not be read"))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_justfile_in_the_checkout_counts() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let inner = tmp.path().join("inner");
+        fs::create_dir_all(&inner).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(tmp.path().join("justfile"), "check:\n    exit 1\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!has_justfile(&inner).unwrap_or_else(|e| unreachable!("{e}")));
+        assert_eq!(just_recipes(&inner), Ok(Vec::new()));
+        fs::write(inner.join("Justfile"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(has_justfile(&inner).unwrap_or_else(|e| unreachable!("{e}")));
+        assert!(has_justfile(&tmp.path().join("gone")).is_err());
+    }
+
+    #[test]
+    fn the_review_names_the_head_the_target_and_the_repository() {
+        let k = Kit::new();
+        assert!(record_reviewed(&k.home, &k.cook.id, "nope", None).is_err());
+        assert!(record_reviewed(&k.home, &k.cook.id, "HEAD", Some("bad..name")).is_err());
+        let sha = record_reviewed(&k.home, &k.cook.id, "HEAD", None)
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(sha, k.head());
+        let saved = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str(REVIEWED_ONTO).as_deref(), Some("main"));
+        assert_eq!(
+            saved.extra_str(REVIEWED_REPO),
+            Some(k.remote.display().to_string())
+        );
+        assert_eq!(saved.extra_str(REVIEWED_BY).as_deref(), Some(BY_SOUS));
+    }
+
+    #[test]
+    fn a_review_lands_only_on_its_target_in_its_repository() {
+        let k = Kit::new();
+        sh(&k.wt, &["push", "-q", "origin", "main:release"]);
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let elsewhere = land_in(
+            &k.home,
+            &cook,
+            Some("release"),
+            false,
+            &policy(),
+            &[],
+            |_, _| unreachable!(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            matches!(&elsewhere, Outcome::Refused(w) if w.iter().any(|w| w.contains("approved landing on main, not release"))),
+            "{elsewhere:?}"
+        );
+        // Reviewed for release, it lands there.
+        record_reviewed(&k.home, &k.cook.id, "HEAD", Some("release"))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let cook = k
+            .home
+            .load(&k.cook.id)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let there = land_in(
+            &k.home,
+            &cook,
+            Some("release"),
+            true,
+            &policy(),
+            &[],
+            |_, _| Ok("Verdict: pass".into()),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(matches!(there, Outcome::Ready(_)), "{there:?}");
+
+        // Another repository behind origin: refused.
+        let k = Kit::new();
+        let other = k.remote.with_file_name("other.git");
+        sh(
+            k.remote.parent().unwrap_or_else(|| unreachable!()),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &k.remote.display().to_string(),
+                &other.display().to_string(),
+            ],
+        );
+        sh(
+            &k.wt,
+            &["remote", "set-url", "origin", &other.display().to_string()],
+        );
+        let why = k.refused();
+        assert!(
+            why.iter()
+                .any(|w| w.contains("the review was for the repository at")),
+            "{why:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_projects_own_sous_chef_records_a_review_from_its_pane() {
+        let k = Kit::new();
+        // The cook's checkout is folder "wt": that is its project.
+        for (name, block) in [("wt", "block:7"), ("eu", "block:9")] {
+            crate::sous::Sous::new(&k.home, name)
+                .save(&crate::sous::SousMeta {
+                    name: name.into(),
+                    root: format!("/r/{name}").into(),
+                    block: kitchn_core::BlockId::new(block).ok(),
+                    ..crate::sous::SousMeta::default()
+                })
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let ok = |task: Option<&str>, block: Option<&str>| {
+            review_caller(&k.home, &k.cook, task, block).is_ok()
+        };
+        assert!(ok(Some("wt-sous"), None));
+        assert!(ok(Some("wt-sous"), Some("block:7")));
+        assert!(
+            !ok(Some("wt-sous"), Some("block:8")),
+            "its id from another pane"
+        );
+        assert!(!ok(None, None), "the owner's terminal");
+        assert!(!ok(Some("wt-board"), None), "the board");
+        assert!(!ok(Some("shop-basket"), None), "a worker");
+        assert!(
+            !ok(Some("eu-sous"), Some("block:9")),
+            "another project's sous-chef"
+        );
+        assert!(
+            !ok(Some("nobody-at-all"), None),
+            "a task kitchn does not know"
+        );
+    }
+}

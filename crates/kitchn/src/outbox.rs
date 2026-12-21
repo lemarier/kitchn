@@ -238,6 +238,8 @@ pub enum Source {
     Incident,
     /// A background job that failed or went quiet.
     Job,
+    /// The pass sent a landing's history back.
+    Pass,
 }
 
 impl fmt::Display for Source {
@@ -252,6 +254,7 @@ impl fmt::Display for Source {
             Self::Board => "board",
             Self::Incident => "incident",
             Self::Job => "job",
+            Self::Pass => "pass",
         })
     }
 }
@@ -269,6 +272,7 @@ impl FromStr for Source {
             "board" => Ok(Self::Board),
             "incident" => Ok(Self::Incident),
             "job" => Ok(Self::Job),
+            "pass" => Ok(Self::Pass),
             _ => bail!("{s:?} is not a kitchn source"),
         }
     }
@@ -1239,6 +1243,7 @@ mod tests {
             Source::Board,
             Source::Incident,
             Source::Job,
+            Source::Pass,
         ] {
             let kitchn = Sender::Kitchn(source);
             ok(kitchn.check(&Key::line()));

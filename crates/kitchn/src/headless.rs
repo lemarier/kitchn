@@ -355,7 +355,7 @@ fn ended(
 
 /// Notes the run's end in the house's run ledger. Best effort: the result
 /// stands whether or not the ledger takes the line.
-fn note_ended(run: &Run, code: i32, ran: (Agent, Option<String>)) {
+pub(crate) fn note_ended(run: &Run, code: i32, ran: (Agent, Option<String>)) {
     let Ok(home) = kitchn_core::Home::from_env() else {
         return;
     };
@@ -552,7 +552,7 @@ const READER_GRACE: Duration = Duration::from_secs(2);
 
 /// Runs the agent to the end; returns its exit code, and the agent and
 /// model that ran it.
-fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))> {
+pub(crate) fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))> {
     let mut started = start(run, run.agent, &run.bin, &run.extra)?;
     let mut code = watch(&mut started, began)?;
     let mut ran = (run.agent, model_in(&run.extra));

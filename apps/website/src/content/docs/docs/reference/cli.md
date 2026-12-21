@@ -139,6 +139,40 @@ kitchn inspect [--agent <claude|codex>] [--model <model>] <task>
 
 `--agent` defaults to the agent that did not write it.
 
+### `kitchn land`
+
+Push a cook's reviewed branch onto its target, through the pass.
+
+```sh
+kitchn land [--onto <branch>] [--dry-run] [--decided <why>] <task>
+kitchn land --reviewed <sha> [--onto <branch>] <task>
+```
+
+First kitchn checks every outgoing commit itself: a Conventional Commit
+subject of at most 72 characters, no AI attribution, no name from
+`denyNames`, nothing that looks like a private key or token, and a body
+about the change rather than its review. A merge commit is refused: its
+diff shows no added lines to check, and squashing for landing leaves none.
+Then: the branch's tree is the reviewed one, for this branch and
+repository, which only the project's sous-chef records, from its own pane,
+with `--reviewed`; the push
+fast-forwards `origin/<branch>`; no commit already pushed was rewritten; and
+the repository's checks pass, run by kitchn in a clean checkout of the head
+without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile has it, else `checkCommand`; with neither,
+or a justfile `just` cannot read, nothing lands). Report text is never taken for a result. Each refusal names
+the commit and the line.
+
+Then the pass, a read-only agent, judges the history. A send back blocks
+the push and tells the sous-chef, as does a failed run or a missing
+verdict; every landing runs it afresh, with its earlier verdicts on the
+task, so it does not contradict one without saying why. It sends a task
+back on its own at most twice: after that a send back still pushes
+nothing, and the sous-chef decides, saying so. Only the project's
+sous-chef can then land over the pass with `--decided "<why>"`, which kitchn
+records with the landing. `--dry-run` runs both and pushes nothing; otherwise kitchn
+pushes without force, with the project's account, and prints what to
+install. `--onto` defaults to the cook's base.
+
 ### `kitchn fix`
 
 A fresh agent fixes a cook's branch from inspections, a review, pull request

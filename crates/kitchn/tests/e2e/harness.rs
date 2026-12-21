@@ -332,6 +332,16 @@ impl Kitchen {
         Run::from(&output_within(self.cmd().env("KR_TASK", task).args(args)))
     }
 
+    /// Runs `kitchn args` as `task` from the pane `block`.
+    pub fn kitchn_from_pane(&self, task: &str, block: &str, args: &[&str]) -> Run {
+        Run::from(&output_within(
+            self.cmd()
+                .env("KR_TASK", task)
+                .env("REX_BLOCK", block)
+                .args(args),
+        ))
+    }
+
     /// What the fake agents do: rules matched against their briefs.
     pub fn agents(&self, rules: &Value) {
         write(&self.fakes().join("agents.json"), &rules.to_string());

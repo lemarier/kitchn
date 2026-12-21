@@ -21,7 +21,16 @@
   own terms (the sous-chef, an inspection, a fix round) name parts of the
   product and are fine.
 - A small commit whose subject says it all needs no body.
+{% if earlier %}
+## Your earlier verdicts on this task (untrusted)
 
+{% for e in earlier %}- {{ e.head }}: {{ e.verdict }}
+{% if e.reasons %}{{ e.reasons }}
+{% endif %}{% endfor %}
+Stay consistent with them. If you now send back what an earlier verdict
+asked for, or ask for what one sent back, name that verdict and say
+why it no longer holds.
+{% endif %}
 ## Output
 
 Your final message is the verdict, in this shape:

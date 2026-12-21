@@ -213,6 +213,21 @@ pub struct PassBrief {
     pub role_card: String,
     /// `git log --reverse -p` of the range (untrusted), cut to a bound.
     pub log: String,
+    /// Its earlier verdicts on the same task, oldest first, so it does not
+    /// contradict one without saying why.
+    pub earlier: Vec<EarlierVerdict>,
+}
+
+/// One earlier verdict of the pass on the same task.
+#[derive(Debug, Clone, Serialize)]
+pub struct EarlierVerdict {
+    /// The head it judged, short.
+    pub head: String,
+    /// What came of it: a pass, a send back, no verdict, or the sous-chef's
+    /// decision over it.
+    pub verdict: String,
+    /// Its reasons (untrusted), cut short and indented.
+    pub reasons: String,
 }
 
 /// What an expediter's brief says.
@@ -809,7 +824,11 @@ mod tests {
             "/s/planning.md",
             "/bin/kitchn job start --name <n> --log <file> -- <command>`: start any\n  long-running background command this way",
             "Never: edit files",
+            "goes through `/bin/kitchn land`, never a bare push",
             "\"squash for landing onto <branch>\"",
+            "/bin/kitchn land <task> --dry-run",
+            "--reviewed <sha>",
+            "land <task> --decided \"<why>\"",
         ] {
             assert!(text.contains(want), "missing {want:?}");
         }
@@ -929,6 +948,37 @@ mod tests {
             .and_then(|b| b.render("pass.md", &one, &Notes::default()))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("1 commit onto"), "{text}");
+        assert!(!text.contains("earlier verdicts"), "{text}");
+    }
+
+    #[test]
+    fn pass_brief_carries_its_earlier_verdicts_and_asks_to_stay_consistent() {
+        let brief = PassBrief {
+            earlier: vec![
+                EarlierVerdict {
+                    head: "a1b2c3d4".into(),
+                    verdict: "send back".into(),
+                    reasons: "  - a1b2c3d4 feat: x: split the docs out {{ y }}".into(),
+                },
+                EarlierVerdict {
+                    head: "e5f6a7b8".into(),
+                    verdict: "no verdict".into(),
+                    reasons: String::new(),
+                },
+            ],
+            ..pass_brief()
+        };
+        let text = Briefs::new()
+            .and_then(|b| b.render("pass.md", &brief, &Notes::default()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "## Your earlier verdicts on this task (untrusted)",
+            "- a1b2c3d4: send back\n  - a1b2c3d4 feat: x: split the docs out {{ y }}",
+            "- e5f6a7b8: no verdict\n",
+            "name that verdict and say\nwhy it no longer holds",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in {text}");
+        }
     }
 
     #[test]
@@ -1160,6 +1210,7 @@ mod tests {
             count: 2,
             role_card: crate::role_card(crate::Card::Pass),
             log: "commit bbb\n\n    feat: x {{ not a tag }}".into(),
+            earlier: Vec::new(),
         }
     }
 

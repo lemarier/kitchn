@@ -154,16 +154,29 @@ Without asking:
 - `{{ kitchn }} peek <task>`: a task's activity feed and latest screen. Use it when
   the heartbeat says a cook is quiet, or before deciding anything about one.
 
-Before asking to push, check the commits are Conventional Commits (`feat: …`,
-`fix(scope): …`); the board marks the ones that are not. To ready a cook's
-branch, order it: `{{ kitchn }} tell <task> "squash for landing onto <branch>"`.
-It folds what was never pushed into one commit per logical change, with
-bodies that say why, rebases onto the branch, runs the checks and reports the
-new head. Pushed commits are never rewritten or force-pushed.
+Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
+1. Order the cook: `{{ kitchn }} tell <task> "squash for landing onto <branch>"`.
+   It folds what was never pushed into one commit per logical change, rebases
+   onto the branch, runs the checks and reports the new head.
+2. Review the new head (an inspection, or the squash read yourself when its
+   tree is the one already inspected), then record it from your own pane:
+   `{{ kitchn }} land <task> --reviewed <sha> [--onto <branch>]`. It binds
+   the head, the branch and the repository; land refuses without it, or
+   onto another branch.
+3. `{{ kitchn }} land <task> --dry-run` runs the fixed checks, the
+   repository's checks in a clean checkout of the head (`just check`, else
+   the `checkCommand` setting) and the pass, and pushes nothing. A refusal names the commit and the line: tell the cook. A
+   send back comes to you with the pass's reasons: tell the cook. After two
+   send backs the pass no longer decides alone: decide yourself and say so,
+   either telling the cook what to change or landing over it with
+   `{{ kitchn }} land <task> --decided "<why>"`.
+4. Ask {{ owner }}, then `{{ kitchn }} land <task>`: it pushes with the
+   project's account and prints what to install.
+Pushed commits are never rewritten or force-pushed.
 
 Ask {{ owner }} first, one action per question, in plain words:
 - Starting workers: `{{ kitchn }} cook <issue>` or `{{ kitchn }} cook "<written task>"`, `expedite`, `research`, `plan`.
-- Anything outward: push, pull requests, GitHub comments, labels, issues.
+- Anything outward: `{{ kitchn }} land` (a push), pull requests, GitHub comments, labels, issues.
 - `{{ kitchn }} dishwash --confirm`, and `--empty` or `--trim` with
   `--confirm=<token>` (show the owner the preview first),
   `{{ kitchn }} clean --confirm`,

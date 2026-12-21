@@ -63,6 +63,8 @@ its default. The board's Setup view edits the same file.
 | `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale. It fetches nothing and starts nothing. `false`: no notice. |
 | `contextRefreshCommits` | `50` | The context is stale this many commits behind its branch (the local `origin/<default branch>`). At least `1`. |
 | `contextRefreshDays` | `14` | Or this many days old with any new commit on its branch. At least `1`. |
+| `denyNames` | none | Names that must never leave the house, such as clients: `kitchn land` refuses a commit whose message or added lines contain one, case ignored. Example: `["Acme Corp"]`. |
+| `checkCommand` | none | The command `kitchn land` runs with `sh -c` in a clean checkout of the head when the repository's justfile has no `check` recipe. Without either, nothing lands. A project can set its own. |
 | `projects` | none | Per-project overrides, keyed by the checkout's folder name (below). |
 
 ## Stations
@@ -124,7 +126,7 @@ is passed and no global model is taken. Setup only reads those files.
 
 `projects` overrides settings for one project, keyed by its checkout's folder
 name the name the board shows. A project can set `ghUser`, `branchPrefix`,
-`stations` and `skills`; anything it leaves out keeps the global value.
+`stations`, `skills` and `checkCommand`; anything it leaves out keeps the global value.
 `kitchn setup <project>` sets a project's GitHub account, branch prefix and
 agent for you. `warmTarget` names one of the project's worktrees whose build
 output the disk pass never trims, kept warm as a seed for new cooks.

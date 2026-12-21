@@ -26,4 +26,5 @@ only:
    force-pushed: when the rebase would move one, or it conflicts, run `git
    rebase --abort` and ask the sous-chef with `{{ kitchn }} ask`.
 4. Run the checks again and rewrite the report: `Head:` the new head, and a
-   Checks line that names it (`Checks (at <new head>): …`). Then stop.
+   Checks line that names it (`Checks (at <new head>): …`). Then stop:
+   `kitchn land` runs the checks again itself before it pushes.

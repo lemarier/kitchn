@@ -60,6 +60,10 @@ them.
   fails loudly; `souschef messages` shows when it was read, `reply <id>` answers.
 - kitchn's logs and records hold no secrets (tokens, keys, credentialed
   URLs) and only the owner can read them.
+- `kitchn land <task>` pushes a reviewed branch only through the pass: fixed
+  checks, then a read-only agent (`--dry-run` pushes nothing). The pass sees
+  its earlier verdicts and sends a task back on its own at most twice; then
+  the sous-chef decides, and `--decided "<why>"` records it.
 - Cooks squash when told "squash for landing"; commit bodies say why.
 - A Pass station in Setup: the agent that judges a history before it is
   pushed.

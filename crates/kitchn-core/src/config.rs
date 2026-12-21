@@ -80,6 +80,16 @@ pub struct Config {
     /// replaces this one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// Names that must never leave the house (clients, customers): `kitchn
+    /// land` refuses a commit whose message or added lines contain one, case
+    /// ignored. Empty by default.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny_names: Vec<String>,
+    /// The command `kitchn land` runs, with `sh -c` in a clean checkout of
+    /// the head, when the repository's justfile has no `check` recipe;
+    /// none: such a repository does not land.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_command: Option<String>,
     /// Per-project overrides, by the checkout's folder name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, ProjectConfig>,
@@ -351,6 +361,9 @@ pub struct ProjectConfig {
     /// project's warm build, kept as a seed for new cooks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warm_target: Option<PathBuf>,
+    /// This project's check command for `kitchn land`, over the global one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_command: Option<String>,
 }
 
 /// Whether `s` looks like a model name (`claude-opus-5-5`, `gpt-5.5`,
@@ -399,6 +412,8 @@ impl Default for Config {
             context_refresh_days: 14,
             gh_user: None,
             skills: Vec::new(),
+            deny_names: Vec::new(),
+            check_command: None,
             projects: BTreeMap::new(),
         }
     }
@@ -449,6 +464,9 @@ impl Config {
             c.stations = c.stations.overridden_by(&p.stations);
             if let Some(s) = &p.skills {
                 c.skills.clone_from(s);
+            }
+            if p.check_command.is_some() {
+                c.check_command.clone_from(&p.check_command);
             }
         }
         c
@@ -1043,6 +1061,31 @@ mod tests {
             c.worker(Post::Pass, None, None, Agent::Claude),
             (Agent::Codex, None)
         );
+    }
+
+    #[test]
+    fn deny_names_are_empty_by_default_and_read_from_settings() {
+        assert!(Config::default().deny_names.is_empty());
+        let c: Config = serde_json::from_str(r#"{"denyNames":["Acme Corp"]}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(c.deny_names, ["Acme Corp"]);
+    }
+
+    #[test]
+    fn a_project_check_command_overrides_the_global_one() {
+        let c: Config = serde_json::from_str(
+            r#"{"checkCommand":"make test","projects":{"shop":{"checkCommand":"npm test"},"blog":{}}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            c.for_project("shop").check_command.as_deref(),
+            Some("npm test")
+        );
+        assert_eq!(
+            c.for_project("blog").check_command.as_deref(),
+            Some("make test")
+        );
+        assert_eq!(Config::default().check_command, None);
     }
 
     #[test]

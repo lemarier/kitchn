@@ -36,6 +36,8 @@ mod inspect;
 mod issue;
 mod jobs;
 mod keepalive;
+mod land;
+mod land_checks;
 mod lane;
 mod launch;
 mod memory;
@@ -178,6 +180,9 @@ enum Command {
         /// The task to inspect.
         subject: String,
     },
+    /// Push a cook's reviewed branch onto its target through the pass: fixed
+    /// checks on every commit, then a read-only agent judges the history.
+    Land(land::LandArgs),
     /// Create an issue on the repository's code host, or draft one with an
     /// agent first.
     Issue {
@@ -1077,6 +1082,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Hold { off, task } => ops::hold(off, &task),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
+        Command::Land(args) => land::run(&args),
         Command::Inspect {
             agent,
             model,

@@ -1,0 +1,1 @@
+- A headless Claude run's usage counts the tokens its subagents spent.

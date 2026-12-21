@@ -219,23 +219,45 @@ pub fn final_result(jsonl: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The tokens Claude reported for a run: the last `result` record's
-/// `usage`. `None` when it reported none; nothing is estimated.
+/// The tokens Claude reported for a run, from the last `result` record:
+/// its `modelUsage` added up over the models, which counts the run's
+/// subagents too, else its `usage`, which counts the main agent only.
+/// `None` when it reported neither; nothing is estimated.
 #[must_use]
 pub fn claude_usage(jsonl: &str) -> Option<kitchn_core::Usage> {
-    let usage = jsonl
+    let result = jsonl
         .lines()
         .rev()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("result"))?
-        .get("usage")?
-        .clone();
-    let tokens = |k: &str| usage.get(k).and_then(serde_json::Value::as_u64);
-    Some(kitchn_core::Usage {
-        input_tokens: tokens("input_tokens")?,
-        output_tokens: tokens("output_tokens")?,
-        cache_read_tokens: tokens("cache_read_input_tokens").unwrap_or(0),
-        cache_write_tokens: tokens("cache_creation_input_tokens").unwrap_or(0),
+        .find(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("result"))?;
+    let by_model = result
+        .get("modelUsage")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|models| {
+            models
+                .values()
+                .map(|m| {
+                    let tokens = |k: &str| m.get(k).and_then(serde_json::Value::as_u64);
+                    Some(kitchn_core::Usage {
+                        input_tokens: tokens("inputTokens")?,
+                        output_tokens: tokens("outputTokens")?,
+                        cache_read_tokens: tokens("cacheReadInputTokens").unwrap_or(0),
+                        cache_write_tokens: tokens("cacheCreationInputTokens").unwrap_or(0),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .reduce(kitchn_core::Usage::plus)
+        });
+    by_model.or_else(|| {
+        let usage = result.get("usage")?;
+        let tokens = |k: &str| usage.get(k).and_then(serde_json::Value::as_u64);
+        Some(kitchn_core::Usage {
+            input_tokens: tokens("input_tokens")?,
+            output_tokens: tokens("output_tokens")?,
+            cache_read_tokens: tokens("cache_read_input_tokens").unwrap_or(0),
+            cache_write_tokens: tokens("cache_creation_input_tokens").unwrap_or(0),
+        })
     })
 }
 
@@ -915,6 +937,41 @@ mod tests {
             None,
             "half a report is not filled in"
         );
+    }
+
+    #[test]
+    fn claude_usage_counts_subagents_through_its_models() {
+        // The live probe's result record (2.1.353, one subagent): `usage` is
+        // the main agent's alone, `modelUsage` the run's.
+        let out = concat!(
+            r#"{"type":"result","result":"done","usage":{"input_tokens":4,"cache_creation_input_tokens":26063,"cache_read_input_tokens":49621,"output_tokens":168},"#,
+            r#""modelUsage":{"claude-haiku-5-5":{"inputTokens":8,"outputTokens":311,"cacheReadInputTokens":76665,"cacheCreationInputTokens":56925,"costUSD":0.0099}}}"#,
+            "\n"
+        );
+        assert_eq!(
+            claude_usage(out),
+            Some(kitchn_core::Usage {
+                input_tokens: 8,
+                output_tokens: 311,
+                cache_read_tokens: 76665,
+                cache_write_tokens: 56925,
+            })
+        );
+        // Two models (a subagent on another one) add up.
+        let two = r#"{"type":"result","modelUsage":{"a":{"inputTokens":1,"outputTokens":2},"b":{"inputTokens":3,"outputTokens":4,"cacheReadInputTokens":5}}}"#;
+        assert_eq!(
+            claude_usage(two),
+            Some(kitchn_core::Usage {
+                input_tokens: 4,
+                output_tokens: 6,
+                cache_read_tokens: 5,
+                cache_write_tokens: 0,
+            })
+        );
+        // A model half reported: the main agent's `usage` instead.
+        let half = r#"{"type":"result","modelUsage":{"a":{"outputTokens":2}},"usage":{"input_tokens":7,"output_tokens":9}}"#;
+        assert_eq!(claude_usage(half).map(|u| u.input_tokens), Some(7));
+        assert_eq!(claude_usage(r#"{"type":"result","modelUsage":{}}"#), None);
     }
 
     #[test]

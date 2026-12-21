@@ -181,6 +181,30 @@ fn gate(caller: Caller) -> Result<Gate> {
     })
 }
 
+/// Refuses a checkout other than the drafter's own: a drafter writes only
+/// to the project and repository it was launched for.
+fn own_destination(
+    home: &Home,
+    meta: &TaskMeta,
+    here: &crate::approval::Destination,
+) -> Result<()> {
+    let own = crate::approval::Destination {
+        project: crate::workspace::project_of(home, &meta.root),
+        repo: meta.repo.clone(),
+    };
+    if &own != here {
+        bail!(
+            "{} drafts for {} (project {}), not {} (project {}): nothing asked or created",
+            meta.id,
+            own.repo,
+            own.project,
+            here.repo,
+            here.project
+        );
+    }
+    Ok(())
+}
+
 /// The issue's changes, one line each for the owner, and as the approval
 /// compares them.
 fn changes(
@@ -242,13 +266,19 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
             repo.host.repo()
         );
     }
+    let here = crate::approval::Destination {
+        project: repo.project.clone(),
+        repo: repo.slug.clone(),
+    };
     let mut drafter = match (gate, args.ask) {
         (Gate::Open, true) => bail!("only an issue drafter asks for approval with --ask"),
         (Gate::Open, false) => None,
         (Gate::Drafter(mut meta), true) => {
+            own_destination(&home, &meta, &here)?;
             let (lines, payload) = changes(&repo, title, &body, args.labels, args.cook);
-            let what = format!("issue \"{title}\" for {}", repo.slug);
-            let q = crate::approval::request(&home, &mut meta, (&what, None), &lines, payload)?;
+            let what = format!("issue \"{title}\"");
+            let q =
+                crate::approval::request(&home, &mut meta, (&what, None), &here, &lines, payload)?;
             print!(
                 "{}",
                 crate::ask::asked_line(&format!(
@@ -261,8 +291,9 @@ pub fn run_new(args: &NewArgs<'_>) -> Result<()> {
         }
         (Gate::Drafter(meta), false) => {
             let (_, payload) = changes(&repo, title, &body, args.labels, args.cook);
+            own_destination(&home, &meta, &here)?;
             // Read once, before anything outward: no write without it.
-            crate::approval::consume(&home, &meta, &payload)?;
+            crate::approval::consume(&home, &meta, &here, &payload)?;
             Some(meta)
         }
     };
@@ -356,6 +387,61 @@ fn draft_task_id(checkout: &str, title: &str, now: &str) -> Result<TaskId> {
     Ok(TaskId::fresh(&format!("{name}-issue-{slug}"))?)
 }
 
+/// Minutes a claimed draft may go without a pane before it is marked failed.
+const CLAIM_MINUTES: i64 = 10;
+
+/// Why a claimed draft was marked failed.
+const START_FAILED: &str = "start_failed";
+
+/// Claims `meta`'s id for this launch under the house lock, saving its
+/// record as starting (created `now`). Refused while another launch holds
+/// it: a drafter with a pane, or one still starting. A start that recorded
+/// no pane within [`CLAIM_MINUTES`] is marked failed with its cause and
+/// refused too, never taken over; once failed, the next launch claims it.
+///
+/// # Errors
+/// When the id is held, or a record cannot be read or written.
+fn claim_draft(home: &Home, meta: &mut TaskMeta, now: &str) -> Result<()> {
+    let lock = home.lock()?;
+    let id = meta.id.clone();
+    match home.load(&id) {
+        Ok(stored) if stored.is_open() => {
+            if let Some(block) = &stored.block {
+                bail!("{id} is already open in pane {block}: finish or dishwash it first");
+            }
+            let at = stored.created_at.clone().unwrap_or_default();
+            let stale = crate::board_questions::minutes_between(&at, now)
+                .is_none_or(|m| m >= CLAIM_MINUTES);
+            if !stale {
+                bail!(
+                    "{id} is still starting (claimed at {at}): look for its pane before drafting it again"
+                );
+            }
+            let cause = format!("claimed at {at} and recorded no pane within {CLAIM_MINUTES} min");
+            let (failed, ()) = home.update_held(&lock, &id, |m| {
+                m.released_at = Some(now.to_owned());
+                m.extra
+                    .insert(kitchn_core::LAUNCH_FAILED.into(), true.into());
+                m.extra.insert(START_FAILED.into(), cause.clone().into());
+            })?;
+            crate::activity::note(
+                home,
+                &failed,
+                kitchn_core::ActivityKind::Guard,
+                &format!("draft start failed: {cause}"),
+            );
+            bail!("{id}: {cause}; marked failed. Look for its pane before drafting it again");
+        }
+        Ok(_) | Err(kitchn_core::Error::NoTask(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    meta.created_at = Some(now.to_owned());
+    let tdir = home.task_dir(&id);
+    fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
+    home.save(meta)?;
+    Ok(())
+}
+
 /// The drafter's task record, before its pane opens: no worktree of its
 /// own, it reads the main checkout.
 fn drafter_meta(repo: &Repo, id: &TaskId, title: &str) -> TaskMeta {
@@ -393,14 +479,16 @@ pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(dir)?;
-    let id = draft_task_id(&repo.name, &title, &now_utc())?;
-    crate::cook::refuse_open(&home, &rex, &id)?;
+    let now = now_utc();
+    let id = draft_task_id(&repo.name, &title, &now)?;
     let brief = render_draft(&home, &repo, &id, &title)?;
     let tab = tab_title(&title);
     let place = repo_place(&rex, &repo.project)?;
     let mut meta = drafter_meta(&repo, &id, &title);
+    // The claim: from here the id is this launch's, starting until its pane
+    // is recorded; a second launch is refused, never given a second pane.
+    claim_draft(&home, &mut meta, &now)?;
     let tdir = home.task_dir(&id);
-    std::fs::create_dir_all(&tdir).with_context(|| format!("creating {}", tdir.display()))?;
     // A previous draft under this id: its approval and outcome are not this one's.
     for old in ["approval.json", Role::Drafter.output_file(), DRAFT_BODY] {
         match fs::remove_file(tdir.join(old)) {
@@ -409,7 +497,6 @@ pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("removing {old} of {id}")),
         }
     }
-    crate::launch::save_new_in_worktree(&home, &meta)?;
     let opened = Interactive {
         title: tab.clone(),
         cwd: &repo.root,
@@ -422,6 +509,10 @@ pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
     .open(&rex, &home);
     let pane = match opened {
         Ok(pane) => pane,
+        // Its pane may run: the record stays starting, and holds the claim.
+        Err(e) if crate::launch::open_unconfirmed(&e) => {
+            return Err(crate::launch::left_starting(&e, &id));
+        }
         Err(e) => {
             crate::research::release_unlaunched(&home, &mut meta);
             return Err(e);
@@ -647,6 +738,110 @@ mod tests {
         let (bare, other) = changes(&repo, "Export", " ", &[], false);
         assert_eq!(bare, ["create issue \"Export\" in acme/shop, with no body"]);
         assert_ne!(payload, other, "another issue is another approval");
+    }
+
+    fn a_draft(_home: &Home) -> TaskMeta {
+        let repo = Repo {
+            root: "/r/shop".into(),
+            name: "shop".into(),
+            project: "shop".into(),
+            slug: "acme/shop".into(),
+            host: CodeHost::Local {
+                name: "shop".into(),
+            },
+        };
+        let id = TaskId::new("shop-issue-export").unwrap_or_else(|e| unreachable!("{e}"));
+        drafter_meta(&repo, &id, "Export")
+    }
+
+    fn refused(r: Result<()>) -> String {
+        r.err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_drafter_writes_only_to_its_own_repository() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let meta = a_draft(&home);
+        let own = crate::approval::Destination {
+            project: crate::workspace::project_of(&home, &meta.root),
+            repo: meta.repo.clone(),
+        };
+        assert!(own_destination(&home, &meta, &own).is_ok());
+        let other_repo = crate::approval::Destination {
+            repo: "acme/other".into(),
+            ..own.clone()
+        };
+        let e = refused(own_destination(&home, &meta, &other_repo));
+        assert!(e.contains("not acme/other"), "{e}");
+        let other_project = crate::approval::Destination {
+            project: "elsewhere".into(),
+            ..own
+        };
+        let e = refused(own_destination(&home, &meta, &other_project));
+        assert!(e.contains("(project elsewhere)"), "{e}");
+    }
+
+    #[test]
+    fn a_draft_claim_is_taken_once_and_kept_while_starting() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut first = a_draft(&home);
+        assert!(claim_draft(&home, &mut first, "2026-12-21T10:00:00Z").is_ok());
+        assert_eq!(
+            home.load(&first.id).ok().and_then(|m| m.created_at),
+            Some("2026-12-21T10:00:00Z".to_owned())
+        );
+        // A second launch while it starts: refused, the claim kept.
+        let mut second = a_draft(&home);
+        let e = refused(claim_draft(&home, &mut second, "2026-12-21T10:09:00Z"));
+        assert!(e.contains("still starting"), "{e}");
+        assert!(home.load(&first.id).is_ok_and(|m| m.is_open()));
+    }
+
+    #[test]
+    fn a_draft_with_a_pane_is_refused() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut first = a_draft(&home);
+        assert!(claim_draft(&home, &mut first, "2026-12-21T10:00:00Z").is_ok());
+        home.update(&first.id, |m| {
+            m.block = kitchn_core::BlockId::new("block:7").ok();
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        // Long after, still: a pane is never doubled.
+        let e = refused(claim_draft(
+            &home,
+            &mut a_draft(&home),
+            "2026-12-22T10:00:00Z",
+        ));
+        assert!(e.contains("already open in pane block:7"), "{e}");
+    }
+
+    #[test]
+    fn a_start_without_a_pane_fails_after_ten_minutes_with_its_cause() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut first = a_draft(&home);
+        assert!(claim_draft(&home, &mut first, "2026-12-21T10:00:00Z").is_ok());
+        let e = refused(claim_draft(
+            &home,
+            &mut a_draft(&home),
+            "2026-12-21T10:10:00Z",
+        ));
+        assert!(
+            e.contains("recorded no pane within 10 min; marked failed"),
+            "{e}"
+        );
+        let failed = home.load(&first.id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!failed.is_open() && failed.launch_failed());
+        assert!(
+            failed
+                .extra_str(START_FAILED)
+                .is_some_and(|c| c.contains("claimed at 2026-12-21T10:00:00Z"))
+        );
+        // Settled as failed, the next launch claims it.
+        assert!(claim_draft(&home, &mut a_draft(&home), "2026-12-21T10:11:00Z").is_ok());
     }
 
     #[test]

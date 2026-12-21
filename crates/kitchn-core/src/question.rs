@@ -201,6 +201,28 @@ pub fn ask(home: &Home, meta: &mut TaskMeta, asking: Asking<'_>, now: &str) -> R
     Ok(q)
 }
 
+/// [`ask`] while the caller holds the house lock, so it can keep other
+/// records in step with the question in the same hold.
+///
+/// # Errors
+/// When the task or its questions cannot be written.
+pub fn ask_held(
+    home: &Home,
+    held: &HouseLock,
+    meta: &mut TaskMeta,
+    asking: Asking<'_>,
+    now: &str,
+) -> Result<Question> {
+    let id = meta.id.clone();
+    let q = edit(home, held, &id, |all| Ok(push(all, &id, asking, now)))?;
+    *meta = home
+        .update_held(held, &id, |m| {
+            m.extra.insert("question_at".into(), now.into());
+        })?
+        .0;
+    Ok(q)
+}
+
 /// Records a new question under `id`, which need not be a task (a
 /// sous-chef's questions to the owner are kept under `<project>-sous`).
 ///

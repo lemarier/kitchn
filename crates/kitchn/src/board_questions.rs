@@ -396,6 +396,21 @@ fn render(text: &str, has_picks: bool) -> Vec<Line<'static>> {
     } else {
         text
     };
+    // Laid out by its writer, the ask alone on its first line, then a blank
+    // one (as an approval lists its changes): shown as written, the ask in
+    // bold, every break and blank line kept.
+    if let Some((ask, rest)) = body
+        .trim_end()
+        .split_once("?\n\n")
+        .filter(|(ask, _)| !ask.contains('\n'))
+    {
+        let mut lines = vec![
+            Line::from(inline(&format!("{}?", ask.trim()), Style::new().bold())),
+            Line::raw(""),
+        ];
+        lines.extend(rest.lines().map(|l| Line::raw(l.trim_end().to_owned())));
+        return lines;
+    }
     let (ask, context) = match body.find("? ") {
         Some(at) => (
             body.get(..=at).unwrap_or(body),
@@ -1978,6 +1993,42 @@ mod tests {
         picks_at.dedup();
         assert_eq!(picks_at, [0, 1, 2]);
         assert!(matches!(inbox.hit(5, 1), Some(Click::Question(0))));
+    }
+
+    #[test]
+    fn an_approval_is_drawn_with_its_line_breaks() {
+        let changes = [
+            "Create issue \"Export\"\nLabels: kitchn\nBody:\n## Goal\nExport rows.".to_owned(),
+            "Link #<issue 1> as a sub-issue".to_owned(),
+        ];
+        let text = crate::approval::question_text("the plan's issues", None, &changes);
+        let mut row = q(4, &text);
+        row.options = vec!["do all of it".into(), "none of it".into()];
+        row.action = Some(kitchn_core::AskAction::Decision);
+        let rows = drawn(&Inbox::default(), &[row], 160, 60);
+        let at = |needle: &str| {
+            rows.iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| unreachable!("{needle} not drawn:\n{}", rows.join("\n")))
+        };
+        // Each line of the list on its own row, in order, blank lines kept.
+        let order = [
+            at("Approve the plan's issues?"),
+            at("Exactly these changes, as they will be posted."),
+            at("(1) Create issue \"Export\""),
+            at("Labels: kitchn"),
+            at("Body:"),
+            at("## Goal"),
+            at("Export rows."),
+            at("(2) Link #<issue 1> as a sub-issue"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert_eq!(order[3] - order[2], 1, "no line joined or split");
+        assert_eq!(
+            order[7] - order[6],
+            2,
+            "the blank line between changes kept"
+        );
     }
 
     #[test]

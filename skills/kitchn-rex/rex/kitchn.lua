@@ -583,16 +583,17 @@ kitchn_action{
   category = "kitchn",
   keywords = "kitchn plan issues create approve gardener tracking",
   run = function(ctx)
-    local out, err = run({ KITCHN, "status", "--json" })
-    if not out then notify("kitchn: status failed", err) return end
+    -- Only plans whose gardener runs and that have no outcome yet: the
+    -- answer must reach the gardener, which creates the issues.
+    local out, err = run({ KITCHN, "plan", "waiting" })
+    if not out then notify("kitchn: plans failed", err) return end
     local plans = {}
     for _, t in ipairs(rex.json.decode(out) or {}) do
-      if t.role == "gardener" then
-        plans[#plans + 1] = { id = t.id, title = (t.goal or t.id):gsub("%s+", " "):sub(1, 90),
-          subtitle = t.repo, detail = t.state, icon = "document" }
-      end
+      local goal = (t.goal ~= "" and t.goal) or t.id
+      plans[#plans + 1] = { id = t.id, title = goal:gsub("%s+", " "):sub(1, 90),
+        subtitle = t.repo, icon = "document" }
     end
-    if #plans == 0 then notify("kitchn", "no plans open; start one with kitchn: Plan…") return end
+    if #plans == 0 then notify("kitchn", "no plan waits for its issues; start one with kitchn: Plan…") return end
     while true do
       local id = pick{ title = "Which plan?", items = plans }
       if not id then return end

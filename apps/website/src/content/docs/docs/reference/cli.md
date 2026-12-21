@@ -242,11 +242,13 @@ kitchn research [options] <question>...
 ### `kitchn plan`
 
 Plan a goal: Claude and Codex research it, then a gardener writes the plan,
-has it inspected, and creates issues only after you approve.
+has it inspected, asks you on the board, and creates issues only after you
+answer "do all of it".
 
 ```sh
 kitchn plan [options] <goal>...
-kitchn plan issues [--list | --extract | --create [--only <keys>]] <task>
+kitchn plan issues [--list | --extract | --ask [--only <keys>] | --create] <task>
+kitchn plan waiting
 ```
 
 | Option | Does |
@@ -263,8 +265,12 @@ kitchn plan issues [--list | --extract | --create [--only <keys>]] <task>
 | --- | --- |
 | `--list` | Print each issue's key and title (the default). |
 | `--extract` | Write `issues.json` from `plan.md` with a read-only Claude run, in a pane of the plan's tab. |
-| `--create` | Create the issues in dependency order, then a tracking issue. |
-| `--only <keys>` | With `--create`: only these keys, comma separated. |
+| `--ask` | Ask the owner on the board's Questions tab to approve the exact issues, tracking issue and links to post. The plan's gardener asks from its tab; the owner can ask for a plan whose gardener runs. One question waits at a time. |
+| `--only <keys>` | With `--ask`: only these keys, comma separated. |
+| `--create` | The plan's gardener only, after the owner answered "do all of it" to its `--ask`: create exactly the issues that question listed, in dependency order, then a tracking issue. Once. |
+
+`kitchn plan waiting` prints, as JSON, the plans whose gardener runs and that
+have no outcome yet: the ones an approval can still reach.
 
 ### `kitchn issue`
 
@@ -375,7 +381,7 @@ kitchn answer [options] <task> <text>
 | Option | Does |
 | --- | --- |
 | `--by <sous-chef\|owner>` | Who answers. Default: `sous-chef`. `owner` also tells the sous-chef. |
-| `--q <n>` | Answer only this question number. Default: all open ones. |
+| `--q <n>` | Answer only this question number. Default: all open ones, except an approval of a gardener's or drafter's changes: that one only the owner answers, by its number. |
 | `--relayed` | You said it in the sous-chef's tab and the sous-chef records it: kept as your answer, and not sent back to the sous-chef. |
 
 ### `kitchn tell`

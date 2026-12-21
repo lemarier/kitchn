@@ -304,6 +304,41 @@ impl Plan {
         })
     }
 
+    /// The plan's outcome, once its issues were created or declined.
+    fn outcome(&self) -> Option<PathBuf> {
+        [
+            self.pdir.join("outcome.md"),
+            self.tdir.join("plan/outcome.md"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+    }
+
+    /// Why the plan cannot take an approval now, if it cannot: released,
+    /// already settled with an outcome, or its gardener's pane not running
+    /// (`pane_runs`), so no answer could reach it.
+    fn not_askable(&self, pane_runs: bool) -> Option<String> {
+        let id = &self.meta.id;
+        if !self.meta.is_open() {
+            return Some(format!(
+                "{id} is released: its plan can no longer create issues"
+            ));
+        }
+        if let Some(path) = self.outcome() {
+            return Some(format!(
+                "the plan already has an outcome: {}",
+                path.display()
+            ));
+        }
+        if !pane_runs {
+            return Some(format!(
+                "{id}'s gardener is not running, so no answer would reach it: \
+                 start the plan again with kitchn plan, then ask"
+            ));
+        }
+        None
+    }
+
     /// The plan's current `issues.json`, in its worktree (see [`current_list`]).
     fn issues(&self) -> Result<Vec<Planned>> {
         current_list(
@@ -339,6 +374,45 @@ pub fn current_list(current: &Path, collected: &Path, id: &TaskId) -> Result<Vec
     parse_issues(&text).with_context(|| format!("reading {}", current.display()))
 }
 
+/// Whether `meta`'s pane is open in Rex.
+fn pane_runs(rex: &RexCli, meta: &TaskMeta) -> Result<bool> {
+    match &meta.block {
+        Some(block) => Ok(rex.pane_exists(block)?),
+        None => Ok(false),
+    }
+}
+
+/// A plan the owner can ask about from the palette.
+#[derive(Debug, Serialize)]
+struct Waiting {
+    id: String,
+    goal: String,
+    repo: String,
+}
+
+/// `kitchn plan waiting`: the plans whose gardener runs and that have no
+/// outcome yet, as JSON, for the palette to offer.
+pub fn run_waiting() -> Result<()> {
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let (tasks, _unreadable) = home.open_tasks()?;
+    let mut waiting = Vec::new();
+    for meta in tasks.iter().filter(|m| m.role == Role::Gardener) {
+        let Ok(plan) = Plan::load(&home, meta.id.as_str()) else {
+            continue;
+        };
+        if plan.not_askable(pane_runs(&rex, &plan.meta)?).is_none() {
+            waiting.push(Waiting {
+                id: plan.meta.id.to_string(),
+                goal: plan.meta.extra_str("goal").unwrap_or_default(),
+                repo: plan.meta.repo.clone(),
+            });
+        }
+    }
+    println!("{}", serde_json::to_string(&waiting)?);
+    Ok(())
+}
+
 /// `kitchn plan issues`.
 pub fn run(id: &str, mode: Mode, only: Option<&str>) -> Result<()> {
     let home = Home::from_env()?;
@@ -356,14 +430,7 @@ pub fn run(id: &str, mode: Mode, only: Option<&str>) -> Result<()> {
             let only = only.map(parse_only).transpose()?;
             ask(&home, plan, only.as_ref())
         }
-        Mode::Create => {
-            if only.is_some() {
-                bail!(
-                    "--create makes exactly the issues the owner approved; choose them with --ask --only"
-                );
-            }
-            create(&home, &plan)
-        }
+        Mode::Create => create(&home, &plan),
     }
 }
 
@@ -453,6 +520,15 @@ fn changes(plan: &Plan, picked: &[&Planned], github: bool) -> (Vec<String>, serd
     (lines, payload)
 }
 
+/// Where a plan's issues go: its project, and the repository its record
+/// names (the code host `--create` writes to).
+fn destination(home: &Home, plan: &Plan) -> crate::approval::Destination {
+    crate::approval::Destination {
+        project: crate::workspace::project_of(home, &plan.meta.root),
+        repo: plan.meta.repo.clone(),
+    }
+}
+
 /// Whether the caller is `plan`'s own gardener: its tab names the plan's
 /// task (the run is checked against the request).
 fn is_gardener(home: &Home, plan: &Plan) -> Result<bool> {
@@ -479,11 +555,13 @@ fn ask(home: &Home, mut plan: Plan, only: Option<&BTreeSet<String>>) -> Result<(
             plan.meta.id
         );
     }
-    if !plan.meta.is_open() {
-        bail!(
-            "{} is released: its plan can no longer create issues",
-            plan.meta.id
-        );
+    // The gardener asking from its pane runs; the owner's pick needs it to.
+    let pane_runs = match caller {
+        crate::memory::Caller::Owner => pane_runs(&RexCli::from_env(), &plan.meta)?,
+        crate::memory::Caller::Worker(_) | crate::memory::Caller::SousChef { .. } => true,
+    };
+    if let Some(why) = plan.not_askable(pane_runs) {
+        bail!("{why}; nothing asked");
     }
     let host = CodeHost::from_repo(&plan.meta.repo, crate::account::gh_program());
     let github = match host {
@@ -503,7 +581,15 @@ fn ask(home: &Home, mut plan: Plan, only: Option<&BTreeSet<String>>) -> Result<(
         plan.meta.id,
         plan.meta.repo
     );
-    let q = crate::approval::request(home, &mut plan.meta, (&what, Some(LEGEND)), &lines, payload)?;
+    let destination = destination(home, &plan);
+    let q = crate::approval::request(
+        home,
+        &mut plan.meta,
+        (&what, Some(LEGEND)),
+        &destination,
+        &lines,
+        payload,
+    )?;
     print!(
         "{}",
         crate::ask::asked_line(&format!(
@@ -720,17 +806,9 @@ fn create(home: &Home, plan: &Plan) -> Result<()> {
             plan.meta.id
         );
     }
-    if !plan.meta.is_open() {
-        bail!(
-            "{} is released: its plan can no longer create issues",
-            plan.meta.id
-        );
-    }
-    let outcome_path = plan.pdir.join("outcome.md");
-    for path in [&outcome_path, &plan.tdir.join("plan/outcome.md")] {
-        if path.exists() {
-            bail!("the plan already has an outcome: {}", path.display());
-        }
+    // Asked from its own running pane.
+    if let Some(why) = plan.not_askable(true) {
+        bail!("{why}");
     }
     let items = plan.issues()?;
     let only = requested_keys(home, plan)?;
@@ -747,7 +825,7 @@ fn create(home: &Home, plan: &Plan) -> Result<()> {
     };
     // Read once, before anything outward: no write without it.
     let (_, payload) = changes(plan, &picked, github);
-    crate::approval::consume(home, &plan.meta, &payload)?;
+    crate::approval::consume(home, &plan.meta, &destination(home, plan), &payload)?;
 
     let record_path = plan.tdir.join("issues-created.json");
     reserve(&record_path, &plan.meta.id)?;
@@ -940,6 +1018,38 @@ mod tests {
             tdir: "/h/tasks/app-plan-export".into(),
             pdir: "/w/.kr-plan".into(),
         }
+    }
+
+    #[test]
+    fn only_a_running_unsettled_plan_takes_an_approval() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut plan = a_plan_task();
+        plan.pdir = tmp.path().join("w/.kr-plan");
+        plan.tdir = tmp.path().join("h/task");
+        // Running, nothing settled: offered.
+        assert_eq!(plan.not_askable(true), None);
+        // Its pane closed: no answer would reach it.
+        assert!(
+            plan.not_askable(false)
+                .is_some_and(|w| w.contains("gardener is not running"))
+        );
+        // An outcome, in the worktree or collected: settled.
+        for dir in [&plan.pdir, &plan.tdir.join("plan")] {
+            fs::create_dir_all(dir).unwrap_or_else(|e| unreachable!("{e}"));
+            fs::write(dir.join("outcome.md"), "Outcome: declined\n")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(
+                plan.not_askable(true)
+                    .is_some_and(|w| w.contains("already has an outcome"))
+            );
+            fs::remove_file(dir.join("outcome.md")).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        // Released.
+        plan.meta.released_at = Some("2026-12-21T10:00:00Z".into());
+        assert!(
+            plan.not_askable(true)
+                .is_some_and(|w| w.contains("is released"))
+        );
     }
 
     #[test]

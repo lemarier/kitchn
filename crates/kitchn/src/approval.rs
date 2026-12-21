@@ -18,6 +18,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{AskAction, Asking, Home, Question, TaskId, TaskMeta};
+
+use crate::util::now_utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -58,8 +60,27 @@ struct Request {
     text: String,
     /// The run of the task it was asked in.
     run: String,
+    /// The house it was asked in: kitchn's home folder.
+    house: String,
+    /// Where the changes go.
+    destination: Destination,
     /// The changes, as the outward command will make them.
     changes: Value,
+}
+
+/// Where approved changes go: a project of the house, and the repository
+/// on its code host (`owner/name`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destination {
+    /// The project, as kitchn names it.
+    pub project: String,
+    /// The repository the changes are written to.
+    pub repo: String,
+}
+
+/// The house `home` is, for a request.
+fn house_of(home: &Home) -> String {
+    home.root().display().to_string()
 }
 
 /// What an answer says about the listed changes.
@@ -184,6 +205,7 @@ pub fn request(
     home: &Home,
     meta: &mut TaskMeta,
     (what, legend): (&str, Option<&str>),
+    destination: &Destination,
     changes: &[String],
     payload: Value,
 ) -> Result<Question> {
@@ -191,26 +213,55 @@ pub fn request(
         bail!("nothing to approve");
     }
     let owner = crate::ask::owner(home);
-    if let Some(n) = open_question(home, &meta.id) {
-        bail!("Q{n} still waits for {owner}'s answer: wait for it before asking again");
-    }
     let text = question_text(what, legend, changes);
-    let options = [DO_ALL.to_owned(), NONE.to_owned()];
     let id = meta.id.clone();
     let who = crate::ask::label(meta);
-    let run = run_of(meta);
+    let q = register(home, meta, &text, destination, payload)?;
+    let count = changes.len();
+    crate::ask::announce(
+        home,
+        meta,
+        &q,
+        &format!(
+            "kitchn approval request from {who} ({id}), Q{n}: {what} in {repo}, {count} change(s), listed on the board's Questions tab. Only {owner} answers it there; if they answer you in your tab, relay their words with: kitchn answer {id} --q {n} --by owner --relayed \"<their words>\"",
+            n = q.n,
+            repo = destination.repo,
+        ),
+    )?;
+    Ok(q)
+}
+
+/// Registers a request and its question in one step under the house lock:
+/// refuses a second request while one waits, takes the next number, keeps
+/// the request, then records the question. An answer claims under the same
+/// lock, so it never sees the question without its request. The caller
+/// announces the question afterwards.
+///
+/// # Errors
+/// When a request already waits, or a record cannot be written.
+fn register(
+    home: &Home,
+    meta: &mut TaskMeta,
+    text: &str,
+    destination: &Destination,
+    payload: Value,
+) -> Result<Question> {
+    let options = [DO_ALL.to_owned(), NONE.to_owned()];
+    let id = meta.id.clone();
     let asking = Asking {
-        text: &text,
+        text,
         options: &options,
         recommended: None,
         action: Some(AskAction::Decision),
         about: Some(id.as_str()),
     };
-    let count = changes.len();
-    // Kept before the question is recorded, under the number it will get
-    // (only this task asks its own questions), so the question is never
-    // open without its request: only the owner may answer it from the
-    // start, and a retry after a failed notice is refused as still open.
+    let held = home.lock()?;
+    if let Some(n) = open_question(home, &id) {
+        bail!(
+            "already waiting on Q{n} for {}'s answer: nothing asked",
+            crate::ask::owner(home)
+        );
+    }
     let next = kitchn_core::questions(home, &id)
         .iter()
         .map(|q| q.n)
@@ -219,17 +270,14 @@ pub fn request(
         .saturating_add(1);
     let mut request = Request {
         question: next,
-        text: text.clone(),
-        run,
+        text: text.to_owned(),
+        run: run_of(meta),
+        house: house_of(home),
+        destination: destination.clone(),
         changes: payload,
     };
     save(home, &id, &request)?;
-    let q = crate::ask::ask_worker(home, meta, asking, |q| {
-        format!(
-            "kitchn approval request from {who} ({id}), Q{n}: {what}, {count} change(s), listed on the board's Questions tab. Only {owner} answers it there; if they answer you in your tab, relay their words with: kitchn answer {id} --q {n} --by owner --relayed \"<their words>\"",
-            n = q.n
-        )
-    })?;
+    let q = kitchn_core::ask_held(home, &held, meta, asking, &now_utc())?;
     if q.n != request.question || q.text != request.text {
         request.question = q.n;
         request.text.clone_from(&q.text);
@@ -250,7 +298,12 @@ pub fn request(
 /// differ from those asked about, the question is unanswered or was
 /// answered by someone else than the owner, the answer is not [`DO_ALL`],
 /// or the approval was used already.
-pub fn consume(home: &Home, meta: &TaskMeta, payload: &Value) -> Result<u32> {
+pub fn consume(
+    home: &Home,
+    meta: &TaskMeta,
+    destination: &Destination,
+    payload: &Value,
+) -> Result<u32> {
     let task = &meta.id;
     let request = load(home, task)?.with_context(|| {
         format!(
@@ -261,6 +314,17 @@ pub fn consume(home: &Home, meta: &TaskMeta, payload: &Value) -> Result<u32> {
     if request.run != run_of(meta) {
         bail!(
             "Q{n} was asked in an earlier run of {task}: ask again in this one; nothing was done"
+        );
+    }
+    if request.house != house_of(home) || &request.destination != destination {
+        bail!(
+            "Q{n} approved changes to {} ({}) from {}, not to {} ({}) from {}; nothing was done",
+            request.destination.repo,
+            request.destination.project,
+            request.house,
+            destination.repo,
+            destination.project,
+            house_of(home)
         );
     }
     if &request.changes != payload {
@@ -308,7 +372,15 @@ pub fn consume(home: &Home, meta: &TaskMeta, payload: &Value) -> Result<u32> {
 pub(crate) mod testing {
     use super::*;
 
-    /// Records the request as [`request`] does, without a sous-chef to tell.
+    /// The destination the tests' requests name.
+    pub(crate) fn dest() -> Destination {
+        Destination {
+            project: "shop".into(),
+            repo: "acme/shop".into(),
+        }
+    }
+
+    /// Registers the request as [`request`] does, without a sous-chef to tell.
     pub(crate) fn asked(
         home: &Home,
         meta: &mut TaskMeta,
@@ -316,35 +388,15 @@ pub(crate) mod testing {
         payload: Value,
     ) -> u32 {
         let text = question_text("the plan's issues", None, changes);
-        let options = [DO_ALL.to_owned(), NONE.to_owned()];
-        let id = meta.id.clone();
-        let asking = Asking {
-            text: &text,
-            options: &options,
-            recommended: None,
-            action: Some(AskAction::Decision),
-            about: Some(id.as_str()),
-        };
-        let q = kitchn_core::ask(home, meta, asking, "2026-12-21T10:00:00Z")
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        save(
-            home,
-            &meta.id,
-            &Request {
-                question: q.n,
-                text: q.text.clone(),
-                run: run_of(meta),
-                changes: payload,
-            },
-        )
-        .unwrap_or_else(|e| unreachable!("{e}"));
-        q.n
+        register(home, meta, &text, &dest(), payload)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .n
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::asked;
+    use super::testing::{asked, dest};
     use super::*;
     use serde_json::json;
 
@@ -416,8 +468,59 @@ mod tests {
                 m.extra.insert(RUN.into(), "run-2".into());
             })
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(err(consume(&home, &relaunched, &payload)).contains("earlier run"));
+        assert!(err(consume(&home, &relaunched, &dest(), &payload)).contains("earlier run"));
         assert!(!used_path(&home, &meta.id, n).exists(), "not used up");
+    }
+
+    #[test]
+    fn a_second_request_waits_for_the_first_answer() {
+        let (_tmp, home, mut meta) = house();
+        let (changes, payload) = list();
+        let n = asked(&home, &mut meta, &changes, payload.clone());
+        let text = question_text("again", None, &changes);
+        let again = register(&home, &mut meta, &text, &dest(), payload)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            again.contains(&format!("already waiting on Q{n}")),
+            "{again}"
+        );
+        assert_eq!(
+            kitchn_core::questions(&home, &meta.id).len(),
+            1,
+            "nothing asked"
+        );
+        // Kept before the question: the request names it.
+        assert_eq!(open_question(&home, &meta.id), Some(n));
+    }
+
+    #[test]
+    fn an_approval_for_another_destination_or_house_is_refused() {
+        let (tmp, home, mut meta) = house();
+        let (changes, payload) = list();
+        let n = asked(&home, &mut meta, &changes, payload.clone());
+        answer(&home, &mut meta, n, "do all of it", "owner");
+        let elsewhere = Destination {
+            project: "shop".into(),
+            repo: "acme/other".into(),
+        };
+        let e = err(consume(&home, &meta, &elsewhere, &payload));
+        assert!(e.contains("not to acme/other"), "{e}");
+        // The same files seen from another house.
+        let moved = tmp.path().join("other-house");
+        std::fs::create_dir_all(&moved).unwrap_or_else(|e| unreachable!("{e}"));
+        let other = Home::new(&moved);
+        other.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let from = home.task_dir(&meta.id);
+        for f in [REQUEST, "questions.jsonl"] {
+            std::fs::copy(from.join(f), other.task_dir(&meta.id).join(f))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let e = err(consume(&other, &meta, &dest(), &payload));
+        assert!(e.contains("other-house"), "{e}");
+        // Neither used it up.
+        assert_eq!(consume(&home, &meta, &dest(), &payload).ok(), Some(n));
     }
 
     #[test]
@@ -438,9 +541,9 @@ mod tests {
         assert_eq!(open_question(&home, &meta.id), Some(n));
         answer(&home, &mut meta, n, "do all of it", "owner");
         assert_eq!(open_question(&home, &meta.id), None);
-        assert_eq!(consume(&home, &meta, &payload).ok(), Some(n));
+        assert_eq!(consume(&home, &meta, &dest(), &payload).ok(), Some(n));
         assert!(
-            err(consume(&home, &meta, &payload)).contains("was used already"),
+            err(consume(&home, &meta, &dest(), &payload)).contains("was used already"),
             "read once"
         );
     }
@@ -449,10 +552,11 @@ mod tests {
     fn nothing_is_approved_before_the_answer_or_without_a_request() {
         let (_tmp, home, mut meta) = house();
         let (changes, payload) = list();
-        assert!(err(consume(&home, &meta, &payload)).contains("nothing was asked"));
+        assert!(err(consume(&home, &meta, &dest(), &payload)).contains("nothing was asked"));
         let n = asked(&home, &mut meta, &changes, payload.clone());
         assert!(
-            err(consume(&home, &meta, &payload)).contains(&format!("Q{n} is not answered yet"))
+            err(consume(&home, &meta, &dest(), &payload))
+                .contains(&format!("Q{n} is not answered yet"))
         );
     }
 
@@ -466,7 +570,7 @@ mod tests {
             let (changes, payload) = list();
             let n = asked(&home, &mut meta, &changes, payload.clone());
             answer(&home, &mut meta, n, said, "owner");
-            let e = err(consume(&home, &meta, &payload));
+            let e = err(consume(&home, &meta, &dest(), &payload));
             assert!(e.contains(why) && e.contains("nothing was done"), "{e}");
             assert!(!used_path(&home, &meta.id, n).exists());
         }
@@ -478,7 +582,9 @@ mod tests {
         let (changes, payload) = list();
         let n = asked(&home, &mut meta, &changes, payload.clone());
         answer(&home, &mut meta, n, "do all of it", "sous-chef");
-        assert!(err(consume(&home, &meta, &payload)).contains("only the owner approves it"));
+        assert!(
+            err(consume(&home, &meta, &dest(), &payload)).contains("only the owner approves it")
+        );
     }
 
     #[test]
@@ -488,7 +594,10 @@ mod tests {
         let n = asked(&home, &mut meta, &changes, payload);
         answer(&home, &mut meta, n, "do all of it", "owner");
         let other = json!({"issues": ["Export", "Import"]});
-        assert!(err(consume(&home, &meta, &other)).contains("differ from those Q1 asked about"));
+        assert!(
+            err(consume(&home, &meta, &dest(), &other))
+                .contains("differ from those Q1 asked about")
+        );
     }
 
     #[test]
@@ -503,6 +612,6 @@ mod tests {
             .unwrap_or_else(|| unreachable!("saved"));
         request.text = "Approve something else?".into();
         save(&home, &meta.id, &request).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(err(consume(&home, &meta, &payload)).contains("not the question asked"));
+        assert!(err(consume(&home, &meta, &dest(), &payload)).contains("not the question asked"));
     }
 }

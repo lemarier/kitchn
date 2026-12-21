@@ -244,9 +244,28 @@ fn none_of_it_leaves_github_untouched() {
 fn the_owners_palette_pick_asks_on_the_board_like_the_gardener() {
     let k = Kitchen::on_github();
     let id = gardener(&k, false);
+    // The palette offers the plan: its gardener runs, no outcome yet.
+    let waiting = k.kitchn(&["plan", "waiting"]).ok("plans waiting");
+    assert!(
+        waiting.stdout.contains(&format!("\"id\":\"{id}\"")),
+        "{}",
+        waiting.stdout
+    );
     // What the palette runs: no creation, a question to the owner.
     k.kitchn(&["plan", "issues", &id, "--ask", "--only", "1"])
         .ok("the palette's ask");
+    // A second ask, the gardener's or the palette's, waits on the first.
+    for again in [
+        k.kitchn(&["plan", "issues", &id, "--ask"]),
+        k.kitchn_as(&id, &["plan", "issues", &id, "--ask"]),
+    ] {
+        assert_ne!(again.code, Some(0));
+        assert!(
+            again.stderr.contains("already waiting on Q1"),
+            "{}",
+            again.stderr
+        );
+    }
     let asked = k.questions(&id);
     assert_eq!(asked.len(), 1, "{asked:?}");
     let text = asked[0]["text"].as_str().unwrap_or_default();
@@ -272,5 +291,14 @@ fn the_owners_palette_pick_asks_on_the_board_like_the_gardener() {
             ),
             post(&format!("{REPO}/1002/sub_issues"), "sub_issue_id=501"),
         ]
+    );
+    // Settled: no longer offered, and no new ask.
+    let waiting = k.kitchn(&["plan", "waiting"]).ok("plans waiting");
+    assert_eq!(waiting.stdout.trim(), "[]");
+    let late = k.kitchn(&["plan", "issues", &id, "--ask"]);
+    assert!(
+        late.stderr.contains("already has an outcome"),
+        "{}",
+        late.stderr
     );
 }

@@ -7,7 +7,8 @@
 //! once; a reply to a task is typed into the task's pane under the house
 //! lock. A message counts as read once the receiving agent starts a turn
 //! after it was typed: its `UserPromptSubmit` hook (`kitchn hook prompt`)
-//! records the turn.
+//! records the turn. A reply to it counts too, for an agent started
+//! without that hook.
 
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -794,7 +795,23 @@ pub fn reply(home: &Home, rex: &RexCli, caller: Party, id: &MessageId, text: &st
             original.to
         );
     }
-    send(home, rex, caller, &original.from, text, Some(id.clone()))
+    let sent = send(home, rex, caller, &original.from, text, Some(id.clone()))?;
+    // A reply proves its message was read, whether or not a turn hook said
+    // so: sous-chefs started before that hook existed run without it.
+    // The reply went either way, so a receipt not written is only said.
+    if let Err(e) = read_by_reply(&ledger, id) {
+        eprintln!("kitchn: message {id} was answered but not marked read: {e:#}");
+    }
+    Ok(sent)
+}
+
+/// Marks message `id` read now, unless it was read before.
+fn read_by_reply(ledger: &Ledger, id: &MessageId) -> Result<()> {
+    ledger.update(id, |_, m| {
+        if m.read_at.is_none() {
+            m.read_at = Some(kitchn_core::now_utc_millis());
+        }
+    })
 }
 
 /// A message as `kitchn souschef messages` lists it.
@@ -1317,6 +1334,66 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_marks_the_message_it_answers_read() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(dir.path(), "");
+        sous_chef(&home, "shop", Some("block:1"));
+        sous_chef(&home, "mill", Some("block:2"));
+        // shop runs without the turn hook: nothing records its turns.
+        let asked = ok(send(
+            &home,
+            &rex,
+            sous("mill"),
+            &sous("shop"),
+            "merge?",
+            None,
+        ));
+        let other = ok(send(
+            &home,
+            &rex,
+            sous("mill"),
+            &sous("shop"),
+            "and #4?",
+            None,
+        ));
+        assert_eq!(state_of(&home, &record(&home, &asked.id)), State::Delivered);
+        let answer = ok(reply(&home, &rex, sous("shop"), &asked.id, "merged"));
+        let m = record(&home, &asked.id);
+        assert_eq!(state_of(&home, &m), State::Read);
+        let first = m.read_at.clone();
+        assert!(first.is_some());
+        // Only the message answered: another one, and the reply itself, wait.
+        assert_eq!(state_of(&home, &record(&home, &other.id)), State::Delivered);
+        assert_eq!(
+            state_of(&home, &record(&home, &answer.id)),
+            State::Delivered
+        );
+        // Answered again: its first receipt stands.
+        std::thread::sleep(Duration::from_millis(5));
+        ok(reply(&home, &rex, sous("shop"), &asked.id, "and tagged"));
+        assert_eq!(record(&home, &asked.id).read_at, first);
+    }
+
+    #[test]
+    fn a_refused_reply_marks_nothing_read() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(dir.path(), "");
+        sous_chef(&home, "shop", Some("block:1"));
+        sous_chef(&home, "mill", Some("block:2"));
+        let asked = ok(send(
+            &home,
+            &rex,
+            sous("mill"),
+            &sous("shop"),
+            "merge?",
+            None,
+        ));
+        // Not its receiver: refused, and the message stays unread.
+        assert!(reply(&home, &rex, sous("mill"), &asked.id, "yes").is_err());
+        assert_eq!(state_of(&home, &record(&home, &asked.id)), State::Delivered);
+    }
+
+    #[test]
     fn a_message_is_kept_without_its_secret() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, _) = house(dir.path(), "");
@@ -1392,8 +1469,9 @@ mod tests {
             vec![Direction::Sent, Direction::Received]
         );
         let text = render(&mill);
+        // Answered, so read, though no turn hook said so.
         assert!(
-            text.contains(&format!("{} to shop's sous-chef: delivered at", asked.id)),
+            text.contains(&format!("{} to shop's sous-chef: read at", asked.id)),
             "{text}"
         );
         assert!(

@@ -375,10 +375,12 @@ fn expediter_card(host: &CodeHost) -> String {
     }
 }
 
-/// What a brief adds to the change itself: the stack.
-#[derive(Debug, Clone, Copy, Default)]
+/// What a brief adds to the change itself: the stack and, for a second
+/// read, the earlier review.
+#[derive(Debug, Clone, Default)]
 struct Extras {
     parent: Option<u64>,
+    previous: Option<kitchn_core::PreviousReview>,
 }
 
 fn render_brief(
@@ -411,6 +413,7 @@ fn render_brief(
             url: change.url.clone(),
             body: quoted(&change.body),
             parent: extras.parent,
+            previous: extras.previous,
         },
         &memory,
     )?)
@@ -447,8 +450,9 @@ fn record(
     }
 }
 
-/// Keeps what the desk needs on a review's record: its stack and its patch.
-fn mark(meta: &mut TaskMeta, prepared: &Prepared) {
+/// Keeps what the desk needs on a review's record: its stack, its patch
+/// and the review it reads again.
+fn mark(meta: &mut TaskMeta, prepared: &Prepared, previous: Option<&TaskId>) {
     if let Lineage::Stacked(p) = &prepared.lineage {
         meta.extra.insert(desk::PARENT.into(), p.number.into());
         meta.extra
@@ -457,6 +461,48 @@ fn mark(meta: &mut TaskMeta, prepared: &Prepared) {
     if let Some(id) = &prepared.patch_id {
         meta.extra.insert(desk::PATCH_ID.into(), id.as_str().into());
     }
+    if let Some(prev) = previous {
+        meta.extra
+            .insert(desk::PREVIOUS.into(), prev.as_str().into());
+    }
+}
+
+/// The earlier review `previous` as a second read's brief carries it.
+fn second_read(
+    home: &Home,
+    repo: &Repo,
+    change: &ChangeHead,
+    base: &str,
+    previous: &TaskMeta,
+) -> Result<kitchn_core::PreviousReview> {
+    let head = previous.extra_str("head").unwrap_or_default();
+    let text = desk::review_text(home, previous)?;
+    let rewritten = repo
+        .git(&["merge-base", "--is-ancestor", &head, change.head.as_str()])
+        .is_err();
+    let delta = if rewritten {
+        let old_base = previous.extra_str("base").unwrap_or_default();
+        format!(
+            "the branch was rewritten since: git range-diff {old_base}..{head} {base}..{}",
+            change.head
+        )
+    } else {
+        format!("git diff {head}..{}", change.head)
+    };
+    let threads = match repo
+        .host
+        .review_threads_of(change.number, crate::code_host::Threads::All)
+    {
+        Ok(t) if t.trim().is_empty() => String::new(),
+        Ok(t) => quoted(&t),
+        Err(e) => format!("(kitchn could not read the threads: {e})"),
+    };
+    Ok(kitchn_core::PreviousReview {
+        head,
+        text: quoted(&text),
+        delta,
+        threads,
+    })
 }
 
 /// The record under `id`, refused unless it is this review; with its state.
@@ -545,7 +591,7 @@ pub fn carry_over(
     let id = task_id(&repo.name, change.number, &change.head)?;
     let mut meta = record(&id, repo, change, &prepared.base, PathBuf::new(), agent);
     meta.worktree = None;
-    mark(&mut meta, prepared);
+    mark(&mut meta, prepared, None);
     desk::carry(home, &from, &mut meta)?;
     println!("{id}\tcarried\t{}", output_path(home, &meta).display());
     say(&format!(
@@ -558,9 +604,9 @@ pub fn carry_over(
     Ok(Some(Started::Carried { id, from: from.id }))
 }
 
-/// Starts the review of change `number` in `repo` at its live head;
-/// nothing but a carried record when the change was re-cut with the same
-/// patch.
+/// Starts the review of change `number` in `repo` at its live head: a
+/// second read when an earlier head was reviewed, nothing but a carried
+/// record when the change was re-cut with the same patch.
 ///
 /// # Errors
 /// When the change is not open, a review of this head ran already (without
@@ -599,6 +645,7 @@ pub fn start(
     {
         return Ok(id);
     }
+    let previous = desk::previous_review(home, rex, &repo.slug, number, &change.head)?;
     let wt = home.root().join("worktrees").join(&repo.name).join(format!(
         "pr{}-{}",
         change.number,
@@ -610,6 +657,10 @@ pub fn start(
             Lineage::Stacked(p) => Some(p.number),
             Lineage::Root | Lineage::Unknown(_) => None,
         },
+        previous: previous
+            .as_ref()
+            .map(|p| second_read(home, repo, &change, &prepared.base, p))
+            .transpose()?,
     };
     let brief = render_brief(home, repo, &change, &prepared.base, &wt, extras)?;
     kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
@@ -617,7 +668,7 @@ pub fn start(
     // Placed before the record is replaced, so a refusal here leaves none.
     let place = repo_place(rex, &repo.project)?;
     let mut meta = record(&id, repo, &change, &prepared.base, wt.clone(), agent);
-    mark(&mut meta, &prepared);
+    mark(&mut meta, &prepared, previous.as_ref().map(|p| &p.id));
     crate::launch::save_new_in_worktree(home, &meta)?;
     let out = output_path(home, &meta);
     let opened = Headless {
@@ -646,8 +697,13 @@ pub fn start(
     meta.block = Some(pane.block.clone());
     crate::launch::save_launched_locked(home, &meta)?;
     println!("{id}\t{}\t{}", pane.block, out.display());
+    let read = if previous.is_some() {
+        "Second read"
+    } else {
+        "Review"
+    };
     say(&format!(
-        "Review of #{} started with {agent} in {}",
+        "{read} of #{} started with {agent} in {}",
         change.number, repo.name
     ));
     Ok(Started::Launched(id))

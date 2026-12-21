@@ -122,11 +122,19 @@ pub(crate) struct Nodes<T> {
     pub(crate) nodes: Vec<T>,
 }
 
-/// Unresolved threads as Markdown: a heading per `path:line`, a line per comment.
-fn threads_markdown(threads: &[Thread]) -> String {
+/// Threads as Markdown: a heading per `path:line` (marked resolved when
+/// it is), a line per comment. [`Threads::Unresolved`] leaves resolved ones
+/// out.
+///
+/// [`Threads::Unresolved`]: crate::code_host::Threads::Unresolved
+fn threads_markdown(threads: &[Thread], which: crate::code_host::Threads) -> String {
+    use crate::code_host::Threads;
     threads
         .iter()
-        .filter(|t| !t.is_resolved)
+        .filter(|t| match which {
+            Threads::Unresolved => !t.is_resolved,
+            Threads::All => true,
+        })
         .map(|t| {
             let line = t.line.map_or_else(|| "?".to_owned(), |l| l.to_string());
             let comments: Vec<String> = t
@@ -142,15 +150,25 @@ fn threads_markdown(threads: &[Thread]) -> String {
                     format!("- {who}: {}", c.body)
                 })
                 .collect();
-            format!("### {}:{line}\n{}\n", t.path, comments.join("\n"))
+            let state = if t.is_resolved { " (resolved)" } else { "" };
+            format!("### {}:{line}{state}\n{}\n", t.path, comments.join("\n"))
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Unresolved review threads of a GitHub pull request, as Markdown.
-pub fn github_threads(host: &crate::code_host::CodeHost, slug: &str, pr: u64) -> Result<String> {
-    Ok(threads_markdown(&github_thread_list(host, slug, pr)?))
+/// Review threads of a GitHub pull request, as Markdown: the unresolved
+/// ones, or all of them with the resolved ones marked.
+pub fn github_threads(
+    host: &crate::code_host::CodeHost,
+    slug: &str,
+    pr: u64,
+    which: crate::code_host::Threads,
+) -> Result<String> {
+    Ok(threads_markdown(
+        &github_thread_list(host, slug, pr)?,
+        which,
+    ))
 }
 
 /// Every review thread of a GitHub pull request, resolved or not (the
@@ -758,6 +776,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code_host::Threads;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Barrier, Mutex};
 
@@ -1144,18 +1163,40 @@ mod tests {
 
     #[test]
     fn threads_markdown_lists_open_threads() {
-        let md = threads_markdown(&[thread(false, Some(12)), thread(true, Some(3))]);
+        let md = threads_markdown(
+            &[thread(false, Some(12)), thread(true, Some(3))],
+            Threads::Unresolved,
+        );
         assert_eq!(md, "### src/a.rs:12\n- dan: Rename this.\n- ?: Agreed.\n");
     }
 
     #[test]
+    fn a_second_read_sees_resolved_threads_marked_with_their_replies() {
+        let md = threads_markdown(
+            &[thread(false, Some(12)), thread(true, Some(3))],
+            Threads::All,
+        );
+        assert!(md.starts_with("### src/a.rs:12\n"), "{md}");
+        assert!(
+            md.contains("### src/a.rs:3 (resolved)\n- dan: Rename this.\n- ?: Agreed.\n"),
+            "{md}"
+        );
+    }
+
+    #[test]
     fn threads_without_a_line_show_a_question_mark() {
-        assert!(threads_markdown(&[thread(false, None)]).starts_with("### src/a.rs:?"));
+        assert!(
+            threads_markdown(&[thread(false, None)], Threads::Unresolved)
+                .starts_with("### src/a.rs:?")
+        );
     }
 
     #[test]
     fn no_open_threads_is_empty() {
-        assert_eq!(threads_markdown(&[thread(true, Some(1))]), "");
-        assert_eq!(threads_markdown(&[]), "");
+        assert_eq!(
+            threads_markdown(&[thread(true, Some(1))], Threads::Unresolved),
+            ""
+        );
+        assert_eq!(threads_markdown(&[], Threads::All), "");
     }
 }

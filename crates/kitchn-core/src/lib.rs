@@ -29,8 +29,8 @@ pub use activity::{
 pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{
     AdoptedBrief, Briefs, ContextBrief, CookBrief, EarlierVerdict, ExpediteBrief, Finding,
-    FixBrief, InspectBrief, IssueDraftBrief, Notes, PassBrief, PlanBrief, ResearchBrief, SousBrief,
-    StackInfo, demote_headings, quoted, without_memory,
+    FixBrief, InspectBrief, IssueDraftBrief, Notes, PassBrief, PlanBrief, PreviousReview,
+    ResearchBrief, SousBrief, StackInfo, demote_headings, quoted, without_memory,
 };
 pub use config::{
     AGENT_DEFAULT, CODEX_DEFAULT_MODEL, CODEX_QUICK_MODEL, Config, KITCHN_DEFAULT, Post,

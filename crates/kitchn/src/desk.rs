@@ -3,7 +3,8 @@
 //! `kitchn expedite` reviews a change at its exact head. The desk adds what
 //! an owner needs around it: a stacked change is reviewed against its
 //! parent's head ([`stack`]); a change re-cut with the same patch keeps its
-//! review ([`carried_from`]).
+//! review ([`carried_from`]); and a new head after a review is read again
+//! against the earlier one.
 
 pub mod stack;
 
@@ -22,13 +23,62 @@ pub const PARENT: &str = "parent";
 pub const PARENT_HEAD: &str = "parent_head";
 /// `git patch-id --stable` of the reviewed diff.
 pub const PATCH_ID: &str = "patch_id";
+/// The review a second read reads again.
+pub const PREVIOUS: &str = "previous";
 /// The review a re-cut change's record carries over.
 pub const CARRIED_FROM: &str = "carried_from";
+
+/// The review's text: the reviewer's output.
+///
+/// # Errors
+/// When it cannot be read or is empty.
+pub fn review_text(home: &Home, meta: &TaskMeta) -> Result<String> {
+    let path = output_path(home, meta);
+    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    if text.trim().is_empty() {
+        bail!("{} is empty: {} has no review", path.display(), meta.id);
+    }
+    Ok(text)
+}
 
 /// Whether `meta`'s review is settled with a result.
 fn settled(home: &Home, rex: &RexCli, meta: &TaskMeta) -> bool {
     matches!(state_of(home, meta, rex), Ok(TaskState::Done))
         && fs::read_to_string(output_path(home, meta)).is_ok_and(|t| !t.trim().is_empty())
+}
+
+/// Every review record of change `number` in `slug`, oldest first; records
+/// that cannot be read are skipped.
+///
+/// # Errors
+/// When the tasks folder cannot be listed.
+pub fn reviews_of(home: &Home, slug: &str, number: u64) -> Result<Vec<TaskMeta>> {
+    let mut all: Vec<TaskMeta> = home
+        .task_ids()?
+        .iter()
+        .filter_map(|id| home.load(id).ok())
+        .filter(|m| crate::expedite::reviews_change(m, slug, number))
+        .collect();
+    all.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    Ok(all)
+}
+
+/// The latest settled review of change `number` at another head than
+/// `head`: what a second read reads again.
+///
+/// # Errors
+/// When the tasks folder cannot be listed.
+pub fn previous_review(
+    home: &Home,
+    rex: &RexCli,
+    slug: &str,
+    number: u64,
+    head: &crate::change_head::CommitSha,
+) -> Result<Option<TaskMeta>> {
+    Ok(reviews_of(home, slug, number)?
+        .into_iter()
+        .rev()
+        .find(|m| m.extra_str("head").as_deref() != Some(head.as_str()) && settled(home, rex, m)))
 }
 
 /// A settled review of the same patch at an earlier head of the same
@@ -94,7 +144,8 @@ pub fn carry(home: &Home, from: &TaskMeta, meta: &mut TaskMeta) -> Result<()> {
     Ok(home.save(meta)?)
 }
 
-/// What the board adds to a review's line: carried over, stacked.
+/// What the board adds to a review's line: carried over, stacked, a second
+/// read.
 #[must_use]
 pub fn note(meta: &TaskMeta) -> Vec<String> {
     let mut out = Vec::new();
@@ -103,6 +154,9 @@ pub fn note(meta: &TaskMeta) -> Vec<String> {
     }
     if let Some(p) = meta.extra.get(PARENT).and_then(serde_json::Value::as_u64) {
         out.push(format!("on #{p}"));
+    }
+    if meta.extra.contains_key(PREVIOUS) {
+        out.push("second read".to_owned());
     }
     out
 }
@@ -147,5 +201,23 @@ mod tests {
     fn the_board_says_a_re_cut_review_carries_over() {
         let m = meta(serde_json::json!({"carried_from": "shop-pr7-1234567", "parent": 6}));
         assert_eq!(note(&m), ["re-cut, review carries over", "on #6"]);
+    }
+
+    #[test]
+    fn a_review_s_text_is_the_reviewer_s_output() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let m = meta(serde_json::json!({}));
+        assert!(review_text(&home, &m).is_err(), "no review yet");
+        let dir = home.task_dir(&m.id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(output_path(&home, &m), "Verdict: approve\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            review_text(&home, &m).ok().as_deref(),
+            Some("Verdict: approve\n")
+        );
+        fs::write(output_path(&home, &m), " \n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(review_text(&home, &m).is_err(), "an empty review");
     }
 }

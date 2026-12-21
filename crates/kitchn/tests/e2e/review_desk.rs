@@ -1,6 +1,6 @@
-//! The review desk on a GitHub repository, through the fake `gh`: a stacked
-//! pull request read against its parent, and a re-cut one carrying its
-//! review over.
+//! The review desk on a GitHub repository, through the fake `gh`: a review
+//! read again point by point at a new head, a stacked pull request read
+//! against its parent, and a re-cut one carrying its review over.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +78,8 @@ fn briefs(k: &Kitchen, number: u64) -> Vec<String> {
         .filter_map(|r| r["brief"].as_str().map(str::to_owned))
         .collect()
 }
+
+const REVIEW: &str = "Verdict: changes-requested\nSummary: The price is wrong.\nFindings:\n1. [high] price.txt:1: the price is in cents. Trigger: any order.\n2. [low] the changelog says nothing.\nGaps: none";
 
 #[test]
 fn a_stacked_pull_request_is_read_against_its_parent_and_a_re_cut_carries_over() {
@@ -157,4 +159,56 @@ fn a_stacked_pull_request_is_read_against_its_parent_and_a_re_cut_carries_over()
     assert_eq!(briefs(&k, 620).len(), 1, "a reviewer read #620");
     let own = k.task(&format!("shop-pr620-{}", twin.get(..7).unwrap_or_default()));
     assert!(own["carried_from"].is_null(), "{own}");
+}
+
+#[test]
+fn a_new_head_after_a_settled_review_is_read_again_with_its_threads() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let first = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &first);
+    serve(&k, &[pr(604, &first, "ana/price", "main", "")]);
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+    k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    settled(&k, 604);
+
+    // The author pushes a fix and answers in a thread they resolved.
+    let second = commit(
+        &k,
+        &work,
+        "ana/price",
+        "ana/price",
+        "price.txt",
+        "12.00 EUR\n",
+    );
+    publish(&k, &work, 604, "ana/price", &second);
+    serve(&k, &[pr(604, &second, "ana/price", "main", "")]);
+    k.gh_answer(
+        &["graphql"],
+        &json!([{"isResolved": true, "path": "price.txt", "line": 1, "comments": {"nodes": [
+            {"author": {"login": "ana"}, "body": "Fixed: the price has its currency now."}]}}])
+        .to_string(),
+    );
+    k.kitchn(&["expedite", "604"])
+        .ok("kitchn expedite 604 at the new head");
+    settled(&k, 604);
+    let runs = briefs(&k, 604);
+    assert_eq!(runs.len(), 2, "a reviewer ran for each head");
+    let brief = runs.last().cloned().unwrap_or_default();
+    for want in [
+        "## Second read".to_owned(),
+        format!("This PR #604 was reviewed before at {first}."),
+        format!("git diff {first}..{second}"),
+        "> Verdict: changes-requested\n> Summary: The price is wrong.".to_owned(),
+        "> ### price.txt:1 (resolved)\n> - ana: Fixed: the price has its currency now.".to_owned(),
+        "Earlier points:\n1. fixed | still open | disputed".to_owned(),
+    ] {
+        assert!(brief.contains(&want), "missing {want:?} in {brief}");
+    }
+    let id = format!("shop-pr604-{}", second.get(..7).unwrap_or_default());
+    assert_eq!(
+        k.task(&id)["previous"],
+        format!("shop-pr604-{}", first.get(..7).unwrap_or_default())
+    );
 }

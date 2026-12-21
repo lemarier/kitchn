@@ -61,6 +61,15 @@ pub struct Issue {
     pub url: String,
 }
 
+/// Which review threads to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Threads {
+    /// The open ones: what a fix round addresses.
+    Unresolved,
+    /// Every one, resolved ones marked: what a second read checks.
+    All,
+}
+
 /// A pull or merge request as kitchn keeps it (the board's panel, the CI
 /// watch), whatever the code host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,12 +569,22 @@ impl CodeHost {
     /// # Errors
     /// When there is no code host or it does not answer.
     pub fn review_threads(&self, number: u64) -> Result<String> {
+        self.review_threads_of(number, Threads::Unresolved)
+    }
+
+    /// A change request's review threads, as Markdown: `which` says
+    /// whether resolved ones come too, marked resolved (a second read
+    /// checks every earlier point). Azure DevOps gives its open ones only.
+    ///
+    /// # Errors
+    /// When there is no code host or it does not answer.
+    pub fn review_threads_of(&self, number: u64, which: Threads) -> Result<String> {
         match self {
-            Self::GitHub { slug, .. } => crate::fix::github_threads(self, slug, number),
+            Self::GitHub { slug, .. } => crate::fix::github_threads(self, slug, number, which),
             Self::GitLab { .. } => {
                 let all =
                     self.gitlab(&format!("merge_requests/{number}/discussions?per_page=100"))?;
-                Ok(gitlab_threads(&all))
+                Ok(gitlab_threads(&all, which))
             }
             Self::Azure(az) => az.review_threads(number),
             Self::Local { .. } => bail!("this repository has no pull requests"),
@@ -843,17 +862,21 @@ fn gitlab_change(
 }
 
 /// GitLab discussions with an unresolved note, as Markdown.
-fn gitlab_threads(all: &serde_json::Value) -> String {
+fn gitlab_threads(all: &serde_json::Value, which: Threads) -> String {
+    let resolvable = |n: &serde_json::Value| {
+        n.get("resolvable").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    let open = |n: &serde_json::Value| {
+        resolvable(n) && n.get("resolved").and_then(serde_json::Value::as_bool) != Some(true)
+    };
     all.as_array()
         .map(|threads| {
             threads
                 .iter()
                 .filter_map(|d| d.get("notes")?.as_array())
-                .filter(|notes| {
-                    notes.iter().any(|n| {
-                        n.get("resolvable").and_then(serde_json::Value::as_bool) == Some(true)
-                            && n.get("resolved").and_then(serde_json::Value::as_bool) != Some(true)
-                    })
+                .filter(|notes| match which {
+                    Threads::Unresolved => notes.iter().any(open),
+                    Threads::All => notes.iter().any(resolvable),
                 })
                 .map(|notes| {
                     let place = notes.first().and_then(|n| n.get("position")).map_or_else(
@@ -879,7 +902,12 @@ fn gitlab_threads(all: &serde_json::Value) -> String {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    format!("### {place}\n{said}")
+                    let state = if notes.iter().any(open) {
+                        ""
+                    } else {
+                        " (resolved)"
+                    };
+                    format!("### {place}{state}\n{said}")
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n")
@@ -1296,7 +1324,14 @@ mod tests {
             {"notes": [{"resolvable": true, "resolved": true, "body": "done", "author": {"username": "bo"}}]},
             {"notes": [{"resolvable": false, "body": "merged", "author": {"username": "bot"}}]}
         ]);
-        assert_eq!(gitlab_threads(&all), "### clauses/6.md:4\n- ana: Say why.");
-        assert_eq!(gitlab_threads(&json!([])), "");
+        assert_eq!(
+            gitlab_threads(&all, Threads::Unresolved),
+            "### clauses/6.md:4\n- ana: Say why."
+        );
+        assert_eq!(
+            gitlab_threads(&all, Threads::All),
+            "### clauses/6.md:4\n- ana: Say why.\n\n### general (resolved)\n- bo: done"
+        );
+        assert_eq!(gitlab_threads(&json!([]), Threads::All), "");
     }
 }

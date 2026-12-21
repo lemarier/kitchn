@@ -266,6 +266,26 @@ fn settle(
     if !git(wt, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
         return done(Err(NotSynced::Dirty));
     }
+    done(replay(wt, &head, &target)?.map(|to| Synced::Rebased {
+        target,
+        from: head,
+        to,
+    }))
+}
+
+/// Rebases what is checked out in `wt`, a clean checkout at `head` (on a
+/// branch or detached), onto `target`: the new head. Signed commits are
+/// signed again with the repository's own identity, or the rebase is
+/// undone; a conflict is aborted. Either way `wt` is back at `head`.
+///
+/// # Errors
+/// When git fails in a way that says nothing about the commits, or `wt`
+/// could not be put back.
+pub(crate) fn replay(
+    wt: &Path,
+    head: &str,
+    target: &str,
+) -> Result<std::result::Result<String, NotSynced>> {
     let mut was_signed = false;
     for c in commits(wt, &format!("{target}..{head}"))? {
         was_signed |= signed(wt, &c)?;
@@ -274,7 +294,7 @@ fn settle(
     if was_signed {
         args.push("--gpg-sign");
     }
-    args.push(&target);
+    args.push(target);
     if let Err(e) = run("git", &args, Some(wt)) {
         let files: Vec<String> =
             probe("git", &["diff", "--name-only", "--diff-filter=U"], Some(wt))
@@ -282,24 +302,23 @@ fn settle(
                 .lines()
                 .map(str::to_owned)
                 .collect();
-        abort(wt, &head).with_context(|| format!("after a failed rebase ({e:#})"))?;
-        return done(Err(NotSynced::Conflict { target, files }));
+        abort(wt, head).with_context(|| format!("after a failed rebase ({e:#})"))?;
+        return Ok(Err(NotSynced::Conflict {
+            target: target.to_owned(),
+            files,
+        }));
     }
     let to = commit(wt, "HEAD")?;
     if was_signed {
         for c in commits(wt, &format!("{target}..{to}"))? {
             if !signed(wt, &c)? {
-                git(wt, &["reset", "--quiet", "--keep", &head])
+                git(wt, &["reset", "--quiet", "--keep", head])
                     .context("undoing a rebase whose commits came out unsigned")?;
-                return done(Err(NotSynced::Unsigned));
+                return Ok(Err(NotSynced::Unsigned));
             }
         }
     }
-    done(Ok(Synced::Rebased {
-        target,
-        from: head,
-        to,
-    }))
+    Ok(Ok(to))
 }
 
 /// Aborts a rebase in progress and checks the branch is back at `head`.

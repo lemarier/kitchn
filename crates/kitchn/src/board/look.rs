@@ -122,6 +122,20 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         }
         Some(crate::lane::Aside::Superseded | crate::lane::Aside::Closed) | None => {}
     }
+    // Placed by the state last settled until Rex answers.
+    match r.read {
+        super::StateRead::Read => {}
+        super::StateRead::Reading => {
+            return it("…", crate::palette::TEXT, "reading its state…".into());
+        }
+        super::StateRead::NoAnswer => {
+            return it(
+                "…",
+                crate::palette::WARN,
+                "Rex has not answered: shown as last settled".into(),
+            );
+        }
+    }
     match (&r.state, r.step, r.waiting) {
         (TaskState::Failed, _, _) if r.cause.is_some() => it(
             "✗",
@@ -482,6 +496,7 @@ mod tests {
             settled: false,
             aside: None,
             cause: None,
+            read: super::super::StateRead::Read,
         }
     }
 

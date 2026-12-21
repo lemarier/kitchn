@@ -150,11 +150,34 @@ fn known_main_checkout(root: &Path) -> PathBuf {
     }
 }
 
+/// Asks git for `root`'s main checkout unless it already answered: whether
+/// it has now (the board's background reads call this, so placing a task
+/// by its record never waits on git).
+pub fn confirm_checkout(root: &Path) -> bool {
+    let _ = known_main_checkout(root);
+    confirmed_main_checkout(root).is_some()
+}
+
+/// Whether git confirmed `root`'s main checkout in this process.
+#[must_use]
+pub fn checkout_confirmed(root: &Path) -> bool {
+    confirmed_main_checkout(root).is_some()
+}
+
 /// The project a checkout belongs to: its workspace's name, else its own
 /// folder's; a linked worktree (a cook's) counts as its main checkout.
 #[must_use]
 pub fn project_of(home: &Home, root: &Path) -> String {
     let root = known_main_checkout(root);
+    holding(home, &root).unwrap_or_else(|| folder(&root).to_owned())
+}
+
+/// [`project_of`] without asking git: by the main checkout git confirmed
+/// for `root` in this process, else by `root` as recorded (a task's root
+/// is its main checkout unless it was started from a linked worktree).
+#[must_use]
+pub fn project_on_record(home: &Home, root: &Path) -> String {
+    let root = confirmed_main_checkout(root).unwrap_or_else(|| root.to_path_buf());
     holding(home, &root).unwrap_or_else(|| folder(&root).to_owned())
 }
 
@@ -287,6 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn a_project_on_record_asks_no_git_and_follows_what_git_confirmed() {
+        let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let base = t
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(base.join("kr"));
+        let main = base.join("shop");
+        repo(&main);
+        let wt = base.join("wt");
+        let path = wt.display().to_string();
+        git(&main, &["worktree", "add", "-q", "-b", "fix", &path]);
+        // Not asked yet: the worktree's own folder, and nothing confirmed.
+        assert_eq!(project_on_record(&home, &wt), "wt");
+        assert!(!checkout_confirmed(&wt));
+        assert!(confirm_checkout(&wt));
+        assert_eq!(project_on_record(&home, &wt), "shop");
+        // A folder that is gone is its own checkout, confirmed.
+        let gone = base.join("gone");
+        assert!(confirm_checkout(&gone));
+        assert_eq!(project_on_record(&home, &gone), "gone");
+    }
+
+    #[test]
     fn git_that_gives_no_answer_is_not_kept() {
         let t = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let base = t
@@ -300,10 +347,10 @@ mod tests {
         git(&main, &["worktree", "add", "-q", "-b", "fix", &path]);
         // git runs out of time (a scope that allows it none).
         let none = kitchn_core::child::Scope::new(std::time::Duration::ZERO);
-        assert_eq!(none.enter(|| known_main_checkout(&wt)), wt);
-        assert_eq!(confirmed_main_checkout(&wt), None);
+        assert!(!none.enter(|| confirm_checkout(&wt)));
+        assert!(!checkout_confirmed(&wt));
         // Asked again with time, git answers and that is kept.
-        assert_eq!(known_main_checkout(&wt), main);
+        assert!(confirm_checkout(&wt));
         assert_eq!(confirmed_main_checkout(&wt), Some(main));
     }
 

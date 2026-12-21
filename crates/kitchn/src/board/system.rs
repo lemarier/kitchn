@@ -17,20 +17,24 @@ pub(super) use crate::disk::{Disk, size};
 /// How the sous-chefs show in a header: "● sous-chef" for one, by name for
 /// several when `named`, else their dots and "sous-chefs".
 pub(super) fn sous_label(snap: &Snapshot, named: bool) -> String {
-    let dot = super::rail::sous_dot;
+    // Not asked yet is not unknown.
+    let dot = |s: &super::SousRow| {
+        if s.read {
+            super::rail::sous_dot(s.alive)
+        } else {
+            super::READING
+        }
+    };
     let fresh = |f| if f { " fresh" } else { "" };
     match snap.sous.as_slice() {
         [] => String::new(),
-        [one] => format!("{} sous-chef{}", dot(one.alive), fresh(one.fresh)),
+        [one] => format!("{} sous-chef{}", dot(one), fresh(one.fresh)),
         many if named => many
             .iter()
-            .map(|s| format!("{} {}{}", dot(s.alive), s.name, fresh(s.fresh)))
+            .map(|s| format!("{} {}{}", dot(s), s.name, fresh(s.fresh)))
             .collect::<Vec<_>>()
             .join(" "),
-        many => format!(
-            "{} sous-chefs",
-            many.iter().map(|s| dot(s.alive)).collect::<String>()
-        ),
+        many => format!("{} sous-chefs", many.iter().map(dot).collect::<String>()),
     }
 }
 
@@ -142,10 +146,11 @@ pub(super) fn system_lines(
     for (i, s) in snap.sous.iter().enumerate() {
         // Unknown when its pane's program has not said it is the agent:
         // kitchn does nothing to it then.
-        let state = match s.alive {
-            Some(true) => Span::from(format!("● {} running", s.name)).fg(GOOD),
-            Some(false) => Span::from(format!("○ {} not running", s.name)).fg(BAD),
-            None => Span::from(format!("? {} unknown", s.name)).fg(WARN),
+        let state = match (s.read, s.alive) {
+            (false, _) => Span::styled(format!("… {}", s.name), quiet()),
+            (true, Some(true)) => Span::from(format!("● {} running", s.name)).fg(GOOD),
+            (true, Some(false)) => Span::from(format!("○ {} not running", s.name)).fg(BAD),
+            (true, None) => Span::from(format!("? {} unknown", s.name)).fg(WARN),
         };
         let mut row = vec![label(if i == 0 { "sous-chef" } else { "" }), state];
         if s.fresh {
@@ -177,6 +182,8 @@ mod tests {
         let row = |name: &str, alive| super::super::SousRow {
             name: name.into(),
             alive,
+            read: true,
+            block: None,
             fresh: false,
         };
         let snap = Snapshot {
@@ -194,5 +201,14 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(sous_label(&one, false), "? sous-chef");
+        // Not asked yet is neither: it is being read.
+        let unread = Snapshot {
+            sous: vec![super::super::SousRow {
+                read: false,
+                ..row("eu", None)
+            }],
+            ..Snapshot::default()
+        };
+        assert_eq!(sous_label(&unread, false), "… sous-chef");
     }
 }

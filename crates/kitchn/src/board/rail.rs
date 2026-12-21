@@ -89,8 +89,10 @@ fn view(app: &App, frame: &mut Frame, body: Rect, now: &str) {
             None => quiet_text(frame, body, "reading questions…"),
         },
         View::Jobs => match &app.snap {
-            Some(s) => super::jobs::draw(frame, look::inset(body, 1), &s.jobs, now),
-            None => quiet_text(frame, body, "reading jobs…"),
+            Some(super::Snapshot {
+                jobs: Some(jobs), ..
+            }) => super::jobs::draw(frame, look::inset(body, 1), jobs, now),
+            Some(_) | None => quiet_text(frame, body, "reading jobs…"),
         },
         View::Memory => app.memory.draw(frame, look::inset(body, 1)),
         View::Setup => match &app.setup {
@@ -185,8 +187,12 @@ pub(super) fn view_label(app: &App, view: View) -> Vec<Span<'static>> {
         View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
         View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
         // The running jobs, in the asking colour when one has gone quiet.
+        // Not read yet is not zero.
+        View::Jobs if snap.is_none_or(|s| s.jobs.is_none()) => {
+            label.push(Span::from(" …").dim());
+        }
         View::Jobs => {
-            let jobs = snap.map_or(&[][..], |s| s.jobs.as_slice());
+            let jobs = snap.and_then(|s| s.jobs.as_deref()).unwrap_or_default();
             let running = jobs
                 .iter()
                 .filter(|j| j.state == Some(crate::jobs::JobState::Running))
@@ -576,9 +582,14 @@ fn head_right(app: &App, snap: &Snapshot, room: usize, usage: bool) -> Right {
     } else {
         0
     };
+    let unknown = if snap.house_read {
+        "—"
+    } else {
+        super::READING
+    };
     let free = snap
         .disk
-        .map_or_else(|| "disk —".to_owned(), super::system::Disk::free_text);
+        .map_or_else(|| format!("disk {unknown}"), super::system::Disk::free_text);
     let named = super::system::sous_label(snap, true);
     let options = [
         (named.clone(), format!("   {free}{ago} ")),
@@ -598,7 +609,14 @@ fn head_right(app: &App, snap: &Snapshot, room: usize, usage: bool) -> Right {
             room.saturating_sub(spans_width(&right) + look::width(&tail) + unreadable.len());
         if let Some(line) = crate::usage::line(&snap.usage, usage_room, app.zone) {
             at = Some((spans_width(&right), line.width()));
-            right.extend(line.spans);
+            // Not read yet is not unknown: same width, so nothing moves.
+            right.extend(line.spans.into_iter().map(|s| {
+                if s.content == "—" {
+                    Span::styled(unknown, s.style)
+                } else {
+                    s
+                }
+            }));
         }
     }
     if !unreadable.is_empty() {

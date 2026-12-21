@@ -181,6 +181,7 @@ impl Spec {
             settled,
             aside: crate::lane::aside(&m),
             cause: crate::incident::shown_cause(&m),
+            read: super::StateRead::Read,
         })
     }
 }
@@ -532,6 +533,8 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         .map(|(name, fresh)| SousRow {
             name: name.into(),
             alive: Some(true),
+            read: true,
+            block: None,
             fresh,
         })
         .collect();
@@ -555,8 +558,10 @@ fn snapshot(project: Option<&str>) -> Snapshot {
             "2026-12-18T14:40:05Z info kitchn: review #118 blocked".into(),
         ],
         usage: usage(),
-        jobs: jobs(project),
+        house_read: true,
+        jobs: Some(jobs(project)),
         errors: Vec::new(),
+        round: 0,
     }
 }
 

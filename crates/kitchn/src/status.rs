@@ -88,6 +88,12 @@ fn last_settled(home: &Home, id: &TaskId) -> Option<TaskState> {
     observed(home, id).map(|o| o.state)
 }
 
+/// The state the watcher last settled for a task and when it first saw it
+/// (UTC, as [`crate::util::now_utc`]).
+pub(crate) fn settled_at(home: &Home, id: &TaskId) -> Option<(TaskState, String)> {
+    observed(home, id).map(|o| (o.state, o.at))
+}
+
 /// When the watcher first saw a task in `state` (UTC), if that is the
 /// state it settled last: how long a failure or a held pane has lasted.
 #[must_use]

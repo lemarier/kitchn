@@ -6,22 +6,21 @@
 //! Setup are views in the same frame. A status line holds the last message;
 //! the key bar lists only the keys that act on what is focused.
 //!
-//! A background thread reads the tasks every few seconds (state rules ask Rex
-//! about each pane), and a focused task's detail is read off the UI thread
-//! too, so the screen never waits on Rex or git.
+//! A background thread reads the tasks every few seconds ([`reader`]): the
+//! task records first, shown at once, then each task's state from Rex and a
+//! cook's facts from git, a few at a time, filled in as they come. A focused
+//! task's detail is read off the UI thread too, so the screen never waits
+//! on Rex or git.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use kitchn_core::{
-    Home, Rex, RexCli, Role, TaskMeta, TaskState, open_questions, output_path, state_of,
-};
+use kitchn_core::{Home, RexCli, Role, TaskMeta, TaskState, open_questions, output_path};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
@@ -35,18 +34,28 @@ mod demo;
 mod jobs;
 pub(crate) mod look;
 mod rail;
+mod reader;
 #[cfg(test)]
 mod snapshots;
 mod system;
 
-const REFRESH: Duration = Duration::from_secs(5);
 /// The board's title when it shows every project.
 const ALL_PROJECTS: &str = "all projects";
 
 /// The project a board shows: a checkout's folder name (`eu-fstp`), its
-/// workspace's (see [`crate::workspace`]), or all.
+/// workspace's (see [`crate::workspace`]), or all. Read from the task's
+/// record and what git already confirmed, never by asking git: the
+/// reader confirms roots in the background ([`reader`]).
 fn project_of(m: &TaskMeta) -> String {
-    crate::workspace::project_of_root(&m.root)
+    match Home::from_env() {
+        Ok(home) => crate::workspace::project_on_record(&home, &m.root),
+        Err(_) => m
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+    }
 }
 
 /// Whether a task belongs on a board for `project` (`None`: every project).
@@ -118,6 +127,19 @@ pub(crate) struct TaskRow {
     aside: Option<crate::lane::Aside>,
     /// Why its open failure happened, as read from its agent's output.
     cause: Option<String>,
+    /// Whether its state is Rex's answer or the one last settled.
+    read: StateRead,
+}
+
+/// Where a row's state comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateRead {
+    /// Rex answered.
+    Read,
+    /// The state last settled, while Rex is asked.
+    Reading,
+    /// The state last settled: Rex has not answered within its limit.
+    NoAnswer,
 }
 
 pub(crate) use crate::lane::Waiting;
@@ -149,6 +171,10 @@ struct SousRow {
     name: String,
     /// Its agent identified running, down, or `None`: not known.
     alive: Option<bool>,
+    /// Whether Rex was asked yet: until then `alive` says nothing.
+    read: bool,
+    /// Its pane, from its record.
+    block: Option<kitchn_core::BlockId>,
     /// It last started fresh: its session could not be resumed.
     fresh: bool,
 }
@@ -171,9 +197,14 @@ struct Snapshot {
     events: Vec<String>,
     /// Claude's and Codex's remaining usage.
     usage: Vec<crate::usage::Reading>,
-    /// Background jobs (`kitchn job`), running ones first.
-    jobs: Vec<crate::jobs::JobRow>,
+    /// Whether usage, disk and watcher were read yet.
+    house_read: bool,
+    /// Background jobs (`kitchn job`), running ones first; `None` until read.
+    jobs: Option<Vec<crate::jobs::JobRow>>,
     errors: Vec<String>,
+    /// Which round of reads it comes from: the records were read again
+    /// when it changes.
+    round: u64,
 }
 
 /// The first line of `path` that starts with `key` (case ignored), without it.
@@ -232,7 +263,9 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
     }
 }
 
-fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
+/// The sous-chefs shown, from their records: whether each pane answers
+/// is a slow read ([`reader`]).
+fn sous(home: &Home, project: Option<&str>) -> Vec<SousRow> {
     let Ok(dirs) = fs::read_dir(home.root().join("sous")) else {
         return Vec::new();
     };
@@ -246,11 +279,15 @@ fn sous(home: &Home, rex: &impl Rex, project: Option<&str>) -> Vec<SousRow> {
                 .get("block")
                 .and_then(|b| b.as_str())
                 .and_then(|b| kitchn_core::BlockId::new(b).ok());
-            // The reading `kitchn souschef list` gives, unknown included.
-            let alive = crate::board_keep::agent(rex, home, &name, block.as_ref()).alive();
             let off = d.path().join("off").exists();
             let fresh = v.get("fresh_start").is_some_and(|f| !f.is_null());
-            (!off && project.is_none_or(|p| p == name)).then_some(SousRow { name, alive, fresh })
+            (!off && project.is_none_or(|p| p == name)).then_some(SousRow {
+                name,
+                alive: None,
+                read: false,
+                block,
+                fresh,
+            })
         })
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -306,16 +343,21 @@ fn stuck_questions_of_off_sous(
         .collect()
 }
 
-/// For a question about a push or a pull request: what it would send, read
-/// from git. Older questions without an action count when they say "push".
-fn push_preview(q: &QuestionRow, open: &[TaskMeta]) -> Option<crate::push::PushPreview> {
+/// Whether `q` is about a push or a pull request. Older questions without
+/// an action count when they say "push".
+fn asks_to_push(q: &QuestionRow) -> bool {
     use kitchn_core::AskAction;
-    let pushes = match q.action {
+    match q.action {
         Some(AskAction::Push | AskAction::Pr) => true,
         None => q.text.to_lowercase().contains("push"),
         Some(_) => false,
-    };
-    if !pushes {
+    }
+}
+
+/// For a question about a push or a pull request: what it would send, read
+/// from git.
+fn push_preview(q: &QuestionRow, open: &[TaskMeta]) -> Option<crate::push::PushPreview> {
+    if !asks_to_push(q) {
         return None;
     }
     let mine = asked_in(q, open);
@@ -379,7 +421,8 @@ fn worker_row(home: &Home, q: &kitchn_core::Question, who: String) -> QuestionRo
 }
 
 /// The open questions on the board, oldest first: the workers', the
-/// sous-chefs', and stuck tasks' whose sous-chef is off.
+/// sous-chefs', and stuck tasks' whose sous-chef is off. What a push
+/// question would send is a slow read ([`reader`]).
 fn board_questions(
     home: &Home,
     project: Option<&str>,
@@ -398,105 +441,244 @@ fn board_questions(
         .collect();
     questions.extend(sous_questions(home, sous));
     questions.extend(stuck_questions_of_off_sous(home, project, sous));
-    for q in &mut questions {
-        q.push = push_preview(q, open);
-    }
     questions.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
     questions
 }
 
-fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
-    let mut snap = Snapshot {
-        disk: system::Disk::of(home.root()),
-        watcher: crate::watch::watcher(home),
+/// What the board reads from files alone, at once: the open tasks on the
+/// board with their rows as their records give them, the questions and the
+/// sous-chefs.
+#[derive(Debug, Default)]
+struct Records {
+    /// Each open task on the board, with its row before Rex and git answer.
+    tasks: Vec<(TaskMeta, TaskRow)>,
+    /// When the watcher first saw each task's settled state, by task id: a
+    /// look read before that is out of date.
+    settled_at: std::collections::HashMap<String, String>,
+    /// The open tasks' roots (every project's) whose main checkout git has
+    /// not confirmed yet: a task is placed by its record until it does.
+    unconfirmed: Vec<PathBuf>,
+    questions: Vec<QuestionRow>,
+    answered: Vec<QuestionRow>,
+    sous: Vec<SousRow>,
+    events: Vec<String>,
+    errors: Vec<String>,
+    /// Counts the reads of the records.
+    round: u64,
+}
+
+/// Reads the records of the board for `project` (`None`: every project).
+fn read_records(home: &Home, project: Option<&str>) -> Records {
+    let mut records = Records {
+        sous: sous(home, project),
         events: crate::watch::recent_events(home, system::EVENTS),
-        usage: crate::usage::read(home),
-        sous: sous(home, rex, project),
-        ..Snapshot::default()
+        ..Records::default()
     };
-    let (jobs, job_errors) = crate::jobs::rows(home, project);
-    snap.jobs = jobs;
-    snap.errors.extend(job_errors);
     match home.open_tasks() {
         Ok((open, bad)) => {
-            snap.errors.extend(bad.iter().map(ToString::to_string));
-            let open: Vec<TaskMeta> = open.into_iter().filter(|m| on_board(project, m)).collect();
-            snap.questions = board_questions(home, project, &open, &snap.sous);
-            snap.answered = answered_questions(home, &open, &snap.sous);
-            let cooks: Vec<_> = open
+            records.errors.extend(bad.iter().map(ToString::to_string));
+            let mut roots: Vec<PathBuf> = open
                 .iter()
-                .filter(|m| m.role == Role::Cook)
-                .map(|m| m.id.clone())
+                .filter(|m| !crate::workspace::checkout_confirmed(&m.root))
+                .map(|m| m.root.clone())
                 .collect();
-            let folded = |m: &TaskMeta| {
-                m.role == Role::Inspector && m.subject.as_ref().is_some_and(|s| cooks.contains(s))
-            };
-            snap.folded_working = open.iter().filter(|m| folded(m)).any(|m| {
-                let read = state_of(home, m, rex);
-                crate::status::steady_state(home, m, read).is_ok_and(|s| s.is_live())
-            });
-            // A cook's inspections show in its row.
-            for m in open.iter().filter(|m| !folded(m)) {
-                let m = m.clone();
-                let read = state_of(home, &m, rex);
-                if let Err(e) = &read {
-                    snap.errors.push(format!("{}: {e}", m.id));
-                }
-                // A read error shows in the errors; the state shown is the
-                // one the watcher settled, failed when it settled none.
-                let state =
-                    crate::status::steady_state(home, &m, read).unwrap_or(TaskState::Failed);
-                let facts = (m.role == Role::Cook)
-                    .then(|| crate::lane::cook_facts(home, rex, &open, &m, &state));
-                let (stage_label, stage_color) = match &facts {
-                    Some(f) => {
-                        let round = m
-                            .extra_str("fix_round")
-                            .and_then(|r| r.parse().ok())
-                            .unwrap_or(0);
-                        (f.step.label(round, m.pr), f.step.color())
+            roots.sort();
+            roots.dedup();
+            records.unconfirmed = roots;
+            let open: Vec<TaskMeta> = open.into_iter().filter(|m| on_board(project, m)).collect();
+            records.questions = board_questions(home, project, &open, &records.sous);
+            records.answered = answered_questions(home, &open, &records.sous);
+            records.tasks = open
+                .into_iter()
+                .map(|m| {
+                    let settled = crate::status::settled_at(home, &m.id);
+                    let row = base_row(home, &m, settled.as_ref().map(|(s, _)| s.clone()));
+                    if let Some((_, at)) = settled {
+                        records.settled_at.insert(m.id.to_string(), at);
                     }
-                    None => (
-                        state.to_string(),
-                        state_style(&state).fg.unwrap_or(crate::palette::TEXT),
-                    ),
-                };
-                let (ping, heard) = heard_from(home, &m.id);
-                let (inspection, step, waiting) = facts.map_or((String::new(), None, None), |f| {
-                    (f.inspection, Some(f.step), f.waiting)
-                });
-                snap.tasks.push(TaskRow {
-                    aside: crate::lane::aside(&m),
-                    cause: crate::incident::shown_cause(&m),
-                    waiting,
-                    settled: crate::lane::record_settles(&m),
-                    branch: m.branch.clone(),
-                    pr: m.pr,
-                    step,
-                    title: m.branch.as_deref().map(branch_title).unwrap_or_default(),
-                    ping,
-                    heard,
-                    outcome: (m.role == Role::Cook)
-                        .then(|| field(&output_path(home, &m), "Outcome:"))
-                        .flatten(),
-                    stage: stage_label,
-                    stage_color,
-                    id: m.id.to_string(),
-                    repo: m.repo.rsplit('/').next().unwrap_or(&m.repo).to_owned(),
-                    what: what(&m),
-                    agent: m.agent.to_string(),
-                    inspection,
-                    detail: detail(home, &m),
-                    block: m.block.as_ref().map(|b| b.as_str().to_owned()),
-                    is_cook: m.role == Role::Cook,
-                    state,
-                });
-            }
+                    (m, row)
+                })
+                .collect();
         }
-        Err(e) => snap.errors.push(e.to_string()),
+        Err(e) => records.errors.push(e.to_string()),
+    }
+    records
+}
+
+/// Task `m`'s row as its records give it: its state the one the watcher
+/// last `settled` (starting when none), marked as being read.
+fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
+    let state = settled.unwrap_or(TaskState::Starting);
+    let (ping, heard) = heard_from(home, &m.id);
+    TaskRow {
+        aside: crate::lane::aside(m),
+        cause: crate::incident::shown_cause(m),
+        waiting: None,
+        settled: crate::lane::record_settles(m),
+        branch: m.branch.clone(),
+        pr: m.pr,
+        step: None,
+        title: m.branch.as_deref().map(branch_title).unwrap_or_default(),
+        ping,
+        heard,
+        outcome: (m.role == Role::Cook)
+            .then(|| field(&output_path(home, m), "Outcome:"))
+            .flatten(),
+        stage: READING.into(),
+        stage_color: crate::palette::TEXT,
+        id: m.id.to_string(),
+        repo: m.repo.rsplit('/').next().unwrap_or(&m.repo).to_owned(),
+        what: what(m),
+        agent: m.agent.to_string(),
+        inspection: String::new(),
+        detail: detail(home, m),
+        block: m.block.as_ref().map(|b| b.as_str().to_owned()),
+        is_cook: m.role == Role::Cook,
+        state,
+        read: StateRead::Reading,
+    }
+}
+
+/// What a row shows in place of what is still being read.
+const READING: &str = "…";
+
+/// `row` with what Rex and git said of task `m`.
+fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
+    let (stage, stage_color) = match &look.facts {
+        Some(f) => {
+            let round = m
+                .extra_str("fix_round")
+                .and_then(|r| r.parse().ok())
+                .unwrap_or(0);
+            (f.step.label(round, m.pr), f.step.color())
+        }
+        None => (
+            look.state.to_string(),
+            state_style(&look.state).fg.unwrap_or(crate::palette::TEXT),
+        ),
+    };
+    if let Some(f) = &look.facts {
+        row.inspection.clone_from(&f.inspection);
+        row.step = Some(f.step);
+        row.waiting = f.waiting;
+    }
+    row.stage = stage;
+    row.stage_color = stage_color;
+    row.state = look.state.clone();
+    row.read = StateRead::Read;
+    row
+}
+
+/// The board from its records and what the slow reads found so far.
+fn assemble(records: &Records, found: &reader::Found) -> Snapshot {
+    let cooks: Vec<&kitchn_core::TaskId> = records
+        .tasks
+        .iter()
+        .filter(|(m, _)| m.role == Role::Cook)
+        .map(|(m, _)| &m.id)
+        .collect();
+    // A cook's inspections show in its row.
+    let folded = |m: &TaskMeta| {
+        m.role == Role::Inspector && m.subject.as_ref().is_some_and(|s| cooks.contains(&s))
+    };
+    // A look older than the state the watcher settled since is not shown.
+    let look = |m: &TaskMeta| {
+        let id = m.id.as_str();
+        found
+            .looks
+            .get(id)
+            .filter(|l| records.settled_at.get(id).is_none_or(|at| *at <= l.read_at))
+    };
+    let mut snap = Snapshot {
+        events: records.events.clone(),
+        errors: records.errors.clone(),
+        round: records.round,
+        answered: records.answered.clone(),
+        questions: records
+            .questions
+            .iter()
+            .map(|q| QuestionRow {
+                push: found.pushes.get(&(q.task.clone(), q.n)).cloned().flatten(),
+                ..q.clone()
+            })
+            .collect(),
+        sous: records
+            .sous
+            .iter()
+            .map(|s| SousRow {
+                alive: found.alive.get(&s.name).copied().flatten(),
+                read: found.alive.contains_key(&s.name),
+                ..s.clone()
+            })
+            .collect(),
+        folded_working: records
+            .tasks
+            .iter()
+            .filter(|(m, _)| folded(m))
+            .any(|(m, _)| look(m).is_some_and(|l| l.state.is_live())),
+        ..Snapshot::default()
+    };
+    for (m, row) in records.tasks.iter().filter(|(m, _)| !folded(m)) {
+        let row = match look(m) {
+            Some(l) => {
+                snap.errors.extend(l.error.clone());
+                with_look(m, row.clone(), l)
+            }
+            None if found.overdue.contains(m.id.as_str())
+                || found.unanswered.contains(m.id.as_str()) =>
+            {
+                TaskRow {
+                    read: StateRead::NoAnswer,
+                    ..row.clone()
+                }
+            }
+            None => row.clone(),
+        };
+        snap.tasks.push(row);
+    }
+    if let Some((jobs, errors)) = &found.jobs {
+        snap.jobs = Some(jobs.clone());
+        snap.errors.extend(errors.iter().cloned());
+    }
+    if let Some(house) = &found.house {
+        snap.usage.clone_from(&house.usage);
+        snap.disk = house.disk;
+        snap.watcher.clone_from(&house.watcher);
+        snap.house_read = true;
     }
     sort_tasks(&mut snap.tasks);
     snap
+}
+
+/// The whole board read at once, every slow read waited for.
+#[cfg(test)]
+fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
+    let records = read_records(home, project);
+    let open: Vec<TaskMeta> = records.tasks.iter().map(|(m, _)| m.clone()).collect();
+    let found = reader::Found {
+        looks: open
+            .iter()
+            .filter_map(|m| Some((m.id.to_string(), reader::Look::read(home, rex, &open, m)?)))
+            .collect(),
+        pushes: records
+            .questions
+            .iter()
+            .map(|q| ((q.task.clone(), q.n), push_preview(q, &open)))
+            .collect(),
+        alive: records
+            .sous
+            .iter()
+            .map(|s| {
+                let alive = crate::board_keep::agent(rex, home, &s.name, s.block.as_ref()).alive();
+                (s.name.clone(), alive)
+            })
+            .collect(),
+        jobs: Some(crate::jobs::rows(home, project)),
+        house: Some(reader::House::read(home)),
+        overdue: std::collections::HashSet::new(),
+        unanswered: std::collections::HashSet::new(),
+    };
+    assemble(&records, &found)
 }
 
 /// The board of every project read from `home`: each listed task's id and
@@ -775,6 +957,9 @@ struct App {
     /// read from kitchn's home, nothing is written outside the demo's own
     /// folder, and actions only say what they would do.
     demo: Option<Rc<demo::Demo>>,
+    /// Bounds the Rex and git children of the board's reads; closed, with
+    /// them killed, when the board closes.
+    scope: kitchn_core::child::Scope,
 }
 
 /// A page over whichever view was showing.
@@ -922,6 +1107,7 @@ impl App {
             zone: crate::usage::Zone::local(),
             overlay: Overlay::Shut,
             demo: None,
+            scope: kitchn_core::child::Scope::new(reader::CHILD_LIMIT),
         }
     }
 
@@ -1431,32 +1617,41 @@ impl App {
         }
         let (tx, rx) = mpsc::channel();
         let pr = w.pr;
+        let scope = self.scope.clone();
         std::thread::spawn(move || {
-            let loaded = Home::from_env()
-                .map_err(anyhow::Error::from)
-                .and_then(|home| {
-                    let id = row.id.parse()?;
-                    if pr {
-                        // One code host call; the detail then reads the fresh copy.
-                        crate::ci::refresh(&home, &id)?;
-                    }
-                    let meta = home.load(&id)?;
-                    Ok(Detail::read(
-                        &home,
-                        &RexCli::from_env(),
-                        meta,
-                        row.state.clone(),
-                    ))
-                });
+            let loaded = scope.enter(|| {
+                Home::from_env()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|home| {
+                        let id = row.id.parse()?;
+                        if pr {
+                            // One code host call; the detail then reads the fresh copy.
+                            crate::ci::refresh(&home, &id)?;
+                        }
+                        let meta = home.load(&id)?;
+                        Ok(Detail::read(
+                            &home,
+                            &RexCli::from_env(),
+                            meta,
+                            row.state.clone(),
+                        ))
+                    })
+            });
             let _ = tx.send(loaded.map_err(|e| format!("can't read {}: {e}", row.id)));
         });
         self.panel.reading = Some((w.id, rx));
     }
 
     /// Reports the board's status to Rex, between frames, only when it changed
-    /// (nothing before the first snapshot).
+    /// (nothing before every task's state is read).
     fn report_status(&mut self, out: &mut impl std::io::Write) -> Result<()> {
-        let Some(status) = self.snap.as_ref().map(Snapshot::status) else {
+        // A state still being read is not reported: Rex's badge would flicker.
+        let Some(status) = self
+            .snap
+            .as_ref()
+            .filter(|s| !s.tasks.iter().any(|r| r.read == StateRead::Reading))
+            .map(Snapshot::status)
+        else {
             return Ok(());
         };
         if self.reported != Some(status) {
@@ -1475,14 +1670,26 @@ impl App {
         snap.hide_sent(&self.inbox);
         self.inbox
             .clamp(self.inbox.shown(&snap.questions, &snap.answered).len());
+        // Memory and the focused detail are read again with the records, or
+        // when the focused task's state changed: not with each slow read.
+        let records_again = self.snap.as_ref().is_none_or(|s| s.round != snap.round);
+        let focused = |app: &Self| {
+            app.current_task()
+                .map(|r| (r.id.clone(), r.state.clone(), r.read))
+        };
+        let before = focused(self);
         self.snap = Some(snap);
-        self.memory.reload();
+        if records_again {
+            self.memory.reload();
+        }
         self.at = Some(Instant::now());
         if self.message == REFRESHING {
             self.message.clear();
         }
         self.settle_focus();
+        let moved = records_again || focused(self) != before;
         if let Some(id) = self.current_task().map(|r| r.id.clone())
+            && moved
             && !self.panel.pending(&id)
         {
             self.panel.want(&id, true, false);
@@ -1906,7 +2113,15 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
     if app.demo.is_none() {
-        spawn_reader(refresh_rx, tx, app.project.clone())?;
+        reader::spawn(
+            refresh_rx,
+            tx,
+            Home::from_env()?,
+            RexCli::from_env(),
+            app.project.clone(),
+            reader::Pace::LIVE,
+            app.scope.clone(),
+        );
         app.load_issues();
     }
     loop {
@@ -1914,7 +2129,8 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
         if crate::board_keep::superseded() {
             return Ok(());
         }
-        while let Ok(snap) = rx.try_recv() {
+        // Only the newest: each one holds all that was read before it.
+        if let Some(snap) = rx.try_iter().last() {
             app.take(snap);
         }
         app.receive();
@@ -2023,6 +2239,7 @@ pub fn run(project: Option<String>) -> Result<()> {
 /// the terminal back after.
 fn in_terminal(app: App) -> Result<()> {
     let demo = app.demo.is_some();
+    let scope = app.scope.clone();
     let mut terminal = ratatui::init();
     // Clicks and the wheel. Terminals still select text with Shift (or
     // Option) held while dragging.
@@ -2031,6 +2248,8 @@ fn in_terminal(app: App) -> Result<()> {
         ratatui::crossterm::event::EnableMouseCapture
     );
     let result = event_loop(&mut terminal, app);
+    // No read of a closed board runs on.
+    scope.close();
     // Nothing shows on a closed board: Rex's badge goes back to idle.
     let idle = if demo {
         Ok(())
@@ -2098,27 +2317,6 @@ fn focus(block: &str) -> String {
     } else {
         "focused in Rex, but the app did not switch: turn on Remote Control in Rex Settings › General".into()
     }
-}
-
-fn spawn_reader(
-    refresh: mpsc::Receiver<()>,
-    tx: mpsc::Sender<Snapshot>,
-    project: Option<String>,
-) -> Result<()> {
-    let home = Home::from_env()?;
-    let rex = RexCli::from_env();
-    thread::spawn(move || {
-        loop {
-            if tx.send(snapshot(&home, &rex, project.as_deref())).is_err() {
-                return;
-            }
-            match refresh.recv_timeout(REFRESH) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        }
-    });
-    Ok(())
 }
 
 /// Where a project is hosted, when it is not GitHub (from its sous-chef's record).
@@ -2285,7 +2483,8 @@ mod tests {
             })
             .unwrap_or_else(|e| unreachable!("{e}"));
         }
-        let rail: Vec<(String, Option<bool>)> = sous(&home, &rex, None)
+        let rail: Vec<(String, Option<bool>)> = snapshot(&home, &rex, None)
+            .sous
             .into_iter()
             .map(|r| (r.name, r.alive))
             .collect();
@@ -2390,6 +2589,7 @@ mod tests {
             settled: false,
             aside: None,
             cause: None,
+            read: StateRead::Read,
         }
     }
 
@@ -4305,8 +4505,533 @@ mod tests {
         let shown = SousRow {
             name: "acme".into(),
             alive: Some(false),
+            read: true,
+            block: None,
             fresh: false,
         };
         assert!(stuck_questions_of_off_sous(&home, None, &[shown]).is_empty());
+    }
+
+    /// A house of three cooks on project `shop` and one question from the
+    /// first, with a `rex` that answers only once `release` exists (giving up
+    /// after 30 s), logging each call to `calls`.
+    fn slow_house() -> (tempfile::TempDir, Home, RexCli) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        for n in 1..=3 {
+            let mut meta: TaskMeta = serde_json::from_value(serde_json::json!({
+                "id": format!("shop-i{n}"), "role": "cook", "repo": "acme/shop",
+                "root": "/r/shop", "agent": "claude", "block": format!("block:{n}"),
+                "issue": n
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+            if n == 1 {
+                kitchn_core::ask(
+                    &home,
+                    &mut meta,
+                    kitchn_core::Asking::text("Which base?"),
+                    "t1",
+                )
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            }
+        }
+        let dir = tmp.path().display().to_string();
+        let script = tmp.path().join("rex");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{dir}/calls'\necho $$ >> '{dir}/pids'\ni=0\n\
+                 while [ ! -e '{dir}/release' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 case \"$*\" in *program_status*) echo '{{\"records\":[{{\"state\":\"working\"}}]}}';; \
+                 *) echo '{{}}';; esac\n"
+            ),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        (tmp, home, RexCli::with_bin(script))
+    }
+
+    /// How many times the fake `rex` of [`slow_house`] was run.
+    fn rex_calls(tmp: &tempfile::TempDir) -> usize {
+        fs::read_to_string(tmp.path().join("calls")).map_or(0, |t| t.lines().count())
+    }
+
+    #[test]
+    fn the_board_shows_its_tasks_and_takes_keys_before_rex_answers() {
+        let (tmp, home, rex) = slow_house();
+        let scope = kitchn_core::child::Scope::new(Duration::from_secs(60));
+        let (refresh_tx, refresh_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let pace = reader::Pace {
+            refresh: Duration::from_millis(100),
+            read_limit: Duration::from_secs(60),
+        };
+        reader::spawn(
+            refresh_rx,
+            tx,
+            home,
+            rex,
+            Some("shop".into()),
+            pace,
+            scope.clone(),
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| unreachable!("no first snapshot: {e}"));
+        // Every task and the question, each task's state still being read.
+        let ids: Vec<&str> = first.tasks.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["shop-i1", "shop-i2", "shop-i3"]);
+        assert!(
+            first
+                .tasks
+                .iter()
+                .all(|r| r.read == StateRead::Reading && r.stage == READING)
+        );
+        assert_eq!(first.questions.len(), 1);
+        let mut app = App::blank(Some("shop"));
+        // Its issues are read: the Issues view starts no `kitchn next`.
+        app.issues.take(Vec::new());
+        app.take(first);
+        let text = screen(&app, 120, 20).join("\n");
+        assert!(text.contains("shop-i2"), "{text}");
+        assert!(text.contains("Which base?"), "{text}");
+        // Keys act while Rex has not answered.
+        assert_eq!(press(&mut app, KeyCode::Tab), Step::Continue);
+        assert_eq!(press(&mut app, KeyCode::Tab), Step::Continue);
+        assert_eq!(app.view, View::Questions);
+        refresh_tx.send(()).unwrap_or_else(|e| unreachable!("{e}"));
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.view, View::Tasks);
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Step::Quit);
+        // Nothing read twice while it is under way, however many rounds ask.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rex_calls(&tmp) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(rex_calls(&tmp), 3);
+        // Once Rex answers, the states fill in.
+        fs::write(tmp.path().join("release"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let read = loop {
+            let snap = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| unreachable!("the states never came: {e}"));
+            if snap.tasks.iter().all(|r| r.read == StateRead::Read) {
+                break snap;
+            }
+        };
+        assert!(
+            read.tasks
+                .iter()
+                .all(|r| r.state == TaskState::Working && r.stage != READING),
+            "{:?}",
+            read.tasks
+        );
+        scope.close();
+    }
+
+    #[test]
+    fn a_new_question_shows_within_a_second_while_rex_hangs() {
+        let (tmp, home, rex) = slow_house();
+        let scope = kitchn_core::child::Scope::new(Duration::from_secs(60));
+        let (_refresh_tx, refresh_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        // Rounds as the live board's: only the questions come sooner.
+        reader::spawn(
+            refresh_rx,
+            tx,
+            home.clone(),
+            rex,
+            Some("shop".into()),
+            reader::Pace::LIVE,
+            scope.clone(),
+        );
+        let first = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| unreachable!("no first snapshot: {e}"));
+        assert_eq!(first.questions.len(), 1);
+        let id = TaskId::new("shop-i2").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut meta = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        kitchn_core::ask(
+            &home,
+            &mut meta,
+            kitchn_core::Asking::text("Ship it?"),
+            "t2",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let asked = Instant::now();
+        let seen = loop {
+            let snap = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|e| unreachable!("the question never came: {e}"));
+            if snap.questions.len() == 2 {
+                break (asked.elapsed(), snap);
+            }
+        };
+        assert!(seen.0 < Duration::from_secs(1), "took {:?}", seen.0);
+        assert!(seen.1.questions.iter().any(|q| q.text == "Ship it?"));
+        // Rex has still not answered.
+        assert!(seen.1.tasks.iter().all(|r| r.read == StateRead::Reading));
+        fs::write(tmp.path().join("release"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        scope.close();
+    }
+
+    #[test]
+    fn a_read_past_its_limit_frees_its_slot_and_the_board_goes_on() {
+        let (tmp, home, rex) = slow_house();
+        let scope = kitchn_core::child::Scope::new(Duration::from_secs(60));
+        let (_refresh_tx, refresh_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let pace = reader::Pace {
+            refresh: Duration::from_millis(100),
+            read_limit: Duration::from_millis(200),
+        };
+        reader::spawn(
+            refresh_rx,
+            tx,
+            home,
+            rex,
+            Some("shop".into()),
+            pace,
+            scope.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rex_calls(&tmp) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Rounds go on past the stuck reads: the records are read again.
+        let mut rounds = std::collections::BTreeSet::new();
+        let mut last = Snapshot::default();
+        while rounds.len() < 4 {
+            last = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| unreachable!("the rounds stopped: {e}"));
+            assert!(last.tasks.iter().all(|r| r.read != StateRead::Read));
+            rounds.insert(last.round);
+        }
+        // Past its limit a read says Rex has not answered, and the board
+        // reports its status to Rex all the same.
+        assert!(
+            last.tasks.iter().all(|r| r.read == StateRead::NoAnswer),
+            "{:?}",
+            last.tasks
+        );
+        let mut app = App::blank(Some("shop"));
+        app.take(last);
+        let mut out = Vec::new();
+        app.report_status(&mut out)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!out.is_empty(), "no status reported");
+        let text = screen(&app, 120, 20).join("\n");
+        assert!(text.contains("Rex has not answered"), "{text}");
+        // A stuck read is never started again while it is under way.
+        assert_eq!(rex_calls(&tmp), 3);
+        fs::write(tmp.path().join("release"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        scope.close();
+    }
+
+    #[test]
+    fn the_reader_stops_once_the_board_is_gone() {
+        let (tmp, home, rex) = slow_house();
+        let scope = kitchn_core::child::Scope::new(Duration::from_secs(60));
+        fs::write(tmp.path().join("release"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        let (refresh_tx, refresh_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let pace = reader::Pace {
+            refresh: Duration::from_millis(50),
+            read_limit: Duration::from_secs(5),
+        };
+        reader::spawn(
+            refresh_rx,
+            tx,
+            home,
+            rex,
+            Some("shop".into()),
+            pace,
+            scope.clone(),
+        );
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        drop(rx);
+        drop(refresh_tx);
+        // Its next send fails and it reads nothing more: reads started
+        // before may still end, then the calls stop. A reader still running
+        // would start a round every 50 ms and never let them settle.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut calls = rex_calls(&tmp);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let now = rex_calls(&tmp);
+            if now == calls {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the reader kept reading");
+            calls = now;
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(rex_calls(&tmp), calls);
+        scope.close();
+    }
+
+    /// A look at task `id` in `state`, read at `read_at`.
+    fn look_of(state: TaskState, read_at: &str) -> reader::Look {
+        reader::Look {
+            state,
+            facts: None,
+            error: None,
+            read_at: read_at.into(),
+        }
+    }
+
+    #[test]
+    fn a_look_older_than_the_watchers_settled_state_gives_way_to_it() {
+        let meta = task("/r/p");
+        let records = |settled_at: Option<&str>| Records {
+            tasks: vec![(meta.clone(), {
+                let mut r = row("p-i1", TaskState::Failed, true);
+                r.read = StateRead::Reading;
+                r
+            })],
+            settled_at: settled_at
+                .map(|at| ("p-i1".to_owned(), at.to_owned()))
+                .into_iter()
+                .collect(),
+            ..Records::default()
+        };
+        let found = reader::Found {
+            looks: [(
+                "p-i1".to_owned(),
+                look_of(TaskState::Working, "2026-12-21T10:00:05Z"),
+            )]
+            .into(),
+            ..reader::Found::default()
+        };
+        let shown = |r: &Records| {
+            let snap = assemble(r, &found);
+            snap.tasks
+                .first()
+                .map_or_else(|| unreachable!("no row"), |t| (t.state.clone(), t.read))
+        };
+        // The watcher settled it failed after the look: that shows, pending.
+        assert_eq!(
+            shown(&records(Some("2026-12-21T10:00:09Z"))),
+            (TaskState::Failed, StateRead::Reading)
+        );
+        // Settled before the look, or never: the look shows.
+        for at in [
+            Some("2026-12-21T10:00:01Z"),
+            Some("2026-12-21T10:00:05Z"),
+            None,
+        ] {
+            assert_eq!(
+                shown(&records(at)),
+                (TaskState::Working, StateRead::Read),
+                "{at:?}"
+            );
+        }
+        // An overdue read without a look says Rex has not answered.
+        let overdue = reader::Found {
+            overdue: ["p-i1".to_owned()].into(),
+            ..reader::Found::default()
+        };
+        let snap = assemble(&records(None), &overdue);
+        assert_eq!(
+            snap.tasks.first().map(|t| t.read),
+            Some(StateRead::NoAnswer)
+        );
+    }
+
+    #[test]
+    fn the_focused_detail_is_read_again_per_round_or_when_its_state_changes() {
+        let (demo, _) = demo_board(false);
+        let mut app = App::blank(Some("acme"));
+        let snap = |round: u64, state: TaskState| Snapshot {
+            round,
+            ..snap_of(vec![row("acme-i37", state, true)], 0)
+        };
+        app.take(snap(1, TaskState::Working));
+        assert!(app.panel.wanted.take().is_some(), "first snapshot reads it");
+        // As if read: the demo's detail of that task.
+        app.panel.shown = demo.detail("acme-i37").map(Box::new);
+        assert!(app.panel.shown.is_some());
+        // Another task's answer in the same round: not read again.
+        app.take(snap(1, TaskState::Working));
+        assert!(app.panel.wanted.is_none());
+        // Its own state changed: read again.
+        app.take(snap(1, TaskState::Blocked("permission".into())));
+        assert!(app.panel.wanted.take().is_some());
+        // A new round: read again.
+        app.take(snap(2, TaskState::Blocked("permission".into())));
+        assert!(app.panel.wanted.take().is_some());
+        crate::util::freeze_clock(None);
+    }
+
+    /// Whether process `pid` runs (a zombie counts as gone).
+    fn runs(pid: &str) -> bool {
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .is_ok_and(|o| {
+                let stat = String::from_utf8_lossy(&o.stdout);
+                o.status.success() && !stat.trim().is_empty() && !stat.contains('Z')
+            })
+    }
+
+    #[test]
+    fn closing_the_board_kills_its_hung_reads_and_starts_none() {
+        let (tmp, home, rex) = slow_house();
+        let scope = kitchn_core::child::Scope::new(Duration::from_secs(60));
+        let (_refresh_tx, refresh_rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::channel();
+        let pace = reader::Pace {
+            refresh: Duration::from_millis(50),
+            read_limit: Duration::from_millis(100),
+        };
+        reader::spawn(
+            refresh_rx,
+            tx,
+            home,
+            rex,
+            Some("shop".into()),
+            pace,
+            scope.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rex_calls(&tmp) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let pids = fs::read_to_string(tmp.path().join("pids")).unwrap_or_default();
+        let pids: Vec<&str> = pids.lines().collect();
+        assert_eq!(pids.len(), 3, "{pids:?}");
+        assert!(pids.iter().all(|p| runs(p)), "Rex hangs before the close");
+        scope.close();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(pids.iter().all(|p| !runs(p)), "a Rex outlived the board");
+        // Rounds go on until the reader notices, but start no Rex.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(rex_calls(&tmp), 3);
+    }
+
+    #[test]
+    fn a_rex_past_its_deadline_is_no_answer_not_a_failure() {
+        let (tmp, home, rex) = slow_house();
+        // Rex's children get 300 ms, the read 60 s: the deadline ends it.
+        let scope = kitchn_core::child::Scope::new(Duration::from_millis(300));
+        let (_refresh_tx, refresh_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let pace = reader::Pace {
+            refresh: Duration::from_secs(60),
+            read_limit: Duration::from_secs(60),
+        };
+        reader::spawn(
+            refresh_rx,
+            tx,
+            home,
+            rex,
+            Some("shop".into()),
+            pace,
+            scope.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let snap = loop {
+            let snap = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| unreachable!("no answer came: {e}"));
+            if snap.tasks.iter().all(|r| r.read == StateRead::NoAnswer) {
+                break snap;
+            }
+        };
+        // Shown as last known (none settled: starting), never failed.
+        assert!(
+            snap.tasks.iter().all(|r| r.state == TaskState::Starting),
+            "{:?}",
+            snap.tasks
+        );
+        assert!(snap.errors.is_empty(), "{:?}", snap.errors);
+        scope.close();
+        let _ = tmp;
+    }
+
+    #[test]
+    fn a_task_started_from_a_worktree_joins_its_projects_board_once_git_confirms() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let base = tmp
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        let main = base.join("shop");
+        fs::create_dir_all(&main).unwrap_or_else(|e| unreachable!("{e}"));
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let wt = base.join("shop-wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "fix",
+                &wt.display().to_string(),
+            ],
+        );
+        let home = Home::new(base.join("kr"));
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "shop-i9", "role": "cook", "repo": "acme/shop",
+            "root": wt, "agent": "claude"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        // Placed by its record first: the worktree's folder, not shop.
+        let first = read_records(&home, Some("shop"));
+        assert!(first.tasks.is_empty());
+        assert_eq!(first.unconfirmed, std::slice::from_ref(&wt));
+        let scope = kitchn_core::child::Scope::new(Duration::from_secs(30));
+        let (_refresh_tx, refresh_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let pace = reader::Pace {
+            refresh: Duration::from_secs(60),
+            read_limit: Duration::from_secs(60),
+        };
+        reader::spawn(
+            refresh_rx,
+            tx,
+            home,
+            RexCli::with_bin("/usr/bin/false"),
+            Some("shop".into()),
+            pace,
+            scope.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| unreachable!("it never joined: {e}"));
+            if snap.tasks.iter().any(|r| r.id == "shop-i9") {
+                break;
+            }
+        }
+        scope.close();
     }
 }

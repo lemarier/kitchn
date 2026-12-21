@@ -95,11 +95,11 @@ impl Disk {
     /// The disk under `dir`, from `df -kP`; `None` when it cannot be read.
     #[must_use]
     pub fn of(dir: &Path) -> Option<Self> {
-        let out = std::process::Command::new("df")
-            .arg("-kP")
-            .arg(dir)
-            .output()
-            .ok()?;
+        let out = kitchn_core::child::output(
+            std::process::Command::new("df").arg("-kP").arg(dir),
+            std::time::Duration::from_secs(30),
+        )
+        .ok()?;
         Self::parse(&String::from_utf8_lossy(&out.stdout))
     }
 

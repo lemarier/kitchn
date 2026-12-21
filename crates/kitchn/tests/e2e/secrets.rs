@@ -126,6 +126,9 @@ fn no_file_kitchn_writes_holds_a_planted_secret() {
         ]}
     ]));
     let (id, _block, _wt) = k.cook(TASK);
+    // Its agent starts in its pane after kitchn returns: waited for apart
+    // from its job, so a loaded machine's slow start has its own bound.
+    k.brief_of(&id);
     let mut reaper = Reaper(None);
     let job = wait_for("the cook's job and its line", || {
         let run = k.kitchn(&["job", "list", "--json"]).ok("kitchn job list");

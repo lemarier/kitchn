@@ -165,6 +165,9 @@ Without asking:
 - `{{ kitchn }} peek <task>`: a task's activity feed and latest screen. Use it when
   the heartbeat says a cook is quiet, or before deciding anything about one.
 
+After you order a rebase or a fix to the branch next in line, act on kitchn's
+"ready to land" line as soon as it arrives; never wait for the idle heartbeat.
+
 Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
 1. Order the cook: `{{ kitchn }} tell <task> "squash for landing onto <branch>"`.
    It folds what was never pushed into one commit per logical change, rebases

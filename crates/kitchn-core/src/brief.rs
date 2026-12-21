@@ -982,6 +982,7 @@ mod tests {
             "/bin/kitchn land <task> --dry-run",
             "--reviewed <sha>",
             "land <task> --decided \"<why>\"",
+            "act on kitchn's\n\"ready to land\" line as soon as it arrives; never wait for the idle heartbeat.",
         ] {
             assert!(text.contains(want), "missing {want:?}");
         }

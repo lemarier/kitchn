@@ -59,6 +59,7 @@ mod plan_issues;
 mod proc_env;
 mod procs;
 mod push;
+mod ready;
 mod rebase;
 mod refresh;
 mod remote_host;
@@ -718,6 +719,13 @@ enum Command {
         #[arg(long)]
         task: Option<String>,
     },
+    /// Whether a finished cook's branch is ready to land, read only; its
+    /// sous-chef is told once per head (the watcher runs it).
+    #[command(hide = true)]
+    Ready {
+        /// The cook's task id.
+        task: String,
+    },
     /// Type a finished inspection into its cook's tab (the watcher does this).
     Deliver {
         /// The inspection's task id.
@@ -1175,6 +1183,7 @@ fn run(cli: Cli) -> Result<()> {
             Some(_) | None => ops::deliver_pending(),
         },
         Command::Disk { tend } => disk::run(tend),
+        Command::Ready { task } => ready::run(&task),
         Command::Clean { confirm } => ops::clean(confirm),
         Command::Job { action } => run_job(action),
         cmd @ Command::Dishwash { .. } => run_dishwash(cmd),

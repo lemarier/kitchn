@@ -560,7 +560,11 @@ fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
                 .extra_str("fix_round")
                 .and_then(|r| r.parse().ok())
                 .unwrap_or(0);
-            (f.step.label(round, m.pr), f.step.color())
+            if look.ready {
+                ("ready to land".to_owned(), crate::palette::GOOD)
+            } else {
+                (f.step.label(round, m.pr), f.step.color())
+            }
         }
         None => (
             look.state.to_string(),
@@ -4980,6 +4984,7 @@ mod tests {
         reader::Look {
             state,
             facts: None,
+            ready: false,
             error: None,
             read_at: read_at.into(),
         }

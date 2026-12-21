@@ -244,6 +244,11 @@ A cook whose checks still run in a `kitchn job` when it commits starts its
 inspection at once with `kitchn inspect <task> --checks <job>`: the findings
 reach it with the checks' result once both have finished.
 
+When a finished cook's branch fast-forwards its target with every commit
+signed by the project identity, its sous-chef is told at once and the board
+row reads "ready to land"; kitchn reads git for this and lands nothing
+itself.
+
 `kitchn --help` lists every command.
 
 ## Repository layout

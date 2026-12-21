@@ -148,6 +148,10 @@ local function check(tasks, quiet)
     if t.role == "inspector" and t.state == "done" and before ~= "done" then
       kitchn_detached({ "deliver", t.id })
     end
+    -- A cook that finished may be ready to land: its sous-chef hears at once.
+    if t.role == "cook" and t.state == "done" and before ~= "done" then
+      kitchn_detached({ "ready", t.id })
+    end
   end end
 end
 

@@ -26,6 +26,8 @@ them.
   line.
 - `kitchn inspect --checks <job>` starts an inspection beside running
   checks; its findings come with their result.
+- The sous-chef hears at once when a cook's branch is ready to land, and the
+  board row says so.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

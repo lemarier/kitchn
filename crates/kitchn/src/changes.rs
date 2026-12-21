@@ -604,8 +604,14 @@ fn announce_to(
 pub fn news_to(home: &Home, rex: &RexCli, sous: &Sous<'_>, notes: &Notes) -> Result<bool> {
     match (notes.news(), notes.settled()) {
         (Some((note, v)), _) => {
-            let told =
-                crate::outbox::tell_sous(home, rex, sous, &crate::outbox::Key::News(v), note)?;
+            let told = crate::outbox::tell_sous(
+                home,
+                rex,
+                sous,
+                &crate::outbox::Key::News(v),
+                &crate::outbox::Sender::Kitchn(crate::outbox::Source::Update),
+                note,
+            )?;
             Ok(told == crate::outbox::Told::Delivered)
         }
         (None, Some(v)) => {

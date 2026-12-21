@@ -914,6 +914,16 @@ enum SousAction {
         #[arg(long)]
         json: bool,
     },
+    /// Type one of kitchn's own lines into it, as written (the Rex
+    /// watcher's events). Run by kitchn, not by hand.
+    #[command(hide = true)]
+    Notice {
+        /// The part of kitchn it comes from.
+        #[arg(long = "from")]
+        source: outbox::Source,
+        /// The line.
+        text: String,
+    },
     /// Answer a message you received, back to its sender.
     Reply {
         /// The message's id.
@@ -954,6 +964,7 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
         } => sous::ensure_by(dir, None, force, keepalive::Trigger::Auto(cause)).map(drop),
         SousAction::Ensure { .. } => sous::ensure(dir, None, force).map(drop),
         SousAction::Tell { text, json } => message::run_tell(dir, &text, json),
+        SousAction::Notice { source, text } => sous::run_notice(dir, source, &text),
         SousAction::Reply { id, text, json } => message::run_reply(&id, &text, json),
         SousAction::Messages { json } => message::run_messages(dir, json),
         SousAction::On => sous::switch(dir, true),

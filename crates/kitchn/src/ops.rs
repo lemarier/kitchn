@@ -144,7 +144,11 @@ fn tell_held(home: &Home, cook: &kitchn_core::TaskMeta, insp: &str) -> Result<()
         "kitchn: inspection {insp} of {} finished and waits: the cook is held. kitchn hold --off {} delivers it.",
         cook.id, cook.id
     );
-    if let Err(e) = crate::sous::tell(&cook.root, &text) {
+    if let Err(e) = crate::sous::tell(
+        &cook.root,
+        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Board),
+        &text,
+    ) {
         crate::activity::note(
             home,
             cook,

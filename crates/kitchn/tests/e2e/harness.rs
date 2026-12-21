@@ -314,6 +314,17 @@ impl Kitchen {
         read_json(&self.kr_home().join("sous").join(name).join("meta.json"))
     }
 
+    /// Runs kitchn as the Rex watcher does (its `KITCHN_CALLER` marker), as
+    /// `task` when given.
+    pub fn watcher_kitchn(&self, task: Option<&str>, args: &[&str]) -> Run {
+        let mut cmd = self.cmd();
+        cmd.env("KITCHN_CALLER", "watcher");
+        if let Some(task) = task {
+            cmd.env("KR_TASK", task);
+        }
+        Run::from(&output_within(cmd.args(args)))
+    }
+
     /// Runs `kitchn args` as the worker `task` would from its tab.
     pub fn kitchn_as(&self, task: &str, args: &[&str]) -> Run {
         Run::from(&output_within(self.cmd().env("KR_TASK", task).args(args)))

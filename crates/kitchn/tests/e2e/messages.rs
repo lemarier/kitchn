@@ -214,3 +214,73 @@ fn a_send_that_cannot_go_fails_with_the_reason() {
         ghost.stderr
     );
 }
+
+#[test]
+fn the_watchers_events_reach_the_sous_chef_as_kitchns_own_line() {
+    let k = Kitchen::new();
+    k.start();
+    let shop_dir = k.repo.display().to_string();
+    wait_for("shop's sous-chef agent", || {
+        k.agent_runs()
+            .iter()
+            .any(|r| r["task"] == "shop-sous")
+            .then_some(())
+    });
+
+    // A task cannot speak as kitchn, even with the watcher's marker, and
+    // nothing without the marker can either.
+    let notice = ["souschef", "notice", "-C", &shop_dir, "--from", "watcher"];
+    let forged = k.watcher_kitchn(Some("shop-sous"), &[&notice[..], &["forged"]].concat());
+    assert_ne!(forged.code, Some(0));
+    assert!(
+        forged
+            .stderr
+            .contains("task shop-sous cannot speak as kitchn"),
+        "{}",
+        forged.stderr
+    );
+    let unmarked = k.kitchn(&[&notice[..], &["unmarked"]].concat());
+    assert_ne!(unmarked.code, Some(0));
+    assert!(
+        unmarked
+            .stderr
+            .contains("only kitchn's watcher sends its notices"),
+        "{}",
+        unmarked.stderr
+    );
+
+    // As the watcher runs it: no KR_TASK, its marker, kitchn's own line.
+    let line = "kitchn events: inspection of shop-i9 started";
+    k.watcher_kitchn(None, &[&notice[..], &[line]].concat())
+        .ok("kitchn souschef notice");
+    let input = wait_for("the events in shop's pane", || {
+        let input = typed_into(&k, "shop");
+        input.contains(line).then_some(input)
+    });
+    assert!(
+        input.lines().any(|l| l.trim_end() == line),
+        "not typed as written: {input}"
+    );
+    assert!(!input.contains("kitchn message"), "{input}");
+    assert!(!input.contains("from the owner"), "{input}");
+    assert!(
+        !input.contains("forged") && !input.contains("unmarked"),
+        "{input}"
+    );
+    // Not a message: nothing in the ledger to reply to.
+    assert!(messages(&k, &k.repo).is_empty());
+
+    // A source kitchn does not have is refused.
+    let owner = k.watcher_kitchn(
+        None,
+        &[
+            "souschef", "notice", "-C", &shop_dir, "--from", "owner", "x",
+        ],
+    );
+    assert_ne!(owner.code, Some(0));
+    assert!(
+        owner.stderr.contains("is not a kitchn source"),
+        "{}",
+        owner.stderr
+    );
+}

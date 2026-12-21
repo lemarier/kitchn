@@ -29,6 +29,8 @@ local ENV = {
   PATH = HOME .. "/.local/bin:/opt/homebrew/bin:" .. HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS" .. ":"
     .. (os.getenv("PATH") or "/usr/bin:/bin"),
   REX_BLOCK = false,
+  -- Names this process to kitchn souschef notice: only the watcher speaks as it.
+  KITCHN_CALLER = "watcher",
   -- The home this watcher serves (kitchn watch passes its own); default ~/.kitchn-rex.
   KR_HOME = os.getenv("KR_HOME") or false,
 }
@@ -96,8 +98,9 @@ local function kitchn_detached(args)
   rex.exec.start(argv, { env = ENV, detach = true, stdout = false, stderr = false })
 end
 
--- Events for each repository's sous-chef, sent in batches (kitchn souschef tell),
--- which also reopens a closed sous-chef, as keep-alive below does.
+-- Events for each repository's sous-chef, sent in batches as kitchn's own line
+-- (kitchn souschef notice: no message id, not from the owner), which also
+-- reopens a closed sous-chef, as keep-alive below does.
 local pending = {} -- root -> list of lines
 local function queue(root, line)
   if not root or root == "" then return end
@@ -107,7 +110,7 @@ end
 local function flush()
   for root, lines in pairs(pending) do
     if #lines > 0 then
-      kitchn_detached({ "souschef", "tell", "-C", root, "kitchn events: " .. table.concat(lines, "; ") })
+      kitchn_detached({ "souschef", "notice", "-C", root, "--from", "watcher", "kitchn events: " .. table.concat(lines, "; ") })
     end
   end
   pending = {}

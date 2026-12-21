@@ -1069,7 +1069,11 @@ pub fn run_forget(id: JobId) -> Result<()> {
 pub fn run_sweep(confirm: bool) -> Result<()> {
     let home = Home::from_env()?;
     sweep_in(&home, confirm, &mut |root, text| {
-        crate::sous::tell(root, text)
+        crate::sous::tell(
+            root,
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Job),
+            text,
+        )
     })
 }
 

@@ -20,7 +20,7 @@ use kitchn_core::{Home, RexCli, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::keepalive::SousLock;
-use crate::outbox::Key;
+use crate::outbox::{Key, Sender};
 use crate::sous::{Delivery, Sous};
 
 /// The ledger's folder under the house.
@@ -170,6 +170,16 @@ impl Party {
             Self::Owner => None,
             Self::Sous { project } => crate::sous::task_id(project).ok(),
             Self::Task { task } => Some(task.clone()),
+        }
+    }
+}
+
+impl From<&Party> for Sender {
+    fn from(party: &Party) -> Self {
+        match party {
+            Party::Owner => Self::Owner,
+            Party::Sous { project } => Self::SousChef(project.clone()),
+            Party::Task { task } => Self::Task(task.clone()),
         }
     }
 }
@@ -662,7 +672,15 @@ fn send_to_sous(
     let message = ledger.create(from, to.clone(), text, reply_to)?;
     let id = message.id.clone();
     let key = Key::Message(id.clone());
-    match crate::sous::tell_keyed(home, rex, &sous, &meta.root, &key, &message.line()) {
+    match crate::sous::tell_keyed(
+        home,
+        rex,
+        &sous,
+        &meta.root,
+        &key,
+        &Sender::from(&message.from),
+        &message.line(),
+    ) {
         Ok(Delivery::Told) => {
             record_delivered(home, &id);
             let state = ledger
@@ -1146,6 +1164,28 @@ mod tests {
     }
 
     #[test]
+    fn a_line_from_a_task_names_it_and_offers_a_reply() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(dir.path(), "");
+        sous_chef(&home, "shop", Some("block:1"));
+        let t = task(&home, "shop-i7", Some("block:7"));
+        let from = Party::Task { task: t };
+        assert_eq!(
+            Sender::from(&from),
+            Sender::Task(ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)))
+        );
+        let sent = ok(send(&home, &rex, from, &sous("shop"), "done?", None));
+        let typed = crate::test_rex::calls(dir.path());
+        assert!(
+            typed.contains(&format!(
+                "kitchn message {} from task shop-i7: done? (reply with:",
+                sent.id
+            )),
+            "{typed}"
+        );
+    }
+
+    #[test]
     fn a_line_from_the_owner_offers_no_reply() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, rex) = house(dir.path(), "");
@@ -1454,7 +1494,13 @@ mod tests {
         // before the delivered mark.
         let m = ok(ok(Ledger::open(&home)).create(Party::Owner, sous("shop"), "hi".into(), None));
         let key = Key::Message(m.id.clone());
-        ok(crate::outbox::queue(&home, &shop, &key, &m.line()));
+        ok(crate::outbox::queue(
+            &home,
+            &shop,
+            &key,
+            &Sender::Owner,
+            &m.line(),
+        ));
         let delivering = shop.dir().join("delivering");
         ok(fs::create_dir_all(&delivering).map_err(anyhow::Error::from));
         ok(fs::write(delivering.join(key.to_string()), "now\n").map_err(anyhow::Error::from));

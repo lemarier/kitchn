@@ -287,9 +287,16 @@ pub fn collect(home: &Home, rex: &RexCli, project: &str) -> Result<Collected> {
                 );
                 // Kept in the outbox until delivered; a failure is said.
                 let sous = crate::sous::Sous::new(home, project);
-                if let Err(e) = crate::outbox::Key::context_draft(&key)
-                    .and_then(|k| crate::outbox::tell_sous(home, rex, &sous, &k, &line))
-                {
+                if let Err(e) = crate::outbox::Key::context_draft(&key).and_then(|k| {
+                    crate::outbox::tell_sous(
+                        home,
+                        rex,
+                        &sous,
+                        &k,
+                        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Context),
+                        &line,
+                    )
+                }) {
                     say(&format!(
                         "kitchn: {project}'s sous-chef was not told of draft {key}: {e:#}"
                     ));
@@ -434,7 +441,15 @@ fn beat(home: &Home, rex: &RexCli, cfg: &Config, project: &str, confirm: bool) -
     let told = if tell {
         let key = crate::outbox::Key::context_stale(&accepted.draft.commit)?;
         let sous = crate::sous::Sous::new(home, project);
-        crate::outbox::tell_sous(home, rex, &sous, &key, &stale_message(project, count))?.reached()
+        crate::outbox::tell_sous(
+            home,
+            rex,
+            &sous,
+            &key,
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Context),
+            &stale_message(project, count),
+        )?
+        .reached()
     } else {
         false
     };

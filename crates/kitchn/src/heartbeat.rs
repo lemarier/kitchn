@@ -146,7 +146,11 @@ fn beat(
                 ActivityKind::Guard,
                 "still quiet after a status request: sous-chef told",
             );
-            let _ = crate::sous::tell(&meta.root, &text);
+            let _ = crate::sous::tell(
+                &meta.root,
+                &crate::outbox::Sender::Kitchn(crate::outbox::Source::Heartbeat),
+                &text,
+            );
             home.update(&meta.id, |m| {
                 m.extra
                     .insert("quiet_escalated_at".into(), now_utc().into());
@@ -342,7 +346,13 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
             println!("would tell the sous-chef: {text}");
             continue;
         }
-        if crate::sous::tell(&meta.root, &text).is_ok() {
+        if crate::sous::tell(
+            &meta.root,
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Heartbeat),
+            &text,
+        )
+        .is_ok()
+        {
             if let Err(e) = home.update(&meta.id, |m| {
                 m.extra.insert("idle_told".into(), turn.at.clone().into());
             }) {

@@ -181,6 +181,19 @@ mod tests {
     }
 
     #[test]
+    fn events_go_as_kitchns_own_line_never_as_a_message() {
+        assert!(
+            WATCH_LUA.contains(
+                r#"{ "souschef", "notice", "-C", root, "--from", "watcher", "kitchn events: ""#
+            ),
+            "the watcher no longer sends its events as kitchn's own line"
+        );
+        assert!(!WATCH_LUA.contains(r#""souschef", "tell""#));
+        // The marker that names it to `souschef notice`.
+        assert!(WATCH_LUA.contains(&format!("  {} = \"watcher\",", crate::sous::CALLER_VAR)));
+    }
+
+    #[test]
     fn script_is_written_once() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());

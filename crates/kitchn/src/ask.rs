@@ -34,7 +34,12 @@ pub fn label(meta: &TaskMeta) -> String {
 
 /// Types a line into the repository's sous-chef (reopening it if closed).
 fn tell_sous(meta: &TaskMeta, text: &str) -> Result<()> {
-    crate::sous::tell(&meta.root, text).context("the sous-chef did not get it")
+    crate::sous::tell(
+        &meta.root,
+        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Board),
+        text,
+    )
+    .context("the sous-chef did not get it")
 }
 
 /// `kitchn ask`: records the question, marks the task as waiting, and hands
@@ -592,7 +597,9 @@ fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> Option<crate
         label(meta),
         meta.id,
     );
-    match crate::sous::tell_how(&meta.root, &line).context("the sous-chef did not get it") {
+    match crate::sous::tell_how(&meta.root, &crate::outbox::Sender::Owner, &line)
+        .context("the sous-chef did not get it")
+    {
         Ok(how) => Some(how),
         Err(e) => {
             eprintln!("warning: {}", crate::human::short(&e));

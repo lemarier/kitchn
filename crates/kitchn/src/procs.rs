@@ -787,7 +787,11 @@ pub fn run_watchdog(confirm: bool) -> Result<()> {
         }
     };
     sweep(&home, &tasks, &machine, limit, confirm, &mut |m, text| {
-        crate::sous::tell(&m.root, text)
+        crate::sous::tell(
+            &m.root,
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Heartbeat),
+            text,
+        )
     })
 }
 

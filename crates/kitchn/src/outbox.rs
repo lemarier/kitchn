@@ -2,6 +2,10 @@
 //! context notices, draft-ready notices and memory proposals all go through
 //! [`tell_sous`].
 //!
+//! Each line names its [`Sender`]: the owner, a sous-chef or a task for a
+//! message from the house's ledger (typed as "kitchn message <id> from
+//! ..."), or kitchn itself for its own lines, which are typed as written.
+//!
 //! A line is first written to the sous-chef's outbox (`sous/<name>/outbox/
 //! <key>.json`), then delivered under its lock when its pane is open and
 //! its opening message was seen received: the input line is cleared
@@ -179,6 +183,119 @@ impl FromStr for Key {
     }
 }
 
+/// Which part of kitchn wrote one of its own lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Source {
+    /// The Rex watcher's batched task events ("kitchn events: ...").
+    Watcher,
+    /// The heartbeat, the watchdog and their notices.
+    Heartbeat,
+    /// The update note for a new kitchn version.
+    Update,
+    /// A worker's memory proposal.
+    Memory,
+    /// A context draft or a stale context.
+    Context,
+    /// Checks that failed on a pull request.
+    Ci,
+    /// A worker's question, or an inspection that waits.
+    Board,
+    /// A run that failed: retried once, or asked about.
+    Incident,
+    /// A background job that failed or went quiet.
+    Job,
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Watcher => "watcher",
+            Self::Heartbeat => "heartbeat",
+            Self::Update => "update",
+            Self::Memory => "memory",
+            Self::Context => "context",
+            Self::Ci => "ci",
+            Self::Board => "board",
+            Self::Incident => "incident",
+            Self::Job => "job",
+        })
+    }
+}
+
+impl FromStr for Source {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "watcher" => Ok(Self::Watcher),
+            "heartbeat" => Ok(Self::Heartbeat),
+            "update" => Ok(Self::Update),
+            "memory" => Ok(Self::Memory),
+            "context" => Ok(Self::Context),
+            "ci" => Ok(Self::Ci),
+            "board" => Ok(Self::Board),
+            "incident" => Ok(Self::Incident),
+            "job" => Ok(Self::Job),
+            _ => bail!("{s:?} is not a kitchn source"),
+        }
+    }
+}
+
+/// Who a line for a sous-chef comes from. Only a person's or another
+/// agent's message is a ledger message, typed with "message <id> from";
+/// kitchn's own lines are typed as written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "of", rename_all = "camelCase")]
+pub enum Sender {
+    /// What the owner typed or answered.
+    Owner,
+    /// A project's sous-chef.
+    SousChef(String),
+    /// A worker.
+    Task(TaskId),
+    /// kitchn itself.
+    Kitchn(Source),
+}
+
+impl Sender {
+    /// Whether `key` may carry a line from this sender: a ledger message
+    /// comes from a person or an agent, never from kitchn, and kitchn's
+    /// own lines are never ledger messages.
+    ///
+    /// # Errors
+    /// When the key and the sender do not go together.
+    pub fn check(&self, key: &Key) -> Result<()> {
+        match (self, key) {
+            (Self::Kitchn(source), Key::Message(id)) => {
+                bail!(
+                    "kitchn's {source} line cannot be message {id}: only people and agents send messages"
+                )
+            }
+            (Self::Owner | Self::SousChef(_) | Self::Task(_), Key::Message(_))
+            | (
+                Self::Owner | Self::SousChef(_) | Self::Task(_) | Self::Kitchn(_),
+                Key::News(_)
+                | Key::Proposal(_)
+                | Key::ContextStale(_)
+                | Key::ContextDraft(_)
+                | Key::Line(_)
+                | Key::CiFailed { .. },
+            ) => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for Sender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owner => f.write_str("the owner"),
+            Self::SousChef(project) => write!(f, "{project}'s sous-chef"),
+            Self::Task(task) => write!(f, "task {task}"),
+            Self::Kitchn(source) => write!(f, "kitchn's {source}"),
+        }
+    }
+}
+
 /// What became of a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -219,26 +336,32 @@ impl<'a> Held<'a> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Queued {
+    /// Who it comes from; absent in lines queued before senders were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<Sender>,
     text: String,
     /// When it was queued (UTC, to the millisecond), for the order.
     at: String,
 }
 
-/// Tells `sous` the line `text` under `key`: delivered now when it can be,
-/// else kept in its outbox for the next drain.
+/// Tells `sous` the line `text` from `from` under `key`: delivered now
+/// when it can be, else kept in its outbox for the next drain.
 ///
 /// # Errors
-/// When the sous-chef's folder is a link or outside the house, a record
-/// cannot be read or written, or Rex refuses the line (it stays queued).
+/// When the key and the sender do not go together ([`Sender::check`]), the
+/// sous-chef's folder is a link or outside the house, a record cannot be
+/// read or written, or Rex refuses the line (it stays queued).
 pub fn tell_sous(
     home: &Home,
     rex: &RexCli,
     sous: &Sous<'_>,
     key: &Key,
+    from: &Sender,
     text: &str,
 ) -> Result<Told> {
+    from.check(key)?;
     let dir = own_folder(home, sous)?;
-    queue_in(&dir, key, text)?;
+    queue_in(&dir, key, from, text)?;
     let Some(lock) = SousLock::take(&dir, LOCK_PATIENCE)? else {
         return Ok(Told::Queued);
     };
@@ -262,12 +385,15 @@ pub fn waiting(sous: &Sous<'_>, key: &Key) -> bool {
     sous.dir().join(OUTBOX).join(format!("{key}.json")).exists()
 }
 
-/// Keeps `text` under `key` in `sous`'s outbox without delivering it.
+/// Keeps `text` from `from` under `key` in `sous`'s outbox without
+/// delivering it.
 ///
 /// # Errors
-/// When the folder is not the house's own or the line cannot be written.
-pub fn queue(home: &Home, sous: &Sous<'_>, key: &Key, text: &str) -> Result<()> {
-    queue_in(&own_folder(home, sous)?, key, text)
+/// When the key and the sender do not go together, the folder is not the
+/// house's own or the line cannot be written.
+pub fn queue(home: &Home, sous: &Sous<'_>, key: &Key, from: &Sender, text: &str) -> Result<()> {
+    from.check(key)?;
+    queue_in(&own_folder(home, sous)?, key, from, text)
 }
 
 /// Delivers what waits in `sous`'s outbox, in the order it was queued,
@@ -355,7 +481,7 @@ fn own_folder(home: &Home, sous: &Sous<'_>) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn queue_in(dir: &Path, key: &Key, text: &str) -> Result<()> {
+fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str) -> Result<()> {
     let folder = dir.join(OUTBOX);
     fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
     let path = folder.join(format!("{key}.json"));
@@ -363,6 +489,7 @@ fn queue_in(dir: &Path, key: &Key, text: &str) -> Result<()> {
     let at = read_queued(&path)?.map_or_else(kitchn_core::now_utc_millis, |q| q.at);
     let tmp = folder.join(format!("{key}.json.tmp"));
     let line = Queued {
+        from: Some(from.clone()),
         text: text.to_owned(),
         at,
     };
@@ -499,6 +626,11 @@ fn deliver(
         remove_if_there(&path)?;
         return Ok(Told::Already);
     };
+    // A record whose sender cannot go with its key stays queued, untyped.
+    if let Some(from) = &line.from {
+        from.check(key)
+            .with_context(|| format!("{} stays in the outbox", path.display()))?;
+    }
     // A message is marked as being typed first: a run that stops before
     // the delivered mark leaves it uncertain, never typed twice.
     let delivering = match key {
@@ -654,6 +786,36 @@ mod tests {
 
     fn ok<T>(r: Result<T>) -> T {
         r.unwrap_or_else(|e| unreachable!("{e:#}"))
+    }
+
+    /// The sender of a line under `key` in these tests: the owner for a
+    /// ledger message, else kitchn's heartbeat.
+    fn sender(key: &Key) -> Sender {
+        match key {
+            Key::Message(_) => Sender::Owner,
+            Key::News(_)
+            | Key::Proposal(_)
+            | Key::ContextStale(_)
+            | Key::ContextDraft(_)
+            | Key::Line(_)
+            | Key::CiFailed { .. } => Sender::Kitchn(Source::Heartbeat),
+        }
+    }
+
+    /// [`super::tell_sous`] from [`sender`].
+    fn tell_sous(
+        home: &Home,
+        rex: &RexCli,
+        sous: &Sous<'_>,
+        key: &Key,
+        text: &str,
+    ) -> Result<Told> {
+        super::tell_sous(home, rex, sous, key, &sender(key), text)
+    }
+
+    /// [`super::queue`] from [`sender`].
+    fn queue(home: &Home, sous: &Sous<'_>, key: &Key, text: &str) -> Result<()> {
+        super::queue(home, sous, key, &sender(key), text)
     }
 
     /// A house and a fake `rex` whose panes are open and take every line,
@@ -974,6 +1136,151 @@ mod tests {
         );
         assert_eq!(crate::changes::announced(&shop), Some(v("0.4.0")));
         assert!(ok(queued_keys(&shop.dir())).is_empty());
+    }
+
+    fn message_key() -> Key {
+        Key::Message(ok(MessageId::new("ab12cd")))
+    }
+
+    #[test]
+    fn a_message_comes_from_a_person_or_agent_and_never_from_kitchn() {
+        let task = ok(TaskId::new("shop-i7").map_err(anyhow::Error::from));
+        for person in [
+            Sender::Owner,
+            Sender::SousChef("shop".into()),
+            Sender::Task(task),
+        ] {
+            ok(person.check(&message_key()));
+            ok(person.check(&Key::line()));
+        }
+        for source in [
+            Source::Watcher,
+            Source::Heartbeat,
+            Source::Update,
+            Source::Memory,
+            Source::Context,
+            Source::Ci,
+            Source::Board,
+            Source::Incident,
+            Source::Job,
+        ] {
+            let kitchn = Sender::Kitchn(source);
+            ok(kitchn.check(&Key::line()));
+            ok(kitchn.check(&news()));
+            let err = kitchn
+                .check(&message_key())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                err.contains("only people and agents send messages"),
+                "{err}"
+            );
+            assert_eq!(ok(source.to_string().parse::<Source>()), source);
+        }
+        assert!("owner".parse::<Source>().is_err());
+        assert!("".parse::<Source>().is_err());
+    }
+
+    #[test]
+    fn each_sender_names_itself() {
+        let task = ok(TaskId::new("shop-i7").map_err(anyhow::Error::from));
+        assert_eq!(Sender::Owner.to_string(), "the owner");
+        assert_eq!(
+            Sender::SousChef("mill".into()).to_string(),
+            "mill's sous-chef"
+        );
+        assert_eq!(Sender::Task(task).to_string(), "task shop-i7");
+        assert_eq!(
+            Sender::Kitchn(Source::Watcher).to_string(),
+            "kitchn's watcher"
+        );
+    }
+
+    #[test]
+    fn a_kitchn_line_is_typed_as_written_and_queued_with_its_sender() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let line = "kitchn events: inspection shop-i9 started";
+        let watcher = Sender::Kitchn(Source::Watcher);
+        assert_eq!(
+            ok(super::tell_sous(
+                &home,
+                &rex,
+                &shop,
+                &Key::line(),
+                &watcher,
+                line
+            )),
+            Told::Delivered
+        );
+        let sent = calls(tmp.path());
+        assert!(sent.contains(&format!("-b block:1 {line}")), "{sent}");
+        assert!(!sent.contains("kitchn message"), "{sent}");
+        assert!(!sent.contains("the owner"), "{sent}");
+
+        // Kept with its sender while it waits.
+        let closed = sous_chef(&home, "closed", None);
+        let key = Key::line();
+        assert_eq!(
+            ok(super::tell_sous(&home, &rex, &closed, &key, &watcher, line)),
+            Told::Queued
+        );
+        let path = closed.dir().join(format!("outbox/{key}.json"));
+        let queued = ok(read_queued(&path)).unwrap_or_else(|| unreachable!("not queued"));
+        assert_eq!(queued.from, Some(watcher));
+        assert_eq!(queued.text, line);
+    }
+
+    #[test]
+    fn a_kitchn_line_under_a_message_key_is_refused_and_never_typed() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let watcher = Sender::Kitchn(Source::Watcher);
+        assert!(super::tell_sous(&home, &rex, &shop, &message_key(), &watcher, "x").is_err());
+        assert!(super::queue(&home, &shop, &message_key(), &watcher, "x").is_err());
+        assert!(
+            !shop
+                .dir()
+                .join("outbox")
+                .join("message.ab12cd.json")
+                .exists()
+        );
+
+        // A record that pairs them anyway stays queued, untyped.
+        let outbox = shop.dir().join("outbox");
+        ok(fs::create_dir_all(&outbox).map_err(anyhow::Error::from));
+        let forged = Queued {
+            from: Some(watcher),
+            text: "forged".into(),
+            at: "2026-12-21T00:00:00.000Z".into(),
+        };
+        ok(fs::write(
+            outbox.join("message.ab12cd.json"),
+            ok(serde_json::to_string(&forged).map_err(anyhow::Error::from)),
+        )
+        .map_err(anyhow::Error::from));
+        assert!(drain(&home, &rex, &shop).is_err());
+        assert!(!calls(tmp.path()).contains("forged"));
+        assert!(outbox.join("message.ab12cd.json").exists());
+    }
+
+    #[test]
+    fn a_line_queued_before_senders_were_kept_still_goes() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let outbox = shop.dir().join("outbox");
+        ok(fs::create_dir_all(&outbox).map_err(anyhow::Error::from));
+        ok(fs::write(
+            outbox.join("line.old-1.json"),
+            r#"{"text":"kitchn heartbeat: older","at":"2026-12-20T00:00:00.000Z"}"#,
+        )
+        .map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("kitchn heartbeat: older"));
     }
 
     #[test]

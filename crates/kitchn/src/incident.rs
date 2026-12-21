@@ -858,7 +858,12 @@ fn carry_out(home: &Home, meta: &TaskMeta, cause: &Cause, act: &Act) {
         ),
     };
     crate::activity::note(home, meta, kitchn_core::ActivityKind::Guard, &line);
-    if let Err(e) = crate::sous::queue(&meta.root, &crate::outbox::Key::line(), &line) {
+    if let Err(e) = crate::sous::queue(
+        &meta.root,
+        &crate::outbox::Key::line(),
+        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Incident),
+        &line,
+    ) {
         eprintln!("kitchn: telling the sous-chef about {}: {e:#}", meta.id);
     }
 }

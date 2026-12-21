@@ -449,7 +449,12 @@ struct LiveSous;
 
 impl SousLine for LiveSous {
     fn queue(&mut self, meta: &TaskMeta, key: &Key, text: &str) -> anyhow::Result<bool> {
-        crate::sous::queue(&meta.root, key, text)
+        crate::sous::queue(
+            &meta.root,
+            key,
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Ci),
+            text,
+        )
     }
 
     fn deliver(&mut self, meta: &TaskMeta) -> anyhow::Result<()> {

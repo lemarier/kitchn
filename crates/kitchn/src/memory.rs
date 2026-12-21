@@ -238,6 +238,7 @@ fn deliver(home: &Home, project: &str, p: &Proposal) -> Result<bool> {
         &kitchn_core::RexCli::from_env(),
         &sous,
         &crate::outbox::Key::Proposal(p.id.clone()),
+        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Memory),
         &proposal_event(p),
     )?;
     Ok(told.reached())

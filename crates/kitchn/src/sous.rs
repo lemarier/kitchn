@@ -627,7 +627,13 @@ fn tell_open(
     queue_untold(home, sous, untold)?;
     let notes = crate::changes::Notes::for_sous(home, sous, Moment::Open);
     if let Some((note, v)) = notes.news() {
-        crate::outbox::queue(home, sous, &crate::outbox::Key::News(v), note)?;
+        crate::outbox::queue(
+            home,
+            sous,
+            &crate::outbox::Key::News(v),
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Update),
+            note,
+        )?;
     } else if let Some(v) = notes.settled() {
         crate::changes::mark_announced(sous, v)?;
     }
@@ -641,7 +647,13 @@ fn queue_untold(
     untold: &[(kitchn_core::ProposalId, String)],
 ) -> Result<()> {
     untold.iter().try_for_each(|(id, line)| {
-        crate::outbox::queue(home, sous, &crate::outbox::Key::Proposal(id.clone()), line)
+        crate::outbox::queue(
+            home,
+            sous,
+            &crate::outbox::Key::Proposal(id.clone()),
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Memory),
+            line,
+        )
     })
 }
 
@@ -968,8 +980,55 @@ fn record_codex_session(sous: &Sous<'_>, meta: &mut SousMeta) -> Result<()> {
 /// closed one is reopened with the line in its opening message. A line it
 /// cannot take now (busy, opening message not yet received) waits there
 /// for the next drain.
-pub fn tell(dir: &Path, text: &str) -> Result<()> {
-    tell_how(dir, text).map(drop)
+pub fn tell(dir: &Path, from: &crate::outbox::Sender, text: &str) -> Result<()> {
+    tell_how(dir, from, text).map(drop)
+}
+
+/// The variable kitchn's own processes set to name themselves when they
+/// run `kitchn souschef notice` (the watcher sets `watcher`). Internal, not
+/// a flag: no task's brief or help mentions it.
+pub const CALLER_VAR: &str = "KITCHN_CALLER";
+
+/// `kitchn souschef notice --from SOURCE TEXT`: one of kitchn's own lines
+/// (the Rex watcher's events), typed as written: no message id, never from
+/// the owner. A closed sous-chef is reopened with it. Accepted only from the
+/// kitchn process that names that source in [`CALLER_VAR`], and never from
+/// a task's run (`KR_TASK`).
+///
+/// # Errors
+/// When the caller is a task or not that kitchn process, else as [`tell`].
+pub fn run_notice(dir: &Path, source: crate::outbox::Source, text: &str) -> Result<()> {
+    notice_caller(
+        source,
+        std::env::var("KR_TASK").ok().as_deref(),
+        std::env::var(CALLER_VAR).ok().as_deref(),
+    )?;
+    let delivery = tell_how(dir, &crate::outbox::Sender::Kitchn(source), text)?;
+    match delivery {
+        Delivery::Told | Delivery::Queued => Ok(()),
+        Delivery::Off => {
+            eprintln!("kitchn: the sous-chef is off: the {source} line was not kept");
+            Ok(())
+        }
+    }
+}
+
+/// Refuses a notice from a task (`KR_TASK`), or from anything but the
+/// kitchn process that names `source` in [`CALLER_VAR`].
+fn notice_caller(
+    source: crate::outbox::Source,
+    kr_task: Option<&str>,
+    caller: Option<&str>,
+) -> Result<()> {
+    if let Some(task) = kr_task.filter(|t| !t.is_empty()) {
+        bail!("task {task} cannot speak as kitchn: send a message with kitchn souschef tell");
+    }
+    match caller.map(str::parse::<crate::outbox::Source>) {
+        Some(Ok(c)) if c == source => Ok(()),
+        Some(Ok(_) | Err(_)) | None => bail!(
+            "only kitchn's {source} sends its notices: send a message with kitchn souschef tell"
+        ),
+    }
 }
 
 /// What became of a line for the sous-chef.
@@ -987,12 +1046,20 @@ pub enum Delivery {
 ///
 /// # Errors
 /// As [`tell`].
-pub fn tell_how(dir: &Path, text: &str) -> Result<Delivery> {
+pub fn tell_how(dir: &Path, from: &crate::outbox::Sender, text: &str) -> Result<Delivery> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let (_, name, _) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
-    let delivery = tell_keyed(&home, &rex, &sous, dir, &crate::outbox::Key::line(), text)?;
+    let delivery = tell_keyed(
+        &home,
+        &rex,
+        &sous,
+        dir,
+        &crate::outbox::Key::line(),
+        from,
+        text,
+    )?;
     if delivery == Delivery::Queued {
         told(&name, crate::outbox::Told::Queued);
     }
@@ -1011,8 +1078,10 @@ pub fn tell_keyed(
     sous: &Sous<'_>,
     dir: &Path,
     key: &crate::outbox::Key,
+    from: &crate::outbox::Sender,
     text: &str,
 ) -> Result<Delivery> {
+    from.check(key)?;
     if sous.is_off() {
         return Ok(Delivery::Off);
     }
@@ -1029,14 +1098,14 @@ pub fn tell_keyed(
         }
     };
     if open {
-        return crate::outbox::tell_sous(home, rex, sous, key, text).map(typed);
+        return crate::outbox::tell_sous(home, rex, sous, key, from, text).map(typed);
     }
     match ensure_by(dir, Some(text), false, Trigger::Auto(Cause::PaneGone))? {
         Ensured::Off => Ok(Delivery::Off),
         Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(Delivery::Told),
         // Another kitchn opened it meanwhile: the line was not in its start.
         Ensured::Open | Ensured::BoardAdded => {
-            crate::outbox::tell_sous(home, rex, sous, key, text).map(typed)
+            crate::outbox::tell_sous(home, rex, sous, key, from, text).map(typed)
         }
         Ensured::Capped => {
             bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
@@ -1061,14 +1130,19 @@ pub fn project_name(home: &Home, dir: &Path) -> Result<String> {
 ///
 /// # Errors
 /// When the project or the outbox cannot be read or written.
-pub fn queue(dir: &Path, key: &crate::outbox::Key, text: &str) -> Result<bool> {
+pub fn queue(
+    dir: &Path,
+    key: &crate::outbox::Key,
+    from: &crate::outbox::Sender,
+    text: &str,
+) -> Result<bool> {
     let home = Home::from_env()?;
     let (_, name, _) = project(&home, dir)?;
     let sous = Sous::new(&home, &name);
     if sous.is_off() {
         return Ok(false);
     }
-    crate::outbox::queue(&home, &sous, key, text)?;
+    crate::outbox::queue(&home, &sous, key, from, text)?;
     Ok(true)
 }
 
@@ -1170,6 +1244,31 @@ pub fn list() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_kitchn_process_of_a_source_sends_its_notice() {
+        use crate::outbox::Source;
+        assert!(notice_caller(Source::Watcher, None, Some("watcher")).is_ok());
+        assert!(notice_caller(Source::Watcher, Some(""), Some("watcher")).is_ok());
+        let refused = |r: Result<()>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        // A task, even with the marker.
+        assert!(
+            refused(notice_caller(
+                Source::Watcher,
+                Some("shop-i7"),
+                Some("watcher")
+            ))
+            .contains("task shop-i7 cannot speak as kitchn")
+        );
+        // No marker, another source's, or junk.
+        for caller in [None, Some(""), Some("heartbeat"), Some("owner")] {
+            assert!(
+                refused(notice_caller(Source::Watcher, None, caller))
+                    .contains("only kitchn's watcher sends its notices"),
+                "{caller:?}"
+            );
+        }
+    }
 
     #[test]
     fn an_even_split_misses_an_eighty_share() {

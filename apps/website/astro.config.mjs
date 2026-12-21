@@ -5,6 +5,8 @@ const repository = "https://github.com/lemarier/kitchn";
 
 export default defineConfig({
   site: "https://getkitchn.com",
+  // Screenshots of the dev server are for comparing designs: no toolbar.
+  devToolbar: { enabled: false },
   // The players are imported only when a recording scrolls near. Bundled
   // up front, the dev server does not discover them late, re-bundle, and
   // fail the import the page already made ("Could not load the recording").

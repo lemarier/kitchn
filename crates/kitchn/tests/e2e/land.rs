@@ -1,6 +1,10 @@
 //! `kitchn land`: a cook's reviewed branch reaches origin only through the
 //! pass, a read-only agent that judges the history; a send back blocks the
-//! push and tells the sous-chef.
+//! push and tells the sous-chef. A landing marks the cook done and closes
+//! its tab and its inspections' panes, unless one would lose something;
+//! closing never fails the landing.
+
+use std::process::Command;
 
 use serde_json::{Value, json};
 
@@ -335,7 +339,17 @@ fn ready_branches_land_together_with_one_check_and_one_push() {
         // Its branch follows what landed, and its cook hears so.
         assert_eq!(k.git(wt, &["rev-parse", "HEAD"]), at, "{}", run.stderr);
         assert_eq!(k.git(wt, &["status", "--porcelain", "-uno"]), "");
-        let told = k.pane(block).map(|p| p.input()).unwrap_or_default();
+        // Landed, its tab closes; what it was told stays in its feed.
+        assert!(
+            run.stdout
+                .contains(&format!("{id}: tab closed after landing")),
+            "{}",
+            run.stdout
+        );
+        assert!(k.pane(block).is_none(), "{id}'s tab closed");
+        let told =
+            std::fs::read_to_string(k.kr_home().join("tasks").join(id).join("activity.jsonl"))
+                .unwrap_or_default();
         if n == 0 {
             assert_eq!(&at, head, "the first lands as it was");
             assert!(!told.contains("kitchn rebased"), "{told}");
@@ -477,4 +491,169 @@ fn a_head_changed_after_its_review_is_refused() {
         run.stderr
     );
     assert_eq!(t.files_on_main(), "README.md lamp.txt sofa.txt");
+}
+
+/// The pane a task's record names.
+fn block_of(k: &Kitchen, id: &str) -> String {
+    k.task(id)["block"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Commits `file` in the cook's worktree and has the sous-chef review the
+/// new head: the next landing has something to push.
+fn next_head(k: &Kitchen, wt: &std::path::Path, id: &str, file: &str) -> String {
+    std::fs::write(wt.join(file), file).unwrap_or_else(|e| unreachable!("{e}"));
+    k.git(wt, &["add", file]);
+    k.git(
+        wt,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            &format!("feat: add {file}\n\nThe shop needs it."),
+        ],
+    );
+    let head = k.git(wt, &["rev-parse", "HEAD"]);
+    review(k, id, &head);
+    head
+}
+
+/// Stops a job's process group whatever the test did.
+struct Reaper(Option<i64>);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[test]
+fn a_landing_marks_the_cook_done_and_closes_its_tabs() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade("Verdict: pass"));
+    let (id, head) = cooked(&k);
+    let insp = format!("{id}-inspect-1");
+    k.kitchn_as(&id, &["inspect", &id]).ok("kitchn inspect");
+    wait_for("the inspection's result", || {
+        k.kr_home()
+            .join("tasks")
+            .join(&insp)
+            .join("exit.code")
+            .exists()
+            .then_some(())
+    });
+    let (cook_tab, insp_pane) = (block_of(&k, &id), block_of(&k, &insp));
+    assert!(k.pane(&cook_tab).is_some() && k.pane(&insp_pane).is_some());
+    review(&k, &id, &head);
+
+    let landed = k.kitchn(&["land", &id]).ok("kitchn land");
+    for line in [
+        format!("{id}: tab closed after landing"),
+        format!("{insp}: tab closed after landing"),
+    ] {
+        assert!(landed.stdout.contains(&line), "{}", landed.stdout);
+    }
+    let cook = k.task(&id);
+    assert_eq!(
+        cook["done"]["why"],
+        format!("landed {} on main", head.get(..12).unwrap_or_default())
+    );
+    assert!(cook["closed_at"].is_string() && k.task(&insp)["closed_at"].is_string());
+    assert!(k.pane(&cook_tab).is_none(), "the cook's tab closed");
+    assert!(k.pane(&insp_pane).is_none(), "its inspection's pane closed");
+    let wt = cook["worktree"].as_str().unwrap_or_default();
+    assert!(
+        std::path::Path::new(wt).is_dir(),
+        "the worktree stays for dishwash"
+    );
+}
+
+#[test]
+fn a_landing_keeps_a_tab_that_would_lose_something_and_lands_anyway() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade("Verdict: pass"));
+    let (id, head) = cooked(&k);
+    let wt = std::path::PathBuf::from(k.task(&id)["worktree"].as_str().unwrap_or_default());
+    let tab = block_of(&k, &id);
+    let land = |head: &str| {
+        let run = k.kitchn(&["land", &id]);
+        assert_eq!(
+            run.code,
+            Some(0),
+            "closing never fails a landing: {}",
+            run.stderr
+        );
+        assert_eq!(origin_main(&k), head, "it landed");
+        assert!(k.pane(&tab).is_some(), "the cook's tab stays");
+        assert!(k.task(&id)["closed_at"].is_null());
+        run.stdout
+    };
+
+    // Rex refuses to close: said, and the landing stands.
+    k.refuse("block close");
+    review(&k, &id, &head);
+    let out = land(&head);
+    assert!(
+        out.contains(&format!("{id}: tab not closed after landing")),
+        "{out}"
+    );
+    assert!(k.task(&id)["done"].is_object(), "marked done all the same");
+    k.refuse("nothing");
+
+    // Uncommitted changes in its worktree.
+    let head = next_head(&k, &wt, &id, "shelf.txt");
+    std::fs::write(wt.join("README.md"), "# shop, half edited\n")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let out = land(&head);
+    assert!(
+        out.contains(&format!(
+            "{id}: tab kept after landing: its worktree has uncommitted changes"
+        )),
+        "{out}"
+    );
+    k.git(&wt, &["checkout", "--", "README.md"]);
+
+    // A job of its own that runs.
+    let log = k.root().join("job.log").display().to_string();
+    k.kitchn_as(
+        &id,
+        &[
+            "job", "start", "--name", "stock", "--log", &log, "--", "sleep", "120",
+        ],
+    )
+    .ok("kitchn job start");
+    let _reaper = Reaper(
+        std::fs::read_to_string(k.kr_home().join("jobs/1.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|j| j["pgid"].as_i64()),
+    );
+    let head = next_head(&k, &wt, &id, "till.txt");
+    let out = land(&head);
+    assert!(
+        out.contains(&format!(
+            "{id}: tab kept after landing: its job 1 (stock) runs"
+        )),
+        "{out}"
+    );
+    k.kitchn(&["job", "stop", "1", "--confirm"])
+        .ok("kitchn job stop --confirm");
+
+    // A question of its own still open.
+    k.kitchn_as(&id, &["ask", "Price the till too?"])
+        .ok("kitchn ask");
+    let head = next_head(&k, &wt, &id, "price.txt");
+    let out = land(&head);
+    assert!(
+        out.contains(&format!(
+            "{id}: tab kept after landing: it asked you something"
+        )),
+        "{out}"
+    );
 }

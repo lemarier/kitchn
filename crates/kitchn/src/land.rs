@@ -1436,6 +1436,7 @@ fn landed(
         l.head
     );
     follow(home, rex, cook, l);
+    settle_landed(home, rex, cook, l);
 }
 
 /// "1 commit", "2 commits".
@@ -1614,6 +1615,28 @@ fn landing_lock(home: &Home, project: &str) -> Result<fs::File> {
         Err(fs::TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("locking {}", path.display()))
         }
+    }
+}
+
+/// After the push: marks `cook` done and closes its tab and its
+/// inspections' panes ([`crate::tidy::close_landed`]). Best effort: the
+/// landing stands whatever happens here, so a failure (Rex down, a pane
+/// gone, a refusal) is a line on stdout and in the cook's feed, never an
+/// error, and leaves nothing that blocks the next landing.
+fn settle_landed(home: &Home, rex: &kitchn_core::RexCli, cook: &TaskMeta, l: &Landing) {
+    let why = format!("landed {} on {}", short(&l.head), l.onto);
+    let mut lines = match crate::done::mark(home, &cook.id, &why) {
+        Ok((_, None)) => vec![format!("{}{why}", crate::done::NOTE)],
+        Ok((_, Some(_))) => Vec::new(),
+        Err(e) => vec![format!("not marked done: {e:#}")],
+    };
+    match crate::tidy::close_landed(home, rex, &cook.id, &l.head) {
+        Ok(closed) => lines.extend(closed),
+        Err(e) => lines.push(format!("tabs not closed after landing: {e:#}")),
+    }
+    for line in &lines {
+        println!("{line}");
+        crate::activity::note(home, cook, kitchn_core::ActivityKind::Event, line);
     }
 }
 

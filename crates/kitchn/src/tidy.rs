@@ -25,6 +25,11 @@
 //!
 //! A record that settles a task (marked done) settles it whatever state was
 //! last read, as the board's lanes read it ([`crate::lane::record_settles`]).
+//!
+//! A landed cook's tab and its inspections' panes close as `kitchn land`
+//! ends, with no `kitchn tidy` ([`close_landed`]). Whoever closes, a tab
+//! with an open question, a running job or uncommitted changes in its own
+//! worktree stays.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -449,11 +454,10 @@ pub fn judge(
     if meta.block.is_none() || meta.extra_str("closed_at").is_some() {
         return Ok(Verdict::Keep("no pane".into()));
     }
-    // A background job of the task runs on its own: whatever the agent's
-    // state, the task is not finished while it runs. A job is the task's by
-    // its record, never by the worktree it runs in: a cook and its
-    // inspections share one.
-    if let Some(why) = crate::jobs::keeps_own(home, meta) {
+    // A background job of the task, a question of its own still open or
+    // uncommitted changes in its own worktree: whatever the agent's state,
+    // closing would lose them.
+    if let Some(why) = closing_loses(home, meta) {
         return Ok(Verdict::Keep(why));
     }
     // A record that settles the task (marked done, say) settles it whatever
@@ -478,6 +482,53 @@ pub fn judge(
         Role::Expediter | Role::Gardener | Role::Drafter => Ok(Verdict::Keep(
             "not an inspection, a research or a cook".into(),
         )),
+    }
+}
+
+/// What closing `meta`'s tab would lose, whoever closes it: a background job
+/// of its own that runs (a job is the task's by its record, never by the
+/// worktree it runs in: a cook and its inspections share one), a question
+/// of its own still open, or uncommitted changes in a worktree of its own
+/// (a cook's or a research's; an inspection reads its cook's).
+fn closing_loses(home: &Home, meta: &TaskMeta) -> Option<String> {
+    if let Some(why) = crate::jobs::keeps_own(home, meta) {
+        return Some(why);
+    }
+    if kitchn_core::questions(home, &meta.id)
+        .iter()
+        .any(kitchn_core::Question::is_open)
+    {
+        return Some("it asked you something".into());
+    }
+    match meta.role {
+        Role::Cook | Role::Commis => uncommitted(meta),
+        Role::Inspector | Role::Expediter | Role::Gardener | Role::Drafter => None,
+    }
+}
+
+/// Why `meta`'s worktree keeps its tab: changes to its tracked files that
+/// Git has not committed, or a status that cannot be read. Untracked files
+/// do not count: a job's log or a build's output would keep the tab for
+/// ever, and closing a tab removes no file. A worktree that is gone keeps
+/// nothing.
+fn uncommitted(meta: &TaskMeta) -> Option<String> {
+    let wt = meta.worktree.as_ref().filter(|w| w.is_dir())?;
+    let wt = wt.display().to_string();
+    match repo::run(
+        "git",
+        &[
+            "-C",
+            &wt,
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+        None,
+    ) {
+        Ok(changes) if changes.trim().is_empty() => None,
+        Ok(_) => Some("its worktree has uncommitted changes".into()),
+        Err(e) => Some(format!("its worktree's status could not be read: {e:#}")),
     }
 }
 
@@ -516,34 +567,45 @@ fn inspection_verdict(home: &Home, meta: &TaskMeta) -> Verdict {
     Verdict::Keep("started by hand and not delivered: yours to read".into())
 }
 
+/// What one close came to.
+#[derive(Debug)]
+pub enum Closing {
+    /// Its pane closed (`true`), or Rex said it was gone already.
+    Closed(Box<TaskMeta>, bool),
+    /// It stays: why.
+    Kept(String),
+}
+
+/// The tidy judgement as a close's last check: `None` when it may close.
+fn tidy_check(home: &Home, rex: &RexCli, fresh: &TaskMeta) -> Result<Option<String>> {
+    let work = |m: &TaskMeta| crate::procs::pane_work_of(rex, m);
+    Ok(match judge(home, rex, fresh, &work, &SystemTime::now)? {
+        Verdict::Close(_) => None,
+        Verdict::Keep(why) => Some(why),
+    })
+}
+
 /// Closes a task's pane in one step under the house lock: the record is
-/// reloaded and judged again, the pane named there closed, and `closed_at`
-/// saved, all before the lock is let go. `kitchn tell` and `kitchn reopen`
-/// stamp the record under the same lock, so an order either came first and
-/// keeps the pane or finds it closed. `None` when it no longer may close.
+/// reloaded and `check`ed again (`Some` reason keeps it), the pane named
+/// there closed, and `closed_at` saved, all before the lock is let go.
+/// `kitchn tell` and `kitchn reopen` stamp the record under the same lock,
+/// so an order either came first and keeps the pane or finds it closed.
 fn close_locked(
     home: &Home,
     rex: &RexCli,
     id: &kitchn_core::TaskId,
-) -> Result<Option<(TaskMeta, bool)>> {
+    check: &dyn Fn(&TaskMeta) -> Result<Option<String>>,
+) -> Result<Closing> {
     let lock = home.lock()?;
     let fresh = home.load(id)?;
     let Some(block) = fresh.block.clone() else {
-        return Ok(None);
+        return Ok(Closing::Kept("no pane".into()));
     };
-    if fresh.extra_str("closed_at").is_some()
-        || !matches!(
-            judge(
-                home,
-                rex,
-                &fresh,
-                &|m| crate::procs::pane_work_of(rex, m),
-                &SystemTime::now
-            )?,
-            Verdict::Close(_)
-        )
-    {
-        return Ok(None);
+    if fresh.extra_str("closed_at").is_some() {
+        return Ok(Closing::Kept("closed already".into()));
+    }
+    if let Some(why) = check(&fresh)? {
+        return Ok(Closing::Kept(why));
     }
     if fresh.role == Role::Cook
         && let Some(tail) = rex.screen_tail(&block, 200)?
@@ -556,7 +618,71 @@ fn close_locked(
     let (fresh, ()) = home.update_held(&lock, id, |m| {
         m.extra.insert("closed_at".into(), now_utc().into());
     })?;
-    Ok(Some((fresh, was_open)))
+    Ok(Closing::Closed(Box::new(fresh), was_open))
+}
+
+/// What closing a landed cook's panes did, one line each, for its feed.
+///
+/// The cook's tab closes when its worktree's head is still the landed
+/// `head` (the commits on origin are what the tab held); each inspection's
+/// pane once its run no longer runs. Each is rechecked under the house lock
+/// right before it closes, and kept for an open question, a running job,
+/// uncommitted changes or work its pane runs. The worktree stays for
+/// dishwash.
+///
+/// # Errors
+/// When its inspections cannot be listed; a pane that cannot close is a
+/// line, not an error.
+pub fn close_landed(
+    home: &Home,
+    rex: &RexCli,
+    cook: &kitchn_core::TaskId,
+    head: &str,
+) -> Result<Vec<String>> {
+    let work = |m: &TaskMeta| crate::procs::pane_work_of(rex, m);
+    let landed_check = |fresh: &TaskMeta| -> Result<Option<String>> {
+        if let Some(why) = closing_loses(home, fresh) {
+            return Ok(Some(why));
+        }
+        match fresh.role {
+            Role::Cook => {
+                let at = fresh
+                    .worktree
+                    .as_ref()
+                    .filter(|w| w.is_dir())
+                    .and_then(|w| crate::repo::probe("git", &["rev-parse", "HEAD"], Some(w)));
+                if at.as_deref().map(str::trim) != Some(head) {
+                    return Ok(Some("its head moved since it landed".into()));
+                }
+            }
+            Role::Inspector => {
+                let state = state_of(home, fresh, rex)?;
+                if state.is_live() {
+                    return Ok(Some(format!("it is {state}")));
+                }
+            }
+            Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter => {
+                return Ok(Some("not the cook nor one of its inspections".into()));
+            }
+        }
+        Ok(work_keeps(fresh, &work))
+    };
+    let mut ids = vec![cook.clone()];
+    ids.extend(
+        inspections_of(home, cook)?
+            .into_iter()
+            .filter(|i| i.subject.as_ref() == Some(cook) && i.is_open() && i.block.is_some())
+            .map(|i| i.id),
+    );
+    Ok(ids
+        .iter()
+        .map(|id| match close_locked(home, rex, id, &landed_check) {
+            Ok(Closing::Closed(_, true)) => format!("{id}: tab closed after landing"),
+            Ok(Closing::Closed(_, false)) => format!("{id}: its tab was gone already"),
+            Ok(Closing::Kept(why)) => format!("{id}: tab kept after landing: {why}"),
+            Err(e) => format!("{id}: tab not closed after landing: {e:#}"),
+        })
+        .collect())
 }
 
 /// `kitchn tidy`: shows what would close; `--confirm` closes it.
@@ -582,7 +708,9 @@ pub fn run(confirm: bool) -> Result<()> {
             println!("close  {}  ({why})", meta.id);
             continue;
         }
-        let Some((fresh, was_open)) = close_locked(&home, &rex, &meta.id)? else {
+        let Closing::Closed(fresh, was_open) =
+            close_locked(&home, &rex, &meta.id, &|m| tidy_check(&home, &rex, m))?
+        else {
             continue;
         };
         if was_open {

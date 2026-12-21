@@ -200,7 +200,10 @@ Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
    either telling the cook what to change or landing over it with
    `{{ kitchn }} land <task> --decided "<why>"`.
 4. Ask {{ owner }}, then `{{ kitchn }} land <task>`: it pushes with the
-   project's account and prints what to install.
+   project's account and prints what to install. Then it marks the task
+   done and closes its tab and its inspections' panes, unless one has an
+   open question, a running job, uncommitted changes or a newer head: each
+   pane's line says what it did. The worktree stays for dishwash.
    Several ready branches land together, the checks run once for all:
    `{{ kitchn }} land --ready --onto <branch>`, or name the tasks in order.
    One that conflicts or breaks the checks is left out and named; the rest

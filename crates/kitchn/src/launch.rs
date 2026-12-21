@@ -75,6 +75,20 @@ fn kr_path(gh: Option<&Path>) -> String {
     }
 }
 
+/// git settings as `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and
+/// `GIT_CONFIG_VALUE_<n>`; nothing for none.
+pub fn git_config_env(settings: &[(String, String)]) -> Vec<(String, String)> {
+    if settings.is_empty() {
+        return Vec::new();
+    }
+    let mut env = vec![("GIT_CONFIG_COUNT".to_owned(), settings.len().to_string())];
+    for (n, (k, v)) in settings.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{n}"), k.clone()));
+        env.push((format!("GIT_CONFIG_VALUE_{n}"), v.clone()));
+    }
+    env
+}
+
 /// Whose tab it is: gh rules differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -135,12 +149,20 @@ fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Vec<(String,
         ("KR_PATH".to_owned(), kr_path(gh.as_deref())),
         ("KR_HOME".to_owned(), home.root().display().to_string()),
     ];
+    let mut config = Vec::new();
     match (&gh, gh_ok) {
-        (Some(dir), _) => env.extend(crate::account::tab_env(dir)),
+        (Some(dir), _) => {
+            let (e, c) = crate::account::tab_env(dir);
+            env.extend(e);
+            config.extend(c);
+        }
         (None, false) => env.extend(no_gh_env(home)),
         (None, true) => {}
     }
-    env.extend(crate::identity::tab_env(home, cwd));
+    let git = crate::identity::tab_env(home, cwd);
+    env.extend(git.env);
+    config.extend(git.config);
+    env.extend(git_config_env(&config));
 
     // lean debug (settings, or KR_LEAN_DEBUG=1): line tables instead of full debug info, the bulk of a dev
     // target/. Opt-in: a profile different from the main checkout's makes Cargo
@@ -1238,7 +1260,8 @@ mod tests {
         let home = Home::new(tmp.path());
         std::fs::write(
             kitchn_core::Config::path(&home),
-            r#"{"workersGh":"none","projects":{"shop":{"commit":{"name":"Acme Dev","email":"dev@acme.test"}}}}"#,
+            r#"{"workersGh":"none","projects":{"shop":{"commit":{"name":"Acme Dev","email":"dev@acme.test",
+                "signing":{"sign":"key","format":"ssh","key":"key::ssh-ed25519 AAAA"}}}}}"#,
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         let cwd = tmp.path().join("shop");
@@ -1250,6 +1273,10 @@ mod tests {
         assert!(worker.contains(&("GH_TOKEN".into(), String::new())));
         assert!(worker.contains(&("GIT_AUTHOR_EMAIL".into(), "dev@acme.test".into())));
         assert!(worker.contains(&("GIT_COMMITTER_NAME".into(), "Acme Dev".into())));
+        let count = worker.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT");
+        assert_eq!(count, Some(&("GIT_CONFIG_COUNT".into(), "3".into())));
+        assert!(worker.contains(&("GIT_CONFIG_KEY_2".into(), "user.signingkey".into())));
+        assert!(worker.contains(&("GIT_CONFIG_VALUE_2".into(), "key::ssh-ed25519 AAAA".into())));
         // The sous-chef's agent, run as the sous-chef, keeps gh too.
         let task = kitchn_core::TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
         let agent = Worker::new(&task, kitchn_core::RunRole::SousChef, Agent::Claude, None);

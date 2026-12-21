@@ -1690,7 +1690,11 @@ pub fn run(args: &LandArgs) -> Result<()> {
     }
     crate::account::use_root(&home, &first.root)?;
     let env = crate::account::wrapper_dir(&home, &project)?
-        .map(|d| crate::account::tab_env(&d))
+        .map(|d| {
+            let (mut env, config) = crate::account::tab_env(&d);
+            env.extend(crate::launch::git_config_env(&config));
+            env
+        })
         .unwrap_or_default();
     let _landing = landing_lock(&home, &project)?;
     // Read again under the lock: a landing just before it changed them.

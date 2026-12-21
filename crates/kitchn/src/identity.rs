@@ -3,19 +3,21 @@
 //!
 //! `kitchn new` and the board's Setup infer it: the logged-in gh account that
 //! can push to the repository, that account's primary verified email (else
-//! its noreply address) and its name. Several accounts that can push make a
-//! question on the board. Worktrees kitchn creates commit as the identity:
+//! its noreply address), its name and how its commits are signed
+//! ([`crate::signing`]). Several accounts that can push make a question on
+//! the board. Worktrees kitchn creates commit as the identity:
 //! through their own `config.worktree` once the repository allows it
 //! (`kitchn identity worktree-config`), else through `GIT_AUTHOR_*` and
-//! `GIT_COMMITTER_*` in their tabs. Before a push is asked for, every commit
-//! unique to the branch must be by the identity. The owner's global git
+//! `GIT_COMMITTER_*` (and `GIT_CONFIG_*` for signing) in their tabs. Before
+//! a push is asked for, every commit unique to the branch must be by the
+//! identity and signed as it says. The owner's global git
 //! config and gh's active account are never changed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{CommitIdentity, Config, Home, ProjectConfig, TaskMeta, valid_login};
+use kitchn_core::{CommitIdentity, Config, Home, ProjectConfig, Signing, TaskMeta, valid_login};
 use serde::Deserialize;
 
 use crate::account::GhAccount;
@@ -27,8 +29,13 @@ pub trait Sources {
     fn accounts(&self) -> Vec<GhAccount>;
     /// `gh api <path>` as `login`: its output, `None` when it fails.
     fn api(&self, login: &str, path: &str) -> Option<String>;
-    /// git's `user.name` for the repository, if any.
-    fn git_name(&self) -> Option<String>;
+    /// A git setting for the repository (its own, else the owner's global
+    /// one), if set.
+    fn git_config(&self, key: &str) -> Option<String>;
+    /// `gpg --list-keys --with-colons <query>`: public keys only.
+    fn gpg_list(&self, query: &str) -> Option<String>;
+    /// A public key file (`.pub` only, see [`crate::signing::read_pub`]).
+    fn read_public_key(&self, path: &Path) -> Option<String>;
 }
 
 /// The real gh and git, for the checkout at `root`.
@@ -84,8 +91,35 @@ impl Sources for System {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn git_name(&self) -> Option<String> {
-        git_get(&self.root, &["config", "user.name"])
+    fn git_config(&self, key: &str) -> Option<String> {
+        git_get(&self.root, &["config", "--get", key])
+    }
+
+    fn gpg_list(&self, query: &str) -> Option<String> {
+        let gpg = self
+            .git_config("gpg.program")
+            .unwrap_or_else(|| "gpg".to_owned());
+        let out = Command::new(gpg)
+            .args([
+                "--batch",
+                "--no-tty",
+                "--no-auto-check-trustdb",
+                "--with-colons",
+                "--list-keys",
+                "--",
+                query,
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn read_public_key(&self, path: &Path) -> Option<String> {
+        crate::signing::read_pub(path)
     }
 }
 
@@ -188,7 +222,7 @@ pub fn commit_for(src: &impl Sources, login: &str) -> Option<CommitIdentity> {
     let name = user
         .name
         .filter(|n| !n.trim().is_empty())
-        .or_else(|| src.git_name())
+        .or_else(|| src.git_config("user.name"))
         .unwrap_or_else(|| user.login.clone());
     CommitIdentity::new(&name, &email).ok()
 }
@@ -237,9 +271,34 @@ fn said(login: &str, commit: &CommitIdentity) -> String {
     format!("GitHub {login} · commits by {}", commit.display())
 }
 
+/// What [`settle`] asks the owner on the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask<'a> {
+    /// Which of these accounts, all able to push.
+    Account(&'a [String]),
+    /// How to sign as `email`: why git's own setup does not do, and the
+    /// choices.
+    Signing {
+        /// The commit email.
+        email: &'a str,
+        /// Why the current setup does not do.
+        why: &'a str,
+        /// What the owner may pick.
+        choices: &'a [crate::signing::Choice],
+    },
+}
+
+/// One line for a signing decision.
+fn signing_said(signing: &Signing, why: &str) -> String {
+    match signing {
+        Signing::Off => format!("unsigned ({why})"),
+        Signing::Key { format, .. } => format!("signed with {} ({why})", format.as_git()),
+    }
+}
+
 /// Fills in what `project`'s identity lacks: its account (inferred from
-/// which logged-in account can push to `slug`), then who its commits are by.
-/// `ask` is called with the candidates when several accounts can push.
+/// which logged-in account can push to `slug`), who its commits are by,
+/// then how they are signed. `ask` is called when the owner must choose.
 ///
 /// # Errors
 /// When the settings cannot be read or saved, or `ask` fails.
@@ -248,7 +307,7 @@ pub fn settle(
     project: &str,
     slug: &str,
     src: &impl Sources,
-    ask: impl FnOnce(&[String]) -> Result<()>,
+    mut ask: impl FnMut(Ask<'_>) -> Result<()>,
 ) -> Result<Settled> {
     let config = Config::read(home)?;
     let own = config.projects.get(project).cloned().unwrap_or_default();
@@ -257,7 +316,7 @@ pub fn settle(
         None => match pick_account(src, slug, config.gh_user.as_deref()) {
             AccountPick::One(l) => (l, true),
             AccountPick::Several(ls) => {
-                ask(&ls)?;
+                ask(Ask::Account(&ls))?;
                 return Ok(Settled::Asked(ls));
             }
             AccountPick::Nobody => {
@@ -267,10 +326,9 @@ pub fn settle(
             }
         },
     };
-    if let Some(c) = own.commit.filter(|_| !inferred) {
-        return Ok(Settled::Kept(said(&login, &c)));
-    }
-    let Some(commit) = commit_for(src, &login) else {
+    let kept = own.commit.filter(|_| !inferred);
+    let fresh = kept.is_none();
+    let Some(commit) = kept.or_else(|| commit_for(src, &login)) else {
         if inferred {
             update_project(home, project, |p| p.gh_user = Some(login.clone()))?;
         }
@@ -278,41 +336,52 @@ pub fn settle(
             "GitHub {login}, but GitHub did not say who its commits are by: kitchn identity set --name <name> --email <email>"
         )));
     };
+    let mut line = said(&login, &commit);
+    let (commit, signed) = if commit.signing.is_some() {
+        (commit, false)
+    } else {
+        match crate::signing::infer(src, &login, &commit.email) {
+            crate::signing::Plan::Decided(signing, why) => {
+                line.push_str(" · ");
+                line.push_str(&signing_said(&signing, &why));
+                (commit.signed(Some(signing)), true)
+            }
+            crate::signing::Plan::Choose(why, choices) => {
+                ask(Ask::Signing {
+                    email: &commit.email,
+                    why: &why,
+                    choices: &choices,
+                })?;
+                line =
+                    format!("{line} · signing: {why}; how to sign is on the board's Questions tab");
+                (commit, false)
+            }
+        }
+    };
+    if !(fresh || signed) {
+        return Ok(Settled::Kept(line));
+    }
     update_project(home, project, |p| {
         p.gh_user = Some(login.clone());
         p.commit = Some(commit.clone());
     })?;
-    Ok(Settled::Saved(said(&login, &commit)))
+    Ok(Settled::Saved(line))
 }
 
-/// The board question for several candidate accounts, asked as `project`'s
-/// sous-chef unless the same question is already open. Its answer reaches
-/// the sous-chef, which runs the command it names.
-///
-/// # Errors
-/// When the question cannot be recorded.
-pub fn ask_account(
-    home: &Home,
-    project: &str,
-    slug: &str,
-    root: &Path,
-    logins: &[String],
-) -> Result<()> {
+/// `question` on the board, asked as `project`'s sous-chef, with
+/// `options`, unless the same question is already open. Its answer
+/// reaches the sous-chef, which runs the command it names.
+fn ask_once(home: &Home, project: &str, question: &str, options: &[String]) -> Result<()> {
     let id = crate::sous::task_id(project)?;
-    let text = format!(
-        "Which GitHub account should kitchn use for {project} ({slug})? {} can all push to it; the account also decides who its commits are by. Then run: kitchn identity set --account <login> -C {}",
-        logins.join(", "),
-        root.display()
-    );
     let open = kitchn_core::questions(home, &id)
         .into_iter()
-        .any(|q| q.is_open() && q.text == text);
+        .any(|q| q.is_open() && q.text == question);
     if open {
         return Ok(());
     }
     let asking = kitchn_core::Asking {
-        text: &text,
-        options: logins,
+        text: question,
+        options,
         notes: &[],
         why: None,
         recommended: None,
@@ -322,6 +391,46 @@ pub fn ask_account(
     };
     kitchn_core::record_question(home, &id, asking, &crate::util::now_utc())?;
     Ok(())
+}
+
+/// The board question for what [`settle`] could not decide.
+///
+/// # Errors
+/// When the question cannot be recorded.
+pub fn ask_board(home: &Home, project: &str, slug: &str, root: &Path, ask: Ask<'_>) -> Result<()> {
+    match ask {
+        Ask::Account(logins) => ask_once(
+            home,
+            project,
+            &format!(
+                "Which GitHub account should kitchn use for {project} ({slug})? {} can all push to it; the account also decides who its commits are by. Then run: kitchn identity set --account <login> -C {}",
+                logins.join(", "),
+                root.display()
+            ),
+            logins,
+        ),
+        Ask::Signing {
+            email,
+            why,
+            choices,
+        } => {
+            let values: Vec<String> = choices
+                .iter()
+                .enumerate()
+                .map(|(n, c)| format!("{}) {}", n.saturating_add(1), c.signing))
+                .collect();
+            ask_once(
+                home,
+                project,
+                &format!(
+                    "How should {project}'s commits as {email} be signed? {why}. Then run: kitchn identity set --sign <value> -C {}, the value for each option: {}",
+                    root.display(),
+                    values.join(" · ")
+                ),
+                &choices.iter().map(|c| c.label.clone()).collect::<Vec<_>>(),
+            )
+        }
+    }
 }
 
 /// [`settle`] for the repository at `root`, with the real tools, asking on
@@ -336,8 +445,8 @@ pub fn settle_repo(home: &Home, repo: &crate::repo::Repo) -> Result<Option<Settl
     let Some(src) = System::new(&repo.root) else {
         return Ok(None);
     };
-    settle(home, &repo.project, &repo.slug, &src, |logins| {
-        ask_account(home, &repo.project, &repo.slug, &repo.root, logins)
+    settle(home, &repo.project, &repo.slug, &src, |ask| {
+        ask_board(home, &repo.project, &repo.slug, &repo.root, ask)
     })
     .map(Some)
 }
@@ -410,24 +519,58 @@ fn write_worktree_identity(wt: &Path, id: &CommitIdentity) -> Result<()> {
     if !worktree_config_on(wt) {
         return Ok(());
     }
-    git_do(wt, &["config", "--worktree", "user.name", &id.name])?;
-    git_do(wt, &["config", "--worktree", "user.email", &id.email])
-}
-
-/// Environment for a tab in `cwd`: the project's identity as git's author
-/// and committer, unless git there already commits as it.
-#[must_use]
-pub fn tab_env(home: &Home, cwd: &Path) -> Vec<(String, String)> {
-    identity_for(home, cwd).map_or_else(Vec::new, |id| env_for(cwd, &id))
-}
-
-fn env_for(cwd: &Path, id: &CommitIdentity) -> Vec<(String, String)> {
-    let set = git_get(cwd, &["config", "user.name"]).as_deref() == Some(id.name.as_str())
-        && git_get(cwd, &["config", "user.email"]).as_deref() == Some(id.email.as_str());
-    if set {
-        return Vec::new();
+    for (key, value) in git_settings(id) {
+        git_do(wt, &["config", "--worktree", key, &value])?;
     }
-    [
+    Ok(())
+}
+
+/// The git settings that commit as `id`: name, email, then its signing.
+fn git_settings(id: &CommitIdentity) -> Vec<(&'static str, String)> {
+    let mut all = vec![
+        ("user.name", id.name.clone()),
+        ("user.email", id.email.clone()),
+    ];
+    all.extend(
+        id.signing
+            .as_ref()
+            .map(crate::signing::git_settings)
+            .unwrap_or_default(),
+    );
+    all
+}
+
+/// What a tab needs to commit as the project's identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabGit {
+    /// Environment variables (author and committer).
+    pub env: Vec<(String, String)>,
+    /// git settings to pass through `GIT_CONFIG_*` (signing).
+    pub config: Vec<(String, String)>,
+}
+
+/// What a tab in `cwd` needs to commit as the project's identity: nothing
+/// when git there already does.
+#[must_use]
+pub fn tab_env(home: &Home, cwd: &Path) -> TabGit {
+    identity_for(home, cwd).map_or_else(TabGit::default, |id| env_for(cwd, &id))
+}
+
+/// Whether git in `cwd` has `key` set to `value` (booleans compared as such).
+fn has_setting(cwd: &Path, key: &str, value: &str) -> bool {
+    let got = if key == "commit.gpgsign" {
+        git_get(cwd, &["config", "--type=bool", "--get", key]).unwrap_or_else(|| "false".to_owned())
+    } else {
+        git_get(cwd, &["config", "--get", key]).unwrap_or_default()
+    };
+    got == value
+}
+
+fn env_for(cwd: &Path, id: &CommitIdentity) -> TabGit {
+    if git_settings(id).iter().all(|(k, v)| has_setting(cwd, k, v)) {
+        return TabGit::default();
+    }
+    let env = [
         ("GIT_AUTHOR_NAME", &id.name),
         ("GIT_AUTHOR_EMAIL", &id.email),
         ("GIT_COMMITTER_NAME", &id.name),
@@ -435,10 +578,20 @@ fn env_for(cwd: &Path, id: &CommitIdentity) -> Vec<(String, String)> {
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.clone()))
-    .collect()
+    .collect();
+    let config = id
+        .signing
+        .as_ref()
+        .map(crate::signing::git_settings)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    TabGit { env, config }
 }
 
-/// A commit whose author or committer is not the project's identity.
+/// A commit that does not match the project's identity: its author or
+/// committer is someone else, or its signature is not the project's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Foreign {
     /// Its short hash.
@@ -449,63 +602,97 @@ pub struct Foreign {
     pub author: String,
     /// `Name <email>` of its committer.
     pub committer: String,
+    /// Whether they are the identity.
+    pub by_identity: bool,
+    /// What is wrong with its signature, if anything.
+    pub signature: Option<String>,
 }
 
 impl Foreign {
     /// One line for a refusal.
     #[must_use]
     pub fn line(&self) -> String {
-        if self.author == self.committer {
-            format!("{} {} · by {}", self.sha, self.subject, self.author)
-        } else {
-            format!(
-                "{} {} · author {}, committer {}",
-                self.sha, self.subject, self.author, self.committer
-            )
+        let mut parts = Vec::new();
+        if !self.by_identity {
+            parts.push(if self.author == self.committer {
+                format!("by {}", self.author)
+            } else {
+                format!("author {}, committer {}", self.author, self.committer)
+            });
         }
+        parts.extend(self.signature.clone());
+        format!("{} {} · {}", self.sha, self.subject, parts.join("; "))
     }
 }
 
 const SEP: char = '\u{1f}';
 const END: char = '\u{1e}';
-const LOG_FORMAT: &str = "--format=%h%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%x1e";
+const LOG_FORMAT: &str =
+    "--format=%h%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%G?%x1f%GS%x1f%GF%x1f%GP%x1f%s%x1e";
 
-/// The commits in [`LOG_FORMAT`] output whose author or committer is not `id`.
+/// The commits in [`LOG_FORMAT`] output that do not match `id`.
 fn foreign_in(log: &str, id: &CommitIdentity) -> Vec<Foreign> {
     let is = |name: &str, email: &str| name == id.name && email.eq_ignore_ascii_case(&id.email);
     log.split(END)
         .filter_map(|rec| {
             let f: Vec<&str> = rec.trim_start_matches('\n').split(SEP).collect();
-            let [sha, an, ae, cn, ce, subject] = f.as_slice() else {
+            let [sha, an, ae, cn, ce, status, signer, fpr, primary, subject] = f.as_slice() else {
                 return None;
             };
-            (!(is(an, ae) && is(cn, ce))).then(|| Foreign {
+            let by_identity = is(an, ae) && is(cn, ce);
+            let signature = id.signing.as_ref().and_then(|s| {
+                crate::signing::problem(s, status, signer, &[fpr, primary], &id.email)
+            });
+            (!by_identity || signature.is_some()).then(|| Foreign {
                 sha: (*sha).to_owned(),
                 subject: (*subject).to_owned(),
                 author: format!("{an} <{ae}>"),
                 committer: format!("{cn} <{ce}>"),
+                by_identity,
+                signature,
             })
         })
         .collect()
 }
 
 /// The commits on `tip` and not on `base`, in the repository at `dir`, that
-/// are not by `id` as both author and committer.
+/// do not match `id`: by it as both author and committer, and signed as it
+/// says. SSH signatures are checked against an allowed-signers file naming
+/// only its key and email.
 ///
 /// # Errors
-/// When git cannot read the range.
+/// When git cannot read the range, or the SSH key's public half cannot be
+/// read to check against.
 pub fn foreign_commits(
     dir: &Path,
     tip: &str,
     base: &str,
     id: &CommitIdentity,
 ) -> Result<Vec<Foreign>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir);
+    // Held until git has read it.
+    let mut allowed = None;
+    if let Some(Signing::Key {
+        format: kitchn_core::SignFormat::Ssh,
+        key,
+    }) = &id.signing
+    {
+        let line = crate::signing::allowed_signer(crate::signing::read_pub, key, &id.email)
+            .with_context(|| format!("reading the public half of {key} to check signatures"))?;
+        let file = tempfile::NamedTempFile::new().context("making an allowed-signers file")?;
+        std::fs::write(file.path(), line).context("writing the allowed-signers file")?;
+        cmd.arg("-c").arg(format!(
+            "gpg.ssh.allowedSignersFile={}",
+            file.path().display()
+        ));
+        allowed = Some(file);
+    }
+    let out = cmd
         .args(["log", LOG_FORMAT, tip, "--not", base, "--"])
         .output()
         .context("running git log")?;
+    drop(allowed);
     if !out.status.success() {
         bail!(
             "git log {tip} --not {base}: {}",
@@ -673,8 +860,8 @@ pub fn settle_project(home: &Home, project: &str) -> Option<String> {
     };
     let src = System::new(&meta.root)?;
     Some(
-        settle(home, project, &meta.repo, &src, |logins| {
-            ask_account(home, project, &meta.repo, &meta.root, logins)
+        settle(home, project, &meta.repo, &src, |ask| {
+            ask_board(home, project, &meta.repo, &meta.root, ask)
         })
         .map_or_else(|e| format!("identity not inferred: {e:#}"), |s| s.line()),
     )
@@ -696,6 +883,14 @@ pub fn run_show(dir: &Path) -> Result<()> {
             || "(git's own settings: kitchn identity infer)".to_owned(),
             CommitIdentity::display
         )
+    );
+    println!(
+        "  signing    {}",
+        match c.commit.as_ref().and_then(|c| c.signing.as_ref()) {
+            None => "as git's own settings say (kitchn identity infer)".to_owned(),
+            Some(Signing::Off) => "off".to_owned(),
+            Some(Signing::Key { format, key }) => format!("{} {key}", format.as_git()),
+        }
     );
     println!(
         "  worktrees  {}",
@@ -735,12 +930,14 @@ pub fn run_set(
     account: Option<&str>,
     name: Option<&str>,
     email: Option<&str>,
+    sign: Option<&str>,
 ) -> Result<()> {
     let home = Home::from_env()?;
     let repo = crate::repo::Repo::resolve(dir)?;
-    if account.is_none() && name.is_none() && email.is_none() {
-        bail!("nothing to set: give --account, or --name and --email");
+    if account.is_none() && name.is_none() && email.is_none() && sign.is_none() {
+        bail!("nothing to set: give --account, --name and --email, or --sign");
     }
+    let sign: Option<Signing> = sign.map(str::parse).transpose()?;
     if let Some(login) = account {
         if !valid_login(login) {
             bail!("{login:?} is not a GitHub login");
@@ -757,10 +954,11 @@ pub fn run_set(
         .get(&repo.project)
         .cloned()
         .unwrap_or_default();
+    let src = System::new(&repo.root);
     // Another account never keeps the previous account's name and email.
     let base = match account {
         Some(login) if name.is_none() || email.is_none() => {
-            let found = System::new(&repo.root).and_then(|s| commit_for(&s, login));
+            let found = src.as_ref().and_then(|s| commit_for(s, login));
             if found.is_none() {
                 bail!(
                     "GitHub did not say who {login}'s commits are by: give both --name and --email"
@@ -770,28 +968,59 @@ pub fn run_set(
         }
         Some(_) | None => stored.commit.clone(),
     };
-    let commit = match (name, email, base) {
+    let commit = match (name, email, &base) {
         (Some(n), Some(e), _) => CommitIdentity::new(n, e)?,
         (n, e, Some(b)) => CommitIdentity::new(n.unwrap_or(&b.name), e.unwrap_or(&b.email))?,
         (_, _, None) => {
             bail!("no commit identity to start from: give both --name and --email")
         }
     };
+    let login = account.map(str::to_owned).or(stored.gh_user);
+    let same_email = stored
+        .commit
+        .as_ref()
+        .is_some_and(|c| c.email == commit.email);
+    let mut note = None;
+    let signing = match sign {
+        Some(s) => Some(s),
+        None if same_email && account.is_none() => stored.commit.and_then(|c| c.signing),
+        None => match (&src, &login) {
+            (Some(src), Some(login)) => match crate::signing::infer(src, login, &commit.email) {
+                crate::signing::Plan::Decided(s, why) => {
+                    note = Some(signing_said(&s, &why));
+                    Some(s)
+                }
+                crate::signing::Plan::Choose(why, choices) => {
+                    let values: Vec<String> = choices
+                        .iter()
+                        .map(|c| format!("  {}: --sign '{}'", c.label, c.signing))
+                        .collect();
+                    note = Some(format!(
+                        "signing left to git: {why}; choose with kitchn identity set --sign <value>:\n{}",
+                        values.join("\n")
+                    ));
+                    None
+                }
+            },
+            (None, _) | (_, None) => None,
+        },
+    };
+    let commit = commit.signed(signing);
     update_project(&home, &repo.project, |p| {
         if let Some(login) = account {
             p.gh_user = Some(login.to_owned());
         }
         p.commit = Some(commit.clone());
     })?;
-    let login = account
-        .map(str::to_owned)
-        .or(stored.gh_user)
-        .unwrap_or_else(|| "(gh's active account)".to_owned());
+    let login = login.unwrap_or_else(|| "(gh's active account)".to_owned());
     println!(
         "{}: {}; new tabs use it, open ones keep theirs",
         repo.project,
         said(&login, &commit)
     );
+    if let Some(note) = note {
+        println!("  {note}");
+    }
     Ok(())
 }
 
@@ -861,22 +1090,27 @@ pub fn run_worktree_config(dir: &Path, confirm: bool) -> Result<()> {
     Ok(())
 }
 
+/// gh, git and gpg as tests say they are.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod fake {
     use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
 
-    /// gh and git as tests say they are: accounts, and `gh api` answers
-    /// by (login, path).
+    use crate::account::GhAccount;
+
+    /// Accounts, `gh api` answers by (login, path), git settings, `gpg
+    /// --list-keys` output by query and public key files by path.
     #[derive(Default)]
-    struct Fake {
-        accounts: Vec<GhAccount>,
-        api: BTreeMap<(String, String), String>,
-        git_name: Option<String>,
+    pub struct Fake {
+        pub accounts: Vec<GhAccount>,
+        pub api: BTreeMap<(String, String), String>,
+        pub git: BTreeMap<String, String>,
+        pub gpg: BTreeMap<String, String>,
+        pub pubkeys: BTreeMap<PathBuf, String>,
     }
 
     impl Fake {
-        fn account(mut self, login: &str, push: bool) -> Self {
+        pub fn account(mut self, login: &str, push: bool) -> Self {
             self.accounts.push(GhAccount {
                 login: login.into(),
                 active: false,
@@ -889,23 +1123,50 @@ mod tests {
             self
         }
 
-        fn answers(mut self, login: &str, path: &str, json: &str) -> Self {
+        pub fn answers(mut self, login: &str, path: &str, json: &str) -> Self {
             self.api.insert((login.into(), path.into()), json.into());
+            self
+        }
+
+        pub fn git(mut self, key: &str, value: &str) -> Self {
+            self.git.insert(key.into(), value.into());
+            self
+        }
+
+        pub fn gpg(mut self, query: &str, colons: &str) -> Self {
+            self.gpg.insert(query.into(), colons.into());
+            self
+        }
+
+        pub fn pubkey(mut self, path: &str, key: &str) -> Self {
+            self.pubkeys.insert(path.into(), key.into());
             self
         }
     }
 
-    impl Sources for Fake {
+    impl super::Sources for Fake {
         fn accounts(&self) -> Vec<GhAccount> {
             self.accounts.clone()
         }
         fn api(&self, login: &str, path: &str) -> Option<String> {
             self.api.get(&(login.into(), path.into())).cloned()
         }
-        fn git_name(&self) -> Option<String> {
-            self.git_name.clone()
+        fn git_config(&self, key: &str) -> Option<String> {
+            self.git.get(key).cloned()
+        }
+        fn gpg_list(&self, query: &str) -> Option<String> {
+            self.gpg.get(query).cloned()
+        }
+        fn read_public_key(&self, path: &Path) -> Option<String> {
+            self.pubkeys.get(path).cloned()
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::Fake;
+    use super::*;
 
     fn house() -> (tempfile::TempDir, Home) {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
@@ -913,7 +1174,7 @@ mod tests {
         (tmp, home)
     }
 
-    fn no_ask(_: &[String]) -> Result<()> {
+    fn no_ask(_: Ask<'_>) -> Result<()> {
         unreachable!("nothing to ask")
     }
 
@@ -1015,10 +1276,7 @@ mod tests {
             "user",
             r#"{"id":42,"login":"acme-work","name":null}"#,
         );
-        let src = Fake {
-            git_name: Some("Git Name".into()),
-            ..src
-        };
+        let src = src.git("user.name", "Git Name");
         assert_eq!(
             commit_for(&src, "acme-work")
                 .map(|c| c.display())
@@ -1062,7 +1320,7 @@ mod tests {
         assert_eq!(
             s,
             Settled::Saved(
-                "GitHub acme-work · commits by Acme Dev <42+acme-work@users.noreply.github.com>"
+                "GitHub acme-work · commits by Acme Dev <42+acme-work@users.noreply.github.com> · unsigned (git does not sign commits here)"
                     .into()
             )
         );
@@ -1086,8 +1344,10 @@ mod tests {
             .account("acme-a", true)
             .account("acme-b", true);
         let mut asked = Vec::new();
-        let s = settle(&home, "shop", "acme/shop", &src, |ls| {
-            asked = ls.to_vec();
+        let s = settle(&home, "shop", "acme/shop", &src, |a| {
+            if let Ask::Account(ls) = a {
+                asked = ls.to_vec();
+            }
             Ok(())
         })
         .unwrap_or_else(|e| unreachable!("{e}"));
@@ -1113,8 +1373,14 @@ mod tests {
         let (_tmp, home) = house();
         let logins = vec!["acme-a".to_owned(), "acme-b".to_owned()];
         for _ in 0..2 {
-            ask_account(&home, "shop", "acme/shop", Path::new("/w/shop"), &logins)
-                .unwrap_or_else(|e| unreachable!("{e}"));
+            ask_board(
+                &home,
+                "shop",
+                "acme/shop",
+                Path::new("/w/shop"),
+                Ask::Account(&logins),
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
         }
         let id = crate::sous::task_id("shop").unwrap_or_else(|e| unreachable!("{e}"));
         let qs = kitchn_core::questions(&home, &id);
@@ -1133,9 +1399,9 @@ mod tests {
 
     #[test]
     fn foreign_authors_and_committers_are_listed() {
-        let log = "a1\u{1f}Acme Dev\u{1f}DEV@acme.test\u{1f}Acme Dev\u{1f}dev@acme.test\u{1f}feat: ok\u{1e}\n\
-                   b2\u{1f}Other\u{1f}other@acme.test\u{1f}Other\u{1f}other@acme.test\u{1f}fix: theirs\u{1e}\n\
-                   c3\u{1f}Acme Dev\u{1f}dev@acme.test\u{1f}Other\u{1f}other@acme.test\u{1f}docs: rebased\u{1e}\n";
+        let log = "a1\u{1f}Acme Dev\u{1f}DEV@acme.test\u{1f}Acme Dev\u{1f}dev@acme.test\u{1f}N\u{1f}\u{1f}\u{1f}\u{1f}feat: ok\u{1e}\n\
+                   b2\u{1f}Other\u{1f}other@acme.test\u{1f}Other\u{1f}other@acme.test\u{1f}N\u{1f}\u{1f}\u{1f}\u{1f}fix: theirs\u{1e}\n\
+                   c3\u{1f}Acme Dev\u{1f}dev@acme.test\u{1f}Other\u{1f}other@acme.test\u{1f}N\u{1f}\u{1f}\u{1f}\u{1f}docs: rebased\u{1e}\n";
         let found = foreign_in(log, &id());
         assert_eq!(
             found.iter().map(Foreign::line).collect::<Vec<_>>(),
@@ -1180,7 +1446,7 @@ mod tests {
                 "-m",
                 msg,
             ])
-            .envs(env_for(Path::new("/nonexistent"), who))
+            .envs(env_for(Path::new("/nonexistent"), who).env)
             .output()
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
@@ -1258,6 +1524,134 @@ mod tests {
         ));
     }
 
+    /// A throwaway SSH key for one test, in its temporary folder.
+    fn keygen(dir: &Path, name: &str) -> String {
+        let path = dir.join(name);
+        let ok = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ssh-keygen");
+        format!("{}.pub", path.display())
+    }
+
+    /// A commit as `who`, signed as its signing says, through the
+    /// environment a tab would get.
+    fn commit_signed(dir: &Path, who: &CommitIdentity, msg: &str) {
+        let git = env_for(Path::new("/nonexistent"), who);
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(dir)
+            .args(["commit", "-q", "--allow-empty", "-m", msg])
+            .envs(git.env)
+            .env("GIT_CONFIG_COUNT", git.config.len().to_string());
+        for (n, (k, v)) in git.config.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{n}"), k)
+                .env(format!("GIT_CONFIG_VALUE_{n}"), v);
+        }
+        let out = cmd.output().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn ssh_signatures_are_checked_against_the_projects_key_and_email() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let root = tmp.path().join("shop");
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| unreachable!("{e}"));
+        sh(&root, &["init", "-q", "-b", "main"]);
+        commit_as(&root, &id(), "chore: start");
+        sh(&root, &["checkout", "-q", "-b", "cook"]);
+        let ssh = |key: String| {
+            Some(Signing::Key {
+                format: kitchn_core::SignFormat::Ssh,
+                key,
+            })
+        };
+        let ours = id().signed(ssh(keygen(tmp.path(), "acme")));
+        let theirs = id().signed(ssh(keygen(tmp.path(), "other")));
+        commit_signed(&root, &ours, "feat: signed");
+        let check = || {
+            foreign_commits(&root, "refs/heads/cook", "main", &ours)
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .iter()
+                .map(|f| {
+                    f.line()
+                        .split_once(' ')
+                        .map(|(_, l)| l.to_owned())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(check(), Vec::<String>::new());
+        commit_signed(&root, &theirs, "fix: other key");
+        commit_as(&root, &id(), "docs: unsigned");
+        assert_eq!(
+            check(),
+            [
+                "docs: unsigned · not signed",
+                "fix: other key · signed with a key that doesn't match the email",
+            ]
+        );
+        // The project's key, but another email: git finds the project's
+        // email as the key's signer, so the author is what is wrong.
+        let elsewhere = CommitIdentity::new("Acme Dev", "home@acme.test")
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .signed(ours.signing.clone());
+        commit_signed(&root, &elsewhere, "chore: wrong email");
+        assert_eq!(
+            check().first().map(String::as_str),
+            Some("chore: wrong email · by Acme Dev <home@acme.test>")
+        );
+    }
+
+    #[test]
+    fn settle_asks_how_to_sign_when_the_gpg_key_lacks_the_email() {
+        let (_tmp, home) = house();
+        let src = Fake::default()
+            .account("acme-work", true)
+            .answers(
+                "acme-work",
+                "user",
+                r#"{"id":42,"login":"acme-work","name":"Acme Dev"}"#,
+            )
+            .git("commit.gpgsign", "true")
+            .git("user.signingkey", "ABCD");
+        let mut asked = None;
+        let s = settle(&home, "shop", "acme/shop", &src, |a| {
+            if let Ask::Signing { why, choices, .. } = a {
+                asked = Some((why.to_owned(), choices.len()));
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let (why, n) = asked.unwrap_or_else(|| unreachable!("not asked"));
+        assert!(
+            why.contains("(ABCD) has no user ID with 42+acme-work@users.noreply.github.com"),
+            "{why}"
+        );
+        assert_eq!(
+            n, 1,
+            "only not signing: no SSH key on the account, no GPG key with the email"
+        );
+        assert!(
+            s.line()
+                .ends_with("how to sign is on the board's Questions tab"),
+            "{s:?}"
+        );
+        // Name and email are saved; signing stays git's until the owner picks.
+        let c = Config::read(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        let commit = c
+            .for_project("shop")
+            .commit
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(commit.signing, None);
+    }
+
     #[test]
     fn the_worktree_gets_the_identity_only_once_the_repository_allows_it() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
@@ -1281,8 +1675,11 @@ mod tests {
         write_worktree_identity(&wt, &id()).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(git_get(&wt, &["config", "--worktree", "user.email"]), None);
         let env = env_for(&wt, &id());
-        assert!(env.contains(&("GIT_COMMITTER_EMAIL".into(), "dev@acme.test".into())));
-        assert_eq!(env.len(), 4);
+        assert!(
+            env.env
+                .contains(&("GIT_COMMITTER_EMAIL".into(), "dev@acme.test".into()))
+        );
+        assert_eq!((env.env.len(), env.config.len()), (4, 0));
         enable_worktree_config(&root, std::slice::from_ref(&wt), &id())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
@@ -1294,7 +1691,7 @@ mod tests {
             git_get(&root, &["config", "--worktree", "user.email"]),
             None
         );
-        assert!(env_for(&wt, &id()).is_empty());
+        assert_eq!(env_for(&wt, &id()), TabGit::default());
     }
 
     #[test]

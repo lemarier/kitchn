@@ -27,7 +27,7 @@ treats the repository as git only and tells you how to log in:
 
 When you use more than one GitHub account (say a personal one and a work one,
 both logged in to `gh`), each project gets one identity: the account that can
-push to it, and that account's name and email for its commits. `kitchn new`
+push to it, and that account's name, email and signing key for its commits. `kitchn new`
 infers it, and asks on the board when several accounts can push;
 `kitchn identity set` changes it. Every `gh` call kitchn makes for the project
 runs as that account, kitchn's tabs commit as it, and a push is not asked for

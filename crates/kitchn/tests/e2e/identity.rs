@@ -32,7 +32,9 @@ fn the_account_that_can_push_is_the_projects_identity_end_to_end() {
     let run = k.start();
     assert_eq!(
         identity_row(&run.stdout),
-        Some("GitHub acme-work · commits by Acme Work <work@acme.test>"),
+        Some(
+            "GitHub acme-work · commits by Acme Work <work@acme.test> · unsigned (git does not sign commits here)"
+        ),
         "{}",
         run.stdout
     );
@@ -40,7 +42,7 @@ fn the_account_that_can_push_is_the_projects_identity_end_to_end() {
     assert_eq!(config["projects"]["shop"]["ghUser"], "acme-work");
     assert_eq!(
         config["projects"]["shop"]["commit"],
-        json!({"name": "Acme Work", "email": "work@acme.test"})
+        json!({"name": "Acme Work", "email": "work@acme.test", "signing": {"sign": "off"}})
     );
 
     // The cook commits as the identity, not as git's global user.

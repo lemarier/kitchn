@@ -75,6 +75,7 @@ mod resume;
 mod run_notice;
 mod setup;
 mod setup_tui;
+mod signing;
 mod skill;
 mod sous;
 mod ssh_config;
@@ -892,6 +893,10 @@ enum IdentityAction {
         /// The commit email.
         #[arg(long)]
         email: Option<String>,
+        /// How commits are signed: off, or <openpgp|ssh|x509>:<key>
+        /// (ssh: a `.pub` file or `key::<public key>`).
+        #[arg(long)]
+        sign: Option<String>,
     },
     /// Check that every commit unique to a branch is by the project's
     /// identity, as author and committer.
@@ -1067,7 +1072,14 @@ fn run_identity(action: IdentityAction) -> Result<()> {
             account,
             name,
             email,
-        } => identity::run_set(&dir, account.as_deref(), name.as_deref(), email.as_deref()),
+            sign,
+        } => identity::run_set(
+            &dir,
+            account.as_deref(),
+            name.as_deref(),
+            email.as_deref(),
+            sign.as_deref(),
+        ),
         IdentityAction::Check { task, dir } => identity::run_check(task.as_deref(), &dir),
         IdentityAction::WorktreeConfig { dir, confirm } => {
             identity::run_worktree_config(&dir, confirm)

@@ -42,7 +42,7 @@ pub use config::{
 };
 pub use error::{Error, Result};
 pub use home::{Home, HouseLock};
-pub use identity::CommitIdentity;
+pub use identity::{CommitIdentity, SignFormat, Signing};
 pub use memory::{
     AcceptedContext, Busy as ContextBusy, ContextDraft, ContextRun, DiffLine,
     DraftKey as ContextDraftKey, Fact, FileState as MemoryFileState, MAX_FACT_CHARS, Memory,

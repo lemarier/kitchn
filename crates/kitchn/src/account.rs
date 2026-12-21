@@ -141,24 +141,19 @@ pub fn use_project(home: &Home, project: &str) -> Result<()> {
     Ok(())
 }
 
-/// Environment for a tab of `project`: the wrapper first on PATH, and git's
-/// GitHub credentials through it (earlier helpers cleared).
-pub fn tab_env(dir: &Path) -> Vec<(String, String)> {
+/// Names and values: environment variables, or git settings.
+pub type Pairs = Vec<(String, String)>;
+
+/// Environment for a tab of `project` (the wrapper's folder), and the git
+/// settings that send git's GitHub credentials through the wrapper
+/// (earlier helpers cleared), for `GIT_CONFIG_*`.
+pub fn tab_env(dir: &Path) -> (Pairs, Pairs) {
+    let key = "credential.https://github.com.helper".to_owned();
     let helper = format!("!{}/gh auth git-credential", dir.display());
-    vec![
-        ("KR_GH_DIR".into(), dir.display().to_string()),
-        ("GIT_CONFIG_COUNT".into(), "2".into()),
-        (
-            "GIT_CONFIG_KEY_0".into(),
-            "credential.https://github.com.helper".into(),
-        ),
-        ("GIT_CONFIG_VALUE_0".into(), String::new()),
-        (
-            "GIT_CONFIG_KEY_1".into(),
-            "credential.https://github.com.helper".into(),
-        ),
-        ("GIT_CONFIG_VALUE_1".into(), helper),
-    ]
+    (
+        vec![("KR_GH_DIR".into(), dir.display().to_string())],
+        vec![(key.clone(), String::new()), (key, helper)],
+    )
 }
 
 /// A fake gh: `auth token --user <login>` prints `for-<login>@<host>` (and
@@ -273,11 +268,15 @@ mod tests {
 
     #[test]
     fn tabs_send_git_credentials_through_the_wrapper() {
-        let env = tab_env(Path::new("/h/gh/lemarier"));
-        assert!(env.contains(&("GIT_CONFIG_VALUE_0".into(), String::new())));
-        assert!(env.contains(&(
-            "GIT_CONFIG_VALUE_1".into(),
-            "!/h/gh/lemarier/gh auth git-credential".into()
-        )));
+        let (env, config) = tab_env(Path::new("/h/gh/lemarier"));
+        assert_eq!(env, [("KR_GH_DIR".to_owned(), "/h/gh/lemarier".to_owned())]);
+        let key = "credential.https://github.com.helper".to_owned();
+        assert_eq!(
+            config,
+            [
+                (key.clone(), String::new()),
+                (key, "!/h/gh/lemarier/gh auth git-credential".to_owned())
+            ]
+        );
     }
 }

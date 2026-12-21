@@ -71,7 +71,14 @@ The project's identity: the GitHub account kitchn uses for it and who its
 commits are by. `kitchn new` and the board's Setup infer it: the logged-in
 `gh` account that can push to the repository, that account's primary verified
 email (else its `<id>+<login>@users.noreply.github.com` address) and its name.
-When several accounts can push, the board asks which. kitchn never runs
+When several accounts can push, the board asks which.
+
+Signing is part of the identity. Your signing setup is kept when GitHub would
+verify it for the project's email: a gpg key with a user ID carrying that
+email, or an SSH key that is one of the account's signing keys. Otherwise the
+board asks: sign with an SSH key already on the account, another gpg key that
+has the email, or don't sign. kitchn reads only public keys; it never makes a
+key, changes a keyring or reads a private key. kitchn never runs
 `gh auth switch` and never writes your global git config: each `gh` call gets
 the account's token for that call only, and kitchn's tabs commit as the
 identity.
@@ -79,7 +86,7 @@ identity.
 ```sh
 kitchn identity show [-C <dir>]
 kitchn identity infer [-C <dir>]
-kitchn identity set [-C <dir>] [--account <login>] [--name <name>] [--email <email>]
+kitchn identity set [-C <dir>] [--account <login>] [--name <name>] [--email <email>] [--sign <how>]
 kitchn identity check [<task>] [-C <dir>]
 kitchn identity worktree-config [-C <dir>] [--confirm]
 ```
@@ -88,9 +95,9 @@ kitchn identity worktree-config [-C <dir>] [--confirm]
 | --- | --- |
 | `show` | The account, the commit name and email, how worktrees get them, and whether workers may use `gh`. |
 | `infer` | Fills in what the identity lacks; asks on the board when several accounts can push. |
-| `set` | Sets it. An account alone takes its name and email from GitHub. |
-| `check` | Lists commits unique to the branch whose author or committer is not the identity, and fails if any. Without a task: the checked-out branch against the default base. |
-| `worktree-config` | Shows, then with `--confirm` does: sets `extensions.worktreeConfig` in this repository so each kitchn worktree keeps the identity in its own `config.worktree`. Until then, kitchn's tabs get it through `GIT_AUTHOR_*` and `GIT_COMMITTER_*`. |
+| `set` | Sets it. An account alone takes its name and email from GitHub. `--sign` is `off`, or `openpgp:<key id>`, `ssh:<.pub file or key::<public key>>` or `x509:<key>`. |
+| `check` | Lists commits unique to the branch that do not match the identity, and fails if any: an author or committer who is someone else, a commit that is not signed when the identity signs, one whose signature is bad, expired or by a revoked key, or one signed with a key that doesn't match the email or isn't the configured gpg key. Without a task: the checked-out branch against the default base. |
+| `worktree-config` | Shows, then with `--confirm` does: sets `extensions.worktreeConfig` in this repository so each kitchn worktree keeps the identity in its own `config.worktree`. Until then, kitchn's tabs get it through `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_CONFIG_*` (signing). |
 
 ### `kitchn souschef`
 

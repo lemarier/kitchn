@@ -63,7 +63,7 @@ Setup does not change the other fields. Set them with `kitchn config edit`.
 | `branchPrefix` | `<first name>/`, else `kitchn/` | New branches start with this. |
 | `stations` | see below | Which agent and model work each station (below). |
 | `ghUser` | `gh`'s active account | The GitHub account (a login from `gh auth status`) kitchn and its agents use. A project with its own account gets a `gh` wrapper in its tabs. |
-| `commit` | git's own settings | Who commits are by: `{"name": "…", "email": "…"}`. With `ghUser`, the project's [identity](/docs/reference/cli/#kitchn-identity). |
+| `commit` | git's own settings | Who commits are by and how they are signed: `{"name": "…", "email": "…", "signing": {"sign": "off"}}`, or `"signing": {"sign": "key", "format": "ssh", "key": "…"}` (`openpgp`, `ssh` or `x509`); without `signing`, git's own signing settings. With `ghUser`, the project's [identity](/docs/reference/cli/#kitchn-identity). |
 | `workersGh` | `"account"` | What `gh` is in workers' tabs: `"account"`, the project's account like the sous-chef's; `"none"`, a `gh` with no account. |
 | `skills` | none | Skills the briefs tell agents to use. A project's list replaces this one. |
 | `minFreeGb` | `50` | Below this many GB free, or a tenth of the disk, idle build output is trimmed after 15 minutes instead of `trimIdleHours`, largest first. |

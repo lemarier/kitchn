@@ -79,6 +79,7 @@ mod trust;
 mod usage;
 mod util;
 mod verdict;
+mod wait_proc;
 mod watch;
 mod workspace;
 
@@ -691,6 +692,25 @@ enum Command {
         /// Only these tasks (default: every open task).
         ids: Vec<String>,
     },
+    /// Wait until a process the task launched exits, instead of a sleep
+    /// loop: prints its exit code (known for a kitchn job) and the last lines
+    /// of its log. Exits with the process's failing code, 124 on timeout.
+    WaitProc {
+        /// The process, from kitchn procs or kitchn job list.
+        pid: u32,
+        /// Give up after this many minutes.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// The log whose last lines are printed (default: a job's own).
+        #[arg(long)]
+        log: Option<std::path::PathBuf>,
+        /// How many of its last lines (at most 200).
+        #[arg(long, default_value_t = 20)]
+        lines: usize,
+        /// The task (default: this tab's, `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+    },
     /// Type a finished inspection into its cook's tab (the watcher does this).
     Deliver {
         /// The inspection's task id.
@@ -1146,7 +1166,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Verdict { dir, number } => verdict::run(&dir, number),
         cmd @ Command::Research { .. } => run_research(cmd),
         cmd @ Command::Plan { .. } => run_plan(cmd),
-        Command::Wait { limit, ids } => ops::wait(limit, &ids),
+        cmd @ (Command::Wait { .. } | Command::WaitProc { .. }) => run_waits(cmd),
         Command::Deliver { id } => ops::deliver(&id),
         Command::Disk { tend } => disk::run(tend),
         Command::Clean { confirm } => ops::clean(confirm),
@@ -1199,6 +1219,28 @@ fn run_dishwash(cmd: Command) -> Result<()> {
 }
 
 /// `kitchn context`.
+/// `kitchn wait` and `kitchn wait-proc`.
+fn run_waits(cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Wait { limit, ids } => ops::wait(limit, &ids),
+        Command::WaitProc {
+            pid,
+            timeout,
+            log,
+            lines,
+            task,
+        } => wait_proc::run(&wait_proc::WaitArgs {
+            pid,
+            timeout_minutes: timeout,
+            log: log.as_deref(),
+            lines,
+            task: task.as_deref(),
+        }),
+        // As the other runners' let-else: `run` passes only these.
+        _ => anyhow::bail!("not a wait command"),
+    }
+}
+
 /// `kitchn usage` and `kitchn stats`: what the agents used and did.
 fn run_numbers(cmd: &Command) -> Result<()> {
     match cmd {

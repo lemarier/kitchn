@@ -230,6 +230,7 @@ kitchn peek <task>       # a task's latest activity and screen
 kitchn souschef tell 'text'   # message this project's sous-chef: delivered or queued, with an id
 kitchn souschef messages      # what it sent and received, read or not, and the replies
 kitchn stats time [<task>]    # where each task's time went: build, test, think, wait, idle
+kitchn wait-proc <pid>        # wait for a task's own process to exit: its code and log tail
 kitchn config            # show or edit your settings
 kitchn context           # draft a project overview for every brief
 kitchn context show      # the accepted one and the draft, as a diff

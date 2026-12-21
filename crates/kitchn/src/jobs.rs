@@ -170,9 +170,9 @@ impl Serialize for JobState {
 
 /// A process as `ps` reads it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Seen {
+pub(crate) struct Seen {
     /// When it started, in seconds since 1970.
-    start: u64,
+    pub(crate) start: u64,
     pgid: u32,
     /// Its owner's user id.
     uid: u32,
@@ -201,7 +201,7 @@ fn parse_seen(line: &str, now: u64) -> Result<Option<Seen>> {
 }
 
 /// Process `pid` now, if it runs. An error when `ps` cannot be run.
-fn seen(pid: u32) -> Result<Option<Seen>> {
+pub(crate) fn seen(pid: u32) -> Result<Option<Seen>> {
     let out = kitchn_core::child::output(
         Command::new("ps").args([
             "-o",

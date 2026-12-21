@@ -20,6 +20,8 @@ them.
   needs updating.
 - `kitchn stats time` and the board show where a task's time went: build,
   test, think, wait, idle.
+- `kitchn wait-proc <pid>` wakes a cook when its own process exits, instead
+  of a sleep loop.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

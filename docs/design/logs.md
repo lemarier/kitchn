@@ -56,6 +56,7 @@ are never deleted.
 | `runs.jsonl` | the run ledger: role, agent, model, usage, verdict, a failure's cause line | redacted | forever |
 | `tasks/<id>/runs.jsonl` | every command the agent runs (hook), its description and words | redacted | forever; command cut to 2000 characters |
 | `tasks/<id>/turns.jsonl` | when each turn started and ended (prompt and stop hooks), for `kitchn stats time` | times only | forever; stops growing at 1 MiB |
+| `tasks/<id>/waiting.json` | the pid `kitchn wait-proc` waits on, its own pid and its deadline | numbers only | removed when the wait ends |
 | `tasks/<id>/turn.json` | the agent's last message | redacted | replaced each turn; last 4000 characters |
 | `tasks/<id>/questions.jsonl` | questions, options, answers | redacted | forever |
 | `messages/<id>.json` | messages between owner, sous-chefs and tasks | redacted | 30 days once settled |

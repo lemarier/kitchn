@@ -325,6 +325,10 @@ fn check_idle(home: &Home, open: &[TaskMeta], confirm: bool) {
         let Some(turn) = crate::hook::last_turn(home, &meta.id) else {
             continue;
         };
+        // Waiting on its own process (kitchn wait-proc) is not idling.
+        if crate::wait_proc::waiting(home, &meta.id) {
+            continue;
+        }
         if meta.extra_str("idle_told").as_deref() == Some(turn.at.as_str())
             || kitchn_core::questions(home, &meta.id)
                 .iter()
@@ -389,7 +393,9 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
         .iter()
         .filter(|m| m.role == Role::Cook && m.block.is_some())
     {
-        if !matches!(state_of(&home, meta, &rex), Ok(TaskState::Working)) {
+        if !matches!(state_of(&home, meta, &rex), Ok(TaskState::Working))
+            || crate::wait_proc::waiting(&home, &meta.id)
+        {
             continue;
         }
         if quiet == 0 {

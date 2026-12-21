@@ -5,6 +5,14 @@ const repository = "https://github.com/lemarier/kitchn";
 
 export default defineConfig({
   site: "https://getkitchn.com",
+  // The players are imported only when a recording scrolls near. Bundled
+  // up front, the dev server does not discover them late, re-bundle, and
+  // fail the import the page already made ("Could not load the recording").
+  vite: {
+    optimizeDeps: {
+      include: ["asciinema-player", "@xterm/xterm", "@xterm/addon-webgl"],
+    },
+  },
   integrations: [
     starlight({
       title: "kitchn",

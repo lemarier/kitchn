@@ -19,6 +19,9 @@
 //! per pane (the process tree of the program Rex says the pane runs), never
 //! by worktree: a cook and its inspections share one, and a cook's check
 //! must not keep its finished inspection's pane open.
+//!
+//! A record that settles a task (marked done) settles it whatever state was
+//! last read, as the board's lanes read it ([`crate::lane::record_settles`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -448,20 +451,35 @@ pub fn judge(
     if let Some(why) = crate::jobs::keeps_own(home, meta) {
         return Ok(Verdict::Keep(why));
     }
+    // A record that settles the task (marked done, say) settles it whatever
+    // state was last read, a failed run included; but a run still starting
+    // or working keeps its pane: closing it would end that run.
     let state = state_of(home, meta, rex)?;
-    if state != TaskState::Done {
+    let settled = crate::lane::record_settles(meta);
+    let closable = match state {
+        TaskState::Done => true,
+        TaskState::Starting | TaskState::Working => false,
+        TaskState::Failed | TaskState::Blocked(_) => settled,
+    };
+    if !closable {
         return Ok(Verdict::Keep(format!("it is {state}")));
     }
-    if meta.role == Role::Cook {
-        return cook_verdict(home, rex, meta, work, clock());
+    match meta.role {
+        Role::Cook => cook_verdict(home, rex, meta, work, clock()),
+        // What runs in the pane keeps it; what its cook runs in the
+        // worktree they share does not.
+        Role::Inspector => Ok(unless_working(inspection_verdict(home, meta), meta, work)),
+        Role::Commis | Role::Expediter | Role::Gardener | Role::Drafter => {
+            Ok(Verdict::Keep("not an inspection or a cook".into()))
+        }
     }
-    // What runs in the inspection's own pane keeps it; what its cook runs in
-    // the worktree they share does not.
-    Ok(unless_working(inspection_verdict(home, meta), meta, work))
 }
 
 /// Whether a finished inspection's pane may close, its processes aside.
 fn inspection_verdict(home: &Home, meta: &TaskMeta) -> Verdict {
+    if meta.done.is_some() {
+        return Verdict::Close("marked done");
+    }
     let saved = fs::read_to_string(output_path(home, meta)).is_ok_and(|t| !t.trim().is_empty());
     if !saved {
         return Verdict::Keep("no saved result".into());
@@ -1444,6 +1462,43 @@ mod tests {
             no_work(),
             fixed_now()
         )));
+    }
+
+    #[test]
+    fn a_failed_inspection_its_record_settles_closes() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut insp = meta("r-i1-inspect-1", Role::Inspector);
+        let dir = home.task_dir(&insp.id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join("exit.code"), "1").unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            kept(judge(&home, &Gone, &insp, no_work(), &fixed_now)).starts_with("it is failed")
+        );
+        insp.done = Some(kitchn_core::MarkedDone {
+            at: at_now(),
+            why: "settled".into(),
+        });
+        assert!(closes(judge(&home, &Gone, &insp, no_work(), &fixed_now)));
+    }
+
+    #[test]
+    fn an_inspection_marked_done_while_it_runs_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut insp = meta("r-i1-inspect-1", Role::Inspector);
+        insp.done = Some(kitchn_core::MarkedDone {
+            at: at_now(),
+            why: "settled".into(),
+        });
+        // Its runner works: no exit code yet, its pane open.
+        fs::create_dir_all(home.task_dir(&insp.id)).unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            kept(judge(&home, &Working, &insp, no_work(), &fixed_now)),
+            "it is working"
+        );
     }
 
     #[test]

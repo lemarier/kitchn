@@ -618,7 +618,7 @@ fn answer_kitchn_asked(
     if let Some((n, about)) = crate::desk::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about the review {about}"))?;
-        crate::desk::answer(home, sous, n, text, by.recorded())?;
+        crate::desk::answer(home, rex, sous, n, text, by.recorded())?;
         return Ok(true);
     }
     if only.is_none()

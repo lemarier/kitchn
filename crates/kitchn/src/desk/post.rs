@@ -289,6 +289,27 @@ fn close(
     Ok(())
 }
 
+/// Withdraws `meta`'s open post question, if any, as `why` (from kitchn).
+///
+/// # Errors
+/// When the questions or the record cannot be written.
+pub fn withdraw(home: &Home, meta: &TaskMeta, why: &str) -> Result<()> {
+    let Some(r) = request_of(meta) else {
+        return Ok(());
+    };
+    if answered(home, &r.project, Some(r.q)).is_none() {
+        return Ok(());
+    }
+    close(
+        home,
+        &r.project,
+        r.q,
+        &format!("withdrawn: {why}"),
+        "kitchn",
+        |_| {},
+    )
+}
+
 /// Acts on the owner's answer `text` to the post question `n` of the
 /// sous-chef `name`.
 ///
@@ -376,8 +397,13 @@ fn post(
             change.head.short()
         );
         close(home, name, n, &note, by, |_| {})?;
+        let offered = super::watch::offer(home, meta, change.head.as_str());
+        let then = match offered {
+            Ok(q) => format!("a second read is offered as Q{q}"),
+            Err(e) => format!("kitchn expedite {number} reads it again ({e})"),
+        };
         bail!(
-            "#{number} moved from {short} to {} since its review: nothing posted; kitchn expedite {number} reads it again",
+            "#{number} moved from {short} to {} since its review: nothing posted; {then}",
             change.head.short()
         );
     }

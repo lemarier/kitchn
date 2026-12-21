@@ -24,8 +24,8 @@ its file and line. The answers are:
 
 - **post**: kitchn posts it as one review with its inline comments through
   `gh`, pinned to the reviewed head, and keeps the posted review's id. It is
-  refused when the pull request's head moved since the review: run
-  `kitchn expedite <n>` for a second read.
+  refused when the pull request's head moved since the review; a second read
+  is then offered instead.
 - **edit**: kitchn writes the draft to `draft.md` in the review's task
   folder. Change it (the `Event:` line, the summary, the findings), then run
   `kitchn expedite --post <n>` again.
@@ -90,6 +90,17 @@ At most two reviews run at once, however many heartbeats start them. While the r
 the board's System view says why. The heartbeat starts the next ones as
 reviews settle and usage allows. A start that fails is kept as failed on its
 entry and not retried by itself.
+
+## Watching
+
+The heartbeat watches every reviewed pull request whose review is still on
+the board:
+
+- new commits after a settled review offer a second read on the board
+  (**second read** starts it, **not now** leaves it), or carry the review
+  over when it was only re-cut;
+- a merge or a close settles the reviews, and withdraws their open
+  questions.
 
 ## Untrusted text
 

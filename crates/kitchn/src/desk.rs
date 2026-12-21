@@ -6,14 +6,15 @@
 //! review ([`carried_from`]); a new head after a review is read again
 //! against the earlier one; several changes queue with a deadline and
 //! start one or two at a time within the usage limits ([`queue`], [`due`]);
-//! and a settled review is posted as the owner's own only on their yes
-//! ([`post`]).
+//! a settled review is posted as the owner's own only on their yes
+//! ([`post`]); and the heartbeat watches reviewed changes ([`watch`]).
 
 pub mod draft;
 pub mod due;
 pub mod post;
 pub mod queue;
 pub mod stack;
+pub mod watch;
 
 use std::fs;
 
@@ -39,6 +40,8 @@ pub const PREVIOUS: &str = "previous";
 pub const CARRIED_FROM: &str = "carried_from";
 /// The review posted from this record.
 pub const POSTED: &str = "posted_review";
+/// The change was merged or closed: `merged` or `closed`.
+pub const CHANGE_ENDED: &str = "change_ended";
 /// The owner's edit of a review's draft, in its task folder.
 pub const DRAFT: &str = "draft.md";
 
@@ -205,7 +208,7 @@ pub fn carry(home: &Home, from: &TaskMeta, meta: &mut TaskMeta) -> Result<()> {
 }
 
 /// What the board adds to a review's line: carried over, stacked, posted,
-/// and its deadline's countdown.
+/// ended, and its deadline's countdown.
 #[must_use]
 pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     let mut out = Vec::new();
@@ -221,7 +224,14 @@ pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     if let Some(p) = posted(meta) {
         out.push(format!("posted {}", p.id));
     }
-    if let Some(due) = meta.extra.get(DUE).and_then(serde_json::Value::as_u64)
+    if let Some(ended) = meta.extra_str(CHANGE_ENDED) {
+        out.push(ended);
+    } else if let Some(head) = watch::offered_head(meta) {
+        out.push(format!(
+            "new commits ({}): second read?",
+            head.get(..7).unwrap_or(&head)
+        ));
+    } else if let Some(due) = meta.extra.get(DUE).and_then(serde_json::Value::as_u64)
         && posted(meta).is_none()
     {
         out.push(due::countdown(due, now));
@@ -230,10 +240,11 @@ pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
 }
 
 /// Whether question `only` (or the one open question) of the sous-chef
-/// `name` is the desk's (a post), with the review it is about.
+/// `name` is the desk's (a post or a second-read offer), with the review
+/// it is about.
 #[must_use]
 pub fn answered(home: &Home, name: &str, only: Option<u32>) -> Option<(u32, kitchn_core::TaskId)> {
-    post::answered(home, name, only)
+    post::answered(home, name, only).or_else(|| watch::answered(home, name, only))
 }
 
 /// The numbers of the sous-chef `name`'s open desk questions.
@@ -255,9 +266,11 @@ pub fn open_questions(home: &Home, name: &str) -> Vec<u32> {
 ///
 /// # Errors
 /// When the question is no longer the desk's or its action fails.
-pub fn answer(home: &Home, name: &str, n: u32, text: &str, by: &str) -> Result<()> {
+pub fn answer(home: &Home, rex: &RexCli, name: &str, n: u32, text: &str, by: &str) -> Result<()> {
     if post::answered(home, name, Some(n)).is_some() {
         post::answer(home, name, n, text, by)
+    } else if watch::answered(home, name, Some(n)).is_some() {
+        watch::answer(home, rex, name, n, text, by)
     } else {
         bail!("Q{n} is not a review desk question")
     }

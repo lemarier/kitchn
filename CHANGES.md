@@ -42,6 +42,8 @@ them.
   own, only on your yes, once.
 - A draft that escapes a backtick with a backslash inside a code span, which
   GitHub shows broken, is refused before posting with its line and the fix.
+- The heartbeat offers a second read when a reviewed pull request gets new
+  commits, and settles its reviews once it is merged or closed.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

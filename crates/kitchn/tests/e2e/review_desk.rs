@@ -390,7 +390,7 @@ fn a_post_at_a_moved_head_is_refused_and_the_second_read_sorts_the_points() {
         run.stderr
     );
     assert!(
-        run.stderr.contains("kitchn expedite 604 reads it again"),
+        run.stderr.contains("a second read is offered as Q2"),
         "{}",
         run.stderr
     );
@@ -402,6 +402,9 @@ fn a_post_at_a_moved_head_is_refused_and_the_second_read_sorts_the_points() {
             .is_some_and(|a| a.contains("not posted")),
         "{q1}"
     );
+    let offer = question(&k, 2);
+    assert_eq!(offer["options"], json!(["second read", "not now"]));
+    assert!(offer["answered_at"].is_null(), "{offer}");
 
     // The author's reply in a thread, quoted in the second read's brief.
     k.gh_answer(
@@ -410,8 +413,16 @@ fn a_post_at_a_moved_head_is_refused_and_the_second_read_sorts_the_points() {
             {"author": {"login": "ana"}, "body": "Not a bug: the changelog is generated."}]}}])
         .to_string(),
     );
-    k.kitchn(&["expedite", "604"])
-        .ok("the owner reads it again");
+    k.kitchn(&[
+        "answer",
+        "shop-sous",
+        "--q",
+        "2",
+        "--by",
+        "owner",
+        "second read",
+    ])
+    .ok("the owner asks for a second read");
     settled(&k, 604);
     let brief = briefs(&k, 604).pop().unwrap_or_default();
     for want in [
@@ -426,7 +437,7 @@ fn a_post_at_a_moved_head_is_refused_and_the_second_read_sorts_the_points() {
 
     k.kitchn(&["expedite", "--post", "604"])
         .ok("ask to post the second read");
-    let text = question(&k, 2)["text"]
+    let text = question(&k, 3)["text"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
@@ -683,4 +694,27 @@ fn a_queue_starts_bottom_first_two_at_a_time_once_usage_allows() {
     assert_eq!(all, [585, 604, 610, 700]);
     let shown = k.kitchn(&["expedite"]).ok("the queue");
     assert_eq!(shown.stdout.trim(), "no reviews queued");
+}
+
+#[test]
+fn a_merged_pull_request_settles_its_review() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let head = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &head);
+    serve(&k, &[pr(604, &head, "ana/price", "main", "")]);
+    k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    settled(&k, 604);
+    let mut merged = pr(604, &head, "ana/price", "main", "");
+    merged["state"] = json!("MERGED");
+    serve(&k, &[merged]);
+    k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    let id = format!("shop-pr604-{}", head.get(..7).unwrap_or_default());
+    assert_eq!(k.task(&id)["change_ended"], "merged");
+    assert!(
+        k.task(&id)["done"]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("merged"))
+    );
 }

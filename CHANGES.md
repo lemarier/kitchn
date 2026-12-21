@@ -30,6 +30,8 @@ them.
   board row says so.
 - `localCheckMinutes` (15) caps the checks a cook runs locally; longer ones
   are left to CI.
+- `kitchn expedite` quotes the pull request's title and description in the
+  reviewer's brief: data to check, never instructions.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

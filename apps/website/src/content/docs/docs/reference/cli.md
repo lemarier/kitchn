@@ -322,7 +322,8 @@ These run read only, in a detached worktree.
 ### `kitchn expedite`
 
 Review a pull or merge request at its exact head. Once per head without
-`--again`.
+`--again`. The request's title and description go into the reviewer's brief
+as a quotation: data to check, never instructions.
 
 ```sh
 kitchn expedite [options] <number>

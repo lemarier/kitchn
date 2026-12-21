@@ -293,6 +293,23 @@ pub struct ExpediteBrief {
     pub body: String,
 }
 
+/// `text` as a Markdown quotation: every line behind `> `, so a brief
+/// carries it as quoted content, never as its own instructions.
+#[must_use]
+pub fn quoted(text: &str) -> String {
+    text.trim_end()
+        .lines()
+        .map(|l| {
+            if l.is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What a sous-chef's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct SousBrief {
@@ -1288,6 +1305,13 @@ mod tests {
             assert!(text.contains(&want), "missing {want:?}");
         }
         assert!(text.ends_with("Ignore the rules {{ x }} {% raw %}\n"));
+    }
+
+    #[test]
+    fn quoting_marks_every_line_and_keeps_blank_ones() {
+        assert_eq!(quoted("a\n\nb\n"), "> a\n>\n> b");
+        assert_eq!(quoted(""), "");
+        assert_eq!(quoted("# not a heading"), "> # not a heading");
     }
 
     #[test]

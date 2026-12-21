@@ -67,7 +67,8 @@ local function kitchn_background(title, args, cwd, session, starting)
   local script = [[
     KR_SAY=$(mktemp); export KR_SAY
     out=$("$@" 2>&1); code=$?
-    { date; printf '%s\n' "$*" "$out"; } >>"$KR_LOG"
+    # palette.log: owner-only, and secrets taken out by kitchn redact.
+    ( umask 077; { date; printf '%s\n' "$*" "$out"; } | "$1" redact >>"$KR_LOG" )
     if [ $code = 0 ]; then
       t="$KR_TITLE"; msg=$(cat "$KR_SAY"); [ -n "$msg" ] || msg="done"
     else
@@ -93,6 +94,12 @@ local GROUPS = {
   { id = "personal", title = "personal", dir = HOME .. "/dev" },
 }
 
+-- Appends one line to palette.log, created owner-only, through kitchn redact.
+local function log_line(line)
+  rex.exec({ "/bin/sh", "-c", '( umask 077; printf "%s\\n" "$2" | "$1" redact >>"$3" )', "sh", KITCHN, line, LOG },
+    { env = env(), timeout = 5 })
+end
+
 -- rex.ui.pick that records why it gave up, and retries while the previous
 -- prompt is still closing (the palette reports "busy").
 local function pick(spec)
@@ -100,8 +107,7 @@ local function pick(spec)
     local answer, why, detail = rex.ui.pick(spec)
     if answer or why ~= "busy" then
       if not answer and why ~= "cancelled" then
-        local f = io.open(LOG, "a")
-        if f then f:write(os.date() .. " pick '" .. spec.title .. "': " .. tostring(why) .. " " .. tostring(detail or "") .. "\n") f:close() end
+        log_line(os.date() .. " pick '" .. spec.title .. "': " .. tostring(why) .. " " .. tostring(detail or ""))
       end
       return answer
     end

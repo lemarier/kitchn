@@ -571,6 +571,10 @@ enum Command {
     /// always succeeds.
     #[command(hide = true)]
     Statusline,
+    /// Copies stdin to stdout with secrets taken out, for scripts that log
+    /// (the Rex palette's palette.log).
+    #[command(hide = true)]
+    Redact,
     /// Claude's and Codex's remaining usage: what is left of each window,
     /// as a bar and a percentage, and when it resets.
     Usage {
@@ -989,6 +993,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Board { project, .. } => board::run(project),
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
+        Command::Redact => util::run_redact(),
         cmd @ (Command::Usage { .. } | Command::Stats { .. }) => run_numbers(&cmd),
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),

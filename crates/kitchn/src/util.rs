@@ -51,6 +51,29 @@ pub fn say(msg: &str) {
     }
 }
 
+/// The most `kitchn redact` reads; what follows is dropped, not passed on
+/// unfiltered.
+const MAX_REDACT_BYTES: u64 = 4 << 20;
+
+/// `kitchn redact`: stdin to stdout with secrets taken out (see
+/// [`kitchn_core::redact`]), the whole input at once so a private key cut
+/// over lines is still found.
+///
+/// # Errors
+/// When stdin cannot be read or stdout written.
+pub fn run_redact() -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_REDACT_BYTES)
+        .read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut out = std::io::stdout().lock();
+    out.write_all(kitchn_core::redact(&text).as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
 /// A size in KiB as `1.5G` or `340M`.
 pub fn human_kb(kb: u64) -> String {
     if kb >= 1_048_576 {

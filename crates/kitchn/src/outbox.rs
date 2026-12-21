@@ -249,7 +249,8 @@ pub enum Source {
     Incident,
     /// A background job that failed or went quiet.
     Job,
-    /// The pass sent a landing's history back.
+    /// A branch sent back while landing: by the pass, or by its batch's
+    /// checks.
     Pass,
     /// A fresh conversation's handoff (`kitchn souschef refresh`).
     Refresh,

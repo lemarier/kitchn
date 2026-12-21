@@ -175,10 +175,12 @@ caller's own; only the cook, its sous-chef or you may run it.
 
 ### `kitchn land`
 
-Push a cook's reviewed branch onto its target, through the pass.
+Push cooks' reviewed branches onto their target, together, through the pass.
 
 ```sh
-kitchn land [--onto <branch>] [--dry-run] [--decided <why>] <task>
+kitchn land [--onto <branch>] [--dry-run] <task>...
+kitchn land --ready --onto <branch> [--dry-run]
+kitchn land --decided <why> [--onto <branch>] <task>
 kitchn land --reviewed <sha> [--onto <branch>] <task>
 kitchn land --commits [--onto <branch>] <task>
 ```
@@ -192,7 +194,8 @@ Then: the branch's tree is the reviewed one, for this branch and
 repository, which only the project's sous-chef records, from its own pane,
 with `--reviewed`; the push
 fast-forwards `origin/<branch>`; no commit already pushed was rewritten; and
-the repository's checks pass, run by kitchn in a clean checkout of the head
+the repository's checks pass, run by kitchn once the pass is over, in a clean
+checkout of what would be pushed,
 without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile has it, else `checkCommand`; with neither,
 or a justfile `just` cannot read, nothing lands). Report text is never taken for a result. Each refusal names
 the commit and the line. The checks' output goes to a log in the task's
@@ -224,9 +227,35 @@ task, so it does not contradict one without saying why. It sends a task
 back on its own at most twice: after that a send back still pushes
 nothing, and the sous-chef decides, saying so. Only the project's
 sous-chef can then land over the pass with `--decided "<why>"`, which kitchn
-records with the landing. `--dry-run` runs both and pushes nothing; otherwise kitchn
-pushes without force, with the project's account, and prints what to
-install. `--onto` defaults to the cook's base.
+records with the landing. `--dry-run` runs everything and pushes nothing;
+otherwise kitchn pushes without force, with the project's account, and prints
+what to install. `--onto` defaults to the cooks' base.
+
+Several tasks land as one batch, up to `landBatch` (8 by default): name them
+in the order they land, or give `--ready` for every open cook of the current
+repository reviewed for `--onto` whose branch is still at the reviewed commit, oldest
+first. Each is checked and judged by itself, three at a time. Those that pass
+are put one after the other on the target:
+
+- A branch that is not on top of the one before it is rebased in a throwaway
+  checkout, signed commits signed again. One that conflicts is left out, with
+  the files. A branch already on origin is never rebased: the first such one
+  goes ahead of the others, and a second that would need it is left out.
+- A branch that holds the commits of a task of the batch that does not land is
+  left out with it.
+- The repository's checks run once, on the last commit. When they fail,
+  kitchn halves the batch to find the task that breaks them, tells the
+  sous-chef with the end of the output, and goes on without it. When the
+  target fails by itself, nothing lands and no task is blamed.
+- One push lands them all. Each task is marked landed. A branch kitchn
+  rebased is moved to its landed head when its cook is idle and its checkout
+  clean, and its cook is told either way.
+
+The commits kitchn rebased are not run through the per-commit check again;
+the repository's checks cover the last one. kitchn notes a landing before it
+pushes: if it is stopped before origin confirms, run `kitchn land` on the task
+again and it finds out whether it landed. One landing per project runs at a
+time. A task left out makes the command exit 1, though the others landed.
 
 ### `kitchn fix`
 

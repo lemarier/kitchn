@@ -187,6 +187,10 @@ Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
    `{{ kitchn }} land <task> --decided "<why>"`.
 4. Ask {{ owner }}, then `{{ kitchn }} land <task>`: it pushes with the
    project's account and prints what to install.
+   Several ready branches land together, the checks run once for all:
+   `{{ kitchn }} land --ready --onto <branch>`, or name the tasks in order.
+   One that conflicts or breaks the checks is left out and named; the rest
+   land. kitchn rebases the later ones and tells their cooks.
 Pushed commits are never rewritten or force-pushed.
 
 Ask {{ owner }} first, one action per question, in plain words:

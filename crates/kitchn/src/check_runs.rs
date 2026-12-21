@@ -187,10 +187,13 @@ pub fn record(home: &Home, run: &CheckRun) -> Result<()> {
     let kept: Vec<&CheckRun> = all.iter().skip(skip).collect();
     let dir = p.parent().context("a check record has a folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = dir.join(format!(".{}.{}.tmp", run.inputs.tree, std::process::id()));
-    fs::write(&tmp, serde_json::to_string_pretty(&kept)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, &p).with_context(|| format!("writing {}", p.display()))?;
+    // A name of its own: two tasks landing together may share a tree.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("writing in {}", dir.display()))?;
+    std::io::Write::write_all(&mut tmp, serde_json::to_string_pretty(&kept)?.as_bytes())
+        .with_context(|| format!("writing {}", tmp.path().display()))?;
+    tmp.persist(&p)
+        .with_context(|| format!("writing {}", p.display()))?;
     Ok(())
 }
 
@@ -291,6 +294,27 @@ mod tests {
         assert_eq!(passed(&home, &inputs()), Some(run.clone()));
         assert!(run.said().starts_with("checks passed on this tree at "));
         assert!(run.said().ends_with(&format!("(run {})", run.run)));
+    }
+
+    #[test]
+    fn runs_recorded_together_leave_a_file_that_reads() {
+        let (tmp, home) = home();
+        std::thread::scope(|s| {
+            for n in 0..4 {
+                let home = &home;
+                s.spawn(move || {
+                    let mut i = inputs();
+                    i.command = format!("check {n}");
+                    record(home, &CheckRun::now(i, "t")).unwrap_or_else(|e| unreachable!("{e:#}"));
+                });
+            }
+        });
+        // Some may have replaced others; what is there is whole.
+        assert!(!runs(&home, &inputs().tree).is_empty());
+        let left = fs::read_dir(tmp.path().join("checks"))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .count();
+        assert_eq!(left, 1, "no temporary file stays");
     }
 
     #[test]

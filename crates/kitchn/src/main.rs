@@ -200,8 +200,9 @@ enum Command {
         #[arg(long)]
         checks: Option<jobs::JobId>,
     },
-    /// Push a cook's reviewed branch onto its target through the pass: fixed
-    /// checks on every commit, then a read-only agent judges the history.
+    /// Push cooks' reviewed branches onto their target, together, through
+    /// the pass: fixed checks and a build of every commit, a read-only agent
+    /// on each history, then the repository's checks once on the result.
     Land(land::LandArgs),
     /// Create an issue on the repository's code host, or draft one with an
     /// agent first.

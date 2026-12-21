@@ -22,16 +22,21 @@ fn brigade(pass: &str) -> Value {
     ])
 }
 
-/// A cook that finished, and its head; the house's check command looks for
-/// the cook's file in a clean checkout of the head.
-fn cooked(k: &Kitchen) -> (String, String) {
+/// Sets the house's check command.
+fn check_with(k: &Kitchen, command: &str) {
     let path = k.kr_home().join("config.json");
     let mut config: Value = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| json!({}));
-    config["checkCommand"] = json!("test -f basket.txt");
+    config["checkCommand"] = json!(command);
     std::fs::write(&path, config.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+/// A cook that finished, and its head; the house's check command looks for
+/// the cook's file in a clean checkout of the head.
+fn cooked(k: &Kitchen) -> (String, String) {
+    check_with(k, "test -f basket.txt");
     let (id, _, wt) = k.cook(TASK);
     wait_for("the cook's report", || {
         std::fs::read_to_string(wt.join(".kr-report.md")).ok()
@@ -223,4 +228,209 @@ fn a_commit_that_is_not_formatted_is_named_before_the_pass() {
     }
     assert!(pass_runs(&k).is_empty(), "no agent ran");
     assert_eq!(origin_main(&k), before);
+}
+
+/// Three finished and reviewed cooks, each with one commit of its own file
+/// and its own text; the pass passes them all.
+struct Three {
+    k: Kitchen,
+    /// Each cook's id, pane, worktree and head.
+    cooks: Vec<(String, String, std::path::PathBuf, String)>,
+}
+
+fn three(files: [&str; 3], check: &str) -> Three {
+    let k = Kitchen::new();
+    k.start();
+    // The remote keeps a line for each push it takes.
+    k.git(
+        &k.root().join("remote/shop.git"),
+        &["config", "core.logAllRefUpdates", "true"],
+    );
+    let tasks = ["Buy a lamp", "Buy a rug", "Buy a sofa"];
+    let mut rules = vec![json!({"when": "# Pass brief", "do": [{"result": "Verdict: pass"}]})];
+    rules.extend(tasks.iter().zip(files).map(|(task, file)| {
+        json!({"when": task, "do": [
+            {"write": file, "text": format!("{task}\n")},
+            {"commit": file},
+            {"report": "done"},
+            {"status": "idle"}
+        ]})
+    }));
+    k.agents(&json!(rules));
+    check_with(&k, check);
+    let cooks = tasks
+        .iter()
+        .map(|task| {
+            let (id, block, wt) = k.cook(task);
+            wait_for("the cook's report", || {
+                std::fs::read_to_string(wt.join(".kr-report.md")).ok()
+            });
+            let head = k.git(&wt, &["rev-parse", "HEAD"]);
+            review(&k, &id, &head);
+            (id, block, wt, head)
+        })
+        .collect();
+    Three { k, cooks }
+}
+
+impl Three {
+    fn id(&self, n: usize) -> &str {
+        &self.cooks[n].0
+    }
+
+    fn files_on_main(&self) -> String {
+        let remote = self.k.root().join("remote/shop.git");
+        self.k
+            .git(&remote, &["ls-tree", "--name-only", "main"])
+            .replace('\n', " ")
+    }
+
+    /// How many pushes moved origin's main since the start.
+    fn pushes(&self) -> usize {
+        let remote = self.k.root().join("remote/shop.git");
+        std::fs::read_to_string(remote.join("logs/refs/heads/main"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    fn sous_hears(&self, what: &[&str]) {
+        let block = self.k.sous()["block"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        wait_for("the line in the sous-chef's pane", || {
+            self.k
+                .pane(&block)
+                .map(|p| p.input())
+                .filter(|i| what.iter().all(|w| i.contains(w)))
+        });
+    }
+}
+
+#[test]
+fn ready_branches_land_together_with_one_check_and_one_push() {
+    let t = three(
+        ["lamp.txt", "rug.txt", "sofa.txt"],
+        "echo run >> \"$HOME/checks\"",
+    );
+    let k = &t.k;
+    let run = k
+        .kitchn(&["land", "--ready", "--onto", "main"])
+        .ok("kitchn land --ready");
+    assert_eq!(t.files_on_main(), "README.md lamp.txt rug.txt sofa.txt");
+    assert_eq!(t.pushes(), 1, "one push for all three");
+    let checks = std::fs::read_to_string(k.root().join("home/checks")).unwrap_or_default();
+    assert_eq!(checks.lines().count(), 1, "one check for all three");
+    assert_eq!(pass_runs(k).len(), 3, "each history is judged");
+    for (n, (id, block, wt, head)) in t.cooks.iter().enumerate() {
+        let landed = k.task(id)["landed"].clone();
+        let at = landed["head"].as_str().unwrap_or_default().to_owned();
+        assert!(
+            run.stdout
+                .contains(&format!("{id} landed: 1 commit onto main at {at}")),
+            "{}",
+            run.stdout
+        );
+        // Its branch follows what landed, and its cook hears so.
+        assert_eq!(k.git(wt, &["rev-parse", "HEAD"]), at, "{}", run.stderr);
+        assert_eq!(k.git(wt, &["status", "--porcelain", "-uno"]), "");
+        let told = k.pane(block).map(|p| p.input()).unwrap_or_default();
+        if n == 0 {
+            assert_eq!(&at, head, "the first lands as it was");
+            assert!(!told.contains("kitchn rebased"), "{told}");
+        } else {
+            assert_ne!(&at, head);
+            assert_eq!(landed["from"], head.as_str());
+            assert!(
+                told.contains("kitchn rebased your branch") && told.contains(&at[..12]),
+                "{told}"
+            );
+        }
+    }
+    let last = k.task(t.id(2))["landed"]["head"].clone();
+    assert_eq!(last, origin_main(k).as_str());
+    // Nothing is left to land, and nothing runs again.
+    let again = k
+        .kitchn(&["land", "--ready", "--onto", "main"])
+        .ok("kitchn land --ready again");
+    assert!(
+        again.stdout.contains("Nothing is ready"),
+        "{}",
+        again.stdout
+    );
+    assert_eq!((t.pushes(), pass_runs(k).len()), (1, 3));
+}
+
+#[test]
+fn a_task_that_conflicts_is_dropped_from_the_batch() {
+    let t = three(["corner.txt", "corner.txt", "sofa.txt"], "true");
+    let (lamp, rug, sofa) = (t.id(0), t.id(1), t.id(2));
+    let run = t.k.kitchn(&["land", "--onto", "main", lamp, rug, sofa]);
+    assert_eq!(run.code, Some(1), "one did not land: {}", run.stdout);
+    assert!(
+        run.stderr.contains(&format!("{rug} does not land"))
+            && run.stderr.contains(&format!("after {lamp}"))
+            && run.stderr.contains("conflicts in corner.txt"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(t.files_on_main(), "README.md corner.txt sofa.txt");
+    assert_eq!(t.pushes(), 1);
+    assert!(t.k.task(rug)["landed"].is_null());
+    // Its branch is as its cook left it.
+    let (_, _, wt, head) = &t.cooks[1];
+    assert_eq!(&t.k.git(wt, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn the_task_that_breaks_the_combined_check_goes_back_and_two_land() {
+    // Each passes by itself; the rug and the lamp do not go together.
+    let t = three(
+        ["lamp.txt", "rug.txt", "sofa.txt"],
+        "! { test -f lamp.txt && test -f rug.txt; } || { echo LAMP-ON-RUG; exit 1; }",
+    );
+    let (lamp, rug, sofa) = (t.id(0), t.id(1), t.id(2));
+    let run = t.k.kitchn(&["land", "--onto", "main", lamp, rug, sofa]);
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+    assert_eq!(t.files_on_main(), "README.md lamp.txt sofa.txt");
+    assert_eq!(t.pushes(), 1);
+    assert!(t.k.task(rug)["landed"].is_null());
+    assert!(run.stderr.contains("LAMP-ON-RUG"), "{}", run.stderr);
+    t.sous_hears(&[
+        &format!("{rug} breaks the repository's checks"),
+        &format!("with {lamp} before it"),
+        "LAMP-ON-RUG",
+    ]);
+}
+
+#[test]
+fn a_head_changed_after_its_review_is_refused() {
+    let t = three(["lamp.txt", "rug.txt", "sofa.txt"], "true");
+    let k = &t.k;
+    let (rug, _, wt, _) = &t.cooks[1];
+    std::fs::write(wt.join("rug.txt"), "a bigger rug\n").unwrap_or_else(|e| unreachable!("{e}"));
+    k.git(wt, &["commit", "-qam", "feat: grow the rug"]);
+    let before = origin_main(k);
+    let run = k.kitchn(&["land", "--onto", "main", rug]);
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+    assert!(
+        run.stderr.contains("is not the reviewed one"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(origin_main(k), before);
+    assert!(pass_runs(k).is_empty(), "no agent ran");
+    // With the others it is left out, said, and they land.
+    let run = k
+        .kitchn(&["land", "--ready", "--onto", "main"])
+        .ok("kitchn land --ready");
+    assert!(
+        run.stderr.contains(&format!(
+            "left out: {rug}: its branch changed after the review"
+        )),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(t.files_on_main(), "README.md lamp.txt sofa.txt");
 }

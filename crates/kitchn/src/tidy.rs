@@ -381,7 +381,11 @@ fn finished_verdict(
         None,
     )
     .unwrap_or_default();
-    if head.len() < 7 || !actual.trim().starts_with(head) {
+    // The report names the head kitchn rebased to land it: still the cook's
+    // own work.
+    let actual = actual.trim();
+    let named = actual.starts_with(head) || crate::land::landed_from(meta, head, actual);
+    if head.len() < 7 || !named {
         return Ok(Verdict::Keep("commits after its report".into()));
     }
     let quiet = fs::metadata(report_path)

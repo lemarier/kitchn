@@ -1059,6 +1059,7 @@ mod tests {
             "goes through `/bin/kitchn land`, never a bare push",
             "\"squash for landing onto <branch>\"",
             "/bin/kitchn land <task> --dry-run",
+            "/bin/kitchn land --ready --onto <branch>",
             "--reviewed <sha>",
             "land <task> --decided \"<why>\"",
             "act on kitchn's\n\"ready to land\" line as soon as it arrives; never wait for the idle heartbeat.",

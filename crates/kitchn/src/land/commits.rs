@@ -168,8 +168,8 @@ pub(super) fn check_branch(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Kit, counted, later, plain_env, policy, runs_in};
-    use super::super::{Outcome, Policy, land_in};
+    use super::super::tests::{Kit, counted, land_in, later, plain_env, policy, runs_in};
+    use super::super::{Outcome, Policy};
     use super::*;
 
     const WHY: &str = "\n\nShoppers asked for it.";

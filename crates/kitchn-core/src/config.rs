@@ -99,6 +99,8 @@ pub struct Config {
     /// repository, nothing elsewhere. Blank turns it off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_check_command: Option<String>,
+    /// The most tasks one `kitchn land` lands together. At least 1.
+    pub land_batch: u8,
     /// The longest one `kitchn land` runs, checks and pass included: past
     /// it, what still runs is stopped and nothing is pushed. At least 1.
     pub land_minutes: u32,
@@ -578,6 +580,7 @@ impl Default for Config {
             deny_names: Vec::new(),
             check_command: None,
             commit_check_command: None,
+            land_batch: 8,
             land_minutes: 120,
             projects: BTreeMap::new(),
         }
@@ -736,9 +739,9 @@ impl Config {
                 "contextRefreshCommits and contextRefreshDays must be at least 1; set contextRefresh to false to stop refreshes".into(),
             ));
         }
-        if self.land_minutes == 0 {
+        if self.land_minutes == 0 || self.land_batch == 0 {
             return Err(Error::Invalid(
-                "landMinutes is 0: a landing needs time (default 120)".into(),
+                "landMinutes (default 120) and landBatch (default 8) must be at least 1".into(),
             ));
         }
         let users = self
@@ -1310,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn a_landing_has_a_deadline_of_at_least_a_minute() {
+    fn a_landing_has_a_deadline_and_a_size_of_at_least_one() {
         assert_eq!(Config::default().land_minutes, 120);
         let read = |text: &str| -> Config {
             serde_json::from_str(text).unwrap_or_else(|e| unreachable!("{e}"))
@@ -1319,6 +1322,8 @@ mod tests {
         assert_eq!(one.land_minutes, 1);
         assert!(one.validate().is_ok());
         assert!(read(r#"{"landMinutes":0}"#).validate().is_err());
+        assert_eq!(Config::default().land_batch, 8);
+        assert!(read(r#"{"landBatch":0}"#).validate().is_err());
     }
 
     #[test]

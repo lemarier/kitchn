@@ -255,17 +255,8 @@ fn settle(
     if !rewrite {
         return done(Err(NotSynced::Behind { target }));
     }
-    let on = probe(
-        "git",
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        Some(wt),
-    )
-    .map_or_else(|| "a detached head".to_owned(), |s| s.trim().to_owned());
-    if on != branch {
-        return done(Err(NotSynced::NotCheckedOut { on }));
-    }
-    if !git(wt, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
-        return done(Err(NotSynced::Dirty));
+    if let Some(why) = not_clean(wt, branch)? {
+        return done(Err(why));
     }
     done(
         replay(wt, &head, &target, Duration::MAX)?.map(|to| Synced::Rebased {
@@ -274,6 +265,22 @@ fn settle(
             to,
         }),
     )
+}
+
+/// Why `wt` cannot have `branch` moved under it: it is on another branch,
+/// or holds tracked changes.
+fn not_clean(wt: &Path, branch: &str) -> Result<Option<NotSynced>> {
+    let on = probe(
+        "git",
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        Some(wt),
+    )
+    .map_or_else(|| "a detached head".to_owned(), |s| s.trim().to_owned());
+    if on != branch {
+        return Ok(Some(NotSynced::NotCheckedOut { on }));
+    }
+    let changed = git(wt, &["status", "--porcelain", "--untracked-files=no"])?;
+    Ok((!changed.is_empty()).then_some(NotSynced::Dirty))
 }
 
 /// Rebases what is checked out in `wt`, a clean checkout at `head` (on a
@@ -455,6 +462,56 @@ pub fn sync_cook(
     let outcome = settle(wt, branch, &base, rewrite, fetch_failed.as_deref())?;
     drop(lock);
     Ok((meta, base, outcome))
+}
+
+/// Puts the cook `id`'s branch, still at `from`, on `to`, what landing made
+/// of it. `Err` inside says why it stays: it moved on, its cook is at work,
+/// or its checkout is not clean. Under the house lock, like [`sync_cook`].
+///
+/// # Errors
+/// When the record or git cannot be read, or the branch did not move.
+pub(crate) fn follow(
+    home: &Home,
+    rex: &impl Rex,
+    id: &TaskId,
+    from: &str,
+    to: &str,
+) -> Result<std::result::Result<(), String>> {
+    let _lock = home.lock()?;
+    let meta = home.load(id)?;
+    let (wt, branch, _) = cook_parts(&meta)?;
+    if commit(wt, &format!("refs/heads/{branch}"))? != from {
+        return Ok(Err("it has moved on since".into()));
+    }
+    if !may_rewrite(home, rex, &meta, "")? {
+        return Ok(Err("its cook is at work".into()));
+    }
+    if let Some(why) = not_clean(wt, branch)? {
+        return Ok(Err(why.to_string()));
+    }
+    git(wt, &["reset", "--quiet", "--keep", to])?;
+    let now = commit(wt, &format!("refs/heads/{branch}"))?;
+    if now != to {
+        bail!("it is at {}, not {}", short(&now), short(to));
+    }
+    Ok(Ok(()))
+}
+
+/// Types `text` into the cook `id`'s tab, if it is open. News, not an
+/// order: the cook's state is left as it is.
+///
+/// # Errors
+/// When its record cannot be read or Rex refuses the line.
+pub(crate) fn tell(home: &Home, rex: &kitchn_core::RexCli, id: &TaskId, text: &str) -> Result<()> {
+    // Tidy closes no pane between the look and the line.
+    let _lock = home.lock()?;
+    let Some(block) = home.load(id)?.block else {
+        return Ok(());
+    };
+    if rex.pane_exists(&block)? {
+        rex.send_line(&block, text)?;
+    }
+    Ok(())
 }
 
 /// Refuses a caller other than the cook itself, its project's sous-chef or
@@ -830,6 +887,64 @@ mod tests {
             "{:?}",
             out.synced
         );
+    }
+
+    #[test]
+    fn a_branch_follows_its_landing_only_when_it_is_still_and_clean() {
+        let tmp = ok(tempfile::tempdir().map_err(Into::into));
+        let (r, wt) = repo(tmp.path());
+        let home = Home::new(tmp.path().join("kr"));
+        // Its pane is gone and its report says done: not at work.
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let mut cook: TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "r-c1", "role": "cook", "repo": "acme/r", "root": r,
+            "agent": "claude", "branch": "feat", "worktree": wt, "base": "main",
+            "done": {"at": "2026-12-18T10:00:00Z", "why": "settled"}
+        }))
+        .map_err(Into::into));
+        ok(home.save(&cook).map_err(Into::into));
+        let from = g(&wt, &["rev-parse", "HEAD"]);
+        // What landing made of it: the same change on a newer main.
+        write(&r, "c.txt", "theirs\n");
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "base moves"]);
+        let side = tmp.path().join("side");
+        g(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &side.display().to_string(),
+                "main",
+            ],
+        );
+        g(&side, &["cherry-pick", &from]);
+        let to = g(&side, &["rev-parse", "HEAD"]);
+        let go = |from: &str| ok(follow(&home, &rex, &cook.id, from, &to));
+
+        write(&wt, "b.txt", "half done\n");
+        assert_eq!(
+            go(&from),
+            Err("the checkout has uncommitted changes".to_owned())
+        );
+        assert_eq!(g(&wt, &["rev-parse", "feat"]), from);
+        g(&wt, &["checkout", "-q", "--", "b.txt"]);
+        assert_eq!(go(&to), Err("it has moved on since".to_owned()));
+        assert_eq!(go(&from), Ok(()));
+        assert_eq!(g(&wt, &["rev-parse", "feat"]), to);
+        assert_eq!(g(&wt, &["status", "--porcelain"]), "");
+        assert!(wt.join("c.txt").exists(), "the files follow too");
+
+        // A fix round starting takes the branch: it stays.
+        cook.extra.insert("fix_claim".into(), "c-1".into());
+        ok(home.save(&cook).map_err(Into::into));
+        assert_eq!(
+            ok(follow(&home, &rex, &cook.id, &to, &from)),
+            Err("its cook is at work".to_owned())
+        );
+        assert_eq!(g(&wt, &["rev-parse", "feat"]), to);
     }
 
     #[test]

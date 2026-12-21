@@ -57,10 +57,17 @@ website-check:
     pnpm --filter website run check
 
 # Records `kitchn board --demo` as the website's asciinema casts
-# (apps/website/recordings); a rerun writes the same files.
+# (apps/website/recordings). Each scene is recorded twice and replaced only
+# when both runs match and pass its checks.
 recordings *scenes:
-    cargo build -p kitchn --locked --offline
-    python3 apps/website/recordings/record.py target/debug/kitchn apps/website/recordings {{scenes}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/website/recordings
+    cargo build -p kitchn --bin kitchn --locked --offline
+    target=$(cargo metadata --format-version 1 --no-deps --locked --offline \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/website/recordings/record.py \
+        "$target/debug/kitchn" apps/website/recordings {{scenes}}
 
 # Publishes getkitchn.com. Needs Cloudflare access; never part of checks.
 website-deploy:

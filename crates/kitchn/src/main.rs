@@ -1031,21 +1031,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Tell { task, text } => ask::run_tell(&task, &text),
         Command::Setup { project, yes } => setup::run_setup(yes, project.as_deref()),
         Command::Config { edit } => setup::run_config(edit.is_some()),
-        Command::Fix {
-            id,
-            agent,
-            from,
-            pr_threads,
-            note,
-            again,
-        } => fix::run_fix(&fix::FixArgs {
-            id,
-            agent,
-            from,
-            pr_threads,
-            note,
-            again,
-        }),
+        cmd @ Command::Fix { .. } => run_fix(cmd),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Watch(w) => watch::run(w.background, w.relay),
@@ -1108,6 +1094,29 @@ fn run(cli: Cli) -> Result<()> {
         cmd @ Command::Dishwash { .. } => run_dishwash(cmd),
         cmd @ Command::Headless { .. } => run_headless(cmd),
     }
+}
+
+/// `kitchn fix`.
+fn run_fix(cmd: Command) -> Result<()> {
+    let Command::Fix {
+        id,
+        agent,
+        from,
+        pr_threads,
+        note,
+        again,
+    } = cmd
+    else {
+        anyhow::bail!("not a fix command");
+    };
+    fix::run_fix(&fix::FixArgs {
+        id,
+        agent,
+        from,
+        pr_threads,
+        note,
+        again,
+    })
 }
 
 /// `kitchn dishwash`: release, `--restore`, `--empty` or `--trim`.

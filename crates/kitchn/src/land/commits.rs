@@ -3,13 +3,14 @@
 //! not build is named by a machine, not looked for in diffs. A cook runs
 //! the same one with `kitchn land <task> --commits`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, TaskMeta};
 
-use super::{Checks, ChecksPassed, NotPassed, Scratch, git, shell, short};
+use super::{Checks, ChecksPassed, NotPassed, Run, Scratch, git, shell, short};
 
 /// The check of a Rust repository that sets none.
 pub const RUST: &str = "cargo fmt --all --check && cargo check --all-targets -q";
@@ -42,14 +43,110 @@ impl Passed {
     }
 }
 
+/// A few checkouts that the branches of one landing take in turn, each with
+/// its build output: a commit builds only what changed since the one
+/// checked before it there, whichever branch that was on. Removed, build
+/// output included, when dropped.
+pub(super) struct Checkouts {
+    root: PathBuf,
+    /// Those no branch is in, the last used on top: it has the most built.
+    free: Mutex<Vec<Checkout>>,
+    back: Condvar,
+}
+
+/// One of [`Checkouts`]; made when a branch first needs it.
+#[derive(Default)]
+struct Checkout {
+    dir: PathBuf,
+    scratch: Option<Scratch>,
+}
+
+/// A checkout one branch has for itself, given back when dropped.
+struct Taken<'a> {
+    from: &'a Checkouts,
+    checkout: Checkout,
+}
+
+impl Checkouts {
+    /// `count` checkouts below `root`, for branches of one repository.
+    pub(super) fn new(root: PathBuf, count: usize) -> Self {
+        let free = (0..count)
+            .rev()
+            .map(|n| Checkout {
+                dir: root.join(n.to_string()),
+                scratch: None,
+            })
+            .collect();
+        Self {
+            root,
+            free: Mutex::new(free),
+            back: Condvar::new(),
+        }
+    }
+
+    /// A free checkout, waiting for one: whoever has it is held to the
+    /// landing's deadline.
+    fn take(&self) -> Taken<'_> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(checkout) = free.pop() {
+                return Taken {
+                    from: self,
+                    checkout,
+                };
+            }
+            free = self.back.wait(free).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for Checkouts {
+    fn drop(&mut self) {
+        self.free
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        self.from
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::mem::take(&mut self.checkout));
+        self.from.back.notify_one();
+    }
+}
+
+impl Checkout {
+    /// The checkout, for a branch of the repository at `repo` whose first
+    /// commit is `sha`: nothing of the branch before it is left but `target`.
+    fn enter(&mut self, repo: &Path, sha: &str) -> Result<&Scratch> {
+        let scratch = match self.scratch.take() {
+            Some(s) => {
+                git(&s.dir, &[], &["clean", "-ffdxq", "-e", "/target"])?;
+                s
+            }
+            None => Scratch::new(repo, &self.dir.join("tree"), sha)?,
+        };
+        Ok(self.scratch.insert(scratch))
+    }
+}
+
 impl Checks<'_> {
     /// Runs the per-commit check on each of `commits` (full hashes, oldest
-    /// first) in one clean checkout that moves from commit to commit, its
-    /// ignored build output kept between them. A pass is kept by the
+    /// first) in one of `checkouts`, which moves from commit to commit, its
+    /// ignored build output kept between them. [`RUST`] builds in a folder
+    /// beside it, whatever the repository ignores or the caller's
+    /// `CARGO_TARGET_DIR` is. A pass is kept by the
     /// commit's tree, as [`Checks::repository`]'s is. Stops at the first
     /// commit that does not pass, naming it.
     pub(super) fn commits(
         &self,
+        checkouts: &Checkouts,
         commits: &[&str],
         setting: Option<&str>,
     ) -> std::result::Result<Passed, NotPassed> {
@@ -63,8 +160,13 @@ impl Checks<'_> {
                 short(sha)
             ))
         };
-        let dir = self.home.task_dir(self.task).join("commit-check");
-        let scratch = Scratch::new(self.wt, &dir, first).map_err(|e| could_not(first, &e))?;
+        let log = self.home.task_dir(self.task).join("commit-check.log");
+        let mut taken = checkouts.take();
+        let target = taken.checkout.dir.join("target");
+        let scratch = taken
+            .checkout
+            .enter(self.wt, first)
+            .map_err(|e| could_not(first, &e))?;
         for sha in commits {
             let subject = move_to(&scratch.dir, sha).map_err(|e| could_not(sha, &e))?;
             let Some(command) = command_for(&scratch.dir, setting) else {
@@ -73,7 +175,14 @@ impl Checks<'_> {
             };
             let what = format!("the commit check ({command})");
             let (cmd, said) = shell(&command);
-            match self.run_in(&scratch, sha, &what, cmd, said) {
+            let run = Run {
+                what: &what,
+                cmd,
+                said,
+                log: &log,
+                target: setting.is_none().then_some(target.as_path()),
+            };
+            match self.run_in(scratch, sha, run) {
                 Ok(ChecksPassed::Ran) => passed.ran = passed.ran.saturating_add(1),
                 Ok(ChecksPassed::Cached(_)) => passed.cached = passed.cached.saturating_add(1),
                 Err(NotPassed::Failed(why)) => {
@@ -145,7 +254,8 @@ pub(super) fn check_branch(
         env,
         until,
     };
-    let passed = match checks.commits(&commits, setting) {
+    let checkouts = Checkouts::new(home.task_dir(id).join("commit-check"), 1);
+    let passed = match checks.commits(&checkouts, &commits, setting) {
         Ok(passed) => passed,
         Err(NotPassed::Failed(why)) => return Ok(Err(why)),
         Err(NotPassed::Unknown(why)) => bail!(why),
@@ -249,8 +359,8 @@ mod tests {
             .home
             .load(&k.cook.id)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        // A file where its checkout goes: git cannot make one.
-        let dir = k.home.task_dir(&k.cook.id).join("commit-check");
+        // A file where its checkouts go: git cannot make one.
+        let dir = k.home.task_dir(&k.cook.id).join("land-commits");
         std::fs::write(&dir, "").unwrap_or_else(|e| unreachable!("{e}"));
         let r = land_in(
             &k.home,
@@ -286,23 +396,131 @@ mod tests {
             env: &env,
             until: later(),
         };
+        let root = k.home.root().join("checkouts");
+        let checkouts = Checkouts::new(root.clone(), 1);
         assert_eq!(
-            checks.commits(&commits, Some(&command)),
+            checks.commits(&checkouts, &commits, Some(&command)),
             Ok(Passed {
                 ran: 3,
                 ..Passed::default()
             })
         );
         assert_eq!(
-            checks.commits(&commits, Some(&command)),
+            checks.commits(&checkouts, &commits, Some(&command)),
             Ok(Passed {
                 cached: 3,
                 ..Passed::default()
             })
         );
         assert_eq!(runs_in(&count), 3);
-        assert_eq!(checks.commits(&[], Some(&command)), Ok(Passed::default()));
-        assert!(!k.home.task_dir(&k.cook.id).join("commit-check").exists());
+        assert_eq!(
+            checks.commits(&checkouts, &[], Some(&command)),
+            Ok(Passed::default())
+        );
+        assert!(root.exists());
+        drop(checkouts);
+        assert!(!root.exists(), "the checkouts are removed");
+        let list = super::super::tests::sh(&k.wt, &["worktree", "list"]);
+        assert_eq!(list.lines().count(), 1, "{list}");
+    }
+
+    #[test]
+    fn a_branch_finds_the_build_output_of_the_one_before_and_nothing_else() {
+        let k = Kit::new();
+        k.commit(
+            ".gitignore",
+            "target/\nleft.txt\n",
+            &format!("chore: ignore the build{WHY}"),
+        );
+        let one = k.head();
+        let two = k.commit("lamp.txt", "a lamp\n", &format!("feat: add a lamp{WHY}"));
+        let env = plain_env();
+        let checks = Checks {
+            home: &k.home,
+            task: &k.cook.id,
+            wt: &k.wt,
+            env: &env,
+            until: later(),
+        };
+        let checkouts = Checkouts::new(k.home.root().join("checkouts"), 2);
+        let ran = Ok(Passed {
+            ran: 1,
+            ..Passed::default()
+        });
+        let build = "test ! -e target && mkdir target && touch left.txt";
+        assert_eq!(checks.commits(&checkouts, &[&one], Some(build)), ran);
+        // With two to choose from, the next takes the one that has it.
+        let next = "test -d target && test ! -e left.txt && test -f lamp.txt";
+        assert_eq!(checks.commits(&checkouts, &[&two], Some(next)), ran);
+        // A failure leaves the checkout fit for the next one.
+        let dirty = "echo x > lamp.txt; touch stray.txt; exit 1";
+        assert!(matches!(
+            checks.commits(&checkouts, &[&two], Some(dirty)),
+            Err(NotPassed::Failed(_))
+        ));
+        let clean = "test -d target && test ! -e lamp.txt && test ! -e stray.txt";
+        assert_eq!(checks.commits(&checkouts, &[&one], Some(clean)), ran);
+    }
+
+    #[test]
+    fn the_built_in_check_builds_beside_the_checkout_whatever_the_caller_set() {
+        let k = Kit::new();
+        let sha = k.commit("Cargo.toml", "", &format!("build: add a crate{WHY}"));
+        let bin = k.home.root().join("bin");
+        std::fs::create_dir_all(&bin).unwrap_or_else(|e| unreachable!("{e}"));
+        let seen = k.home.root().join("seen");
+        crate::test_exe::write(
+            &bin.join("cargo"),
+            &format!(
+                "#!/bin/sh\necho \"$CARGO_TARGET_DIR\" >> '{}'\n",
+                seen.display()
+            ),
+        );
+        let env: Vec<_> = [
+            ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+            ("CARGO_TARGET_DIR", "/elsewhere".to_owned()),
+        ]
+        .into_iter()
+        .map(|(n, v)| (n.into(), v.into()))
+        .collect();
+        let checks = Checks {
+            home: &k.home,
+            task: &k.cook.id,
+            wt: &k.wt,
+            env: &env,
+            until: later(),
+        };
+        let root = k.home.root().join("checkouts");
+        let checkouts = Checkouts::new(root.clone(), 1);
+        assert!(checks.commits(&checkouts, &[&sha], None).is_ok());
+        let ours = root.join("0/target").display().to_string();
+        let said = std::fs::read_to_string(&seen).unwrap_or_default();
+        assert_eq!(
+            said.lines().collect::<Vec<_>>(),
+            [&ours, &ours],
+            "fmt, check"
+        );
+        // The project's own command keeps the caller's.
+        let own = "test \"$CARGO_TARGET_DIR\" = /elsewhere";
+        assert!(checks.commits(&checkouts, &[&sha], Some(own)).is_ok());
+    }
+
+    #[test]
+    fn no_more_branches_than_checkouts_are_checked_at_once() {
+        let checkouts = Checkouts::new(PathBuf::from("/nonexistent/kr"), 2);
+        let (one, two) = (checkouts.take(), checkouts.take());
+        assert_ne!(one.checkout.dir, two.checkout.dir);
+        let (send, got) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let third = checkouts.take();
+                let _ = send.send(third.checkout.dir.clone());
+            });
+            assert!(got.try_recv().is_err(), "both are taken");
+            let freed = one.checkout.dir.clone();
+            drop(one);
+            assert_eq!(got.recv().ok(), Some(freed));
+        });
     }
 
     #[test]

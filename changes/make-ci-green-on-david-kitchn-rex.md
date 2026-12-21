@@ -7,3 +7,5 @@
   it, alone or in a batch; only a conflict leaves it out.
 - `kitchn land` no longer runs a check again because it passed in another
   session: what a cook's `--commits` passed counts at landing.
+- `kitchn land` checks the commits of a batch faster: two branches at once,
+  each reusing what the branch before it built.

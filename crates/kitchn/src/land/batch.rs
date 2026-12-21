@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use kitchn_core::{Home, PassBrief, Role, TaskId, TaskMeta};
 
+use super::commits::Checkouts;
 use super::{
     Checked, Checks, Env, LANDED, Landing, NotPassed, Outcome, Policy, REVIEWED_HEAD,
     REVIEWED_ONTO, Scratch, git, git_remote, is_ancestor, remote_heads, short, target_branch,
@@ -26,6 +27,11 @@ use super::{
 
 /// How many tasks are judged at once: each may build and runs an agent.
 const AT_ONCE: usize = 3;
+
+/// How many branches run their per-commit checks at once, each in a build
+/// folder of its own: one folder would make them wait for each other, and
+/// each folder builds the dependencies once.
+const COMMIT_CHECKS_AT_ONCE: usize = 2;
 
 /// The least time a push gets to be confirmed, past the deadline if need
 /// be: an unconfirmed push is worse than a late one.
@@ -116,24 +122,7 @@ pub fn land(b: &Batch<'_>, cooks: &[TaskMeta]) -> Result<Results> {
         }
     }
     if let Some((_, first, at)) = placed.first() {
-        for (_, cook, p) in &placed {
-            if p.onto != at.onto {
-                bail!(
-                    "{} lands on {}, {} on {}: name one branch with --onto",
-                    first.id,
-                    at.onto,
-                    cook.id,
-                    p.onto
-                );
-            }
-            if p.repository != at.repository {
-                bail!(
-                    "{} and {} are in different repositories: land them apart",
-                    first.id,
-                    cook.id
-                );
-            }
-        }
+        same_place(first, at, &placed)?;
         let branches: Vec<&str> = placed
             .iter()
             .filter_map(|(_, c, _)| c.branch.as_deref())
@@ -146,11 +135,17 @@ pub fn land(b: &Batch<'_>, cooks: &[TaskMeta]) -> Result<Results> {
                 super::commit_of(&at.wt, &format!("refs/heads/{branch}")).ok()
             })
             .collect();
+        let checkouts = Checkouts::new(
+            b.home.task_dir(&first.id).join("land-commits"),
+            COMMIT_CHECKS_AT_ONCE,
+        );
         let judged = each(placed.len(), AT_ONCE, |i| {
             placed
                 .get(i)
-                .map(|(_, cook, _)| super::judge(b, cook, &origin))
+                .map(|(_, cook, _)| super::judge(b, cook, &origin, &checkouts))
         });
+        // Its build output goes before the repository's checks need the disk.
+        drop(checkouts);
         let mut ready = Vec::with_capacity(placed.len());
         let mut out = Vec::new();
         for (((slot, cook, _), judged), head) in placed.iter().zip(judged).zip(heads) {
@@ -199,6 +194,29 @@ pub fn land(b: &Batch<'_>, cooks: &[TaskMeta]) -> Result<Results> {
             (c.id.clone(), result)
         })
         .collect())
+}
+
+/// Refuses a batch whose tasks do not all land where `first` does, at `at`.
+fn same_place(first: &TaskMeta, at: &Place, placed: &[(usize, &TaskMeta, Place)]) -> Result<()> {
+    for (_, cook, p) in placed {
+        if p.onto != at.onto {
+            bail!(
+                "{} lands on {}, {} on {}: name one branch with --onto",
+                first.id,
+                at.onto,
+                cook.id,
+                p.onto
+            );
+        }
+        if p.repository != at.repository {
+            bail!(
+                "{} and {} are in different repositories: land them apart",
+                first.id,
+                cook.id
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Where `cook`'s branch is, and lands with `onto`.

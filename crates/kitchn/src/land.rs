@@ -637,6 +637,19 @@ enum ChecksPassed {
     Cached(crate::check_runs::CheckRun),
 }
 
+/// One check: a command, and what is said and kept of it.
+struct Run<'a> {
+    /// What messages call it.
+    what: &'a str,
+    cmd: Command,
+    /// What the records call it.
+    said: String,
+    /// Where its output goes.
+    log: &'a Path,
+    /// The `CARGO_TARGET_DIR` it gets, over the environment's.
+    target: Option<&'a Path>,
+}
+
 /// What a task's check runs share: where they run and are kept, what they
 /// run with, and until when.
 struct Checks<'a> {
@@ -691,20 +704,31 @@ impl Checks<'_> {
                 short(head)
             )));
         };
-        self.run_in(&scratch, head, "the checks", cmd, said)
+        let run = Run {
+            what: "the checks",
+            cmd,
+            said,
+            log: &dir.with_extension("log"),
+            target: None,
+        };
+        self.run_in(&scratch, head, run)
     }
 
-    /// Runs `cmd`, called `said` in the records and `what` in what is
-    /// said, in the clean checkout `scratch` of `head`; see
+    /// Runs `run` in the clean checkout `scratch` of `head`; see
     /// [`Checks::repository`] for what counts as a pass.
     fn run_in(
         &self,
         scratch: &Scratch,
         head: &str,
-        what: &str,
-        mut cmd: Command,
-        said: String,
+        run: Run<'_>,
     ) -> std::result::Result<ChecksPassed, NotPassed> {
+        let Run {
+            what,
+            mut cmd,
+            said,
+            log,
+            target,
+        } = run;
         let unknown = |did: &str, e: &anyhow::Error| {
             NotPassed::Unknown(format!("{what} {did} on {}: {e:#}", short(head)))
         };
@@ -715,7 +739,6 @@ impl Checks<'_> {
             eprintln!("kitchn: {}: {}", short(head), run.said());
             return Ok(ChecksPassed::Cached(run));
         }
-        let log = scratch.dir.with_extension("log");
         eprintln!(
             "kitchn: running {what} on {} in {}; output: {}",
             short(head),
@@ -724,13 +747,14 @@ impl Checks<'_> {
         );
         cmd.env_clear()
             .envs(clean_env.iter().cloned())
+            .envs(target.map(|t| ("CARGO_TARGET_DIR", t)))
             .current_dir(&scratch.dir);
-        let ended = crate::bounded::logged(&mut cmd, &log, self.until)
+        let ended = crate::bounded::logged(&mut cmd, log, self.until)
             .map_err(|e| unknown("could not run", &e))?;
         match ended {
             crate::bounded::Ended::Exited(status) if status.success() => {}
             crate::bounded::Ended::Exited(status) => {
-                let end = crate::bounded::tail(&log);
+                let end = crate::bounded::tail(log);
                 return Err(NotPassed::Failed(format!(
                     "{what} failed on {} ({status}); the end of the output, all of it in {}:\n{end}",
                     short(head),
@@ -1119,6 +1143,7 @@ fn fixed_layer(
     b: &batch::Batch<'_>,
     cook: &TaskMeta,
     origin: &batch::Origin,
+    checkouts: &commits::Checkouts,
 ) -> Result<std::result::Result<Checked, Outcome>> {
     let (home, policy, onto) = (b.home, b.policy, &origin.onto);
     let wt = cook
@@ -1203,7 +1228,7 @@ fn fixed_layer(
             until: policy.until,
         };
         let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
-        match checks.commits(&shas, policy.commit_check.as_deref()) {
+        match checks.commits(checkouts, &shas, policy.commit_check.as_deref()) {
             Ok(passed) => machine_passed = passed.all(),
             Err(NotPassed::Failed(why)) => refused.push(why),
             // Nothing is known of the commits: not a refusal of them.
@@ -1260,9 +1285,10 @@ fn judge(
     b: &batch::Batch<'_>,
     cook: &TaskMeta,
     origin: &batch::Origin,
+    checkouts: &commits::Checkouts,
 ) -> Result<std::result::Result<Checked, Outcome>> {
     let (home, policy) = (b.home, b.policy);
-    let c = match fixed_layer(b, cook, origin)? {
+    let c = match fixed_layer(b, cook, origin, checkouts)? {
         Ok(c) => c,
         Err(out) => return Ok(Err(out)),
     };

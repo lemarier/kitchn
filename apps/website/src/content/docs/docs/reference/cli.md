@@ -215,8 +215,11 @@ running them again. A failed run is never kept, nor one that changed files
 outside `.gitignore` while it ran, nor a result a cook reports.
 
 Every commit must also pass a fast check of its own, `commitCheckCommand`
-(format and build by default in a Rust repository), run in one clean checkout
-that moves from commit to commit and kept by tree like the others. A failure
+(format and build by default in a Rust repository), kept by tree like the
+others, so a commit that passed is skipped. The branches of a batch take turns
+in two clean checkouts, two branches at once, and each commit builds only what
+changed since the one before it; the default check builds in a folder kitchn
+removes afterwards, whatever `CARGO_TARGET_DIR` says. A failure
 names the commit and shows the output, before any agent runs. A cook runs the
 same check on its branch with `--commits`, which pushes nothing.
 

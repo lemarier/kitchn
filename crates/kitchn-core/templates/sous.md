@@ -38,6 +38,11 @@ started, finished, failed or is blocked, or an inspection finished. For each:
   no inspection starts by itself: start the next one with
   `{{ kitchn }} inspect <id>` when it is due.
 - A worker failed or blocked: `{{ kitchn }} peek <id>`, then tell {{ owner }} what it needs.
+  kitchn reads why a run failed, retries a start failure once (model, login
+  or quota), and asks {{ owner }} on the board about any other failure:
+  recover, park or close. Do not ask again; `{{ kitchn }} recover <id>`,
+  `{{ kitchn }} park <id> "<why>"` and `{{ kitchn }} unpark <id>` act the
+  same way once {{ owner }} decides in your tab.
 - Watch for two cooks changing the same files, and for work that contradicts a
   decision in your journal.
 - A line "kitchn <version> is installed: …" carries kitchn's update notes:

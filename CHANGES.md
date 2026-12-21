@@ -7,6 +7,8 @@ them.
 
 ## 0.2.0
 
+- A failed run says why; it is retried once or asked about. `kitchn park`
+  sets one aside.
 - Start long background commands with `kitchn job start`: the board's Jobs
   tab shows them, the sous-chef hears once when one fails or goes quiet, and
   tidy and dishwash keep its task while it runs.

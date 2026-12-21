@@ -67,9 +67,15 @@ fn an_idle_protected_cooks_build_output_is_trimmed_and_its_source_kept() {
 
     // Recently changed: kept, and `kitchn disk` says when it goes.
     let shown = k.kitchn(&["disk"]).ok("kitchn disk").stdout;
+    // The kitchen's own disk, not the machine's: no pressure.
+    assert!(shown.contains("500 GB free"), "{shown}");
     assert!(shown.contains(&format!("shop {id}: ")), "{shown}");
+    // Minutes, not "0 min": on a busy machine a minute can pass since the
+    // files were written.
     assert!(
-        shown.contains("· trimmed in ") && shown.contains(" h (changed 0 min ago)"),
+        shown.contains("· trimmed in ")
+            && shown.contains(" h (changed ")
+            && shown.contains(" min ago)"),
         "{shown}"
     );
     k.kitchn(&["disk", "--tend"]).ok("kitchn disk --tend");

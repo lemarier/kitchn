@@ -523,11 +523,31 @@ impl Kitchen {
 
     /// Closes a pane as its owner would in Rex: through the fake, so its
     /// process stops and kitchn finds it gone.
+    /// Rex stops a pane's processes as it closes it; the fake Rex only
+    /// signals them, so this waits until its process group has ended:
+    /// kitchn then sees what Rex would leave, not an agent still exiting.
     pub fn close_pane(&self, block: &str) {
+        let group = self.rex_state()["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["block_id"].as_str() == Some(block))
+            .and_then(|b| b["pid"].as_i64())
+            .filter(|p| *p > 0);
         let out = output_within(
             Command::new(self.fakes().join("rex")).args(["block", "close", "-s", block, block]),
         );
         assert!(out.status.success(), "closing {block}");
+        if let Some(group) = group {
+            wait_for(&format!("{block}'s processes to end"), || {
+                let alive = Command::new("kill")
+                    .args(["-0", "--", &format!("-{group}")])
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                (!alive).then_some(())
+            });
+        }
     }
 
     /// Leaves a pane as Rex restores it after a restart: its process
@@ -948,7 +968,18 @@ fn write_fakes(fakes: &Path) {
         );
     }
     write_exe(&fakes.join("gh"), &script(GH));
+    write_exe(&fakes.join("df"), FAKE_DF);
 }
+
+/// A `df` for a disk of 1 TB with 500 GB free, whatever is asked: kitchn's
+/// disk pressure, and what it trims when, must not follow how full the
+/// machine running the tests is.
+const FAKE_DF: &str = "#!/bin/sh
+\
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+\
+echo 'fake 976562500 488281250 488281250 50% /'
+";
 
 /// The repository `shop` under `root/src`, one commit on `main` pushed to
 /// its bare origin `root/remote/shop.git`; on GitHub, see

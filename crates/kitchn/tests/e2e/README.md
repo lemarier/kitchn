@@ -17,7 +17,9 @@ with `just e2e`; `just test` and `just check` run them too. They need
   `git@github.com:acme/shop.git` instead, so kitchn treats it as a GitHub
   repository; git still reaches the bare repository, through a fake `ssh` set
   as `core.sshCommand`;
-- `fakes/` holds the fakes, their state and their logs, and is first on `PATH`.
+- `fakes/` holds the fakes, their state and their logs, and is first on `PATH`;
+  a fake `df` there reports a 1 TB disk with 500 GB free, so disk pressure
+  never follows the machine's own.
 
 Every `kitchn` runs with a cleared environment: `PATH`, `HOME`, `KR_HOME`,
 git's settings from the kitchen only, and `REX_BLOCK` naming the owner's own

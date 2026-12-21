@@ -2,6 +2,7 @@
 
 mod account;
 mod activity;
+mod adopt;
 mod approval;
 mod ask;
 mod azure;
@@ -353,6 +354,29 @@ enum Command {
         /// The agent's model (default: the commis station's).
         #[arg(long)]
         model: Option<String>,
+    },
+    /// Take an open pull request on as a task: its head in a worktree, its
+    /// text, review threads and CI in the brief, attached for the
+    /// heartbeat. Starts nothing without --start; again returns the task.
+    Adopt {
+        /// A folder inside the repository.
+        #[arg(short = 'C', default_value = ".")]
+        dir: std::path::PathBuf,
+        /// Start the cook (else it waits; the next step is printed).
+        #[arg(long)]
+        start: bool,
+        /// Adopt the open pull requests it is stacked on too, bottom-up,
+        /// one task each.
+        #[arg(long)]
+        stack: bool,
+        /// claude or codex (default: the cook station's).
+        #[arg(long)]
+        agent: Option<kitchn_core::Agent>,
+        /// The agent's model (default: the cook station's).
+        #[arg(long)]
+        model: Option<String>,
+        /// The pull request: its number, or its page.
+        pr: String,
     },
     /// Tie a pull request to a cook by hand; the heartbeat then watches it.
     Attach {
@@ -1055,6 +1079,7 @@ fn run(cli: Cli) -> Result<()> {
             },
         ),
         Command::Attach { id, pr } => ci::attach(&id, pr),
+        cmd @ Command::Adopt { .. } => run_adopt(cmd),
         cmd @ (Command::Remember { .. } | Command::Memory { .. }) => run_memory(cmd),
         cmd @ Command::Context { .. } => run_context(cmd),
         Command::Answer {
@@ -1281,6 +1306,29 @@ fn run_expedite(cmd: Command) -> Result<()> {
         agent,
         model,
         again,
+    })
+}
+
+/// `kitchn adopt`.
+fn run_adopt(cmd: Command) -> Result<()> {
+    let Command::Adopt {
+        dir,
+        start,
+        stack,
+        agent,
+        model,
+        pr,
+    } = cmd
+    else {
+        anyhow::bail!("not an adopt command");
+    };
+    adopt::run(&adopt::AdoptArgs {
+        dir: &dir,
+        target: &pr,
+        stack,
+        start,
+        agent,
+        model,
     })
 }
 

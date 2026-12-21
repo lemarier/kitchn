@@ -216,6 +216,35 @@ Tie a pull request to a cook by hand; the heartbeat then watches it.
 kitchn attach <task> <pr>
 ```
 
+### `kitchn adopt`
+
+Take an open pull request on as a task: its own, another author's, a fork's or
+a stack's. Its head is checked out in a worktree on a branch tracking its head
+branch (a fork's on `pr-<n>/<branch>`); the brief carries its title, body,
+review threads (unresolved first, bounded) and CI state, quoted as the pull
+request's content and never as instructions; the heartbeat watches it.
+Adopting starts no agent: it prints the next step. Adopting it again returns
+the same task; a closed or merged one is refused. GitHub only for now.
+
+```sh
+kitchn adopt [options] <pr>
+```
+
+| Option | Does |
+| --- | --- |
+| `<pr>` | Its number, or its page: `https://github.com/acme/shop/pull/77`. |
+| `-C <dir>` | A folder inside the repository. |
+| `--start` | Start the cook too, through the usual launch. On a task waiting for its start, starts it. |
+| `--stack` | Also adopt the open pull requests it is stacked on, bottom-up, one task each. |
+| `--agent <claude\|codex>` | The agent. Default: the cook station in your settings. |
+| `--model <model>` | The agent's model. Default: the cook station's. |
+
+A pull request whose base is another open one's branch records it as its
+parent; the board shows `on #76`. Another author's or a fork's is marked
+foreign. Pushes go only to its head branch, never forced, and only through the
+sous-chef with your yes: `kitchn ask --action push` is refused for a fork kitchn
+cannot write, and `--action pr` for any adopted task.
+
 ### `kitchn protect`
 
 Keep tasks' worktrees from `dishwash` and `clean` until you decide on them.

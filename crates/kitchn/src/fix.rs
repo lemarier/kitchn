@@ -73,29 +73,33 @@ fn latest_review(home: &Home, slug: &str, pr: u64) -> Option<TaskMeta> {
         .max_by(|a, b| a.created_at.cmp(&b.created_at))
 }
 
+/// A comment's author.
 #[derive(Debug, Deserialize)]
-struct Author {
-    login: Option<String>,
+pub(crate) struct Author {
+    pub(crate) login: Option<String>,
 }
 
+/// A review thread's comment.
 #[derive(Debug, Deserialize)]
-struct Comment {
-    author: Option<Author>,
-    body: String,
+pub(crate) struct Comment {
+    pub(crate) author: Option<Author>,
+    pub(crate) body: String,
 }
 
+/// A pull request's review thread, as GitHub's GraphQL API gives it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Thread {
-    is_resolved: bool,
-    path: String,
-    line: Option<u64>,
-    comments: Nodes<Comment>,
+pub(crate) struct Thread {
+    pub(crate) is_resolved: bool,
+    pub(crate) path: String,
+    pub(crate) line: Option<u64>,
+    pub(crate) comments: Nodes<Comment>,
 }
 
+/// A GraphQL list.
 #[derive(Debug, Deserialize)]
-struct Nodes<T> {
-    nodes: Vec<T>,
+pub(crate) struct Nodes<T> {
+    pub(crate) nodes: Vec<T>,
 }
 
 /// Unresolved threads as Markdown: a heading per `path:line`, a line per comment.
@@ -126,6 +130,16 @@ fn threads_markdown(threads: &[Thread]) -> String {
 
 /// Unresolved review threads of a GitHub pull request, as Markdown.
 pub fn github_threads(host: &crate::code_host::CodeHost, slug: &str, pr: u64) -> Result<String> {
+    Ok(threads_markdown(&github_thread_list(host, slug, pr)?))
+}
+
+/// Every review thread of a GitHub pull request, resolved or not (the
+/// first 100, each with its first 20 comments).
+pub(crate) fn github_thread_list(
+    host: &crate::code_host::CodeHost,
+    slug: &str,
+    pr: u64,
+) -> Result<Vec<Thread>> {
     let (o, n) = slug.split_once('/').context("odd repository name")?;
     let query = "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){
         reviewThreads(first:100){nodes{isResolved path line comments(first:20){nodes{author{login} body}}}}}}}";
@@ -143,8 +157,7 @@ pub fn github_threads(host: &crate::code_host::CodeHost, slug: &str, pr: u64) ->
         "--jq",
         ".data.repository.pullRequest.reviewThreads.nodes",
     ])?;
-    let threads: Vec<Thread> = serde_json::from_str(&json).context("reading the review threads")?;
-    Ok(threads_markdown(&threads))
+    serde_json::from_str(&json).context("reading the review threads")
 }
 
 fn has_output(home: &Home, m: &TaskMeta) -> bool {

@@ -151,6 +151,14 @@ pub(crate) fn place(r: &TaskRow) -> Place {
             BAD,
             "failed: look at its terminal, then cook it again or close it".into(),
         ),
+        (TaskState::Blocked(k), _, _) if k == kitchn_core::START => it(
+            "◇",
+            ASK,
+            format!(
+                "adopted, not started: kitchn adopt {} --start",
+                r.pr.map_or_else(|| "?".into(), |n| n.to_string())
+            ),
+        ),
         (TaskState::Blocked(k), _, _) if k != "question" => {
             it("!", ASK, format!("blocked on {k}: answer in its terminal"))
         }
@@ -218,8 +226,10 @@ pub(crate) fn reference(r: &TaskRow) -> Option<String> {
         .rsplit('#')
         .next()
         .filter(|n| *n != "?" && r.what.contains('#'))?;
-    Some(if r.is_cook {
+    Some(if r.is_cook && !r.what.starts_with("cook PR #") {
         format!("#{n}")
+    } else if r.is_cook {
+        format!("PR #{n}")
     } else {
         r.what.clone()
     })

@@ -221,6 +221,10 @@ pub(crate) fn field(path: &Path, key: &str) -> Option<String> {
 /// written as text (no issue) by its title, never `cook #?`.
 fn what(m: &TaskMeta) -> String {
     match m.role {
+        Role::Cook if m.extra.contains_key(crate::adopt::ADOPTED) => format!(
+            "cook PR #{}",
+            m.pr.map_or_else(|| "?".into(), |n| n.to_string())
+        ),
         Role::Cook => m.issue.map_or_else(
             || {
                 format!(
@@ -518,7 +522,9 @@ fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
         branch: m.branch.clone(),
         pr: m.pr,
         step: None,
-        title: m.branch.as_deref().map(branch_title).unwrap_or_default(),
+        title: crate::adopt::board_title(m)
+            .or_else(|| m.branch.as_deref().map(branch_title))
+            .unwrap_or_default(),
         ping,
         heard,
         outcome: (m.role == Role::Cook)

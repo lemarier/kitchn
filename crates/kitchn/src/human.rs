@@ -539,6 +539,9 @@ impl Table {
 pub fn reference(meta: &TaskMeta) -> String {
     match (meta.role, meta.issue, meta.pr) {
         (Role::Cook, Some(n), _) => format!("#{n}"),
+        (Role::Cook, None, Some(n)) if meta.extra.contains_key(crate::adopt::ADOPTED) => {
+            format!("PR #{n}")
+        }
         (Role::Expediter, _, Some(n)) => format!("PR #{n}"),
         _ => meta.id.to_string(),
     }

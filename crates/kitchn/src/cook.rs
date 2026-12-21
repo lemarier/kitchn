@@ -245,7 +245,7 @@ fn refuse_live(home: &Home, rex: &impl Rex, m: &TaskMeta) -> Result<()> {
 }
 
 /// Warns before a new worktree when the disk is nearly full.
-fn disk_check(home: &Home) {
+pub(crate) fn disk_check(home: &Home) {
     let free_gb = run("df", &["-k", &home.root().display().to_string()], None)
         .ok()
         .and_then(|t| {
@@ -334,15 +334,16 @@ fn choose_base(
     }
 }
 
-/// The cook's brief, from the template.
-fn render_brief(
+/// The cook's brief, from the template; `adopted` for a cook that
+/// continues a pull request (`kitchn adopt`).
+pub(crate) fn render_brief(
     home: &Home,
     repo: &Repo,
     issue: &IssueView,
     id: &TaskId,
     wt: &Path,
     (branch, base): (&str, &str),
-    stack: Option<&StackInfo>,
+    (stack, adopted): (Option<&StackInfo>, Option<kitchn_core::AdoptedBrief>),
 ) -> Result<String> {
     let standards_dir = install_standards(home.root())?;
     let base_sha = run(
@@ -371,7 +372,8 @@ fn render_brief(
             standards_dir: standards_dir.display().to_string(),
             standards: standards_for(
                 Reader::Cook {
-                    stacked: stack.is_some(),
+                    stacked: stack.is_some()
+                        || adopted.as_ref().is_some_and(|a| a.parent.is_some()),
                 },
                 wt,
             )
@@ -387,6 +389,7 @@ fn render_brief(
             skills: Config::load(home)
                 .map(|c| c.for_project(&repo.project).skills)
                 .unwrap_or_default(),
+            adopted,
         },
         &memory,
     )?)
@@ -556,7 +559,7 @@ fn start(
         &meta.id,
         wt,
         (branch, &plan.base),
-        plan.stack.as_ref(),
+        (plan.stack.as_ref(), None),
     )?;
     kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
     Interactive {
@@ -577,7 +580,7 @@ fn start(
 
 /// The cook's agent and model for a project's `config`: `agent` and
 /// `model` given on the command line, else its cook station's.
-fn cook_worker(
+pub(crate) fn cook_worker(
     config: &Config,
     agent: Option<Agent>,
     model: Option<String>,
@@ -1085,7 +1088,7 @@ mod tests {
             &id,
             &wt,
             ("acme/fix-it", "origin/main"),
-            None,
+            (None, None),
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         let dir = tmp.path().join("home").join("standards");

@@ -311,6 +311,14 @@ pub struct MarkedDone {
 /// not open.
 pub const LAUNCH_FAILED: &str = "launch_failed";
 
+/// The record's mark (in [`TaskMeta::extra`]) for a task made without a
+/// pane that waits for the owner to start it (`kitchn adopt` without
+/// `--start`).
+pub const AWAITING_START: &str = "awaiting_start";
+
+/// The [`crate::TaskState::Blocked`] kind of a task that waits to be started.
+pub const START: &str = "start";
+
 impl TaskMeta {
     /// A field kitchn keeps as text in [`TaskMeta::extra`], such as `goal` or
     /// `requested_by`; numbers are given as text too.
@@ -333,6 +341,13 @@ impl TaskMeta {
     #[must_use]
     pub fn launch_failed(&self) -> bool {
         self.extra.get(LAUNCH_FAILED) == Some(&serde_json::Value::Bool(true))
+    }
+
+    /// Whether the task waits for the owner to start it: no pane was ever
+    /// asked for ([`AWAITING_START`]).
+    #[must_use]
+    pub fn awaiting_start(&self) -> bool {
+        self.extra.get(AWAITING_START) == Some(&serde_json::Value::Bool(true))
     }
 }
 

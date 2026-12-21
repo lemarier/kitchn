@@ -510,6 +510,13 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
             seen(TaskState::Done, Cause::NoPane, Mark::MarkedDone)
         } else if !meta.is_open() || meta.launch_failed() {
             seen(TaskState::Failed, Cause::NoPane, Mark::Missing)
+        } else if meta.awaiting_start() {
+            // Made without a pane on purpose: it waits for the owner.
+            seen(
+                TaskState::Blocked(crate::START.into()),
+                Cause::NoPane,
+                Mark::Missing,
+            )
         } else {
             seen(TaskState::Starting, Cause::NoPane, Mark::Missing)
         });
@@ -1234,6 +1241,53 @@ mod tests {
         let mut odd = m;
         odd.extra
             .insert(crate::task::LAUNCH_FAILED.into(), "yes".into());
+        assert_eq!(
+            observe(&home, &odd, &agent("idle")).ok(),
+            Some(TaskState::Starting)
+        );
+    }
+
+    #[test]
+    fn a_task_awaiting_its_start_waits_on_the_owner_until_launched() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.block = None;
+        m.extra
+            .insert(crate::task::AWAITING_START.into(), true.into());
+        assert_eq!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Blocked("start".into()))
+        );
+        // A failed launch still reads failed, and done reads done.
+        let mut failed = m.clone();
+        failed
+            .extra
+            .insert(crate::task::LAUNCH_FAILED.into(), true.into());
+        assert_eq!(
+            observe(&home, &failed, &agent("idle")).ok(),
+            Some(TaskState::Failed)
+        );
+        let mut done = m.clone();
+        done.done = Some(crate::task::MarkedDone {
+            at: "2026-12-21T00:00:00Z".into(),
+            why: "merged".into(),
+        });
+        assert_eq!(
+            observe(&home, &done, &agent("idle")).ok(),
+            Some(TaskState::Done)
+        );
+        // Once its pane opened, the mark no longer counts.
+        m.block =
+            Some(crate::task::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}")));
+        assert_ne!(
+            observe(&home, &m, &agent("idle")).ok(),
+            Some(TaskState::Blocked("start".into()))
+        );
+        // A mark that is not `true` is no mark.
+        let mut odd = failed;
+        odd.extra.remove(crate::task::LAUNCH_FAILED);
+        odd.extra
+            .insert(crate::task::AWAITING_START.into(), "yes".into());
         assert_eq!(
             observe(&home, &odd, &agent("idle")).ok(),
             Some(TaskState::Starting)

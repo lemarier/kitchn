@@ -27,8 +27,8 @@ pub use activity::{
 };
 pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{
-    Briefs, ContextBrief, CookBrief, EarlierVerdict, ExpediteBrief, Finding, FixBrief,
-    InspectBrief, IssueDraftBrief, Notes, PassBrief, PlanBrief, ResearchBrief, SousBrief,
+    AdoptedBrief, Briefs, ContextBrief, CookBrief, EarlierVerdict, ExpediteBrief, Finding,
+    FixBrief, InspectBrief, IssueDraftBrief, Notes, PassBrief, PlanBrief, ResearchBrief, SousBrief,
     StackInfo, demote_headings, without_memory,
 };
 pub use config::{
@@ -64,7 +64,9 @@ pub use state::{
     Staged, TaskState, collect, modified_secs, new_work_at, observe, observe_why, output_path,
     stage, state_of, state_why,
 };
-pub use task::{Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, TaskId, TaskMeta};
+pub use task::{
+    AWAITING_START, Agent, BlockId, LAUNCH_FAILED, MarkedDone, Role, START, TaskId, TaskMeta,
+};
 pub use time::{
     now_utc, now_utc_millis, now_utc_precise, unix_from_utc, unix_nanos_from_utc, utc_from_unix,
 };

@@ -107,9 +107,16 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
         bail!("the question is empty");
     }
     let options = checked_options(options, recommend)?;
-    if let Some(about) = &offer.about {
-        home.load(&TaskId::new(about)?)
-            .with_context(|| format!("--about {about}: no such task"))?;
+    let subject = match &offer.about {
+        Some(about) => Some(
+            home.load(&TaskId::new(about)?)
+                .with_context(|| format!("--about {about}: no such task"))?,
+        ),
+        None => home.load(&TaskId::new(&raw)?).ok(),
+    };
+    // A push question about an adopted pull request keeps to its rules.
+    if let (Some(m), Some(action)) = (&subject, offer.action) {
+        crate::adopt::push_gate(m, action)?;
     }
     let asking = kitchn_core::Asking {
         text: &text,

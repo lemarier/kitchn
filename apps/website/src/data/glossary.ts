@@ -55,6 +55,11 @@ export const glossary: Term[] = [
     meaning: "An agent that researches a question, read only, or drafts the project context.",
   },
   {
+    term: "Pass",
+    meaning:
+      "An agent that reads the commits about to be pushed, read only, and passes the history or sends it back. Nothing is pushed on a send back.",
+  },
+  {
     term: "Gardener",
     meaning: "An agent that turns a goal into a plan and issues, created only after you approve.",
   },

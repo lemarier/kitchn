@@ -60,3 +60,5 @@ them.
   fails loudly; `souschef messages` shows when it was read, `reply <id>` answers.
 - kitchn's logs and records hold no secrets (tokens, keys, credentialed
   URLs) and only the owner can read them.
+- A Pass station in Setup: the agent that judges a history before it is
+  pushed.

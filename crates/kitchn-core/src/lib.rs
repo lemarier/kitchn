@@ -28,8 +28,8 @@ pub use activity::{
 pub use assets::{Card, Reader, install_standards, role_card, standards_for};
 pub use brief::{
     Briefs, ContextBrief, CookBrief, ExpediteBrief, Finding, FixBrief, InspectBrief,
-    IssueDraftBrief, Notes, PlanBrief, ResearchBrief, SousBrief, StackInfo, demote_headings,
-    without_memory,
+    IssueDraftBrief, Notes, PassBrief, PlanBrief, ResearchBrief, SousBrief, StackInfo,
+    demote_headings, without_memory,
 };
 pub use config::{
     AGENT_DEFAULT, CODEX_DEFAULT_MODEL, Config, KITCHN_DEFAULT, Post, ProjectConfig, Station,

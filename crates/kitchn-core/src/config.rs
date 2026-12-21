@@ -146,17 +146,20 @@ pub enum Post {
     Commis,
     /// Plans and keeps issues tidy.
     Gardener,
+    /// Reads the commits about to be pushed and judges their history.
+    Pass,
 }
 
 impl Post {
     /// Every post, in the brigade's order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::SousChef,
         Self::Cook,
         Self::Inspector,
         Self::Expediter,
         Self::Commis,
         Self::Gardener,
+        Self::Pass,
     ];
 
     /// Its name on screen.
@@ -169,6 +172,7 @@ impl Post {
             Self::Expediter => "Expediter",
             Self::Commis => "Commis",
             Self::Gardener => "Gardener",
+            Self::Pass => "Pass",
         }
     }
 
@@ -182,6 +186,7 @@ impl Post {
             Self::Expediter => "Reviews pull requests.",
             Self::Commis => "Researches a question.",
             Self::Gardener => "Plans and keeps issues tidy.",
+            Self::Pass => "Reads the commits about to land and judges their history.",
         }
     }
 
@@ -193,7 +198,7 @@ impl Post {
             Agent::Codex => CODEX_DEFAULT_MODEL,
             Agent::Claude => match self {
                 Self::SousChef | Self::Cook | Self::Inspector => "opus",
-                Self::Expediter | Self::Commis | Self::Gardener => "sonnet",
+                Self::Expediter | Self::Commis | Self::Gardener | Self::Pass => "sonnet",
             },
         }
     }
@@ -205,7 +210,9 @@ impl Post {
         match self {
             Self::Inspector => None,
             Self::Expediter => Some(Agent::Codex),
-            Self::SousChef | Self::Cook | Self::Commis | Self::Gardener => Some(Agent::Claude),
+            Self::SousChef | Self::Cook | Self::Commis | Self::Gardener | Self::Pass => {
+                Some(Agent::Claude)
+            }
         }
     }
 }
@@ -250,6 +257,9 @@ pub struct Stations {
     /// Issue upkeep.
     #[serde(skip_serializing_if = "Station::is_unset")]
     pub gardener: Station,
+    /// The pass: judges a history before it is pushed.
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub pass: Station,
 }
 
 impl Stations {
@@ -263,6 +273,7 @@ impl Stations {
             Post::Expediter => &self.expediter,
             Post::Commis => &self.commis,
             Post::Gardener => &self.gardener,
+            Post::Pass => &self.pass,
         }
     }
 
@@ -275,6 +286,7 @@ impl Stations {
             Post::Expediter => &mut self.expediter,
             Post::Commis => &mut self.commis,
             Post::Gardener => &mut self.gardener,
+            Post::Pass => &mut self.pass,
         }
     }
 
@@ -288,6 +300,7 @@ impl Stations {
             expediter: self.expediter.overridden_by(&over.expediter),
             commis: self.commis.overridden_by(&over.commis),
             gardener: self.gardener.overridden_by(&over.gardener),
+            pass: self.pass.overridden_by(&over.pass),
         }
     }
 
@@ -306,6 +319,7 @@ impl Stations {
             expediter: d(&self.expediter, &base.expediter),
             commis: d(&self.commis, &base.commis),
             gardener: d(&self.gardener, &base.gardener),
+            pass: d(&self.pass, &base.pass),
         }
     }
 
@@ -995,8 +1009,9 @@ mod tests {
         assert_eq!(s.gardener.model.as_deref(), Some("m5"));
         assert_eq!(
             Post::ALL.map(|p| s.get(p).model.clone().unwrap_or_default()),
-            ["m0", "m1", "m2", "m3", "m4", "m5"]
+            ["m0", "m1", "m2", "m3", "m4", "m5", "m6"]
         );
+        assert_eq!(s.pass.model.as_deref(), Some("m6"));
         assert_eq!(
             Post::ALL.map(Post::default_agent),
             [
@@ -1005,8 +1020,28 @@ mod tests {
                 None,
                 Some(Agent::Codex),
                 Some(Agent::Claude),
+                Some(Agent::Claude),
                 Some(Agent::Claude)
             ]
+        );
+    }
+
+    #[test]
+    fn the_pass_runs_on_sonnet_or_codex_default_unless_a_station_says_otherwise() {
+        let mut c = Config::default();
+        assert_eq!(
+            c.worker(Post::Pass, None, None, Agent::Claude),
+            (Agent::Claude, Some("sonnet".to_owned()))
+        );
+        c.stations.pass.agent = Some(Agent::Codex);
+        assert_eq!(
+            c.worker(Post::Pass, None, None, Agent::Claude),
+            (Agent::Codex, Some(CODEX_DEFAULT_MODEL.to_owned()))
+        );
+        c.stations.pass.model = Some(AGENT_DEFAULT.into());
+        assert_eq!(
+            c.worker(Post::Pass, None, None, Agent::Claude),
+            (Agent::Codex, None)
         );
     }
 

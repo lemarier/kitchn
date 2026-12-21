@@ -39,6 +39,8 @@ pub enum RunRole {
     Gardener,
     /// Drafts an issue with the owner (`kitchn issue draft`).
     IssueDrafter,
+    /// Judges a history before it is pushed.
+    Pass,
 }
 
 impl RunRole {
@@ -53,6 +55,7 @@ impl RunRole {
             Self::Commis => "commis",
             Self::Gardener => "gardener",
             Self::IssueDrafter => "issue-drafter",
+            Self::Pass => "pass",
         }
     }
 }
@@ -72,6 +75,7 @@ impl From<Post> for RunRole {
             Post::Expediter => Self::Expediter,
             Post::Commis => Self::Commis,
             Post::Gardener => Self::Gardener,
+            Post::Pass => Self::Pass,
         }
     }
 }

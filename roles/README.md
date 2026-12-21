@@ -1,6 +1,6 @@
 # Kitchen roles
 
-The eight cards in this directory are generic responsibility and evidence
+The nine cards in this directory are generic responsibility and evidence
 contracts. They start no processes and grant no authority. House specializations
 and repository instructions are loaded separately from task-pinned revisions.
 

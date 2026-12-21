@@ -18,6 +18,7 @@
                                   type a model…
     Commis            claude    — sonnet                                                                           kitchn default (sonnet)
     Gardener          claude    — sonnet                                                                           kitchn default (sonnet)
+    Pass              claude    — sonnet                                                                           kitchn default (sonnet)
     — a default, not set here; the inspector takes the agent that did not write it
 
   TOOLS  all found
@@ -26,7 +27,6 @@
   GITHUB ACCOUNTS  2
     ● dana-acme  gh's active account
     ○ dana-personal
-
 
 
 

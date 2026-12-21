@@ -38,13 +38,14 @@ enum Field {
 const MODEL_COLUMN: usize = 2 + 1 + 1 + 18 + 10;
 
 /// The Stations section's rows, one per post.
-const STATIONS: [Field; 6] = [
+const STATIONS: [Field; 7] = [
     Field::Station(Post::SousChef),
     Field::Station(Post::Cook),
     Field::Station(Post::Inspector),
     Field::Station(Post::Expediter),
     Field::Station(Post::Commis),
     Field::Station(Post::Gardener),
+    Field::Station(Post::Pass),
 ];
 
 /// `head` followed by the Stations section.
@@ -60,7 +61,7 @@ const fn with_stations<const N: usize, const M: usize>(head: [Field; N]) -> [Fie
 
 impl Field {
     /// The global settings.
-    const GLOBAL: [Self; 11] = with_stations([
+    const GLOBAL: [Self; 12] = with_stations([
         Self::Owner,
         Self::GhUser,
         Self::Prefix,
@@ -68,12 +69,12 @@ impl Field {
         Self::Palette,
     ]);
     /// The global settings, inside the board.
-    const GLOBAL_NO_PALETTE: [Self; 10] =
+    const GLOBAL_NO_PALETTE: [Self; 11] =
         with_stations([Self::Owner, Self::GhUser, Self::Prefix, Self::MinFree]);
     /// One project's overrides.
-    const PROJECT: [Self; 8] = with_stations([Self::GhUser, Self::Prefix]);
+    const PROJECT: [Self; 9] = with_stations([Self::GhUser, Self::Prefix]);
     /// One project's overrides when it is not on GitHub: no gh account.
-    const PROJECT_NOT_GITHUB: [Self; 7] = with_stations([Self::Prefix]);
+    const PROJECT_NOT_GITHUB: [Self; 8] = with_stations([Self::Prefix]);
 
     const fn label(self) -> &'static str {
         match self {
@@ -1609,10 +1610,10 @@ mod tests {
         press(&mut f, KeyCode::Down);
         press(&mut f, KeyCode::Right);
         typed(&mut f, "claude-fable-5-2");
-        for _ in 0..4 {
+        for _ in 0..5 {
             assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Continue);
         }
-        assert_eq!(f.field(), Field::Station(Post::Gardener));
+        assert_eq!(f.field(), Field::Station(Post::Pass));
         assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Save);
         let (c, palette) = f
             .result(&Config::default())
@@ -1926,6 +1927,10 @@ mod tests {
         assert!(row("Expediter").ends_with("global"), "{lines:#?}");
         assert!(
             row("Gardener").ends_with("kitchn default (sonnet)"),
+            "{lines:#?}"
+        );
+        assert!(
+            row("Pass").ends_with("kitchn default (sonnet)"),
             "{lines:#?}"
         );
         assert!(row("TOOLS").contains("all found"), "{lines:#?}");

@@ -44,6 +44,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("research.md", include_str!("../templates/research.md")),
     ("context.md", include_str!("../templates/context.md")),
     ("plan.md", include_str!("../templates/plan.md")),
+    ("pass.md", include_str!("../templates/pass.md")),
 ];
 
 /// The brief templates, parsed once.
@@ -183,6 +184,27 @@ pub struct InspectBrief {
     pub standards: Vec<String>,
     /// The result under inspection (untrusted).
     pub artifact: String,
+}
+
+/// What the pass's brief says: the commits a landing would push.
+#[derive(Debug, Clone, Serialize)]
+pub struct PassBrief {
+    /// The cook whose branch lands.
+    pub subject: String,
+    /// The checkout to read.
+    pub worktree: String,
+    /// The branch it lands on.
+    pub onto: String,
+    /// That branch's head on the remote: the range starts after it.
+    pub target: String,
+    /// The commit that would be pushed.
+    pub head: String,
+    /// How many commits the range holds.
+    pub count: usize,
+    /// The pass role card.
+    pub role_card: String,
+    /// `git log --reverse -p` of the range (untrusted), cut to a bound.
+    pub log: String,
 }
 
 /// What an expediter's brief says.
@@ -824,6 +846,31 @@ mod tests {
     }
 
     #[test]
+    fn pass_brief_judges_history_read_only_and_asks_for_a_verdict() {
+        let brief = pass_brief();
+        let text = Briefs::new()
+            .and_then(|b| b.render("pass.md", &brief, &Notes::default()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "# Pass brief: shop-basket",
+            "2 commits onto `main`, aaa..bbb",
+            "# Pass\n\nResponsibility: Judge the history",
+            "- Read only.",
+            "git log --reverse -p aaa..bbb",
+            "Judge\n  the history, not the code",
+            "Verdict: pass | send back",
+            "{{ not a tag }}",
+        ] {
+            assert!(text.contains(want), "missing {want:?}");
+        }
+        let one = PassBrief { count: 1, ..brief };
+        let text = Briefs::new()
+            .and_then(|b| b.render("pass.md", &one, &Notes::default()))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("1 commit onto"), "{text}");
+    }
+
+    #[test]
     fn demote_headings_leaves_text_alone() {
         assert_eq!(demote_headings("# A\nb # c\n## D"), "## A\nb # c\n### D");
         assert_eq!(demote_headings(""), "");
@@ -1038,7 +1085,21 @@ mod tests {
             r("plan.md", b.render("plan.md", &plan, notes)),
             r("issue-draft.md", b.render("issue-draft.md", &draft, notes)),
             r("sous.md", b.render("sous.md", &sous, notes)),
+            r("pass.md", b.render("pass.md", &pass_brief(), notes)),
         ]
+    }
+
+    fn pass_brief() -> PassBrief {
+        PassBrief {
+            subject: "shop-basket".into(),
+            worktree: "/w".into(),
+            onto: "main".into(),
+            target: "aaa".into(),
+            head: "bbb".into(),
+            count: 2,
+            role_card: crate::role_card(crate::Card::Pass),
+            log: "commit bbb\n\n    feat: x {{ not a tag }}".into(),
+        }
     }
 
     #[test]
@@ -1089,7 +1150,7 @@ mod tests {
                 "sous.md" => {
                     "If a turn ends by asking in this tab anyway, kitchn sends you back once: put the question on the board with `/bin/kitchn ask`"
                 }
-                "inspect.md" | "expedite.md" | "research.md" | "context.md" => {
+                "inspect.md" | "expedite.md" | "research.md" | "context.md" | "pass.md" => {
                     "Nobody can answer you during this run: do not end by asking."
                 }
                 // They get the owner's approval in their own terminal.
@@ -1170,6 +1231,7 @@ mod tests {
             ("plan.md", Some("## Standards"), Some("## Authority")),
             ("issue-draft.md", Some("## Rules"), None),
             ("sous.md", Some("## Standards"), None),
+            ("pass.md", Some("## Your role"), Some("## Rules")),
         ];
         let briefs = every_brief_with(&notes);
         assert_eq!(briefs.len(), expected.len());

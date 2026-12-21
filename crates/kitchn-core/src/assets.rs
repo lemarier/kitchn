@@ -24,6 +24,8 @@ pub enum Card {
     Inspector,
     /// `sous-chef.md`.
     SousChef,
+    /// `pass.md`.
+    Pass,
 }
 
 impl Card {
@@ -35,6 +37,7 @@ impl Card {
             Self::Gardener => include_str!("../../../roles/gardener.md"),
             Self::Inspector => include_str!("../../../roles/inspector.md"),
             Self::SousChef => include_str!("../../../roles/sous-chef.md"),
+            Self::Pass => include_str!("../../../roles/pass.md"),
         }
     }
 }

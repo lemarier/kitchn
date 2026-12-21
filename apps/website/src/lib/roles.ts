@@ -30,6 +30,11 @@ const BRIGADE = [
     "Inspector",
     "The other agent: checks a finished result, read only, and tries to break it.",
   ],
+  [
+    "pass",
+    "Pass",
+    "Reads the commits a landing would push, read only, and sends back history that doesn't read well.",
+  ],
   ["gardener", "Gardener", "Keeps issues specified, deduplicated and ready."],
   [
     "dishwasher",

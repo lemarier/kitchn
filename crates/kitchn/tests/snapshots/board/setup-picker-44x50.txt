@@ -20,6 +20,7 @@
                                   type a mod
     Commis            claude    kitchn defau
     Gardener          claude    kitchn defau
+    Pass              claude    kitchn defau
     — a default, not set here; the inspec…
 
   TOOLS  all found
@@ -28,7 +29,6 @@
   GITHUB ACCOUNTS  2
     ● dana-acme  gh's active account
     ○ dana-personal
-
 
 
 

@@ -550,7 +550,11 @@ mod tests {
             Some("# eu overrides: cook codex · luna; gardener sol")
         );
         assert!(!lines.iter().any(|l| l.contains("bare")), "{lines:?}");
-        assert_eq!(stations_summary(&Config::default()).len(), 7);
+        assert_eq!(stations_summary(&Config::default()).len(), 8);
+        assert!(
+            stations_summary(&Config::default())
+                .contains(&"#   pass       claude (default) · sonnet (default)".to_owned())
+        );
     }
 
     #[test]

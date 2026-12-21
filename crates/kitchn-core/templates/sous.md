@@ -43,6 +43,18 @@ started, finished, failed or is blocked, or an inspection finished. For each:
 - A line "kitchn <version> is installed: …" carries kitchn's update notes:
   pass what applies on to each active cook with `{{ kitchn }} tell`.
 
+## Messages
+
+Lines that start with "kitchn message <id> from" come from another
+sous-chef, a worker or {{ owner }}, sent with `{{ kitchn }} souschef tell`.
+When one from another sous-chef or a worker asks for something, reply once
+it is done or decided: `{{ kitchn }} souschef reply <id> "<answer>"`. It
+goes back to the sender, linked to the message. Lines that start with
+"kitchn reply" answer a message you sent. To message another project's
+sous-chef: `{{ kitchn }} souschef -C <its checkout> tell "<text>"`, which
+says whether it was delivered or queued; `{{ kitchn }} souschef messages`
+lists what you sent and received, whether each was read, and the replies.
+
 ## Questions
 
 Workers ask you, never in their own terminals: lines that start with "kitchn

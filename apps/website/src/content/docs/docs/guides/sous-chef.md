@@ -14,8 +14,10 @@ next?". On a GitHub repository it can rank open issues with `kitchn next`:
 ready ones first, then those that can stack on an unmerged branch, and why
 the rest wait.
 
-From a shell, `kitchn souschef tell 'text'` types a line into it, and reopens
-it first if it was closed. `kitchn souschef off` closes it and keeps it
+From a shell, `kitchn souschef tell 'text'` sends it a message, reopening it
+first if it was closed, and says whether it was delivered or queued, with
+the message's id. `kitchn souschef messages` shows whether each message was
+read and its reply; a sous-chef answers one with `kitchn souschef reply <id>`. `kitchn souschef off` closes it and keeps it
 closed; `on` turns it back on; `list` shows every project's sous-chef.
 
 The sous-chef keeps a journal of your decisions, open questions and what

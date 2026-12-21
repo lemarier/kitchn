@@ -42,3 +42,5 @@ them.
 - The gardener and the issue drafter ask the owner on the board before
   creating issues, and create them only after "do all of it", once.
 - Default models per station; `kitchn stats models`.
+- `kitchn souschef tell` prints delivered or queued with a message id and
+  fails loudly; `souschef messages` shows when it was read, `reply <id>` answers.

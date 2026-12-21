@@ -85,5 +85,5 @@ Turn it off with `"askGuard": false` in your
 
 Orders go the other way. `kitchn tell <task> "<text>"` types a line into a
 worker's tab, signed, and records it in the worker's activity feed.
-`kitchn souschef tell "<text>"` does the same for the project's sous-chef,
-reopening it first if it was closed.
+`kitchn souschef tell "<text>"` sends the project's sous-chef a message,
+reopening it first if it was closed, and says whether it was delivered.

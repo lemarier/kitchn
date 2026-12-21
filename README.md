@@ -228,7 +228,8 @@ you may want:
 kitchn status            # open tasks and their state
 kitchn board             # every project's board
 kitchn peek <task>       # a task's latest activity and screen
-kitchn souschef tell 'text'   # type a line into this project's sous-chef
+kitchn souschef tell 'text'   # message this project's sous-chef: delivered or queued, with an id
+kitchn souschef messages      # what it sent and received, read or not, and the replies
 kitchn config            # show or edit your settings
 kitchn context           # draft a project overview for every brief
 kitchn context show      # the accepted one and the draft, as a diff

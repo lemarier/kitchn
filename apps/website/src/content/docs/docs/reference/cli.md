@@ -63,11 +63,22 @@ it, turn it on or off, or list every project's.
 ```sh
 kitchn souschef [-C <dir>] [--force]
 kitchn souschef ensure [-C <dir>] [--force] [--all [--closed <pane>]]
-kitchn souschef tell <text> [-C <dir>] [--force]
+kitchn souschef tell <text> [-C <dir>] [--json]
+kitchn souschef reply <id> <text> [--json]
+kitchn souschef messages [-C <dir>] [--json]
 kitchn souschef on [-C <dir>]
 kitchn souschef off [-C <dir>]
 kitchn souschef list
 ```
+
+`tell` prints `delivered to <project>'s sous-chef (message <id>)` or
+`queued for <project>'s sous-chef: <why> (message <id>)`, and exits non-zero
+with the reason when it cannot send (no such project, the sous-chef off, Rex
+refusing the line). A message counts as read once the receiving agent starts
+a turn after it was typed. `reply` answers a message you received, back to
+its sender, from the replying agent's own pane; `messages` lists what was
+sent and received: queued, delivered, read, or uncertain (kitchn stopped
+while typing it, so it may have arrived; it is never typed twice).
 
 `kitchn sous` is a short name for `kitchn souschef`.
 

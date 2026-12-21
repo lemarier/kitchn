@@ -97,16 +97,22 @@ pub(super) fn draw_system(app: &App, frame: &mut Frame, area: Rect) {
         return;
     };
     frame.render_widget(
-        Paragraph::new(system_lines(snap, usize::from(area.width), app.zone)),
+        Paragraph::new(system_lines(
+            snap,
+            usize::from(area.width),
+            app.zone,
+            &crate::util::now_utc(),
+        )),
         area,
     );
 }
 
-/// The System view's lines in `room` columns.
+/// The System view's lines in `room` columns, at `now` (ISO UTC).
 pub(super) fn system_lines(
     snap: &Snapshot,
     room: usize,
     zone: crate::usage::Zone,
+    now: &str,
 ) -> Vec<Line<'static>> {
     let heading = |t: &str| Line::from(Span::from(t.to_owned()).bold());
     let label = |t: &str| Span::styled(format!("{t:<10}"), quiet());
@@ -184,8 +190,60 @@ pub(super) fn system_lines(
     if snap.events.is_empty() {
         lines.push(Line::from(Span::styled("—", quiet())));
     }
-    for event in &snap.events {
-        lines.extend(look::wrapped(event, room).into_iter().map(Line::from));
+    lines.extend(event_lines(&snap.events, now, room));
+    lines
+}
+
+/// The watcher's events (watch.log lines: time, level, text) in `room`
+/// columns: how long ago, then the text in its level's colour, wrapped
+/// under itself; watch.log keeps the full time. A line not in that shape
+/// shows whole.
+fn event_lines(events: &[String], now: &str, room: usize) -> Vec<Line<'static>> {
+    let parsed: Vec<(String, &str, &str)> = events
+        .iter()
+        .map(|e| {
+            let mut parts = e.splitn(3, ' ');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(at), Some(level), Some(text)) if crate::util::unix_from_utc(at).is_some() => {
+                    (format!("{} ago", look::age(at, now)), level, text)
+                }
+                _ => (String::new(), "info", e.as_str()),
+            }
+        })
+        .collect();
+    let when_w = parsed
+        .iter()
+        .map(|(w, _, _)| look::width(w))
+        .max()
+        .unwrap_or(0);
+    let gap = if when_w == 0 { 0 } else { 2 };
+    // Too narrow for the time beside the text: the text alone.
+    let (when_w, gap) = if when_w + gap + 10 > room {
+        (0, 0)
+    } else {
+        (when_w, gap)
+    };
+    let hang = " ".repeat(when_w + gap);
+    let mut lines = Vec::new();
+    for (when, level, text) in parsed {
+        let colour = match level {
+            "warn" => Some(WARN),
+            "error" => Some(BAD),
+            _ => None,
+        };
+        let rows = super::brief::words(text, "", room.saturating_sub(when_w + gap).max(1));
+        for (i, row) in rows.into_iter().enumerate() {
+            let lead = if i > 0 || when_w == 0 {
+                Span::raw(hang.clone())
+            } else {
+                Span::styled(format!("{when:>when_w$}{}", " ".repeat(gap)), quiet())
+            };
+            let body = match colour {
+                Some(c) => Span::from(row).fg(c),
+                None => Span::from(row),
+            };
+            lines.push(Line::from(vec![lead, body]));
+        }
     }
     lines
 }
@@ -193,6 +251,48 @@ pub(super) fn system_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn events_say_how_long_ago_and_wrap_under_their_text() {
+        let now = "2026-12-21T15:00:00Z";
+        let events = vec![
+            "2026-12-21T14:58:00Z info kitchn: cook #37 done".to_owned(),
+            "2026-12-21T12:00:00Z warn tab not marked unread: kitchn: cannot mark tabs unread in any Rex app".to_owned(),
+        ];
+        let got = text(&event_lines(&events, now, 40));
+        assert_eq!(
+            got,
+            [
+                "2m ago  kitchn: cook #37 done",
+                "3h ago  tab not marked unread: kitchn:",
+                "        cannot mark tabs unread in any",
+                "        Rex app",
+            ]
+        );
+        // A warning is in the warning colour, its time quiet.
+        let lines = event_lines(&events, now, 40);
+        let warn = lines
+            .get(1)
+            .and_then(|l| l.spans.get(1))
+            .and_then(|s| s.style.fg);
+        assert_eq!(warn, Some(WARN));
+        // The full time stays out of the view.
+        assert!(got.iter().all(|l| !l.contains("2026-")));
+    }
+
+    #[test]
+    fn an_event_not_in_shape_shows_whole_and_a_tiny_pane_drops_the_time() {
+        let now = "2026-12-21T15:00:00Z";
+        let odd = vec!["just words".to_owned()];
+        assert_eq!(text(&event_lines(&odd, now, 40)), ["just words"]);
+        assert!(event_lines(&[], now, 40).is_empty());
+        let one = vec!["2026-12-21T14:58:00Z info done and dusted".to_owned()];
+        assert_eq!(text(&event_lines(&one, now, 12)), ["done and", "dusted"]);
+    }
 
     #[test]
     fn a_sous_chef_kitchn_cannot_identify_shows_as_unknown() {
@@ -240,11 +340,12 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(sous_label(&one, false), "● sous-chef 62%");
-        let text: String = system_lines(&one, 80, crate::usage::Zone::utc())
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text: String =
+            system_lines(&one, 80, crate::usage::Zone::utc(), "2026-12-21T15:00:00Z")
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
         assert!(
             text.contains("● shop running · context 62% of 200k"),
             "{text}"

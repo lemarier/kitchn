@@ -251,7 +251,9 @@ The board's header shows the same in the most detail that fits, down to
 tabs it takes a row of its own. `u`, or a tap on it, opens the System
 view: each window's bar, what is left and used, its reset and the time
 until it; disk free (in the warning colour under 10%); the watcher's pid,
-start and last 20 events from `watch.log`; each sous-chef; kitchn's version.
+start and last 20 events from `watch.log`, each with how long ago it
+happened (`2m ago`; the full time stays in the file) and its text in its
+level's colour, wrapped under itself; each sous-chef; kitchn's version.
 
 The watcher writes its events through `kitchn watch-log`, which keeps only
 kitchn's own words: it strips URL user info and queries and replaces

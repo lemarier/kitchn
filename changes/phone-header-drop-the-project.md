@@ -3,4 +3,5 @@
 - The board titles a cook by its brief's first sentence; `b` reads the
   brief, on a phone too.
 - The watcher logs each event once and marks a finished task's tab unread
-  in every Rex app connected, a Mac and a phone alike.
+  in every Rex app connected, a Mac and a phone alike. System shows how long
+  ago each event happened.

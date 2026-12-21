@@ -610,11 +610,18 @@ fn snapshot(project: Option<&str>) -> Snapshot {
             pid: "4242".into(),
             since: Some("Fri Dec 18 09:12:03 2026".into()),
         }),
-        events: vec![
-            "2026-12-18T15:13:40Z info kitchn: cook #37 done".into(),
-            "2026-12-18T15:02:11Z warn kitchn status failed: timed out".into(),
-            "2026-12-18T14:40:05Z info kitchn: review #118 blocked".into(),
-        ],
+        events: [
+            (2, "info kitchn: cook #37 done"),
+            (13, "warn kitchn status failed: timed out"),
+            (
+                24,
+                "warn tab not marked unread: kitchn: cannot mark tabs unread in any Rex app (turn on Remote Control in Rex.app)",
+            ),
+            (46, "info kitchn: review #118 blocked"),
+        ]
+        .into_iter()
+        .map(|(m, e)| format!("{} {e}", ago(m)))
+        .collect(),
         usage: usage(),
         house_read: true,
         jobs: Some(jobs(project)),

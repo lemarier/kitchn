@@ -194,7 +194,7 @@ fn marker(line: &str) -> &str {
 
 /// `line` wrapped at words to `room` columns, its later rows after `hang`,
 /// its own indent kept; a word wider than a row is broken across rows.
-fn words(line: &str, hang: &str, room: usize) -> Vec<String> {
+pub(super) fn words(line: &str, hang: &str, room: usize) -> Vec<String> {
     if line.trim().is_empty() {
         return vec![String::new()];
     }

@@ -21,10 +21,10 @@
  kitchn    0.2.0
 
  Watcher events
- 2026-12-18T15:13:40Z info kitchn: cook #37 done
- 2026-12-18T15:02:11Z warn kitchn status failed: timed out
- 2026-12-18T14:40:05Z info kitchn: review #118 blocked
-
-
+  2m ago  kitchn: cook #37 done
+ 13m ago  kitchn status failed: timed out
+ 24m ago  tab not marked unread: kitchn: cannot mark tabs unread in any Rex app (turn on
+          Remote Control in Rex.app)
+ 46m ago  kitchn: review #118 blocked
 
  esc back   r refresh   [ ] views   q quit

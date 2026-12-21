@@ -387,6 +387,7 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
     crate::ci::watch(&home, &open, confirm);
     let (open, _) = home.open_tasks()?;
     check_idle(&home, &open, confirm);
+    crate::desk::queue::pump(&home, &rex, confirm);
     crate::context::heartbeat(&home, &rex, confirm);
     let (open, _) = home.open_tasks()?;
     for meta in open

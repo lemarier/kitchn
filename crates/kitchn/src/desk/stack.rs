@@ -1,5 +1,6 @@
 //! Stacked pull requests: one whose base is another open one's branch is
-//! reviewed against that one's head.
+//! reviewed against that one's head, and a queue reviews a stack from the
+//! bottom up.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -108,6 +109,31 @@ pub fn parent_of(host: &CodeHost, change: &ChangeHead) -> Result<Lineage> {
     }
 }
 
+/// `numbers` in review order: as given, except that a change comes after
+/// the change it is stacked on when that one is listed too, so each stack
+/// is read from the bottom up where its first member is listed. `parent`
+/// names a change's parent.
+#[must_use]
+pub fn bottom_first(numbers: &[u64], parent: impl Fn(u64) -> Option<u64>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::with_capacity(numbers.len());
+    for n in numbers {
+        // Its chain down to the lowest listed ancestor not yet placed; a
+        // cycle (which the code host never makes) ends the chain.
+        let mut chain = vec![*n];
+        let mut at = *n;
+        while let Some(p) = parent(at).filter(|p| numbers.contains(p) && !chain.contains(p)) {
+            chain.push(p);
+            at = p;
+        }
+        for c in chain.into_iter().rev() {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +191,33 @@ mod tests {
     fn a_parent_with_a_bad_head_is_an_error() {
         let open = vec![(604, "b604".to_owned(), "nope".to_owned())];
         assert!(pick(&change(610, "b604"), open).is_err());
+    }
+
+    #[test]
+    fn a_stack_is_queued_from_the_bottom() {
+        // 610 on 604 on 585; 700 alone.
+        let parent = |n| match n {
+            610 => Some(604),
+            604 => Some(585),
+            _ => None,
+        };
+        assert_eq!(
+            bottom_first(&[610, 604, 700, 585], parent),
+            [585, 604, 610, 700]
+        );
+        assert_eq!(
+            bottom_first(&[700, 610], parent),
+            [700, 610],
+            "parent not queued"
+        );
+    }
+
+    #[test]
+    fn an_empty_or_repeated_list_and_a_cycle_still_end() {
+        assert!(bottom_first(&[], |_| None).is_empty());
+        assert_eq!(bottom_first(&[5, 5, 6], |_| None), [5, 6]);
+        let cycle = |n| Some(if n == 1 { 2 } else { 1 });
+        assert_eq!(bottom_first(&[1, 2], cycle), [2, 1]);
     }
 
     #[test]

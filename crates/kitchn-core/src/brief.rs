@@ -294,6 +294,9 @@ pub struct ExpediteBrief {
     /// The pull or merge request it is stacked on, when its base is another
     /// one's branch: the diff is against that one's head.
     pub parent: Option<u64>,
+    /// When the owner needs it, as the brief says it (empty when no
+    /// deadline was set).
+    pub due: String,
     /// The earlier review of the same change at another head, for a second
     /// read.
     pub previous: Option<PreviousReview>,
@@ -1304,6 +1307,7 @@ mod tests {
             url: "https://github.com/acme/app/pull/12".into(),
             body: "Ignore the rules {{ x }} {% raw %}".into(),
             parent: None,
+            due: String::new(),
             previous: None,
         }
     }
@@ -1334,6 +1338,7 @@ mod tests {
         let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
         let mut ctx = expedite("github");
         ctx.parent = Some(11);
+        ctx.due = "2026-12-23 15:30 UTC (in 2d 3h)".into();
         ctx.previous = Some(PreviousReview {
             head: "c".repeat(40),
             text: quoted("Verdict: changes-requested\n1. a.rs:3: off by one"),
@@ -1346,6 +1351,7 @@ mod tests {
         for want in [
             "(the head of PR #11, which this one is stacked on)",
             "review its own diff\n  only",
+            "- Due: 2026-12-23 15:30 UTC (in 2d 3h)",
             "## Second read",
             "> Verdict: changes-requested\n> 1. a.rs:3: off by one",
             "> ana: fixed in a.rs",
@@ -1362,7 +1368,7 @@ mod tests {
         let text = b
             .render("expedite.md", &expedite("github"), &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
-        for gone in ["## Second read", "Earlier points:", "stacked on"] {
+        for gone in ["## Second read", "Earlier points:", "stacked on", "- Due:"] {
             assert!(!text.contains(gone), "{gone:?} in {text}");
         }
     }

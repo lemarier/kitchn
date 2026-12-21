@@ -208,8 +208,10 @@ enum Command {
         #[command(subcommand)]
         action: IssueAction,
     },
-    /// Review a pull or merge request at its exact head, read only, in a
-    /// detached worktree (once per head without --again).
+    /// Review pull or merge requests at their exact heads, read only, in
+    /// detached worktrees (once per head without --again). One starts now;
+    /// several (or --by) are queued bottom of stack first; none shows the
+    /// queue.
     Expedite {
         /// A folder inside the repository.
         #[arg(short = 'C', default_value = ".")]
@@ -227,8 +229,12 @@ enum Command {
         /// code host names it): refused when origin resolves to another.
         #[arg(long)]
         repo: Option<String>,
-        /// The pull or merge request's number.
-        number: u64,
+        /// When the owner needs the reviews, with its zone:
+        /// "2026-12-23 16:30 CET". Shown on the board and in each brief.
+        #[arg(long)]
+        by: Option<String>,
+        /// The pull or merge requests' numbers.
+        numbers: Vec<u64>,
     },
     /// Print the settled review at a pull or merge request's live head; exits
     /// 1 when there is none. Reviews at older heads are noted as stale.
@@ -1403,7 +1409,8 @@ fn run_expedite(cmd: Command) -> Result<()> {
         model,
         again,
         repo,
-        number,
+        by,
+        numbers,
     } = cmd
     else {
         anyhow::bail!("not an expedite command");
@@ -1411,10 +1418,11 @@ fn run_expedite(cmd: Command) -> Result<()> {
     expedite::run(&expedite::ExpediteArgs {
         dir: &dir,
         repo: repo.as_deref(),
-        number,
+        numbers,
         agent,
         model,
         again,
+        by,
     })
 }
 

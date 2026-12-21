@@ -172,6 +172,13 @@ pub(super) fn system_lines(
         label("kitchn"),
         Span::from(env!("CARGO_PKG_VERSION")),
     ]));
+    if !snap.desk.is_empty() {
+        lines.push(Line::default());
+        lines.push(heading("Review queue"));
+        for entry in &snap.desk {
+            lines.extend(look::wrapped(entry, room).into_iter().map(Line::from));
+        }
+    }
     lines.push(Line::default());
     lines.push(heading("Watcher events"));
     if snap.events.is_empty() {

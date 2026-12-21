@@ -25,14 +25,16 @@ pub struct ExpediteArgs<'a> {
     pub dir: &'a Path,
     /// The repository the request was picked from, when the caller knows it.
     pub repo: Option<&'a str>,
-    /// The pull or merge request.
-    pub number: u64,
+    /// The pull or merge requests: one starts now; several are queued.
+    pub numbers: Vec<u64>,
     /// The reviewing agent (default: the expediter station's, else Codex).
     pub agent: Option<Agent>,
     /// `--model` for the agent.
     pub model: Option<String>,
     /// Review again at a head already reviewed.
     pub again: bool,
+    /// When the owner needs the reviews (`--by`).
+    pub by: Option<String>,
 }
 
 /// How one review starts.
@@ -44,6 +46,8 @@ pub struct StartOpts {
     pub model: Option<String>,
     /// Review again at a head already reviewed.
     pub again: bool,
+    /// When the owner needs it, in seconds since 1970.
+    pub due: Option<u64>,
 }
 
 /// What starting a review did.
@@ -84,7 +88,7 @@ pub fn task_id(repo_name: &str, number: u64, head: &CommitSha) -> Result<TaskId>
 }
 
 /// Refuses a change that is merged or closed.
-fn require_open(change: &ChangeHead) -> Result<()> {
+pub(crate) fn require_open(change: &ChangeHead) -> Result<()> {
     match change.state {
         ChangeState::Open => Ok(()),
         ChangeState::Merged | ChangeState::Closed => {
@@ -375,11 +379,12 @@ fn expediter_card(host: &CodeHost) -> String {
     }
 }
 
-/// What a brief adds to the change itself: the stack and, for a second
-/// read, the earlier review.
+/// What a brief adds to the change itself: the stack, the deadline and,
+/// for a second read, the earlier review.
 #[derive(Debug, Clone, Default)]
 struct Extras {
     parent: Option<u64>,
+    due: String,
     previous: Option<kitchn_core::PreviousReview>,
 }
 
@@ -413,6 +418,7 @@ fn render_brief(
             url: change.url.clone(),
             body: quoted(&change.body),
             parent: extras.parent,
+            due: extras.due,
             previous: extras.previous,
         },
         &memory,
@@ -450,9 +456,9 @@ fn record(
     }
 }
 
-/// Keeps what the desk needs on a review's record: its stack, its patch
-/// and the review it reads again.
-fn mark(meta: &mut TaskMeta, prepared: &Prepared, previous: Option<&TaskId>) {
+/// Keeps what the desk needs on a review's record: its stack, its patch,
+/// its deadline and the review it reads again.
+fn mark(meta: &mut TaskMeta, prepared: &Prepared, due: Option<u64>, previous: Option<&TaskId>) {
     if let Lineage::Stacked(p) = &prepared.lineage {
         meta.extra.insert(desk::PARENT.into(), p.number.into());
         meta.extra
@@ -460,6 +466,9 @@ fn mark(meta: &mut TaskMeta, prepared: &Prepared, previous: Option<&TaskId>) {
     }
     if let Some(id) = &prepared.patch_id {
         meta.extra.insert(desk::PATCH_ID.into(), id.as_str().into());
+    }
+    if let Some(due) = due {
+        meta.extra.insert(desk::DUE.into(), due.into());
     }
     if let Some(prev) = previous {
         meta.extra
@@ -557,18 +566,31 @@ fn unopened(home: &Home, earlier: Option<&TaskMeta>, meta: &mut TaskMeta) -> Res
     }
 }
 
-/// `kitchn expedite`.
+/// `kitchn expedite`: no number shows the queue; several numbers or `--by`
+/// queue them; one starts its review now.
 pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    let repo = Repo::resolve(args.dir)?;
-    same_repo(&repo.host.repo(), args.repo)?;
+    let due = args.by.as_deref().map(desk::due::parse).transpose()?;
     let opts = StartOpts {
         agent: args.agent,
         model: args.model.clone(),
         again: args.again,
+        due,
     };
-    start(&home, &rex, &repo, args.number, &opts).map(drop)
+    match args.numbers.as_slice() {
+        [] => desk::queue::show(&home),
+        [number] if due.is_none() => {
+            let repo = Repo::resolve(args.dir)?;
+            same_repo(&repo.host.repo(), args.repo)?;
+            start(&home, &rex, &repo, *number, &opts).map(drop)
+        }
+        numbers => {
+            let repo = Repo::resolve(args.dir)?;
+            same_repo(&repo.host.repo(), args.repo)?;
+            desk::queue::run_queue(&home, &rex, &repo, numbers, &opts)
+        }
+    }
 }
 
 /// When `change` was re-cut with the same patch as a settled review, its
@@ -584,6 +606,7 @@ pub fn carry_over(
     change: &ChangeHead,
     prepared: &Prepared,
     agent: Agent,
+    due: Option<u64>,
 ) -> Result<Option<Started>> {
     let Some(from) = desk::carried_from(home, rex, repo, change, prepared)? else {
         return Ok(None);
@@ -591,7 +614,7 @@ pub fn carry_over(
     let id = task_id(&repo.name, change.number, &change.head)?;
     let mut meta = record(&id, repo, change, &prepared.base, PathBuf::new(), agent);
     meta.worktree = None;
-    mark(&mut meta, prepared, None);
+    mark(&mut meta, prepared, due, None);
     desk::carry(home, &from, &mut meta)?;
     println!("{id}\tcarried\t{}", output_path(home, &meta).display());
     say(&format!(
@@ -641,7 +664,7 @@ pub fn start(
         eprintln!("kitchn: {why}: #{number} is reviewed against its target branch");
     }
     if !opts.again
-        && let Some(id) = carry_over(home, rex, repo, &change, &prepared, agent)?
+        && let Some(id) = carry_over(home, rex, repo, &change, &prepared, agent, opts.due)?
     {
         return Ok(id);
     }
@@ -657,6 +680,10 @@ pub fn start(
             Lineage::Stacked(p) => Some(p.number),
             Lineage::Root | Lineage::Unknown(_) => None,
         },
+        due: opts
+            .due
+            .map(|d| desk::due::said(d, crate::util::now_secs()))
+            .unwrap_or_default(),
         previous: previous
             .as_ref()
             .map(|p| second_read(home, repo, &change, &prepared.base, p))
@@ -668,7 +695,12 @@ pub fn start(
     // Placed before the record is replaced, so a refusal here leaves none.
     let place = repo_place(rex, &repo.project)?;
     let mut meta = record(&id, repo, &change, &prepared.base, wt.clone(), agent);
-    mark(&mut meta, &prepared, previous.as_ref().map(|p| &p.id));
+    mark(
+        &mut meta,
+        &prepared,
+        opts.due,
+        previous.as_ref().map(|p| &p.id),
+    );
     crate::launch::save_new_in_worktree(home, &meta)?;
     let out = output_path(home, &meta);
     let opened = Headless {

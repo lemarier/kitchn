@@ -203,6 +203,8 @@ struct Snapshot {
     house_read: bool,
     /// Background jobs (`kitchn job`), running ones first; `None` until read.
     jobs: Option<Vec<crate::jobs::JobRow>>,
+    /// The review queue's waiting entries, and why they wait.
+    desk: Vec<String>,
     errors: Vec<String>,
     /// Which round of reads it comes from: the records were read again
     /// when it changes.
@@ -257,7 +259,7 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
             )
         }),
         Role::Expediter => {
-            let notes = crate::desk::note(m);
+            let notes = crate::desk::note(m, crate::util::now_secs());
             let verdict = field(&out, "Verdict:");
             if notes.is_empty() {
                 verdict
@@ -484,6 +486,8 @@ struct Records {
     answered: Vec<QuestionRow>,
     sous: Vec<SousRow>,
     events: Vec<String>,
+    /// The review queue's waiting entries, and why they wait.
+    desk: Vec<String>,
     errors: Vec<String>,
     /// Counts the reads of the records.
     round: u64,
@@ -496,6 +500,10 @@ fn read_records(home: &Home, project: Option<&str>) -> Records {
         events: crate::watch::recent_events(home, system::EVENTS),
         ..Records::default()
     };
+    match crate::desk::queue::load(home) {
+        Ok(q) => records.desk = crate::desk::queue::lines(&q, crate::util::now_secs()),
+        Err(e) => records.errors.push(format!("{e:#}")),
+    }
     match home.open_tasks() {
         Ok((open, bad)) => {
             records.errors.extend(bad.iter().map(ToString::to_string));
@@ -619,6 +627,7 @@ fn assemble(records: &Records, found: &reader::Found) -> Snapshot {
     };
     let mut snap = Snapshot {
         events: records.events.clone(),
+        desk: records.desk.clone(),
         errors: records.errors.clone(),
         round: records.round,
         answered: records.answered.clone(),

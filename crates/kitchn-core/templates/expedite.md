@@ -2,7 +2,8 @@
 
 - Base: {{ base }}{% if parent %} (the head of {{ unit }}{{ parent }}, which this one is stacked on){% endif %}
 - Head: {{ head }} (review exactly this commit)
-- Checkout: {{ worktree }} (detached at head)
+- Checkout: {{ worktree }} (detached at head){% if due %}
+- Due: {{ due }}{% endif %}
 
 ## Your role
 

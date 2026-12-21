@@ -1,6 +1,7 @@
 //! The review desk on a GitHub repository, through the fake `gh`: a review
 //! read again point by point at a new head, a stacked pull request read
-//! against its parent, and a re-cut one carrying its review over.
+//! against its parent, a re-cut one carrying its review over, and a queue
+//! that starts bottom of stack first, two at a time, and waits for usage.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -211,4 +212,120 @@ fn a_new_head_after_a_settled_review_is_read_again_with_its_threads() {
         k.task(&id)["previous"],
         format!("shop-pr604-{}", first.get(..7).unwrap_or_default())
     );
+}
+
+/// Claude's usage as kitchn saved it: one five-hour window, `used` percent
+/// used, resetting in a day.
+fn claude_usage(k: &Kitchen, used: f64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let dir = k.kr_home().join("usage");
+    fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+    fs::write(
+        dir.join("claude.json"),
+        json!({"windows": [{"minutes": 300, "usedPercent": used,
+                            "resetsAt": now + 86_400, "at": now}]})
+        .to_string(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+/// The pull requests whose reviews ran, in the order their agents started.
+fn reviewed(k: &Kitchen) -> Vec<u64> {
+    k.agent_runs()
+        .iter()
+        .filter_map(|r| r["task"].as_str())
+        .filter_map(|t| t.strip_prefix("shop-pr"))
+        .filter_map(|t| t.split('-').next().and_then(|n| n.parse().ok()))
+        .collect()
+}
+
+#[test]
+fn a_queue_starts_bottom_first_two_at_a_time_once_usage_allows() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    // 610 on 604 on 585; 700 alone.
+    let stack = [
+        (585, "ana/a", "main"),
+        (604, "ana/b", "ana/a"),
+        (610, "ana/c", "ana/b"),
+        (700, "ana/d", "main"),
+    ];
+    let mut pulls = Vec::new();
+    for (number, branch, base) in stack {
+        let file = format!("{number}.txt");
+        let head = commit(&k, &work, branch, base, &file, "change\n");
+        publish(&k, &work, number, branch, &head);
+        pulls.push(pr(number, &head, branch, base, ""));
+    }
+    serve(&k, &pulls);
+    claude_usage(&k, 95.0);
+    let run = k
+        .kitchn(&[
+            "expedite",
+            "610",
+            "700",
+            "604",
+            "585",
+            "--agent",
+            "claude",
+            "--by",
+            "2026-12-23 16:30 CET",
+        ])
+        .ok("kitchn expedite with a queue");
+    assert!(
+        run.stdout.contains("queued #585 #604 #610 #700"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        reviewed(&k).is_empty(),
+        "nothing starts under a tenth of usage left"
+    );
+    let shown = k.kitchn(&["expedite"]).ok("the queue");
+    assert!(
+        shown.stdout.contains("claude has 5% left"),
+        "{}",
+        shown.stdout
+    );
+    assert!(
+        shown.stdout.contains("acme/shop #585 queued · "),
+        "{}",
+        shown.stdout
+    );
+
+    claude_usage(&k, 50.0);
+    k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    let shown = k.kitchn(&["expedite"]).ok("the queue");
+    assert_eq!(
+        shown
+            .stdout
+            .lines()
+            .map(|l| l.split(" · ").next().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["acme/shop #610 queued", "acme/shop #700 queued"],
+        "two at a time, bottom first"
+    );
+    let mut first = wait_for("the first two reviewers", || {
+        let runs = reviewed(&k);
+        (runs.len() >= 2).then_some(runs)
+    });
+    first.sort_unstable();
+    assert_eq!(first, [585, 604]);
+    let brief = briefs(&k, 585).pop().unwrap_or_default();
+    assert!(brief.contains("- Due: 2026-12-23 15:30 UTC ("), "{brief}");
+    settled(&k, 585);
+    settled(&k, 604);
+
+    k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    let mut all = wait_for("the other two reviewers", || {
+        let runs = reviewed(&k);
+        (runs.len() >= 4).then_some(runs)
+    });
+    all.sort_unstable();
+    assert_eq!(all, [585, 604, 610, 700]);
+    let shown = k.kitchn(&["expedite"]).ok("the queue");
+    assert_eq!(shown.stdout.trim(), "no reviews queued");
 }

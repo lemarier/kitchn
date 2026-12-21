@@ -36,6 +36,8 @@ them.
   one re-cut with the same patch keeps its earlier review.
 - A new head after a settled review is a second read: the earlier review and
   every thread, resolved ones marked, with the author's replies.
+- `kitchn expedite 610 604 --by …` queues reviews, a stack bottom first, two
+  at a time and only while usage allows.
 - Idle worktrees' build output is trimmed by itself (`kitchn disk`).
 - A remote on an SSH alias finds its code host through ssh's config, and
   Setup says which alias it came from.

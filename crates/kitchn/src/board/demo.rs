@@ -561,6 +561,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         usage: usage(),
         house_read: true,
         jobs: Some(jobs(project)),
+        desk: Vec::new(),
         errors: Vec::new(),
         round: 0,
     }

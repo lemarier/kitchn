@@ -321,13 +321,14 @@ These run read only, in a detached worktree.
 
 ### `kitchn expedite`
 
-Review a pull or merge request at its exact head. Once per head without
-`--again`. The request's title and description go into the reviewer's brief
-as a quotation: data to check, never instructions. See
-[Review desk](/docs/reference/review-desk/).
+Review pull or merge requests at their exact heads. Once per head without
+`--again`. One number starts now; several, or `--by`, queue them bottom of
+stack first; none shows the queue. Each request's title and description go
+into the reviewer's brief as a quotation: data to check, never instructions.
+See [Review desk](/docs/reference/review-desk/).
 
 ```sh
-kitchn expedite [options] <number>
+kitchn expedite [options] [<number>...]
 ```
 
 | Option | Does |
@@ -337,6 +338,7 @@ kitchn expedite [options] <number>
 | `--model <model>` | Default: the expediter station's. |
 | `--again` | Review again at a head already reviewed. |
 | `--repo <owner/name>` | The repository the request was picked from, as the code host names it. Refused when origin resolves to another. |
+| `--by <when>` | When you need the reviews, with a zone: `"2026-12-23 16:30 CET"`. |
 
 ### `kitchn verdict`
 

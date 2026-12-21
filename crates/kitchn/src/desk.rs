@@ -3,9 +3,12 @@
 //! `kitchn expedite` reviews a change at its exact head. The desk adds what
 //! an owner needs around it: a stacked change is reviewed against its
 //! parent's head ([`stack`]); a change re-cut with the same patch keeps its
-//! review ([`carried_from`]); and a new head after a review is read again
-//! against the earlier one.
+//! review ([`carried_from`]); a new head after a review is read again
+//! against the earlier one; and several changes queue with a deadline and
+//! start one or two at a time within the usage limits ([`queue`], [`due`]).
 
+pub mod due;
+pub mod queue;
 pub mod stack;
 
 use std::fs;
@@ -23,6 +26,8 @@ pub const PARENT: &str = "parent";
 pub const PARENT_HEAD: &str = "parent_head";
 /// `git patch-id --stable` of the reviewed diff.
 pub const PATCH_ID: &str = "patch_id";
+/// When the owner needs the review, in seconds since 1970.
+pub const DUE: &str = "due";
 /// The review a second read reads again.
 pub const PREVIOUS: &str = "previous";
 /// The review a re-cut change's record carries over.
@@ -145,9 +150,9 @@ pub fn carry(home: &Home, from: &TaskMeta, meta: &mut TaskMeta) -> Result<()> {
 }
 
 /// What the board adds to a review's line: carried over, stacked, a second
-/// read.
+/// read, and its deadline's countdown.
 #[must_use]
-pub fn note(meta: &TaskMeta) -> Vec<String> {
+pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     let mut out = Vec::new();
     if meta.extra.contains_key(CARRIED_FROM) {
         out.push("re-cut, review carries over".to_owned());
@@ -157,6 +162,9 @@ pub fn note(meta: &TaskMeta) -> Vec<String> {
     }
     if meta.extra.contains_key(PREVIOUS) {
         out.push("second read".to_owned());
+    }
+    if let Some(due) = meta.extra.get(DUE).and_then(serde_json::Value::as_u64) {
+        out.push(due::countdown(due, now));
     }
     out
 }
@@ -200,7 +208,14 @@ mod tests {
     #[test]
     fn the_board_says_a_re_cut_review_carries_over() {
         let m = meta(serde_json::json!({"carried_from": "shop-pr7-1234567", "parent": 6}));
-        assert_eq!(note(&m), ["re-cut, review carries over", "on #6"]);
+        assert_eq!(note(&m, 0), ["re-cut, review carries over", "on #6"]);
+    }
+
+    #[test]
+    fn the_board_counts_down_to_the_deadline() {
+        let m = meta(serde_json::json!({"due": 7_200}));
+        assert_eq!(note(&m, 0), ["due in 2h 0m"]);
+        assert!(note(&meta(serde_json::json!({})), 0).is_empty());
     }
 
     #[test]

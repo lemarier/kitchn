@@ -173,6 +173,11 @@ kitchn cook [options] [<what>]
 | `--model <model>` | The agent's model. Default: the cook station's. |
 | `--base <ref>` | Start the branch from this instead of the default branch or a stack. |
 | `--from <file>` | The task, written out instead of on the command line. |
+| `--now` | Start even when the house is full. Only the owner and the sous-chef can use it. Without it, a full house queues the command (see [Load](/docs/reference/settings/#load)). |
+
+`kitchn inspect`, `expedite` (one request started now; the review desk
+paces its own queue), `fix`, `recover` and `adopt --start` take `--now`
+too.
 
 ### `kitchn inspect`
 
@@ -325,6 +330,43 @@ kitchn reopen [--say <text>] <task>
 ```
 
 `--say` is the first message the reopened cook gets.
+
+### `kitchn pause`
+
+Pause a cook for load: kitchn waits for a turn boundary, telling a cook that
+is mid-turn to commit its work in progress and stop first. It then stops the
+build processes the cook launched and closes its tab. kitchn records each
+cook's conversation id from its first turn (Claude's or Codex's hook), and
+a cook whose conversation is not recorded is not paused: resuming always
+reopens that id.
+
+```sh
+kitchn pause <task> [<why>...]
+```
+
+### `kitchn resume`
+
+Reopen a paused cook in the same conversation, with a note saying when and
+why it was paused. The watcher does this by itself once there is room,
+oldest pause first.
+
+```sh
+kitchn resume <task>
+```
+
+### `kitchn priority`
+
+```sh
+kitchn priority <task> high|normal|low
+```
+
+High-priority tasks are never slowed or paused automatically. Low-priority
+ones go first.
+
+`pause`, `resume`, `priority` and `--now` are for the owner and the
+sous-chef. kitchn tells who is asking from where the command runs, not from
+its environment: a command run under a task's agent, or in a task's pane or
+tab, is that task's, and is refused.
 
 ### `kitchn done`
 
@@ -642,6 +684,18 @@ kitchn status [--json] [<task>...]
 with `--json`, keeps each state and what decided it and notes its changes in
 the task's feed; a done task reads failed only on a second look. The watcher
 runs it this way.
+
+### `kitchn load`
+
+The machine's load and the house's room for agents.
+
+```sh
+kitchn load [--json]
+```
+
+With `--confirm`, which is how the watcher runs it each minute, it also
+records the reading, slows or restores cooks' builds, pauses or resumes a
+cook, and starts queued work that has room.
 
 ### `kitchn board`
 

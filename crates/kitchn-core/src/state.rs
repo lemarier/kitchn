@@ -386,6 +386,22 @@ fn in_place(meta: &TaskMeta, file: &str, collected: PathBuf) -> PathBuf {
     .unwrap_or(collected)
 }
 
+/// The record's mark (in [`TaskMeta::extra`]) for a cook paused for load
+/// (`kitchn pause`); its state reads `blocked:paused` until it resumes.
+pub const PAUSED: &str = "paused";
+
+/// An open task paused for load reads `blocked:paused`: its pane was
+/// closed on purpose and it waits to resume, never failed.
+fn paused(meta: &TaskMeta) -> Option<Observation> {
+    (meta.is_open() && meta.done.is_none() && meta.extra.contains_key(PAUSED)).then(|| {
+        Observation {
+            state: TaskState::Blocked(PAUSED.into()),
+            cause: Cause::Paused,
+            result: Mark::Missing,
+        }
+    })
+}
+
 /// What a state was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
@@ -416,6 +432,8 @@ pub enum Cause {
     /// Claude's screen shows its turn cut by a lost API connection, its
     /// prompt empty.
     ConnectionLost,
+    /// Paused for load (`kitchn pause`): its pane is closed on purpose.
+    Paused,
 }
 
 impl fmt::Display for Cause {
@@ -433,6 +451,7 @@ impl fmt::Display for Cause {
             Self::ProcessUnknown(why) => write!(f, "agent process unknown: {why}"),
             Self::WorkingScreen => f.write_str("its screen shows it working"),
             Self::ConnectionLost => f.write_str("API connection lost mid-turn"),
+            Self::Paused => f.write_str("paused"),
         }
     }
 }
@@ -536,6 +555,9 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
         Role::Gardener => in_place(meta, "plan.md", collected),
         Role::Expediter | Role::Commis | Role::Inspector | Role::Drafter => collected,
     };
+    if let Some(paused) = paused(meta) {
+        return Ok(paused);
+    }
     let Some(block) = &meta.block else {
         return Ok(without_pane(meta));
     };

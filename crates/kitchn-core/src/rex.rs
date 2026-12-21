@@ -413,6 +413,27 @@ impl RexCli {
             })
     }
 
+    /// The tab (window) holding `block`; `None` when Rex lists no such pane.
+    ///
+    /// # Errors
+    /// When `rex` cannot be run or answers something that is not a list.
+    pub fn window_of(&self, block: &BlockId) -> Result<Option<String>> {
+        let b = block.as_str();
+        let Some(text) = self.run(&["block", "ls", "-s", b, "--json", "--short=false"])? else {
+            return Ok(None);
+        };
+        let listed: Listed<BlockRow> = serde_json::from_str(&text).map_err(|e| Error::Rex {
+            command: "block ls".into(),
+            message: e.to_string(),
+        })?;
+        Ok(listed
+            .blocks
+            .into_iter()
+            .find(|r| r.block_id == b)
+            .map(|r| r.window_id)
+            .filter(|w| !w.is_empty()))
+    }
+
     /// Brings a pane's tab to the front; `false` when it is gone.
     ///
     /// # Errors

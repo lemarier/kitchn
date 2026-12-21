@@ -37,6 +37,7 @@ impl Lane {
             Self::Working => "WORKING",
             Self::Settled => "SETTLED",
             Self::Parked => "PARKED",
+            Self::Paused => "PAUSED",
         }
     }
 
@@ -45,7 +46,7 @@ impl Lane {
             Self::NeedsYou => ASK,
             Self::Working => BUSY,
             Self::Settled => GOOD,
-            Self::Parked => crate::palette::WARN,
+            Self::Parked | Self::Paused => crate::palette::WARN,
         }
     }
 }
@@ -104,6 +105,15 @@ fn aside_or_unread(r: &TaskRow) -> Option<(&'static str, ratatui::style::Color, 
                 "‖",
                 crate::palette::WARN,
                 "parked: kitchn unpark brings it back".into(),
+            ));
+        }
+        Some(crate::lane::Aside::Paused) => {
+            return Some((
+                "‖",
+                crate::palette::WARN,
+                r.paused
+                    .clone()
+                    .unwrap_or_else(|| "paused: kitchn resume brings it back".into()),
             ));
         }
         Some(crate::lane::Aside::Superseded) if r.state == TaskState::Failed => {
@@ -512,6 +522,7 @@ mod tests {
             aside: None,
             cause: None,
             read: super::super::StateRead::Read,
+            paused: None,
         }
     }
 

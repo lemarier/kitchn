@@ -19,18 +19,27 @@ pub enum Lane {
     /// Kept aside by the owner (`kitchn park`): worktree and branch kept,
     /// out of the way until `kitchn unpark`.
     Parked,
+    /// Paused for load (`kitchn pause`): its tab closed, waiting to resume
+    /// in its conversation.
+    Paused,
 }
 
 impl Lane {
     /// Every lane, in the order lists show them.
-    pub const ALL: [Self; 4] = [Self::NeedsYou, Self::Working, Self::Settled, Self::Parked];
+    pub const ALL: [Self; 5] = [
+        Self::NeedsYou,
+        Self::Working,
+        Self::Paused,
+        Self::Settled,
+        Self::Parked,
+    ];
 
     /// Whether lists hide it unless asked for everything.
     #[must_use]
     pub const fn hidden(self) -> bool {
         match self {
             Self::Settled | Self::Parked => true,
-            Self::NeedsYou | Self::Working => false,
+            Self::NeedsYou | Self::Working | Self::Paused => false,
         }
     }
 }
@@ -47,6 +56,8 @@ pub const SUPERSEDED_BY: &str = "superseded_by";
 pub enum Aside {
     /// Parked by the owner.
     Parked,
+    /// Paused for load.
+    Paused,
     /// A failed inspection round a later round replaced.
     Superseded,
     /// A failure the owner closed from its question.
@@ -62,6 +73,8 @@ pub fn aside(meta: &TaskMeta) -> Option<Aside> {
         .is_some_and(serde_json::Value::is_object)
     {
         Some(Aside::Parked)
+    } else if meta.is_open() && meta.extra.contains_key(kitchn_core::PAUSED) {
+        Some(Aside::Paused)
     } else if meta.extra_str(SUPERSEDED_BY).is_some() {
         Some(Aside::Superseded)
     } else if crate::incident::closed_by_owner(meta) {
@@ -84,6 +97,7 @@ pub fn placed(
 ) -> Lane {
     match (aside, state) {
         (Some(Aside::Parked), _) => Lane::Parked,
+        (Some(Aside::Paused), _) => Lane::Paused,
         (Some(Aside::Superseded | Aside::Closed), TaskState::Failed)
         | (Some(Aside::Closed), TaskState::Blocked(_)) => Lane::Settled,
         (Some(Aside::Superseded) | None, TaskState::Blocked(_))

@@ -20,6 +20,10 @@ with `just e2e`; `just test` and `just check` run them too. They need
 - `fakes/` holds the fakes, their state and their logs, and is first on `PATH`;
   a fake `df` there reports a 1 TB disk with 500 GB free, so disk pressure
   never follows the machine's own.
+- `load` stands in for the machine's load (`KITCHN_LOAD_FILE`): it reads
+  `idle`, so the kitchen's agents start whatever the machine running the
+  tests is doing. `Kitchen::set_load` changes it (`load 3`, say) for the
+  scenarios about load.
 
 Every `kitchn` runs with a cleared environment: `PATH`, `HOME`, `KR_HOME`,
 git's settings from the kitchen only, and `REX_BLOCK` naming the owner's own

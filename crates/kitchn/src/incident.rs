@@ -637,10 +637,11 @@ fn ask_held(
 }
 
 /// Whether the record keeps `meta` out of the incidents: settled by hand,
-/// parked or superseded.
+/// parked, paused for load or superseded.
 fn left_alone(meta: &TaskMeta) -> bool {
     crate::lane::record_settles(meta)
         || meta.extra.contains_key(PARKED)
+        || meta.extra.contains_key(kitchn_core::PAUSED)
         || meta.extra_str(SUPERSEDED_BY).is_some()
 }
 
@@ -1056,7 +1057,8 @@ fn read_failure(home: &Home, rex: &RexCli, meta: &TaskMeta, seen: &Observation) 
         | kitchn_core::Cause::RexStatus(_)
         | kitchn_core::Cause::ProcessUnknown(_)
         | kitchn_core::Cause::WorkingScreen
-        | kitchn_core::Cause::ConnectionLost => None,
+        | kitchn_core::Cause::ConnectionLost
+        | kitchn_core::Cause::Paused => None,
     };
     // A turn the agent finished in this run (its stop hook), if any.
     let turned = crate::hook::last_turn(home, &meta.id).is_some_and(|t| {

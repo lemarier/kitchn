@@ -79,7 +79,10 @@ local function status(ids)
   return rex.json.decode(r.stdout) or {}
 end
 
+-- A cook paused for load (kitchn pause) is not news for the owner: its feed
+-- and the board say so.
 local function worth_telling(state)
+  if state == "blocked:paused" then return false end
   return state == "done" or state == "failed" or state:find("^blocked") ~= nil
 end
 
@@ -222,3 +225,10 @@ rex.every(300, function() kitchn_detached({ "heartbeat", "--confirm" }) end)
 -- a warning under the floor, finished cooks offered for release; kitchn disk.
 rex.every(300, function() kitchn_detached({ "disk", "--tend" }) end)
 rex.after(5, function() kitchn_detached({ "disk", "--tend" }) end)
+
+-- The machine's load: one reading a minute; cooks' builds slowed while it
+-- stays high and restored once it falls; queued work started when there is
+-- room (kitchn load).
+rex.every(60, function() kitchn_detached({ "load", "--confirm" }) end)
+rex.after(10, function() kitchn_detached({ "load", "--confirm" }) end)
+

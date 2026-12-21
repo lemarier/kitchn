@@ -1,4 +1,4 @@
-//! The System view (usage, disk, the watcher, the sous-chefs, kitchn's
+//! The System view (usage, disk, load and the queue, the watcher, the sous-chefs, kitchn's
 //! version) and, on a phone, the More page that holds the views the tab
 //! row has no room for.
 
@@ -108,6 +108,46 @@ pub(super) fn draw_system(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
+/// The load and what waits for room.
+fn load_lines(snap: &Snapshot, room: usize) -> Vec<Line<'static>> {
+    let label = |t: &str| Span::styled(format!("{t:<10}"), quiet());
+    let mut out = Vec::new();
+    let load = match snap.load {
+        Some(s) if s.over(snap.load_threshold) => Span::from(format!(
+            "{} · over {}",
+            s.short(),
+            crate::load::per_core(u32::from(snap.load_threshold))
+        ))
+        .fg(WARN)
+        .bold(),
+        Some(s) if s.memory == crate::load::Pressure::Critical => {
+            Span::from(s.short()).fg(WARN).bold()
+        }
+        Some(s) => Span::from(s.short()),
+        None => Span::styled("—", quiet()),
+    };
+    out.push(Line::from(vec![label("load"), load]));
+    if !snap.queue.is_empty() {
+        out.push(Line::from(vec![
+            label("queue"),
+            Span::from(format!("{} waiting for room", snap.queue.len())).fg(WARN),
+        ]));
+        for q in &snap.queue {
+            for (i, l) in look::wrapped(q, room.saturating_sub(10))
+                .into_iter()
+                .enumerate()
+            {
+                let indent = if i == 0 { "" } else { "  " };
+                out.push(Line::from(vec![
+                    label(""),
+                    Span::styled(format!("{indent}{l}"), quiet()),
+                ]));
+            }
+        }
+    }
+    out
+}
+
 /// The System view's lines in `room` columns, at `now` (ISO UTC).
 pub(super) fn system_lines(
     snap: &Snapshot,
@@ -132,6 +172,7 @@ pub(super) fn system_lines(
         None => Span::styled("—", quiet()),
     };
     lines.push(Line::from(vec![label("disk"), disk]));
+    lines.extend(load_lines(snap, room));
     match &snap.watcher {
         Some(w) => {
             lines.push(Line::from(vec![

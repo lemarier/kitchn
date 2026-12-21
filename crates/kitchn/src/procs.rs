@@ -106,6 +106,37 @@ fn parse_ps(ps: &str) -> Vec<Proc> {
         .collect()
 }
 
+/// The ancestors of `pid` in `ps -axo pid=,ppid=` output, nearest first,
+/// without `pid` itself; a cycle or a missing parent ends the walk.
+fn ancestors_in(ps: &str, pid: u32) -> Vec<u32> {
+    let parents: BTreeMap<u32, u32> = ps
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut at = pid;
+    while let Some(&parent) = parents.get(&at) {
+        if parent == 0 || parent == pid || out.contains(&parent) {
+            break;
+        }
+        out.push(parent);
+        at = parent;
+    }
+    out
+}
+
+/// This process's ancestors, nearest first.
+///
+/// # Errors
+/// When `ps` cannot be run.
+pub(crate) fn my_ancestors() -> Result<Vec<u32>> {
+    let ps = run("ps", &["-axo", "pid=,ppid="], None)?;
+    Ok(ancestors_in(&ps, std::process::id()))
+}
+
 /// `lsof -d cwd -Fpn` output: each pid's working directory.
 fn parse_cwds(lsof: &str) -> BTreeMap<u32, PathBuf> {
     let mut out = BTreeMap::new();
@@ -203,14 +234,69 @@ pub(crate) fn task_work(
 
 /// Every process on the machine and every working directory, as read at one
 /// time.
-struct Machine {
+pub(crate) struct Machine {
     procs: Vec<Proc>,
     cwds: BTreeMap<u32, PathBuf>,
     /// When `ps` answered, in seconds since 1970: [`Proc::secs`] counts back
     /// from it.
-    at: u64,
+    pub(crate) at: u64,
     /// `lsof` exited 0: every working directory was read.
-    complete: bool,
+    pub(crate) complete: bool,
+}
+
+impl Machine {
+    /// The processes of `worktree`: started in it, and their descendants.
+    pub(crate) fn of_worktree(&self, worktree: &Path) -> Vec<Proc> {
+        owned(&self.procs, &self.cwds, worktree)
+    }
+}
+
+/// Programs that build and test: what kitchn slows under load.
+const BUILDERS: &[&str] = &[
+    "cargo",
+    "rustc",
+    "rustdoc",
+    "clippy-driver",
+    "cargo-clippy",
+    "cc",
+    "c++",
+    "clang",
+    "clang++",
+    "ld",
+    "ld64",
+    "node",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "tsc",
+    "esbuild",
+    "go",
+    "make",
+    "ninja",
+    "swiftc",
+    "xcodebuild",
+];
+
+/// The build processes among `mine`, the processes of one task: its work
+/// that its agent launched (a command of the agent's, never the agent or its
+/// helpers, nor a process someone started in the worktree by hand) and that
+/// runs a build program, and everything under one, such as the test
+/// binaries `cargo test` runs.
+pub(crate) fn builds(mine: &[Proc]) -> Vec<Proc> {
+    let work = work(mine);
+    let roots: BTreeSet<u32> = work
+        .iter()
+        .filter(|p| BUILDERS.contains(&p.program()))
+        .filter(|p| matches!(origin(p, mine), Origin::Command(_)))
+        .map(|p| p.pid)
+        .collect();
+    work.into_iter()
+        .filter(|p| lineage(p, mine).iter().any(|q| roots.contains(&q.pid)))
+        .cloned()
+        .collect()
 }
 
 fn unix_now() -> u64 {
@@ -233,8 +319,14 @@ fn inventory(ps: &str, lsof: &[u8], lsof_ok: bool, at: u64) -> Option<Machine> {
     })
 }
 
+/// A machine read from `ps` and `lsof` text, for tests.
+#[cfg(test)]
+pub(crate) fn fake_machine(ps: &str, lsof: &str, at: u64) -> Option<Machine> {
+    inventory(ps, lsof.as_bytes(), true, at)
+}
+
 /// Every process on the machine and every working directory, now.
-fn read_machine() -> Result<Machine> {
+pub(crate) fn read_machine() -> Result<Machine> {
     let ps = run(
         "ps",
         &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,stat=,command="],
@@ -691,7 +783,7 @@ fn long_running(mine: &[Proc], limit: u64) -> Vec<&Proc> {
 
 /// A process's key in `alerted_procs`: its pid and when it started, in
 /// seconds since 1970 (a reused pid is another process).
-fn proc_key(p: &Proc, now: u64) -> String {
+pub(crate) fn proc_key(p: &Proc, now: u64) -> String {
     format!("{}@{}", p.pid, now.saturating_sub(p.secs))
 }
 
@@ -699,7 +791,7 @@ fn proc_key(p: &Proc, now: u64) -> String {
 pub(crate) const START_SLACK_SECS: u64 = 2;
 
 /// Whether `key` (from [`proc_key`]) is `p`, read at `now`.
-fn same_proc(key: &str, p: &Proc, now: u64) -> bool {
+pub(crate) fn same_proc(key: &str, p: &Proc, now: u64) -> bool {
     let Some((pid, start)) = key.split_once('@') else {
         return false;
     };
@@ -1021,6 +1113,16 @@ pub fn run_stop(task: &str, pid: u32) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ancestors_walk_up_and_stop_at_a_cycle_or_the_top() {
+        let ps = "  1     0\n 50     1\n 60    50\n 70    60\n 80    81\n 81    80\n";
+        assert_eq!(ancestors_in(ps, 70), [60, 50, 1]);
+        assert_eq!(ancestors_in(ps, 1), Vec::<u32>::new());
+        assert_eq!(ancestors_in(ps, 80), [81]);
+        assert_eq!(ancestors_in(ps, 999), Vec::<u32>::new());
+        assert_eq!(ancestors_in("", 70), Vec::<u32>::new());
+    }
+
     const PS: &str = "  100     1 17:49:39   0.0  20480 Ss   /bin/zsh
   200   100 17:49:30   1.2 102400 S+   claude --resume
   300   200    45:00 339.3 512000 R+   /w/i103/target/debug/deps/fstp_api_testkit-e16 --quiet
@@ -1096,6 +1198,29 @@ mod tests {
             Some("/bin/sh ./backfill.sh (40s)")
         );
         assert_eq!(waiting_on(&[]), None);
+    }
+
+    #[test]
+    fn builds_are_build_programs_and_what_runs_under_them_never_agents() {
+        let ps = "  100     1 10:00   0.0  2048 Ss   /bin/zsh
+  200   100 10:00   1.0  2048 S+   claude --resume
+  210   200 09:00   0.0  2048 S    node /x/github-mcp-server.js
+  300   200 01:00  90.0  2048 S    /bin/zsh -c cargo test
+  310   300 01:00  90.0  2048 R    /h/.cargo/bin/cargo test
+  320   310 00:50 300.0  2048 R    /w/t/target/debug/deps/app-1a2b
+  330   310 00:40  99.0  2048 R    rustc --crate-name app
+  400   200 00:30   1.0  2048 S    /bin/zsh -c python3 serve.py
+  410   400 00:30   1.0  2048 S    python3 serve.py
+  500     1 00:30  50.0  2048 R    /h/.cargo/bin/cargo build
+  510   500 00:30  50.0  2048 R    rustc --crate-name by_hand";
+        let procs = parse_ps(ps);
+        // 500 was started in the worktree by hand, not by the agent.
+        let cwds = parse_cwds("p100\nn/w/t\np500\nn/w/t\n");
+        let mine = owned(&procs, &cwds, Path::new("/w/t"));
+        let pids: Vec<u32> = builds(&mine).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [310, 320, 330]);
+        // Another worktree's processes are never its builds.
+        assert!(builds(&owned(&procs, &cwds, Path::new("/w/other"))).is_empty());
     }
 
     #[test]

@@ -362,6 +362,38 @@ pub fn last_run_at(home: &Home, id: &TaskId) -> Option<String> {
         })
 }
 
+/// The file holding when the agent's latest turn started (its prompt hook).
+const PROMPT_AT: &str = "prompt.at";
+
+/// The file holding the conversation the task's agent runs, as its latest
+/// prompt hook gave it.
+const SESSION_ID: &str = "session.id";
+
+/// The conversation a hook's payload names, when it is a UUID (it becomes
+/// an argument of `claude --resume` or `codex resume`).
+fn uuid_session(raw: &str) -> Option<String> {
+    let id = session_of(raw)?;
+    let id = id.trim();
+    uuid::Uuid::parse_str(id).is_ok().then(|| id.to_owned())
+}
+
+/// The conversation a task's agent runs, recorded by its prompt hook from
+/// its first turn on: what a pause resumes.
+#[must_use]
+pub fn recorded_session(home: &Home, id: &TaskId) -> Option<String> {
+    let text = fs::read_to_string(home.task_dir(id).join(SESSION_ID)).ok()?;
+    let text = text.trim();
+    uuid::Uuid::parse_str(text).is_ok().then(|| text.to_owned())
+}
+
+/// When a task's agent last started a turn, if its prompt hook ran.
+#[must_use]
+pub fn last_prompt_at(home: &Home, id: &TaskId) -> Option<String> {
+    let at = fs::read_to_string(home.task_dir(id).join(PROMPT_AT)).ok()?;
+    let at = at.trim();
+    (!at.is_empty()).then(|| at.to_owned())
+}
+
 /// A task's latest turn end, if its agent has a stop hook.
 #[must_use]
 pub fn last_turn(home: &Home, id: &TaskId) -> Option<Turn> {
@@ -692,6 +724,26 @@ fn session_of(raw: &str) -> Option<String> {
     serde_json::from_str::<Session>(raw).ok()?.session_id
 }
 
+/// A turn of task `id`'s agent starts (its prompt hook, with its payload
+/// `raw`): when, and the conversation it runs, are recorded.
+fn turn_started(home: &Home, id: &TaskId, raw: &str) {
+    crate::time_use::log_turn(
+        home,
+        id,
+        &crate::time_use::TurnMark::Prompt {
+            at: kitchn_core::now_utc_millis(),
+        },
+    );
+    let _ = kitchn_core::private::write(
+        home.task_dir(id).join(PROMPT_AT),
+        kitchn_core::now_utc_millis(),
+    );
+    if let Some(session) = uuid_session(raw) {
+        let _ = kitchn_core::private::write(home.task_dir(id).join(SESSION_ID), session);
+    }
+    crate::message::turn_started(home, id);
+}
+
 /// `kitchn hook <phase>`, from Claude Code or Codex. Always succeeds.
 pub fn run_hook(phase: Phase) {
     let mut raw = String::new();
@@ -708,14 +760,7 @@ pub fn run_hook(phase: Phase) {
     let Ok(id) = TaskId::new(&task) else { return };
     // A turn starts: what was typed into the pane before is read.
     if phase == Phase::Prompt {
-        crate::time_use::log_turn(
-            &home,
-            &id,
-            &crate::time_use::TurnMark::Prompt {
-                at: kitchn_core::now_utc_millis(),
-            },
-        );
-        crate::message::turn_started(&home, &id);
+        turn_started(&home, &id, &raw);
         return;
     }
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
@@ -824,6 +869,31 @@ mod tests {
         assert_eq!(dialog_guard(DIALOG_TOOL, cook, false), None, "guard off");
         assert_eq!(dialog_guard("Bash", cook, true), None);
         assert_eq!(dialog_guard("", cook, true), None);
+    }
+
+    #[test]
+    fn the_session_comes_from_the_hook_and_must_be_a_uuid() {
+        let id = "01a288c0-9a5f-7230-a261-ac4276efc766";
+        // Codex's UserPromptSubmit input, cut to what matters.
+        assert_eq!(
+            uuid_session(&format!(
+                r#"{{"session_id":"{id}","turn_id":"t1","hook_event_name":"UserPromptSubmit","prompt":"go"}}"#
+            )),
+            Some(id.to_owned())
+        );
+        assert_eq!(uuid_session(r#"{"prompt":"go"}"#), None);
+        assert_eq!(uuid_session(r#"{"session_id":"--last"}"#), None);
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let task = TaskId::new("acme-i1").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(recorded_session(&home, &task), None);
+        fs::create_dir_all(home.task_dir(&task)).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(home.task_dir(&task).join(SESSION_ID), format!("{id}\n"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(recorded_session(&home, &task).as_deref(), Some(id));
+        fs::write(home.task_dir(&task).join(SESSION_ID), "x; rm -rf /")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(recorded_session(&home, &task), None);
     }
 
     #[test]

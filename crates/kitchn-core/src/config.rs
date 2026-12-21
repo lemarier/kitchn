@@ -49,10 +49,21 @@ pub struct Config {
     /// The board's share of a sous-chef tab, in percent (the agent gets the
     /// rest, below it).
     pub board_share: u8,
-    /// Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`); 0: half the cores.
+    /// Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`); 0: the
+    /// cores shared among [`Config::max_active_agents`] agents, at least 2.
     pub build_jobs: u16,
     /// Parallel tests per test binary (`RUST_TEST_THREADS`); 0: a quarter of the cores.
     pub test_threads: u16,
+    /// At most this many agents work at once; more wait in kitchn's queue
+    /// until one finishes. 0: half the cores, at least 2.
+    pub max_active_agents: u16,
+    /// The 1-minute load average per core, in percent, above which new
+    /// agents wait in the queue and, once it lasts
+    /// [`Config::slow_after_minutes`], cooks' builds are slowed. 0: never.
+    pub load_threshold_percent: u16,
+    /// How long the load stays above its threshold before kitchn slows a
+    /// cook's builds, in minutes (at least 1).
+    pub slow_after_minutes: u16,
     /// A process a task launched that runs longer than this is reported to
     /// its sous-chef (once); 0: never. Nothing is stopped automatically.
     pub process_alert_minutes: u32,
@@ -659,6 +670,9 @@ impl Default for Config {
             board_share: 80,
             build_jobs: 0,
             test_threads: 0,
+            max_active_agents: 0,
+            load_threshold_percent: 150,
+            slow_after_minutes: 3,
             process_alert_minutes: 30,
             job_quiet_minutes: 30,
             quiet_minutes: 30,
@@ -803,13 +817,25 @@ impl Config {
             .unwrap_or(DEFAULT_SUBAGENT_CAP)
     }
 
-    /// Compile jobs per tab: the setting, else half of `cores` (at least 2).
+    /// How many agents may work at once on `cores` cores: the setting, else
+    /// half of them (at least 2).
+    #[must_use]
+    pub fn max_agents(&self, cores: u16) -> u16 {
+        if self.max_active_agents > 0 {
+            self.max_active_agents
+        } else {
+            (cores / 2).max(2)
+        }
+    }
+
+    /// Compile jobs per tab: the setting, else `cores` shared among
+    /// [`Config::max_agents`] agents (at least 2).
     #[must_use]
     pub fn jobs(&self, cores: u16) -> u16 {
         if self.build_jobs > 0 {
             self.build_jobs
         } else {
-            (cores / 2).max(2)
+            (cores / self.max_agents(cores).max(1)).max(2)
         }
     }
 
@@ -852,6 +878,11 @@ impl Config {
                     "subagentCap {cap} is out of range: 1 to {MAX_SUBAGENT_CAP}"
                 )));
             }
+        }
+        if self.slow_after_minutes == 0 {
+            return Err(Error::Invalid(
+                "slowAfterMinutes must be at least 1; set loadThresholdPercent to 0 to stop slowing builds".into(),
+            ));
         }
         if self.memory_max_bytes == 0 {
             return Err(Error::Invalid(
@@ -1729,11 +1760,48 @@ mod tests {
     #[test]
     fn job_limits_follow_the_cores_unless_set() {
         let mut c = Config::default();
-        assert_eq!((c.jobs(12), c.threads(12)), (6, 3));
-        assert_eq!((c.jobs(1), c.threads(1)), (2, 2));
+        // 12 cores: 6 agents at once, 2 compile jobs each.
+        assert_eq!((c.max_agents(12), c.jobs(12), c.threads(12)), (6, 2, 3));
+        assert_eq!((c.max_agents(1), c.jobs(1), c.threads(1)), (2, 2, 2));
+        // 32 cores: 16 agents, still 2 jobs each.
+        assert_eq!((c.max_agents(32), c.jobs(32)), (16, 2));
+        // Fewer agents at once: each gets more of the cores.
+        c.max_active_agents = 3;
+        assert_eq!((c.max_agents(12), c.jobs(12)), (3, 4));
         c.build_jobs = 3;
         c.test_threads = 1;
         assert_eq!((c.jobs(12), c.threads(12)), (3, 1));
+    }
+
+    #[test]
+    fn load_settings_read_from_the_file_and_refuse_a_zero_wait() {
+        let c: Config = serde_json::from_str(
+            r#"{"maxActiveAgents":4,"loadThresholdPercent":200,"slowAfterMinutes":5}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            (
+                c.max_active_agents,
+                c.load_threshold_percent,
+                c.slow_after_minutes
+            ),
+            (4, 200, 5)
+        );
+        assert!(c.validate().is_ok());
+        let d = Config::default();
+        assert_eq!(
+            (
+                d.max_active_agents,
+                d.load_threshold_percent,
+                d.slow_after_minutes
+            ),
+            (0, 150, 3)
+        );
+        let zero: Config = serde_json::from_str(r#"{"slowAfterMinutes":0}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            matches!(zero.validate(), Err(Error::Invalid(m)) if m.contains("slowAfterMinutes"))
+        );
     }
 
     #[test]

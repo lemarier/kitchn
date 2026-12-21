@@ -294,6 +294,7 @@ impl Kitchen {
         let fakes = root.join("fakes");
         write_fakes(&fakes);
         write(&root.join("gitconfig"), GITCONFIG);
+        write(&root.join("load"), "idle\n");
         let repo = make_repo(&root, github);
         let kitchen = Self {
             dir,
@@ -365,6 +366,9 @@ impl Kitchen {
             ("GIT_CONFIG_GLOBAL".into(), at(root.join("gitconfig"))),
             ("KR_NO_COW".into(), "1".into()),
             ("LANG".into(), "C.UTF-8".into()),
+            // The machine's load, as the kitchen reads it: idle unless a
+            // scenario says otherwise (Kitchen::set_load).
+            ("KITCHN_LOAD_FILE".into(), at(root.join("load"))),
         ]
     }
 
@@ -791,6 +795,12 @@ impl Kitchen {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Sets the machine's load as kitchn reads it: `idle`, or `load <per
+    /// core>` with, optionally, `memory <pressure>`.
+    pub fn set_load(&self, reading: &str) {
+        write(&self.root().join("load"), &format!("{reading}\n"));
     }
 
     /// Starts kitchn on the repository, refusing a failure.

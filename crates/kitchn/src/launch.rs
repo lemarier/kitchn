@@ -546,6 +546,7 @@ impl Worker {
     /// run has started whether or not the ledger takes the line, so a
     /// failure is only reported.
     pub fn note_started(&self, home: &Home) {
+        crate::queue::note_started(home, self.run.task());
         let entry = kitchn_core::RunEntry::Started(kitchn_core::RunStarted {
             at: crate::util::now_utc(),
             run: self.run.clone(),
@@ -822,6 +823,36 @@ pub fn spawn_detached(program: &Path, args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_tabs_cap_build_jobs_by_the_agents_allowed_at_once() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let jobs = |config: &str| {
+            std::fs::write(tmp.path().join("config.json"), config)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            tab_env(&home, "acme-i1", tmp.path())
+                .into_iter()
+                .find(|(k, _)| k == "CARGO_BUILD_JOBS")
+                .map(|(_, v)| v)
+        };
+        // As many agents as cores: each gets the floor of 2.
+        assert_eq!(
+            jobs(&format!(r#"{{"maxActiveAgents":{cores}}}"#)).as_deref(),
+            Some("2")
+        );
+        // One agent at a time: it gets every core (at least 2).
+        assert_eq!(
+            jobs(r#"{"maxActiveAgents":1}"#),
+            Some(cores.max(2).to_string())
+        );
+        // A set buildJobs wins.
+        assert_eq!(
+            jobs(r#"{"maxActiveAgents":1,"buildJobs":3}"#).as_deref(),
+            Some("3")
+        );
+    }
 
     #[test]
     fn lua_string_keeps_a_plain_path() {

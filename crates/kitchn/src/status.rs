@@ -231,12 +231,36 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
         ..list
     };
     write!(out, "{}", render(&Look::stdout(), &rows, &asks, list))?;
+    if ids.is_empty() {
+        for line in load_lines(&home) {
+            writeln!(out, "{line}")?;
+        }
+    }
     if ids.is_empty()
         && let Some(line) = crate::dishwash::trash_line(&home)
     {
         writeln!(out, "\n{line}")?;
     }
     Ok(())
+}
+
+/// The machine's load when it is high, and what waits for room, as
+/// `kitchn status` ends with them; nothing when all is calm.
+fn load_lines(home: &Home) -> Vec<String> {
+    let threshold = kitchn_core::Config::load(home)
+        .map(|c| c.load_threshold_percent)
+        .unwrap_or_default();
+    let now = crate::util::now_secs();
+    let history = crate::load::History::read(home);
+    let entries = crate::queue::all(home);
+    let queued = crate::queue::lines(&entries, now);
+    let waiting = entries.iter().filter(|e| e.waits()).count();
+    let Some(head) = crate::load::status_line(history.latest(now), threshold, waiting) else {
+        return queued;
+    };
+    let mut lines = vec![String::new(), head];
+    lines.extend(queued.into_iter().map(|l| format!("  {l}")));
+    lines
 }
 
 /// The rows of `tasks`, each in its lane; `open` holds the inspections a
@@ -346,6 +370,7 @@ const fn heading(lane: Lane) -> &'static str {
         Lane::Working => "WORKING",
         Lane::Settled => "SETTLED",
         Lane::Parked => "PARKED",
+        Lane::Paused => "PAUSED",
     }
 }
 
@@ -355,6 +380,7 @@ fn count(lane: Lane, n: usize) -> String {
         Lane::Working => format!("{n} working"),
         Lane::Settled => format!("{n} settled"),
         Lane::Parked => format!("{n} parked"),
+        Lane::Paused => format!("{n} paused"),
     }
 }
 
@@ -366,7 +392,7 @@ fn task_cells(look: &Look, r: &Row, paths: bool) -> Vec<Cell> {
         Lane::NeedsYou => Tone::Owner,
         Lane::Working => Tone::Work,
         Lane::Settled => Tone::Done,
-        Lane::Parked => Tone::Dim,
+        Lane::Parked | Lane::Paused => Tone::Dim,
     };
     let mut cells = vec![
         look.glyph_cell(Glyph::of_state(&r.state)),

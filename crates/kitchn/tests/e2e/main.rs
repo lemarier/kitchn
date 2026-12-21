@@ -20,6 +20,7 @@ mod identity;
 mod inspection_ends;
 mod jobs;
 mod land;
+mod load;
 mod memory;
 mod messages;
 mod new_project;

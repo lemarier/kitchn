@@ -134,6 +134,8 @@ pub(crate) struct TaskRow {
     cause: Option<String>,
     /// Whether its state is Rex's answer or the one last settled.
     read: StateRead,
+    /// Paused for load: when, and its place in the resume queue.
+    paused: Option<String>,
 }
 
 /// Where a row's state comes from.
@@ -212,6 +214,12 @@ struct Snapshot {
     desk: Vec<String>,
     /// The owner's to-dos (`kitchn todo`), open ones first.
     todos: Vec<crate::todo::TodoRow>,
+    /// The watcher's newest reading of the machine, when fresh.
+    load: Option<crate::load::Sample>,
+    /// The load threshold, in percent per core (0: none).
+    load_threshold: u16,
+    /// What waits for room, as lines, oldest first.
+    queue: Vec<String>,
     errors: Vec<String>,
     /// Which round of reads it comes from: the records were read again
     /// when it changes.
@@ -289,6 +297,20 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
         (Some(b), Role::Cook) if base.is_empty() => b.clone(),
         (Some(b), Role::Cook) => format!("{base} · {b}"),
         _ => base,
+    }
+}
+
+/// `detail` with the task's priority and slowdown marks before it.
+fn with_marks(detail: String, m: &TaskMeta) -> String {
+    let marks = crate::load::marks(m);
+    if marks.is_empty() {
+        return detail;
+    }
+    let marks = marks.join(" · ");
+    if detail.is_empty() {
+        marks
+    } else {
+        format!("{marks} · {detail}")
     }
 }
 
@@ -498,6 +520,12 @@ struct Records {
     /// The review queue's waiting entries, and why they wait.
     desk: Vec<String>,
     errors: Vec<String>,
+    /// The watcher's newest reading of the machine, when fresh.
+    load: Option<crate::load::Sample>,
+    /// The load threshold, in percent per core (0: none).
+    load_threshold: u16,
+    /// What waits for room, as lines, oldest first.
+    queue: Vec<String>,
     /// Counts the reads of the records.
     round: u64,
 }
@@ -507,6 +535,13 @@ fn read_records(home: &Home, project: Option<&str>) -> Records {
     let mut records = Records {
         sous: sous(home, project),
         events: crate::watch::recent_events(home, system::EVENTS),
+        load: crate::load::History::read(home)
+            .latest(crate::util::now_secs())
+            .copied(),
+        load_threshold: kitchn_core::Config::load(home)
+            .map(|c| c.load_threshold_percent)
+            .unwrap_or_default(),
+        queue: crate::queue::lines(&crate::queue::all(home), crate::util::now_secs()),
         ..Records::default()
     };
     match crate::desk::queue::load(home) {
@@ -527,6 +562,11 @@ fn read_records(home: &Home, project: Option<&str>) -> Records {
             roots.sort();
             roots.dedup();
             records.unconfirmed = roots;
+            // The resume order is the house's, every project's.
+            let paused: std::collections::HashMap<String, String> = open
+                .iter()
+                .filter_map(|m| Some((m.id.to_string(), crate::pause::mark(&open, m)?)))
+                .collect();
             let open: Vec<TaskMeta> = open.into_iter().filter(|m| on_board(project, m)).collect();
             records.questions = board_questions(home, project, &open, &records.sous);
             records.answered = answered_questions(home, &open, &records.sous);
@@ -534,7 +574,10 @@ fn read_records(home: &Home, project: Option<&str>) -> Records {
                 .into_iter()
                 .map(|m| {
                     let settled = crate::status::settled_at(home, &m.id);
-                    let row = base_row(home, &m, settled.as_ref().map(|(s, _)| s.clone()));
+                    let row = TaskRow {
+                        paused: paused.get(m.id.as_str()).cloned(),
+                        ..base_row(home, &m, settled.as_ref().map(|(s, _)| s.clone()))
+                    };
                     if let Some((_, at)) = settled {
                         records.settled_at.insert(m.id.to_string(), at);
                     }
@@ -586,11 +629,12 @@ fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
         what: what(m),
         agent: m.agent.to_string(),
         inspection: String::new(),
-        detail: detail(home, m),
+        detail: with_marks(detail(home, m), m),
         block: m.block.as_ref().map(|b| b.as_str().to_owned()),
         is_cook: m.role == Role::Cook,
         state,
         read: StateRead::Reading,
+        paused: None,
     }
 }
 
@@ -649,6 +693,9 @@ fn assemble(records: &Records, found: &reader::Found) -> Snapshot {
             .filter(|l| records.settled_at.get(id).is_none_or(|at| *at <= l.read_at))
     };
     let mut snap = Snapshot {
+        load: records.load,
+        load_threshold: records.load_threshold,
+        queue: records.queue.clone(),
         events: records.events.clone(),
         desk: records.desk.clone(),
         errors: records.errors.clone(),
@@ -867,7 +914,7 @@ impl Snapshot {
             })
             // The parked lane shows only when something is parked.
             .filter(|(lane, items): &(Lane, Vec<Item<'_>>)| {
-                *lane != Lane::Parked || !items.is_empty()
+                !matches!(*lane, Lane::Parked | Lane::Paused) || !items.is_empty()
             })
             .collect()
     }
@@ -2916,6 +2963,7 @@ mod tests {
             aside: None,
             cause: None,
             read: StateRead::Read,
+            paused: None,
         }
     }
 

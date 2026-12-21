@@ -186,6 +186,7 @@ impl Spec {
             aside: crate::lane::aside(&m),
             cause: crate::incident::shown_cause(&m),
             read: super::StateRead::Read,
+            paused: None,
         })
     }
 }
@@ -629,6 +630,17 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         jobs: Some(jobs(project)),
         desk: Vec::new(),
         todos: todos(project),
+        load: Some(crate::load::Sample {
+            at: NOW_SECS,
+            load_milli: 21_600,
+            cores: 12,
+            memory: crate::load::Pressure::Normal,
+            free_disk: Some(182_000_000_000),
+        }),
+        load_threshold: 150,
+        queue: vec![
+            "cook 52 · waiting 4m · load 1.80 per core, over 1.50 (queued-3f2a9c1d)".into(),
+        ],
         errors: Vec::new(),
         round: 0,
     }

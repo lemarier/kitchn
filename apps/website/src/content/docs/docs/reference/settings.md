@@ -72,8 +72,11 @@ Setup does not change the other fields. Set them with `kitchn config edit`.
 | `releaseAfterDays` | `3` | A finished, protected cook whose branch is pushed and this many days old is offered to the owner for release, with those whose pull request merged or closed. `0`: only merged or closed ones. |
 | `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. |
 | `boardShare` | `80` | The board's share of the sous-chef's tab, in percent; the agent gets the rest, below it. Values are held between `20` and `90`. |
-| `buildJobs` | `0` | Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`). `0`: half the cores, at least 2. |
+| `buildJobs` | `0` | Parallel compile jobs per agent tab (`CARGO_BUILD_JOBS`). `0`: the cores shared among `maxActiveAgents` agents, at least 2. |
 | `testThreads` | `0` | Parallel tests per test binary (`RUST_TEST_THREADS`). `0`: a quarter of the cores, at least 2. |
+| `maxActiveAgents` | `0` | At most this many agents work at once. More wait in kitchn's queue and start by themselves, oldest first, when one finishes. `0`: half the cores, at least 2. See [Load](#load). |
+| `loadThresholdPercent` | `150` | The 1-minute load average per core, in percent, above which new agents wait. Sustained over it, cooks' builds are slowed and then cooks are paused. `0`: the load never holds work back. |
+| `slowAfterMinutes` | `3` | How long the load stays over its threshold before kitchn slows a cook's builds. Pausing waits twice as long. At least `1`. |
 | `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef, once. Nothing is stopped automatically. `0`: never. |
 | `jobQuietMinutes` | `30` | A running background job (`kitchn job`) whose log has not changed for this long shows quiet on the board, and its sous-chef is told once. `0`: never. |
 | `quietMinutes` | `30` | A working cook with no ping, screen change or question for this long is asked for a status; still quiet after as long again, its sous-chef is told. `0`: never. |
@@ -206,7 +209,9 @@ kitchn refuses to load settings when:
 - `contextRefreshCommits` or `contextRefreshDays` is `0` (set `contextRefresh`
   to `false` to stop refreshes instead);
 - `ghUser`, global or in a project, is not a GitHub login (letters, digits and
-  single inner dashes, at most 39 characters).
+  single inner dashes, at most 39 characters);
+- `slowAfterMinutes` is `0` (set `loadThresholdPercent` to `0` to stop
+  slowing builds instead).
 
 ## Environment
 
@@ -235,3 +240,42 @@ kitchn sets some variables for the agents and scripts it starts, such as
 `KR_TASK`, `KR_PATH`, `KR_GH_DIR`, `KR_BOARD_NONCE` and `KITCHN_CALLER`. They
 are internal: do not set them yourself. `kitchn land` removes every `KR_*`,
 `REX_*`, `KITCHN_*` and `GIT_CONFIG_*` variable before it runs the checks.
+
+## Load
+
+The watcher reads the machine once a minute (`kitchn load --confirm`): the
+1-minute load average per core, memory pressure and free disk. The board's
+System view shows the reading, and `kitchn status` shows it when it is high.
+
+- **Admission.** `kitchn cook`, `inspect`, `expedite` (one request started
+  now), `fix`, `recover` and `adopt --start` start an agent only while fewer
+  than `maxActiveAgents` work, the load is under `loadThresholdPercent` and
+  memory pressure is not critical. When the load cannot be read, nothing
+  starts ("load unknown"). Otherwise the command waits in the queue and
+  prints its id (`queued-…`). Each start takes its slot at once, so two
+  commands never share the last one, and holds it while its command runs.
+  The watcher runs it once there is room, oldest first, at most two a
+  minute. `--now` starts it anyway; only the owner and the sous-chef can use
+  it. A cook's inspection of its own work runs on the cook's slot and never
+  waits. `kitchn wait queued-…` waits for the task it starts.
+- **Slowing.** When the load stays over the threshold for
+  `slowAfterMinutes`, kitchn moves the build processes of one cook (cargo,
+  rustc, node and what runs under them) to macOS's background band with
+  `taskpolicy`, one cook a minute. Low-priority cooks go first, then the
+  newest. Agents are never touched, and neither are processes a task did not
+  launch. The builds go back to normal once the load falls under four fifths
+  of the threshold; a process that cannot be restored stays listed as
+  slowed, with the error, and is tried again each minute. Each change is
+  noted in the task's feed and shown on the board as "slowed: load".
+- **Pausing.** When the load stays over the threshold for twice
+  `slowAfterMinutes`, kitchn pauses one cook at a time. It waits until the
+  cook is idle at its prompt. A cook in the middle of a turn is first told
+  to commit its work in progress and stop, and the pause waits up to 15
+  minutes for that. kitchn then stops the build processes the cook launched
+  and closes its tab, keeping its conversation. Once the load is calm and an
+  agent slot is free, kitchn resumes the oldest paused cook in that same
+  conversation. A cook with an open question or a push waiting for you is
+  never paused. The board lists paused cooks under PAUSED with their place
+  in the resume order.
+- **Priority.** `kitchn priority <task> high|normal|low`. A high-priority
+  task is never slowed or paused automatically.

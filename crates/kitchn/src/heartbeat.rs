@@ -353,6 +353,7 @@ fn check_idle(home: &Home, rex: &impl Rex, open: &[TaskMeta], confirm: bool) {
             && m.block.is_some()
             && m.done.is_none()
             && m.extra_str("closed_at").is_none()
+            && !m.extra.contains_key(kitchn_core::PAUSED)
     }) {
         let Some(turn) = crate::hook::last_turn(home, &meta.id) else {
             continue;

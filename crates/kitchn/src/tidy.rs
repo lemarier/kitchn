@@ -793,7 +793,7 @@ fn is_cook_conversation(text: &str) -> bool {
 
 /// The id of the newest cook conversation in `wt` (inspectors can have run
 /// Claude in the same folder, so "the latest" is not enough).
-fn cook_session(wt: &Path) -> Option<String> {
+pub(crate) fn cook_session(wt: &Path) -> Option<String> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> =
         std::fs::read_dir(claude_sessions_dir(wt)?)
             .ok()?
@@ -867,10 +867,24 @@ pub(crate) fn base(home: &Home, rex: &RexCli, id: &kitchn_core::TaskId) -> Resul
 /// Reopens a closed cook's tab on its conversation; `say` is its first
 /// message.
 pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
-    let home = Home::from_env()?;
-    let rex = RexCli::from_env();
+    reopen_with(&Home::from_env()?, &RexCli::from_env(), id, say, None)
+}
+
+/// [`reopen`] in `home`, on `session` when given (a paused cook's
+/// recorded conversation), else the cook's latest.
+///
+/// # Errors
+/// When the task is not a cook, was released, has no worktree, or its tab
+/// does not open.
+pub fn reopen_with(
+    home: &Home,
+    rex: &RexCli,
+    id: &str,
+    say: Option<&str>,
+    session: Option<&str>,
+) -> Result<()> {
     let meta = home.load(&id.parse()?)?;
-    crate::account::use_root(&home, &meta.root)?;
+    crate::account::use_root(home, &meta.root)?;
     if meta.role != Role::Cook {
         anyhow::bail!(
             "{id} is a {}; only a cook's conversation can be reopened",
@@ -888,7 +902,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     // the worktree under the reopened agent; the save starts from the record
     // read under it, so a protection made meanwhile stays.
     let lock = home.lock()?;
-    let meta = match base(&home, &rex, &meta.id)? {
+    let meta = match base(home, rex, &meta.id)? {
         Reopen::Focus(block) => {
             rex.focus(&block)?;
             println!("{id} is still open; brought its tab to the front");
@@ -905,10 +919,16 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     // it starts again.
     crate::warm::start(&meta.id, &wt);
     let mut resume: Vec<String> = match meta.agent {
-        Agent::Claude => cook_session(&wt)
+        Agent::Claude => session
+            .map(str::to_owned)
+            .or_else(|| cook_session(&wt))
             .map_or_else(|| vec!["--continue".into()], |s| vec!["--resume".into(), s]),
-        Agent::Codex => crate::codex_session::sessions_dir()
-            .and_then(|sessions| codex_cook_session(&home, &meta.id, &wt, &sessions))
+        Agent::Codex => session
+            .map(str::to_owned)
+            .or_else(|| {
+                crate::codex_session::sessions_dir()
+                    .and_then(|sessions| codex_cook_session(home, &meta.id, &wt, &sessions))
+            })
             .map_or_else(
                 || vec!["resume".into(), "--last".into()],
                 |s| vec!["resume".into(), s],
@@ -916,7 +936,7 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     };
     // A run of its own, on the cook station's model for the cook's agent.
     let worker = crate::launch::Worker::at_post(
-        &crate::launch::project_config(&home, &meta.root)?,
+        &crate::launch::project_config(home, &meta.root)?,
         kitchn_core::Post::Cook,
         &meta.id,
         (Some(meta.agent), None),
@@ -929,9 +949,9 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
         }
         resume.push(text.to_owned());
     }
-    let resume = crate::launch::agent_args(meta.agent, worker.subagent_cap(&home, &wt), resume);
+    let resume = crate::launch::agent_args(meta.agent, worker.subagent_cap(home, &wt), resume);
     let bin = agent_bin(meta.agent)?;
-    let plan = crate::launch::resume_plan(&home, meta.agent, &bin, &resume);
+    let plan = crate::launch::resume_plan(home, meta.agent, &bin, &resume);
     let name = crate::workspace::project_of_root(&meta.root);
     let title = meta
         .issue
@@ -939,16 +959,16 @@ pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
     let pane = rex.open(&Launch {
         title,
         cwd: wt.clone(),
-        env: worker.env(&home, &wt),
+        env: worker.env(home, &wt),
         command: crate::launch::agent_command(&bin, &resume, plan.as_ref()),
-        place: repo_place(&rex, &name)?,
+        place: repo_place(rex, &name)?,
     })?;
-    worker.note_started(&home);
+    worker.note_started(home);
     let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
         reopened(m, pane.window, pane.block.clone());
     })?;
     crate::activity::note(
-        &home,
+        home,
         &meta,
         kitchn_core::ActivityKind::Event,
         "tab reopened",

@@ -61,14 +61,16 @@ fn poll(home: &Home, rex: &impl Rex, ids: &[TaskId]) -> Result<Poll> {
 pub fn wait(limit: Option<u64>, ids: &[String]) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    let tasks = status::load_tasks(&home, ids)?;
+    let started = Instant::now();
+    // A queued command's id waits for the task it starts.
+    let ids = crate::queue::resolve(&home, ids, limit.map(|l| started + Duration::from_secs(l)))?;
+    let tasks = status::load_tasks(&home, &ids)?;
     if tasks.is_empty() {
         eprintln!("no open tasks");
         return Ok(());
     }
     let names: Vec<String> = tasks.iter().map(|m| m.id.to_string()).collect();
     let ids: Vec<TaskId> = tasks.into_iter().map(|m| m.id).collect();
-    let started = Instant::now();
     loop {
         match poll(&home, &rex, &ids)? {
             Poll::Blocked(id, kind) => {

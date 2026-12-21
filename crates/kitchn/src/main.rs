@@ -16,6 +16,7 @@ mod board_questions;
 mod board_status;
 mod bounded;
 mod briefs;
+mod caller;
 mod cause;
 mod change_head;
 mod changes;
@@ -47,6 +48,7 @@ mod land;
 mod land_checks;
 mod lane;
 mod launch;
+mod load;
 mod memory;
 mod message;
 mod model_picker;
@@ -57,6 +59,7 @@ mod notify;
 mod ops;
 mod outbox;
 mod palette;
+mod pause;
 mod peek;
 mod pipe;
 mod pipeline;
@@ -65,6 +68,7 @@ mod plan_issues;
 mod proc_env;
 mod procs;
 mod push;
+mod queue;
 mod ready;
 mod rebase;
 mod refresh;
@@ -77,6 +81,7 @@ mod setup;
 mod setup_tui;
 mod signing;
 mod skill;
+mod slow;
 mod sous;
 mod ssh_config;
 mod stats;
@@ -149,6 +154,10 @@ enum Command {
         /// An issue number, or the task in words: "rename the export settings page".
         #[arg(required_unless_present = "from")]
         what: Option<String>,
+        /// Start now even when the house is full (the owner and sous-chef
+        /// only; without it, a full house queues it).
+        #[arg(long)]
+        now: bool,
     },
     /// A read-only commis answers a question about the repository in a
     /// detached worktree and writes research.md.
@@ -210,6 +219,10 @@ enum Command {
         /// checks' result once both have finished.
         #[arg(long)]
         checks: Option<jobs::JobId>,
+        /// Start now even when the house is full (the owner and sous-chef
+        /// only; without it, a full house queues it).
+        #[arg(long)]
+        now: bool,
     },
     /// Push cooks' reviewed branches onto their target, together, through
     /// the pass: fixed checks and a build of every commit, a read-only agent
@@ -252,6 +265,10 @@ enum Command {
         by: Option<String>,
         /// The pull or merge requests' numbers.
         numbers: Vec<u64>,
+        /// Start now even when the house is full (the owner and sous-chef
+        /// only; without it, a full house queues it).
+        #[arg(long)]
+        now: bool,
     },
     /// Print the settled review at a pull or merge request's live head; exits
     /// 1 when there is none. Reviews at older heads are noted as stale.
@@ -405,6 +422,10 @@ enum Command {
         /// Start the cook (else it waits; the next step is printed).
         #[arg(long)]
         start: bool,
+        /// With --start: start even when the house is full (the owner and
+        /// sous-chef only; without it, a full house queues it).
+        #[arg(long, requires = "start")]
+        now: bool,
         /// Adopt the open pull requests it is stacked on too, bottom-up,
         /// one task each.
         #[arg(long)]
@@ -501,7 +522,14 @@ enum Command {
     },
     /// A fresh agent fixes a cook's branch from inspections, a review, PR
     /// threads or your note (at most two rounds without --again).
-    Fix(fix::FixArgs),
+    Fix {
+        #[command(flatten)]
+        args: fix::FixArgs,
+        /// Start now even when the house is full (the owner and sous-chef
+        /// only; without it, a full house queues it).
+        #[arg(long)]
+        now: bool,
+    },
     /// Put a cook's branch on its target's current head when that rebases
     /// cleanly (run by the cook before it reports; kitchn inspect does it
     /// too). Prints the head, then what happened; a conflict is an order.
@@ -599,6 +627,10 @@ enum Command {
         auto: bool,
         /// The task id.
         task: String,
+        /// Start now even when the house is full (the owner and sous-chef
+        /// only; without it, a full house queues it).
+        #[arg(long)]
+        now: bool,
     },
     /// The exact brief a task or a project's sous-chef was started with.
     Brief {
@@ -845,6 +877,40 @@ enum Command {
     },
     /// Long-running background commands, recorded so the board shows them
     /// and tidy and dishwash keep their task while they run.
+    /// The machine's load and the house's room for agents; with --confirm
+    /// (the watcher, each minute) record it, slow or restore cooks' builds
+    /// and start queued work that has room.
+    Load {
+        /// Record and act; without it, only show.
+        #[arg(long)]
+        confirm: bool,
+        /// Print JSON.
+        #[arg(long, conflicts_with = "confirm")]
+        json: bool,
+    },
+    /// Pause a cook for load: at its next turn boundary (told to reach a
+    /// checkpoint first when mid-turn), its builds stopped and its tab
+    /// closed; `kitchn resume` reopens the same conversation.
+    #[command(override_usage = "kitchn pause <TASK> [WHY]...")]
+    Pause {
+        /// The cook.
+        task: String,
+        /// Why (default: load).
+        #[arg(value_name = "WHY")]
+        why: Vec<String>,
+    },
+    /// Resume a paused cook in its conversation, with a note on its pause.
+    Resume {
+        /// The cook.
+        task: String,
+    },
+    /// Set a task's priority: high is never slowed or paused, low goes first.
+    Priority {
+        /// The task id.
+        task: String,
+        /// high, normal or low.
+        level: load::Priority,
+    },
     Job {
         #[command(subcommand)]
         action: JobAction,
@@ -1401,6 +1467,43 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
     }
 }
 
+/// The admission check of a command that starts an agent: its kind,
+/// `--now`, and an inspection's subject.
+fn admission(cmd: &Command) -> Option<(queue::Kind, bool, Option<&str>)> {
+    match cmd {
+        Command::Cook { now, .. } => Some((queue::Kind::Cook, *now, None)),
+        Command::Inspect { now, subject, .. } => {
+            Some((queue::Kind::Inspect, *now, Some(subject.as_str())))
+        }
+        // One review started now; several, or one with a deadline, go to
+        // the review desk's queue, and --post starts no agent.
+        Command::Expedite {
+            numbers,
+            by: None,
+            post: false,
+            now,
+            ..
+        } if numbers.len() == 1 => Some((queue::Kind::Expedite, *now, None)),
+        Command::Fix { now, .. } => Some((queue::Kind::Fix, *now, None)),
+        Command::Recover { now, .. } => Some((queue::Kind::Recover, *now, None)),
+        Command::Adopt {
+            start: true, now, ..
+        } => Some((queue::Kind::Adopt, *now, None)),
+        _ => None,
+    }
+}
+
+/// `kitchn load` and `kitchn priority`.
+fn run_load(cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Load { confirm, json } => load::run_load(confirm, json),
+        Command::Priority { task, level } => load::run_priority(&task, level),
+        Command::Pause { task, why } => pause::run_pause(&task, &why.join(" ")),
+        Command::Resume { task } => pause::run_resume(&task),
+        _ => anyhow::bail!("not a load command"),
+    }
+}
+
 /// `kitchn watch`'s flags.
 #[derive(Debug, Args)]
 struct WatchArgs {
@@ -1468,7 +1571,25 @@ fn run_launcher(cmd: Command) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let Some((kind, now, subject)) = admission(&cli.command) else {
+        return dispatch(cli);
+    };
+    match queue::admit(kind, now, subject)? {
+        queue::Admit::Queued => Ok(()),
+        queue::Admit::Go => {
+            let done = dispatch(cli);
+            queue::finish(done.is_ok());
+            done
+        }
+    }
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
+        cmd @ (Command::Load { .. }
+        | Command::Priority { .. }
+        | Command::Pause { .. }
+        | Command::Resume { .. }) => run_load(cmd),
         cmd @ Command::Status { .. } => run_status(cmd),
         Command::Board { demo: true, .. } => board::run_demo(),
         Command::Board { project, .. } => board::run(project),
@@ -1484,7 +1605,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Done { task, why } => done::run_done(&task, &why.join(" ")),
         Command::Park { task, why } => incident::park(&task, &why.join(" ")),
         Command::Unpark { task } => incident::unpark(&task),
-        Command::Recover { auto, task } => incident::recover(&task, auto),
+        Command::Recover { auto, task, .. } => incident::recover(&task, auto),
         Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
         Command::Ping { task, text, next } => {
             activity::run_ping(task.as_deref(), &text, next.as_deref())
@@ -1495,7 +1616,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Tell { task, text, quick } => fix::run_tell(&task, &text, quick),
         cmd @ Command::Setup { .. } => run_setup(cmd),
         Command::Config { edit } => setup::run_config(edit.is_some()),
-        Command::Fix(args) => fix::run_fix(&args),
+        Command::Fix { args, .. } => fix::run_fix(&args),
         Command::Rebase { task } => rebase::run_rebase(task.as_deref()),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
@@ -1598,6 +1719,7 @@ fn run_inspect(cmd: Command) -> Result<()> {
         model,
         subject,
         checks,
+        ..
     } = cmd
     else {
         anyhow::bail!("not an inspect command");
@@ -1766,6 +1888,7 @@ fn run_expedite(cmd: Command) -> Result<()> {
         post,
         by,
         numbers,
+        ..
     } = cmd
     else {
         anyhow::bail!("not an expedite command");
@@ -1793,6 +1916,7 @@ fn run_adopt(cmd: Command) -> Result<()> {
         list,
         json,
         pr,
+        ..
     } = cmd
     else {
         anyhow::bail!("not an adopt command");
@@ -1889,6 +2013,7 @@ fn run_cook(cmd: Command) -> Result<()> {
         base,
         from,
         what,
+        ..
     } = cmd
     else {
         anyhow::bail!("not a cook command");

@@ -990,6 +990,7 @@ fn list(
                 Lane::Working => "  nothing cooking",
                 Lane::Settled => "  nothing settled",
                 Lane::Parked => "  nothing parked",
+                Lane::Paused => "  nothing paused",
             };
             lines.push(Line::from(Span::styled(none, quiet())));
         }

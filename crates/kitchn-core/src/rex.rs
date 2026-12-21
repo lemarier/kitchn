@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -81,6 +82,9 @@ pub struct PaneProcess {
     #[serde(default)]
     pub foreground: Option<PaneProcessInfo>,
 }
+
+/// The longest one `rex` call may take: past it, it is killed.
+const REX_LIMIT: Duration = Duration::from_secs(30);
 
 /// The exit code `rex` gives when the block it was asked about does not exist.
 const PANE_NOT_FOUND: i32 = 3;
@@ -254,13 +258,12 @@ impl RexCli {
 
     /// Runs `rex <args>`; `Ok(None)` when it exits non-zero.
     fn run<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Result<Option<String>> {
-        let out = Command::new(&self.bin)
-            .args(args)
-            .output()
-            .map_err(|source| Error::Spawn {
+        let out = crate::child::output(Command::new(&self.bin).args(args), REX_LIMIT).map_err(
+            |source| Error::Spawn {
                 program: self.bin.display().to_string(),
                 source,
-            })?;
+            },
+        )?;
         if !out.status.success() {
             return Ok(None);
         }
@@ -271,13 +274,12 @@ impl RexCli {
     /// pane is not there (exit 3, "block target not found"); any other
     /// failure, such as no server or a refused call, is an error.
     fn on_pane(&self, what: &str, args: &[&str]) -> Result<Option<String>> {
-        let out = Command::new(&self.bin)
-            .args(args)
-            .output()
-            .map_err(|source| Error::Spawn {
+        let out = crate::child::output(Command::new(&self.bin).args(args), REX_LIMIT).map_err(
+            |source| Error::Spawn {
                 program: self.bin.display().to_string(),
                 source,
-            })?;
+            },
+        )?;
         match out.status.code() {
             Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
             Some(PANE_NOT_FOUND) => Ok(None),

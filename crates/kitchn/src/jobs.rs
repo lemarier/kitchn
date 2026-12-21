@@ -202,15 +202,16 @@ fn parse_seen(line: &str, now: u64) -> Result<Option<Seen>> {
 
 /// Process `pid` now, if it runs. An error when `ps` cannot be run.
 fn seen(pid: u32) -> Result<Option<Seen>> {
-    let out = Command::new("ps")
-        .args([
+    let out = kitchn_core::child::output(
+        Command::new("ps").args([
             "-o",
             "stat=,etime=,pgid=,uid=,command=",
             "-p",
             &pid.to_string(),
-        ])
-        .output()
-        .context("running ps")?;
+        ]),
+        std::time::Duration::from_secs(30),
+    )
+    .context("running ps")?;
     let now = now_secs();
     let text = String::from_utf8_lossy(&out.stdout);
     // ps exits 1 and prints nothing for a pid that does not run.

@@ -7,6 +7,7 @@
 mod activity;
 mod assets;
 mod brief;
+pub mod child;
 mod config;
 mod error;
 mod home;

@@ -37,13 +37,15 @@ pub struct PushPreview {
     pub files: Vec<(String, u64, u64)>,
 }
 
+/// The longest one read of a branch may take.
+const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn git(worktree: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = kitchn_core::child::output(
+        Command::new("git").arg("-C").arg(worktree).args(args),
+        GIT_LIMIT,
+    )
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

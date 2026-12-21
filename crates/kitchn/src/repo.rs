@@ -9,6 +9,11 @@ use kitchn_core::{Home, Rex, Role, TaskMeta, state_of};
 
 use crate::code_host::CodeHost;
 
+/// The longest a program [`run`] starts may take: a push or a pull request
+/// included. Past it, it is killed; the board's reads cap it far lower
+/// ([`kitchn_core::child::Scope`]).
+const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Runs a program and returns its standard output.
 pub fn run(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     // gh runs as the project's account once one is chosen (account::use_project).
@@ -21,7 +26,8 @@ pub fn run(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd.output().with_context(|| format!("running {program}"))?;
+    let out = kitchn_core::child::output(&mut cmd, RUN_LIMIT)
+        .with_context(|| format!("running {program}"))?;
     if !out.status.success() {
         bail!(
             "{program} {}: {}",

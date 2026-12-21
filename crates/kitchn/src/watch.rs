@@ -101,14 +101,14 @@ pub struct Watcher {
 #[must_use]
 pub fn watcher(home: &Home) -> Option<Watcher> {
     let pid = watcher_pid(home)?;
-    let since = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let since = kitchn_core::child::output(
+        Command::new("ps").args(["-o", "lstart=", "-p", &pid]),
+        std::time::Duration::from_secs(30),
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    .filter(|s| !s.is_empty());
     Some(Watcher { pid, since })
 }
 

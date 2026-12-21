@@ -402,12 +402,14 @@ pub fn failure_message(
 }
 
 pub(crate) fn local_head(worktree: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
+    let out = kitchn_core::child::output(
+        Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["rev-parse", "HEAD"]),
+        std::time::Duration::from_secs(30),
+    )
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())

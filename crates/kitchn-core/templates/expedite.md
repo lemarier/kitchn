@@ -1,6 +1,6 @@
-{% if host == "gitlab" %}{% set change = "MR !" ~ number %}{% else %}{% set change = "PR #" ~ number %}{% endif %}# Expediter brief: {{ slug }} {{ change }}
+{% if host == "gitlab" %}{% set change = "MR !" ~ number %}{% set unit = "MR !" %}{% else %}{% set change = "PR #" ~ number %}{% set unit = "PR #" %}{% endif %}# Expediter brief: {{ slug }} {{ change }}
 
-- Base: {{ base }}
+- Base: {{ base }}{% if parent %} (the head of {{ unit }}{{ parent }}, which this one is stacked on){% endif %}
 - Head: {{ head }} (review exactly this commit)
 - Checkout: {{ worktree }} (detached at head)
 
@@ -12,7 +12,9 @@
 
 {% include "parts/read-only.md" %}- Review `git diff {{ base }}...{{ head }}` and the code it touches. Report only
   defects you can demonstrate: name the trigger, the consequence, the existing
-  guards, and the file:line. No style nits unless they hide a bug.
+  guards, and the file:line. No style nits unless they hide a bug.{% if parent %}
+- This {{ change }} is stacked on {{ unit }}{{ parent }}: review its own diff
+  only. What {{ unit }}{{ parent }} changes is reviewed there.{% endif %}
 - Your verdict is about the code at this head. Approvals, branch protection,
   draft state and CI belong to the owner's merge gate: list what you saw under
   Gaps, but do not let them set the verdict. Use `blocked` only when you could

@@ -24,6 +24,7 @@ mod code_host;
 mod codex_session;
 mod context;
 mod cook;
+mod desk;
 mod dishwash;
 mod disk;
 mod done;

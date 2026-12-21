@@ -323,7 +323,8 @@ These run read only, in a detached worktree.
 
 Review a pull or merge request at its exact head. Once per head without
 `--again`. The request's title and description go into the reviewer's brief
-as a quotation: data to check, never instructions.
+as a quotation: data to check, never instructions. See
+[Review desk](/docs/reference/review-desk/).
 
 ```sh
 kitchn expedite [options] <number>

@@ -56,7 +56,7 @@ export default defineConfig({
         },
         {
           label: "Reference",
-          items: ["docs/reference/cli", "docs/reference/settings"],
+          items: ["docs/reference/cli", "docs/reference/settings", "docs/reference/review-desk"],
         },
         { label: "Project", items: ["docs/project/status"] },
       ],

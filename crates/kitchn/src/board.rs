@@ -256,7 +256,21 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
                 m.subject.as_ref().map_or("?", |s| s.as_str())
             )
         }),
-        Role::Expediter => field(&out, "Verdict:"),
+        Role::Expediter => {
+            let notes = crate::desk::note(m);
+            let verdict = field(&out, "Verdict:");
+            if notes.is_empty() {
+                verdict
+            } else {
+                Some(
+                    verdict
+                        .into_iter()
+                        .chain(notes)
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                )
+            }
+        }
         Role::Gardener => m.extra_str("goal"),
         Role::Commis => m.extra_str("question"),
         Role::Drafter => m.extra_str("title"),

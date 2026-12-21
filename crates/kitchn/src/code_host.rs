@@ -667,6 +667,14 @@ impl CodeHost {
         self.gh(args)
     }
 
+    /// A GitLab API answer for `endpoint`, under the project's path.
+    ///
+    /// # Errors
+    /// When this is not GitLab, `glab` fails or its answer is not JSON.
+    pub fn gitlab_api(&self, endpoint: &str) -> Result<serde_json::Value> {
+        self.gitlab(endpoint)
+    }
+
     /// Runs `gh api --hostname github.com` with `args` (GitHub only): the
     /// same host issues are created on, whatever `GH_HOST` says.
     ///

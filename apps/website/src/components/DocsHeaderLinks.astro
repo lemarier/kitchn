@@ -1,0 +1,23 @@
+---
+// The docs header's right side: the landing page's Changelog and Install
+// beside Starlight's own social links.
+import Default from "@astrojs/starlight/components/SocialIcons.astro";
+---
+
+<a class="docs-link" href="/changelog/">Changelog</a>
+<a class="docs-link" href="/#install">Install</a>
+<Default />
+
+<style>
+  .docs-link {
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+    font-size: var(--sl-text-sm);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .docs-link:hover {
+    color: var(--sl-color-white);
+  }
+</style>

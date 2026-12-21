@@ -54,6 +54,8 @@ export default defineConfig({
       favicon: "/favicon.svg",
       logo: { src: "./src/assets/mark.svg", alt: "" },
       social: [{ icon: "github", label: "GitHub", href: repository }],
+      // The header names the landing page's other destinations too.
+      components: { SocialIcons: "./src/components/DocsHeaderLinks.astro" },
       editLink: { baseUrl: `${repository}/edit/main/apps/website/` },
       customCss: ["./src/styles/theme.css"],
       head: [
@@ -71,7 +73,7 @@ export default defineConfig({
           tag: "link",
           attrs: {
             rel: "stylesheet",
-            href: "https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;900&family=Hanken+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;600&display=swap",
+            href: "https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&display=swap",
           },
         },
       ],

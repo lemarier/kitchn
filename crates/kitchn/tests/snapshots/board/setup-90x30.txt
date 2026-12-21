@@ -1,4 +1,4 @@
- kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup          sous ●     182Gi
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup
 ──────────────────────────────────────────────────────────────────────────────────────────
   YOU
   ▌ GitHub account  ‹ dana-acme ›                                                 global

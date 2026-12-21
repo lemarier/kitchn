@@ -32,6 +32,7 @@ use crate::board_status::BoardStatus;
 use look::{Lane, Show};
 
 mod demo;
+mod jobs;
 pub(crate) mod look;
 mod rail;
 #[cfg(test)]
@@ -159,6 +160,8 @@ struct Snapshot {
     free: String,
     /// Claude's and Codex's remaining usage.
     usage: Vec<crate::usage::Reading>,
+    /// Background jobs (`kitchn job`), running ones first.
+    jobs: Vec<crate::jobs::JobRow>,
     errors: Vec<String>,
 }
 
@@ -350,6 +353,9 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
         sous: sous(home, rex, project),
         ..Snapshot::default()
     };
+    let (jobs, job_errors) = crate::jobs::rows(home, project);
+    snap.jobs = jobs;
+    snap.errors.extend(job_errors);
     match home.open_tasks() {
         Ok((open, bad)) => {
             snap.errors.extend(bad.iter().map(ToString::to_string));
@@ -603,16 +609,18 @@ enum View {
     Tasks,
     Issues,
     Questions,
+    Jobs,
     Memory,
     Setup,
 }
 
 impl View {
     /// The views in the header's order.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Tasks,
         Self::Issues,
         Self::Questions,
+        Self::Jobs,
         Self::Memory,
         Self::Setup,
     ];
@@ -623,17 +631,19 @@ impl View {
             Self::Tasks => "Tasks",
             Self::Issues => "Issues",
             Self::Questions => "Questions",
+            Self::Jobs => "Jobs",
             Self::Memory => "Memory",
             Self::Setup => "Setup",
         }
     }
 
-    /// Its name in a narrow header, where all five share a phone's width.
+    /// Its name in a narrow header, where all six share a phone's width.
     const fn short(self) -> &'static str {
         match self {
             Self::Tasks => "Tasks",
             Self::Issues => "Issues",
             Self::Questions => "Q",
+            Self::Jobs => "J",
             Self::Memory => "Mem",
             Self::Setup => "Setup",
         }
@@ -643,7 +653,8 @@ impl View {
         match self {
             Self::Tasks => Self::Issues,
             Self::Issues => Self::Questions,
-            Self::Questions => Self::Memory,
+            Self::Questions => Self::Jobs,
+            Self::Jobs => Self::Memory,
             Self::Memory => Self::Setup,
             Self::Setup => Self::Tasks,
         }
@@ -654,7 +665,8 @@ impl View {
             Self::Tasks => Self::Setup,
             Self::Issues => Self::Tasks,
             Self::Questions => Self::Issues,
-            Self::Memory => Self::Questions,
+            Self::Jobs => Self::Questions,
+            Self::Memory => Self::Jobs,
             Self::Setup => Self::Memory,
         }
     }
@@ -1004,6 +1016,7 @@ impl App {
                     scrolls: q.is_some() && self.inbox.scrolls(),
                 }
             }
+            View::Jobs => Mode::Jobs,
             View::Memory => self.memory.mode(),
             View::Setup => {
                 let (text, choose) = self
@@ -1049,7 +1062,7 @@ impl App {
                 Item::Question(q) => self.block_of(&q.task),
             },
             View::Questions => self.block_of(&self.selected_question()?.task),
-            View::Issues | View::Memory | View::Setup => None,
+            View::Issues | View::Jobs | View::Memory | View::Setup => None,
         }
     }
 
@@ -1084,6 +1097,7 @@ impl App {
             }
             View::Issues => self.issues_key(key.code),
             View::Questions => self.questions_key(key, refresh),
+            View::Jobs => self.jobs_key(key, refresh),
             View::Memory => self.memory_key(key.code),
             View::Tasks if confirming => self.questions_key(key, refresh),
             View::Tasks if self.searching => {
@@ -1619,6 +1633,7 @@ impl App {
                         View::Memory => {
                             self.memory.tap(m.column, m.row);
                         }
+                        View::Jobs => {}
                         // The open picker's entry, else the field's row.
                         View::Setup => {
                             if let Some(form) = self.setup.as_mut()
@@ -1679,6 +1694,20 @@ impl App {
                 self.inbox.choose(i);
             }
             Some(Click::Question(_)) | None => {}
+        }
+    }
+
+    /// A key on the Jobs tab: it only shows, so `r` reads it again and
+    /// `q` quits.
+    fn jobs_key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => Step::Quit,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Step::Quit,
+            KeyCode::Char('r') => {
+                self.refresh(refresh);
+                Step::Continue
+            }
+            _ => Step::Continue,
         }
     }
 
@@ -2437,12 +2466,17 @@ mod tests {
     fn tabs_cycle_both_ways() {
         assert_eq!(View::Tasks.next(), View::Issues);
         assert_eq!(View::Issues.next(), View::Questions);
-        assert_eq!(View::Questions.next(), View::Memory);
+        assert_eq!(View::Questions.next(), View::Jobs);
+        assert_eq!(View::Jobs.next(), View::Memory);
         assert_eq!(View::Memory.next(), View::Setup);
-        assert_eq!(View::Tasks.next().next().next().next().next(), View::Tasks);
+        assert_eq!(
+            View::Tasks.next().next().next().next().next().next(),
+            View::Tasks
+        );
         assert_eq!(View::Tasks.previous(), View::Setup);
         assert_eq!(View::Setup.previous(), View::Memory);
-        assert_eq!(View::Memory.previous(), View::Questions);
+        assert_eq!(View::Memory.previous(), View::Jobs);
+        assert_eq!(View::Jobs.previous(), View::Questions);
         assert_eq!(View::Questions.previous(), View::Issues);
     }
 
@@ -3024,12 +3058,12 @@ mod tests {
         assert!(!wide.stacked);
         let phone = rail::head_plan(&app, 44);
         assert!(phone.stacked);
-        assert_eq!(phone.rows.len(), 1, "five short tabs share a row");
+        assert_eq!(phone.rows.len(), 1, "six short tabs share a row");
         let head = screen(&app, 44, 50);
         assert_eq!(
             head.get(..2).map(<[String]>::to_vec),
             Some(vec![
-                " Tasks 8  Issues 3  Q 2  Mem 2  Setup".to_owned(),
+                " Tasks 8  Issues 3  Q 2  J 2  Mem 2  Setup".to_owned(),
                 " kitchn acme               sous ●     182Gi".to_owned(),
             ])
         );
@@ -3211,7 +3245,10 @@ mod tests {
         press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.view, View::Questions);
         press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.view, View::Jobs);
+        press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.view, View::Memory);
+        press(&mut app, KeyCode::Char('['));
         press(&mut app, KeyCode::Char('['));
         press(&mut app, KeyCode::Char('3'));
         for c in "use [draft] q".chars() {
@@ -3223,7 +3260,7 @@ mod tests {
         // With nothing to answer, the brackets move on.
         app.inbox.history = true;
         press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.view, View::Memory);
+        assert_eq!(app.view, View::Jobs);
         // A search and a new cook take them as text.
         app.switch(View::Tasks);
         press(&mut app, KeyCode::Char('/'));

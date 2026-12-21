@@ -1,4 +1,4 @@
- kitchn acme    Tasks  Issues 3  Questions  Memory 2  Setup          ● acme   claude 87% 5h   codex 96% wk   182Gi free
+ kitchn acme    Tasks  Issues 3  Questions  Jobs 2  Memory 2  Setup       ● acme   claude 87%  codex 96%     182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   Nothing needs you and nothing is cooking.
 

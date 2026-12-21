@@ -1,4 +1,4 @@
- Tasks  Issues 3  Q  Mem 2  Setup
+ Tasks  Issues 3  Q  J 2  Mem 2  Setup
  kitchn acme               sous ●     182Gi
 ────────────────────────────────────────────
   Nothing needs you and nothing is cooking

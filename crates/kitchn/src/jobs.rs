@@ -52,6 +52,14 @@ const NAME_CHARS: usize = 60;
 #[serde(transparent)]
 pub struct JobId(u32);
 
+impl JobId {
+    /// Job number `n` (the board's demo names its own).
+    #[must_use]
+    pub const fn of(n: u32) -> Self {
+        Self(n)
+    }
+}
+
 impl fmt::Display for JobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // As the number, padding and all.

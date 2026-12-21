@@ -540,8 +540,71 @@ fn snapshot(project: Option<&str>) -> Snapshot {
         folded_working: false,
         free: "182Gi".into(),
         usage: usage(),
+        jobs: jobs(project),
         errors: Vec::new(),
     }
+}
+
+/// Background jobs: a posting run gone quiet, a keep-alive loop, and a
+/// backfill that failed.
+fn jobs(project: Option<&str>) -> Vec<crate::jobs::JobRow> {
+    use crate::jobs::{JobId, JobRow, JobState};
+    let job = |id: u32,
+               owner: &str,
+               name: &str,
+               command: &str,
+               state: JobState,
+               started: u64,
+               (last, log_age): (&str, u64),
+               quiet: bool| JobRow {
+        id: JobId::of(id),
+        owner: owner.to_owned(),
+        project: "acme".into(),
+        name: name.to_owned(),
+        command: command.to_owned(),
+        state: Some(state),
+        exit: state.exit(),
+        started_at: ago(started),
+        log: format!("/tmp/acme/{name}.log").into(),
+        last_line: Some(last.to_owned()),
+        log_age: log_age * 60,
+        quiet,
+    };
+    let rows = vec![
+        job(
+            4,
+            "acme-sous",
+            "poster",
+            "python3 scripts/post.py --all",
+            JobState::Running,
+            190,
+            ("posted 13/40: retrying in 30s", 42),
+            true,
+        ),
+        job(
+            3,
+            "acme-i37",
+            "keep-alive",
+            "sh scripts/keepalive.sh",
+            JobState::Running,
+            75,
+            ("ping ok 200 (12ms)", 1),
+            false,
+        ),
+        job(
+            2,
+            "acme-i41",
+            "backfill",
+            "cargo run --bin backfill",
+            JobState::Failed(1),
+            300,
+            ("error: connection refused (db:5432)", 280),
+            false,
+        ),
+    ];
+    rows.into_iter()
+        .filter(|r| project.is_none_or(|p| p == r.project))
+        .collect()
 }
 
 fn activity(minutes: u64, kind: ActivityKind, text: &str, next: Option<&str>) -> Activity {

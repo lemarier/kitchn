@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Q 2  J 2  Mem 2  Setup
+ kitchn acme               sous ●     182Gi
+────────────────────────────────────────────
+ RUNNING                                  2
+ quiet 42m poster                        3h
+   acme-sous · posted 13/40: retrying in 3…
+ running keep-alive                      1h
+   acme-i37 · ping ok 200 (12ms)
+
+ ENDED                                    1
+ failed 1 backfill                       5h
+   acme-i41 · error: connection refused (d…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ r refresh   [ ] views   q quit

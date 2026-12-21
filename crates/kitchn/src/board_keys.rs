@@ -170,6 +170,8 @@ pub enum Mode {
         /// Its card is longer than its pane and scrolls.
         scrolls: bool,
     },
+    /// The Jobs tab: it only shows.
+    Jobs,
     /// The Memory tab.
     Memory {
         /// The board shows one project (memory belongs to one).
@@ -262,7 +264,7 @@ impl Mode {
     #[must_use]
     pub const fn views_by_letter(self) -> bool {
         match self {
-            Self::Tasks { .. } | Self::Detail { .. } | Self::Issues { .. } => true,
+            Self::Tasks { .. } | Self::Detail { .. } | Self::Issues { .. } | Self::Jobs => true,
             // Typing goes into the selected question's answer.
             Self::Questions {
                 history,
@@ -340,6 +342,7 @@ pub fn keys(mode: Mode) -> Vec<Key> {
             Some(key("q", "quit", 3)),
         ],
         Mode::Questions { .. } => question_keys(mode, views),
+        Mode::Jobs => jobs_keys(views),
         Mode::Memory { .. } => memory_keys(mode, views),
         Mode::Setup {
             ready: true,
@@ -379,6 +382,15 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         Mode::Setup { ready: false, .. } => vec![Some(views)],
     };
     list.into_iter().flatten().collect()
+}
+
+/// The Jobs tab's keys: it only shows.
+fn jobs_keys(views: Key) -> Vec<Option<Key>> {
+    vec![
+        Some(key("r", "refresh", 2)),
+        Some(views),
+        Some(key("q", "quit", 3)),
+    ]
 }
 
 /// `k` when `on`.
@@ -481,6 +493,7 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
         | Mode::Tasks { .. }
         | Mode::Detail { .. }
         | Mode::Issues { .. }
+        | Mode::Jobs
         | Mode::Memory { .. }
         | Mode::Setup { .. } => Vec::new(),
     }

@@ -1,4 +1,4 @@
- kitchn acme    Tasks 8  Issues 3  Questions 2  Memory 2  Setup      ● acme   claude 87% 5h   codex 96% wk   182Gi free
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup   ● acme   claude 87%  codex 96%     182Gi free
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  NEEDS YOU                                    3 │ ● #37  fix the flaky login redirect te…  acme · claude · heard 2m ago
   ? Q3  cook #35 is sound. Push dana/pag…   24m │ ✓ cook ━━ ✓ inspect ━━ ◉ fixing (round 2) ── ○ ready ── ○ PR

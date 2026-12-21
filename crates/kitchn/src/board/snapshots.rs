@@ -34,6 +34,8 @@ pub(super) enum Screen {
     Detail,
     Issues,
     Questions,
+    /// Background jobs: one quiet, one running, one failed.
+    Jobs,
     Memory,
     Setup,
     /// Setup with the expediter's model picker open.
@@ -45,7 +47,7 @@ pub(super) enum Screen {
 }
 
 impl Screen {
-    const EVERY: [Self; 12] = [
+    const EVERY: [Self; 13] = [
         Self::Active,
         Self::NeedsYou,
         Self::Everything,
@@ -53,6 +55,7 @@ impl Screen {
         Self::Detail,
         Self::Issues,
         Self::Questions,
+        Self::Jobs,
         Self::Memory,
         Self::Setup,
         Self::SetupPicker,
@@ -72,6 +75,7 @@ impl Screen {
             | Self::Detail
             | Self::Issues
             | Self::Questions
+            | Self::Jobs
             | Self::Memory
             | Self::Setup
             | Self::AllProjects
@@ -89,6 +93,7 @@ impl Screen {
             Self::Detail => "task-detail",
             Self::Issues => "issues",
             Self::Questions => "questions",
+            Self::Jobs => "jobs",
             Self::Memory => "memory",
             Self::Setup => "setup",
             Self::SetupPicker => "setup-picker",
@@ -139,6 +144,11 @@ pub(super) fn app(house: &Rc<demo::Demo>, screen: Screen) -> App {
         Screen::Questions => {
             press(&mut app, KeyCode::Tab);
             press(&mut app, KeyCode::Tab);
+        }
+        Screen::Jobs => {
+            for _ in 0..3 {
+                press(&mut app, KeyCode::Tab);
+            }
         }
         Screen::Memory => {
             press(&mut app, KeyCode::BackTab);

@@ -1,0 +1,50 @@
+ kitchn acme    Tasks 8  Issues 3  Questions 2  Jobs 2  Memory 2  Setup                          ● acme   claude 87% 5h · 62% wk · resets 16:35   codex 41% 5h · 96% wk · resets Sat 20:00   182Gi free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ RUNNING                                                                                                                                                                                              2
+ quiet 42m   #4   poster                                   acme-sous                3h
+                  posted 13/40: retrying in 30s
+ running     #3   keep-alive                               acme-i37                 1h
+                  ping ok 200 (12ms)
+
+ ENDED                                                                                                                                                                                                1
+ failed 1    #2   backfill                                 acme-i41                 5h
+                  error: connection refused (db:5432)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ r refresh   [ ] views   q quit

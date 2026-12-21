@@ -74,6 +74,10 @@ fn draw_with(app: &App, frame: &mut Frame, key_height: usize) -> usize {
             }
             None => quiet_text(frame, body, "reading questions…"),
         },
+        View::Jobs => match &app.snap {
+            Some(s) => super::jobs::draw(frame, look::inset(body, 1), &s.jobs, &now),
+            None => quiet_text(frame, body, "reading jobs…"),
+        },
         View::Memory => app.memory.draw(frame, look::inset(body, 1)),
         View::Setup => match &app.setup {
             Some(form) => form.draw_board(frame, body),
@@ -180,6 +184,20 @@ fn view_tab(app: &App, view: View, short: bool) -> Vec<Span<'static>> {
         View::Issues if app.issues.failed() => label.push(Span::from("! ").fg(BAD).bold()),
         View::Issues => label.extend(count(app.issues.ready().unwrap_or(0), GOOD)),
         View::Questions => label.extend(count(snap.map_or(0, |s| s.questions.len()), ASK)),
+        // The running jobs, in the asking colour when one has gone quiet.
+        View::Jobs => {
+            let jobs = snap.map_or(&[][..], |s| s.jobs.as_slice());
+            let running = jobs
+                .iter()
+                .filter(|j| j.state == Some(crate::jobs::JobState::Running))
+                .count();
+            let color = if jobs.iter().any(|j| j.quiet) {
+                ASK
+            } else {
+                BUSY
+            };
+            label.extend(count(running, color));
+        }
         View::Memory if app.memory.over_cap() => {
             label.push(
                 Span::from(if short { "! " } else { "over cap " })

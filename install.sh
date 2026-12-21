@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the kitchn command-line tool on macOS from a GitHub release.
 #
-#   curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh
+#   curl -fsSL https://getkitchn.com/install.sh | sh
 #
 # Settings, all optional:
 #   KITCHN_VERSION       release to install, such as 0.3.0 (default: the latest)

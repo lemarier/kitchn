@@ -1,5 +1,6 @@
 import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
+import starlightLlmsTxt from "starlight-llms-txt";
 
 const repository = "https://github.com/lemarier/kitchn";
 
@@ -17,6 +18,36 @@ export default defineConfig({
   },
   integrations: [
     starlight({
+      // llms.txt, llms-full.txt and llms-small.txt, built from these docs, so
+      // an agent helping someone (install.txt sends it here) reads what the
+      // guides say, never an older copy.
+      plugins: [
+        starlightLlmsTxt({
+          details: [
+            "kitchn is in development: no release is published yet, and it is built from source.",
+            "To install kitchn for someone, follow https://getkitchn.com/install.txt: it checks the Mac, asks before every install or change, and never uses sudo.",
+            "kitchn runs on macOS inside the Rex terminal app. Agents run only when the person or the sous-chef starts them, and nothing leaves the machine (a push, a pull request, a comment) without the person's yes.",
+          ].join("\n\n"),
+          customSets: [
+            {
+              label: "Start here",
+              paths: ["docs/start/**"],
+              description: "installing kitchn and a first kitchen, step by step",
+            },
+            {
+              label: "Guides",
+              paths: ["docs/guides/**"],
+              description: "working with the sous-chef, the board, questions, landing and the rest",
+            },
+            {
+              label: "Reference",
+              paths: ["docs/reference/**"],
+              description: "every command, every setting, and how kitchn uses Rex",
+            },
+          ],
+          promote: ["docs/start/**"],
+        }),
+      ],
       title: "kitchn",
       description:
         "Run your coding agents as a brigade in Rex: one cook per task, an independent inspection, and your yes before anything leaves your machine.",

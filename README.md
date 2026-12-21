@@ -121,13 +121,13 @@ task names.
 **2. Install.** On Apple Silicon or Intel:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh | sh
+curl -fsSL https://getkitchn.com/install.sh | sh
 ```
 
 To read the script before it runs:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/lemarier/kitchn/main/install.sh
+curl -fsSLO https://getkitchn.com/install.sh
 less install.sh
 sh install.sh
 ```

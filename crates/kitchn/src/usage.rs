@@ -36,6 +36,12 @@ const RESAVE_SECS: u64 = 60;
 const CODEX_CHUNK: usize = 64 * 1024;
 /// How many of the most recently changed Codex session logs are tried.
 const CODEX_FILES: usize = 5;
+/// How long a board waits for another one already reading Codex's logs.
+const CODEX_SHARE_WAIT: Duration = Duration::from_secs(3);
+/// How long Codex's windows, once read from its logs, are shared through
+/// `usage/codex.json`: boards open at once (one per project) list the logs
+/// once instead of each every few seconds.
+const CODEX_SHARED_SECS: u64 = 30;
 /// The longest the user's own status-line command may take, input and
 /// output included.
 const USER_LINE_LIMIT: Duration = Duration::from_secs(5);
@@ -331,9 +337,10 @@ fn merged(old: &[Window], new: &[Window]) -> Option<Vec<Window>> {
 struct SaveLock(File);
 
 impl SaveLock {
-    /// Waits for the lock up to `wait`; `None` when it stays taken.
-    fn take(dir: &Path, wait: Duration) -> Option<Self> {
-        let file = kitchn_core::private::create(dir.join("claude.lock")).ok()?;
+    /// Waits for the lock file at `path` up to `wait`; `None` when it stays
+    /// taken.
+    fn take(path: &Path, wait: Duration) -> Option<Self> {
+        let file = kitchn_core::private::create(path).ok()?;
         let began = Instant::now();
         loop {
             match file.try_lock() {
@@ -367,7 +374,8 @@ fn save_claude_within(path: &Path, new: &[Window], wait: Duration) -> Result<()>
     let dir = path.parent().context("usage file has no folder")?;
     kitchn_core::private::create_dir_all(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    let _lock = SaveLock::take(dir, wait).context("another save holds the usage lock")?;
+    let _lock = SaveLock::take(&dir.join("claude.lock"), wait)
+        .context("another save holds the usage lock")?;
     let Some(windows) = merged(&read_claude_file(path), new) else {
         return Ok(());
     };
@@ -721,12 +729,68 @@ fn codex_sessions() -> Option<PathBuf> {
         .map(|c| c.join("sessions"))
 }
 
+/// Codex's windows as last read from its logs, and when.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexShared {
+    read_at: u64,
+    windows: Vec<Window>,
+}
+
+/// Codex's windows: the shared copy in `usage/codex.json` while it is under
+/// [`CODEX_SHARED_SECS`] old, else read from `sessions` and shared. A copy
+/// that cannot be read or written costs only a fresh read.
+fn shared_codex(home: &Home, sessions: Option<&Path>, now: u64) -> Vec<Window> {
+    let dir = home.root().join("usage");
+    let path = dir.join("codex.json");
+    let fresh = || {
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<CodexShared>(&t).ok())
+            // One from the future is not trusted to be fresh.
+            .filter(|c| c.read_at <= now && now - c.read_at < CODEX_SHARED_SECS)
+    };
+    if let Some(c) = fresh() {
+        return c.windows;
+    }
+    // One board reads the logs while the others wait for its copy; past the
+    // wait, each reads them itself.
+    let _lock = kitchn_core::private::create_dir_all(&dir)
+        .ok()
+        .and_then(|()| SaveLock::take(&dir.join("codex.lock"), CODEX_SHARE_WAIT));
+    if let Some(c) = fresh() {
+        return c.windows;
+    }
+    let windows = sessions.map(read_codex).unwrap_or_default();
+    let _ = share_codex(
+        &path,
+        &CodexShared {
+            read_at: now,
+            windows: windows.clone(),
+        },
+    );
+    windows
+}
+
+/// Writes `shared` to `path` whole, so a reader never sees half of it.
+fn share_codex(path: &Path, shared: &CodexShared) -> Result<()> {
+    let dir = path.parent().context("usage file has no folder")?;
+    kitchn_core::private::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".codex.json.{}.tmp", std::process::id()));
+    let written = kitchn_core::private::write(&tmp, serde_json::to_string(shared)?)
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
 /// What kitchn knows of each provider's usage now; a provider without a
 /// current reading is left out.
 #[must_use]
 pub fn read(home: &Home) -> Vec<Reading> {
     let now = now_secs();
-    let codex = codex_sessions().map(|s| read_codex(&s)).unwrap_or_default();
+    let codex = shared_codex(home, codex_sessions().as_deref(), now);
     [
         Reading::current(Provider::Claude, read_claude_file(&claude_path(home)), now),
         Reading::current(Provider::Codex, codex, now),
@@ -1616,6 +1680,93 @@ mod tests {
         format!(
             "{{\"timestamp\":\"2026-12-18T15:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":{used},\"window_minutes\":10080,\"resets_at\":1798036825}}}}}}}}\n"
         )
+    }
+
+    /// A house in a temporary folder.
+    fn scratch_home() -> (tempfile::TempDir, Home) {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(dir.path().join("kr"));
+        (dir, home)
+    }
+
+    #[test]
+    fn codex_windows_are_shared_while_fresh_then_read_again() {
+        let (dir, home) = scratch_home();
+        let sessions = dir.path().join("sessions");
+        rollout(&sessions, "2026/12/18", "a.jsonl", &week_log(20.0), 5);
+        let used = |w: &[Window]| w.first().map(|w| w.used_percent);
+        assert_eq!(used(&shared_codex(&home, Some(&sessions), NOW)), Some(20.0));
+        // The logs move on; a board within the shared time reads the copy.
+        rollout(&sessions, "2026/12/18", "a.jsonl", &week_log(35.0), 1);
+        let within = NOW + CODEX_SHARED_SECS - 1;
+        assert_eq!(
+            used(&shared_codex(&home, Some(&sessions), within)),
+            Some(20.0)
+        );
+        // Past it, the logs are read again, and that is shared.
+        let past = NOW + CODEX_SHARED_SECS;
+        assert_eq!(
+            used(&shared_codex(&home, Some(&sessions), past)),
+            Some(35.0)
+        );
+        let text = fs::read_to_string(home.root().join("usage/codex.json"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let copy: CodexShared = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(copy.read_at, past);
+    }
+
+    #[test]
+    fn a_broken_or_future_shared_copy_is_read_again_from_the_logs() {
+        let (dir, home) = scratch_home();
+        let sessions = dir.path().join("sessions");
+        rollout(&sessions, "2026/12/18", "a.jsonl", &week_log(20.0), 5);
+        let path = home.root().join("usage/codex.json");
+        fs::create_dir_all(home.root().join("usage")).unwrap_or_else(|e| unreachable!("{e}"));
+        let used = |w: &[Window]| w.first().map(|w| w.used_percent);
+        fs::write(&path, "{broken").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(used(&shared_codex(&home, Some(&sessions), NOW)), Some(20.0));
+        let future = format!(r#"{{"readAt":{},"windows":[]}}"#, NOW + 600);
+        fs::write(&path, future).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(used(&shared_codex(&home, Some(&sessions), NOW)), Some(20.0));
+    }
+
+    #[test]
+    fn a_board_waits_for_the_one_reading_codex_logs_and_takes_its_copy() {
+        let (dir, home) = scratch_home();
+        let sessions = dir.path().join("sessions");
+        rollout(&sessions, "2026/12/18", "a.jsonl", &week_log(20.0), 5);
+        let usage = home.root().join("usage");
+        fs::create_dir_all(&usage).unwrap_or_else(|e| unreachable!("{e}"));
+        // Another board holds the lock while it reads the logs.
+        let held = SaveLock::take(&usage.join("codex.lock"), Duration::ZERO)
+            .unwrap_or_else(|| unreachable!("lock taken"));
+        let waiting = {
+            let (home, sessions) = (home.clone(), sessions.clone());
+            std::thread::spawn(move || shared_codex(&home, Some(&sessions), NOW))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let copy = CodexShared {
+            read_at: NOW,
+            windows: vec![Window {
+                minutes: SEVEN_DAYS,
+                used_percent: 61.0,
+                resets_at: None,
+                at: NOW,
+                overage: false,
+            }],
+        };
+        share_codex(&usage.join("codex.json"), &copy).unwrap_or_else(|e| unreachable!("{e}"));
+        drop(held);
+        let got = waiting.join().unwrap_or_else(|_| unreachable!("panicked"));
+        // Its copy, not the logs' 20%.
+        assert_eq!(got.first().map(|w| w.used_percent), Some(61.0));
+    }
+
+    #[test]
+    fn no_codex_logs_share_no_windows() {
+        let (dir, home) = scratch_home();
+        assert!(shared_codex(&home, None, NOW).is_empty());
+        assert!(shared_codex(&home, Some(&dir.path().join("missing")), NOW + 60).is_empty());
     }
 
     #[test]

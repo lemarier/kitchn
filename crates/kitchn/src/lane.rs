@@ -115,7 +115,9 @@ pub fn record_settles(meta: &TaskMeta) -> bool {
     meta.done.is_some() || meta.extra_str("closed_at").is_some() || !meta.is_open()
 }
 
-/// The lane of a task in `state`. `settled` is [`record_settles`];
+/// The lane of a task in `state`. `settled` is [`record_settles`]: a
+/// record that settles the task puts it in Settled whatever state was last
+/// read (a failed run marked done is not stuck; new work clears the mark).
 /// `step` and `waiting` are a cook's stage and what its work waits on,
 /// read only for a finished cook the record does not settle. A cook's
 /// question goes to its sous-chef and a finished cook not yet through
@@ -127,11 +129,13 @@ pub fn lane(
     step: Option<Stage>,
     waiting: Option<Waiting>,
 ) -> Lane {
+    if settled {
+        return Lane::Settled;
+    }
     match state {
         TaskState::Failed => Lane::NeedsYou,
         TaskState::Blocked(kind) if kind != "question" => Lane::NeedsYou,
         TaskState::Blocked(_) | TaskState::Working | TaskState::Starting => Lane::Working,
-        TaskState::Done if settled => Lane::Settled,
         TaskState::Done => match (step, waiting) {
             (Some(Stage::ToInspect | Stage::Inspecting | Stage::Revise), _) => Lane::Working,
             (Some(Stage::Ready), Some(Waiting::Push(_) | Waiting::Pr))
@@ -285,19 +289,54 @@ mod tests {
     }
 
     #[test]
-    fn a_task_at_work_or_stuck_ignores_its_record() {
-        // A done mark does not hide a task told something new or stuck.
-        assert_eq!(lane(&TaskState::Working, true, None, None), Lane::Working);
+    fn a_record_that_settles_wins_over_any_state() {
+        // Marked done, its pane closed or released: settled, failed or not.
+        for state in [
+            TaskState::Failed,
+            TaskState::Blocked("permission".into()),
+            TaskState::Blocked("question".into()),
+            TaskState::Working,
+            TaskState::Starting,
+            TaskState::Done,
+        ] {
+            assert_eq!(lane(&state, true, None, None), Lane::Settled, "{state}");
+        }
+        // Not settled: at work or stuck.
         assert_eq!(lane(&TaskState::Starting, false, None, None), Lane::Working);
         assert_eq!(
-            lane(&TaskState::Blocked("question".into()), true, None, None),
+            lane(&TaskState::Blocked("question".into()), false, None, None),
             Lane::Working
         );
-        assert_eq!(lane(&TaskState::Failed, true, None, None), Lane::NeedsYou);
+        assert_eq!(lane(&TaskState::Failed, false, None, None), Lane::NeedsYou);
         assert_eq!(
             lane(&TaskState::Blocked("permission".into()), false, None, None),
             Lane::NeedsYou
         );
+    }
+
+    #[test]
+    fn a_failed_task_marked_done_is_settled_not_stuck() {
+        // A failed inspection round marked done after later rounds replaced
+        // it, its state still read failed.
+        let m: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "acme-i1-inspect-1", "role": "inspector", "repo": "acme/shop",
+            "root": "/work/acme", "agent": "codex", "block": "block:1",
+            "subject": "acme-i1",
+            "done": {"at": "2026-12-21T11:12:05.260Z", "why": "superseded, merged"}
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(record_settles(&m));
+        assert_eq!(
+            placed(
+                aside(&m),
+                &TaskState::Failed,
+                record_settles(&m),
+                None,
+                None
+            ),
+            Lane::Settled
+        );
+        assert!(Lane::Settled.hidden());
     }
 
     #[test]

@@ -1414,6 +1414,9 @@ fn fresh_cook(
         m.extra
             .insert(RUN_STARTED_AT.into(), started.clone().into());
         m.extra.remove(kitchn_core::LAUNCH_FAILED);
+        // At work again: no longer settled by its record.
+        m.done = None;
+        m.extra.remove("closed_at");
     })?;
     let opened = crate::launch::Interactive {
         title,

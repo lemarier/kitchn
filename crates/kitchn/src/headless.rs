@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use kitchn_core::{Agent, RunId};
+use kitchn_core::{Agent, Role, RunId, TaskMeta};
 
 /// What one headless run needs; the order of `kitchn headless`'s arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +92,65 @@ const CODEX_UNAVAILABLE: [&str; 10] = [
 pub fn codex_unavailable(log: &str) -> bool {
     let log = log.to_ascii_lowercase();
     CODEX_UNAVAILABLE.iter().any(|p| log.contains(p))
+}
+
+/// Who runs a failed Codex run again, by its task's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allowance {
+    /// A role kitchn does not retry: Claude takes over in the same run
+    /// when Codex cannot run, as it always did.
+    TakeOver,
+    /// A cook or an inspection: Claude takes over too, except for a model
+    /// Codex was told to use, which kitchn retries once itself without it
+    /// ([`crate::incident`]).
+    Retried,
+    /// The run is its task's one retry: nothing more runs after it.
+    Spent,
+}
+
+impl Allowance {
+    /// The allowance of the task whose record is `meta`; a run without
+    /// one takes over as before.
+    #[must_use]
+    pub fn of(meta: Option<&TaskMeta>) -> Self {
+        let Some(meta) = meta else {
+            return Self::TakeOver;
+        };
+        if meta.extra_str(crate::incident::RETRY_OF).is_some() {
+            return Self::Spent;
+        }
+        match meta.role {
+            Role::Cook | Role::Inspector => Self::Retried,
+            Role::Expediter | Role::Commis | Role::Gardener | Role::Drafter => Self::TakeOver,
+        }
+    }
+}
+
+/// Whether a Codex run that failed with `log` runs with Claude instead,
+/// read from what Codex said itself (not the `prompt` it echoed): when
+/// Codex could not run at all and the run's `allowance` lets it. `extra`
+/// holds the agent's arguments, where `--model` or `-m` names a model it
+/// was told to use.
+#[must_use]
+pub fn falls_back(log: &str, prompt: &str, extra: &[String], allowance: Allowance) -> bool {
+    let own = crate::cause::own(log, prompt).join("\n");
+    if !codex_unavailable(&own) {
+        return false;
+    }
+    let chose_model = extra.iter().any(|a| a == "--model" || a == "-m");
+    match allowance {
+        Allowance::TakeOver => true,
+        Allowance::Retried => {
+            !(chose_model && crate::cause::read(&own, "").kind == crate::cause::CauseKind::Model)
+        }
+        Allowance::Spent => false,
+    }
+}
+
+/// The record of the task `run` belongs to, beside its exit file.
+fn task_of(run: &Run) -> Option<TaskMeta> {
+    let dir = run.exit_file.parent()?;
+    serde_json::from_str(&fs::read_to_string(dir.join("meta.json")).ok()?).ok()
 }
 
 /// The verdict word of a review or an inspection, from the first line that
@@ -502,7 +561,12 @@ fn run_agent(run: &Run, began: Instant) -> Result<(i32, (Agent, Option<String>))
     };
     if run.agent == Agent::Codex
         && code != 0
-        && codex_unavailable(&said())
+        && falls_back(
+            &said(),
+            &run.prompt,
+            &run.extra,
+            Allowance::of(task_of(run).as_ref()),
+        )
         && let Ok(claude) = crate::launch::agent_bin(Agent::Claude)
     {
         print!(
@@ -637,6 +701,78 @@ mod tests {
         let out = "{\"type\":\"result\",\"result\":\"first\"}\nnoise\n{\"type\":\"result\",\"result\":\"Verdict: approve\"}\n";
         assert_eq!(final_result(out), "Verdict: approve");
         assert_eq!(final_result(""), "");
+    }
+
+    #[test]
+    fn a_model_codex_was_told_to_use_is_retried_not_taken_over() {
+        let model = "ERROR: {\"code\":\"model_not_found\"}";
+        let told = ["--model".to_owned(), "gpt-x".to_owned()];
+        let back = |log: &str, extra: &[String], a| falls_back(log, "", extra, a);
+        assert!(!back(model, &told, Allowance::Retried));
+        assert!(!back(
+            model,
+            &["-m".to_owned(), "gpt-x".to_owned()],
+            Allowance::Retried
+        ));
+        // Its own default model unserved: Claude takes over, as before.
+        assert!(back(model, &[], Allowance::Retried));
+        // Out of credits with a model given: Claude takes over.
+        assert!(back(
+            "You've hit your usage limit.",
+            &told,
+            Allowance::Retried
+        ));
+        assert!(!back("error: test failed", &told, Allowance::Retried));
+    }
+
+    #[test]
+    fn roles_kitchn_does_not_retry_keep_their_take_over_and_a_retry_has_none() {
+        let model = "ERROR: {\"code\":\"model_not_found\"}";
+        let told = ["--model".to_owned(), "gpt-x".to_owned()];
+        // An expediter or a commis told a model: Claude takes over, as before.
+        assert!(falls_back(model, "", &told, Allowance::TakeOver));
+        // The task's one retry: nothing runs after it, whatever failed.
+        assert!(!falls_back(model, "", &[], Allowance::Spent));
+        assert!(!falls_back("usage limit", "", &[], Allowance::Spent));
+        let meta = |role: &str, extra: serde_json::Value| -> TaskMeta {
+            let mut v = serde_json::json!({
+                "id": "acme-i1", "role": role, "repo": "acme/shop", "root": "/r",
+                "agent": "codex",
+            });
+            if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            serde_json::from_value(v).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let none = serde_json::json!({});
+        assert_eq!(Allowance::of(None), Allowance::TakeOver);
+        assert_eq!(
+            Allowance::of(Some(&meta("expediter", none.clone()))),
+            Allowance::TakeOver
+        );
+        assert_eq!(
+            Allowance::of(Some(&meta("commis", none.clone()))),
+            Allowance::TakeOver
+        );
+        assert_eq!(
+            Allowance::of(Some(&meta("inspector", none))),
+            Allowance::Retried
+        );
+        assert_eq!(
+            Allowance::of(Some(&meta(
+                "inspector",
+                serde_json::json!({"retry_of": "acme-i1-inspect-1"})
+            ))),
+            Allowance::Spent
+        );
+    }
+
+    #[test]
+    fn a_limit_quoted_in_the_brief_is_not_codex_s_own() {
+        let prompt = "Check the usage limit handling.";
+        let log = format!("user\n{prompt}\nerror: tests failed\n");
+        assert!(!falls_back(&log, prompt, &[], Allowance::TakeOver));
+        assert!(falls_back(&log, "", &[], Allowance::TakeOver));
     }
 
     #[test]

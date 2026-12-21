@@ -20,6 +20,10 @@ pub struct InspectArgs<'a> {
     pub agent: Option<Agent>,
     /// `--model` for the agent.
     pub model: Option<String>,
+    /// The failed round this one retries ([`crate::incident`]): it runs
+    /// with exactly `model` (none: the agent's own default, not the
+    /// station's), and is not retried itself.
+    pub retry_of: Option<&'a TaskId>,
 }
 
 /// Inspections a cook may start itself in one round: its brief allows two.
@@ -240,6 +244,13 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
         args.model.clone(),
         subject.agent.other(),
     );
+    // The retry of a run whose model was refused runs the agent's own
+    // default: no station or kitchn model, which may be the refused one.
+    let model = if args.retry_of.is_some() {
+        args.model.clone()
+    } else {
+        model
+    };
     let wt = subject
         .worktree
         .clone()
@@ -252,6 +263,9 @@ pub fn run(args: &InspectArgs<'_>) -> Result<()> {
     let brief = render_brief(&home, &subject, &wt, artifact)?;
     let mut extra = BTreeMap::new();
     extra.insert("requested_by".into(), requester.clone().into());
+    if let Some(of) = args.retry_of {
+        extra.insert(crate::incident::RETRY_OF.into(), of.as_str().into());
+    }
     let make = |id: TaskId| TaskMeta {
         id,
         role: Role::Inspector,

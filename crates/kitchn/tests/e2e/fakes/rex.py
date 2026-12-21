@@ -11,7 +11,10 @@ A pane whose command has a word listed in `norun` (default: `board`, a
 TUI that needs a terminal) is recorded without starting its process.
 
 Calls whose words start with a line of `refuse` (next to it) exit 1, as a
-Rex that refuses them would. Anything it does not know exits 2 and says so.
+Rex that refuses them would. Calls whose words start with a line of
+`unanswered` exit 0 and print nothing, doing nothing: a Rex whose answer
+was lost, so kitchn cannot tell whether a pane opened. Anything it does not
+know exits 2 and says so.
 """
 
 import base64
@@ -227,9 +230,9 @@ def close(b):
         pass
 
 
-def refused(argv):
+def listed(name, argv):
     try:
-        with open(os.path.join(HERE, "refuse")) as f:
+        with open(os.path.join(HERE, name)) as f:
             lines = [l.strip() for l in f if l.strip()]
     except FileNotFoundError:
         return False
@@ -237,9 +240,15 @@ def refused(argv):
     return any(words.startswith(l) for l in lines)
 
 
+def refused(argv):
+    return listed("refuse", argv)
+
+
 def run(state, argv):
     if refused(argv):
         raise Exit(1, err="fake rex: refused")
+    if listed("unanswered", argv):
+        raise Exit(0)
     cmd, args = argv[:1], argv[1:]
     s, args = option(args, "-s")
     if cmd == ["session"] and args[:1] in (["list"], ["ls"]):
@@ -307,7 +316,19 @@ def run(state, argv):
         if args[:1] == ["program_status"]:
             return {"records": records(b)}
         if args[:1] == ["process"]:
-            return {"pid": b["pid"], "running": alive(b["pid"])}
+            # As Rex: the last exit once the program ended, its child while it
+            # runs. An ended program that left no exit code says nothing.
+            running = alive(b["pid"])
+            answer = {"pid": b["pid"], "running": running, "last_exit": None}
+            if running:
+                answer["child"] = {"pid": b["pid"]}
+            else:
+                try:
+                    with open(os.path.join(b["dir"], "exit")) as f:
+                        answer["last_exit"] = {"exit_code": int(f.read().strip() or 0)}
+                except (FileNotFoundError, ValueError):
+                    pass
+            return answer
         if args[:1] == ["size"]:
             rows = b.get("rows", 40)
             return {"rows": rows, "cols": 120, "desired": [{"rows": rows}]}

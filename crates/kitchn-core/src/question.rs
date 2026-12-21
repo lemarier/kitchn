@@ -48,6 +48,22 @@ pub struct Question {
     /// delivers it again. Records from before this mark were delivered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivering: bool,
+    /// The failure it asks about, when kitchn asks about a stuck task: an
+    /// answer acts on that task and incident only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident: Option<IncidentRef>,
+}
+
+/// One failure of one task, as a question names it: the task, the run it
+/// failed in and the incident's number within the task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentRef {
+    /// The stuck task.
+    pub task: TaskId,
+    /// The run it failed in: when that run started (UTC).
+    pub run: String,
+    /// The incident's number within the task, from 1.
+    pub n: u32,
 }
 
 /// What a question asks permission for.
@@ -116,6 +132,8 @@ pub struct Asking<'a> {
     pub action: Option<AskAction>,
     /// The task it is about, when not the asker.
     pub about: Option<&'a str>,
+    /// The failure it asks about, for a stuck task's question.
+    pub incident: Option<&'a IncidentRef>,
 }
 
 impl<'a> Asking<'a> {
@@ -128,6 +146,7 @@ impl<'a> Asking<'a> {
             recommended: None,
             action: None,
             about: None,
+            incident: None,
         }
     }
 }
@@ -257,6 +276,21 @@ pub fn record(home: &Home, id: &TaskId, asking: Asking<'_>, now: &str) -> Result
     edit(home, &held, id, |all| Ok(push(all, id, asking, now)))
 }
 
+/// [`record`] for a caller that already holds the house lock, so a
+/// question and the record change that asks it are one step.
+///
+/// # Errors
+/// When the questions cannot be written.
+pub fn record_held(
+    home: &Home,
+    held: &HouseLock,
+    id: &TaskId,
+    asking: Asking<'_>,
+    now: &str,
+) -> Result<Question> {
+    edit(home, held, id, |all| Ok(push(all, id, asking, now)))
+}
+
 /// The one way the questions file changes: read, change and write it
 /// while the house lock is held, so no writer saves a copy it read before
 /// another writer's change. Nothing is written when `change` fails, or when
@@ -295,6 +329,7 @@ fn push(all: &mut Vec<Question>, id: &TaskId, asking: Asking<'_>, now: &str) -> 
         action: asking.action,
         about: asking.about.map(str::to_owned),
         delivering: false,
+        incident: asking.incident.cloned(),
     };
     all.push(q.clone());
     q
@@ -798,6 +833,25 @@ mod tests {
     }
 
     #[test]
+    fn a_question_recorded_under_a_held_lock_numbers_after_the_others() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("eu-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        record(&home, &id, Asking::text("Push #107?"), "t1")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        // The lock is held: recording without it would refuse.
+        assert!(matches!(
+            record(&home, &id, Asking::text("x"), "t2"),
+            Err(Error::LockHeld { .. })
+        ));
+        let q = record_held(&home, &held, &id, Asking::text("eu-i3 is stuck"), "t2")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(q.n, 2);
+        assert_eq!(questions(&home, &id).len(), 2);
+    }
+
+    #[test]
     fn questions_outside_a_task_are_kept_and_answered() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
@@ -872,6 +926,7 @@ mod tests {
             recommended: Some(1),
             action: Some(AskAction::Push),
             about: Some("eu-i107"),
+            incident: None,
         };
         let q = record(&home, &id, asking, "t1").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(q.options, ["push it", "not yet"]);

@@ -8,6 +8,7 @@ mod ask_guard;
 mod closed_stdout;
 mod context;
 mod cook_to_done;
+mod failed_start;
 mod fix_race;
 mod github;
 mod human_output;

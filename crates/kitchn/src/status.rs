@@ -119,6 +119,8 @@ fn recorded_state(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<(TaskSta
     if let Some(event) = &settled.event {
         crate::activity::note(home, meta, kitchn_core::ActivityKind::Event, event);
     }
+    // A failure is never left silent: retried once, or asked about.
+    crate::incident::follow(home, rex, meta, &seen, &settled.state);
     Ok((settled.state, seen.to_string()))
 }
 
@@ -161,6 +163,15 @@ pub fn run(json: bool, record: bool, list: List, ids: &[String]) -> Result<()> {
                             (steady_state(&home, m, Err(e))?, cause)
                         }
                     }
+                };
+                // A recorded look may have written an incident: the record
+                // as it is after it.
+                let now;
+                let m = if record {
+                    now = home.load(&m.id).unwrap_or_else(|_| m.clone());
+                    &now
+                } else {
+                    m
                 };
                 let mut v = serde_json::to_value(m)?;
                 if let Some(obj) = v.as_object_mut() {
@@ -310,6 +321,7 @@ const fn heading(lane: Lane) -> &'static str {
         Lane::NeedsYou => "STUCK",
         Lane::Working => "WORKING",
         Lane::Settled => "SETTLED",
+        Lane::Parked => "PARKED",
     }
 }
 
@@ -318,6 +330,7 @@ fn count(lane: Lane, n: usize) -> String {
         Lane::NeedsYou => format!("{n} stuck"),
         Lane::Working => format!("{n} working"),
         Lane::Settled => format!("{n} settled"),
+        Lane::Parked => format!("{n} parked"),
     }
 }
 
@@ -329,6 +342,7 @@ fn task_cells(look: &Look, r: &Row, paths: bool) -> Vec<Cell> {
         Lane::NeedsYou => Tone::Owner,
         Lane::Working => Tone::Work,
         Lane::Settled => Tone::Done,
+        Lane::Parked => Tone::Dim,
     };
     let mut cells = vec![
         look.glyph_cell(Glyph::of_state(&r.state)),
@@ -400,7 +414,8 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
         ]);
     }
     for (group, n) in &counts {
-        if *n == 0 {
+        // Parked tasks are kept out of the way: counted, listed with --all.
+        if *n == 0 || (*group == Lane::Parked && !list.all) {
             continue;
         }
         headings.push((table.len(), heading(*group)));
@@ -422,6 +437,17 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
         }
         text.push_str(line);
         text.push('\n');
+    }
+    // Why each stuck failure failed, as read from its agent's output.
+    for r in rows
+        .iter()
+        .filter(|r| r.lane == Lane::NeedsYou && r.state == TaskState::Failed)
+    {
+        if let Some(cause) = crate::incident::shown_cause(&r.meta) {
+            text.push_str("  ");
+            text.push_str(&look.paint(Tone::Dim, &format!("{}: {cause}", r.meta.id)));
+            text.push('\n');
+        }
     }
     if hidden > 0 {
         let more = format!("and {hidden} more: kitchn status --all");
@@ -638,6 +664,38 @@ mod tests {
              \n\
              next: kitchn board to answer Q3 (shop's sous-chef)\n"
         );
+    }
+
+    #[test]
+    fn a_stuck_failure_says_why_and_parked_tasks_wait_for_all() {
+        let look = Look::plain(NOW, "/h");
+        let mut failed = row("shop-i7", Some(7), TaskState::Failed, NOW);
+        failed.meta.extra.insert(
+            crate::incident::INCIDENT.into(),
+            serde_json::json!({
+                "n": 1, "at": NOW,
+                "cause": {"kind": "model", "line": "ERROR: model_not_found"},
+            }),
+        );
+        let mut parked = row("shop-i8", Some(8), TaskState::Failed, NOW);
+        parked.lane = Lane::Parked;
+        let rows = [failed, parked];
+        let text = render(&look, &rows, &[], List::default());
+        assert!(text.starts_with("1 stuck · 1 parked\n"), "{text}");
+        assert!(
+            text.contains("\n  shop-i7: model not found: ERROR: model_not_found\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("PARKED") && !text.contains("shop-i8"),
+            "{text}"
+        );
+        let all = List {
+            all: true,
+            ..List::default()
+        };
+        let text = render(&look, &rows, &[], all);
+        assert!(text.contains("PARKED\n  shop-i8"), "{text}");
     }
 
     #[test]

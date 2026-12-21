@@ -112,6 +112,7 @@ pub fn run_ask(task: Option<&str>, text: &str, offer: &Offer) -> Result<()> {
         recommended: recommend,
         action: offer.action,
         about: offer.about.as_deref(),
+        incident: None,
     };
     if crate::sous::of_task(&home, &raw).is_some() {
         // The sous-chef asks the owner: on the board, not in its terminal.
@@ -434,19 +435,8 @@ fn answer_in(
         AnswerBy::SousChef => "the sous-chef".to_owned(),
     };
     if let Some(sous) = crate::sous::of_task(home, id) {
-        // The keeps-closing notice: the owner's answer reopens it or turns it off.
-        if let Some(n) = crate::keepalive::notice_answered(home, &sous.name, only) {
-            owner_answers(home, &sous.name, caller, by).with_context(|| {
-                format!("only the owner answers Q{n}, the keeps-closing notice")
-            })?;
-            return crate::keepalive::answer_notice(
-                home,
-                &sous.name,
-                &sous.root,
-                n,
-                &text,
-                by.recorded(),
-            );
+        if answer_kitchn_asked(home, rex, &sous, only, &text, by, caller)? {
+            return Ok(());
         }
         let echo = if echo_to_sous(id, by, caller) {
             let block = sous.block.context("the sous-chef has no tab")?;
@@ -517,6 +507,46 @@ fn answer_in(
         answer_said(&crate::human::Look::stdout(), &whom, &qs, &text, told)
     );
     Ok(())
+}
+
+/// The sous-chef's questions kitchn asked itself and acts on when the
+/// owner answers: the keeps-closing notice, and a stuck task's question
+/// ([`crate::incident`]), whose answer recovers, parks or closes the task.
+/// True when the answer was to one; an unnumbered answer while stuck
+/// questions are open is refused, so free text never settles them.
+fn answer_kitchn_asked(
+    home: &Home,
+    rex: &RexCli,
+    sous_meta: &crate::sous::SousMeta,
+    only: Option<u32>,
+    text: &str,
+    by: AnswerBy,
+    caller: Option<&str>,
+) -> Result<bool> {
+    let sous = sous_meta.name.as_str();
+    // The keeps-closing notice: the owner's answer reopens it or turns it off.
+    if let Some(n) = crate::keepalive::notice_answered(home, sous, only) {
+        owner_answers(home, sous, caller, by)
+            .with_context(|| format!("only the owner answers Q{n}, the keeps-closing notice"))?;
+        crate::keepalive::answer_notice(home, sous, &sous_meta.root, n, text, by.recorded())?;
+        return Ok(true);
+    }
+    if let Some((n, about)) = crate::incident::answered(home, sous, only) {
+        owner_answers(home, sous, caller, by)
+            .with_context(|| format!("only the owner answers Q{n}, about {about} being stuck"))?;
+        crate::incident::answer(home, rex, sous, n, text, by.recorded())?;
+        return Ok(true);
+    }
+    if only.is_none() {
+        let stuck = crate::incident::open_stuck_questions(home, sous);
+        if !stuck.is_empty() {
+            bail!(
+                "name the question with --q: {} ask about stuck tasks and take recover, park or close",
+                numbered(&stuck)
+            );
+        }
+    }
+    Ok(false)
 }
 
 /// Refuses a relayed answer to `task`'s questions unless the sous-chef of

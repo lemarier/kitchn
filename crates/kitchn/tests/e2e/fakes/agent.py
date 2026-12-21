@@ -2,7 +2,8 @@
 """A fake `claude` / `codex` for kitchn's end-to-end tests.
 
 It reads the brief it is given and follows the first rule in `agents.json`
-(next to it) whose `when` text the brief contains; with none, an
+(next to it) whose `when` text the brief contains (and, for a rule with
+`args`, whose command line contains that text too); with none, an
 interactive agent goes idle and a headless one answers "Verdict: approve".
 Every run is logged to `agents.jsonl` with its brief, so tests can assert
 what each agent was told.
@@ -24,7 +25,11 @@ Steps of a rule's `do` list, in order:
   {"status": "idle"}              report a program status (OSC 7501)
   {"result": "<text>"}            a headless agent's final message (Codex
                                   with --json also reports a turn's usage)
-  {"exit": 0}                     stop now
+  {"print": "<text>"}             print a line (a headless agent's log)
+  {"exit": 0}                     stop now; a headless agent that exits
+                                  non-zero writes no result
+When it ends in a pane, its exit code goes to the pane's `exit` file, which
+the fake Rex reports as the pane's last exit.
 An interactive agent that has not exited reports idle and stays until its
 pane closes, as a `sleep` whose argv[0] is the agent's name.
 """
@@ -148,6 +153,8 @@ def step(action, cwd, result):
         status(action["status"])
     elif "result" in action:
         result.append(action["result"])
+    elif "print" in action:
+        print(action["print"], flush=True)
     elif "exit" in action:
         return action["exit"]
     return None
@@ -171,7 +178,10 @@ def finish_headless(result, out):
 
 def main():
     mode, brief, cwd, out = parse(sys.argv[1:])
-    rule = next((r for r in rules() if r["when"] in brief), None)
+    line = " ".join(sys.argv[1:])
+    rule = next(
+        (r for r in rules() if r["when"] in brief and r.get("args", "") in line), None
+    )
     log(
         {
             "agent": NAME,
@@ -187,7 +197,7 @@ def main():
     for action in rule["do"] if rule else []:
         code = step(action, cwd, result)
         if code is not None:
-            if mode == "headless":
+            if mode == "headless" and code == 0:
                 finish_headless(result, out)
             return code
     if mode == "headless":
@@ -199,5 +209,20 @@ def main():
     os.execv(shutil.which("sleep"), [NAME, "86400"])
 
 
+def ended(code):
+    """Records the exit code in the pane, as Rex keeps a pane's last exit."""
+    pane = os.environ.get("FAKE_REX_PANE")
+    if pane and mode_is_pane():
+        with open(os.path.join(pane, "exit"), "w") as f:
+            f.write(str(code or 0))
+    return code
+
+
+def mode_is_pane():
+    """Whether this agent is the pane's own program (not one a headless
+    runner started inside it)."""
+    return parse(sys.argv[1:])[0] == "interactive"
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(ended(main()))

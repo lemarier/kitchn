@@ -305,6 +305,7 @@ fn register(
         recommended: None,
         action: Some(AskAction::Decision),
         about: Some(id.as_str()),
+        incident: None,
     };
     let held = home.lock()?;
     if let Some(n) = open_question(home, &id)? {

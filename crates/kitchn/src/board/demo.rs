@@ -179,6 +179,8 @@ impl Spec {
             pr: m.pr,
             waiting: self.waiting,
             settled,
+            aside: crate::lane::aside(&m),
+            cause: crate::incident::shown_cause(&m),
         })
     }
 }
@@ -371,6 +373,7 @@ fn question(task: &str, n: u32, minutes: u64, text: &str) -> Option<Question> {
         recommended: None,
         action: None,
         about: None,
+        incident: None,
     })
 }
 

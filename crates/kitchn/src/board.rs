@@ -113,6 +113,10 @@ pub(crate) struct TaskRow {
     waiting: Option<Waiting>,
     /// Its record settles it: marked done, its pane closed, or released.
     settled: bool,
+    /// What its record sets aside: parked, superseded, closed.
+    aside: Option<crate::lane::Aside>,
+    /// Why its open failure happened, as read from its agent's output.
+    cause: Option<String>,
 }
 
 pub(crate) use crate::lane::Waiting;
@@ -274,6 +278,39 @@ fn sous_questions(home: &Home, sous: &[SousRow]) -> Vec<QuestionRow> {
         .collect()
 }
 
+/// The open stuck-task questions ([`crate::incident`]) of sous-chefs not
+/// shown (turned off): the owner still answers them, whether the
+/// sous-chef runs or not.
+fn stuck_questions_of_off_sous(
+    home: &Home,
+    project: Option<&str>,
+    shown: &[SousRow],
+) -> Vec<QuestionRow> {
+    let Ok(dirs) = fs::read_dir(home.root().join("sous")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = dirs
+        .filter_map(std::result::Result::ok)
+        .filter_map(|d| d.file_name().to_str().map(str::to_owned))
+        .filter(|n| project.is_none_or(|p| p == n) && !shown.iter().any(|s| s.name == *n))
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|n| Some((crate::sous::task_id(&n).ok()?, n)))
+        .flat_map(|(id, name)| {
+            kitchn_core::questions(home, &id)
+                .into_iter()
+                .filter(|q| q.is_open() && q.incident.is_some())
+                .map(move |q| QuestionRow {
+                    to_owner: true,
+                    ..QuestionRow::new(&q, format!("sous-chef · {name} (off)"))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// For a question about a push or a pull request: what it would send, read
 /// from git. Older questions without an action count when they say "push".
 fn push_preview(q: &QuestionRow, open: &[TaskMeta]) -> Option<crate::push::PushPreview> {
@@ -346,6 +383,33 @@ fn worker_row(home: &Home, q: &kitchn_core::Question, who: String) -> QuestionRo
     row
 }
 
+/// The open questions on the board, oldest first: the workers', the
+/// sous-chefs', and stuck tasks' whose sous-chef is off.
+fn board_questions(
+    home: &Home,
+    project: Option<&str>,
+    open: &[TaskMeta],
+    sous: &[SousRow],
+) -> Vec<QuestionRow> {
+    let mut questions: Vec<QuestionRow> = open_questions(home, open)
+        .into_iter()
+        .map(|q| {
+            let who = open
+                .iter()
+                .find(|m| m.id == q.task)
+                .map_or_else(|| q.task.to_string(), what);
+            worker_row(home, &q, who)
+        })
+        .collect();
+    questions.extend(sous_questions(home, sous));
+    questions.extend(stuck_questions_of_off_sous(home, project, sous));
+    for q in &mut questions {
+        q.push = push_preview(q, open);
+    }
+    questions.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
+    questions
+}
+
 fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
     let mut snap = Snapshot {
         free: free_disk(home),
@@ -360,22 +424,8 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
         Ok((open, bad)) => {
             snap.errors.extend(bad.iter().map(ToString::to_string));
             let open: Vec<TaskMeta> = open.into_iter().filter(|m| on_board(project, m)).collect();
-            snap.questions = open_questions(home, &open)
-                .into_iter()
-                .map(|q| {
-                    let who = open
-                        .iter()
-                        .find(|m| m.id == q.task)
-                        .map_or_else(|| q.task.to_string(), what);
-                    worker_row(home, &q, who)
-                })
-                .collect();
-            snap.questions.extend(sous_questions(home, &snap.sous));
-            for q in &mut snap.questions {
-                q.push = push_preview(q, &open);
-            }
+            snap.questions = board_questions(home, project, &open, &snap.sous);
             snap.answered = answered_questions(home, &open, &snap.sous);
-            snap.questions.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
             let cooks: Vec<_> = open
                 .iter()
                 .filter(|m| m.role == Role::Cook)
@@ -419,6 +469,8 @@ fn snapshot(home: &Home, rex: &RexCli, project: Option<&str>) -> Snapshot {
                     (f.inspection, Some(f.step), f.waiting)
                 });
                 snap.tasks.push(TaskRow {
+                    aside: crate::lane::aside(&m),
+                    cause: crate::incident::shown_cause(&m),
                     waiting,
                     settled: crate::lane::record_settles(&m),
                     branch: m.branch.clone(),
@@ -543,8 +595,9 @@ impl Snapshot {
     /// How many tasks are open: every task but the settled ones.
     fn open_count(&self) -> usize {
         self.tasks
-            .len()
-            .saturating_sub(self.in_lane(Lane::Settled).count())
+            .iter()
+            .filter(|r| !look::place(r).lane.hidden())
+            .count()
     }
 
     /// How many items wait on the owner, whatever the list shows: each
@@ -571,6 +624,10 @@ impl Snapshot {
                     lane,
                     questions.chain(tasks).filter(|i| i.matches(&q)).collect(),
                 )
+            })
+            // The parked lane shows only when something is parked.
+            .filter(|(lane, items): &(Lane, Vec<Item<'_>>)| {
+                *lane != Lane::Parked || !items.is_empty()
             })
             .collect()
     }
@@ -2186,6 +2243,8 @@ mod tests {
             pr: None,
             waiting: None,
             settled: false,
+            aside: None,
+            cause: None,
         }
     }
 
@@ -3873,5 +3932,50 @@ mod tests {
         fs::create_dir_all(tmp.path().join("projects/stray"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(known_projects(&home), ["eu-fstp", "kitchen"]);
+    }
+
+    #[test]
+    fn a_stuck_question_shows_though_its_sous_chef_is_off() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        assert!(stuck_questions_of_off_sous(&home, None, &[]).is_empty());
+        fs::create_dir_all(tmp.path().join("sous/acme")).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(tmp.path().join("sous/acme/off"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        let sous = crate::sous::task_id("acme").unwrap_or_else(|e| unreachable!("{e}"));
+        let key = kitchn_core::IncidentRef {
+            task: TaskId::new("acme-i1").unwrap_or_else(|e| unreachable!("{e}")),
+            run: "2026-12-21T10:00:00Z".into(),
+            n: 1,
+        };
+        let options = ["recover".to_owned(), "park".to_owned(), "close".to_owned()];
+        for incident in [None, Some(&key)] {
+            kitchn_core::record_question(
+                &home,
+                &sous,
+                kitchn_core::Asking {
+                    text: "acme-i1 is stuck: unknown",
+                    options: &options,
+                    recommended: Some(1),
+                    action: Some(kitchn_core::AskAction::Restart),
+                    about: Some("acme-i1"),
+                    incident,
+                },
+                "2026-12-21T10:01:00Z",
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        // Only the one kitchn asked about a failure, its sous-chef named.
+        let rows = stuck_questions_of_off_sous(&home, None, &[]);
+        assert_eq!(rows.len(), 1);
+        assert!(rows.iter().all(|r| r.to_owner && r.n == 2), "{rows:?}");
+        // Another project's board leaves it out; a sous-chef shown already
+        // lists its own questions.
+        assert!(stuck_questions_of_off_sous(&home, Some("other"), &[]).is_empty());
+        let shown = SousRow {
+            name: "acme".into(),
+            alive: false,
+            fresh: false,
+        };
+        assert!(stuck_questions_of_off_sous(&home, None, &[shown]).is_empty());
     }
 }

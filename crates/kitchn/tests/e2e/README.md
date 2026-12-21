@@ -43,14 +43,19 @@ with its exit code, to `calls.jsonl`. It answers the calls kitchn makes:
 real detached process: its output is the pane's screen (`panes/<n>/screen`),
 and what kitchn types into it is appended to `panes/<n>/input`. A pane's
 program status comes from the OSC 7501 records on its screen, as in Rex. A
-missing pane exits 3, like Rex. Calls starting with a line of `refuse` exit 1
-(`Kitchen::refuse`); a pane whose command has a word in `norun` (default
+missing pane exits 3, like Rex. `process` gives a pane's child while its
+command runs, else its last exit code. Calls starting with a line of `refuse`
+exit 1 (`Kitchen::refuse`); calls starting with a line of `unanswered` exit 0,
+print nothing and do nothing (`Kitchen::unanswer`), so kitchn cannot tell
+whether a pane opened; a pane whose command has a word in `norun` (default
 `board`, a TUI that needs a terminal) is recorded but not started.
 
 **`claude` and `codex`** are one script (`agent.py`). It logs each run (agent,
 mode, task, working folder, arguments and brief) to `agents.jsonl` and follows
-the first rule in `agents.json` whose `when` text is in its brief. A rule's
-steps can commit a file, write `.kr-report.md` naming the head, run `kitchn`
+the first rule in `agents.json` whose `when` text is in its brief and, when
+the rule has `args`, whose text is in its arguments. A rule's steps can print
+a line, exit with a code (an interactive agent's exit code is what Rex's
+`process` then reports), commit a file, write `.kr-report.md` naming the head, run `kitchn`
 (`ping`, `ask`, `remember`…), optionally as a tool call its hooks log
 (`kitchn hook pre` and `post`), end a turn through the real `kitchn hook stop`
 (its answer goes to `stops.jsonl`, `Kitchen::stops`), leave a `sleep` running

@@ -283,6 +283,52 @@ impl Home {
         })
     }
 
+    /// [`Home::lock`], waiting at most `patience` for another holder:
+    /// `None` when it still holds it then. For a step that can wait for its
+    /// next turn, such as the watcher's look, rather than for a dishwash.
+    ///
+    /// # Errors
+    /// As [`Home::lock`].
+    pub fn try_lock(&self, patience: std::time::Duration) -> Result<Option<HouseLock>> {
+        if HELD.with_borrow(|held| held.contains(&self.root)) {
+            return Err(Error::LockHeld {
+                path: self.root.join("house.lock"),
+            });
+        }
+        fs::create_dir_all(&self.root).map_err(|source| Error::Write {
+            path: self.root.clone(),
+            source,
+        })?;
+        let path = self.root.join("house.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|source| Error::Write {
+                path: path.clone(),
+                source,
+            })?;
+        let until = std::time::Instant::now() + patience;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(source)) => {
+                    return Err(Error::Write { path, source });
+                }
+            }
+        }
+        HELD.with_borrow_mut(|held| held.push(self.root.clone()));
+        Ok(Some(HouseLock {
+            _file: file,
+            root: self.root.clone(),
+        }))
+    }
+
     /// Every task that has not been released. Unreadable records are skipped
     /// and returned separately, so one bad file does not hide the rest.
     ///
@@ -306,6 +352,35 @@ impl Home {
 mod tests {
     use super::*;
     use crate::task::{Agent, BlockId, Role};
+
+    #[test]
+    fn a_bounded_lock_gives_way_to_another_holder_and_takes_a_free_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        // This thread holds it: refused, as the waiting lock refuses.
+        assert!(matches!(
+            home.try_lock(std::time::Duration::ZERO),
+            Err(Error::LockHeld { .. })
+        ));
+        // Another thread waits at most its patience, then gives way.
+        let other = std::thread::scope(|s| {
+            s.spawn(|| {
+                home.try_lock(std::time::Duration::from_millis(200))
+                    .map(|l| l.is_some())
+                    .ok()
+            })
+            .join()
+            .ok()
+            .flatten()
+        });
+        assert_eq!(other, Some(false));
+        drop(held);
+        let free = home.try_lock(std::time::Duration::ZERO);
+        assert!(matches!(free, Ok(Some(_))));
+        // Taken, it is held like the waiting lock.
+        assert!(matches!(home.lock(), Err(Error::LockHeld { .. })));
+    }
 
     fn meta(id: &str) -> TaskMeta {
         TaskMeta {

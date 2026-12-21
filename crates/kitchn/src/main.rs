@@ -13,6 +13,7 @@ mod board_memory;
 mod board_questions;
 mod board_status;
 mod briefs;
+mod cause;
 mod change_head;
 mod changes;
 mod ci;
@@ -28,6 +29,7 @@ mod headless;
 mod heartbeat;
 mod hook;
 mod human;
+mod incident;
 mod inspect;
 mod issue;
 mod jobs;
@@ -480,6 +482,33 @@ enum Command {
         /// Why it is done (required; several words need no quotes).
         #[arg(value_name = "WHY")]
         why: Vec<String>,
+    },
+    /// Keep a stuck task aside: it leaves the open lanes for the parked
+    /// one, its worktree and branch stay (protected), and `kitchn unpark`
+    /// brings it back.
+    #[command(override_usage = "kitchn park <TASK> <WHY>...")]
+    Park {
+        /// The task id.
+        task: String,
+        /// Why it is parked (required; several words need no quotes).
+        #[arg(value_name = "WHY")]
+        why: Vec<String>,
+    },
+    /// Bring a parked task back to its lane.
+    Unpark {
+        /// The task id.
+        task: String,
+    },
+    /// Run a failed cook or inspection again: a cook that failed on start
+    /// starts afresh with its brief, else its conversation resumes; an
+    /// inspection runs as its next round.
+    Recover {
+        /// kitchn's one automatic retry of a start failure (the watcher
+        /// starts it; not by hand).
+        #[arg(long, hide = true)]
+        auto: bool,
+        /// The task id.
+        task: String,
     },
     /// The exact brief a task or a project's sous-chef was started with.
     Brief {
@@ -940,13 +969,13 @@ fn run(cli: Cli) -> Result<()> {
         Command::Board { project, .. } => board::run(project),
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
-        Command::Usage { json } => usage::run(json),
-        Command::Stats {
-            what: StatsWhat::Models { json },
-        } => stats::run_models(json),
+        cmd @ (Command::Usage { .. } | Command::Stats { .. }) => run_numbers(&cmd),
         Command::Peek { id, lines } => peek::run_peek(&id, lines),
         Command::Brief { target, path } => briefs::run_brief(&target, path),
         Command::Done { task, why } => done::run_done(&task, &why.join(" ")),
+        Command::Park { task, why } => incident::park(&task, &why.join(" ")),
+        Command::Unpark { task } => incident::unpark(&task),
+        Command::Recover { auto, task } => incident::recover(&task, auto),
         Command::Heartbeat { confirm } => heartbeat::run_heartbeat(confirm),
         Command::Ping { task, text, next } => {
             activity::run_ping(task.as_deref(), &text, next.as_deref())
@@ -1015,6 +1044,7 @@ fn run(cli: Cli) -> Result<()> {
             subject: &subject,
             agent,
             model,
+            retry_of: None,
         }),
         Command::New { dir } => new::run_new(&dir),
         cmd @ Command::Cook { .. } => run_cook(cmd),
@@ -1060,6 +1090,18 @@ fn run_dishwash(cmd: Command) -> Result<()> {
 }
 
 /// `kitchn context`.
+/// `kitchn usage` and `kitchn stats`: what the agents used and did.
+fn run_numbers(cmd: &Command) -> Result<()> {
+    match cmd {
+        Command::Usage { json } => usage::run(*json),
+        Command::Stats {
+            what: StatsWhat::Models { json },
+        } => stats::run_models(*json),
+        // As the other runners' let-else: `run` passes only these.
+        _ => anyhow::bail!("not a usage or stats command"),
+    }
+}
+
 fn run_status(cmd: Command) -> Result<()> {
     let Command::Status {
         json,

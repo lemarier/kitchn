@@ -340,6 +340,12 @@ impl Kitchen {
         write(&self.fakes().join("refuse"), &format!("{words}\n"));
     }
 
+    /// Makes the fake Rex answer calls starting with `words` with nothing
+    /// and do nothing: kitchn cannot tell whether a pane opened.
+    pub fn unanswer(&self, words: &str) {
+        write(&self.fakes().join("unanswered"), &format!("{words}\n"));
+    }
+
     /// Closes a pane as its owner would in Rex: through the fake, so its
     /// process stops and kitchn finds it gone.
     pub fn close_pane(&self, block: &str) {

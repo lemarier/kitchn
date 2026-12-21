@@ -16,11 +16,83 @@ pub enum Lane {
     Working,
     /// Ended, or with people outside kitchn (a pull request in review).
     Settled,
+    /// Kept aside by the owner (`kitchn park`): worktree and branch kept,
+    /// out of the way until `kitchn unpark`.
+    Parked,
 }
 
 impl Lane {
     /// Every lane, in the order lists show them.
-    pub const ALL: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Settled];
+    pub const ALL: [Self; 4] = [Self::NeedsYou, Self::Working, Self::Settled, Self::Parked];
+
+    /// Whether lists hide it unless asked for everything.
+    #[must_use]
+    pub const fn hidden(self) -> bool {
+        match self {
+            Self::Settled | Self::Parked => true,
+            Self::NeedsYou | Self::Working => false,
+        }
+    }
+}
+
+/// The record's mark for a parked task (`kitchn park`): when and why.
+pub const PARKED: &str = "parked";
+
+/// The record's mark for a failed inspection round a later round of the
+/// same task replaced: that round's id.
+pub const SUPERSEDED_BY: &str = "superseded_by";
+
+/// What the record set aside, whatever the task's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aside {
+    /// Parked by the owner.
+    Parked,
+    /// A failed inspection round a later round replaced.
+    Superseded,
+    /// A failure the owner closed from its question.
+    Closed,
+}
+
+/// What `meta`'s record sets aside, if anything: parked first.
+#[must_use]
+pub fn aside(meta: &TaskMeta) -> Option<Aside> {
+    if meta
+        .extra
+        .get(PARKED)
+        .is_some_and(serde_json::Value::is_object)
+    {
+        Some(Aside::Parked)
+    } else if meta.extra_str(SUPERSEDED_BY).is_some() {
+        Some(Aside::Superseded)
+    } else if crate::incident::closed_by_owner(meta) {
+        Some(Aside::Closed)
+    } else {
+        None
+    }
+}
+
+/// The lane of a task the record may set aside: parked whatever its
+/// state; a failure superseded or closed settled; else [`lane`].
+#[must_use]
+pub fn placed(
+    aside: Option<Aside>,
+    state: &TaskState,
+    settled: bool,
+    step: Option<Stage>,
+    waiting: Option<Waiting>,
+) -> Lane {
+    match (aside, state) {
+        (Some(Aside::Parked), _) => Lane::Parked,
+        (Some(Aside::Superseded | Aside::Closed), TaskState::Failed) => Lane::Settled,
+        (
+            Some(Aside::Superseded | Aside::Closed) | None,
+            TaskState::Failed
+            | TaskState::Done
+            | TaskState::Working
+            | TaskState::Starting
+            | TaskState::Blocked(_),
+        ) => lane(state, settled, step, waiting),
+    }
 }
 
 /// What a finished cook's work waits on.
@@ -135,11 +207,12 @@ pub fn of_task(
     state: &TaskState,
 ) -> Lane {
     let settled = record_settles(meta);
-    if meta.role != Role::Cook || settled || *state != TaskState::Done {
-        return lane(state, settled, None, None);
+    let aside = aside(meta);
+    if meta.role != Role::Cook || settled || *state != TaskState::Done || aside.is_some() {
+        return placed(aside, state, settled, None, None);
     }
     let facts = cook_facts(home, rex, open, meta, state);
-    lane(state, settled, Some(facts.step), facts.waiting)
+    placed(None, state, settled, Some(facts.step), facts.waiting)
 }
 
 /// What waits on a finished cook the record does not settle: read from git
@@ -425,6 +498,16 @@ mod tests {
             &cook("acme-failed", "block:gone-5", serde_json::json!({})),
             None,
         );
+        // Failed, then parked by the owner: aside, not stuck.
+        save(
+            home,
+            &cook(
+                "acme-parked",
+                "block:gone-11",
+                serde_json::json!({"parked": {"at": "2026-12-18T12:00:00Z", "why": "issue on hold"}}),
+            ),
+            None,
+        );
         // Released by dishwash: on purpose out of the board and status.
         save(
             home,
@@ -499,6 +582,7 @@ mod tests {
             ("acme-lost", Lane::NeedsYou),
             ("acme-marked", Lane::Settled),
             ("acme-merged", Lane::Settled),
+            ("acme-parked", Lane::Parked),
             ("acme-sound", Lane::NeedsYou),
         ]
         .map(|(id, lane)| (id.to_owned(), lane));

@@ -36,6 +36,7 @@ impl Lane {
             Self::NeedsYou => "NEEDS YOU",
             Self::Working => "WORKING",
             Self::Settled => "SETTLED",
+            Self::Parked => "PARKED",
         }
     }
 
@@ -44,6 +45,7 @@ impl Lane {
             Self::NeedsYou => ASK,
             Self::Working => BUSY,
             Self::Settled => GOOD,
+            Self::Parked => crate::palette::WARN,
         }
     }
 }
@@ -62,7 +64,7 @@ pub(crate) enum Show {
 impl Show {
     pub(crate) const fn keeps(self, lane: Lane) -> bool {
         match self {
-            Self::Active => !matches!(lane, Lane::Settled),
+            Self::Active => !lane.hidden(),
             Self::NeedsYou => matches!(lane, Lane::NeedsYou),
             Self::Everything => true,
         }
@@ -97,14 +99,35 @@ pub(crate) struct Place {
 /// `status` groups by too, then its glyph and what it waits on.
 pub(crate) fn place(r: &TaskRow) -> Place {
     use kitchn_core::TaskState;
-    let lane = crate::lane::lane(&r.state, r.settled, r.step, r.waiting);
+    let lane = crate::lane::placed(r.aside, &r.state, r.settled, r.step, r.waiting);
     let it = |glyph, color, why: String| Place {
         lane,
         glyph,
         color,
         why,
     };
+    match r.aside {
+        Some(crate::lane::Aside::Parked) => {
+            return it(
+                "‖",
+                crate::palette::WARN,
+                "parked: kitchn unpark brings it back".into(),
+            );
+        }
+        Some(crate::lane::Aside::Superseded) if r.state == TaskState::Failed => {
+            return it("✓", GOOD, "failed; a later round replaced it".into());
+        }
+        Some(crate::lane::Aside::Closed) if r.state == TaskState::Failed => {
+            return it("✓", GOOD, "failed; closed by you".into());
+        }
+        Some(crate::lane::Aside::Superseded | crate::lane::Aside::Closed) | None => {}
+    }
     match (&r.state, r.step, r.waiting) {
+        (TaskState::Failed, _, _) if r.cause.is_some() => it(
+            "✗",
+            BAD,
+            "failed: answer its question, or recover, park or close it".into(),
+        ),
         (TaskState::Failed, _, _) => it(
             "✗",
             BAD,
@@ -457,6 +480,8 @@ mod tests {
             pr: None,
             waiting,
             settled: false,
+            aside: None,
+            cause: None,
         }
     }
 

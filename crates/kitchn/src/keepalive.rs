@@ -458,6 +458,7 @@ pub fn raise_notice(home: &Home, name: &str) -> Result<Option<u32>> {
             recommended: Some(1),
             action: Some(AskAction::Restart),
             about: None,
+            incident: None,
         },
         &now_utc(),
     )?;
@@ -863,6 +864,7 @@ mod tests {
                 recommended: None,
                 action: Some(AskAction::Restart),
                 about: None,
+                incident: None,
             },
             "t",
         )

@@ -626,6 +626,7 @@ fn list(
                 Lane::NeedsYou => "  nothing waits on you",
                 Lane::Working => "  nothing cooking",
                 Lane::Settled => "  nothing settled",
+                Lane::Parked => "  nothing parked",
             };
             lines.push(Line::from(Span::styled(none, quiet())));
         }
@@ -647,6 +648,19 @@ fn list(
             vec![Span::styled(n.to_string(), quiet())],
             room,
         ));
+        // Parked tasks are hidden the same way, and only named when there are some.
+        let parked = snap.in_lane(Lane::Parked).count();
+        if parked > 0 {
+            lines.push(spread(
+                vec![
+                    Span::styled("PARKED", quiet().bold()),
+                    Span::from("  f").fg(ACCENT).bold(),
+                    Span::styled(" shows", quiet()),
+                ],
+                vec![Span::styled(parked.to_string(), quiet())],
+                room,
+            ));
+        }
     }
     let selected = at.get(app.selected).copied().unwrap_or(0);
     debug_assert_eq!(at.len(), items.len(), "every item has its line");
@@ -797,6 +811,14 @@ fn task_lines(
         lines.push(row(
             "now",
             vec![Span::from(p.why).fg(p.color)],
+            Vec::new(),
+            room,
+        ));
+    }
+    if let Some(cause) = &r.cause {
+        lines.push(row(
+            "why",
+            vec![Span::from(cause.clone()).fg(BAD)],
             Vec::new(),
             room,
         ));

@@ -39,6 +39,7 @@ mod human;
 mod incident;
 mod inspect;
 mod issue;
+mod job_log;
 mod jobs;
 mod keepalive;
 mod land;
@@ -867,9 +868,7 @@ enum WarmAction {
 enum JobAction {
     /// Start a command detached: its own process group, its output to the
     /// log, recorded for its task or sous-chef.
-    #[command(
-        override_usage = "kitchn job start [--task <ID>] [--name <NAME>] --log <FILE> -- <COMMAND>..."
-    )]
+    #[command(override_usage = "kitchn job start [OPTIONS] --log <FILE> -- <COMMAND>...")]
     Start {
         /// The task or sous-chef it belongs to (default: `KR_TASK`).
         #[arg(long)]
@@ -880,6 +879,8 @@ enum JobAction {
         /// Where its output and errors go (appended).
         #[arg(long)]
         log: std::path::PathBuf,
+        #[command(flatten)]
+        watch: JobLogArgs,
         /// The command and its arguments, after `--`.
         #[arg(required = true, last = true)]
         command: Vec<String>,
@@ -898,8 +899,10 @@ enum JobAction {
         /// A short name for the board (default: the program's).
         #[arg(long)]
         name: Option<String>,
+        #[command(flatten)]
+        watch: JobLogArgs,
     },
-    /// Every job: its owner, state, start and its log's last line.
+    /// Every job: its owner, state, start, progress and its log's last line.
     List {
         /// As JSON.
         #[arg(long)]
@@ -940,20 +943,60 @@ fn run_warm(action: WarmAction) -> Result<()> {
     }
 }
 
+/// How a job's log is read: its end and its progress.
+#[derive(Debug, clap::Args)]
+struct JobLogArgs {
+    /// A line of the log's end that says it finished well, once its
+    /// process is gone (an exit code kitchn captured wins).
+    #[arg(long, value_name = "RE")]
+    done_pattern: Option<String>,
+    /// A line of the log's end that says it failed, once its process is
+    /// gone; it wins over the done pattern on the same line.
+    #[arg(long, value_name = "RE")]
+    fail_pattern: Option<String>,
+    /// A line saying how far it is: one capture group, the count done
+    /// (with --total), or two, done and total.
+    #[arg(long, value_name = "RE")]
+    progress_pattern: Option<String>,
+    /// The count the progress pattern goes to.
+    #[arg(long, value_name = "N")]
+    total: Option<u64>,
+}
+
+impl JobLogArgs {
+    /// The patterns, checked.
+    fn watch(&self) -> Result<job_log::Watch> {
+        job_log::Watch::new(
+            self.done_pattern.as_deref(),
+            self.fail_pattern.as_deref(),
+            self.progress_pattern.as_deref(),
+            self.total,
+        )
+    }
+}
+
 fn run_job(action: JobAction) -> Result<()> {
     match action {
         JobAction::Start {
             task,
             name,
             log,
+            watch,
             command,
-        } => jobs::run_start(task.as_deref(), name.as_deref(), &log, &command),
+        } => jobs::run_start(
+            task.as_deref(),
+            name.as_deref(),
+            &log,
+            &command,
+            watch.watch()?,
+        ),
         JobAction::Add {
             pid,
             log,
             task,
             name,
-        } => jobs::run_add(task.as_deref(), name.as_deref(), pid, &log),
+            watch,
+        } => jobs::run_add(task.as_deref(), name.as_deref(), pid, &log, watch.watch()?),
         JobAction::List { json } => jobs::run_list(json),
         JobAction::Stop { id, confirm } => jobs::run_stop(id, confirm),
         JobAction::Forget { id } => jobs::run_forget(id),

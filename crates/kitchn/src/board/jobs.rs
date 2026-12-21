@@ -1,7 +1,8 @@
 //! The board's Jobs view: each background job (`kitchn job`) with its
-//! state, name, owner, how long ago it started and its log's last line;
-//! a running job whose log stays unchanged is flagged quiet. Running jobs
-//! first, then the ones that ended. On a phone each job takes two rows.
+//! state, name, owner, how long ago it started, how far it is (a count, a
+//! bar and the time left) and its log's last line; a running job whose
+//! log stays unchanged is flagged quiet. Running jobs first, then the ones
+//! that ended. On a phone each job takes two rows.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -10,19 +11,31 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::look::{self, ASK, BAD, BUSY, GOOD, age, cut, quiet};
-use crate::jobs::{JobRow, JobState};
+use crate::jobs::{JobRow, JobState, Progress, span};
 
-/// The width of the state column.
-const STATE: usize = 12;
+/// The width of the state column: "gone (no end line)" and a space.
+const STATE: usize = 19;
 
-/// "45m", "3h", "2d": a span of seconds, as the board's ages read.
-fn span(secs: u64) -> String {
-    match secs {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3_600 => format!("{}m", s / 60),
-        s if s < 2 * 86_400 => format!("{}h", s / 3_600),
-        s => format!("{}d", s / 86_400),
-    }
+/// The width of a progress bar, in cells.
+const BAR: u64 = 10;
+
+/// `9/17 ██████░░░░ ~13m left`: how far a job is.
+fn progress_text(p: Progress) -> String {
+    let filled = p
+        .count
+        .done
+        .min(p.count.total)
+        .saturating_mul(BAR)
+        .checked_div(p.count.total)
+        .unwrap_or(0);
+    let bar: String = (0..BAR)
+        .map(|i| if i < filled { '█' } else { '░' })
+        .collect();
+    let left = p
+        .eta_secs
+        .map(|s| format!(" ~{} left", span(s)))
+        .unwrap_or_default();
+    format!("{}/{} {bar}{left}", p.count.done, p.count.total)
 }
 
 /// What a job's state reads, and its colour: quiet over running.
@@ -33,9 +46,9 @@ fn state_of(r: &JobRow) -> (String, Style) {
             Style::new().fg(ASK).bold(),
         ),
         Some(JobState::Running) => ("running".into(), Style::new().fg(BUSY)),
-        Some(JobState::Ended) => ("ended".into(), Style::new().fg(GOOD)),
-        Some(JobState::Failed(code)) => (format!("failed {code}"), Style::new().fg(BAD).bold()),
-        Some(JobState::Gone) => ("gone".into(), quiet()),
+        Some(st @ JobState::Ended(_)) => (st.to_string(), Style::new().fg(GOOD)),
+        Some(st @ JobState::Failed(_)) => (st.to_string(), Style::new().fg(BAD).bold()),
+        Some(st @ JobState::Gone) => (st.to_string(), quiet()),
         None => ("unknown".into(), Style::new().fg(BAD)),
     }
 }
@@ -48,12 +61,17 @@ fn padded(text: &str, room: usize) -> String {
 }
 
 /// One job's rows at `room` columns: on a wide pane its state, name,
-/// owner and start on one row, its log's last line under them; on a
-/// phone its state, name and start, then its owner and last line.
+/// owner and start on one row, its progress and its log's last line under
+/// them; on a phone its state, name and start, then its owner, progress
+/// and last line.
 fn job_lines(r: &JobRow, now: &str, room: usize, phone: bool) -> [Line<'static>; 2] {
     let (state, style) = state_of(r);
     let started = age(&r.started_at, now);
-    let last = r.last_line.as_deref().unwrap_or("(nothing logged)");
+    let logged = r.last_line.as_deref().unwrap_or("(nothing logged)");
+    let last = match r.progress {
+        Some(p) => format!("{} · {logged}", progress_text(p)),
+        None => logged.to_owned(),
+    };
     if phone {
         let state = format!("{state} ");
         let used = look::width(&state) + look::width(&started) + 1;
@@ -154,6 +172,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, rows: &[JobRow], now: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::{EndedBy, FailedBy};
     use std::path::PathBuf;
 
     fn row(id: u32, state: Option<JobState>, quiet: bool) -> JobRow {
@@ -170,6 +189,7 @@ mod tests {
             last_line: Some("posted 13/40".into()),
             log_age: 45 * 60,
             quiet,
+            progress: None,
         }
     }
 
@@ -197,12 +217,75 @@ mod tests {
             [
                 format!("RUNNING{}1", " ".repeat(92)),
                 format!(
-                    "running     #3   poster{} acme-i37{} 2h",
+                    "running{}#3   poster{} acme-i37{} 2h",
+                    " ".repeat(12),
                     " ".repeat(34),
                     " ".repeat(16)
                 ),
-                "                 posted 13/40".to_owned(),
+                format!("{}posted 13/40", " ".repeat(24)),
             ]
+        );
+    }
+
+    #[test]
+    fn a_job_that_ended_says_how() {
+        let rows = [
+            row(1, Some(JobState::Ended(EndedBy::DoneLine)), false),
+            row(2, Some(JobState::Failed(FailedBy::Exit(2))), false),
+            row(3, Some(JobState::Failed(FailedBy::FailLine)), false),
+            row(4, Some(JobState::Gone), false),
+        ];
+        let shown = text(&lines(&rows, NOW, 100, 20, false));
+        let states: Vec<&str> = shown
+            .iter()
+            .filter_map(|l| l.split_once(" #").map(|(state, _)| state.trim_end()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                "ended",
+                "failed (exit 2)",
+                "failed (fail line)",
+                "gone (no end line)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_job_with_progress_shows_its_count_bar_and_time_left() {
+        let mut r = row(3, Some(JobState::Running), false);
+        r.progress = Some(Progress {
+            count: crate::job_log::Count { done: 9, total: 17 },
+            eta_secs: Some(800),
+        });
+        let shown = text(&lines(std::slice::from_ref(&r), NOW, 100, 20, false));
+        assert_eq!(
+            shown.get(2).map(String::as_str),
+            Some(&*format!(
+                "{}9/17 █████░░░░░ ~13m left · posted 13/40",
+                " ".repeat(24)
+            ))
+        );
+        let phone = text(&lines(std::slice::from_ref(&r), NOW, 60, 20, true));
+        assert_eq!(
+            phone.get(2).map(String::as_str),
+            Some("  acme-i37 · 9/17 █████░░░░░ ~13m left · posted 13/40")
+        );
+        // Past its total, the bar is full; done, no time is left to say.
+        r.progress = Some(Progress {
+            count: crate::job_log::Count {
+                done: 20,
+                total: 17,
+            },
+            eta_secs: None,
+        });
+        let shown = text(&lines(&[r], NOW, 100, 20, false));
+        assert_eq!(
+            shown.get(2).map(String::as_str),
+            Some(&*format!(
+                "{}20/17 ██████████ · posted 13/40",
+                " ".repeat(24)
+            ))
         );
     }
 
@@ -210,14 +293,14 @@ mod tests {
     fn a_quiet_job_says_how_long_its_log_has_been_still() {
         let rows = [
             row(1, Some(JobState::Running), true),
-            row(2, Some(JobState::Failed(3)), false),
+            row(2, Some(JobState::Failed(FailedBy::Exit(3))), false),
             row(4, None, false),
         ];
         let shown = text(&lines(&rows, NOW, 100, 20, false));
         assert!(
             shown
                 .get(1)
-                .is_some_and(|l| l.starts_with("quiet 45m   #1")),
+                .is_some_and(|l| l.starts_with("quiet 45m          #1")),
             "{shown:?}"
         );
         assert_eq!(shown.get(3).map(String::as_str), Some(""));
@@ -228,13 +311,13 @@ mod tests {
         assert!(
             shown
                 .get(5)
-                .is_some_and(|l| l.starts_with("failed 3    #2")),
+                .is_some_and(|l| l.starts_with("failed (exit 3)    #2")),
             "{shown:?}"
         );
         assert!(
             shown
                 .get(7)
-                .is_some_and(|l| l.starts_with("unknown     #4")),
+                .is_some_and(|l| l.starts_with("unknown            #4")),
             "{shown:?}"
         );
     }

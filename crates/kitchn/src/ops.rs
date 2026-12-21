@@ -664,6 +664,7 @@ mod tests {
             &dir.join("checks.log"),
             dir,
             &["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            crate::job_log::Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e}"))
     }

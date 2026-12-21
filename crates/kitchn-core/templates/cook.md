@@ -92,7 +92,8 @@ that runs for hours, a keep-alive loop) with
 `{{ kitchn }} job start --name <short name> --log <file> -- <command>`, never
 with `nohup` or `&`: the board then shows it, and your tab stays open while it
 runs. `{{ kitchn }} job list` shows it; `{{ kitchn }} job stop <n> --confirm`
-stops it.
+stops it. Add `--progress-pattern '<re with (\d+)>' --total <n>` when its log
+counts what it does, so the board shows how far it is.
 
 {% include "parts/fan-out.md" %}
 ## Progress

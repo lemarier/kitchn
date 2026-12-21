@@ -146,7 +146,10 @@ Without asking:
   long-running background command this way (it is yours; `--task <task>`
   gives it to a task), never with `nohup` or `&`. `{{ kitchn }} job list`
   shows them; when one fails or goes quiet you are told, and
-  `{{ kitchn }} job stop <n> --confirm` stops it.
+  `{{ kitchn }} job stop <n> --confirm` stops it. `--progress-pattern
+  '<re with (\d+)>' --total <n>` shows how far it is; `{{ kitchn }} job add
+  <pid> --log <file> --done-pattern <re> --fail-pattern <re>` watches a
+  process already running and reads how it ended from its log's last lines.
 - `{{ kitchn }} tell <task> "<order>"`: the only way to message a worker. It
   types the order into the worker's tab, signed "Order from the sous-chef", and
   records it in its feed: write just the order, unsigned. Never type into a

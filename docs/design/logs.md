@@ -73,7 +73,7 @@ are never deleted.
 | `tasks/<id>/brief.md`, `fix-round<n>.md` | briefs | none (input) | replaced / forever |
 | `tasks/<id>/meta.json`, `observed.json` | the task record; an incident's cause line | cause redacted | forever |
 | `tasks/<id>/change.json`, `approval.json`, `draft.md`, `issues-created.json` | pull request and issue titles, URLs, numbers | none | forever |
-| `jobs/<n>.json` | a job's name, command words, log path | command redacted | until `kitchn job forget` |
+| `jobs/<n>.json` | a job's name, command words, log path, its done, fail and progress patterns | command redacted | until `kitchn job forget` |
 | a job's log (where the agent says) | the job's output | agent's own; its last whole line, as the board, `job list` and alerts show it, redacted (a line longer than the 8 KiB read is not shown) | the agent's |
 | `projects/<p>/memory/…` | project facts, proposals, decision ledgers | none (facts the owner accepts) | forever |
 | `config.json`, `standards/`, `rex/*.lua`, `next/`, `last-root`, `usage/`, `dishwash-preview.json`, `trash/*.json` | settings, fixed assets, issue lists, numbers, paths | none needed | — |

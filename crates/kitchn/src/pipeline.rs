@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use kitchn_core::{Home, TaskMeta};
 
-use crate::jobs::{Job, JobId, JobState};
+use crate::jobs::{EndedBy, FailedBy, Job, JobId, JobState};
 
 /// The inspection's record: the job whose checks it waits for.
 pub const CHECKS_JOB: &str = "checks_job";
@@ -39,7 +39,7 @@ pub const fn step(done: bool, checks: JobState) -> Step {
     match (done, checks) {
         (false, _) => Step::Inspecting,
         (true, JobState::Running) => Step::Checking,
-        (true, JobState::Ended | JobState::Failed(_) | JobState::Gone) => Step::Deliver,
+        (true, JobState::Ended(_) | JobState::Failed(_) | JobState::Gone) => Step::Deliver,
     }
 }
 
@@ -96,8 +96,16 @@ pub fn checks_line(job: &Job, state: JobState, last: Option<&str>) -> String {
         .unwrap_or_default();
     let log = job.log.display();
     match state {
-        JobState::Ended => format!("{what} passed (exit 0). Log: {log}."),
-        JobState::Failed(code) => format!("{what} failed (exit {code}){last}. Log: {log}."),
+        JobState::Ended(EndedBy::Exit) => format!("{what} passed (exit 0). Log: {log}."),
+        JobState::Ended(EndedBy::DoneLine) => {
+            format!("{what} passed (their done line){last}. Log: {log}.")
+        }
+        JobState::Failed(FailedBy::Exit(code)) => {
+            format!("{what} failed (exit {code}){last}. Log: {log}.")
+        }
+        JobState::Failed(FailedBy::FailLine) => {
+            format!("{what} failed (their fail line){last}. Log: {log}.")
+        }
         JobState::Gone => {
             format!("{what} ended; their exit code is unknown{last}. Log: {log}.")
         }
@@ -159,12 +167,19 @@ mod tests {
     #[test]
     fn findings_wait_for_both_the_inspection_and_the_checks() {
         // The checks end first: the inspection is still awaited.
-        assert_eq!(step(false, JobState::Ended), Step::Inspecting);
+        assert_eq!(
+            step(false, JobState::Ended(EndedBy::Exit)),
+            Step::Inspecting
+        );
         assert_eq!(step(false, JobState::Running), Step::Inspecting);
         // The inspection ends first: the checks are awaited.
         assert_eq!(step(true, JobState::Running), Step::Checking);
         // Both ended, however the checks did.
-        for checks in [JobState::Ended, JobState::Failed(101), JobState::Gone] {
+        for checks in [
+            JobState::Ended(EndedBy::Exit),
+            JobState::Failed(FailedBy::Exit(101)),
+            JobState::Gone,
+        ] {
             assert_eq!(step(true, checks), Step::Deliver);
         }
     }
@@ -173,13 +188,13 @@ mod tests {
     fn the_checks_result_is_said_with_its_last_line() {
         let j = job();
         assert_eq!(
-            checks_line(&j, JobState::Ended, Some("ok")),
+            checks_line(&j, JobState::Ended(EndedBy::Exit), Some("ok")),
             "Your checks (job 4, checks) passed (exit 0). Log: /w/checks.log."
         );
         assert_eq!(
             checks_line(
                 &j,
-                JobState::Failed(101),
+                JobState::Failed(FailedBy::Exit(101)),
                 Some("  test result: FAILED. 3 passed; 1 failed ")
             ),
             "Your checks (job 4, checks) failed (exit 101); last line: test result: FAILED. 3 passed; 1 failed. Log: /w/checks.log."
@@ -188,8 +203,21 @@ mod tests {
             checks_line(&j, JobState::Gone, None),
             "Your checks (job 4, checks) ended; their exit code is unknown. Log: /w/checks.log."
         );
+        // A job read by its log's patterns says which line decided.
+        assert_eq!(
+            checks_line(&j, JobState::Ended(EndedBy::DoneLine), Some("DONE")),
+            "Your checks (job 4, checks) passed (their done line); last line: DONE. Log: /w/checks.log."
+        );
+        assert_eq!(
+            checks_line(&j, JobState::Failed(FailedBy::FailLine), Some("ERROR: db")),
+            "Your checks (job 4, checks) failed (their fail line); last line: ERROR: db. Log: /w/checks.log."
+        );
         let token = crate::util::fake_github_token();
-        let secret = checks_line(&j, JobState::Failed(1), Some(&format!("token {token}")));
+        let secret = checks_line(
+            &j,
+            JobState::Failed(FailedBy::Exit(1)),
+            Some(&format!("token {token}")),
+        );
         assert!(!secret.contains(&token), "{secret}");
     }
 
@@ -231,6 +259,7 @@ mod tests {
             &tmp.path().join("log"),
             tmp.path(),
             &["true".to_owned()],
+            crate::job_log::Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         let _ = child.wait();

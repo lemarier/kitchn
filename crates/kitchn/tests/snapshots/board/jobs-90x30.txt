@@ -2,16 +2,16 @@
  claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
  RUNNING                                                                                2
- quiet 42m   #4   poster                                   acme-sous                3h
-                  posted 13/40: retrying in 30s
- running     #3   keep-alive                               acme-i37                 1h
-                  ping ok 200 (12ms)
+ quiet 42m          #4   poster                            acme-sous                3h
+                         13/40 ███░░░░░░░ ~6h left · posted 13/40: retrying in 30s
+ running            #3   keep-alive                        acme-i37                 1h
+                         ping ok 200 (12ms)
 
- ENDED                                                                                  1
- failed 1    #2   backfill                                 acme-i41                 5h
-                  error: connection refused (db:5432)
-
-
+ ENDED                                                                                  2
+ failed (exit 1)    #2   backfill                          acme-i41                 5h
+                         error: connection refused (db:5432)
+ ended              #1   import watch                      acme-sous                7h
+                         DONE: 1204 rows imported
 
 
 

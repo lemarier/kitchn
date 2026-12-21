@@ -104,3 +104,75 @@ fn a_job_a_cook_starts_is_on_the_board_and_keeps_its_tab_until_stopped() {
     assert!(k.pane(&block).is_none());
     drop(reaper);
 }
+
+/// The task whose cook watches an import it did not start.
+const WATCH_TASK: &str = "Import the shop's catalogue";
+
+#[test]
+fn a_watched_job_says_how_far_it_got_and_that_it_ended() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": WATCH_TASK, "do": [
+        {"report": "done"},
+        {"status": "idle"}
+    ]}]));
+    let (id, _block, wt) = k.cook(WATCH_TASK);
+    let log = wt.join("import.log");
+    let go = wt.join("go");
+    // An import that counts what it does, then ends with a DONE line
+    // once the test lets it: its exit code is never captured.
+    let script = format!(
+        "echo 'imported 1/2'; while [ ! -e '{}' ]; do sleep 0.05; done; echo 'imported 2/2'; echo DONE",
+        go.display()
+    );
+    let out = std::fs::File::create(&log).unwrap_or_else(|e| unreachable!("{e}"));
+    // In a group of its own, so the reaper kills it and never the test.
+    let mut child = std::os::unix::process::CommandExt::process_group(
+        Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(&wt)
+            .stdout(out),
+        0,
+    )
+    .spawn()
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    let _reaper = Reaper(Some(i64::from(child.id())));
+    let pid = child.id().to_string();
+    let log_arg = log.display().to_string();
+    let add = |pattern: &str| {
+        k.kitchn(&[
+            "job",
+            "add",
+            &pid,
+            "--task",
+            &id,
+            "--log",
+            &log_arg,
+            "--done-pattern",
+            "^DONE$",
+            "--progress-pattern",
+            pattern,
+        ])
+    };
+    // A pattern that cannot say a count is refused when given.
+    let refused = add("imported");
+    assert_ne!(refused.code, Some(0), "{}", refused.stdout);
+    assert!(refused.stderr.contains("has 0"), "{}", refused.stderr);
+    add(r"imported (\d+)/(\d+)").ok("kitchn job add");
+    let row = wait_for("the import's progress", || {
+        jobs(&k).into_iter().find(|j| j["progress"]["done"] == 1)
+    });
+    assert_eq!(row["state"], "running");
+    assert_eq!(row["progress"]["total"], 2);
+
+    std::fs::write(&go, "").unwrap_or_else(|e| unreachable!("{e}"));
+    let _ = child.wait();
+    let row = wait_for("the import to end", || {
+        jobs(&k).into_iter().find(|j| j["state"] != "running")
+    });
+    assert_eq!(row["state"], "ended", "{row}");
+    assert_eq!(row["exit"], Value::Null);
+    assert_eq!(row["progress"]["done"], 2);
+    let list = k.kitchn(&["job", "list"]).ok("kitchn job list");
+    assert!(list.stdout.contains("  ended  "), "{}", list.stdout);
+}

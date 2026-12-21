@@ -659,6 +659,7 @@ dependencies = [
  "kitchn-core",
  "ratatui",
  "reflink-copy",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

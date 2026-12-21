@@ -36,7 +36,7 @@ pub(super) enum Screen {
     Brief,
     Issues,
     Questions,
-    /// Background jobs: one quiet, one running, one failed.
+    /// Background jobs: one quiet, one running, one failed, one ended.
     Jobs,
     Memory,
     Setup,

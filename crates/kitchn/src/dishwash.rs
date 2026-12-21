@@ -2912,6 +2912,7 @@ mod tests {
             &k.dir.join("post.log"),
             &k.wt,
             &["sleep".to_owned(), "30".to_owned()],
+            crate::job_log::Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         let out = run_out(&k, &rex, true, &["r-c1"]);

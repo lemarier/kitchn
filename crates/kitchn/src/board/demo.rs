@@ -636,7 +636,8 @@ fn snapshot(project: Option<&str>) -> Snapshot {
 /// Background jobs: a posting run gone quiet, a keep-alive loop, and a
 /// backfill that failed.
 fn jobs(project: Option<&str>) -> Vec<crate::jobs::JobRow> {
-    use crate::jobs::{JobId, JobRow, JobState};
+    use crate::job_log::Count;
+    use crate::jobs::{EndedBy, FailedBy, JobId, JobRow, JobState, Progress};
     let job = |id: u32,
                owner: &str,
                name: &str,
@@ -657,9 +658,19 @@ fn jobs(project: Option<&str>) -> Vec<crate::jobs::JobRow> {
         last_line: Some(last.to_owned()),
         log_age: log_age * 60,
         quiet,
+        progress: None,
     };
-    let rows = vec![
-        job(
+    // The poster says how far it is: 13 of 40 in 190 minutes.
+    let count = Count {
+        done: 13,
+        total: 40,
+    };
+    let poster = JobRow {
+        progress: Some(Progress {
+            count,
+            eta_secs: crate::job_log::eta_secs(count, 190 * 60),
+        }),
+        ..job(
             4,
             "acme-sous",
             "poster",
@@ -668,7 +679,10 @@ fn jobs(project: Option<&str>) -> Vec<crate::jobs::JobRow> {
             190,
             ("posted 13/40: retrying in 30s", 42),
             true,
-        ),
+        )
+    };
+    let rows = vec![
+        poster,
         job(
             3,
             "acme-i37",
@@ -684,9 +698,19 @@ fn jobs(project: Option<&str>) -> Vec<crate::jobs::JobRow> {
             "acme-i41",
             "backfill",
             "cargo run --bin backfill",
-            JobState::Failed(1),
+            JobState::Failed(FailedBy::Exit(1)),
             300,
             ("error: connection refused (db:5432)", 280),
+            false,
+        ),
+        job(
+            1,
+            "acme-sous",
+            "import watch",
+            "python3 scripts/import.py",
+            JobState::Ended(EndedBy::DoneLine),
+            420,
+            ("DONE: 1204 rows imported", 400),
             false,
         ),
     ];

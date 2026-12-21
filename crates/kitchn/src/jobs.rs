@@ -11,7 +11,9 @@
 //!
 //! A job's state is read, never stored: running while its pid is alive with
 //! the start time recorded (a reused pid is another process), ended or
-//! failed by the exit code kitchn captured, else gone.
+//! failed by the exit code kitchn captured, else by its log's last lines
+//! when it was given a done or fail pattern, else gone. A progress pattern
+//! reads how far it is from the same lines.
 
 use std::fmt;
 use std::fs;
@@ -26,6 +28,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use kitchn_core::{Config, Home, TaskId, TaskMeta};
 use serde::{Deserialize, Serialize};
 
+use crate::job_log::{self, Count, LogEnd, Watch};
 use crate::procs::{START_SLACK_SECS, etime_secs};
 use crate::util::{now_secs, utc_from_unix};
 
@@ -121,6 +124,16 @@ pub struct Job {
     /// told it went quiet: told again only once the log changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_told: Option<u64>,
+    /// The patterns its log is read with.
+    #[serde(default, skip_serializing_if = "Watch::is_empty")]
+    pub watch: Watch,
+    /// The log's length in bytes when the job was recorded (0: it was
+    /// empty or missing): only what is written after it says how this job
+    /// ended, never an earlier run's end line. (Its progress reads the
+    /// whole end of the log: a process added while it runs counted before
+    /// it was recorded, and its newest count wins.)
+    #[serde(default)]
+    pub log_from: u64,
 }
 
 /// What a job is doing now.
@@ -128,21 +141,49 @@ pub struct Job {
 pub enum JobState {
     /// Its process is alive, the one recorded.
     Running,
-    /// It ended with exit code 0.
-    Ended,
-    /// It ended with this exit code.
-    Failed(i32),
-    /// Not running, and how it ended is unknown.
+    /// It ended well.
+    Ended(EndedBy),
+    /// It ended badly.
+    Failed(FailedBy),
+    /// Not running, and how it ended is unknown: no exit code, and no line
+    /// of its log's end matched a done or fail pattern.
     Gone,
 }
 
+/// What says a job ended well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndedBy {
+    /// Its exit code, 0.
+    Exit,
+    /// A line of its log's end matched its done pattern.
+    DoneLine,
+}
+
+/// What says a job failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedBy {
+    /// This exit code, not 0.
+    Exit(i32),
+    /// A line of its log's end matched its fail pattern.
+    FailLine,
+}
+
 impl JobState {
+    /// The state an exit code says.
+    const fn of_exit(code: i32) -> Self {
+        if code == 0 {
+            Self::Ended(EndedBy::Exit)
+        } else {
+            Self::Failed(FailedBy::Exit(code))
+        }
+    }
+
     /// Its one word: `running`, `ended`, `failed` or `gone`.
     #[must_use]
     pub const fn word(self) -> &'static str {
         match self {
             Self::Running => "running",
-            Self::Ended => "ended",
+            Self::Ended(_) => "ended",
             Self::Failed(_) => "failed",
             Self::Gone => "gone",
         }
@@ -152,9 +193,12 @@ impl JobState {
     #[must_use]
     pub const fn exit(self) -> Option<i32> {
         match self {
-            Self::Ended => Some(0),
-            Self::Failed(code) => Some(code),
-            Self::Running | Self::Gone => None,
+            Self::Ended(EndedBy::Exit) => Some(0),
+            Self::Failed(FailedBy::Exit(code)) => Some(code),
+            Self::Ended(EndedBy::DoneLine)
+            | Self::Failed(FailedBy::FailLine)
+            | Self::Running
+            | Self::Gone => None,
         }
     }
 }
@@ -162,8 +206,10 @@ impl JobState {
 impl fmt::Display for JobState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Failed(code) => write!(f, "failed (exit {code})"),
-            Self::Running | Self::Ended | Self::Gone => f.write_str(self.word()),
+            Self::Failed(FailedBy::Exit(code)) => write!(f, "failed (exit {code})"),
+            Self::Failed(FailedBy::FailLine) => f.write_str("failed (fail line)"),
+            Self::Gone => f.write_str("gone (no end line)"),
+            Self::Running | Self::Ended(_) => f.write_str(self.word()),
         }
     }
 }
@@ -247,21 +293,28 @@ fn exit_code(job: &Job) -> Option<i32> {
 /// # Errors
 /// When the process list cannot be read.
 pub fn state(job: &Job) -> Result<JobState> {
-    let ended = |code: i32| {
-        if code == 0 {
-            JobState::Ended
-        } else {
-            JobState::Failed(code)
-        }
-    };
     if let Some(code) = exit_code(job) {
-        return Ok(ended(code));
+        return Ok(JobState::of_exit(code));
     }
     if seen(job.pid)?.is_some_and(|s| is_same(job, &s)) {
         return Ok(JobState::Running);
     }
     // It may have ended between the two reads.
-    Ok(exit_code(job).map_or(JobState::Gone, ended))
+    if let Some(code) = exit_code(job) {
+        return Ok(JobState::of_exit(code));
+    }
+    if job.watch.done.is_none() && job.watch.fail.is_none() {
+        return Ok(JobState::Gone);
+    }
+    // A log that cannot be read says nothing either way: unknown, not gone.
+    let lines = tail(&job.log, job.log_from)
+        .with_context(|| format!("reading its log {}", job.log.display()))?
+        .lines;
+    Ok(match job_log::end_of(&lines, &job.watch) {
+        Some(LogEnd::Done) => JobState::Ended(EndedBy::DoneLine),
+        Some(LogEnd::Fail) => JobState::Failed(FailedBy::FailLine),
+        None => JobState::Gone,
+    })
 }
 
 /// The house's folder of jobs.
@@ -416,6 +469,7 @@ pub(crate) fn start_in(
     log: &Path,
     cwd: &Path,
     command: &[String],
+    watch: Watch,
 ) -> Result<(Job, Child)> {
     let Some(program) = command.first() else {
         bail!("no command: kitchn job start --log <file> -- <command…>");
@@ -431,6 +485,10 @@ pub(crate) fn start_in(
         .append(true)
         .open(&log)
         .with_context(|| format!("opening the log {}", log.display()))?;
+    let log_from = out
+        .metadata()
+        .with_context(|| format!("reading the log {}", log.display()))?
+        .len();
     let err = out.try_clone()?;
     let jobs = dir(home);
     kitchn_core::private::create_dir_all(&jobs)
@@ -469,6 +527,8 @@ pub(crate) fn start_in(
         stopped_at: None,
         failure_told: None,
         quiet_told: None,
+        watch,
+        log_from,
     };
     match record_new(home, job) {
         Ok(job) => Ok((job, child)),
@@ -501,10 +561,19 @@ fn add_in(
     name: Option<&str>,
     log: &Path,
     here: &Path,
+    watch: Watch,
 ) -> Result<Job> {
     if pid <= 1 || pid == std::process::id() {
         bail!("pid {pid} cannot be a job");
     }
+    // Measured before the process is checked: whatever it writes from
+    // here on, a last DONE included, is after this offset.
+    let log = absolute(here, log);
+    let log_from = match fs::metadata(&log) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(anyhow!("reading the log {}: {e}", log.display())),
+    };
     let Some(s) = seen(pid)? else {
         bail!("pid {pid} is not running");
     };
@@ -539,12 +608,14 @@ fn add_in(
         pgid: s.pgid,
         started: s.start,
         started_at: utc_from_unix(s.start),
-        log: absolute(here, log),
+        log,
         cwd,
         exit_file: None,
         stopped_at: None,
         failure_told: None,
         quiet_told: None,
+        watch,
+        log_from,
     };
     record_new(home, job)
 }
@@ -675,26 +746,74 @@ fn forget_in(home: &Home, id: JobId) -> Result<String> {
 /// its end was read, and a secret cut at its start could not be told.
 const LINE_TOO_LONG: &str = "(its last line is too long to show)";
 
-/// The last whole line of a log with something in it, read from its last
-/// [`TAIL_BYTES`] only: escapes, control characters and secrets out, then
-/// cut to [`LINE_CHARS`] characters. A line the read starts inside is not
-/// whole and never shown: its cut could hide what marks a secret.
-fn last_line(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
+/// A log's end: its whole lines (oldest first) without escapes and
+/// control characters, not yet redacted, and whether the read started
+/// inside a line, which is left out.
+struct Tail {
+    lines: Vec<String>,
+    cut: bool,
+}
+
+/// The whole lines of `path`'s last [`TAIL_BYTES`], none that ended
+/// before byte `from`: the line holding `from` is read from its start, so
+/// a pattern never matches only its end (a log shorter than `from` was
+/// replaced: all of it counts). A line the read starts inside is not whole
+/// and left out: its cut could hide what marks a secret, or a pattern's
+/// start. A missing log has no lines.
+fn tail(path: &Path, from: u64) -> std::io::Result<Tail> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Tail {
+                lines: Vec::new(),
+                cut: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let floor = if len < from { 0 } else { from };
+    let tail_start = len.saturating_sub(TAIL_BYTES);
+    // Reading from `floor` itself: go back to the start of its line, at
+    // most another TAIL_BYTES.
+    let start = if tail_start > floor {
+        tail_start
+    } else {
+        floor.saturating_sub(TAIL_BYTES)
+    };
+    file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    file.take(len.saturating_sub(start))
+        .read_to_end(&mut bytes)?;
+    let mut cut = start > 0;
+    if tail_start <= floor {
+        let before = usize::try_from(floor - start).unwrap_or(usize::MAX);
+        if let Some(at) = bytes
+            .get(..before)
+            .and_then(|b| b.iter().rposition(|c| matches!(c, b'\n' | b'\r')))
+        {
+            // The line holding `floor` starts after this separator: whole.
+            bytes.drain(..=at);
+            cut = false;
+        }
+    }
     let text = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<&str> = text.split(['\n', '\r']).collect();
-    let cut = start > 0 && !lines.is_empty();
+    let cut = cut && !lines.is_empty();
     if cut {
         lines.remove(0);
     }
-    lines
-        .into_iter()
-        .map(plain)
+    Ok(Tail {
+        lines: lines.into_iter().map(plain).collect(),
+        cut,
+    })
+}
+
+/// The last line of `tail` with something in it: secrets out, then cut to
+/// [`LINE_CHARS`] characters.
+fn last_line(tail: &Tail) -> Option<String> {
+    tail.lines
+        .iter()
         .rfind(|l| !l.trim().is_empty())
         // Redacted whole, then cut: a cut could hide a token's prefix.
         .map(|l| {
@@ -703,7 +822,7 @@ fn last_line(path: &Path) -> Option<String> {
                 .take(LINE_CHARS)
                 .collect()
         })
-        .or_else(|| cut.then(|| LINE_TOO_LONG.to_owned()))
+        .or_else(|| tail.cut.then(|| LINE_TOO_LONG.to_owned()))
 }
 
 /// `line` without terminal escapes (`ESC [ … letter`) and control
@@ -764,6 +883,20 @@ pub struct JobRow {
     pub log_age: u64,
     /// Running, and its log has not changed for the quiet threshold.
     pub quiet: bool,
+    /// How far it is, when it has a progress pattern its log matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+}
+
+/// How far a job is, and when it may end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    #[serde(flatten)]
+    pub count: Count,
+    /// Seconds left at the rate so far, while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
 }
 
 /// The root of `owner`'s project: its task's checkout, or its sous-chef's.
@@ -779,6 +912,17 @@ fn owner_root(home: &Home, owner: &TaskId) -> Option<PathBuf> {
 fn row(home: &Home, job: &Job, st: Option<JobState>, now: u64, quiet_after: Option<u64>) -> JobRow {
     let changed = modified_secs(&job.log).unwrap_or(job.started);
     let log_age = now.saturating_sub(changed);
+    let whole = tail(&job.log, 0).ok();
+    let running = st == Some(JobState::Running);
+    let progress = job.watch.progress.as_ref().and_then(|rule| {
+        let count = job_log::progress_of(&whole.as_ref()?.lines, rule)?;
+        Some(Progress {
+            count,
+            eta_secs: running
+                .then(|| job_log::eta_secs(count, now.saturating_sub(job.started)))
+                .flatten(),
+        })
+    });
     JobRow {
         id: job.id,
         owner: job.owner.to_string(),
@@ -792,9 +936,10 @@ fn row(home: &Home, job: &Job, st: Option<JobState>, now: u64, quiet_after: Opti
         exit: st.and_then(JobState::exit),
         started_at: job.started_at.clone(),
         log: job.log.clone(),
-        last_line: last_line(&job.log),
+        last_line: whole.as_ref().and_then(last_line),
         log_age,
-        quiet: st == Some(JobState::Running) && quiet_after.is_some_and(|q| log_age >= q),
+        quiet: running && quiet_after.is_some_and(|q| log_age >= q),
+        progress,
     }
 }
 
@@ -849,7 +994,7 @@ pub fn keeps(home: &Home, meta: &TaskMeta) -> Option<String> {
         .filter(|j| j.owner == meta.id || wt.is_some_and(|w| j.cwd.starts_with(w)))
         .find_map(|j| match state(j) {
             Ok(JobState::Running) => Some(format!("its job {} ({}) runs", j.id, j.name)),
-            Ok(JobState::Ended | JobState::Failed(_) | JobState::Gone) => None,
+            Ok(JobState::Ended(_) | JobState::Failed(_) | JobState::Gone) => None,
             Err(e) => Some(format!("job {} could not be read: {e:#}", j.id)),
         })
 }
@@ -859,11 +1004,13 @@ pub fn keeps(home: &Home, meta: &TaskMeta) -> Option<String> {
 fn alert(job: &Job, r: &JobRow) -> Option<(String, Job)> {
     let mut told = job.clone();
     match r.state {
-        Some(JobState::Failed(code)) if job.failure_told.is_none() && job.stopped_at.is_none() => {
+        Some(st @ JobState::Failed(_))
+            if job.failure_told.is_none() && job.stopped_at.is_none() =>
+        {
             told.failure_told = Some(crate::util::now_utc());
             Some((
                 format!(
-                    "kitchn job: job {} ({}) of {} failed (exit {code}); last line: {}; log: {}. kitchn job list shows it.",
+                    "kitchn job: job {} ({}) of {} {st}; last line: {}; log: {}. kitchn job list shows it.",
                     job.id,
                     job.name,
                     job.owner,
@@ -892,9 +1039,8 @@ fn alert(job: &Job, r: &JobRow) -> Option<(String, Job)> {
                 told,
             ))
         }
-        Some(JobState::Running | JobState::Ended | JobState::Failed(_) | JobState::Gone) | None => {
-            None
-        }
+        Some(JobState::Running | JobState::Ended(_) | JobState::Failed(_) | JobState::Gone)
+        | None => None,
     }
 }
 
@@ -1000,11 +1146,12 @@ pub fn run_start(
     name: Option<&str>,
     log: &Path,
     command: &[String],
+    watch: Watch,
 ) -> Result<()> {
     let home = Home::from_env()?;
     let owner = owner(&home, task)?;
     let cwd = std::env::current_dir().context("reading the current folder")?;
-    let (job, _child) = start_in(&home, owner, name, log, &cwd, command)?;
+    let (job, _child) = start_in(&home, owner, name, log, &cwd, command, watch)?;
     println!(
         "job {}\t{} (pid {}) for {}; log: {}",
         job.id,
@@ -1020,11 +1167,17 @@ pub fn run_start(
 ///
 /// # Errors
 /// When the owner is unknown or the process does not run.
-pub fn run_add(task: Option<&str>, name: Option<&str>, pid: u32, log: &Path) -> Result<()> {
+pub fn run_add(
+    task: Option<&str>,
+    name: Option<&str>,
+    pid: u32,
+    log: &Path,
+    watch: Watch,
+) -> Result<()> {
     let home = Home::from_env()?;
     let owner = owner(&home, task)?;
     let here = std::env::current_dir().context("reading the current folder")?;
-    let job = add_in(&home, owner, pid, name, log, &here)?;
+    let job = add_in(&home, owner, pid, name, log, &here, watch)?;
     println!(
         "job {}\t{} (pid {}) for {}",
         job.id, job.name, job.pid, job.owner
@@ -1065,12 +1218,13 @@ fn listing(home: &Home, json: bool) -> Result<String> {
             .map_or_else(|| "unknown".to_owned(), |s| s.to_string());
         let _ = writeln!(
             out,
-            "{:>3}  {:<16} {:<24} {}{}  since {}",
+            "{:>3}  {:<18} {:<24} {}{}{}  since {}",
             r.id,
             state,
             r.owner,
             r.name,
             if r.quiet { "  (quiet)" } else { "" },
+            r.progress.map(progress_text).unwrap_or_default(),
             r.started_at
         );
         if let Some(line) = &r.last_line {
@@ -1082,6 +1236,26 @@ fn listing(home: &Home, json: bool) -> Result<String> {
     } else {
         print!("{out}");
         Err(unreadable())
+    }
+}
+
+/// `  9/17, ~13m left`: how far a job is, as `kitchn job list` says it.
+fn progress_text(p: Progress) -> String {
+    let left = p
+        .eta_secs
+        .map(|s| format!(", ~{} left", span(s)))
+        .unwrap_or_default();
+    format!("  {}/{}{left}", p.count.done, p.count.total)
+}
+
+/// "45s", "45m", "3h", "2d": a span of seconds, as the board's ages read.
+#[must_use]
+pub fn span(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3_600 => format!("{}m", s / 60),
+        s if s < 2 * 86_400 => format!("{}h", s / 3_600),
+        s => format!("{}d", s / 86_400),
     }
 }
 
@@ -1125,6 +1299,11 @@ pub fn run_sweep(confirm: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The last line `path` shows.
+    fn last_of(path: &Path) -> Option<String> {
+        tail(path, 0).ok().as_ref().and_then(last_line)
+    }
+
     fn home() -> (tempfile::TempDir, Home) {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("kr"));
@@ -1159,6 +1338,7 @@ mod tests {
             Path::new("job.log"),
             cwd,
             &words(command),
+            Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"))
     }
@@ -1209,10 +1389,10 @@ mod tests {
         assert_eq!(seen.map(|s| s.pgid), Some(job.pid), "not its own group");
         assert_eq!(load(&home, job.id).ok(), Some(job.clone()));
         let end = Instant::now() + Duration::from_secs(10);
-        while last_line(&job.log).is_none() && Instant::now() < end {
+        while last_of(&job.log).is_none() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(last_line(&job.log).as_deref(), Some("hello"));
+        assert_eq!(last_of(&job.log).as_deref(), Some("hello"));
     }
 
     #[test]
@@ -1222,16 +1402,22 @@ mod tests {
         let (bad, mut c2) = start(&home, tmp.path(), &["sh", "-c", "echo boom >&2; exit 3"]);
         reap(&mut c1);
         reap(&mut c2);
-        assert_eq!(wait_state(&ok, JobState::Ended), JobState::Ended);
-        assert_eq!(wait_state(&bad, JobState::Failed(3)), JobState::Failed(3));
-        assert_eq!(last_line(&bad.log).as_deref(), Some("boom"));
+        assert_eq!(
+            wait_state(&ok, JobState::Ended(EndedBy::Exit)),
+            JobState::Ended(EndedBy::Exit)
+        );
+        assert_eq!(
+            wait_state(&bad, JobState::Failed(FailedBy::Exit(3))),
+            JobState::Failed(FailedBy::Exit(3))
+        );
+        assert_eq!(last_of(&bad.log).as_deref(), Some("boom"));
         assert_eq!(bad.id, JobId(2), "numbers follow each other");
         // A command that cannot run fails too.
         let (missing, mut c3) = start(&home, tmp.path(), &["/no/such/program"]);
         reap(&mut c3);
         assert_eq!(
-            wait_state(&missing, JobState::Failed(127)),
-            JobState::Failed(127)
+            wait_state(&missing, JobState::Failed(FailedBy::Exit(127))),
+            JobState::Failed(FailedBy::Exit(127))
         );
     }
 
@@ -1332,6 +1518,7 @@ mod tests {
             Some("waiter"),
             Path::new("w.log"),
             tmp.path(),
+            Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         assert_eq!((job.pid, job.name.as_str()), (pid, "waiter"));
@@ -1339,7 +1526,15 @@ mod tests {
         assert_eq!(job.exit_file, None);
         assert_eq!(job.cwd.canonicalize().ok(), tmp.path().canonicalize().ok());
         assert_eq!(state(&job).ok(), Some(JobState::Running));
-        let twice = add_in(&home, id("t1"), pid, None, Path::new("w.log"), tmp.path());
+        let twice = add_in(
+            &home,
+            id("t1"),
+            pid,
+            None,
+            Path::new("w.log"),
+            tmp.path(),
+            Watch::default(),
+        );
         assert!(twice.is_err_and(|e| e.to_string().contains("is job 1 already")));
         // kitchn did not start it: it is only watched, never stopped.
         let refused = stop_in(&home, job.id, true, Duration::from_secs(1));
@@ -1358,9 +1553,28 @@ mod tests {
         let _ = sleeper.wait();
         // Not captured: an added job that ended is gone.
         assert_eq!(state(&job).ok(), Some(JobState::Gone));
-        let gone = add_in(&home, id("t1"), pid, None, Path::new("w.log"), tmp.path());
+        let gone = add_in(
+            &home,
+            id("t1"),
+            pid,
+            None,
+            Path::new("w.log"),
+            tmp.path(),
+            Watch::default(),
+        );
         assert!(gone.is_err_and(|e| e.to_string().contains("is not running")));
-        assert!(add_in(&home, id("t1"), 1, None, Path::new("w.log"), tmp.path()).is_err());
+        assert!(
+            add_in(
+                &home,
+                id("t1"),
+                1,
+                None,
+                Path::new("w.log"),
+                tmp.path(),
+                Watch::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1383,7 +1597,15 @@ mod tests {
             })
             .find(|&(pid, uid)| pid > 1 && uid == 0)
             .map_or_else(|| unreachable!("no process of root's"), |(pid, _)| pid);
-        let refused = add_in(&home, id("t1"), root_pid, None, Path::new("l"), tmp.path());
+        let refused = add_in(
+            &home,
+            id("t1"),
+            root_pid,
+            None,
+            Path::new("l"),
+            tmp.path(),
+            Watch::default(),
+        );
         assert!(
             refused
                 .as_ref()
@@ -1398,7 +1620,7 @@ mod tests {
         let (tmp, home) = home();
         let (done, mut c1) = start(&home, tmp.path(), &["true"]);
         reap(&mut c1);
-        wait_state(&done, JobState::Ended);
+        wait_state(&done, JobState::Ended(EndedBy::Exit));
         let listed = listing(&home, true).unwrap_or_else(|e| unreachable!("{e:#}"));
         assert!(listed.contains("\"state\": \"ended\""), "{listed}");
         let text = listing(&home, false).unwrap_or_else(|e| unreachable!("{e:#}"));
@@ -1423,7 +1645,7 @@ mod tests {
         let (tmp, home) = home();
         let (failed, mut c1) = start(&home, tmp.path(), &["false"]);
         reap(&mut c1);
-        wait_state(&failed, JobState::Failed(1));
+        wait_state(&failed, JobState::Failed(FailedBy::Exit(1)));
         let mut forget_meanwhile = |_: &Path, _: &str| forget_in(&home, failed.id).map(drop);
         sweep_in(&home, true, &mut forget_meanwhile).unwrap_or_else(|e| unreachable!("{e:#}"));
         assert!(load(&home, failed.id).is_err(), "the sweep brought it back");
@@ -1437,7 +1659,15 @@ mod tests {
         assert!(owner(&home, Some("../x")).is_err());
         task(&home, "t2", tmp.path());
         assert_eq!(owner(&home, Some("t2")).ok(), Some(id("t2")));
-        let empty = start_in(&home, id("t2"), None, Path::new("l"), tmp.path(), &[]);
+        let empty = start_in(
+            &home,
+            id("t2"),
+            None,
+            Path::new("l"),
+            tmp.path(),
+            &[],
+            Watch::default(),
+        );
         assert!(empty.is_err_and(|e| e.to_string().starts_with("no command")));
         assert!(job_name(Some("two\nlines"), "x").is_err());
         assert!(job_name(Some(&"x".repeat(61)), "x").is_err());
@@ -1452,7 +1682,7 @@ mod tests {
         let (tmp, home) = home();
         let (done, mut c1) = start(&home, tmp.path(), &["true"]);
         reap(&mut c1);
-        wait_state(&done, JobState::Ended);
+        wait_state(&done, JobState::Ended(EndedBy::Exit));
         let (running, c2) = start(&home, tmp.path(), &["sleep", "30"]);
         let _reaper = Reaper(running.pid, c2);
         assert!(forget_in(&home, running.id).is_err());
@@ -1470,15 +1700,15 @@ mod tests {
     fn the_last_line_is_the_tail_s_without_escapes() {
         let (tmp, _) = home();
         let log = tmp.path().join("l.log");
-        assert_eq!(last_line(&log), None);
+        assert_eq!(last_of(&log), None);
         fs::write(&log, "").unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(last_line(&log), None);
+        assert_eq!(last_of(&log), None);
         let mut text = "x".repeat(20_000);
         text.push_str("\nposted 12/40\r\u{1b}[32mposted 13/40\u{1b}[0m\n\n  \n");
         fs::write(&log, text).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(last_line(&log).as_deref(), Some("posted 13/40"));
+        assert_eq!(last_of(&log).as_deref(), Some("posted 13/40"));
         fs::write(&log, "y".repeat(500)).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(last_line(&log).map(|l| l.chars().count()), Some(LINE_CHARS));
+        assert_eq!(last_of(&log).map(|l| l.chars().count()), Some(LINE_CHARS));
     }
 
     const TAIL_BYTES_USIZE: usize = 8 * 1024;
@@ -1491,13 +1721,13 @@ mod tests {
         // nothing, so it must not be shown at all.
         let secret = format!("GITHUB_TOKEN={}", "s3cr3t".repeat(2000));
         fs::write(&log, format!("start\n{secret}\n")).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(last_line(&log).as_deref(), Some(LINE_TOO_LONG));
+        assert_eq!(last_of(&log).as_deref(), Some(LINE_TOO_LONG));
         fs::write(&log, format!("{secret}\nposted 2/40\n")).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(last_line(&log).as_deref(), Some("posted 2/40"));
+        assert_eq!(last_of(&log).as_deref(), Some("posted 2/40"));
         // Exactly the window: read from the start, so whole and redacted.
         let whole = format!("password={}", "p".repeat(TAIL_BYTES_USIZE - 10));
         fs::write(&log, format!("{whole}\n")).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(last_line(&log).as_deref(), Some("password=[redacted]"));
+        assert_eq!(last_of(&log).as_deref(), Some("password=[redacted]"));
     }
 
     #[test]
@@ -1524,7 +1754,7 @@ mod tests {
         fs::write(&log, "retrying https://bot:pw@api.acme.test/v1?sig=9\n")
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
-            last_line(&log).as_deref(),
+            last_of(&log).as_deref(),
             Some("retrying https://[redacted]@api.acme.test/v1?[redacted]")
         );
     }
@@ -1549,9 +1779,240 @@ mod tests {
                 stopped_at: None,
                 failure_told: None,
                 quiet_told: None,
+                watch: Watch::default(),
+                log_from: 0,
             },
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"))
+    }
+
+    /// [`record`]'s job, read with `watch`.
+    fn watched(home: &Home, log: &Path, started: u64, watch: Watch) -> Job {
+        let mut job = record(home, "t1", log, started);
+        job.watch = watch;
+        save(home, &job).unwrap_or_else(|e| unreachable!("{e:#}"));
+        job
+    }
+
+    fn patterns(done: Option<&str>, fail: Option<&str>, progress: Option<&str>) -> Watch {
+        Watch::new(done, fail, progress, None).unwrap_or_else(|e| unreachable!("{e:#}"))
+    }
+
+    #[test]
+    fn a_gone_job_s_last_lines_say_how_it_ended() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let log = tmp.path().join("w.log");
+        let job = watched(
+            &home,
+            &log,
+            1,
+            patterns(Some("^DONE"), Some("^ERROR"), None),
+        );
+        let ended = |text: &str| {
+            fs::write(&log, text).unwrap_or_else(|e| unreachable!("{e}"));
+            state(&job).unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert_eq!(
+            ended("posted 17/17\nDONE\n\n"),
+            JobState::Ended(EndedBy::DoneLine)
+        );
+        assert_eq!(
+            ended("DONE part 1\nERROR: disk full\n"),
+            JobState::Failed(FailedBy::FailLine)
+        );
+        assert_eq!(ended("posted 3/17\n"), JobState::Gone);
+        assert_eq!(JobState::Gone.to_string(), "gone (no end line)");
+        // Without patterns, a DONE line decides nothing.
+        let plain = record(&home, "t1", &log, 1);
+        fs::write(&log, "DONE\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&plain).ok(), Some(JobState::Gone));
+        // No log at all: gone.
+        fs::remove_file(&log).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&job).ok(), Some(JobState::Gone));
+        // The record keeps its patterns.
+        assert_eq!(
+            load(&home, job.id).ok().map(|j| j.watch),
+            Some(job.watch.clone())
+        );
+    }
+
+    #[test]
+    fn only_an_end_line_written_after_the_job_was_recorded_counts() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let log = tmp.path().join("w.log");
+        // An earlier run's end and count are in the log already.
+        fs::write(&log, "imported 5/9\nDONE\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let mut job = watched(
+            &home,
+            &log,
+            1_000,
+            patterns(Some("^DONE$"), None, Some(r"imported (\d+)/(\d+)")),
+        );
+        job.log_from = fs::metadata(&log).map_or(0, |m| m.len());
+        assert_eq!(state(&job).ok(), Some(JobState::Gone));
+        let r = row(&home, &job, Some(JobState::Running), 1_600, None);
+        assert_eq!(
+            r.last_line.as_deref(),
+            Some("DONE"),
+            "the last line still shows"
+        );
+        // What the job writes decides, and its newest count wins.
+        fs::write(&log, "imported 5/9\nDONE\nimported 1/3\nDONE\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&job).ok(), Some(JobState::Ended(EndedBy::DoneLine)));
+        assert_eq!(
+            row(&home, &job, Some(JobState::Running), 1_600, None)
+                .progress
+                .map(|p| p.count),
+            Some(Count { done: 1, total: 3 })
+        );
+        // A log shorter than at the start was replaced: all of it counts.
+        fs::write(&log, "DONE\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&job).ok(), Some(JobState::Ended(EndedBy::DoneLine)));
+        // The line holding the offset is read whole: "prefix" then the
+        // job's "DONE" is one line, "prefixDONE", no end line.
+        fs::write(&log, "earlier\nprefix").unwrap_or_else(|e| unreachable!("{e}"));
+        job.log_from = 14;
+        fs::write(&log, "earlier\nprefixDONE\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&job).ok(), Some(JobState::Gone));
+        fs::write(&log, "earlier\nprefixDONE\nDONE\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&job).ok(), Some(JobState::Ended(EndedBy::DoneLine)));
+        // An offset at a line's start reads from it.
+        job.log_from = 8;
+        fs::write(&log, "earlier\nDONE\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(state(&job).ok(), Some(JobState::Ended(EndedBy::DoneLine)));
+        // A line holding the offset that began before the window read is
+        // not whole: left out.
+        let filler = "x".repeat(usize::try_from(TAIL_BYTES).unwrap_or(0) + 10);
+        fs::write(&log, format!("{filler}DONE\n")).unwrap_or_else(|e| unreachable!("{e}"));
+        job.log_from = TAIL_BYTES + 10;
+        assert_eq!(state(&job).ok(), Some(JobState::Gone));
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_leaves_the_end_unknown() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        // A folder where the log should be: it opens but cannot be read.
+        let log = tmp.path().join("w.log");
+        fs::create_dir(&log).unwrap_or_else(|e| unreachable!("{e}"));
+        let job = watched(&home, &log, 1, patterns(Some("^DONE$"), None, None));
+        assert!(
+            state(&job)
+                .err()
+                .is_some_and(|e| format!("{e:#}").contains("reading its log")),
+        );
+        let (rows, errors) = rows(&home, None);
+        assert_eq!(rows.first().map(|r| r.state), Some(None));
+        assert!(
+            errors.iter().any(|e| e.contains("reading its log")),
+            "{errors:?}"
+        );
+        // Without end patterns the log is never read: gone.
+        let plain = record(&home, "t1", &log, 1);
+        assert_eq!(state(&plain).ok(), Some(JobState::Gone));
+    }
+
+    #[test]
+    fn a_captured_exit_code_wins_over_the_log() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let (job, mut child) = start_in(
+            &home,
+            id("t1"),
+            None,
+            Path::new("job.log"),
+            tmp.path(),
+            &words(&["sh", "-c", "echo ERROR but fine; exit 0"]),
+            patterns(None, Some("^ERROR"), None),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        reap(&mut child);
+        assert_eq!(
+            wait_state(&job, JobState::Ended(EndedBy::Exit)),
+            JobState::Ended(EndedBy::Exit)
+        );
+    }
+
+    #[test]
+    fn a_row_says_how_far_a_job_is_and_when_it_may_end() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let log = tmp.path().join("p.log");
+        fs::write(&log, "posted 3/12\nwaiting 30s\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let job = watched(
+            &home,
+            &log,
+            1_000,
+            patterns(None, None, Some(r"posted (\d+)/(\d+)")),
+        );
+        let count = Count { done: 3, total: 12 };
+        let running = row(&home, &job, Some(JobState::Running), 1_600, None);
+        assert_eq!(
+            running.progress,
+            Some(Progress {
+                count,
+                eta_secs: Some(1_800)
+            })
+        );
+        assert_eq!(running.last_line.as_deref(), Some("waiting 30s"));
+        // Once it ended, no time is left to tell.
+        let ended = row(
+            &home,
+            &job,
+            Some(JobState::Ended(EndedBy::Exit)),
+            1_600,
+            None,
+        );
+        assert_eq!(
+            ended.progress,
+            Some(Progress {
+                count,
+                eta_secs: None
+            })
+        );
+        let json = serde_json::to_value(&running).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            json["progress"],
+            serde_json::json!({"done": 3, "total": 12, "etaSecs": 1_800})
+        );
+        // Nothing read yet, or no pattern: no progress.
+        fs::write(&log, "starting\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            row(&home, &job, Some(JobState::Running), 1_600, None).progress,
+            None
+        );
+        let plain = record(&home, "t1", &log, 1_000);
+        fs::write(&log, "posted 3/12\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            row(&home, &plain, Some(JobState::Running), 1_600, None).progress,
+            None
+        );
+        assert!(
+            serde_json::to_value(row(&home, &plain, None, 1_600, None))
+                .is_ok_and(|v| v.get("progress").is_none())
+        );
+    }
+
+    #[test]
+    fn a_fail_line_is_told_like_an_exit_code() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let log = tmp.path().join("w.log");
+        fs::write(&log, "ERROR: quota\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let job = watched(&home, &log, 1, patterns(None, Some("^ERROR"), None));
+        let st = state(&job).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let r = row(&home, &job, Some(st), 100, None);
+        let (text, told) = alert(&job, &r).unwrap_or_else(|| unreachable!("not told"));
+        assert!(
+            text.starts_with(
+                "kitchn job: job 1 (poster) of t1 failed (fail line); last line: ERROR: quota;"
+            ),
+            "{text}"
+        );
+        assert!(alert(&told, &r).is_none(), "told twice");
     }
 
     fn set_age(path: &Path, secs: u64) {
@@ -1593,7 +2054,7 @@ mod tests {
         let log = tmp.path().join("p.log");
         let (done, mut c1) = start(&home, tmp.path(), &["true"]);
         reap(&mut c1);
-        wait_state(&done, JobState::Ended);
+        wait_state(&done, JobState::Ended(EndedBy::Exit));
         let (running, c2) = start(&home, tmp.path(), &["sleep", "30"]);
         let _reaper = Reaper(running.pid, c2);
         let gone = record(&home, "t1", &log, now_secs() - 7200);
@@ -1605,7 +2066,7 @@ mod tests {
             [
                 (running.id, Some(JobState::Running)),
                 (gone.id, Some(JobState::Gone)),
-                (done.id, Some(JobState::Ended)),
+                (done.id, Some(JobState::Ended(EndedBy::Exit))),
             ]
         );
         assert!(rows.iter().all(|r| r.project == "shop"), "{rows:?}");
@@ -1629,6 +2090,7 @@ mod tests {
             Path::new("p.log"),
             tmp.path(),
             &words(&["sleep", "30"]),
+            Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         let reaper = Reaper(job.pid, child);
@@ -1662,12 +2124,12 @@ mod tests {
         task(&home, "t1", &tmp.path().join("wt"));
         let (failed, mut c1) = start(&home, tmp.path(), &["sh", "-c", "echo bad gateway; exit 2"]);
         reap(&mut c1);
-        wait_state(&failed, JobState::Failed(2));
+        wait_state(&failed, JobState::Failed(FailedBy::Exit(2)));
         let (quiet, c2) = start(&home, tmp.path(), &["sleep", "30"]);
         let _reaper = Reaper(quiet.pid, c2);
         let (ended, mut c3) = start(&home, tmp.path(), &["true"]);
         reap(&mut c3);
-        wait_state(&ended, JobState::Ended);
+        wait_state(&ended, JobState::Ended(EndedBy::Exit));
         set_age(&quiet.log, 3 * 3600);
         let told: std::cell::RefCell<Vec<(PathBuf, String)>> = std::cell::RefCell::default();
         let mut tell = |root: &Path, text: &str| {
@@ -1713,7 +2175,7 @@ mod tests {
         let (tmp, home) = home();
         let (failed, mut c1) = start(&home, tmp.path(), &["false"]);
         reap(&mut c1);
-        wait_state(&failed, JobState::Failed(1));
+        wait_state(&failed, JobState::Failed(FailedBy::Exit(1)));
         let mut fail = |_: &Path, _: &str| -> Result<()> { bail!("rex is down") };
         sweep_in(&home, true, &mut fail).unwrap_or_else(|e| unreachable!("{e:#}"));
         assert!(load(&home, failed.id).is_ok_and(|j| j.failure_told.is_none()));

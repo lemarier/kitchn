@@ -140,9 +140,10 @@ fn ended(
     match target {
         Target::Job(job) => Ok(match crate::jobs::state(job)? {
             JobState::Running => None,
-            JobState::Ended => Some(Waited::Exited(Some(0))),
-            JobState::Failed(code) => Some(Waited::Exited(Some(code))),
-            JobState::Gone => Some(Waited::Exited(None)),
+            // A code kitchn captured; an end read from the log has none.
+            st @ (JobState::Ended(_) | JobState::Failed(_) | JobState::Gone) => {
+                Some(Waited::Exited(st.exit()))
+            }
         }),
         Target::Process { pid, start, .. } => {
             let same = start_of(*pid)?.is_some_and(|s| s.abs_diff(*start) <= START_SLACK_SECS);
@@ -359,8 +360,16 @@ mod tests {
 
     fn job(home: &Home, dir: &Path, owner: &str, command: &[&str]) -> (Job, Child) {
         let words: Vec<String> = command.iter().map(|w| (*w).to_owned()).collect();
-        crate::jobs::start_in(home, task(owner), None, &dir.join("log"), dir, &words)
-            .unwrap_or_else(|e| unreachable!("{e}"))
+        crate::jobs::start_in(
+            home,
+            task(owner),
+            None,
+            &dir.join("log"),
+            dir,
+            &words,
+            crate::job_log::Watch::default(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"))
     }
 
     /// A fake process: `sh -c <script>`, a child of the test.

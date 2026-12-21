@@ -13,6 +13,7 @@
     Commis            claude    — sonnet                         kitchn default (sonnet)
     Gardener          claude    — sonnet                         kitchn default (sonnet)
     Pass              claude    — sonnet                         kitchn default (sonnet)
+    Quick             cook's    — sonnet or gpt-…  kitchn default (sonnet or gpt-6-luna)
     — a default, not set here; the inspector takes the agent that did not write it
 
   TOOLS  all found
@@ -21,7 +22,6 @@
   GITHUB ACCOUNTS  2
     ● dana-acme  gh's active account
     ○ dana-personal
-
 
 
   The gh login kitchn and its agents use (gh auth login adds one).

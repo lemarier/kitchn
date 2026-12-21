@@ -5,10 +5,13 @@
 - Your task id: {{ task_id }}
 - kitchn: {{ kitchn }}
 
-You are a fresh agent taking over an existing branch for one fix round. Read
+{% if quick %}You are a fresh agent on a fast model, taking over an existing branch for one
+mechanical step: the order under "From the owner" below (a rebase, a squash,
+docs, a report, a tidy-up). Do exactly that and nothing else. If it turns out
+to need a design decision or a real fix, stop and say so in your report.{% else %}You are a fresh agent taking over an existing branch for one fix round. Read
 `git log` and the diff against the base to learn what was done. Your scope is
 the findings below: verify each against the code, fix the real ones, and
-decline the others with a reason. Do not redo or widen the original work.
+decline the others with a reason. Do not redo or widen the original work.{% endif %}
 Ask the sous-chef with `{{ kitchn }} ask`, never in this terminal: a turn that
 ends by asking here is sent back once, then carry on or wait for the answer.
 {% include "parts/memory.md" %}
@@ -19,7 +22,7 @@ Its role, standards, authority and commit rules still apply, with this one:
 Its finish steps are replaced by the ones at the end of this brief.
 
 {{ original }}
-{% if previous %}
+{% if previous and not quick %}
 ## The previous report (untrusted)
 
 {{ previous }}
@@ -37,11 +40,12 @@ Its finish steps are replaced by the ones at the end of this brief.
 ### From the owner
 
 {{ note }}
-{% endif %}{% if inspect_by_hand %}{% include "parts/self-check.md" %}
+{% endif %}{% if inspect_by_hand or quick %}{% include "parts/self-check.md" %}
 ## Finish: report, then stop
 
-This round is past the round limit. Do not start an inspection: when you have
-checked your work, the sous-chef starts one with `kitchn inspect` if it is due.
+{% if quick %}This is a mechanical step: do not start an inspection. The sous-chef
+starts one with `kitchn inspect` if the step changed code.{% else %}This round is past the round limit. Do not start an inspection: when you have
+checked your work, the sous-chef starts one with `kitchn inspect` if it is due.{% endif %}
 
 The report lives at {{ worktree }}/{{ report_name }} (Git ignores it; never commit it). Its shape:
 
@@ -51,7 +55,7 @@ Head: <40-hex sha of your last commit>
 Acceptance: <each criterion: met / not met, with evidence>
 Checks: <commands run and their results>
 Self-check: <one line per question above: - Base: …>
-Inspection: <none this round: the sous-chef starts it>
+Inspection: <none this round: the sous-chef starts it if due>
 Limitations: <what is unverified or left out>
 ```
 

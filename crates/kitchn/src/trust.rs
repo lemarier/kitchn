@@ -61,14 +61,22 @@ impl TrustFiles {
     }
 }
 
-/// The agents a project's stations use: each post's, and for an inspector
-/// left unset the agent other than the cook's (it checks the cook's work).
+/// The agents a project's stations use: each post's, for an inspector
+/// left unset the agent other than the cook's (it checks the cook's work),
+/// and for a quick station left unset the cook's (it serves the cook).
 #[must_use]
 pub fn station_agents(config: &Config) -> Vec<Agent> {
-    let inspector = || config.cook_agent().other();
+    let cook = config.cook_agent();
     let used: Vec<Agent> = Post::ALL
         .iter()
-        .map(|post| config.station(*post).0.unwrap_or_else(inspector))
+        .map(|post| {
+            let unset = if *post == Post::Inspector {
+                cook.other()
+            } else {
+                cook
+            };
+            config.station(*post).0.unwrap_or(unset)
+        })
         .collect();
     [Agent::Claude, Agent::Codex]
         .into_iter()

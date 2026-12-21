@@ -8,7 +8,8 @@ them.
 ## 0.2.0
 
 - Cooks answer a self-check and run `kitchn rebase` before reporting;
-  inspections start on the current base.
+  inspections start on the current base. `kitchn tell --quick` runs a
+  mechanical order on a fast model.
 - `kitchn adopt <pr>` takes an open pull request on as a task, a stack
   with `--stack`; pushes go only to its branch. Also in the palette and `a`
   on Issues.

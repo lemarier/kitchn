@@ -81,6 +81,7 @@ passed to the agent as `--model` as written.
 | `commis` | Research and project context drafts (`kitchn research`, `kitchn context`). | Claude |
 | `gardener` | Plans and issues (`kitchn plan`). | Claude |
 | `pass` | The pass: judges a history before it is pushed, read only. | Claude |
+| `quick` | Mechanical steps on a cook's branch (`kitchn fix --quick`, `kitchn tell --quick`). | The cook's agent |
 
 An unset field falls back: the project's station, then the global one, then
 kitchn's default. A `model` must look like a model name (`opus`,
@@ -98,6 +99,7 @@ and the agent that runs it:
 | `commis` | `sonnet` | `gpt-6-sol` |
 | `gardener` | `sonnet` | `gpt-6-sol` |
 | `pass` | `sonnet` | `gpt-6-sol` |
+| `quick` | `sonnet`, with `--effort low` | `gpt-6-luna` |
 | issue drafter (`kitchn issue draft`, no station) | `sonnet` | — |
 
 A station's model goes only with the station's agent: when `--agent` or the

@@ -38,7 +38,7 @@ enum Field {
 const MODEL_COLUMN: usize = 2 + 1 + 1 + 18 + 10;
 
 /// The Stations section's rows, one per post.
-const STATIONS: [Field; 7] = [
+const STATIONS: [Field; 8] = [
     Field::Station(Post::SousChef),
     Field::Station(Post::Cook),
     Field::Station(Post::Inspector),
@@ -46,6 +46,7 @@ const STATIONS: [Field; 7] = [
     Field::Station(Post::Commis),
     Field::Station(Post::Gardener),
     Field::Station(Post::Pass),
+    Field::Station(Post::Quick),
 ];
 
 /// `head` followed by the Stations section.
@@ -61,7 +62,7 @@ const fn with_stations<const N: usize, const M: usize>(head: [Field; N]) -> [Fie
 
 impl Field {
     /// The global settings.
-    const GLOBAL: [Self; 12] = with_stations([
+    const GLOBAL: [Self; 13] = with_stations([
         Self::Owner,
         Self::GhUser,
         Self::Prefix,
@@ -69,12 +70,12 @@ impl Field {
         Self::Palette,
     ]);
     /// The global settings, inside the board.
-    const GLOBAL_NO_PALETTE: [Self; 11] =
+    const GLOBAL_NO_PALETTE: [Self; 12] =
         with_stations([Self::Owner, Self::GhUser, Self::Prefix, Self::MinFree]);
     /// One project's overrides.
-    const PROJECT: [Self; 9] = with_stations([Self::GhUser, Self::Prefix]);
+    const PROJECT: [Self; 10] = with_stations([Self::GhUser, Self::Prefix]);
     /// One project's overrides when it is not on GitHub: no gh account.
-    const PROJECT_NOT_GITHUB: [Self; 8] = with_stations([Self::Prefix]);
+    const PROJECT_NOT_GITHUB: [Self; 9] = with_stations([Self::Prefix]);
 
     const fn label(self) -> &'static str {
         match self {
@@ -751,7 +752,7 @@ impl Form {
                     " {} ",
                     base.agent
                         .or(post.default_agent())
-                        .map_or("other", Agent::as_str)
+                        .map_or(post.unset_agent(), Agent::as_str)
                 ),
                 dim,
             ),
@@ -1098,7 +1099,7 @@ impl Form {
                     .agent
                     .or(base.agent)
                     .or(p.default_agent())
-                    .map_or("other", Agent::as_str);
+                    .map_or(p.unset_agent(), Agent::as_str);
                 let agent = format!("{agent:<10}");
                 let model = match self.setting_of(p) {
                     Some(kitchn_core::AGENT_DEFAULT) => match self
@@ -1674,6 +1675,8 @@ mod tests {
             assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Continue);
         }
         assert_eq!(f.field(), Field::Station(Post::Pass));
+        assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Continue);
+        assert_eq!(f.field(), Field::Station(Post::Quick));
         assert_eq!(press(&mut f, KeyCode::Enter), Outcome::Save);
         let (c, palette) = f
             .result(&Config::default())

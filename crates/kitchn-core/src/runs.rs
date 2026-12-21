@@ -70,7 +70,8 @@ impl From<Post> for RunRole {
     fn from(post: Post) -> Self {
         match post {
             Post::SousChef => Self::SousChef,
-            Post::Cook => Self::Cook,
+            // A quick step is a run of the cook it serves.
+            Post::Cook | Post::Quick => Self::Cook,
             Post::Inspector => Self::Inspector,
             Post::Expediter => Self::Expediter,
             Post::Commis => Self::Commis,
@@ -655,10 +656,11 @@ mod tests {
 
     #[test]
     fn every_post_is_a_run_role_of_the_same_name() {
-        for post in Post::ALL {
+        for post in Post::ALL.into_iter().filter(|p| *p != Post::Quick) {
             let role = RunRole::from(post);
             assert_eq!(role.as_str(), post.label().to_lowercase());
         }
+        assert_eq!(RunRole::from(Post::Quick), RunRole::Cook);
         assert_eq!(RunRole::IssueDrafter.to_string(), "issue-drafter");
     }
 }

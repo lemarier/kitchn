@@ -694,7 +694,7 @@ fn stations_summary(c: &Config) -> Vec<String> {
             ),
         };
         let agent = match (agent, c.stations.get(post).agent) {
-            (None, _) => "the other agent".to_owned(),
+            (None, _) => format!("the {} agent", post.unset_agent()),
             (Some(a), None) => format!("{a} (default)"),
             (Some(a), Some(_)) => a.to_string(),
         };
@@ -809,10 +809,16 @@ mod tests {
             Some("# eu overrides: cook codex · luna; gardener sol")
         );
         assert!(!lines.iter().any(|l| l.contains("bare")), "{lines:?}");
-        assert_eq!(stations_summary(&Config::default()).len(), 8);
+        assert_eq!(stations_summary(&Config::default()).len(), 9);
         assert!(
             stations_summary(&Config::default())
                 .contains(&"#   pass       claude (default) · sonnet (default)".to_owned())
+        );
+        assert_eq!(
+            stations_summary(&Config::default())
+                .last()
+                .map(String::as_str),
+            Some("#   quick      the cook's agent · sonnet or gpt-6-luna (default)")
         );
     }
 

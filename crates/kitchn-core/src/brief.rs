@@ -370,6 +370,9 @@ pub struct FixBrief {
     /// Past the round limit (`kitchn fix --again`): the sous-chef starts
     /// the inspection, not the fixing agent.
     pub inspect_by_hand: bool,
+    /// A mechanical order at the quick station: done as said, reported,
+    /// and not inspected.
+    pub quick: bool,
 }
 
 /// What an issue-drafting tab's brief says.
@@ -1002,6 +1005,7 @@ mod tests {
             threads: String::new(),
             note: note.into(),
             inspect_by_hand: false,
+            quick: false,
         }
     }
 
@@ -1064,6 +1068,29 @@ mod tests {
             .render("fix.md", &brief, &Notes::default())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(text.contains("HEAD --not --remotes | head -1)"), "{text}");
+    }
+
+    #[test]
+    fn a_quick_round_does_the_order_and_reports_without_an_inspection() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut brief = fix(vec![], "Squash into one commit");
+        brief.quick = true;
+        // The last report may carry earlier findings: a quick round gets the
+        // order alone.
+        brief.previous = "Inspection: R-GA-01 the lock races".into();
+        let text = b
+            .render("fix.md", &brief, &Notes::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.contains("one\nmechanical step"), "{text}");
+        assert!(text.contains("### From the owner\n\nSquash into one commit"));
+        assert!(text.contains("This is a mechanical step: do not start an inspection"));
+        assert!(!text.contains("one fix round") && !text.contains("past the round limit"));
+        assert!(!text.contains("/bin/kitchn inspect r-i7"), "{text}");
+        assert!(text.contains("/bin/kitchn rebase r-i7"));
+        assert!(
+            !text.contains("previous report") && !text.contains("R-GA-01"),
+            "{text}"
+        );
     }
 
     #[test]

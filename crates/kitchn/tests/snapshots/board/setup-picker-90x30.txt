@@ -20,10 +20,10 @@
     Commis            claude    — sonnet                         kitchn default (sonnet)
     Gardener          claude    — sonnet                         kitchn default (sonnet)
     Pass              claude    — sonnet                         kitchn default (sonnet)
+    Quick             cook's    — sonnet or gpt-…  kitchn default (sonnet or gpt-6-luna)
     — a default, not set here; the inspector takes the agent that did not write it
 
   TOOLS  all found
-    ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
   Expediter's model. kitchn default: kitchn's pick; agent default: no --model.
 
 

@@ -125,6 +125,10 @@ pub const KITCHN_DEFAULT: &str = "kitchn";
 /// The model kitchn passes to Codex at every post when no setting names one.
 pub const CODEX_DEFAULT_MODEL: &str = "gpt-6-sol";
 
+/// The model kitchn passes to Codex at the quick station when no setting
+/// names one: Codex's fast model for easier tasks.
+pub const CODEX_QUICK_MODEL: &str = "gpt-6-luna";
+
 impl Station {
     /// `self`, with `over`'s fields where set.
     #[must_use]
@@ -158,11 +162,14 @@ pub enum Post {
     Gardener,
     /// Reads the commits about to be pushed and judges their history.
     Pass,
+    /// Mechanical steps on a cook's branch (`kitchn fix --quick`,
+    /// `kitchn tell --quick`), on a fast model with the cook's agent.
+    Quick,
 }
 
 impl Post {
     /// Every post, in the brigade's order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::SousChef,
         Self::Cook,
         Self::Inspector,
@@ -170,6 +177,7 @@ impl Post {
         Self::Commis,
         Self::Gardener,
         Self::Pass,
+        Self::Quick,
     ];
 
     /// Its name on screen.
@@ -183,6 +191,7 @@ impl Post {
             Self::Commis => "Commis",
             Self::Gardener => "Gardener",
             Self::Pass => "Pass",
+            Self::Quick => "Quick",
         }
     }
 
@@ -197,6 +206,7 @@ impl Post {
             Self::Commis => "Researches a question.",
             Self::Gardener => "Plans and keeps issues tidy.",
             Self::Pass => "Reads the commits about to land and judges their history.",
+            Self::Quick => "Mechanical steps on a cook's branch, on a fast model.",
         }
     }
 
@@ -204,21 +214,70 @@ impl Post {
     /// names one. Haiku is never a default.
     #[must_use]
     pub const fn default_model(self, agent: Agent) -> &'static str {
-        match agent {
-            Agent::Codex => CODEX_DEFAULT_MODEL,
-            Agent::Claude => match self {
-                Self::SousChef | Self::Cook | Self::Inspector => "opus",
-                Self::Expediter | Self::Commis | Self::Gardener | Self::Pass => "sonnet",
-            },
+        match (agent, self) {
+            (Agent::Codex, Self::Quick) => CODEX_QUICK_MODEL,
+            (
+                Agent::Codex,
+                Self::SousChef
+                | Self::Cook
+                | Self::Inspector
+                | Self::Expediter
+                | Self::Commis
+                | Self::Gardener
+                | Self::Pass,
+            ) => CODEX_DEFAULT_MODEL,
+            (Agent::Claude, Self::SousChef | Self::Cook | Self::Inspector) => "opus",
+            (
+                Agent::Claude,
+                Self::Expediter | Self::Commis | Self::Gardener | Self::Pass | Self::Quick,
+            ) => "sonnet",
+        }
+    }
+
+    /// The arguments kitchn adds for `agent` at this post, after its model:
+    /// Claude's low effort at the quick station. Claude Code has no fast
+    /// mode flag; Codex is given its quick model alone.
+    #[must_use]
+    pub fn extra_args(self, agent: Agent) -> Vec<String> {
+        match (agent, self) {
+            (Agent::Claude, Self::Quick) => vec!["--effort".to_owned(), "low".to_owned()],
+            (Agent::Codex, _)
+            | (
+                Agent::Claude,
+                Self::SousChef
+                | Self::Cook
+                | Self::Inspector
+                | Self::Expediter
+                | Self::Commis
+                | Self::Gardener
+                | Self::Pass,
+            ) => Vec::new(),
+        }
+    }
+
+    /// Which agent it takes when neither a station nor kitchn names one
+    /// ([`Self::default_agent`] is `None`), in a word or two.
+    #[must_use]
+    pub const fn unset_agent(self) -> &'static str {
+        match self {
+            Self::Quick => "cook's",
+            Self::SousChef
+            | Self::Cook
+            | Self::Inspector
+            | Self::Expediter
+            | Self::Commis
+            | Self::Gardener
+            | Self::Pass => "other",
         }
     }
 
     /// kitchn's agent for it when no station sets one: `None` for the
-    /// inspector, which takes the agent that did not write the result.
+    /// inspector, which takes the agent that did not write the result, and
+    /// for the quick station, which takes the agent of the cook it serves.
     #[must_use]
     pub const fn default_agent(self) -> Option<Agent> {
         match self {
-            Self::Inspector => None,
+            Self::Inspector | Self::Quick => None,
             Self::Expediter => Some(Agent::Codex),
             Self::SousChef | Self::Cook | Self::Commis | Self::Gardener | Self::Pass => {
                 Some(Agent::Claude)
@@ -270,6 +329,9 @@ pub struct Stations {
     /// The pass: judges a history before it is pushed.
     #[serde(skip_serializing_if = "Station::is_unset")]
     pub pass: Station,
+    /// Mechanical steps (default: the cook's agent, on its fast model).
+    #[serde(skip_serializing_if = "Station::is_unset")]
+    pub quick: Station,
 }
 
 impl Stations {
@@ -284,6 +346,7 @@ impl Stations {
             Post::Commis => &self.commis,
             Post::Gardener => &self.gardener,
             Post::Pass => &self.pass,
+            Post::Quick => &self.quick,
         }
     }
 
@@ -297,6 +360,7 @@ impl Stations {
             Post::Commis => &mut self.commis,
             Post::Gardener => &mut self.gardener,
             Post::Pass => &mut self.pass,
+            Post::Quick => &mut self.quick,
         }
     }
 
@@ -311,6 +375,7 @@ impl Stations {
             commis: self.commis.overridden_by(&over.commis),
             gardener: self.gardener.overridden_by(&over.gardener),
             pass: self.pass.overridden_by(&over.pass),
+            quick: self.quick.overridden_by(&over.quick),
         }
     }
 
@@ -330,6 +395,7 @@ impl Stations {
             commis: d(&self.commis, &base.commis),
             gardener: d(&self.gardener, &base.gardener),
             pass: d(&self.pass, &base.pass),
+            quick: d(&self.quick, &base.quick),
         }
     }
 
@@ -850,8 +916,14 @@ mod tests {
             (Agent::Codex, Some(CODEX_DEFAULT_MODEL.to_owned())),
             "the expediter runs on codex"
         );
-        // Every post on Codex is gpt-6-sol, and haiku is nobody's default.
-        for post in Post::ALL {
+        assert_eq!(
+            worker(Post::Quick),
+            sonnet(Agent::Claude),
+            "fallback claude"
+        );
+        // Every post but the quick one on Codex is gpt-6-sol, and haiku is
+        // nobody's default.
+        for post in Post::ALL.into_iter().filter(|p| *p != Post::Quick) {
             assert_eq!(post.default_model(Agent::Codex), "gpt-6-sol");
             assert!(!post.default_model(Agent::Claude).contains("haiku"));
             assert_eq!(
@@ -1027,9 +1099,10 @@ mod tests {
         assert_eq!(s.gardener.model.as_deref(), Some("m5"));
         assert_eq!(
             Post::ALL.map(|p| s.get(p).model.clone().unwrap_or_default()),
-            ["m0", "m1", "m2", "m3", "m4", "m5", "m6"]
+            ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"]
         );
         assert_eq!(s.pass.model.as_deref(), Some("m6"));
+        assert_eq!(s.quick.model.as_deref(), Some("m7"));
         assert_eq!(
             Post::ALL.map(Post::default_agent),
             [
@@ -1039,7 +1112,8 @@ mod tests {
                 Some(Agent::Codex),
                 Some(Agent::Claude),
                 Some(Agent::Claude),
-                Some(Agent::Claude)
+                Some(Agent::Claude),
+                None
             ]
         );
     }
@@ -1086,6 +1160,31 @@ mod tests {
             Some("make test")
         );
         assert_eq!(Config::default().check_command, None);
+    }
+
+    #[test]
+    fn the_quick_station_runs_a_fast_model_on_the_cooks_agent() {
+        assert_eq!(Post::Quick.default_model(Agent::Claude), "sonnet");
+        assert_eq!(Post::Quick.default_model(Agent::Codex), CODEX_QUICK_MODEL);
+        // Strong-model defaults stay as they are.
+        assert_eq!(Post::Cook.default_model(Agent::Codex), CODEX_DEFAULT_MODEL);
+        assert_eq!(Post::Cook.default_model(Agent::Claude), "opus");
+        assert_eq!(Post::Quick.extra_args(Agent::Claude), ["--effort", "low"]);
+        assert!(Post::Quick.extra_args(Agent::Codex).is_empty());
+        assert!(Post::Cook.extra_args(Agent::Claude).is_empty());
+        let c = Config::default();
+        // With no station agent, the agent given runs it.
+        assert_eq!(
+            c.worker(Post::Quick, Some(Agent::Codex), None, Agent::Codex),
+            (Agent::Codex, Some(CODEX_QUICK_MODEL.to_owned()))
+        );
+        // Saved under "quick", read back the same.
+        let mut s = Stations::default();
+        s.quick.model = Some("haste".into());
+        let json = serde_json::to_value(&s).unwrap_or_default();
+        assert_eq!(json, serde_json::json!({"quick": {"model": "haste"}}));
+        let back: Stations = serde_json::from_value(json).unwrap_or_default();
+        assert_eq!(back, s);
     }
 
     #[test]

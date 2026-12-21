@@ -592,6 +592,11 @@ enum Command {
         task: String,
         /// The order.
         text: String,
+        /// A mechanical order for a cook that finished: its idle tab is
+        /// replaced by a fresh agent at the quick station (a fast model)
+        /// with its brief and this order (kitchn fix --quick --note).
+        #[arg(long)]
+        quick: bool,
     },
     /// Claude Code / Codex hook: logs a command an agent launches (pre) or
     /// that ended (post). Run by the agents, not by hand; always succeeds.
@@ -1059,7 +1064,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Watchdog { confirm } => procs::run_watchdog(confirm),
         Command::Procs { id, json } => procs::run_procs(id.as_deref(), json),
         Command::Stop { task, pid } => procs::run_stop(&task, pid),
-        Command::Tell { task, text } => ask::run_tell(&task, &text),
+        Command::Tell { task, text, quick } => fix::run_tell(&task, &text, quick),
         cmd @ Command::Setup { .. } => run_setup(cmd),
         Command::Config { edit } => setup::run_config(edit.is_some()),
         Command::Fix(args) => fix::run_fix(&args),

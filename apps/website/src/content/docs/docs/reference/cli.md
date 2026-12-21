@@ -221,6 +221,7 @@ kitchn fix [options] <task>
 | `--pr-threads` | Add the open pull request's unresolved review threads. |
 | `--note <text>` | A note from you. |
 | `--again` | Allow a third round or more. |
+| `--quick` | A mechanical order (rebase, squash, docs, report, tidy-up), given with `--note`: a fresh agent at the `quick` station (its agent when set, else the cook's) does only that, reads no findings (`--from` and `--pr-threads` are refused), starts no inspection, and counts as no fix round. |
 
 ### `kitchn reopen`
 
@@ -506,8 +507,12 @@ kitchn answer [options] <task> <text>
 Give a worker an order: typed into its tab, recorded in its feed.
 
 ```sh
-kitchn tell <task> <text>
+kitchn tell [--quick] <task> <text>
 ```
+
+With `--quick`, a cook that finished gets the order as a quick round
+(`kitchn fix --quick --note <text>`): its idle tab is replaced by a fresh
+agent at the `quick` station, on a fast model, with its brief and the order.
 
 ### `kitchn ping`
 

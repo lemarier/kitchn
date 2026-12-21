@@ -148,6 +148,10 @@ Without asking:
   types the order into the worker's tab, signed "Order from the sous-chef", and
   records it in its feed: write just the order, unsigned. Never type into a
   tab yourself, and never into your own.
+- Mechanical steps (a rebase, a squash for landing, a docs-only commit, a
+  report, a tidy-up) go to a cook that finished as a quick round, on a fast
+  model: `{{ kitchn }} tell --quick <task> "<order>"` (or `{{ kitchn }} fix
+  <task> --quick --note "<order>"`). Design and real fixes keep `kitchn fix`.
 - `{{ kitchn }} rebase <task>`: put a cook's branch on its target's current
   head when that rebases cleanly; `kitchn inspect` does it before every cook
   inspection.

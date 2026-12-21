@@ -46,6 +46,11 @@ pub struct FixArgs {
     /// Allow a third round or more.
     #[arg(long)]
     pub again: bool,
+    /// A mechanical order (rebase, squash, docs, report, tidy-up), given
+    /// with --note: a fresh agent at the quick station (a fast model) does
+    /// only that, and it counts as no fix round. Takes no findings.
+    #[arg(long, conflicts_with_all = ["from", "pr_threads"])]
+    pub quick: bool,
 }
 
 /// Whether a `kitchn fix` claimed a round of `cook` that has not recorded
@@ -53,6 +58,9 @@ pub struct FixArgs {
 pub fn round_starting(cook: &TaskMeta) -> bool {
     cook.extra_str(FIX_CLAIM).is_some()
 }
+
+/// The cook's count of quick rounds, which [`MAX_ROUNDS`] leaves out.
+pub const QUICK_ROUNDS: &str = "quick_rounds";
 
 /// Whether the cook's inspections are the sous-chef's to start: it had a
 /// round past the limit (`kitchn fix --again`).
@@ -186,7 +194,8 @@ fn gather(
     pr: Option<u64>,
 ) -> Result<(Vec<TaskMeta>, String, String)> {
     let mut sources: Vec<TaskMeta> = Vec::new();
-    if args.from.is_empty() {
+    // A quick order is not about findings: it reads only what it names.
+    if args.from.is_empty() && !args.quick {
         sources.extend(latest_inspection(home, id).filter(|m| has_output(home, m)));
         if let Some(p) = pr {
             sources.extend(latest_review(home, &meta.repo, p).filter(|m| has_output(home, m)));
@@ -210,17 +219,46 @@ fn gather(
     if sources.is_empty() && threads.trim().is_empty() && note.trim().is_empty() {
         bail!("no findings for {id}: inspect it first, or pass --from, --pr-threads or --note");
     }
+    if args.quick && note.trim().is_empty() {
+        bail!("a quick round runs one mechanical order: pass it with --note");
+    }
+    if args.quick && !(sources.is_empty() && threads.trim().is_empty()) {
+        bail!("a quick round reads no findings: drop --from and --pr-threads, or run kitchn fix");
+    }
 
     Ok((sources, threads, note))
 }
 
-/// A fix round: its number, whether it is past the limit (`--again`), and
-/// its agent.
+/// A fix round: its number, whether it is past the limit (`--again`), its
+/// agent, and whether it is a quick one.
 #[derive(Debug, Clone, Copy)]
 struct Round {
     n: u32,
     again: bool,
     agent: Agent,
+    quick: bool,
+}
+
+impl Round {
+    /// The station it runs at: the quick one for a mechanical order.
+    const fn post(self) -> kitchn_core::Post {
+        if self.quick {
+            kitchn_core::Post::Quick
+        } else {
+            kitchn_core::Post::Cook
+        }
+    }
+}
+
+/// The agent's model and extra arguments at `post`, under `config`.
+fn launch_for(
+    config: &kitchn_core::Config,
+    post: kitchn_core::Post,
+    agent: Agent,
+) -> (Option<String>, Vec<String>) {
+    // The station's model fits only the station's agent.
+    let (_, model) = config.worker(post, Some(agent), None, agent);
+    (model, post.extra_args(agent))
 }
 
 /// The claim id of a round that is starting: set under the house lock
@@ -394,18 +432,18 @@ fn relaunch(
     meta: &TaskMeta,
     claim: &Claim,
     wt: &Path,
-    Round {
+    r: Round,
+    brief: String,
+) -> Result<TaskMeta> {
+    let Round {
         n: round,
         again,
         agent,
-    }: Round,
-    brief: String,
-) -> Result<TaskMeta> {
-    // The station's model fits only the station's agent.
-    let (_, model) = crate::launch::project_config(home, &meta.root)?.worker(
-        kitchn_core::Post::Cook,
-        Some(agent),
-        None,
+        quick,
+    } = r;
+    let (model, args) = launch_for(
+        &crate::launch::project_config(home, &meta.root)?,
+        r.post(),
         agent,
     );
     // The house lock from closing the old tab to saving the new one, so a
@@ -431,11 +469,12 @@ fn relaunch(
         }
         let name = crate::workspace::project_of_root(&meta.root);
         let issue = meta.issue.unwrap_or_default();
+        let what = if quick { "quick" } else { "fix" };
         Interactive {
-            title: format!("fix #{issue} (round {round})"),
+            title: format!("{what} #{issue} (round {round})"),
             cwd: wt,
             worker: crate::launch::Worker::new(&meta.id, kitchn_core::RunRole::Cook, agent, model),
-            args: Vec::new(),
+            args,
             prompt: brief,
             place: repo_place(rex, &name)?,
         }
@@ -468,6 +507,10 @@ fn relaunch(
         if again {
             meta.extra
                 .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
+        }
+        if quick {
+            let n = quick_rounds(meta).saturating_add(1);
+            meta.extra.insert(QUICK_ROUNDS.into(), n.into());
         }
         // A new round is not done until it says so again.
         meta.done = None;
@@ -551,6 +594,7 @@ fn prepare(
             threads: threads.trim().to_owned(),
             note: note.trim().to_owned(),
             inspect_by_hand: args.again || inspects_by_hand(&meta),
+            quick: args.quick,
         },
         &crate::memory::for_brief(home, &meta.root, kitchn_core::MemoryFile::Cook),
     )?;
@@ -564,6 +608,49 @@ fn prepare(
         brief_path,
         what,
     })
+}
+
+/// The quick rounds the cook had.
+fn quick_rounds(meta: &TaskMeta) -> u32 {
+    meta.extra
+        .get(QUICK_ROUNDS)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// Why round `round` of `meta` needs `--again`, if it does: a fix round
+/// past [`MAX_ROUNDS`], quick rounds left out of the count. A quick round
+/// never does.
+fn past_limit(meta: &TaskMeta, round: u32, quick: bool) -> bool {
+    !quick && round.saturating_sub(quick_rounds(meta)) > MAX_ROUNDS
+}
+
+/// `kitchn tell TASK TEXT`: typed into the worker's tab, or with `quick`
+/// the order as a quick round's note.
+pub fn run_tell(task: &str, text: &str, quick: bool) -> Result<()> {
+    if !quick {
+        return crate::ask::run_tell(task, text);
+    }
+    run_fix(&FixArgs {
+        id: task.to_owned(),
+        agent: None,
+        from: Vec::new(),
+        pr_threads: false,
+        note: Some(text.to_owned()),
+        again: false,
+        quick: true,
+    })
+}
+
+/// The agent a round runs: `--agent`, else for a quick round the quick
+/// station's agent when one is set, else the cook's.
+fn round_agent(config: &kitchn_core::Config, args: &FixArgs, cook: Agent) -> Agent {
+    let station = args
+        .quick
+        .then(|| config.station(kitchn_core::Post::Quick).0)
+        .flatten();
+    args.agent.or(station).unwrap_or(cook)
 }
 
 /// `kitchn fix`.
@@ -599,12 +686,16 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
         .and_then(|r| r.parse::<u32>().ok())
         .unwrap_or(0)
         .saturating_add(1);
-    if round > MAX_ROUNDS && !args.again {
+    if past_limit(&meta, round, args.quick) && !args.again {
         bail!(
             "{id} already had {MAX_ROUNDS} fix rounds; question the premise with the owner before another (--again)"
         );
     }
-    let agent = args.agent.unwrap_or(meta.agent);
+    let agent = round_agent(
+        &crate::launch::project_config(&home, &meta.root)?,
+        args,
+        meta.agent,
+    );
 
     // Claimed first: findings, reports and panes are the claimer's alone.
     let claim = Claim::fresh(round);
@@ -636,6 +727,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             n: round,
             again: args.again,
             agent,
+            quick: args.quick,
         },
         brief,
     )?;
@@ -644,14 +736,19 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
         Path::new(&kitchn_exe()),
         &["next", "-C", &meta.root.display().to_string(), "--json"],
     );
+    let (kind, said) = if args.quick {
+        ("quick round", "Quick round")
+    } else {
+        ("fix round", "Fix round")
+    };
     crate::activity::note(
         &home,
         &meta,
         kitchn_core::ActivityKind::Event,
-        &format!("fix round {round} started with {agent} ({what})"),
+        &format!("{kind} {round} started with {agent} ({what})"),
     );
     say(&format!(
-        "Fix round {round} for #{issue} started with {agent} ({what})"
+        "{said} {round} for #{issue} started with {agent} ({what})"
     ));
     let block = meta.block.as_ref().map_or("", |b| b.as_str());
     println!("{id}\t{block}\t{}", brief_path.display());
@@ -682,6 +779,157 @@ mod tests {
     }
 
     const NOW: &str = "2026-12-18T10:00:00Z";
+
+    #[test]
+    fn a_quick_round_runs_the_fast_model_and_a_fix_round_the_cooks() {
+        let config = kitchn_core::Config::default();
+        let quick = |agent| Round {
+            n: 1,
+            again: false,
+            agent,
+            quick: true,
+        };
+        let r = quick(Agent::Claude);
+        assert_eq!(
+            launch_for(&config, r.post(), Agent::Claude),
+            (
+                Some("sonnet".to_owned()),
+                vec!["--effort".to_owned(), "low".to_owned()]
+            )
+        );
+        assert_eq!(
+            launch_for(&config, quick(Agent::Codex).post(), Agent::Codex),
+            (Some(kitchn_core::CODEX_QUICK_MODEL.to_owned()), Vec::new())
+        );
+        let fix = Round {
+            quick: false,
+            ..quick(Agent::Claude)
+        };
+        assert_eq!(
+            launch_for(&config, fix.post(), Agent::Claude),
+            (Some("opus".to_owned()), Vec::new())
+        );
+        // The owner's quick model, for the agent it was set for only.
+        let mut set = config;
+        set.stations.quick.agent = Some(Agent::Codex);
+        set.stations.quick.model = Some("gpt-fast".into());
+        assert_eq!(
+            launch_for(&set, kitchn_core::Post::Quick, Agent::Codex).0,
+            Some("gpt-fast".to_owned())
+        );
+        assert_eq!(
+            launch_for(&set, kitchn_core::Post::Quick, Agent::Claude).0,
+            Some("sonnet".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_quick_round_takes_the_quick_stations_agent_when_set() {
+        let args = |agent, quick| FixArgs {
+            id: "x".into(),
+            agent,
+            from: Vec::new(),
+            pr_threads: false,
+            note: None,
+            again: false,
+            quick,
+        };
+        let mut config = kitchn_core::Config::default();
+        // Unset: the cook's agent.
+        assert_eq!(
+            round_agent(&config, &args(None, true), Agent::Claude),
+            Agent::Claude
+        );
+        config.stations.quick.agent = Some(Agent::Codex);
+        assert_eq!(
+            round_agent(&config, &args(None, true), Agent::Claude),
+            Agent::Codex
+        );
+        // --agent wins; a fix round ignores the quick station.
+        assert_eq!(
+            round_agent(&config, &args(Some(Agent::Claude), true), Agent::Codex),
+            Agent::Claude
+        );
+        assert_eq!(
+            round_agent(&config, &args(None, false), Agent::Claude),
+            Agent::Claude
+        );
+    }
+
+    #[test]
+    fn quick_rounds_are_left_out_of_the_round_limit() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let mut cook = finished_cook(&home, Some("2"));
+        assert!(past_limit(&cook, 3, false));
+        assert!(
+            !past_limit(&cook, 3, true),
+            "a quick round never needs --again"
+        );
+        cook.extra.insert(QUICK_ROUNDS.into(), 1.into());
+        assert!(
+            !past_limit(&cook, 3, false),
+            "two fix rounds and a quick one"
+        );
+        assert!(past_limit(&cook, 4, false));
+        // An unreadable count counts no quick round.
+        cook.extra.insert(QUICK_ROUNDS.into(), "x".into());
+        assert!(past_limit(&cook, 3, false));
+    }
+
+    #[test]
+    fn a_quick_order_reads_only_its_note() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let cook = finished_cook(&home, None);
+        // An inspection with findings is there, but a quick round leaves it.
+        let mut insp = cook.clone();
+        insp.id = ok(TaskId::new("shop-i7-inspect-1"));
+        insp.role = Role::Inspector;
+        insp.subject = Some(cook.id.clone());
+        ok(home.save(&insp));
+        ok(fs::write(output_path(&home, &insp), "1. [high] bug\n"));
+        let args = |note: Option<&str>| FixArgs {
+            id: cook.id.to_string(),
+            agent: None,
+            from: Vec::new(),
+            pr_threads: false,
+            note: note.map(str::to_owned),
+            again: false,
+            quick: true,
+        };
+        let (sources, _, note) = ok(gather(
+            &home,
+            &args(Some("squash it")),
+            &cook,
+            &cook.id,
+            "b",
+            None,
+        ));
+        assert!(sources.is_empty());
+        assert_eq!(note, "squash it");
+        let err = gather(&home, &args(None), &cook, &cook.id, "b", None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("no findings"), "{err}");
+        // Findings named with a quick order are refused, not read.
+        let named = FixArgs {
+            from: vec![insp.id.to_string()],
+            ..args(Some("squash it"))
+        };
+        let err = gather(&home, &named, &cook, &cook.id, "b", None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("reads no findings"), "{err}");
+        let fix = FixArgs {
+            quick: false,
+            ..args(None)
+        };
+        let (sources, _, _) = ok(gather(&home, &fix, &cook, &cook.id, "b", None));
+        assert_eq!(sources.len(), 1, "a fix round takes the latest inspection");
+    }
 
     fn refusal(r: Result<()>) -> String {
         r.err().map(|e| e.to_string()).unwrap_or_default()

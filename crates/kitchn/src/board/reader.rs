@@ -301,6 +301,8 @@ struct Reader {
     /// Reads under way, and when each started.
     flight: HashMap<Key, Instant>,
     msgs: mpsc::Sender<Msg>,
+    /// Held by every thread the reader starts: see [`Stopped`].
+    alive: mpsc::Sender<()>,
 }
 
 impl Reader {
@@ -378,17 +380,19 @@ impl Reader {
                 continue;
             }
             self.flight.insert(key, Instant::now());
-            let (home, rex, project, msgs, scope) = (
+            let (home, rex, project, msgs, scope, alive) = (
                 self.home.clone(),
                 self.rex.clone(),
                 self.project.clone(),
                 self.msgs.clone(),
                 self.scope.clone(),
+                self.alive.clone(),
             );
             thread::spawn(move || {
                 let answer = scope.enter(|| job.run(&home, &rex, project.as_deref()));
                 // The board closed: nobody waits for it.
                 let _ = msgs.send(Msg::Answer(answer));
+                drop(alive);
             });
         }
     }
@@ -488,6 +492,16 @@ impl Reader {
     }
 }
 
+/// What bounds the reader's threads.
+pub(super) struct Bounds {
+    /// Bounds every child the reads start.
+    pub(super) scope: Scope,
+    /// Held by every thread the reader starts, its reads' included, until
+    /// it ends: its receiver disconnects once nothing of the reader runs.
+    /// Nothing is sent on it.
+    pub(super) alive: mpsc::Sender<()>,
+}
+
 /// Starts the reader: it sends a snapshot as soon as the records are read,
 /// then again as slow reads answer; a message on `refresh` starts a new
 /// round at once. It stops when the board does.
@@ -498,11 +512,14 @@ pub(super) fn spawn(
     rex: RexCli,
     project: Option<String>,
     pace: Pace,
-    scope: Scope,
+    bounds: Bounds,
 ) {
+    let Bounds { scope, alive } = bounds;
     let (msgs, inbox) = mpsc::channel();
     let forward = msgs.clone();
+    let forwarding = alive.clone();
     thread::spawn(move || {
+        let _alive = forwarding;
         while refresh.recv().is_ok() {
             if forward.send(Msg::Refresh).is_err() {
                 return;
@@ -521,6 +538,7 @@ pub(super) fn spawn(
             queue: VecDeque::new(),
             flight: HashMap::new(),
             msgs,
+            alive,
         };
         run(&mut reader, &inbox, &tx);
     });

@@ -2420,7 +2420,10 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
             RexCli::from_env(),
             app.project.clone(),
             reader::Pace::LIVE,
-            app.scope.clone(),
+            reader::Bounds {
+                scope: app.scope.clone(),
+                alive: mpsc::channel().0,
+            },
         );
         app.load_issues();
     }
@@ -5250,7 +5253,10 @@ mod tests {
             rex,
             Some("shop".into()),
             pace,
-            scope.clone(),
+            reader::Bounds {
+                scope: scope.clone(),
+                alive: mpsc::channel().0,
+            },
         );
         let first = rx
             .recv_timeout(Duration::from_secs(10))
@@ -5323,7 +5329,10 @@ mod tests {
             rex,
             Some("shop".into()),
             reader::Pace::LIVE,
-            scope.clone(),
+            reader::Bounds {
+                scope: scope.clone(),
+                alive: mpsc::channel().0,
+            },
         );
         let first = rx
             .recv_timeout(Duration::from_secs(10))
@@ -5372,7 +5381,10 @@ mod tests {
             rex,
             Some("shop".into()),
             pace,
-            scope.clone(),
+            reader::Bounds {
+                scope: scope.clone(),
+                alive: mpsc::channel().0,
+            },
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         while rex_calls(&tmp) < 3 && Instant::now() < deadline {
@@ -5416,6 +5428,7 @@ mod tests {
         fs::write(tmp.path().join("release"), "").unwrap_or_else(|e| unreachable!("{e}"));
         let (refresh_tx, refresh_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
+        let (alive, stopped) = mpsc::channel::<()>();
         let pace = reader::Pace {
             refresh: Duration::from_millis(50),
             read_limit: Duration::from_secs(5),
@@ -5427,29 +5440,26 @@ mod tests {
             rex,
             Some("shop".into()),
             pace,
-            scope.clone(),
+            reader::Bounds {
+                scope: scope.clone(),
+                alive,
+            },
         );
         rx.recv_timeout(Duration::from_secs(10))
             .unwrap_or_else(|e| unreachable!("{e}"));
         drop(rx);
         drop(refresh_tx);
-        // Its next send fails and it reads nothing more: reads started
-        // before may still end, then the calls stop. A reader still running
-        // would start a round every 50 ms and never let them settle.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut calls = rex_calls(&tmp);
-        loop {
-            std::thread::sleep(Duration::from_millis(500));
-            let now = rex_calls(&tmp);
-            if now == calls {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the reader kept reading");
-            calls = now;
-        }
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(rex_calls(&tmp), calls);
+        // Its next send fails and it ends; the reads it started end within
+        // their limit. Every one of its threads holds `alive`: the channel
+        // disconnects only once none runs, so no rex call can come after.
+        assert_eq!(
+            stopped.recv_timeout(Duration::from_secs(30)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the reader kept running"
+        );
+        let calls = rex_calls(&tmp);
         scope.close();
+        assert_eq!(rex_calls(&tmp), calls, "a rex call after the reader ended");
     }
 
     /// A look at task `id` in `state`, read at `read_at`.
@@ -5574,7 +5584,10 @@ mod tests {
             rex,
             Some("shop".into()),
             pace,
-            scope.clone(),
+            reader::Bounds {
+                scope: scope.clone(),
+                alive: mpsc::channel().0,
+            },
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         while rex_calls(&tmp) < 3 && Instant::now() < deadline {
@@ -5611,7 +5624,10 @@ mod tests {
             rex,
             Some("shop".into()),
             pace,
-            scope.clone(),
+            reader::Bounds {
+                scope: scope.clone(),
+                alive: mpsc::channel().0,
+            },
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         let snap = loop {
@@ -5697,7 +5713,10 @@ mod tests {
             RexCli::with_bin("/usr/bin/false"),
             Some("shop".into()),
             pace,
-            scope.clone(),
+            reader::Bounds {
+                scope: scope.clone(),
+                alive: mpsc::channel().0,
+            },
         );
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {

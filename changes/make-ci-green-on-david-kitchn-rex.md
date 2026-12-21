@@ -5,3 +5,5 @@
   `test_exe::write`.
 - `kitchn land` accepts a branch that is only behind its target and rebases
   it, alone or in a batch; only a conflict leaves it out.
+- `kitchn land` no longer runs a check again because it passed in another
+  session: what a cook's `--commits` passed counts at landing.

@@ -100,24 +100,38 @@ pub struct Policy {
 /// `ambient` without what kitchn and its panes set: every `KR_*`, `REX_*`
 /// and `KITCHN_*` variable, the account's `GIT_CONFIG_*` credential
 /// settings, the agents' config homes, and anything that would point git
-/// away from the clean checkout. `PATH`, `HOME`, the toolchain's variables
-/// and the rest stay: the checks run as in a plain terminal, never against
-/// the caller's task or kitchn home.
+/// away from the clean checkout. What names the terminal or agent session
+/// goes too: a pass is kept under a hash of the rest, and one from a cook's
+/// session must count in the sous-chef's. `PATH`, `HOME`, the toolchain's
+/// variables and the rest stay: the checks run as in a plain terminal,
+/// never against the caller's task or kitchn home.
 fn check_env(ambient: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
-    const PREFIXES: &[&str] = &["KR_", "REX_", "KITCHN_", "GIT_CONFIG_"];
+    const PREFIXES: &[&str] = &["KR_", "REX_", "KITCHN_", "GIT_CONFIG_", "CLAUDE_CODE_"];
     const NAMES: &[&str] = &[
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
         "GIT_COMMON_DIR",
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_EFFORT",
+        "CLAUDE_PID",
+        "CLAUDECODE",
+        "AI_AGENT",
         "CODEX_HOME",
+        "OSC7577_TOKEN",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
     ];
+    const SESSION: &str = "_SESSION_ID";
     ambient
         .iter()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
-            !PREFIXES.iter().any(|p| name.starts_with(p)) && !NAMES.contains(&name.as_ref())
+            !PREFIXES.iter().any(|p| name.starts_with(p))
+                && !NAMES.contains(&name.as_ref())
+                && !name.ends_with(SESSION)
         })
         .cloned()
         .collect()
@@ -2751,6 +2765,15 @@ mod tests {
         assert!(matches!(run("yes"), Ok(ChecksPassed::Cached(_))));
         assert_eq!(run("no"), Ok(ChecksPassed::Ran), "another value");
         assert_eq!(runs_in(&count), 2);
+        // Another agent session is the same environment.
+        let elsewhere = pairs(&[
+            ("KEEP_ME", "no"),
+            ("CLAUDE_CODE_SESSION_ID", "another"),
+            ("SHLVL", "7"),
+        ]);
+        let again = checks_with(&k, &command, &elsewhere, later());
+        assert!(matches!(again, Ok(ChecksPassed::Cached(_))), "{again:?}");
+        assert_eq!(runs_in(&count), 2);
     }
 
     #[test]
@@ -2835,6 +2858,12 @@ mod tests {
             ("GIT_INDEX_FILE", "/elsewhere/index"),
             ("CLAUDE_CONFIG_DIR", "/c"),
             ("CODEX_HOME", "/x"),
+            ("CLAUDE_CODE_SESSION_ID", "s"),
+            ("CLAUDECODE", "1"),
+            ("TERM_SESSION_ID", "w0t0"),
+            ("SHLVL", "3"),
+            ("PWD", "/w"),
+            ("_", "/usr/bin/env"),
             ("PATH", "/usr/bin"),
             ("HOME", "/Users/a"),
             ("CARGO_HOME", "/Users/a/.cargo"),

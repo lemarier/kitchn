@@ -42,6 +42,7 @@ pane closes, as a `sleep` whose argv[0] is the agent's name.
 """
 
 import fcntl
+import functools
 import json
 import os
 import shlex
@@ -106,14 +107,20 @@ def status(state):
     sys.stdout.flush()
 
 
+@functools.cache
+def stdin_brief():
+    """A headless agent's brief, which it gets on stdin."""
+    return sys.stdin.read()
+
+
 def parse(argv):
     """(mode, brief, cwd, out) from the agent's command line."""
     if NAME == "codex" and argv[:1] == ["exec"]:
         cwd = argv[argv.index("-C") + 1]
         out = argv[argv.index("-o") + 1]
-        return "headless", argv[-1], cwd, out
+        return "headless", stdin_brief(), cwd, out
     if NAME == "claude" and "-p" in argv:
-        return "headless", argv[-1], os.getcwd(), None
+        return "headless", stdin_brief(), os.getcwd(), None
     brief = argv[argv.index("--") + 1] if "--" in argv else ""
     return "interactive", brief, os.getcwd(), None
 

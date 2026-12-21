@@ -502,7 +502,7 @@ fn read_events(
     (rx, reader)
 }
 
-/// A headless Claude run's arguments before its prompt: print mode, plan
+/// A headless Claude run's arguments; its prompt comes on stdin: print mode, plan
 /// permissions, streamed events, and kitchn's quiet settings (the owner's
 /// suggestion plugins off), then `budget`'s flags and `extra`. The run it
 /// falls back to from Codex takes the same.
@@ -525,7 +525,17 @@ fn claude_args(budget: impl IntoIterator<Item = String>, extra: &[String]) -> Ve
     .collect()
 }
 
+/// The agent's standard input: its brief, read from a private file beside
+/// the log. As an argument, Linux would refuse one over 128 KiB.
+fn brief_input(run: &Run) -> Result<fs::File> {
+    let path = run.log().with_file_name("prompt.md");
+    kitchn_core::private::write(&path, &run.prompt)
+        .with_context(|| format!("writing {}", path.display()))?;
+    fs::File::open(&path).with_context(|| format!("opening {}", path.display()))
+}
+
 fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started> {
+    let brief = brief_input(run)?;
     let log_path = run.log();
     let log = kitchn_core::private::create(&log_path)
         .with_context(|| format!("creating {}", log_path.display()))?;
@@ -544,17 +554,16 @@ fn start(run: &Run, agent: Agent, bin: &str, extra: &[String]) -> Result<Started
             .arg(&run.worktree)
             .arg("-o")
             .arg(&run.out)
-            .arg(&run.prompt)
-            .stdin(Stdio::null())
+            .arg("-")
+            .stdin(brief)
             .stdout(Stdio::piped())
             .stderr(log)
             .spawn(),
         Agent::Claude => Command::new(bin)
             .args(claude_args(budget, extra))
-            .arg(&run.prompt)
             .env(&cap_var, &cap)
             .current_dir(&run.worktree)
-            .stdin(Stdio::null())
+            .stdin(brief)
             .stdout(Stdio::piped())
             .stderr(log)
             .spawn(),
@@ -1271,6 +1280,30 @@ mod tests {
             None,
             "no run: no task to ask"
         );
+    }
+
+    #[test]
+    fn a_brief_longer_than_any_argument_reaches_the_agent_whole() {
+        let (tmp, _home, mut run) = inspection("", Agent::Claude);
+        let bin = tmp.path().join("agent");
+        crate::test_exe::write(
+            &bin,
+            "#!/bin/sh\ncat > \"$0.in\"\nprintf '%s\\n' \"$@\" > \"$0.args\"\n",
+        );
+        run.worktree = tmp.path().to_path_buf();
+        run.prompt = "a line of the brief\n".repeat(100_000);
+        for agent in [Agent::Claude, Agent::Codex] {
+            let mut started = start(&run, agent, &bin.display().to_string(), &[])
+                .unwrap_or_else(|e| unreachable!("{e:#}"));
+            assert!(started.child.wait().is_ok_and(|s| s.success()));
+            let got = |end: &str| {
+                fs::read_to_string(tmp.path().join(format!("agent.{end}")))
+                    .unwrap_or_else(|e| unreachable!("{e}"))
+            };
+            assert!(got("in") == run.prompt, "{agent}: the brief is not whole");
+            assert!(!got("args").contains("of the brief"), "{agent}");
+            assert_eq!(got("args").lines().any(|a| a == "-"), agent == Agent::Codex);
+        }
     }
 
     #[test]

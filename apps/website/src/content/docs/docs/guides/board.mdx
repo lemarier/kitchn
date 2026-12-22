@@ -52,17 +52,18 @@ single project's board too.
 
 ## Tasks
 
-The list has three groups, each with its count, and a fourth that stays
-hidden until you ask for it:
+The list groups the tasks, each group with its count. Waiting shows only when
+it holds something, and Settled and Parked only when you ask for them:
 
 | Group | Holds |
 | --- | --- |
 | Needs you | A sous-chef's question to you, a failed cook, a cook blocked on you (a prompt in its terminal), finished work waiting to be pushed or opened as a pull request. |
-| Working | Cooks starting or cooking, being inspected or fixed, cooks that asked their sous-chef a question, finished cooks whose inspection comes next. |
+| Working | Cooks starting or cooking, being inspected or fixed, cooks that asked their sous-chef a question. |
+| Waiting | Finished cooks nobody works on until their sous-chef takes the next step: ready to land, ready for their pull request, or waiting for an inspection or a fix round. |
 | Settled | Finished tasks, pull requests in review, and any task marked done (`kitchn done`) or whose pane tidy closed, whatever its last inspection said. A failure a later round replaced, or one you closed from its question, settles too. |
 | Parked | Tasks you set aside with `kitchn park`. Their worktree and branch stay. `kitchn unpark` brings one back. |
 
-Settled and Parked are hidden by default. The Tasks count in the header is
+The Tasks count in the header is
 the open tasks: settled and parked ones are left out. `kitchn status` groups
 tasks by the same rule. Tasks dishwash released leave the board and
 `kitchn status`.
@@ -70,7 +71,7 @@ tasks by the same rule. Tasks dishwash released leave the board and
 Each line is a state glyph, the issue or pull request number, the title and
 when it was last heard from. A cook's title is its brief's first sentence,
 as written; a task without a brief is titled by its branch. `f` cycles
-what shows: needs you and working, needs you only, or everything (settled and
+what shows: needs you, working and waiting, needs you only, or everything (settled and
 parked included).
 
 Beside the list is the focused item; below it when the pane is narrower than

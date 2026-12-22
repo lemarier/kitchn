@@ -7,13 +7,15 @@
   ✗ #39   dark mode for the settings…    2h
   ↑ #35   Paginate the audit log end…   25m
 
- WORKING                                  6
+ WORKING                                  5
   ? #44   export invoices as csv        12m
-  ● Rename the export settings page …   38m
   ● #37   Fix the flaky login-redire…    2m
   ● #41   Add a rate limiter to the …    1m
   ● #42   move billing webhooks onto…    6m
   ● PR #118 review                       3m
+
+ WAITING                                  1
+  ○ Rename the export settings page …   38m
 
  SETTLED                                  2
   ✓ #31   retry failed webhook deliv…    5h
@@ -40,8 +42,6 @@
  ❯ 1. push and open the PR  recommended
    2. not yet
    3. type your own answer
-
-
 
 
 

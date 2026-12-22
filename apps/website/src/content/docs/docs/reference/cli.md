@@ -706,7 +706,9 @@ kitchn ping [--task <task>] [--next <text>] <text>
 
 ### `kitchn status`
 
-Open tasks and their state.
+Open tasks and their state, grouped as [the board](/docs/guides/board/#tasks)
+groups them. A finished cook says what comes next where kitchn knows it: ready
+to land, ready for its pull request, or in review.
 
 ```sh
 kitchn status [--json] [<task>...]

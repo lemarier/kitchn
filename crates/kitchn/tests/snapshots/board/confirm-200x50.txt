@@ -5,17 +5,17 @@
   ✗ #39   dark mode for the settings page                    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its pull request?
   ↑ #35   Paginate the audit log endpoint, cursor-based     25m │
                                                                 │ ── what a yes sends
- WORKING                                                      6 │ cook #35 · dana/paginate-the-audit-log-endpoint
+ WORKING                                                      5 │ cook #35 · dana/paginate-the-audit-log-endpoint
   ? #44   export invoices as csv                            12m │ 3 commits on a branch never pushed  ·  3 files +246 −37
-  ● Rename the export settings page to "Exports"; keep t…   38m │   9c1e2a4 test(audit): cover cursor edges
-  ● #37   Fix the flaky login-redirect test: it races th…    2m │   51ab0f3 feat(audit): paginate with a cursor
-  ● #41   Add a rate limiter to the API gateway (100 req…    1m │   e07d6c2 refactor(audit): split the query
-  ● #42   move billing webhooks onto the job queue           6m │      +84  −31 src/audit/query.rs
-  ● PR #118 review                                           3m │      +22   −6 src/audit/routes.rs
-                                                                │     +140   −0 tests/audit_pages.rs
- SETTLED  f shows                                             2 │
+  ● #37   Fix the flaky login-redirect test: it races th…    2m │   9c1e2a4 test(audit): cover cursor edges
+  ● #41   Add a rate limiter to the API gateway (100 req…    1m │   51ab0f3 feat(audit): paginate with a cursor
+  ● #42   move billing webhooks onto the job queue           6m │   e07d6c2 refactor(audit): split the query
+  ● PR #118 review                                           3m │      +84  −31 src/audit/query.rs
+                                                                │      +22   −6 src/audit/routes.rs
+ WAITING                                                      1 │     +140   −0 tests/audit_pages.rs
+  ○ Rename the export settings page to "Exports"; keep t…   38m │
                                                                 │ ── your answer
-                                                                │   1. push and open the PR  recommended
+ SETTLED  f shows                                             2 │   1. push and open the PR  recommended
                                                                 │ ❯ 2. not yet
                                                                 │   3. type your own answer
                                                                 │

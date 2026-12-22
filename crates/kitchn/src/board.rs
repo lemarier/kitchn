@@ -126,6 +126,8 @@ pub(crate) struct TaskRow {
     /// A finished cook's work left for the owner: commits GitHub does not
     /// have (count), or no pull request yet. None when nothing waits.
     waiting: Option<Waiting>,
+    /// What a finished cook's branch was found ready for.
+    ready: Option<crate::ready::ReadyFor>,
     /// Its record settles it: marked done, its pane closed, or released.
     settled: bool,
     /// What its record sets aside: parked, superseded, closed.
@@ -629,6 +631,7 @@ fn base_row(home: &Home, m: &TaskMeta, settled: Option<TaskState>) -> TaskRow {
         aside: crate::lane::aside(m),
         cause: crate::incident::shown_cause(m),
         waiting: None,
+        ready: None,
         settled: crate::lane::record_settles(m),
         branch: m.branch.clone(),
         pr: m.pr,
@@ -672,31 +675,31 @@ const READING: &str = "…";
 
 /// `row` with what Rex and git said of task `m`.
 fn with_look(m: &TaskMeta, mut row: TaskRow, look: &reader::Look) -> TaskRow {
+    row.state = look.state.clone();
+    if let Some(f) = &look.facts {
+        row.inspection.clone_from(&f.inspection);
+        row.step = Some(f.step);
+        row.waiting = f.waiting;
+    }
+    row.ready = look::place(&row).lane.still_ready(look.ready);
     let (stage, stage_color) = match &look.facts {
         Some(f) => {
             let round = m
                 .extra_str("fix_round")
                 .and_then(|r| r.parse().ok())
                 .unwrap_or(0);
-            if look.ready {
-                ("ready to land".to_owned(), crate::palette::GOOD)
-            } else {
-                (f.step.label(round, m.pr), f.step.color())
-            }
+            row.ready.map_or_else(
+                || (f.step.label(round, m.pr), f.step.color()),
+                |ready| (ready.to_string(), crate::palette::GOOD),
+            )
         }
         None => (
             look.state.to_string(),
             state_style(&look.state).fg.unwrap_or(crate::palette::TEXT),
         ),
     };
-    if let Some(f) = &look.facts {
-        row.inspection.clone_from(&f.inspection);
-        row.step = Some(f.step);
-        row.waiting = f.waiting;
-    }
     row.stage = stage;
     row.stage_color = stage_color;
-    row.state = look.state.clone();
     row.read = StateRead::Read;
     row
 }
@@ -942,9 +945,9 @@ impl Snapshot {
                     questions.chain(tasks).filter(|i| i.matches(&q)).collect(),
                 )
             })
-            // The parked lane shows only when something is parked.
+            // These lanes show only when they hold something.
             .filter(|(lane, items): &(Lane, Vec<Item<'_>>)| {
-                !matches!(*lane, Lane::Parked | Lane::Paused) || !items.is_empty()
+                !matches!(*lane, Lane::Waiting | Lane::Parked | Lane::Paused) || !items.is_empty()
             })
             .collect()
     }
@@ -3078,6 +3081,7 @@ mod tests {
             branch: None,
             pr: None,
             waiting: None,
+            ready: None,
             settled: false,
             aside: None,
             cause: None,
@@ -5683,10 +5687,43 @@ mod tests {
         reader::Look {
             state,
             facts: None,
-            ready: false,
+            ready: None,
             error: None,
             read_at: read_at.into(),
         }
+    }
+
+    #[test]
+    fn a_ready_cook_waits_until_its_pull_request_is_in_review() {
+        use crate::board_detail::Stage;
+        use crate::lane::CookFacts;
+        use crate::ready::ReadyFor;
+        let shown = |step, waiting, pr| {
+            let mut meta = task("/r/p");
+            meta.pr = pr;
+            let mut look = look_of(TaskState::Done, "2026-12-21T10:00:05Z");
+            look.ready = Some(ReadyFor::PullRequest);
+            look.facts = Some(CookFacts {
+                inspection: String::new(),
+                step,
+                waiting,
+            });
+            let r = with_look(&meta, row("p-i1", TaskState::Working, true), &look);
+            (look::place(&r).lane, r.stage)
+        };
+        assert_eq!(
+            shown(Stage::ToInspect, Some(Waiting::Push(1)), None),
+            (Lane::Waiting, "ready for its pull request".into())
+        );
+        assert_eq!(
+            shown(Stage::Inspecting, Some(Waiting::Push(1)), None).0,
+            Lane::Working
+        );
+        // Opened from that head, the mark still on the record.
+        assert_eq!(
+            shown(Stage::InReview, None, Some(12)),
+            (Lane::Settled, "PR #12".into())
+        );
     }
 
     #[test]

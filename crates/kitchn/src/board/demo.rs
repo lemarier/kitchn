@@ -182,6 +182,7 @@ impl Spec {
             branch: self.branch.map(str::to_owned),
             pr: m.pr,
             waiting: self.waiting,
+            ready: None,
             settled,
             aside: crate::lane::aside(&m),
             cause: crate::incident::shown_cause(&m),

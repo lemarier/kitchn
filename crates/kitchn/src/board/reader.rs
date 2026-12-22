@@ -70,8 +70,8 @@ impl Pace {
 pub(super) struct Look {
     pub(super) state: TaskState,
     pub(super) facts: Option<CookFacts>,
-    /// A finished cook whose branch is ready to land ([`crate::ready`]).
-    pub(super) ready: bool,
+    /// What a finished cook's branch is ready for ([`crate::ready`]).
+    pub(super) ready: Option<crate::ready::ReadyFor>,
     /// Why its state could not be read, when it could not.
     pub(super) error: Option<String>,
     /// When the read began (UTC, as [`crate::util::now_utc`]).
@@ -103,7 +103,9 @@ impl Look {
         let state = crate::status::steady_state(home, m, read).unwrap_or(TaskState::Failed);
         let facts =
             (m.role == Role::Cook).then(|| crate::lane::cook_facts(home, rex, open, m, &state));
-        let ready = m.role == Role::Cook && crate::ready::shown(m, &state);
+        let ready = (m.role == Role::Cook)
+            .then(|| crate::ready::shown(m, &state))
+            .flatten();
         Some(Self {
             state,
             facts,

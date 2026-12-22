@@ -4,8 +4,8 @@
 //! hook, once the turn's end is recorded ([`after_turn`]), and the watcher,
 //! when Rex shows it idle. Either may come first, and either alone is
 //! enough; the sous-chef is told once per head whichever does. Every result
-//! goes to watch.log, with why when nobody was told. The board shows
-//! "ready to land".
+//! goes to watch.log, with why when nobody was told. The board and
+//! `kitchn status` show what it is ready for ([`ReadyFor`]).
 //!
 //! How the branch goes on depends on the project: through `kitchn land`, or
 //! through a pull request when the task has one or its target takes nothing
@@ -20,6 +20,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
 use kitchn_core::{Cause, Home, Mark, Observation, RexCli, Role, TaskId, TaskMeta, TaskState};
 
 use crate::change_head::ChangeState;
@@ -33,6 +35,29 @@ pub const READY_HEAD: &str = "ready_head";
 
 /// The record's mark: the commit its target was at then (full SHA).
 pub const READY_TARGET: &str = "ready_target";
+
+/// The record's mark: what the head found ready goes on through, a
+/// [`ReadyFor`]; landing when it is not there.
+pub const READY_FOR: &str = "ready_for";
+
+/// What a finished branch is ready for, as the board and `status` say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReadyFor {
+    /// `kitchn land`.
+    Landing,
+    /// Its pull request, opened or updated.
+    PullRequest,
+}
+
+impl fmt::Display for ReadyFor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Landing => "ready to land",
+            Self::PullRequest => "ready for its pull request",
+        })
+    }
+}
 
 /// The most commits a branch ready to land may add: a longer one is never
 /// called ready, since not all of it would be checked.
@@ -354,7 +379,7 @@ pub fn key(task: &TaskId, head: &str) -> Result<Key> {
     Key::once(&format!("ready\0{task}\0{head}"))
 }
 
-/// Whether the board shows `meta` ready to land in `state`: finished, not
+/// What the board shows `meta` ready for in `state`: only when finished, not
 /// settled, its branch and its target still where they were when it was
 /// found ready (`heads` reads them: branch head, target commit).
 #[must_use]
@@ -362,19 +387,22 @@ pub fn shown_with(
     meta: &TaskMeta,
     state: &TaskState,
     heads: impl FnOnce(&TaskMeta) -> Option<(String, String)>,
-) -> bool {
-    let (Some(head), Some(target)) = (meta.extra_str(READY_HEAD), meta.extra_str(READY_TARGET))
-    else {
-        return false;
-    };
-    *state == TaskState::Done
+) -> Option<ReadyFor> {
+    let (head, target) = (meta.extra_str(READY_HEAD)?, meta.extra_str(READY_TARGET)?);
+    let ready = *state == TaskState::Done
         && !crate::lane::record_settles(meta)
-        && heads(meta).is_some_and(|(h, t)| h == head && t == target)
+        && heads(meta).is_some_and(|(h, t)| h == head && t == target);
+    ready.then(|| {
+        meta.extra
+            .get(READY_FOR)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(ReadyFor::Landing)
+    })
 }
 
 /// [`shown_with`], read from git in the cook's worktree.
 #[must_use]
-pub fn shown(meta: &TaskMeta, state: &TaskState) -> bool {
+pub fn shown(meta: &TaskMeta, state: &TaskState) -> Option<ReadyFor> {
     shown_with(meta, state, |m| {
         let wt = m.worktree.as_deref()?;
         let head = crate::pipeline::branch_head(wt, m.branch.as_deref())?;
@@ -501,12 +529,15 @@ fn mark(
     };
     let (meta, ()) = home.update_held(&held, id, |m| {
         if let Ok(r) = &ready {
+            // How another head went on says nothing of this one.
+            if m.extra_str(READY_HEAD).as_ref() != Some(&r.head) {
+                m.extra.remove(READY_FOR);
+            }
             m.extra.insert(READY_HEAD.into(), r.head.clone().into());
             m.extra
                 .insert(READY_TARGET.into(), r.target_sha.clone().into());
         } else {
-            m.extra.remove(READY_HEAD);
-            m.extra.remove(READY_TARGET);
+            clear(m);
         }
     })?;
     Ok((meta, ready))
@@ -525,8 +556,11 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     // Asked with the lock let go: the code host may be slow.
     let way = way(home, &crate::ci::host_for(home, &meta), &meta, &ready);
     match &way {
-        Way::Land | Way::Unknown(_) => {}
-        Way::Change(_) | Way::Held(_) => unmark(home, id, &ready.head)?,
+        // Not read this time: what an earlier check of this head found stays.
+        Way::Unknown(_) => {}
+        Way::Land => goes_on(home, id, &ready.head, Some(ReadyFor::Landing))?,
+        Way::Change(_) => goes_on(home, id, &ready.head, Some(ReadyFor::PullRequest))?,
+        Way::Held(_) => goes_on(home, id, &ready.head, None)?,
     }
     let notice = match line(&meta, &ready, &way) {
         Some(text) => tell(home, &meta, &key(id, &ready.head)?, &text)?,
@@ -539,16 +573,28 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     })
 }
 
-/// Clears the mark of `head`: the board calls only a branch that lands
-/// "ready to land". A head marked since stays.
-fn unmark(home: &Home, id: &TaskId, head: &str) -> Result<()> {
+/// Marks what `head` is ready for; with `None`, its pull request holds the
+/// work already, the mark goes. A head marked since keeps its own.
+fn goes_on(home: &Home, id: &TaskId, head: &str, to: Option<ReadyFor>) -> Result<()> {
+    let to = to.map(serde_json::to_value).transpose()?;
     home.update(id, |m| {
         if m.extra_str(READY_HEAD).as_deref() == Some(head) {
-            m.extra.remove(READY_HEAD);
-            m.extra.remove(READY_TARGET);
+            match to {
+                Some(to) => {
+                    m.extra.insert(READY_FOR.into(), to);
+                }
+                None => clear(m),
+            }
         }
     })?;
     Ok(())
+}
+
+/// Clears the marks of a ready head.
+fn clear(m: &mut TaskMeta) {
+    for mark in [READY_HEAD, READY_TARGET, READY_FOR] {
+        m.extra.remove(mark);
+    }
 }
 
 /// `kitchn ready <task>`: when the cook has finished and its branch is
@@ -1086,21 +1132,24 @@ mod tests {
     }
 
     #[test]
-    fn only_the_head_that_goes_elsewhere_loses_its_mark() {
+    fn only_the_head_judged_is_marked_with_how_it_goes_on() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
         let mut meta = cook(Path::new("/w"));
         meta.extra.insert(READY_HEAD.into(), "h2".into());
         meta.extra.insert(READY_TARGET.into(), "t".into());
         home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
-        let marked = |head: &str| {
-            unmark(&home, &meta.id, head).unwrap_or_else(|e| unreachable!("{e:#}"));
-            home.load(&meta.id)
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .extra_str(READY_HEAD)
+        let after = |head: &str, to| {
+            goes_on(&home, &meta.id, head, to).unwrap_or_else(|e| unreachable!("{e:#}"));
+            let m = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+            shown_with(&m, &TaskState::Done, |_| Some(("h2".into(), "t".into())))
         };
-        assert_eq!(marked("h1").as_deref(), Some("h2"), "marked since");
-        assert_eq!(marked("h2"), None);
+        let landing = Some(ReadyFor::Landing);
+        let pull = Some(ReadyFor::PullRequest);
+        assert_eq!(after("h1", pull), landing, "h2 was marked since");
+        assert_eq!(after("h1", None), landing);
+        assert_eq!(after("h2", pull), pull);
+        assert_eq!(after("h2", None), None, "its pull request holds it");
     }
 
     #[test]
@@ -1111,23 +1160,29 @@ mod tests {
             move |_: &TaskMeta| Some((h, t))
         };
         assert!(
-            !shown_with(&meta, &TaskState::Done, at("h", "t")),
+            shown_with(&meta, &TaskState::Done, at("h", "t")).is_none(),
             "no mark"
         );
         meta.extra.insert(READY_HEAD.into(), "h".into());
         meta.extra.insert(READY_TARGET.into(), "t".into());
-        assert!(shown_with(&meta, &TaskState::Done, at("h", "t")));
+        assert_eq!(
+            shown_with(&meta, &TaskState::Done, at("h", "t")),
+            Some(ReadyFor::Landing)
+        );
         assert!(
-            !shown_with(&meta, &TaskState::Done, at("h2", "t")),
+            shown_with(&meta, &TaskState::Done, at("h2", "t")).is_none(),
             "branch moved"
         );
         assert!(
-            !shown_with(&meta, &TaskState::Done, at("h", "t2")),
+            shown_with(&meta, &TaskState::Done, at("h", "t2")).is_none(),
             "target moved"
         );
-        assert!(!shown_with(&meta, &TaskState::Done, |_| None), "unreadable");
         assert!(
-            !shown_with(&meta, &TaskState::Working, at("h", "t")),
+            shown_with(&meta, &TaskState::Done, |_| None).is_none(),
+            "unreadable"
+        );
+        assert!(
+            shown_with(&meta, &TaskState::Working, at("h", "t")).is_none(),
             "new work"
         );
         meta.done = Some(kitchn_core::MarkedDone {
@@ -1135,7 +1190,7 @@ mod tests {
             why: "landed".into(),
         });
         assert!(
-            !shown_with(&meta, &TaskState::Done, at("h", "t")),
+            shown_with(&meta, &TaskState::Done, at("h", "t")).is_none(),
             "settled"
         );
     }

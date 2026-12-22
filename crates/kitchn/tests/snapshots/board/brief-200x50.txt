@@ -5,17 +5,17 @@
   ✗ #39   dark mode for the settings page                    2h │ ── ~/.kitchn-rex/tasks/acme-i37/brief.md ──
   ↑ #35   Paginate the audit log endpoint, cursor-based     25m │
                                                                 │ Cook brief: acme-co/acme
- WORKING                                                      6 │
+ WORKING                                                      5 │
   ? #44   export invoices as csv                            12m │ - Worktree: ~/.kitchn-rex/worktrees/acme/acme-i37
-  ● Rename the export settings page to "Exports"; keep t…   38m │ - Branch: dana/acme-i37 (from origin/main at 4f2a9c1)
- ▌● #37   Fix the flaky login-redirect test: it races th…    2m │
-  ● #41   Add a rate limiter to the API gateway (100 req…    1m │ Your role
-  ● #42   move billing webhooks onto the job queue           6m │
-  ● PR #118 review                                           3m │ Implement one owned task within its paths and authority. Read the repository's instructions before editing.
+ ▌● #37   Fix the flaky login-redirect test: it races th…    2m │ - Branch: dana/acme-i37 (from origin/main at 4f2a9c1)
+  ● #41   Add a rate limiter to the API gateway (100 req…    1m │
+  ● #42   move billing webhooks onto the job queue           6m │ Your role
+  ● PR #118 review                                           3m │
+                                                                │ Implement one owned task within its paths and authority. Read the repository's instructions before editing.
+ WAITING                                                      1 │
+  ○ Rename the export settings page to "Exports"; keep t…   38m │ Tests
                                                                 │
- SETTLED  f shows                                             2 │ Tests
-                                                                │
-                                                                │ Run format, lint and the tests your change can affect:
+ SETTLED  f shows                                             2 │ Run format, lint and the tests your change can affect:
                                                                 │
                                                                 │ ```
                                                                 │ cargo test -p gateway --test limiter -- --nocapture

@@ -809,6 +809,7 @@ fn deliver(
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::CiFailed { .. }
+        | Key::Todo(_)
         | Key::Question { .. } => crate::screen::type_line(home, rex, block, &line.text),
     };
     let at = match typed {

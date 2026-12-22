@@ -236,6 +236,16 @@ pub enum Way {
 pub enum Pull {
     /// It has none yet.
     New,
+    /// It has none yet, and goes on top of another branch's.
+    Stacked {
+        /// The branch it goes into.
+        base: String,
+        /// The pull requests under it, lowest first; empty when that branch
+        /// has none.
+        below: Vec<u64>,
+        /// The cook's own branch.
+        branch: String,
+    },
     /// It has this one, without this work.
     At {
         /// Its number.
@@ -254,9 +264,28 @@ pub enum Pull {
 
 impl fmt::Display for Pull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::Stacked {
+            base,
+            below,
+            branch,
+        } = self
+        {
+            let numbers: Vec<String> = below.iter().map(u64::to_string).collect();
+            return match below.last() {
+                Some(top) => write!(
+                    f,
+                    "It is stacked on #{top}: push {branch}, open its pull request with --base {base}, then gh stack link {} {branch}",
+                    numbers.join(" ")
+                ),
+                None => write!(
+                    f,
+                    "It is stacked on {base}, which has no open pull request kitchn knows: open that one first, then this one with --base {base}, and gh stack link {base} {branch}"
+                ),
+            };
+        }
         f.write_str("Open or update its pull request")?;
         match self {
-            Self::New => Ok(()),
+            Self::New | Self::Stacked { .. } => Ok(()),
             Self::At { number, state } => {
                 write!(f, " (#{number} is {state}, without this work)")
             }
@@ -307,6 +336,14 @@ pub fn way(home: &Home, host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way 
         .target
         .strip_prefix("origin/")
         .unwrap_or(&ready.target);
+    // On top of an unmerged branch: landing would push onto it.
+    if let (CodeHost::GitHub { .. }, Some(stack)) = (host, crate::stack::of(meta)) {
+        return Way::Change(Pull::Stacked {
+            below: crate::stack::below(copy.as_ref(), &stack),
+            base: stack.branch,
+            branch: meta.branch.clone().unwrap_or_default(),
+        });
+    }
     match crate::change_work::only_by_change(host, base) {
         Ok(true) => Way::Change(Pull::New),
         Ok(false) => Way::Land,
@@ -930,6 +967,26 @@ mod tests {
         let head = git_in(&dir, &["rev-parse", "dana/feature"]);
         let saved = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(saved.extra_str(READY_HEAD), Some(head));
+    }
+
+    #[test]
+    fn a_stacked_branch_goes_on_top_of_every_pull_request_below() {
+        let on = |below: &[u64]| {
+            Pull::Stacked {
+                base: "dana/lower".into(),
+                below: below.to_vec(),
+                branch: "dana/upper".into(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            on(&[5, 7]),
+            "It is stacked on #7: push dana/upper, open its pull request with --base dana/lower, then gh stack link 5 7 dana/upper"
+        );
+        assert_eq!(
+            on(&[]),
+            "It is stacked on dana/lower, which has no open pull request kitchn knows: open that one first, then this one with --base dana/lower, and gh stack link dana/lower dana/upper"
+        );
     }
 
     #[test]

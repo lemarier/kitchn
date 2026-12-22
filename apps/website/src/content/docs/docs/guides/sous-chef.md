@@ -177,6 +177,28 @@ On GitHub, `kitchn next` (and the board's Issues view) ranks open issues:
 ready ones first, then those that can stack on an unmerged branch, and why the
 rest wait.
 
+### Stacked cooks
+
+Two pull requests that change the same file conflict: whichever merges second
+has to be fixed and checked again. So on GitHub kitchn compares each cook's
+files with those of the open pull requests, and puts a cook that shares one on
+top of that pull request's branch. It looks twice:
+
+- when the cook starts, at the file paths its issue or task names;
+- when the cook runs `kitchn rebase` before it reports, at what it changed.
+  Only a branch that was never pushed moves.
+
+The cook's brief and its detail on the board say "stacked on #N". When its work
+is ready, the sous-chef is told how to open its pull request on top of the
+other, linked with [`gh stack`](https://docs.github.com/en/pull-requests/how-tos/stacked-pull-requests).
+A stack is a line, so a cook that shares a file with a pull request in the
+middle of one goes on its top, and waits for all of it.
+
+`kitchn cook --base origin/main` keeps a cook off a stack. Pull requests from
+forks and those into another branch are left out, and so is any beyond the fifty
+updated last. On GitLab and Azure DevOps kitchn does not stack by files: it says
+so and starts from the default branch.
+
 ## Finish and tidy up
 
 `kitchn done <task> 'why'` marks a cook finished by hand when its work is

@@ -2,8 +2,10 @@
 
 A stack is a chain of branches on the default branch, one PR per branch, each PR
 based on the branch below it, so a reviewer sees one layer at a time. Stack only
-when a change builds on another unmerged change; independent work starts from
-the default branch.
+when a change builds on another unmerged change, or changes the same files as an
+open PR (whichever merges second would conflict); independent work starts from
+the default branch. A stack is a line: a branch has one PR on top of it at most,
+so new work goes on the top of the stack.
 
 ## For a cook on a stacked branch
 
@@ -18,7 +20,7 @@ than local stack state:
 
 1. Push the lower branch first if it is not on the remote yet.
 2. Open the upper PR with `--base <lower branch>`.
-3. Link them: `gh stack link <lower-branch> <upper-branch>`, or
+3. Link them, every PR from the lowest up: `gh stack link <lower> <upper>`, or
    `gh stack link <stack-number> <new-branch>` to add to an existing stack.
 4. Read the stack back with `gh stack view --json`.
 

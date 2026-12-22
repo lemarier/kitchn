@@ -33,6 +33,7 @@ mod disk;
 mod done;
 mod expedite;
 mod fix;
+mod github_status;
 mod headless;
 mod heartbeat;
 mod hook;

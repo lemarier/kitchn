@@ -135,7 +135,7 @@ pub enum AccountPick {
 }
 
 /// Whether `slug` is `owner/repo` and safe in an API path.
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     let ok = |s: &str| {
         !s.is_empty()
             && s != "."

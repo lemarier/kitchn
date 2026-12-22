@@ -1,8 +1,8 @@
-//! How many `gh` calls kitchn's timers make in half an hour, traced through the
-//! fake `gh`: the watcher's five-minute commands run six times over a
+//! How many `gh` calls kitchn's timers make a tick, traced through the
+//! fake `gh`: the watcher's five-minute commands run three times over a
 //! house with one cook on a pull request whose checks run, two on pull
 //! requests whose checks passed (one of them with a commit not pushed), one
-//! pushed branch with no pull request and one reviewed pull request.
+//! pushed branch whose pull request nobody attached and one reviewed pull request.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::harness::Kitchen;
 use crate::review_desk::{commit, pr, publish, serve, settled, workbench};
 
-/// The watcher's five-minute ticks in half an hour.
-const TICKS: usize = 6;
+/// How many of the watcher's five-minute ticks are traced.
+const TICKS: usize = 3;
 
 /// `at` (ISO UTC) five minutes earlier, through `date`-free arithmetic: the
 /// tests only need an older time, and minutes roll over the hour here.
@@ -53,6 +53,13 @@ fn five_minutes_pass(kr: &Path) {
         }
         fs::write(&path, meta.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
     }
+    let path = kr.join("github/status/acme/shop.json");
+    if let Ok(text) = fs::read_to_string(&path) {
+        let mut stored: Value = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        let at = stored["status"]["readAt"].as_u64().unwrap_or_default();
+        stored["status"]["readAt"] = json!(at.saturating_sub(300));
+        fs::write(&path, stored.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+    }
 }
 
 /// What a call reads, as the tally names it.
@@ -63,6 +70,7 @@ fn kind(call: &[String]) -> String {
         ("pr", "view") => format!("pr view {}", word(2)),
         ("pr", "list") => "pr list --head".into(),
         ("api", _) if has("issues(states:OPEN") => "graphql issues (next)".into(),
+        ("api", _) if has("query KitchnStatus(") => "graphql status".into(),
         (a, b) => format!("{a} {b}"),
     }
 }
@@ -77,7 +85,7 @@ fn tally(k: &Kitchen, skip: usize) -> BTreeMap<String, usize> {
 }
 
 #[test]
-fn half_an_hour_of_ticks_makes_a_known_number_of_gh_calls() {
+fn a_tick_asks_github_once_for_every_pull_request() {
     let k = Kitchen::on_github();
     k.start();
     let work = workbench(&k);
@@ -98,6 +106,7 @@ fn half_an_hour_of_ticks_makes_a_known_number_of_gh_calls() {
         ("Show taxes", 13, passed),
     ];
     let mut pulls = vec![review];
+    let mut ids = Vec::new();
     for (task, number, checks) in cooks {
         let (id, _, wt) = k.cook(task);
         let mut p = pr(
@@ -111,14 +120,24 @@ fn half_an_hour_of_ticks_makes_a_known_number_of_gh_calls() {
         pulls.push(p);
         k.kitchn(&["attach", &id, &number.to_string()])
             .ok("kitchn attach");
+        ids.push(id);
         if number == 13 {
             // Its cook went on: a commit it has not pushed.
             k.git(&wt, &["commit", "-q", "--allow-empty", "-m", "feat: more"]);
         }
     }
-    serve(&k, &pulls);
-    let (_, _, wt) = k.cook("Sort the basket");
+    // Pushed, its pull request opened by hand and attached to no task.
+    let (id, _, wt) = k.cook("Sort the basket");
     k.git(&wt, &["push", "-q", "origin", "HEAD"]);
+    pulls.push(pr(
+        14,
+        &k.git(&wt, &["rev-parse", "HEAD"]),
+        &k.git(&wt, &["branch", "--show-current"]),
+        "main",
+        "",
+    ));
+    ids.push(id);
+    serve(&k, &pulls);
     k.settle();
 
     let before = k.gh_calls().len();
@@ -138,21 +157,30 @@ fn half_an_hour_of_ticks_makes_a_known_number_of_gh_calls() {
     let expected: BTreeMap<String, usize> = [
         // One a tick for the project's issues.
         ("graphql issues (next)", TICKS),
-        // One a tick while its checks run.
-        ("pr view 11", TICKS),
-        // One each half hour once they passed.
-        ("pr view 12", 1),
-        // One a tick when they passed but the cook has a newer commit.
-        ("pr view 13", TICKS),
-        // One a tick for a reviewed pull request.
-        ("pr view 604", TICKS),
-        // One each half hour for a pushed branch with no pull request.
-        ("pr list --head", 1),
+        // One a tick for the default branch, every pull request and the
+        // branch without one.
+        ("graphql status", TICKS),
     ]
     .into_iter()
     .map(|(what, n)| (what.to_owned(), n))
     .collect();
     assert_eq!(made, expected);
+
+    // Each cook has its own pull request's checks, from that one answer.
+    for (id, pr, state) in [
+        (&ids[0], 11, json!("running")),
+        (&ids[1], 12, json!("green")),
+        (&ids[2], 13, json!("green")),
+        // Found by its branch, open with no checks.
+        (&ids[3], 14, json!("green")),
+    ] {
+        let task = k.task(id);
+        assert_eq!(
+            (&task["pr"], &task["ci_state"]),
+            (&json!(pr), &state),
+            "{id}"
+        );
+    }
 }
 
 #[test]

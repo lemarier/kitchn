@@ -15,6 +15,7 @@ use kitchn_core::{
 };
 
 use crate::activity::note;
+use crate::github_status::Tick;
 use crate::push::Upstream;
 use crate::tidy::last_message;
 use crate::util::{now_utc, utc_from_unix};
@@ -162,7 +163,7 @@ fn beat(
 
 /// The commit `origin/<branch>` points at, as git knows it locally (no
 /// network): set once the branch was pushed from any checkout of the repo.
-fn pushed_head(root: &std::path::Path, branch: &str) -> Option<String> {
+pub(crate) fn pushed_head(root: &std::path::Path, branch: &str) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -199,9 +200,9 @@ fn worth_looking(
 
 /// Records the pull request of each cook whose branch has one but whose task
 /// does not know it (someone else pushed and opened it: the sous-chef, the
-/// owner). Read-only on GitHub, with each project's own `gh` account, and
-/// only for pushed branches (see [`worth_looking`]).
-fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
+/// owner), only for pushed branches. GitHub's answers are in `tick`; another
+/// host is asked per branch, when [`worth_looking`].
+fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool, tick: &Tick) {
     let now = now_utc();
     for meta in open
         .iter()
@@ -210,6 +211,17 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
         let Some(branch) = meta.branch.as_deref() else {
             continue;
         };
+        if crate::github_status::on_github(&meta.repo) {
+            let found = tick
+                .status(&meta.repo)
+                .and_then(|s| s.by_branch.get(branch).copied());
+            match found {
+                Some(Some(n)) => link(home, meta, branch, n, confirm),
+                Some(None) if !confirm => println!("{}: no PR yet for {branch}", meta.id),
+                Some(None) | None => {}
+            }
+            continue;
+        }
         let pushed = pushed_head(&meta.root, branch);
         if !worth_looking(
             pushed.as_deref(),
@@ -254,6 +266,32 @@ fn link_prs(home: &Home, open: &[TaskMeta], confirm: bool) {
             }
             Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
         }
+    }
+}
+
+/// Records pull request `n`, found for the task's `branch`, unless one was
+/// attached by hand meanwhile.
+fn link(home: &Home, meta: &TaskMeta, branch: &str, n: u64, confirm: bool) {
+    if !confirm {
+        println!("{}: PR #{n} found for {branch}", meta.id);
+        return;
+    }
+    let saved = home.update(&meta.id, |m| {
+        let free = m.pr.is_none();
+        if free {
+            m.pr = Some(n);
+        }
+        free
+    });
+    match saved {
+        Ok((_, true)) => note(
+            home,
+            meta,
+            ActivityKind::Event,
+            &format!("PR #{n} found for its branch"),
+        ),
+        Ok((_, false)) => {}
+        Err(e) => eprintln!("kitchn heartbeat: {}: {e}", meta.id),
     }
 }
 
@@ -451,13 +489,14 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
         .map_or(0, |d| d.as_secs());
     let cutoff = utc_from_unix(now.saturating_sub(u64::from(quiet) * 60));
     let (open, _) = home.open_tasks()?;
-    link_prs(&home, &open, confirm);
+    let tick = Tick::read(&home, &open);
+    link_prs(&home, &open, confirm, &tick);
     // Read again: PRs found above count for the CI watch.
     let (open, _) = home.open_tasks()?;
-    crate::ci::watch(&home, &open, confirm);
+    crate::ci::watch(&home, &open, confirm, &tick);
     let (open, _) = home.open_tasks()?;
     check_idle(&home, &rex, &open, confirm);
-    crate::desk::watch::heartbeat(&home, &rex, confirm);
+    crate::desk::watch::heartbeat(&home, &rex, confirm, &tick);
     crate::desk::queue::pump(&home, &rex, confirm);
     crate::context::heartbeat(&home, &rex, confirm);
     let (open, _) = home.open_tasks()?;

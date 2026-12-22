@@ -57,6 +57,7 @@ are never deleted.
 | `tasks/<id>/runs.jsonl` | every command the agent runs (hook), its description and words, the id of the subagent that ran it, and each subagent's start and end (its kind and transcript path), and each start of the agent's process | redacted | forever; command cut to 2000 characters |
 | `tasks/<id>/turns.jsonl` | when each turn started and ended (prompt and stop hooks), for `kitchn stats time` | times only | forever; stops growing at 1 MiB |
 | `tasks/<id>/waiting.json` | the pid `kitchn wait-proc` waits on, its own pid and its deadline | numbers only | removed when the wait ends |
+| `waits/<pid>.json` | a running `kitchn wait`, `wait-proc` or `ci --wait`: its pid and start, so the watchdog leaves it alone | numbers only | removed when the wait ends, or by the next sweep |
 | `tasks/<id>/turn.json` | the agent's last message | redacted | replaced each turn; last 4000 characters |
 | `tasks/<id>/questions.jsonl` | questions, options, answers | redacted | forever |
 | `tasks/<id>/answers.jsonl` | how each answer given as the owner's came in: board, command or relayed, from which pane | redacted | forever |

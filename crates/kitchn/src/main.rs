@@ -66,6 +66,7 @@ mod notify;
 mod ops;
 mod orders;
 mod outbox;
+mod own_waits;
 mod palette;
 mod pane_lock;
 mod pause;
@@ -1874,6 +1875,12 @@ fn run_inspect(cmd: Command) -> Result<()> {
 
 /// `kitchn wait`, `kitchn wait-proc` and `kitchn ci`.
 fn run_waits(cmd: Command) -> Result<()> {
+    let waits = match &cmd {
+        Command::Ci(flags) => flags.wait,
+        _ => true,
+    };
+    // Held until the wait ends: the watchdog leaves it alone.
+    let _own = waits.then(own_waits::register_self).flatten();
     match cmd {
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
         Command::Ci(CiFlags {

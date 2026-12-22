@@ -59,6 +59,7 @@ are never deleted.
 | `tasks/<id>/waiting.json` | the pid `kitchn wait-proc` waits on, its own pid and its deadline | numbers only | removed when the wait ends |
 | `tasks/<id>/turn.json` | the agent's last message | redacted | replaced each turn; last 4000 characters |
 | `tasks/<id>/questions.jsonl` | questions, options, answers | redacted | forever |
+| `tasks/<id>/answers.jsonl` | how each answer given as the owner's came in: board, command or relayed, from which pane | redacted | forever |
 | `messages/<id>.json` | messages between owner, sous-chefs and tasks | redacted | 30 days once settled |
 | `tasks/<id>/orders.json` | lines waiting to be typed into a worker's pane (orders, answers, notices) | redacted | until typed |
 | `panes/<pane>/keep.lock`, `entered` | the pid of the kitchn typing into a pane; when a line was last entered there | a number and a time | forever |

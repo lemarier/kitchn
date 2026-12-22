@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use super::draft::{self, Draft};
 use super::{DRAFT, POSTED, Posted, posted, review_text};
+use crate::ask::AnswerBy;
 use crate::change_head::ChangeState;
 use crate::code_host::CodeHost;
 use crate::repo::Repo;
@@ -143,13 +144,15 @@ pub fn run_post(dir: &Path, picked: Option<&str>, number: u64) -> Result<()> {
     if meta.extra_str(POSTING).is_some() {
         let request =
             request_of(&meta).context("an earlier post left no record of what it posted")?;
-        return reconcile(
+        let said = reconcile(
             &home,
             &repo,
             &meta,
             &request,
             "an earlier post did not finish",
-        );
+        )?;
+        println!("{said}");
+        return Ok(());
     }
     let q = ask(
         &home,
@@ -312,15 +315,29 @@ pub fn withdraw(home: &Home, meta: &TaskMeta, why: &str) -> Result<()> {
     )
 }
 
-/// Acts on the owner's answer `text` to the post question `n` of the
-/// sous-chef `name`.
+/// Acts on the answer `text` to the post question `n` of the sous-chef
+/// `name`, and says what came of it. A review goes out as the owner's own,
+/// so only an answer the owner gives themselves posts it: the sous-chef may
+/// relay their edit or don't post, never their post.
 ///
 /// # Errors
-/// When the answer is none of the options, the question no longer matches
-/// its review, the head moved, or the post fails.
-pub fn answer(home: &Home, name: &str, n: u32, text: &str, by: &str) -> Result<()> {
+/// When the answer is none of the options, posts without being the owner's
+/// own, the question no longer matches its review, the head moved, or the
+/// post fails.
+pub fn answer(home: &Home, name: &str, n: u32, text: &str, by: AnswerBy) -> Result<String> {
     let (q, meta, request) = checked(home, name, n)?;
-    match super::pick(text, &q.options)? {
+    let picked = super::pick(text, &q.options)?;
+    if picked == POST {
+        match by {
+            AnswerBy::Owner => {}
+            AnswerBy::OwnerInChat | AnswerBy::SousChef => bail!(
+                "a post is never relayed: {} answers Q{n} on the board or in their own terminal; nothing posted",
+                crate::ask::owner(home)
+            ),
+        }
+    }
+    let by = by.recorded();
+    match picked {
         POST => post(home, name, n, text, by, &meta, &request),
         EDIT => {
             let path = home.task_dir(&meta.id).join(DRAFT);
@@ -330,22 +347,20 @@ pub fn answer(home: &Home, name: &str, n: u32, text: &str, by: &str) -> Result<(
                     .with_context(|| format!("writing {}", path.display()))?;
             }
             close(home, name, n, text, by, |_| {})?;
-            println!(
+            Ok(format!(
                 "edit {}, then kitchn expedite --post {} asks again",
                 path.display(),
                 meta.pr.unwrap_or_default()
-            );
-            Ok(())
+            ))
         }
         SKIP => {
             close(home, name, n, text, by, |m| {
                 m.extra.insert(DECLINED.into(), now_utc().into());
             })?;
-            println!(
+            Ok(format!(
                 "not posted: the review of #{} stays here",
                 meta.pr.unwrap_or_default()
-            );
-            Ok(())
+            ))
         }
         other => bail!("Q{n} has no option {other:?}"),
     }
@@ -362,7 +377,7 @@ fn post(
     by: &str,
     meta: &TaskMeta,
     request: &Request,
-) -> Result<()> {
+) -> Result<String> {
     let number = meta.pr.context("the review names no change")?;
     let draft = draft::parse(&review_text(home, meta)?)?;
     if draft.github_payload(&request.head, &marker(&meta.id)) != request.payload {
@@ -470,8 +485,7 @@ fn claim(a: &Answer<'_>, home: &Home, request: &Request, posting: bool) -> Resul
     Ok(())
 }
 
-/// Records `review` as the post of `meta`, closes its question and tells
-/// the owner; `how` says how kitchn knows.
+/// Records `review` as the post of `meta`, closes its question and says so; `how` says how kitchn knows.
 fn record_posted(
     home: &Home,
     name: &str,
@@ -479,7 +493,7 @@ fn record_posted(
     request: &Request,
     review: &crate::code_host::PostedReview,
     how: &str,
-) -> Result<()> {
+) -> Result<String> {
     let number = meta.pr.unwrap_or_default();
     let record = serde_json::to_value(Posted {
         id: review.id,
@@ -509,11 +523,10 @@ fn record_posted(
         kitchn_core::ActivityKind::Event,
         &format!("review of #{number} {how} as review {}", review.id),
     );
-    println!(
+    Ok(format!(
         "{how}: the review of #{number} is review {} {}",
         review.id, review.url
-    );
-    Ok(())
+    ))
 }
 
 /// A post whose outcome is unknown (`why`): the pull request's reviews are
@@ -527,7 +540,7 @@ fn reconcile(
     meta: &TaskMeta,
     request: &Request,
     why: &str,
-) -> Result<()> {
+) -> Result<String> {
     let number = meta.pr.context("the review names no change")?;
     let found = repo
         .host

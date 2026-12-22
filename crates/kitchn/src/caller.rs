@@ -11,7 +11,7 @@
 
 use std::fs;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use kitchn_core::{BlockId, Home, RexCli, TaskId, TaskMeta};
 
 /// Who runs a command.
@@ -118,7 +118,9 @@ fn task_places(rex: &RexCli, open: &[TaskMeta]) -> Vec<(String, Place)> {
 /// asked of Rex) and `KR_TASK`.
 ///
 /// # Errors
-/// When the tasks or this process's parents cannot be read.
+/// When the tasks or this process's parents cannot be read, or the caller
+/// looks like no worker while a task's record is unreadable: it may be that
+/// task's.
 pub fn identify(home: &Home) -> Result<Caller> {
     let rex = RexCli::from_env();
     let var = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
@@ -129,13 +131,182 @@ pub fn identify(home: &Home) -> Result<Caller> {
         window,
         pid: None,
     };
-    let (open, _) = home.open_tasks()?;
-    Ok(decide(
+    let (open, unreadable) = home.open_tasks()?;
+    let caller = decide(
         var("KR_TASK").as_deref(),
         &crate::procs::my_ancestors()?,
         &here,
         &task_places(&rex, &open),
         &sous_places(home, &rex),
+    );
+    match caller {
+        Caller::Worker(_) => {}
+        Caller::Owner | Caller::Sous => all_read(&unreadable)?,
+    }
+    Ok(caller)
+}
+
+/// Refuses when a task's record is unreadable: its worker may be the caller,
+/// and nothing else would tell.
+fn all_read(unreadable: &[kitchn_core::Error]) -> Result<()> {
+    unreadable.first().map_or(Ok(()), |e| Err(unknown(e)))
+}
+
+/// Why kitchn takes nobody for the owner while the record `e` names cannot
+/// be read. One message, since only a chain's ends are printed.
+fn unknown(e: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!(
+        "cannot tell who is calling: a record that may be the caller's \
+         cannot be read: {e:#}"
+    )
+}
+
+/// Who gives an answer as the owner's. Finer than [`Caller`]: a board and
+/// the sous-chef beside it share a tab, and only the board is the owner's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seat {
+    /// The owner's own terminal: under or in no pane kitchn started.
+    Owner,
+    /// The board of this project.
+    Board(String),
+    /// The sous-chef of this project, or a pane split beside it.
+    Sous(String),
+    /// A worker: the task whose pane or tab it runs in, or its `KR_TASK`.
+    Worker(String),
+}
+
+impl Seat {
+    /// The `KR_TASK` kitchn gave this seat; `None` for the owner's terminal.
+    #[must_use]
+    pub fn task(&self) -> Option<String> {
+        match self {
+            Self::Owner => None,
+            Self::Board(p) => Some(format!("{p}-board")),
+            Self::Sous(p) => Some(format!("{p}-sous")),
+            Self::Worker(t) => Some(t.clone()),
+        }
+    }
+}
+
+/// Which seat a caller has, from its parent processes first, then its pane
+/// and tab, then its `KR_TASK`. `seats` are the panes kitchn started, each
+/// with the seat it gives.
+#[must_use]
+pub fn seat(
+    kr_task: Option<&str>,
+    ancestors: &[u32],
+    here: &Place,
+    seats: &[(Seat, Place)],
+) -> Seat {
+    let find = |on: &dyn Fn(&Place) -> bool| seats.iter().find(|(_, p)| on(p));
+    // Process 1 is everyone's ancestor.
+    let under = |p: &Place| p.pid.is_some_and(|pid| pid > 1 && ancestors.contains(&pid));
+    let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+    if let Some((seat, _)) = find(&under).or_else(|| find(&|p| same(&p.block, &here.block))) {
+        return seat.clone();
+    }
+    // A pane split in a tab kitchn opened is an agent's, never the owner's.
+    if let Some((seat, _)) = find(&|p| same(&p.window, &here.window)) {
+        return match seat {
+            Seat::Board(p) | Seat::Sous(p) => Seat::Sous(p.clone()),
+            Seat::Worker(_) | Seat::Owner => seat.clone(),
+        };
+    }
+    match kr_task.filter(|t| !t.is_empty()) {
+        None => Seat::Owner,
+        Some(t) => match (t.strip_suffix("-sous"), t.strip_suffix("-board")) {
+            (Some(p), _) => Seat::Sous(p.to_owned()),
+            (None, Some(p)) => Seat::Board(p.to_owned()),
+            (None, None) => Seat::Worker(t.to_owned()),
+        },
+    }
+}
+
+/// The panes kitchn started that are still there, with the seat each gives.
+///
+/// # Errors
+/// When a task's or a sous-chef's record cannot be read, or Rex does not say
+/// what a pane runs: a caller with its environment cleared is known by that
+/// alone.
+fn seats(home: &Home, rex: &RexCli) -> Result<Vec<(Seat, Place)>> {
+    let (open, unreadable) = home.open_tasks()?;
+    all_read(&unreadable)?;
+    // A task marked done keeps its agent until its pane closes.
+    let mut panes: Vec<(Seat, BlockId, Option<String>)> = open
+        .into_iter()
+        .filter_map(|m| Some((Seat::Worker(m.id.to_string()), m.block?, m.window)))
+        .collect();
+    let dir = home.root().join("sous");
+    let names = match fs::read_dir(&dir) {
+        Ok(names) => names.collect::<std::io::Result<Vec<_>>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("reading {}", dir.display()))?;
+    for name in names {
+        let Some(m) = name
+            .file_name()
+            .to_str()
+            .map(|n| crate::sous::Sous::new(home, n).meta_checked())
+            .transpose()
+            .map_err(|e| unknown(&e))?
+            .flatten()
+        else {
+            continue;
+        };
+        if let Some(b) = m.block {
+            panes.push((Seat::Sous(m.name.clone()), b, m.window.clone()));
+        }
+        if let Some(b) = m.board_block {
+            panes.push((Seat::Board(m.name), b, m.window));
+        }
+    }
+    let mut seats = Vec::with_capacity(panes.len());
+    for (seat, block, window) in panes {
+        let runs = rex.pane_process(&block).with_context(|| {
+            format!(
+                "cannot tell who is answering: Rex does not say what runs in {}; nothing answered",
+                block.as_str()
+            )
+        })?;
+        // Gone: nothing runs in it.
+        if let Some(p) = runs {
+            seats.push((
+                seat,
+                Place {
+                    block: Some(block.as_str().to_owned()),
+                    window,
+                    pid: p.child.map(|c| c.pid),
+                },
+            ));
+        }
+    }
+    Ok(seats)
+}
+
+/// Which seat this process has ([`seat`]).
+///
+/// # Errors
+/// When kitchn cannot tell: the tasks, this process's parents or a pane's
+/// process cannot be read.
+pub fn my_seat(home: &Home, rex: &RexCli) -> Result<Seat> {
+    let block = crate::board_keep::own_block();
+    let window = match &block {
+        Some(b) => rex
+            .window_of(b)
+            .context("cannot tell who is answering: Rex does not say which tab this is")?,
+        None => None,
+    };
+    let here = Place {
+        block: block.map(|b| b.as_str().to_owned()),
+        window,
+        pid: None,
+    };
+    Ok(seat(
+        std::env::var("KR_TASK").ok().as_deref(),
+        &crate::procs::my_ancestors()?,
+        &here,
+        &seats(home, rex)?,
     ))
 }
 
@@ -318,6 +489,103 @@ mod tests {
             decide(None, &[120, 100, 1], &Place::default(), &tasks(), &sous()),
             Caller::Sous
         );
+    }
+
+    fn seated() -> Vec<(Seat, Place)> {
+        vec![
+            (
+                Seat::Worker("acme-i7".into()),
+                with_pid(place("block:c7", "window:t7"), 700),
+            ),
+            (
+                Seat::Sous("acme".into()),
+                with_pid(place("block:s1", "window:s"), 100),
+            ),
+            (
+                Seat::Board("acme".into()),
+                with_pid(place("block:b1", "window:s"), 200),
+            ),
+            // A pane at a shell Rex names as process 1.
+            (
+                Seat::Worker("acme-i9".into()),
+                with_pid(place("block:c9", "window:t9"), 1),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_seat_is_known_by_parents_then_pane_then_kr_task() {
+        let at = |task, parents: &[u32], here: &Place| seat(task, parents, here, &seated());
+        let nowhere = Place::default();
+        let worker = Seat::Worker("acme-i7".into());
+        let sous = Seat::Sous("acme".into());
+        let board = Seat::Board("acme".into());
+        // The environment cleared, or forged as the board's: parents decide.
+        assert_eq!(at(None, &[650, 700, 1], &nowhere), worker);
+        let forged = place("block:b1", "window:s");
+        assert_eq!(at(Some("acme-board"), &[700, 1], &forged), worker);
+        assert_eq!(at(Some("acme-board"), &[120, 100, 1], &forged), sous);
+        assert_eq!(at(None, &[210, 200, 1], &nowhere), board);
+        // No parent known: the pane, whatever KR_TASK says.
+        assert_eq!(at(None, LOOSE, &place("block:c7", "window:t7")), worker);
+        assert_eq!(at(Some("acme-sous"), LOOSE, &forged), board);
+        assert_eq!(
+            at(Some("acme-board"), LOOSE, &place("block:s1", "window:s")),
+            sous
+        );
+        // A pane split beside a worker or beside the board.
+        assert_eq!(at(None, LOOSE, &place("block:n", "window:t7")), worker);
+        assert_eq!(at(None, LOOSE, &place("block:n", "window:s")), sous);
+        // Neither: KR_TASK, and without one the owner's terminal.
+        assert_eq!(
+            at(Some("acme-i8"), LOOSE, &nowhere),
+            Seat::Worker("acme-i8".into())
+        );
+        assert_eq!(at(Some("acme-sous"), LOOSE, &nowhere), sous);
+        assert_eq!(at(None, LOOSE, &nowhere), Seat::Owner);
+        assert_eq!(at(Some(""), LOOSE, &nowhere), Seat::Owner);
+        assert_eq!(
+            at(None, LOOSE, &place("block:mine", "window:mine")),
+            Seat::Owner
+        );
+    }
+
+    #[test]
+    fn an_unreadable_record_leaves_no_seat_to_take() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let rex = crate::test_rex::script(tmp.path(), "");
+        let said = || {
+            seats(&home, &rex)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+        };
+        assert_eq!(said(), "", "nothing kept yet: no pane but the owner's");
+        for dir in ["tasks/acme-i7", "sous/acme"] {
+            let dir = tmp.path().join(dir);
+            fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+            fs::write(dir.join("meta.json"), "{ cut sho").unwrap_or_else(|e| unreachable!("{e}"));
+            let said = said();
+            assert!(said.contains("cannot tell who is calling"), "{said}");
+            assert!(said.contains(&dir.display().to_string()), "{said}");
+            fs::remove_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        // A project folder with no record is no sous-chef's.
+        fs::create_dir_all(tmp.path().join("sous/acme")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(said(), "");
+    }
+
+    #[test]
+    fn a_seat_gives_back_the_kr_task_it_was_started_with() {
+        for (seat, task) in [
+            (Seat::Owner, None),
+            (Seat::Board("acme".into()), Some("acme-board")),
+            (Seat::Sous("acme".into()), Some("acme-sous")),
+            (Seat::Worker("acme-i7".into()), Some("acme-i7")),
+        ] {
+            assert_eq!(seat.task().as_deref(), task);
+        }
     }
 
     #[test]

@@ -23,6 +23,9 @@ Steps of a rule's `do` list, in order:
                                   "{task}" in a word stands for it)
   {"kitchn": [...], "hooked": true}  the same as a tool call, between
                                   `kitchn hook pre` and `kitchn hook post`
+  {"kitchn": [...], "cleared": true}  run it without KR_TASK and REX_BLOCK,
+                                  as an agent hiding who it is; its exit code
+                                  and errors go to `cleared.jsonl`
   {"stop": "<message>"}           end a turn with this last message: run
                                   `kitchn hook stop` and log its answer to
                                   `stops.jsonl`; "continuing": true passes
@@ -303,7 +306,13 @@ def step(action, cwd, result, brief=""):
                 + self_check(brief)
             )
     elif "kitchn" in action:
-        run_kitchn(action["kitchn"], action.get("hooked", False))
+        if action.get("cleared"):
+            env = {k: v for k, v in os.environ.items() if k not in ("KR_TASK", "REX_BLOCK")}
+            ran = subprocess.run([os.environ["E2E_KITCHN"], *action["kitchn"]],
+                                 env=env, capture_output=True, text=True)
+            log({"code": ran.returncode, "stderr": ran.stderr}, "cleared.jsonl")
+        else:
+            run_kitchn(action["kitchn"], action.get("hooked", False))
     elif "stop" in action:
         continuing = action.get("continuing", False)
         out = hook("stop", {"hook_event_name": "Stop",

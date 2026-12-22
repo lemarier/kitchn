@@ -459,7 +459,8 @@ impl AnswerBy {
     }
 
     /// What the question record keeps as its answerer.
-    const fn recorded(self) -> &'static str {
+    #[must_use]
+    pub const fn recorded(self) -> &'static str {
         match self {
             Self::SousChef => "sous-chef",
             Self::Owner | Self::OwnerInChat => "owner",
@@ -478,9 +479,9 @@ fn echo_to_sous(asker: &str, by: AnswerBy, caller: Option<&str>) -> bool {
     }
 }
 
-/// Refuses an owner-only answer unless the owner gives it: the caller is
-/// read from `KR_TASK` ([`crate::memory::Caller::of`]), not from `--by`, so
-/// a worker cannot answer as the owner. The owner answers from a terminal
+/// Refuses an owner-only answer unless the owner gives it: `caller` is who
+/// runs the command as [`run_answer`] found it, not what `--by` says, so a
+/// worker cannot answer as the owner. The owner answers from a terminal
 /// or the board; the project's own sous-chef may relay the owner's words
 /// from its tab (`--relayed`), as it does for every owner answer.
 fn owner_answers(home: &Home, sous: &str, caller: Option<&str>, by: AnswerBy) -> Result<()> {
@@ -551,22 +552,118 @@ fn pick_under_lock(
 
 /// `kitchn answer`: records the answer, then types it into the asker's tab.
 /// `--by owner` (the board) also tells the sous-chef, so its journal keeps up.
+/// An answer given as the owner's is first traced to who runs the command
+/// ([`crate::caller::my_seat`]) and noted in the asker's [`GIVEN`].
+///
+/// # Errors
+/// When kitchn cannot tell who answers, may not take the answer from them,
+/// or cannot record or deliver it.
 pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
-    let caller = std::env::var("KR_TASK").ok();
     let home = Home::from_env()?;
-    let answered = answer_in(
-        &home,
-        &RexCli::from_env(),
-        id,
-        only,
-        text,
-        by,
-        caller.as_deref(),
-    );
+    let rex = RexCli::from_env();
+    let caller = match by {
+        AnswerBy::SousChef => std::env::var("KR_TASK").ok(),
+        AnswerBy::Owner | AnswerBy::OwnerInChat => {
+            let seat = crate::caller::my_seat(&home, &rex)?;
+            let on_board = std::env::var_os(ON_BOARD).is_some();
+            note_given(
+                &home,
+                &TaskId::new(id)?,
+                &GivenAnswer::new(only, text, by, &seat, on_board),
+            )?;
+            seat.task()
+        }
+    };
+    let answered = answer_in(&home, &rex, id, only, text, by, caller.as_deref());
     // One left waiting goes in at the asker's next empty prompt, also when
     // kitchn could not finish what the answer asked for.
     crate::flush::soon(&home, &TaskId::new(id)?);
     answered
+}
+
+/// The file beside a task's questions that keeps how each answer given as
+/// the owner's reached kitchn, refused ones included.
+const GIVEN: &str = "answers.jsonl";
+
+/// Set by a board for the `kitchn answer` it runs. It is only noted in
+/// [`GIVEN`] and grants nothing.
+pub const ON_BOARD: &str = "KITCHN_ON_BOARD";
+
+/// How an answer given as the owner's reached kitchn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Channel {
+    /// A board's confirm box.
+    Board,
+    /// `kitchn answer --by owner`, typed or run elsewhere.
+    Command,
+    /// The sous-chef, passing on the owner's words.
+    Relayed,
+}
+
+/// One line of [`GIVEN`].
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GivenAnswer<'a> {
+    at: String,
+    /// The question it named, if it named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<u32>,
+    channel: Channel,
+    /// Whose pane it came from, as `KR_TASK` names it; absent from the
+    /// owner's own terminal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
+    /// The Rex pane it says it ran in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pane: Option<String>,
+    pid: u32,
+    answer: &'a str,
+}
+
+impl<'a> GivenAnswer<'a> {
+    fn new(
+        q: Option<u32>,
+        answer: &'a str,
+        by: AnswerBy,
+        seat: &crate::caller::Seat,
+        on_board: bool,
+    ) -> Self {
+        use crate::caller::Seat;
+        let channel = match (by, seat) {
+            (AnswerBy::OwnerInChat, _) => Channel::Relayed,
+            (AnswerBy::Owner | AnswerBy::SousChef, Seat::Board(_)) => Channel::Board,
+            (AnswerBy::Owner | AnswerBy::SousChef, Seat::Owner) if on_board => Channel::Board,
+            (
+                AnswerBy::Owner | AnswerBy::SousChef,
+                Seat::Owner | Seat::Sous(_) | Seat::Worker(_),
+            ) => Channel::Command,
+        };
+        Self {
+            at: kitchn_core::now_utc_precise(),
+            q,
+            channel,
+            from: seat.task(),
+            pane: crate::board_keep::own_block().map(|b| b.as_str().to_owned()),
+            pid: std::process::id(),
+            answer,
+        }
+    }
+}
+
+/// Notes `given` beside `task`'s questions, before anything acts on it. A
+/// task that asked nothing has no such folder and nothing to answer.
+fn note_given(home: &Home, task: &TaskId, given: &GivenAnswer<'_>) -> Result<()> {
+    use std::io::Write as _;
+    let dir = home.task_dir(task);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let path = dir.join(GIVEN);
+    let line = kitchn_core::redact(&serde_json::to_string(given)?).into_owned();
+    kitchn_core::private::append(&path)
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+        .with_context(|| format!("noting the answer in {}; nothing answered", path.display()))
 }
 
 /// How a line about an answer not typed yet starts, before why: printed by
@@ -586,6 +683,16 @@ enum Echo {
     /// Kept in its outbox, typed once its agent is identified and its
     /// prompt empty; why it could not be typed at once, when tried.
     Queued(Option<Busy>),
+}
+
+impl Echo {
+    /// Its [`waiting_line`], when it is not typed yet.
+    fn waits(self) -> Option<String> {
+        match self {
+            Self::Queued(busy) => Some(waiting_line(busy.into())),
+            Self::Typed(_) => None,
+        }
+    }
 }
 
 /// Answers are typed only into a sous-chef agent identified in `block`: a
@@ -678,9 +785,11 @@ fn answer_in(
         bail!("the answer is empty");
     }
     let task = TaskId::new(id)?;
-    if by == AnswerBy::OwnerInChat {
+    match by {
         // Who may relay comes before anything about the question.
-        relay_from(home, &task, caller)?;
+        AnswerBy::OwnerInChat => relay_from(home, &task, caller)?,
+        AnswerBy::Owner => not_a_worker(home, caller)?,
+        AnswerBy::SousChef => {}
     }
     if let Some(n) = only {
         kitchn_core::not_answered(home, &task, n)?;
@@ -709,11 +818,7 @@ fn answer_in(
         let line = format!("Answer from {who} ({qs}): {text}");
         let echo = give_echo(home, rex, &sous.name, (&task, &answered), &line, echo)?;
         kitchn_core::answer_delivered(home, &held, &task, &answered)?;
-        let waits = match echo {
-            Some(Echo::Queued(busy)) => Some(waiting_line(busy.into())),
-            Some(Echo::Typed(_)) | None => None,
-        };
-        say_sous_answered(&qs, &text, waits.as_deref());
+        say_sous_answered(&qs, &text, echo.and_then(Echo::waits).as_deref());
         return Ok(());
     }
     let mut meta = home.load(&task)?;
@@ -923,7 +1028,7 @@ fn answer_kitchn_asked(
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, the checkout's fast-forward"))?;
         let done = crate::sync::answer(home, sous, &sous_meta.root, n, text, by.recorded());
-        return acted(home, rex, sous, n, by, done);
+        return acted(home, rex, sous, n, by, done.map(|()| ACTED.to_owned()));
     }
     // A fresh conversation: the owner's answer refreshes it or keeps it.
     if let Some(n) = crate::refresh::answered(home, sous, only) {
@@ -937,18 +1042,22 @@ fn answer_kitchn_asked(
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about {about} being stuck"))?;
         let done = crate::incident::answer(home, rex, sous, n, text, by.recorded());
-        return acted(home, rex, sous, n, by, done.map(drop));
+        return acted(home, rex, sous, n, by, done.map(|_| ACTED.to_owned()));
     }
     if let Some(n) = crate::disk::release_answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, which cooks to release"))?;
         let done = crate::disk::answer_release(home, sous, n, text, by.recorded());
-        return acted(home, rex, sous, n, by, done);
+        return acted(home, rex, sous, n, by, done.map(|()| ACTED.to_owned()));
     }
     if let Some((n, about)) = crate::desk::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about the review {about}"))?;
-        let done = crate::desk::answer(home, rex, sous, n, text, by.recorded());
+        let done = crate::desk::answer(home, rex, sous, n, text, by);
+        if let Ok(said) = &done {
+            say_sous_answered(&format!("Q{n}"), text, None);
+            println!("{said}");
+        }
         return acted(home, rex, sous, n, by, done);
     }
     if only.is_none()
@@ -989,6 +1098,18 @@ fn answer_kitchn_asked(
     Ok(false)
 }
 
+/// Refuses `--by owner` from a worker, whatever the question.
+fn not_a_worker(home: &Home, caller: Option<&str>) -> Result<()> {
+    use crate::memory::Caller;
+    match Caller::of(home, caller)? {
+        Caller::Owner | Caller::SousChef { .. } => Ok(()),
+        Caller::Worker(m) => bail!(
+            "{} is a worker: only the owner answers --by owner, from their terminal or the board; nothing answered",
+            m.id
+        ),
+    }
+}
+
 /// Refuses a relayed answer to `task`'s questions unless the sous-chef of
 /// their project gives it: the caller is read from `KR_TASK`, so neither a
 /// worker, another project's sous-chef nor a terminal relays the owner's
@@ -1007,6 +1128,9 @@ fn relay_from(home: &Home, task: &TaskId, caller: Option<&str>) -> Result<()> {
     }
 }
 
+/// What the sous-chef is told of an action that says no more of itself.
+const ACTED: &str = "kitchn acted on it";
+
 /// Passes on `done`, what kitchn's own action on the answer to the
 /// sous-chef `name`'s question `n` came to, once the sous-chef that asked
 /// has been told of it: it waits for its answer whoever acts on it. A
@@ -1018,10 +1142,10 @@ fn acted(
     name: &str,
     n: u32,
     by: AnswerBy,
-    done: Result<()>,
+    done: Result<String>,
 ) -> Result<bool> {
     match by {
-        AnswerBy::Owner => match tell_acted(home, rex, name, n, done.as_ref().err()) {
+        AnswerBy::Owner => match tell_acted(home, rex, name, n, &done) {
             Ok(Some(waits)) => println!("  {waits}"),
             Ok(None) => {}
             Err(e) => eprintln!(
@@ -1032,17 +1156,17 @@ fn acted(
         // It gave the answer itself, and reads this command's output.
         AnswerBy::OwnerInChat | AnswerBy::SousChef => {}
     }
-    done.map(|()| true)
+    done.map(|_| true)
 }
 
-/// Tells the sous-chef `name` how its question `n` was answered, and why
-/// kitchn's action on it `failed`; its [`waiting_line`] when that waits.
+/// Tells the sous-chef `name` how its question `n` was answered, and what
+/// kitchn's action on it came to (`done`); its [`waiting_line`] when that waits.
 fn tell_acted(
     home: &Home,
     rex: &RexCli,
     name: &str,
     n: u32,
-    failed: Option<&anyhow::Error>,
+    done: &Result<String>,
 ) -> Result<Option<String>> {
     let sous = crate::sous::Sous::new(home, name);
     let task = crate::sous::task_id(name)?;
@@ -1053,10 +1177,10 @@ fn tell_acted(
     let Some(answer) = answer.filter(|_| !sous.is_off()) else {
         return Ok(None);
     };
-    let outcome = failed.map_or_else(
-        || "kitchn acted on it".to_owned(),
-        |e| format!("kitchn could not finish it: {}", crate::human::short(e)),
-    );
+    let outcome = match done {
+        Ok(said) => said.clone(),
+        Err(e) => format!("kitchn could not finish it: {}", crate::human::short(e)),
+    };
     let line = one_line(&format!(
         "Answer from {} (Q{n}): {answer} | {outcome}",
         owner(home)
@@ -1414,7 +1538,14 @@ mod tests {
         // Named: the sous-chef within its authority, the worker itself as
         // owner, another project's sous-chef relaying are refused.
         assert!(refused(send(Some(2), AnswerBy::SousChef, Some("eu-sous"))));
-        assert!(refused(send(Some(2), AnswerBy::Owner, Some(id))));
+        let itself = send(Some(2), AnswerBy::Owner, Some(id))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(itself.contains("is a worker: only the owner"), "{itself}");
+        // On any question of its own, not only the gated one.
+        let ordinary = send(Some(1), AnswerBy::Owner, Some(id));
+        assert!(ordinary.is_err_and(|e| e.to_string().contains("is a worker")));
         // A relay from a sous-chef kitchn does not know is refused before
         // the approval is looked at.
         let stranger = send(Some(2), AnswerBy::OwnerInChat, Some("fr-sous"))

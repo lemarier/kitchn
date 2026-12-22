@@ -9,8 +9,16 @@ sous-chef or a cook now does differently.
 
 ## After an update
 
-Install the new version the way you installed kitchn (run `install.sh` again,
-or `just install` in a source checkout). Then:
+Install the new version the way you installed kitchn. From a release, run the
+installer again:
+
+```sh
+curl -fsSL https://getkitchn.com/install.sh | sh
+```
+
+In a source checkout, pull and run `just install`. Either way, check that
+`kitchn --version` prints the new version: if the download failed, the old
+kitchn is still there. Then:
 
 - Each sous-chef is told the notes it has not had yet, once. An open
   sous-chef gets them when the watcher starts, or at its next keep-alive

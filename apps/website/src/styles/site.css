@@ -974,6 +974,10 @@ section h2 {
   overflow-x: auto;
 }
 
+.or-build {
+  margin: 1rem 0 0;
+}
+
 .copy-button {
   border: 0;
   border-left: 1px solid var(--line);

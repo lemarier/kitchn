@@ -4,11 +4,11 @@ description: What kitchn needs, how to install it on macOS, and how to start it 
 ---
 
 import { Code } from "@astrojs/starlight/components";
-import { agentPrompt, build, check, setup, start } from "../../../../data/install";
+import { agentPrompt, build, check, install, setup, start } from "../../../../data/install";
 
 kitchn runs on macOS (Apple Silicon or Intel) with the Rex terminal app.
-There is no Linux build and no crates.io release. kitchn is in development:
-build it from source today.
+There is no Linux build and no crates.io release. kitchn is in development
+and changes quickly.
 
 ## Install with your agent
 
@@ -18,7 +18,7 @@ Paste this into Claude Code or Codex:
 
 The agent reads [install.txt](/install.txt), the steps on this page written
 for an agent. It checks your Mac and says what is missing, gives you the Rex
-download link instead of installing anything itself, builds kitchn, has you
+download link instead of installing Rex itself, installs kitchn, has you
 answer `kitchn setup`'s questions, starts your first project, and asks what
 you want done first, which it hands to the sous-chef. Then it stops with a
 summary. To answer your questions along the way it reads
@@ -43,33 +43,13 @@ credentials.
   | Azure DevOps | `az` with the `azure-devops` extension |
 
   A repository without a remote works too, with written tasks only.
-- To build from source: rustup and [just](https://just.systems).
+- Only to build from source: rustup and [just](https://just.systems).
 
-## Install the binary
+## Install kitchn
 
-:::caution[In development]
-kitchn has no published release yet, and install.sh has nothing to download
-until the first one. Build from source for now.
-:::
+### Install the latest release
 
-### Build from source
-
-<Code code={build.join("\n")} lang="sh" />
-
-`just install` runs `cargo install --path crates/kitchn --locked --force` and
-puts `kitchn` in `~/.cargo/bin`. Run that command yourself if you do not use
-just. rustup installs the toolchain the repository pins in
-`rust-toolchain.toml`. Make sure `~/.cargo/bin` is on your `PATH`.
-
-To update, pull and run `just install` again.
-
-### The curl installer (once releases exist)
-
-When the first release is published, this installs it:
-
-```sh
-curl -fsSL https://getkitchn.com/install.sh | sh
-```
+<Code code={install} lang="sh" />
 
 To read the script before it runs:
 
@@ -88,6 +68,24 @@ missing, and it never uses `sudo`.
 | --- | --- |
 | `KITCHN_VERSION` | Install this release, such as `0.0.1`, instead of the latest. |
 | `KITCHN_INSTALL_DIR` | Install into this folder instead of `~/.local/bin`. |
+
+Set them on `sh`, after the pipe: `... | KITCHN_VERSION=0.0.1 sh`.
+
+To update, run the script again, then check that `kitchn --version` prints
+the new version.
+
+### Build from source
+
+This needs rustup and just:
+
+<Code code={build.join("\n")} lang="sh" />
+
+`just install` runs `cargo install --path crates/kitchn --locked --force` and
+puts `kitchn` in `~/.cargo/bin`. Run that command yourself if you do not use
+just. rustup installs the toolchain the repository pins in
+`rust-toolchain.toml`. Make sure `~/.cargo/bin` is on your `PATH`.
+
+To update, pull and run `just install` again.
 
 ## Set up
 

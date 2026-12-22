@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::fs;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
@@ -131,37 +132,82 @@ fn parse_loadavg(text: &str) -> Option<u32> {
     text.split_whitespace().find(|w| *w != "{").and_then(milli)
 }
 
-/// The variable naming a file that stands in for the machine's reading:
-/// tests set it so their agents start whatever the machine running them
-/// does. The file holds `idle`, or `load <per core>` and, optionally,
-/// `memory <normal|warn|critical>`.
+/// The variable naming a file that stands in for the machine: tests set it
+/// so their agents start whatever machine runs them. The file holds, in
+/// this order, `cores <n>` (optional: else the machine's own), then `idle`,
+/// or `load <per core>` and, optionally, `memory <normal|warn|critical>`.
 pub const LOAD_FILE: &str = "KITCHN_LOAD_FILE";
 
-/// A stand-in reading on `cores` cores: its load average in thousandths
-/// and its memory pressure; `None` when the text is not one.
-fn parse_stand_in(text: &str, cores: u16) -> Option<(u32, Pressure)> {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    match words.as_slice() {
-        ["idle"] => Some((0, Pressure::Normal)),
-        ["load", per_core, rest @ ..] => {
-            let memory = match rest {
-                [] | ["memory", "normal"] => Pressure::Normal,
-                ["memory", "warn"] => Pressure::Warn,
-                ["memory", "critical"] => Pressure::Critical,
-                _ => return None,
-            };
-            Some((milli(per_core)?.checked_mul(u32::from(cores))?, memory))
+/// What [`LOAD_FILE`] says of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StandIn {
+    /// Its cores, when the file names them.
+    cores: Option<NonZeroU16>,
+    /// Its load average per core, in thousandths.
+    per_core_milli: u32,
+    /// Its memory pressure.
+    memory: Pressure,
+}
+
+impl StandIn {
+    /// The stand-in `text` describes; `None` when it is not one.
+    fn parse(text: &str) -> Option<Self> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let (cores, reading) = match words.as_slice() {
+            ["cores", n, reading @ ..] => (Some(n.parse().ok()?), reading),
+            reading => (None, reading),
+        };
+        let (per_core_milli, memory) = match reading {
+            ["idle"] => (0, Pressure::Normal),
+            ["load", per_core] | ["load", per_core, "memory", "normal"] => {
+                (milli(per_core)?, Pressure::Normal)
+            }
+            ["load", per_core, "memory", "warn"] => (milli(per_core)?, Pressure::Warn),
+            ["load", per_core, "memory", "critical"] => (milli(per_core)?, Pressure::Critical),
+            _ => return None,
+        };
+        Some(Self {
+            cores,
+            per_core_milli,
+            memory,
+        })
+    }
+
+    /// The stand-in [`LOAD_FILE`] names; `None` when it is not set.
+    ///
+    /// # Errors
+    /// When the file cannot be read or is not a stand-in.
+    fn from_env() -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os(LOAD_FILE).filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(path);
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("reading {LOAD_FILE} {}", path.display()))?;
+        match Self::parse(&text) {
+            Some(stand_in) => Ok(Some(stand_in)),
+            None => bail!("{LOAD_FILE} {}: not a reading: {text:?}", path.display()),
         }
-        _ => None,
     }
 }
 
-/// The machine's cores.
-fn cores() -> u16 {
+/// The machine's own cores.
+fn machine_cores() -> u16 {
     std::thread::available_parallelism()
         .ok()
         .and_then(|n| u16::try_from(n.get()).ok())
         .unwrap_or(1)
+}
+
+/// The cores agents share: the stand-in's, else the machine's. An unusable
+/// stand-in starts nothing ([`read_sample`] fails), so its cores don't
+/// matter.
+fn cores() -> u16 {
+    StandIn::from_env()
+        .ok()
+        .flatten()
+        .and_then(|s| s.cores)
+        .map_or_else(machine_cores, NonZeroU16::get)
 }
 
 /// Reads the machine now.
@@ -169,19 +215,13 @@ fn cores() -> u16 {
 /// # Errors
 /// When the load average cannot be read.
 pub fn read_sample(home: &Home) -> Result<Sample> {
-    if let Some(path) = std::env::var_os(LOAD_FILE).filter(|p| !p.is_empty()) {
-        let path = PathBuf::from(path);
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("reading {LOAD_FILE} {}", path.display()))?;
-        let cores = cores();
-        let Some((load_milli, memory)) = parse_stand_in(&text, cores) else {
-            bail!("{LOAD_FILE} {}: not a reading: {text:?}", path.display());
-        };
+    if let Some(stand_in) = StandIn::from_env()? {
+        let cores = stand_in.cores.map_or_else(machine_cores, NonZeroU16::get);
         return Ok(Sample {
             at: now_secs(),
-            load_milli,
+            load_milli: stand_in.per_core_milli.saturating_mul(u32::from(cores)),
             cores,
-            memory,
+            memory: stand_in.memory,
             free_disk: crate::disk::Disk::of(home.root()).map(|d| d.free),
         });
     }
@@ -200,7 +240,7 @@ pub fn read_sample(home: &Home) -> Result<Sample> {
     Ok(Sample {
         at: now_secs(),
         load_milli,
-        cores: cores(),
+        cores: machine_cores(),
         memory: sysctl("kern.memorystatus_vm_pressure_level")
             .map_or(Pressure::Unknown, |l| Pressure::from_level(&l)),
         free_disk: crate::disk::Disk::of(home.root()).map(|d| d.free),
@@ -563,20 +603,32 @@ mod tests {
     }
 
     #[test]
-    fn a_stand_in_reading_replaces_the_machine_when_set() {
-        assert_eq!(parse_stand_in("idle\n", 12), Some((0, Pressure::Normal)));
+    fn a_stand_in_replaces_the_machine_when_set() {
+        let read = |text: &str| {
+            StandIn::parse(text).map(|s| (s.cores.map(NonZeroU16::get), s.per_core_milli, s.memory))
+        };
+        assert_eq!(read("idle\n"), Some((None, 0, Pressure::Normal)));
         assert_eq!(
-            parse_stand_in("load 2.5", 12),
-            Some((30_000, Pressure::Normal))
+            read("cores 64 idle\n"),
+            Some((Some(64), 0, Pressure::Normal))
         );
+        assert_eq!(read("load 2.5"), Some((None, 2_500, Pressure::Normal)));
         assert_eq!(
-            parse_stand_in("load 0.4 memory critical", 4),
-            Some((1_600, Pressure::Critical))
+            read("cores 4 load 0.4 memory critical"),
+            Some((Some(4), 400, Pressure::Critical))
         );
-        assert_eq!(parse_stand_in("", 12), None);
-        assert_eq!(parse_stand_in("busy", 12), None);
-        assert_eq!(parse_stand_in("load high", 12), None);
-        assert_eq!(parse_stand_in("load 1 memory low", 12), None);
+        for bad in [
+            "",
+            "busy",
+            "load high",
+            "load 1 memory low",
+            "cores 4",
+            "cores 0 idle",
+            "cores many idle",
+            "idle cores 4",
+        ] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

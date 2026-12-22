@@ -1,6 +1,7 @@
 //! The machine's load: a loaded machine queues new cooks, the owner's
 //! `--now` starts one anyway, a worker can neither jump the queue nor pause
-//! a cook, and the queued cook starts by itself once the load falls.
+//! a cook, and the queued cook starts by itself once the load falls. A small
+//! machine with all its agents at work queues the next cook.
 
 use serde_json::{Value, json};
 
@@ -83,5 +84,26 @@ fn a_loaded_machine_queues_cooks_and_starts_them_once_it_calms() {
         !status.stdout.contains("waiting for room"),
         "{}",
         status.stdout
+    );
+}
+
+#[test]
+fn a_small_machine_queues_the_cook_past_its_limit() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": "# Cook brief", "do": [{"status": "idle"}]}]));
+    k.set_cores(4);
+    k.cook("Add a price label to the shop page");
+    k.cook("Add a footer to the shop page");
+
+    let run = k
+        .kitchn(&["cook", "Add a banner to the shop page"])
+        .ok("kitchn cook, past the limit");
+    assert!(run.stdout.starts_with("queued-"), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("waiting for room: 2 of 2 agents at work"),
+        "{}",
+        run.stdout
     );
 }

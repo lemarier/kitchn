@@ -267,6 +267,16 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).unwrap_or_else(|e| unreachable!("writing {}: {e}", path.display()));
 }
 
+/// The cores a kitchen's machine has unless a scenario says otherwise: room
+/// for 32 agents at once, more than any scenario starts, so none waits for
+/// room because the machine running the tests is small.
+const ROOMY_CORES: u16 = 64;
+
+/// `KITCHN_LOAD_FILE`'s text for a machine of `cores` cores under `load`.
+fn machine(cores: u16, load: &str) -> String {
+    format!("cores {cores} {load}\n")
+}
+
 impl Kitchen {
     /// A fresh kitchen: an empty kitchn home and a repository `shop` with
     /// one commit on `main`, pushed to its bare origin (a local path, so
@@ -294,7 +304,7 @@ impl Kitchen {
         let fakes = root.join("fakes");
         write_fakes(&fakes);
         write(&root.join("gitconfig"), GITCONFIG);
-        write(&root.join("load"), "idle\n");
+        write(&root.join("load"), &machine(ROOMY_CORES, "idle"));
         let repo = make_repo(&root, github);
         let kitchen = Self {
             dir,
@@ -366,8 +376,8 @@ impl Kitchen {
             ("GIT_CONFIG_GLOBAL".into(), at(root.join("gitconfig"))),
             ("KR_NO_COW".into(), "1".into()),
             ("LANG".into(), "C.UTF-8".into()),
-            // The machine's load, as the kitchen reads it: idle unless a
-            // scenario says otherwise (Kitchen::set_load).
+            // The machine, as the kitchen reads it: large and idle unless
+            // a scenario says otherwise (Kitchen::set_load, set_cores).
             ("KITCHN_LOAD_FILE".into(), at(root.join("load"))),
         ]
     }
@@ -797,10 +807,16 @@ impl Kitchen {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    /// Sets the machine's load as kitchn reads it: `idle`, or `load <per
-    /// core>` with, optionally, `memory <pressure>`.
+    /// Sets the machine's load as kitchn reads it, on a large machine:
+    /// `idle`, or `load <per core>` with, optionally, `memory <pressure>`.
     pub fn set_load(&self, reading: &str) {
-        write(&self.root().join("load"), &format!("{reading}\n"));
+        write(&self.root().join("load"), &machine(ROOMY_CORES, reading));
+    }
+
+    /// Makes the machine an idle one with `cores` cores: half as many
+    /// agents (at least 2) work at once.
+    pub fn set_cores(&self, cores: u16) {
+        write(&self.root().join("load"), &machine(cores, "idle"));
     }
 
     /// Starts kitchn on the repository, refusing a failure.

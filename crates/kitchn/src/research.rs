@@ -52,6 +52,7 @@ pub fn detached_checkout(repo: &Repo, wt: &Path, base: Option<&str>) -> Result<S
         kitchn_core::private::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    let _held = crate::repo::hold_worktrees(&repo.root)?;
     repo.git(&["worktree", "add", "-q", "--detach", &path, &sha])?;
     Ok(sha)
 }

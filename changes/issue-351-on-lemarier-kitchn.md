@@ -10,3 +10,6 @@
   copy. GitHub only.
 - Sous-chef and cook briefs follow checks with `kitchn ci`, no longer with
   `gh run watch`.
+- Tasks that land together no longer fail now and then with git's "failed to
+  read … commondir": kitchn adds and removes a repository's worktrees one at
+  a time.

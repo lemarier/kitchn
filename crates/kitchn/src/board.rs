@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use kitchn_core::{Home, RexCli, Role, TaskMeta, TaskState, open_questions, output_path};
+use kitchn_core::{Home, RexCli, Role, TaskId, TaskMeta, TaskState, open_questions, output_path};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
@@ -462,7 +462,34 @@ fn answered_questions(home: &Home, open: &[TaskMeta], sous: &[SousRow]) -> Vec<Q
             .cmp(&a.answer.as_ref().map(|x| &x.at))
     });
     answered.truncate(200);
+    for row in &mut answered {
+        if let Some(answer) = &mut row.answer {
+            answer.waits = answer_waits(home, &row.task, row.n, sous);
+        }
+    }
     answered
+}
+
+/// Why the answer to `task`'s question `n` is not typed yet, as the board
+/// says it; a queue that cannot be read says that instead.
+fn answer_waits(home: &Home, task: &str, n: u32, sous: &[SousRow]) -> Option<String> {
+    let id = TaskId::new(task).ok()?;
+    let chef = sous
+        .iter()
+        .find(|s| crate::sous::task_id(&s.name).is_ok_and(|t| t == id));
+    let waits = match chef {
+        Some(s) => crate::outbox::Key::answer(&id, &[n])
+            .and_then(|key| crate::outbox::waits_for(&crate::sous::Sous::new(home, &s.name), &key)),
+        None => crate::orders::answer_waits(home, &id, n),
+    };
+    match waits {
+        Ok(waits) => waits.map(crate::ask::waiting_line),
+        Err(e) => Some(format!(
+            "{}: {}",
+            crate::ask::WAITING,
+            crate::human::short(&e)
+        )),
+    }
 }
 
 /// A worker's open question as the board shows it: an approval request
@@ -2862,10 +2889,15 @@ fn answer_args(task: &str, n: u32, text: &str) -> Vec<String> {
 /// What the board says once `kitchn answer` ends; see [`send_answer`].
 fn answer_outcome(ok: bool, stdout: &str, stderr: &str) -> std::result::Result<String, String> {
     let said = stdout.lines().find(|l| l.starts_with("answered "));
-    let queued = stdout.lines().any(|l| l.trim() == crate::ask::QUEUED);
+    let waits = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(crate::ask::WAITING));
     match (ok, said) {
-        (true, Some(line)) if queued => Ok(format!("{} ({line})", crate::ask::QUEUED)),
         (true, Some(line)) => {
+            if let Some(waits) = waits {
+                return Ok(format!("{waits} ({line})"));
+            }
             let warning = stderr
                 .lines()
                 .rev()
@@ -3188,16 +3220,13 @@ mod tests {
         assert_eq!(
             answer_outcome(
                 true,
-                &format!(
-                    "answered Q33 of the sous-chef: yes\n  {}\n",
-                    crate::ask::QUEUED
-                ),
+                "answered Q33 of the sous-chef: yes\n  waiting to deliver: the pane shows a dialog\n",
                 ""
             ),
-            Ok(format!(
-                "{} (answered Q33 of the sous-chef: yes)",
-                crate::ask::QUEUED
-            )),
+            Ok(
+                "waiting to deliver: the pane shows a dialog (answered Q33 of the sous-chef: yes)"
+                    .to_owned()
+            ),
             "recorded, not typed: the board does not ask for a command"
         );
         assert_eq!(

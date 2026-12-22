@@ -205,6 +205,14 @@ fn a_review_is_posted_once_and_only_on_the_owner_s_yes() {
     );
     let posted = &k.task(&id)["posted_review"];
     assert!(posted["id"].as_u64().is_some_and(|n| n > 9000), "{posted}");
+    // The sous-chef that waits for the answer hears it, once.
+    let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let told = "(Q1): post | posted: the review of #604 is review";
+    let input = wait_for("the sous-chef told of the answer", || {
+        let input = k.pane(&sous)?.input();
+        input.contains(told).then_some(input)
+    });
+    assert_eq!(input.matches("(Q1)").count(), 1, "{input}");
     assert_eq!(posted["head"], head.as_str());
 
     let twice = k.kitchn(&["expedite", "--post", "604"]);
@@ -435,7 +443,7 @@ fn the_owner_posts_on_the_board_and_the_sous_chef_hears_of_it() {
     wait_for("the sous-chef to hear of the post", || {
         k.pane(&sous_pane)?
             .input()
-            .contains("answered your Q1: post | posted: the review of #604 is review")
+            .contains("(Q1): post | posted: the review of #604 is review")
             .then_some(())
     });
     let given = k.answers_given("shop-sous");
@@ -469,10 +477,7 @@ fn a_relayed_no_closes_a_post_question_and_the_owner_s_no_reaches_the_sous_chef(
     )
     .ok("a relayed no");
     assert!(question(&k, 1)["answered_at"].is_string());
-    assert!(
-        !input().contains("answered your Q1"),
-        "a relay is typed back"
-    );
+    assert!(!input().contains("(Q1)"), "a relay is typed back");
 
     k.kitchn(&["expedite", "--post", "604"]).ok("ask again");
     k.kitchn(&[
@@ -487,7 +492,7 @@ fn a_relayed_no_closes_a_post_question_and_the_owner_s_no_reaches_the_sous_chef(
     .ok("the owner's no from a terminal");
     wait_for("the sous-chef to hear the no", || {
         input()
-            .contains("answered your Q2: don't post | not posted: the review of #604 stays here")
+            .contains("(Q2): don't post | not posted: the review of #604 stays here")
             .then_some(())
     });
     assert!(posts(&k).is_empty());

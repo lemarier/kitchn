@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use kitchn_core::{BlockId, Home, Rex, RexCli, TaskId};
+use serde::{Deserialize, Serialize};
 
 use crate::dialog::{FOOTERS, Prompt, SELECTED};
 use crate::pane_lock::PaneLock;
 
 /// How many of the pane's last lines are read.
-const LINES: usize = 80;
+pub const LINES: usize = 80;
 
 /// The most lines of text under the prompt box: status lines and the like.
 const BELOW_PROMPT: usize = 8;
@@ -108,14 +109,17 @@ pub enum Kind {
     Question,
     /// A permission prompt.
     Permission,
+    /// The agent asks whether to trust the folder it runs in.
+    Trust,
     /// A card to read and close, such as an announcement or the help.
     Card,
-    /// Any other dialog, such as the folder-trust prompt.
+    /// Any other dialog.
     Other,
 }
 
 /// Why a line is not typed now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Busy {
     /// A dialog covers the prompt.
     Dialog,
@@ -218,24 +222,16 @@ fn names_dialog_keys(line: &str) -> bool {
 /// The dialog at the bottom of the screen, if its keys are there. Only its
 /// own lines are read: an answered dialog may still stand above it.
 fn dialog(lines: &[&str]) -> Option<Kind> {
-    let keys = lines
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, l)| !l.is_empty())
-        .take(FOOTER_LINES)
-        .find_map(|(at, l)| names_dialog_keys(l).then_some(at))?;
+    let (start, keys) = asked(lines)?;
     let footer = lines.get(keys)?.to_lowercase();
-    let above = lines.get(..keys)?;
-    let start = above
-        .iter()
-        .rposition(|l| names_dialog_keys(l))
-        .map_or(0, |at| at.saturating_add(1));
     if let Some(full_selected) = resume_question(lines.get(start..keys)?) {
         return Some(Kind::Resume { full_selected });
     }
     if update_offer(lines.get(start..keys)?) {
         return Some(Kind::Update);
+    }
+    if trust_question(lines.get(start..keys)?).is_some() {
+        return Some(Kind::Trust);
     }
     if let Some(d) = crate::dialog::parse(&lines.get(start..)?.join("\n")) {
         return Some(match d.prompt {
@@ -250,6 +246,113 @@ fn dialog(lines: &[&str]) -> Option<Kind> {
             Kind::Other
         },
     )
+}
+
+/// Where the dialog at the bottom of the screen starts, and the line that
+/// names its keys.
+fn asked(lines: &[&str]) -> Option<(usize, usize)> {
+    let keys = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, l)| !l.is_empty())
+        .take(FOOTER_LINES)
+        .find_map(|(at, l)| names_dialog_keys(l).then_some(at))?;
+    let start = lines
+        .get(..keys)?
+        .iter()
+        .rposition(|l| names_dialog_keys(l))
+        .map_or(0, |at| at.saturating_add(1));
+    Some((start, keys))
+}
+
+/// An agent's question whether to trust a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustAsked {
+    /// The path of the folder a yes trusts, as the screen's lines hold it.
+    path: Vec<String>,
+    /// Whether the option that trusts it is the one selected.
+    pub yes_selected: bool,
+}
+
+/// The most line breaks a path is read across.
+const PATH_BREAKS: usize = 6;
+
+impl TrustAsked {
+    /// Every path the screen may mean. Its line breaks are not the path's,
+    /// but a break on a space hides that space, so each is read both ways;
+    /// every other character stands as shown. None for a path wrapped over
+    /// more lines than [`PATH_BREAKS`] allows.
+    #[must_use]
+    pub fn readings(&self) -> Vec<String> {
+        let Some((first, rest)) = self.path.split_first() else {
+            return Vec::new();
+        };
+        if rest.len() > PATH_BREAKS {
+            return Vec::new();
+        }
+        rest.iter().fold(vec![first.clone()], |read, line| {
+            read.iter()
+                .flat_map(|so_far| [format!("{so_far}{line}"), format!("{so_far} {line}")])
+                .collect()
+        })
+    }
+}
+
+/// The folder-trust question at the bottom of `screen`, if that is what it
+/// shows.
+#[must_use]
+pub fn trust_asked(screen: &str) -> Option<TrustAsked> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let (start, keys) = asked(&lines)?;
+    trust_question(lines.get(start..keys)?)
+}
+
+/// The folder-trust question in `lines`, those above a dialog's keys.
+/// Claude Code names the folder, or a worktree's main checkout with
+/// "Opened from <worktree>" under it; Codex names the folder, then for a
+/// worktree the "repository root" its answer applies to.
+fn trust_question(lines: &[&str]) -> Option<TrustAsked> {
+    let text = |l: &&str| l.trim_start_matches([' ', '│']).to_owned();
+    let at = |starts: &[&str]| {
+        lines
+            .iter()
+            .rposition(|l| starts.iter().any(|s| text(l).starts_with(s)))
+    };
+    let option = |label: &str| {
+        lines.iter().rev().find_map(|l| {
+            let l = l.trim_start();
+            l.trim_start_matches(SELECTED)
+                .trim_start_matches(|c: char| c.is_whitespace() || c.is_ascii_digit() || c == '.')
+                .starts_with(label)
+                .then(|| l.starts_with(SELECTED))
+        })
+    };
+    let between = |from: usize, to: usize| -> Option<Vec<String>> {
+        let path: Vec<String> = lines
+            .get(from.saturating_add(1)..to)?
+            .iter()
+            .map(text)
+            .filter(|l| !l.is_empty())
+            .collect();
+        (!path.is_empty()).then_some(path)
+    };
+    if let Some(yes_selected) = option("Yes, I trust this ") {
+        let title = at(&["Trust this folder?", "Trust this repository?"])?;
+        let end = at(&["Opened from "]).or_else(|| at(&["Files here can run code"]))?;
+        return Some(TrustAsked {
+            path: between(title, end)?,
+            yes_selected,
+        });
+    }
+    let yes_selected = option("Trust and continue")?;
+    let mut path = between(at(&["Folder access"])?, at(&["Trust this folder?"])?)?;
+    if path.iter().any(|l| l.starts_with("Note:")) {
+        // The note ends in "the repository root:", then names it.
+        let root = path.iter().rposition(|l| l.ends_with("root:"))?;
+        path = path.split_off(root.saturating_add(1));
+    }
+    Some(TrustAsked { path, yes_selected })
 }
 
 /// Whether `lines`, those above a dialog's keys, are Codex's offer to update

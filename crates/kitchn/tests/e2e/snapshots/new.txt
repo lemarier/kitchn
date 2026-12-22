@@ -3,7 +3,7 @@ shop is ready: its sous-chef and board are open in Rex
   repository  GitHub acme/shop · gh
   settings  kitchn's defaults for now: kitchn setup sets your name and the agents, and checks the tools
   identity  no logged-in gh account can push to acme/shop: gh auth login, then kitchn identity infer (or kitchn identity set --account <login>)
-  trust  claude does not trust <root>/src/shop yet: open claude there once and accept the trust prompt; that covers every kitchn worktree of this repository.
-  trust  codex does not trust <root>/src/shop yet: open codex there once and accept the trust prompt; that covers every kitchn worktree of this repository.
+  trust  claude does not trust <root>/src/shop yet: kitchn accepts its trust prompt for this folder, as you ran kitchn new for it; that covers every kitchn worktree of this repository.
+  trust  codex does not trust <root>/src/shop yet: kitchn accepts its trust prompt for this folder, as you ran kitchn new for it; that covers every kitchn worktree of this repository.
 
 next: tell the sous-chef what to cook, or press n on the board

@@ -97,10 +97,10 @@ fn sous_places(home: &Home, rex: &RexCli) -> Vec<Place> {
         .collect()
 }
 
-/// The open tasks' panes, tabs and pane programs, by id.
+/// The panes, tabs and pane programs of the tasks not released, by id. One
+/// marked done counts too: its agent may still run there.
 fn task_places(rex: &RexCli, open: &[TaskMeta]) -> Vec<(String, Place)> {
     open.iter()
-        .filter(|m| m.done.is_none())
         .map(|m| {
             (
                 m.id.to_string(),
@@ -156,7 +156,7 @@ fn all_read(unreadable: &[kitchn_core::Error]) -> Result<()> {
 /// be read. One message, since only a chain's ends are printed.
 fn unknown(e: &dyn std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!(
-        "cannot tell who is calling, so nothing was done: a record that may be the caller's \
+        "cannot tell who is calling: a record that may be the caller's \
          cannot be read: {e:#}"
     )
 }

@@ -41,6 +41,7 @@ mod secrets;
 mod ssh_alias;
 mod subagents;
 mod sync;
+mod trust;
 mod update;
 mod warm;
 mod whats_new;

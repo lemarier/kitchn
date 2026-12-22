@@ -4,5 +4,6 @@
   not only `KR_TASK`: a worker is refused on every question. How each such
   answer came in is noted in the task's `answers.jsonl`.
 - Only the owner's own answer posts a review: `--relayed post` is refused.
-- The sous-chef is told how the owner answered its review questions and what
-  came of it.
+- When the owner answers a review question, the sous-chef is told what came of
+  it, such as the review posted, and the board no longer says "not sent" after
+  a post.

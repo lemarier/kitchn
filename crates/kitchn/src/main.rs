@@ -37,6 +37,7 @@ mod disk;
 mod done;
 mod expedite;
 mod fix;
+mod flush;
 mod github_budget;
 mod github_status;
 mod headless;
@@ -629,6 +630,13 @@ enum Command {
     #[command(hide = true)]
     Ready {
         /// The cook's task id.
+        task: String,
+    },
+    /// Type what waits for an agent at its first empty prompt (its stop
+    /// hook and the commands that leave a line waiting run it).
+    #[command(hide = true)]
+    Flush {
+        /// The task its agent runs as; a sous-chef's is <project>-sous.
         task: String,
     },
     /// Type a finished inspection into its cook's tab (the watcher does this).
@@ -1787,6 +1795,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         },
         Command::Disk { tend } => disk::run(tend),
         Command::Ready { task } => ready::run(&task),
+        Command::Flush { task } => flush::run(&task),
         Command::Clean { confirm } => ops::clean(confirm),
         cmd @ (Command::Job { .. } | Command::Identity { .. }) => run_jobs_or_identity(cmd),
         Command::Warm { action } => run_warm(action),

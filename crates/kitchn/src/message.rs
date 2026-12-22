@@ -617,6 +617,14 @@ pub enum Waits {
     Starting,
 }
 
+impl From<Option<Busy>> for Waits {
+    /// From why the last try did not type it; `None` when none looked at
+    /// the pane.
+    fn from(busy: Option<Busy>) -> Self {
+        busy.map_or(Self::Starting, Self::Busy)
+    }
+}
+
 impl fmt::Display for Waits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1025,6 +1033,7 @@ pub fn run_tell(dir: &Path, text: &str, json: bool) -> Result<()> {
         text,
         None,
     )?;
+    flush_queued(&home, &sent);
     let sent = taken(&home, sent)?;
     if json {
         println!(
@@ -1035,6 +1044,18 @@ pub fn run_tell(dir: &Path, text: &str, json: bool) -> Result<()> {
         println!("{sent}");
     }
     Ok(())
+}
+
+/// Has a message that waits typed at its receiver's next empty prompt.
+fn flush_queued(home: &Home, sent: &Sent) {
+    match sent.state {
+        State::Queued => {
+            if let Some(task) = sent.to.task() {
+                crate::flush::soon(home, &task);
+            }
+        }
+        State::Delivered | State::Read | State::Uncertain => {}
+    }
 }
 
 /// `sent` once its receiver had time to start a turn on it: read, when its
@@ -1068,6 +1089,7 @@ pub fn run_reply(id: &str, text: &str, json: bool) -> Result<()> {
     let caller = Party::caller(&home, kr_task().as_deref())?;
     own_pane(&home, &caller, std::env::var("REX_BLOCK").ok().as_deref())?;
     let sent = reply(&home, &rex, caller, &id, text)?;
+    flush_queued(&home, &sent);
     let sent = taken(&home, sent)?;
     if json {
         println!(

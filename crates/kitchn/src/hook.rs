@@ -404,6 +404,16 @@ pub fn last_prompt_at(home: &Home, id: &TaskId) -> Option<String> {
     (!at.is_empty()).then(|| at.to_owned())
 }
 
+/// Records that `id`'s agent started a turn at `at`. Renamed into place:
+/// kitchns poll this file for the turn of a line they typed, and one that
+/// found it empty would take the agent for one without a prompt hook.
+fn record_prompt(home: &Home, id: &TaskId, at: &str) -> std::io::Result<()> {
+    let path = home.task_dir(id).join(PROMPT_AT);
+    let tmp = path.with_extension(format!("at.{}.tmp", std::process::id()));
+    kitchn_core::private::write(&tmp, at)?;
+    fs::rename(&tmp, &path)
+}
+
 /// A task's latest turn end, if its agent has a stop hook.
 #[must_use]
 pub fn last_turn(home: &Home, id: &TaskId) -> Option<Turn> {
@@ -745,7 +755,7 @@ fn turn_started(home: &Home, id: &TaskId, raw: &str) {
         id,
         &crate::time_use::TurnMark::Prompt { at: now.clone() },
     );
-    let _ = kitchn_core::private::write(home.task_dir(id).join(PROMPT_AT), &now);
+    let _ = record_prompt(home, id, &now);
     if let Some(session) = uuid_session(raw) {
         let _ = kitchn_core::private::write(home.task_dir(id).join(SESSION_ID), session);
     }
@@ -840,6 +850,8 @@ pub fn run_hook(phase: Phase) {
         if asker == Some(Asker::Worker(Role::Cook)) {
             crate::ready::after_turn(&home, &id);
         }
+        // What came during the turn goes in now, not at the next sweep.
+        crate::flush::soon(&home, &id);
         return;
     }
     if phase == Phase::Start && input.source.as_deref() == Some(COMPACTED) {
@@ -868,6 +880,33 @@ pub fn run_hook(phase: Phase) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reader_never_finds_a_turn_s_start_half_written() {
+        use std::io::Read as _;
+        let ok = |e: std::io::Error| -> std::fs::File { unreachable!("{e}") };
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let (first, second) = ("2026-12-22T17:00:00.000Z", "2026-12-22T17:01:00.000Z");
+        record_prompt(&home, &id, first).unwrap_or_else(|e| unreachable!("{e}"));
+        // Opened before the next turn starts, read after: still whole.
+        let mut open = fs::File::open(dir.join(PROMPT_AT)).unwrap_or_else(ok);
+        record_prompt(&home, &id, second).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut read = String::new();
+        open.read_to_string(&mut read)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(read, first);
+        assert_eq!(last_prompt_at(&home, &id).as_deref(), Some(second));
+        let left = fs::read_dir(&dir).map_or(0, Iterator::count);
+        assert_eq!(left, 1, "no temporary file stays");
+        // No folder to write in: an error, and no turn recorded.
+        let gone = TaskId::new("gone-sous").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(record_prompt(&home, &gone, first).is_err());
+        assert_eq!(last_prompt_at(&home, &gone), None);
+    }
 
     #[test]
     fn the_dialog_guard_denies_covered_workers_only() {

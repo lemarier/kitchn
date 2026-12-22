@@ -134,6 +134,7 @@ fn a_line_kitchn_stopped_on_while_typing_is_never_typed_again() {
     let line = |text: &str, typing| Waiting {
         line: Line::new(Weight::Order, text),
         typing,
+        busy: None,
     };
     ok(save(
         &home,

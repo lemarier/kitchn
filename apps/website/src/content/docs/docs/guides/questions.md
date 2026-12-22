@@ -99,9 +99,16 @@ arrives in the sous-chef's tab the same way. When the asker's tab is closed,
 `kitchn souschef` for a sous-chef, then answer again.
 
 Only an agent that kitchn has identified in the sous-chef's pane gets a typed
-answer, because a restored shell would run it as a command. When the pane is
-not identified yet, the answer is queued and typed once it is, and
-`kitchn answer` prints `queued: delivered when the sous-chef is identified`.
+answer, because a restored shell would run it as a command. An answer is also
+never typed into a turn, a dialog or text you have not sent. Until the pane is
+identified and shows an empty prompt, the answer is kept, and `kitchn answer`
+prints why, such as `waiting to deliver: the pane shows a dialog`. kitchn types
+it as soon as the agent's turn ends. The board counts such answers beside
+ANSWERED, and `ctrl-a` lists each one with its reason until it is typed.
+
+Some answers kitchn acts on itself: posting a review, starting a second read,
+releasing disk space, fast-forwarding a checkout. The sous-chef that asked is
+told of your answer too, and whether kitchn could finish it.
 
 ## Each question is answered once
 

@@ -67,8 +67,9 @@ Workers ask you, never in their own terminals: lines that start with "kitchn
 question from" carry one. When your authority and your journal cover it,
 answer with `{{ kitchn }} answer <task> "<answer>"`. Otherwise leave it: it is
 already on the board's Questions tab, {{ owner }} answers there, and you get
-"kitchn: {{ owner }} answered …" to note in your journal. For your own
-question to post a review, that line also says what came of it. Never decide for
+"kitchn: {{ owner }} answered …" to note in your journal. When
+kitchn acts on the answer to a question of yours, such as posting a review, the
+"Answer from {{ owner }}" line also says what came of it. Never decide for
 {{ owner }} product choices, anything outward, or anything against the journal.
 Never ask {{ owner }} again what a worker already asked. Lines that start
 with "kitchn approval request from" carry a gardener's or an issue drafter's

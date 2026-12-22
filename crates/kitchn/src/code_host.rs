@@ -358,7 +358,7 @@ impl CodeHost {
 
     fn gh(&self, args: &[&str]) -> Result<String> {
         match self {
-            Self::GitHub { gh, .. } => output(gh, args, None),
+            Self::GitHub { gh, .. } => crate::github_budget::guarded(gh, || output(gh, args, None)),
             Self::GitLab { .. } | Self::Azure(_) | Self::Local { .. } => {
                 bail!("not a GitHub repository")
             }
@@ -367,7 +367,8 @@ impl CodeHost {
 
     /// Runs `gh` with `args` (GitHub only) for at most `limit` and gives all
     /// it said, whatever its exit code: a GraphQL answer can be partly an
-    /// error.
+    /// error. The caller keeps the account's budget
+    /// ([`crate::github_budget`]).
     ///
     /// # Errors
     /// When this is not GitHub, or `gh` does not run or end in time.

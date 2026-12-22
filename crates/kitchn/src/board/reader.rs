@@ -140,6 +140,7 @@ pub(super) struct Found {
 pub(super) struct House {
     pub(super) usage: Vec<crate::usage::Reading>,
     pub(super) disk: Option<super::system::Disk>,
+    pub(super) github: Vec<String>,
     pub(super) watcher: Option<crate::watch::Watcher>,
 }
 
@@ -148,6 +149,7 @@ impl House {
         Self {
             usage: crate::usage::read(home),
             disk: super::system::Disk::of(home.root()),
+            github: crate::github_budget::paused(home, crate::util::now_secs()),
             watcher: crate::watch::watcher(home),
         }
     }

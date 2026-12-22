@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ci::{Check, Checks};
 use crate::code_host::{Change, CodeHost};
+use crate::github_budget::{self, Heard, Paused};
 use crate::util::now_secs;
 
 /// How often the watcher's heartbeat runs (`watch.lua`): how old the copy
@@ -196,7 +197,7 @@ impl Wants {
 /// When `host` is not GitHub, or the house cannot be read or written.
 /// GitHub not answering is no error: [`Reading::trouble`] says so.
 pub fn read(home: &Home, host: &CodeHost, fresh: Freshness) -> Result<Reading> {
-    let CodeHost::GitHub { slug, .. } = host else {
+    let CodeHost::GitHub { slug, gh } = host else {
         bail!("{} is not on GitHub", host.repo());
     };
     let file = file_of(home, slug)?;
@@ -211,7 +212,10 @@ pub fn read(home: &Home, host: &CodeHost, fresh: Freshness) -> Result<Reading> {
                 crate::heartbeat::pushed_head(root, branch).is_some()
             }))
         },
-        |wants| ask(host, slug, wants, now),
+        |wants| {
+            github_budget::check_status(gh)?;
+            ask(host, gh, slug, wants, now)
+        },
     )
 }
 
@@ -248,6 +252,13 @@ fn read_with(
             stored.failed = None;
             None
         }
+        // The account's budget says until when, for every repository.
+        Err(e) if e.is::<Paused>() => {
+            return Ok(Reading {
+                status: stored.status,
+                trouble: Some(e.to_string()),
+            });
+        }
         Err(e) => {
             let why = format!("GitHub did not answer: {e:#}");
             stored.failed = Some(Failed {
@@ -257,7 +268,7 @@ fn read_with(
             Some(why)
         }
     };
-    save(file, &stored)?;
+    replace(file, &stored)?;
     Ok(Reading {
         status: stored.status,
         trouble,
@@ -277,7 +288,7 @@ fn file_of(home: &Home, slug: &str) -> Result<PathBuf> {
 }
 
 /// Holds `file`'s lock until dropped.
-fn lock(file: &Path) -> Result<fs::File> {
+pub(crate) fn lock(file: &Path) -> Result<fs::File> {
     let path = file.with_extension("lock");
     if let Some(dir) = path.parent() {
         kitchn_core::private::create_dir_all(dir)
@@ -310,16 +321,16 @@ fn load(file: &Path) -> Result<Stored> {
     }
 }
 
-/// Replaces `file` whole.
-fn save(file: &Path, stored: &Stored) -> Result<()> {
+/// Replaces `file` with `content` whole; its [`lock`] is held.
+pub(crate) fn replace(file: &Path, content: &impl Serialize) -> Result<()> {
     let tmp = file.with_extension("json.tmp");
-    kitchn_core::private::write(&tmp, serde_json::to_string(stored)?)
+    kitchn_core::private::write(&tmp, serde_json::to_string(content)?)
         .with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))
 }
 
 /// Asks GitHub, in one query.
-fn ask(host: &CodeHost, slug: &str, wants: &Wants, now: u64) -> Result<Status> {
+fn ask(host: &CodeHost, gh: &Path, slug: &str, wants: &Wants, now: u64) -> Result<Status> {
     let (owner, name) = slug.split_once('/').context("odd repository name")?;
     // The newest, should there ever be more.
     let numbers: Vec<u64> = wants
@@ -345,6 +356,7 @@ fn ask(host: &CodeHost, slug: &str, wants: &Wants, now: u64) -> Result<Status> {
     fields.push(format!("query={}", query(&numbers, branches.len())));
     let mut args = vec![
         "api",
+        "-i",
         "--hostname",
         crate::code_host::GITHUB_HOST,
         "graphql",
@@ -355,11 +367,16 @@ fn ask(host: &CodeHost, slug: &str, wants: &Wants, now: u64) -> Result<Status> {
     let out = host.gh_output(&args, LIMIT)?;
     // A number with no pull request makes gh fail with the rest answered:
     // the answer says more than the exit code.
-    let text = String::from_utf8_lossy(&out.stdout);
-    if text.trim().is_empty() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    let (text, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let answer = Heard::read(&text);
+    github_budget::heard(gh, &answer, &stderr)?;
+    if answer.body.trim().is_empty() {
+        bail!("{}", stderr.trim());
     }
-    parse(&text, &branches, now)
+    parse(answer.body, &branches, now)
 }
 
 /// The query for the default branch, the open pull requests, those named

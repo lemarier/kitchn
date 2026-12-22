@@ -92,7 +92,9 @@ posted ones; a file `gh-refuse` makes writes fail untaken, `gh-lose` makes
 them go through with their answer lost; it refuses a write to any repository but
 `acme/shop`, and a GraphQL mutation that names none. kitchn's status query
 (`query KitchnStatus`) answers from `pulls.json` and, for the default branch,
-`default-branch.json` (`{"name", "oid", "checks"}`). It does not evaluate
+`default-branch.json` (`{"name", "oid", "checks"}`). A file `gh-limit.json`
+(`{"status", "headers", "message"}`) makes GitHub refuse every call for its
+rate. It does not evaluate
 `--jq`: such a call answers from `answers.json` or fails, as
 gh without a network would.
 Accounts come from `accounts.json` (`Kitchen::gh_accounts`): `auth status`

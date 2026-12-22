@@ -200,6 +200,8 @@ struct Snapshot {
     folded_working: bool,
     /// The disk kitchn's home is on; `None` when it cannot be read.
     disk: Option<system::Disk>,
+    /// The GitHub accounts kitchn makes no calls as for now, and why.
+    github: Vec<String>,
     /// The watcher, when it runs.
     watcher: Option<crate::watch::Watcher>,
     /// The watcher's last events, newest first.
@@ -751,6 +753,7 @@ fn assemble(records: &Records, found: &reader::Found) -> Snapshot {
     if let Some(house) = &found.house {
         snap.usage.clone_from(&house.usage);
         snap.disk = house.disk;
+        snap.github.clone_from(&house.github);
         snap.watcher.clone_from(&house.watcher);
         snap.house_read = true;
     }
@@ -4917,6 +4920,26 @@ mod tests {
         assert!(!text.contains("Nothing needs you"), "{text}");
         assert!(text.contains("Tasks could not be read."), "{text}");
         assert!(text.contains("reading tasks: permission denied"), "{text}");
+    }
+
+    #[test]
+    fn a_paused_github_account_is_in_the_header_and_said_in_full_under_system() {
+        let said = "GitHub calls as dana are paused for 12 min: its rate limit is used up";
+        let mut app = App::blank(Some("eu"));
+        app.take(Snapshot {
+            github: vec![said.into()],
+            ..Snapshot::default()
+        });
+        for width in [160, 120, 100, 80, 60, 50, 40] {
+            let text = screen(&app, width, 24).join("\n");
+            assert!(text.contains("GitHub paused"), "{width}: {text}");
+        }
+        press(&mut app, KeyCode::Char('u'));
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains(&format!("github    {said}")), "{text}");
+        app.take(Snapshot::default());
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(!text.contains("GitHub"), "{text}");
     }
 
     #[test]

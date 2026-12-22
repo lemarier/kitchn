@@ -2,3 +2,6 @@
   mergeability in one query a project every five minutes, and the
   heartbeat, the board and the review desk share the answer. `g` on the
   board reads it again when it is over a minute old.
+- When GitHub refuses a call for its rate, every kitchn command stops
+  calling as that account until GitHub takes calls again; the board's header
+  says "GitHub paused" and its System view why and for how long.

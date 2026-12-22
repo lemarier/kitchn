@@ -71,6 +71,8 @@ fn kind(call: &[String]) -> String {
         ("pr", "list") => "pr list --head".into(),
         ("api", _) if has("issues(states:OPEN") => "graphql issues (next)".into(),
         ("api", _) if has("query KitchnStatus(") => "graphql status".into(),
+        // gh's own settings: GitHub is not asked.
+        ("config", "get") => "gh config".into(),
         (a, b) => format!("{a} {b}"),
     }
 }
@@ -81,6 +83,7 @@ fn tally(k: &Kitchen, skip: usize) -> BTreeMap<String, usize> {
     for call in k.gh_calls().iter().skip(skip) {
         *by.entry(kind(call)).or_default() += 1;
     }
+    by.remove("gh config");
     by
 }
 
@@ -181,6 +184,57 @@ fn a_tick_asks_github_once_for_every_pull_request() {
             "{id}"
         );
     }
+}
+
+/// Changes the budget of gh's active account (the fake names none).
+fn budget(k: &Kitchen, change: impl FnOnce(&mut Value)) {
+    let path = k.kr_home().join("github/budget/_active.json");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut budget: Value = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+    change(&mut budget);
+    fs::write(&path, budget.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+#[test]
+fn a_refusal_stops_every_process_until_github_takes_calls_again() {
+    let k = Kitchen::on_github();
+    k.start();
+    let (id, _, _) = k.cook("Show prices in euros");
+    k.kitchn(&["attach", &id, "11"]).ok("kitchn attach");
+    let head = "a".repeat(40);
+    serve(&k, &[pr(11, &head, "ana/price", "main", "")]);
+    k.settle();
+    let limit = k.fakes().join("gh-limit.json");
+    let refuse = json!({"status": 403, "headers": {"Retry-After": "600"},
+        "message": "API rate limit exceeded for user ID 1."});
+    fs::write(&limit, refuse.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+
+    let before = k.gh_calls().len();
+    let run = k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    let said =
+        "GitHub calls as gh's active account are paused for 10 min: GitHub asked for fewer calls";
+    assert!(run.stderr.contains(said), "{}", run.stderr);
+    // Neither the next tick nor another command asks again.
+    k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    let run = k.kitchn(&["next"]);
+    assert_eq!(run.code, Some(2));
+    assert!(
+        run.stderr.contains("are paused for 10 min"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        tally(&k, before),
+        BTreeMap::from([("graphql status".to_owned(), 1)])
+    );
+    assert!(k.task(&id)["ci_state"].is_null(), "nothing was read");
+
+    // The time comes: the next tick reads what this one could not.
+    fs::remove_file(&limit).unwrap_or_else(|e| unreachable!("{e}"));
+    budget(&k, |b| b["pause"]["until"] = json!(1));
+    k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    assert_eq!(k.task(&id)["ci_state"], "green");
+    budget(&k, |b| assert!(b["pause"].is_null(), "{b}"));
 }
 
 #[test]

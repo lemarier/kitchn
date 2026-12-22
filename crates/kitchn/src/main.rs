@@ -33,6 +33,7 @@ mod disk;
 mod done;
 mod expedite;
 mod fix;
+mod github_budget;
 mod github_status;
 mod headless;
 mod heartbeat;
@@ -2066,6 +2067,9 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         secure_home(&cli.command);
+        if let Ok(home) = kitchn_core::Home::from_env() {
+            github_budget::keep_in(home);
+        }
         let verbose = cli.verbose;
         match run(cli) {
             Ok(()) => ExitCode::SUCCESS,

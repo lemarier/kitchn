@@ -609,6 +609,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
             free: 182_000_000_000,
             total: 494_000_000_000,
         }),
+        github: Vec::new(),
         watcher: Some(crate::watch::Watcher {
             pid: "4242".into(),
             since: Some("Fri Dec 18 09:12:03 2026".into()),

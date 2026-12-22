@@ -19,7 +19,8 @@ its answer is lost. A `--jq` filter is not evaluated: such a
 call answers from `answers.json` (a list of {"args": [...], "out": "..."},
 matched when every listed word is in the call), else fails like gh with no
 network would. kitchn's one status query (`query KitchnStatus`) answers from
-`pulls.json` and `default-branch.json`.
+`pulls.json` and `default-branch.json`. A `gh-limit.json` makes GitHub refuse
+every call for its rate.
 """
 
 import fcntl
@@ -28,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WRITES = {"create", "edit", "comment", "close", "reopen", "merge", "review"}
@@ -257,13 +259,33 @@ def status(argv):
     answer = {"data": {"repository": repo}}
     if errors:
         answer["errors"] = errors
+    if "-i" in argv:
+        print("HTTP/2.0 200 OK\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4999\r\n"
+              f"X-Ratelimit-Reset: {int(time.time()) + 3600}\r\n\r")
     print(json.dumps(answer))
     return 1 if errors else 0
+
+
+def limited(argv):
+    """With a `gh-limit.json` ({"status", "headers", "message"}), GitHub
+    refuses every call that reaches it, as gh shows it; else None."""
+    limit = fixture("gh-limit.json")
+    if not limit or argv[:1] in (["auth"], ["config"]):
+        return None
+    if "-i" in argv:
+        heads = "".join(f"{k}: {v}\r\n" for k, v in limit["headers"].items())
+        print(f"HTTP/2.0 {limit['status']} Refused\n{heads}\r")
+        print(json.dumps({"message": limit["message"]}))
+    sys.stderr.write(f"gh: {limit['message']} (HTTP {limit['status']})\n")
+    return 1
 
 
 def main():
     argv = sys.argv[1:]
     append("gh-calls.jsonl", {"argv": argv, "token": os.environ.get("GH_TOKEN", "")})
+    refused = limited(argv)
+    if refused is not None:
+        return refused
     if argv[:1] == ["api"] and "query KitchnStatus(" in api_parts(argv)[1].get("query", ""):
         return status(argv)
     answered = accounts_call(argv)

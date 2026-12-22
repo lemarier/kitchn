@@ -6,6 +6,8 @@ const repository = "https://github.com/lemarier/kitchn";
 
 export default defineConfig({
   site: "https://getkitchn.com",
+  // The docs have no index of their own: their address opens the first page.
+  redirects: { "/docs": "/docs/start/introduction/" },
   // Screenshots of the dev server are for comparing designs: no toolbar.
   devToolbar: { enabled: false },
   // The players are imported only when a recording scrolls near. Bundled

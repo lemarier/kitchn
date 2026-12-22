@@ -136,7 +136,97 @@ impl Drop for Slot {
     }
 }
 
-/// A scratch kitchen; dropping it closes every pane it opened.
+/// One process of a kitchen, as `ps` lists it.
+#[derive(Debug, Clone)]
+pub struct Process {
+    /// Its process id.
+    pub pid: i64,
+    /// Its process group.
+    group: i64,
+    /// Its command line, and its environment where the system shows it.
+    pub command: String,
+}
+
+/// Every process on the machine (zombies aside) with its environment;
+/// `None` when `ps` could not list them.
+/// macOS hides that of its own programs (`sleep`, `sh`): those are found
+/// through the group of the kitchn or fake that started them.
+fn all_processes() -> Option<Vec<Process>> {
+    let list = if cfg!(target_os = "macos") {
+        "-axEww"
+    } else {
+        "axeww"
+    };
+    let ps = Command::new("ps")
+        .args([list, "-o", "pid=,pgid=,stat=,command="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let processes = String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (pid, rest) = l.trim_start().split_once(' ')?;
+            let (group, rest) = rest.trim_start().split_once(' ')?;
+            let (stat, command) = rest.trim_start().split_once(' ')?;
+            (!stat.starts_with('Z')).then_some(Process {
+                pid: pid.parse().ok()?,
+                group: group.parse().ok()?,
+                command: command.to_owned(),
+            })
+        })
+        .collect();
+    Some(processes)
+}
+
+/// The processes running for the kitchen at `root`: its path, which no
+/// other kitchen has, is in their command line or their environment.
+pub fn processes_of(root: &Path) -> Vec<Process> {
+    let root = root.display().to_string();
+    all_processes()
+        .unwrap_or_else(|| unreachable!("ps could not list the processes"))
+        .into_iter()
+        .filter(|p| p.command.contains(&root))
+        .collect()
+}
+
+/// Kills what runs for the kitchen at `root`, and whatever it starts
+/// meanwhile, until nothing is left; whether that was so within
+/// [`patience`]. It never panics: it runs as a failed test unwinds.
+///
+/// watch.pid is not enough to find the watcher by: it names nothing until
+/// the watcher claims it, and a kitchn still running in the background may
+/// start one later.
+fn kill_processes_of(root: &Path) -> bool {
+    let own = i64::from(std::process::id());
+    let mut clear = 0;
+    let root = root.display().to_string();
+    poll(|| {
+        let all = all_processes()?;
+        let own_group = all.iter().find(|p| p.pid == own).map(|p| p.group);
+        let mut found = false;
+        for p in all.iter().filter(|p| p.command.contains(&root)) {
+            found = true;
+            // Its group too, for the programs whose environment is hidden;
+            // never the tests' own group.
+            let target = if own_group.is_some_and(|g| g != p.group) {
+                format!("-{}", p.group)
+            } else {
+                p.pid.to_string()
+            };
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &target])
+                .stderr(Stdio::null())
+                .status();
+        }
+        // Twice in a row: `ps` can miss a process started as it lists.
+        clear = if found { 0 } else { clear + 1 };
+        (clear == 2).then_some(())
+    })
+    .is_some()
+}
+
+/// A scratch kitchen; dropping it stops every process it started, its panes
+/// and its watcher included, whether the test passed or panicked.
 pub struct Kitchen {
     dir: tempfile::TempDir,
     /// The repository's main checkout.
@@ -374,6 +464,9 @@ impl Kitchen {
             ("KR_CLAUDE_BIN".into(), at(fakes.join("claude"))),
             ("KR_CODEX_BIN".into(), at(fakes.join("codex"))),
             ("E2E_KITCHN".into(), env!("CARGO_BIN_EXE_kitchn").into()),
+            // The fake watcher ends with this process, should it be killed
+            // before it drops the kitchen.
+            ("E2E_HARNESS_PID".into(), std::process::id().to_string()),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ("GIT_CONFIG_GLOBAL".into(), at(root.join("gitconfig"))),
             ("KR_NO_COW".into(), "1".into()),
@@ -658,9 +751,9 @@ impl Kitchen {
             .args(["-TERM", &pid.to_string()])
             .stderr(Stdio::null())
             .status();
-        // Not `wait_for`: this runs when a kitchen is dropped, where a
-        // panic during a test's own would abort the suite.
-        let _ = poll(|| self.watcher_pid().is_none().then_some(()));
+        wait_for("the watcher to end", || {
+            self.watcher_pid().is_none().then_some(())
+        });
     }
 
     /// A task's questions (`questions.jsonl`).
@@ -841,6 +934,11 @@ impl Kitchen {
         write(&self.fakes().join("issues.json"), &issues.to_string());
     }
 
+    /// Serves these pull requests from the fake gh.
+    pub fn gh_pulls(&self, pulls: &Value) {
+        write(&self.fakes().join("pulls.json"), &pulls.to_string());
+    }
+
     /// `git args` in `dir`, with the kitchen's settings.
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
         let out = output_within(git_command(&self.root(), dir).args(args));
@@ -939,8 +1037,17 @@ impl Drop for Kitchen {
                     .status();
             }
         }
-        // The watcher runs in no pane, in a process group of its own.
-        self.stop_watcher();
+        // The watcher runs in no pane, and neither do the kitchns a command
+        // left in the background. Before the folder goes: one still running
+        // would create it again.
+        let root = self.dir.path().canonicalize();
+        let clear = root.is_ok_and(|r| kill_processes_of(&r));
+        // A second panic would abort the suite.
+        assert!(
+            clear || std::thread::panicking(),
+            "a process of {} could not be stopped",
+            self.dir.path().display()
+        );
     }
 }
 

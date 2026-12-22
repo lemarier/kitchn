@@ -13,7 +13,11 @@ const TASK: &str = "Add a basket to the shop";
 
 /// A kitchen whose commits are signed by its identity, its sous-chef open.
 fn signing_kitchen() -> Kitchen {
-    let k = Kitchen::new();
+    signing(Kitchen::new())
+}
+
+/// `k`, its commits signed by its identity and its sous-chef open.
+fn signing(k: Kitchen) -> Kitchen {
     let key = k.root().join("key");
     k.shell(&format!(
         "ssh-keygen -q -t ed25519 -N '' -C test -f '{}'",
@@ -152,6 +156,60 @@ fn rex_idle_before_the_turn_end_is_recorded_tells_the_sous_chef_once_per_head() 
     k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
     assert_eq!(told(&k, &id, &next), 1);
     assert_eq!(told(&k, &id, &head), 1);
+}
+
+#[test]
+fn work_that_goes_to_a_pull_request_is_never_sent_to_land() {
+    let k = signing(Kitchen::on_github());
+    let main = k.git(&k.repo, &["rev-parse", "main"]);
+    let pull = |head: &str| {
+        k.gh_pulls(&json!([{
+            "number": 12, "title": "Basket", "body": "", "state": "OPEN",
+            "url": "https://github.com/acme/shop/pull/12", "headRefOid": head,
+            "headRefName": "basket", "baseRefName": "main"
+        }]));
+    };
+    pull(&main);
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"await": "attached"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    k.kitchn(&["attach", &id, "12"]).ok("kitchn attach");
+    signal(&k, "attached");
+    let head = reported(&k, &wt);
+    let short: String = head.chars().take(8).collect();
+
+    // The stop hook's own check, with #12 at an older head.
+    assert_eq!(
+        results(&k, &id, 1),
+        [format!(
+            "ready for its pull request at {short}: sous-chef told"
+        )]
+    );
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let line = input
+        .lines()
+        .find(|l| l.contains(&format!("{id} is ready for its pull request:")))
+        .unwrap_or_else(|| unreachable!("not told: {input}"));
+    assert!(
+        line.contains("Open or update its pull request (#12 is open, without this work)")
+            && !line.contains("kitchn land"),
+        "{line}"
+    );
+    assert!(k.task(&id)["ready_head"].is_null(), "it does not land");
+
+    // Pushed: the watcher's check has nothing to tell.
+    pull(&head);
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    assert_eq!(
+        results(&k, &id, 2)[1],
+        format!("pull request #12 holds {short}: nobody told")
+    );
 }
 
 #[test]

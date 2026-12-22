@@ -38,6 +38,9 @@ updates:
       prefix: chore
       include: scope
 
+  # Security updates of indirect dependencies need pnpm 11.23 or later in
+  # package.json's packageManager: older ones ignore the version Dependabot asks
+  # for, and its job ends in "security_update_not_possible".
   - package-ecosystem: npm
     directory: /
     schedule:

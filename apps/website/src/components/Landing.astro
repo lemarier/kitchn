@@ -1,17 +1,38 @@
 ---
-import { Image } from "astro:assets";
+import { getImage, Image } from "astro:assets";
+import azureDevops from "../assets/marks/azure-devops.svg";
+import claudeSpark from "../assets/marks/claude-spark.svg";
 import githubBlack from "../assets/marks/github-black.svg";
 import githubWhite from "../assets/marks/github-white.svg";
+import gitlabBlack from "../assets/marks/gitlab-black.svg";
+import gitlabWhite from "../assets/marks/gitlab-white.svg";
+import openaiBlack from "../assets/marks/openai-black.svg";
+import openaiWhite from "../assets/marks/openai-white.svg";
 import rexIcon from "../assets/rex-icon.webp";
 // The landing page, kept small while kitchn is in development: the
 // headline and a recorded real cook at full width, the roles, the phone,
 // and how to install. Scenes are recorded terminal panes (scenes/*.json)
 // played in kitchn's own frames; the docs carry the rest.
 import { agentPrompt, build, rexDownload } from "../data/install";
-import { builtins, features, roles, tools } from "../data/kitchen";
+import { builtins, features, roles, type ToolMark, tools } from "../data/kitchen";
 import Site from "../layouts/Site.astro";
 import Scene from "./Scene.astro";
 import SuperlogicalMark from "./SuperlogicalMark.astro";
+
+// Drawn at 20 pixels; twice that for sharp screens.
+const rexMark = await getImage({ src: rexIcon, width: 40 });
+
+// Each tool's mark, as its owner publishes it. `size` is the width of the
+// whole file in pixels: some hold clear space around the mark, so they are
+// drawn larger for the marks themselves to come out the same size.
+const marks: Record<ToolMark, { src: string; dark?: string; size: number }> = {
+  rex: { src: rexMark.src, size: 20 },
+  claude: { src: claudeSpark.src, size: 18 },
+  openai: { src: openaiBlack.src, dark: openaiWhite.src, size: 36 },
+  github: { src: githubBlack.src, dark: githubWhite.src, size: 18 },
+  gitlab: { src: gitlabBlack.src, dark: gitlabWhite.src, size: 36 },
+  azure: { src: azureDevops.src, size: 20 },
+};
 
 // The phone scene's three moments, from the second each starts in the
 // recording (src/data/scenes/phone-board.json).
@@ -144,11 +165,18 @@ const moments = [
           tools.map((t) => (
             <li>
               <a class="tool" href={t.href}>
-                {t.mark === "rex" && <Image src={rexIcon} alt="" width={20} height={20} />}
-                {t.mark === "github" && (
+                {t.mark && (
                   <picture>
-                    <source srcset={githubWhite.src} media="(prefers-color-scheme: dark)" />
-                    <img src={githubBlack.src} alt="" width={18} height={18} loading="lazy" />
+                    {marks[t.mark].dark && (
+                      <source srcset={marks[t.mark].dark} media="(prefers-color-scheme: dark)" />
+                    )}
+                    <img
+                      src={marks[t.mark].src}
+                      alt=""
+                      width={marks[t.mark].size}
+                      height={marks[t.mark].size}
+                      loading="lazy"
+                    />
                   </picture>
                 )}
                 {t.name}
@@ -159,8 +187,8 @@ const moments = [
         }
       </ul>
       <p class="tool-marks">
-        GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions. Each
-        name and mark belongs to its owner, and none of them endorses kitchn.
+        Names and marks belong to their owners, and none of them endorses kitchn. GITLAB is a trademark of
+        GitLab Inc. in the United States and other countries and regions.
       </p>
     </div>
   </section>

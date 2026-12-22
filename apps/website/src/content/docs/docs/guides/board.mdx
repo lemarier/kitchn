@@ -20,7 +20,7 @@ it would do. The flag is left out of `kitchn board --help`. The recordings on
 this page are of it.
 
 The top line shows the views with their counts (open tasks, ready issues,
-open questions, running jobs, pending memory), then, on the right, the
+open questions, open to-dos, running jobs, pending memory), then, on the right, the
 sous-chefs, what is left of Claude's and Codex's usage, free disk and how old
 the last read is. Rex's pane title already names the project, so only the
 board of every project starts with its name. Below it the view; then a status line with
@@ -37,6 +37,7 @@ views in this order; a click on a view's name opens it:
 | Tasks | What needs you, what works and what settled, beside the focused item. |
 | Issues | What `kitchn next` ranks: ready issues first, then the ones that wait and why. |
 | Questions | Open questions for you, one at a time, with an answer box. |
+| To-do | What only you can do, the soonest due first. |
 | Jobs | Background commands the agents started with `kitchn job start`. |
 | Memory | The project context, its memory files and the facts workers proposed. |
 | Setup | Your settings, as a form. |
@@ -185,6 +186,26 @@ Ctrl-O and Ctrl-C do the same (and are taps on the key bar).
 See [Questions](/docs/guides/questions/) for how questions reach the board
 and why each is answered once.
 
+## To-do
+
+The To-do view lists what only you can do: renew a domain, approve a payment,
+sign in somewhere. Each line has when it is due (red once it is past), its
+number, what to do and the task it is about. The soonest due comes first, then
+the ones without a due time; done ones fold into one line at the end.
+
+You and the sous-chef add and tick them; a cook only proposes one to its
+sous-chef. The view only shows: `r` reads it again. From a terminal in the
+project:
+
+```sh
+kitchn todo add "renew the acme.dev domain" --due 3d
+kitchn todo list
+kitchn todo done 3
+```
+
+`--due` takes a span (`45m`, `2h`, `3d`) or a UTC time (`2026-12-22T09:00Z`),
+`--about <task>` names the task, and `list --all` shows the done ones too.
+
 ## Jobs
 
 Agents start long background commands (a script that posts for hours, a
@@ -267,8 +288,8 @@ shape:
   Codex's at the right, under More. Disk moves to the System view. A
   sous-chef that is not running says so under usage, in the warning colour
   (`○ sous-chef off`, `? sous-chef unknown`); a running one shows nothing.
-- Jobs, Memory, Setup and System wait behind **More**. It opens a page of
-  four entries; press 1 to 4, or tap one, and Esc or `‹ back` returns. While
+- To-do, Jobs, Memory, Setup and System wait behind **More**. It opens a page of
+  five entries; press 1 to 5, or tap one, and Esc or `‹ back` returns. While
   one of them shows, the tab reads `More › Jobs` (or `› Jobs` when that does
   not fit).
 - The key bar shows every key, on as many rows as it takes, with the keys a

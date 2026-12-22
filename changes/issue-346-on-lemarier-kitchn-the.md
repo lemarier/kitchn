@@ -1,0 +1,1 @@
+- The docs explain the board's To-do tab, and who is told when a job ends.

@@ -126,6 +126,12 @@ const moments = [
           builtins.map((b) => (
             <li>
               <strong>{b.title}.</strong> {b.text}
+              {b.extra && (
+                <>
+                  {" "}Optional: <a href={b.extra.href}>{b.extra.name}</a> (<code>{b.extra.install}</code>){" "}
+                  {b.extra.does}
+                </>
+              )}
             </li>
           ))
         }

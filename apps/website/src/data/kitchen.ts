@@ -60,9 +60,15 @@ export const features: Feature[] = [
     href: "/docs/guides/questions/",
   },
   {
+    command: "kitchn todo",
+    title: "Your own list, on the board",
+    text: "What only you can do, such as a payment or a sign-in, waits on the To-do tab, the soonest due first.",
+    href: "/docs/guides/board/#to-do",
+  },
+  {
     command: "kitchn land",
     title: "Only reviewed work lands",
-    text: "Fixed checks, your project's checks and a read-only pass run on the branch. It is pushed only when all of them hold.",
+    text: "Fixed checks, your project's checks and a read-only pass must hold before the push. Several branches can land as one batch, with one combined check.",
     href: "/docs/guides/land/",
   },
   {
@@ -72,10 +78,22 @@ export const features: Feature[] = [
     href: "/docs/guides/sous-chef/",
   },
   {
-    command: "kitchn attach",
-    title: "Adopt a pull request",
-    text: "Tie a pull request that already exists to a cook, and kitchn follows it from there.",
-    href: "/docs/guides/adopt/",
+    command: "kitchn expedite",
+    title: "A desk for pull requests",
+    text: "Reviews queue and run two at a time, with a second read after the author's fixes. They post only on your yes.",
+    href: "/docs/reference/review-desk/",
+  },
+  {
+    command: "kitchn identity",
+    title: "One identity per project",
+    text: "Each project has its own GitHub account and commit author, and its commits are signed when you set signing.",
+    href: "/docs/guides/code-hosts/#github-accounts",
+  },
+  {
+    command: "kitchn job",
+    title: "Long commands report back",
+    text: "A build or a script runs in the background and shows on the board. The cook that started it is told how it ended.",
+    href: "/docs/guides/jobs/",
   },
   {
     command: "kitchn remember",
@@ -93,13 +111,25 @@ export const features: Feature[] = [
 
 /** The small things kitchn does without being asked, each checked against
  *  the code: the setting or module named in the comment. */
-export type Builtin = { title: string; text: string };
+export type Builtin = {
+  title: string;
+  text: string;
+  /** An optional tool that adds to it, and the command that installs it. */
+  extra?: { name: string; href: string; install: string; does: string };
+};
 
 export const builtins: Builtin[] = [
-  // repo.rs: git-cow worktrees; config.rs: warmTarget.
+  // warm.rs: a clone of the nearest warm target/, with its mtimes.
   {
     title: "Cooks start warm",
-    text: "With git-cow, a cook's worktree is a copy-on-write clone, build output and all.",
+    text: "A new worktree starts from a copy-on-write clone of a recent Cargo build when there is one, and rebuilds only what changed.",
+    // repo.rs: git-cow makes the worktree when it is on PATH.
+    extra: {
+      name: "git-cow",
+      href: "https://github.com/gabrielkoerich/git-cow",
+      install: "cargo install git-cow",
+      does: "clones the worktree's files the same way.",
+    },
   },
   // launch.rs: CARGO_BUILD_JOBS and RUST_TEST_THREADS per agent.
   {
@@ -116,10 +146,10 @@ export const builtins: Builtin[] = [
     title: "A spare agent",
     text: "When Codex is out of credits, a read-only check runs with Claude, and says so.",
   },
-  // config.rs: askGuard.
+  // ready.rs: told once per head, by the stop hook or the watcher.
   {
-    title: "Questions go to the board",
-    text: "A worker that asks in its terminal is sent back to ask with kitchn ask.",
+    title: "Finished work is noticed",
+    text: "When a cook's branch is ready to land, the board shows it and the sous-chef is told.",
   },
   // heartbeat.rs.
   {

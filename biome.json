@@ -6,7 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["apps/**", "!**/dist", "!**/.astro", "!**/.wrangler"]
+    "includes": ["apps/**", "!**/dist", "!**/.astro", "!**/.wrangler", "!**/assets/marks"]
   },
   "formatter": {
     "indentStyle": "space",

@@ -1,12 +1,14 @@
 ---
 import { Image } from "astro:assets";
+import githubBlack from "../assets/marks/github-black.svg";
+import githubWhite from "../assets/marks/github-white.svg";
 import rexIcon from "../assets/rex-icon.webp";
 // The landing page, kept small while kitchn is in development: the
 // headline and a recorded real cook at full width, the roles, the phone,
 // and how to install. Scenes are recorded terminal panes (scenes/*.json)
 // played in kitchn's own frames; the docs carry the rest.
 import { agentPrompt, build, rexDownload } from "../data/install";
-import { builtins, features, roles } from "../data/kitchen";
+import { builtins, features, roles, tools } from "../data/kitchen";
 import Site from "../layouts/Site.astro";
 import Scene from "./Scene.astro";
 import SuperlogicalMark from "./SuperlogicalMark.astro";
@@ -136,6 +138,30 @@ const moments = [
           ))
         }
       </ul>
+      <h4 class="builtins-title">Works with</h4>
+      <ul class="builtin-list">
+        {
+          tools.map((t) => (
+            <li>
+              <a class="tool" href={t.href}>
+                {t.mark === "rex" && <Image src={rexIcon} alt="" width={20} height={20} />}
+                {t.mark === "github" && (
+                  <picture>
+                    <source srcset={githubWhite.src} media="(prefers-color-scheme: dark)" />
+                    <img src={githubBlack.src} alt="" width={18} height={18} loading="lazy" />
+                  </picture>
+                )}
+                {t.name}
+              </a>
+              <span>{t.text}</span>
+            </li>
+          ))
+        }
+      </ul>
+      <p class="tool-marks">
+        GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions. Each
+        name and mark belongs to its owner, and none of them endorses kitchn.
+      </p>
     </div>
   </section>
 

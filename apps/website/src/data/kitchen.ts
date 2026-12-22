@@ -1,3 +1,5 @@
+import { rexDownload } from "./install";
+
 // The landing page's roles. Each links to its card in the docs
 // (src/lib/roles.ts reads roles/*.md).
 
@@ -170,5 +172,65 @@ export const builtins: Builtin[] = [
   {
     title: "No secrets in the logs",
     text: "Tokens, keys and credentialed URLs never reach kitchn's logs or records.",
+  },
+];
+
+/** The tools kitchn works with, each linked to its official page. A mark
+ *  shows only where its owner's terms allow it; the others go by name. */
+export type Tool = {
+  name: string;
+  href: string;
+  /** What kitchn does with it, checked against the module in the comment. */
+  text: string;
+  mark?: "rex" | "github";
+};
+
+export const tools: Tool[] = [
+  // setup.rs: needed. The icon is the one in Superlogical's press kit.
+  {
+    name: "Rex",
+    href: rexDownload,
+    text: "Required. kitchn runs inside it, and each cook gets its own tab.",
+    mark: "rex",
+  },
+  // setup.rs: needed; config.rs: the stations' default agents. Anthropic's
+  // terms ask for written permission to show its marks.
+  {
+    name: "Claude Code",
+    href: "https://claude.com/claude-code",
+    text: "Required. The default agent for the sous-chef and the cooks.",
+  },
+  // setup.rs: optional. OpenAI's terms ask for permission too.
+  {
+    name: "Codex",
+    href: "https://openai.com/codex/",
+    text: "Optional. Inspects Claude's work and reviews pull requests, or cooks if you choose.",
+  },
+  // code_host.rs. The Invertocat, unmodified, from brand.github.com, which
+  // allows it to say that a project integrates with GitHub.
+  {
+    name: "GitHub",
+    href: "https://cli.github.com",
+    text: "Issues, pull requests and checks, through gh.",
+    mark: "github",
+  },
+  // code_host.rs. GitLab allows its name, not its logos, and asks for the
+  // symbol and the statement under the list.
+  {
+    name: "GitLab™",
+    href: "https://docs.gitlab.com/cli/",
+    text: "Issues, merge requests and pipelines, through glab.",
+  },
+  // azure.rs. Microsoft's logos need a license.
+  {
+    name: "Azure DevOps",
+    href: "https://learn.microsoft.com/en-us/azure/devops/cli/",
+    text: "Work items, pull requests and their build checks, through az.",
+  },
+  // repo.rs. It has no mark.
+  {
+    name: "git-cow",
+    href: "https://github.com/gabrielkoerich/git-cow",
+    text: "Optional. Makes a cook's worktree a copy-on-write clone of a warm one.",
   },
 ];

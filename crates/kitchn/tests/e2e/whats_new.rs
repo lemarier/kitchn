@@ -25,11 +25,11 @@ fn announced(k: &Kitchen) -> String {
         .to_owned()
 }
 
-/// Makes the sous-chef look as if it last received an older kitchn: its
+/// Makes the sous-chef look as if it last received kitchn `from`: its
 /// record says so, and it holds no delivered note for this build.
-fn age(k: &Kitchen) {
+fn last_heard(k: &Kitchen, from: &str) {
     let dir = k.kr_home().join("sous").join(PROJECT);
-    fs::write(dir.join("announced"), "0.0.1\n").unwrap_or_else(|e| unreachable!("{e}"));
+    fs::write(dir.join("announced"), format!("{from}\n")).unwrap_or_else(|e| unreachable!("{e}"));
     match fs::remove_file(dir.join("delivered").join(format!("news.{BUILD}"))) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -83,7 +83,7 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
         let list = k.kitchn(&["souschef", "list"]).ok("kitchn souschef list");
         list.stdout.contains("\"pane\": \"running\"").then_some(())
     });
-    age(&k);
+    last_heard(&k, "0.0.0");
     restart_watcher(&k);
     let told = wait_for("the note in the sous-chef's pane", || {
         let input = sous_input(&k);
@@ -106,9 +106,10 @@ fn a_newer_build_tells_the_sous_chef_once_and_an_off_one_on_its_start() {
         sous_input(&k)
     );
 
-    // Off while the update lands: nothing typed; its next start carries it.
+    // Off while the update lands, from a build numbered higher: nothing
+    // typed; its next start carries it.
     k.kitchn(&["souschef", "off"]).ok("kitchn souschef off");
-    age(&k);
+    last_heard(&k, "999.0.0");
     restart_watcher(&k);
     k.agents(&json!([{"when": note(), "do": [{"stop": "Told the cooks."}]}]));
     let starts = k.agent_runs().len();

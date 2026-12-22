@@ -44,7 +44,7 @@ const DELIVERING: &str = "delivering";
 
 /// How long a teller waits for another kitchn holding the sous-chef; past
 /// it, the line waits in the outbox for the next drain.
-const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a delivered marker is kept: past it, each kind's own record
 /// (the announced version, the told ledger, the context run) stops repeats.
@@ -457,6 +457,35 @@ pub fn tell_sous(
 #[must_use]
 pub fn waiting(sous: &Sous<'_>, key: &Key) -> bool {
     sous.dir().join(OUTBOX).join(format!("{key}.json")).exists()
+}
+
+/// Update notes waiting in `dir`'s outbox for a build other than `current`.
+fn other_news(dir: &Path, current: Version) -> Result<Vec<Key>> {
+    let mut keys = queued_keys(dir)?;
+    keys.retain(|key| matches!(key, Key::News(v) if *v != current));
+    Ok(keys)
+}
+
+/// Whether an update note for a build other than `current` waits in
+/// `sous`'s outbox.
+///
+/// # Errors
+/// When the outbox cannot be read.
+pub fn other_news_waits(sous: &Sous<'_>, current: Version) -> Result<bool> {
+    Ok(!other_news(&sous.dir(), current)?.is_empty())
+}
+
+/// Drops the update notes waiting in `sous`'s outbox for a build other than
+/// `current`, for a caller that holds the sous-chef's lock.
+///
+/// # Errors
+/// When the outbox cannot be read or a note cannot be removed.
+pub fn drop_other_news(sous: &Sous<'_>, current: Version, _held: &Held<'_>) -> Result<()> {
+    let dir = sous.dir();
+    for key in other_news(&dir, current)? {
+        remove_if_there(&dir.join(OUTBOX).join(format!("{key}.json")))?;
+    }
+    Ok(())
 }
 
 /// Keeps `text` from `from` under `key` in `sous`'s outbox without

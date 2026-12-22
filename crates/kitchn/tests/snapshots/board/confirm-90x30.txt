@@ -1,0 +1,30 @@
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
+──────────────────────────────────────────────────────────────────────────────────────────
+ NEEDS YOU                                                                              3
+ ▌? Q3  cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) a…   24m
+  ✗ #39   dark mode for the settings page                                              2h
+  ↑ #35   Paginate the audit log endpoint, cursor-based                               25m
+
+ WORKING                                                                                6
+  ? #44   export invoices as csv                                                      12m
+  ● Rename the export settings page to "Exports"; keep the old URL working            38m
+  ● #37   Fix the flaky login-redirect test: it races the session cookie               2m
+  ╭ Answer Q3? ────────────────────────────────────────────────────────────────────────╮m
+  │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open  │m
+  │ its pull request?                                                                  │m
+──│                                                                                    │──
+ Q│ Answer Q3 with: not yet                                                            │o
+  │                                                                                    │
+ c│ Enter send · Esc back                                                              │
+ p╰────────────────────────────────────────────────────────────────────────────────────╯
+ ↓ more below: ⇧↓ scrolls · what a yes sends:
+ cook #35 · dana/paginate-the-audit-log-endpoint
+ 3 commits on a branch never pushed  ·  3 files +246 −37
+
+ ── your answer
+   1. push and open the PR  recommended
+ ❯ 2. not yet
+   3. type your own answer
+
+ ⏎ send   esc back   ⌃c quit

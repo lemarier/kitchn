@@ -1,0 +1,50 @@
+ Tasks · Issues 3 · Questions         More ›
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
+────────────────────────────────────────────
+  Nothing needs you and nothing is cooking
+
+  n  cook an issue or a written task
+  ]  Issues: 3 ready to cook
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ n new cook   / search   f filter
+ [ ] views   u system   r refresh   q quit

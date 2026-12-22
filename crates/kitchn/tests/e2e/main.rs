@@ -1,0 +1,39 @@
+//! End-to-end tests: the real `kitchn` binary through whole workflows, with
+//! fake `rex`, agents and `gh` and no network (see README.md).
+
+mod harness;
+#[path = "../../../kitchn-core/src/test_exe.rs"]
+mod test_exe;
+
+mod adopt;
+mod approvals;
+mod ask_guard;
+mod closed_stdout;
+mod context;
+mod cook_to_done;
+mod disk;
+mod failed_start;
+mod fix_race;
+mod github;
+mod human_output;
+mod identity;
+mod inspection_ends;
+mod jobs;
+mod land;
+mod load;
+mod memory;
+mod messages;
+mod new_project;
+mod questions;
+mod refresh;
+mod research;
+mod restart;
+mod review_desk;
+mod run_ends;
+mod safety;
+mod secrets;
+mod ssh_alias;
+mod subagents;
+mod sync;
+mod warm;
+mod whats_new;

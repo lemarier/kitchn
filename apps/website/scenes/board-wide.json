@@ -1,0 +1,66 @@
+{
+  "frame": "window",
+  "title": "acme · kitchn",
+  "tabs": ["kitchen"],
+  "activeTab": 0,
+  "layout": {
+    "row": [
+      {
+        "pane": "board"
+      }
+    ]
+  },
+  "alt": "kitchn's demo board, with made-up tasks, on a wide terminal, stepping through its lanes: a cook fixing after its inspection, with its stages, report, commits and activity beside the list.",
+  "record": {
+    "seconds": 16,
+    "panes": {
+      "board": {
+        "cols": 112,
+        "rows": 30,
+        "command": ["kitchn", "board", "--demo"],
+        "steps": [
+          {
+            "at": 2.0,
+            "keys": "\u001b[B"
+          },
+          {
+            "at": 3.2,
+            "keys": "\u001b[B"
+          },
+          {
+            "at": 4.4,
+            "keys": "\u001b[B"
+          },
+          {
+            "at": 5.6,
+            "keys": "\u001b[B"
+          },
+          {
+            "at": 6.8,
+            "keys": "\u001b[B"
+          },
+          {
+            "at": 12.0,
+            "keys": "\u001b[A"
+          },
+          {
+            "at": 12.4,
+            "keys": "\u001b[A"
+          },
+          {
+            "at": 12.8,
+            "keys": "\u001b[A"
+          },
+          {
+            "at": 13.2,
+            "keys": "\u001b[A"
+          },
+          {
+            "at": 13.6,
+            "keys": "\u001b[A"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask  Base   Tests   Submit
+
+  Which base branch?
+  ❯ 1. main
+       Use the main branch as the base.
+    2. release
+       Use the release branch as the base.
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

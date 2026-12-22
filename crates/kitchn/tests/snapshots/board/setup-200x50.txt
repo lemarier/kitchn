@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup         ● sous-chef   claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00   182 GB free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  YOU
+  ▌ GitHub account  ‹ dana-acme ›                                                                                                                                                               global
+    Branch prefix   dana/                                                                                                                                                                       global
+    Review guide    none                                                                                                                                                                          acme
+
+  STATIONS            agent     model
+    Sous-chef         claude    — opus                                                                                                                                           kitchn default (opus)
+    Cook              codex     gpt-6-sol                                                                                                                                 acme (global: claude sonnet)
+    Inspector         codex     — gpt-6-sol                                                                                                                                                     global
+    Expediter         codex     — gpt-6-sol                                                                                                                                 kitchn default (gpt-6-sol)
+    Commis            claude    — sonnet                                                                                                                                       kitchn default (sonnet)
+    Gardener          claude    — sonnet                                                                                                                                       kitchn default (sonnet)
+    Pass              claude    — sonnet                                                                                                                                       kitchn default (sonnet)
+    Quick             cook's    — sonnet or gpt-6-luna                                                                                                           kitchn default (sonnet or gpt-6-luna)
+    — a default, not set here; the inspector takes the agent that did not write it
+
+  TOOLS  all found
+    ✓ rex  ✓ git  ✓ gh  ✓ claude  ✓ codex
+
+  GITHUB ACCOUNTS  2
+    ● dana-acme  gh's active account
+    ○ dana-personal
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  The gh login kitchn and its agents use (gh auth login adds one).
+
+
+ ↑↓ move   ←→ choose   ⌃s save   esc discard   [ ] views   u system

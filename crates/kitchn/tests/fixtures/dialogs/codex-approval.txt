@@ -1,0 +1,17 @@
+› Run the release checks for acme
+
+• Running just check
+
+────────────────────────────────────────────────────────────────────────────────
+
+  Would you like to run the following command?
+
+  Reason: write outside the workspace
+
+  $ touch /tmp/acme/outside.txt
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `touch` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

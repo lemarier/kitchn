@@ -1,0 +1,36 @@
+ Tasks  Issues 3  Questions  To-do 3  Jobs 2  Memory 2  Setup                              ● sous-chef      182 GB free
+ claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Nothing needs you and nothing is cooking.
+
+  n  cook an issue or a written task
+  ]  Issues: 3 ready to cook
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ n new cook   / search   f filter   [ ] views   u system   r refresh   q quit

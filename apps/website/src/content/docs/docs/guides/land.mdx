@@ -1,0 +1,194 @@
+---
+title: Land a cook's branch
+description: "How kitchn land pushes a reviewed branch onto its target: the recorded review, the fixed checks, your project's checks, the pass, and what a send back does."
+---
+
+import Scene from "../../../../components/Scene.astro";
+
+`kitchn land` pushes a cook's finished branch onto its target branch on
+origin. It does not open a pull request and it does not merge one. It runs
+checks on the history first, and it pushes only when all of them hold.
+
+<Scene name="land" width={880} />
+
+A real landing, recorded on a made-up shop and sped up: the sous-chef has
+reviewed the cook's branch, Dana runs `kitchn land`, the project's tests run
+in a clean worktree, the pass judges the history, and the commit lands on
+main.
+
+The target is the branch the cook started from. `--onto <branch>` names
+another one. The branch must already exist on origin: landing creates none.
+
+## Record the review first
+
+Landing pushes only a commit that someone reviewed. The sous-chef records
+which commit that is, once it has read the cook's work and the inspection:
+
+```sh
+kitchn land acme-web-fix-the-login-redirect --reviewed 3f9c2a1
+```
+
+This prints `reviewed head <sha> for main` and lands nothing. It stores the
+full commit hash, the target branch and origin's URL on the cook's record.
+
+Only the sous-chef of the cook's own project can record a review, and only
+from its own pane. Your terminal, a cook and another project's sous-chef are
+all refused. The reason is that the review is what authorizes the push: a
+cook that could record its own review would approve itself.
+
+The record is tied to what was reviewed:
+
+- A different target branch needs a new record: `--reviewed <sha> --onto
+  <branch>`.
+- If origin's URL changed since, the record no longer holds.
+- At landing time, the branch's tree must equal the reviewed commit's tree.
+  Any change to the content needs a new review. Rewriting commits without
+  changing the content does not.
+
+`--reviewed` cannot be combined with `--dry-run` or `--decided`.
+
+## What `kitchn land` does
+
+```sh
+kitchn land acme-web-fix-the-login-redirect
+```
+
+Only a cook's branch lands. The steps run in this order, and a refusal
+stops the run. Refusals print as `kitchn: <task> does not land:` with one
+line per reason, and the command exits with status 1.
+
+### 1. Fixed checks
+
+kitchn first folds each `fixup!` or `squash!` commit into the one it
+repairs, in a throwaway checkout, and signs again what was signed. A commit
+already pushed is never folded into. Then it looks at origin and the history,
+without an agent:
+
+- The review is recorded for this target and this origin, and the branch's
+  tree is the reviewed tree.
+- A branch behind the target is rebased onto it later, so it is refused only
+  when its commits are already on origin.
+- Commits already pushed on the cook's branch are not rewritten.
+- No commit is a merge commit, so every added line can be read.
+- There is something to land, and at most 500 commits.
+
+Then each commit is checked, the message and the lines it adds:
+
+| Check | Refused when |
+| --- | --- |
+| Subject | It is not a Conventional Commit of at most 72 characters. The type is one of `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`, `style` or `revert`; a scope in parentheses and `!` are allowed; the text after `: ` starts in lowercase and does not end with a period. |
+| AI attribution | A message line credits an AI tool or links an agent's session: `Co-authored-by:`, `generated with`, the robot emoji, a Claude or Codex session link. Code that merely contains these words is not checked. |
+| Deny-listed names | The message or an added line contains a name from `denyNames`, case ignored. |
+| Secrets | The message or an added line looks like a private key header, a GitHub or GitLab token, an Anthropic key, a Slack token or an AWS access key. The line is not printed back. |
+| Why-bodies | A body line (not the subject) talks about the review instead of the change: "review round", "review finding", "as the review asked", "as ordered by the sous-chef", "second round" and the like. "As ordered" alone is fine. Say why the code changes. Role names such as the sous-chef do not count. |
+
+Each commit not yet on origin must also be made, committed and signed as the
+project's identity (`kitchn identity show`). A project without one goes by
+git's `user.name`, `user.email` and `commit.gpgsign` for the checkout. An adopted pull request keeps its authors.
+
+A cook runs these checks, and the per-commit check, before it reports:
+`kitchn land <task> --commits`. It needs no recorded review, runs no agent
+and pushes nothing. When the branch is behind the target, it also tries the
+rebase, so a conflict shows before landing.
+
+Each problem prints the short hash, the place (`message line 3` or
+`src/login.ts:41`) and the rule it broke.
+
+Set `denyNames` in [settings](/docs/reference/settings/) to the names that
+must stay in the house, such as client names. It is empty by default.
+
+### 2. Your project's checks
+
+If nothing was refused so far, kitchn checks out the head in a clean
+worktree under the task's folder and runs your checks there, with a
+reduced environment. It uses `just check` when the repository's justfile
+has a `check` recipe. Otherwise it runs the `checkCommand` setting with
+`sh -c`. With neither, the cook does not land:
+
+```
+no check to run on 3f9c2a1: the justfile has no `check` recipe and no
+checkCommand is set (kitchn config edit: "checkCommand": "<command>",
+globally or under projects.<name>)
+```
+
+A failing command, or one that cannot start, refuses the landing.
+
+### 3. The pass
+
+Next, a read-only agent reads the whole history (`git log -p` of the
+commits to land, in pages when it is long) and lists everything it finds.
+Later runs, until the task lands, only check that list against what changed:
+a finding that is new on a commit whose patch it had read does not count,
+and kitchn prints it. Its last message must hold a line `Verdict: pass` or
+`Verdict: send back` with reasons.
+
+A send back stops the landing. So does an agent that fails or gives no
+verdict: missing evidence is never a pass. The pass writes its brief and
+verdict under the task's `pass` folder.
+
+### 4. The push
+
+On a pass, kitchn pushes the head to the target without force. A target
+that moved since the fetch refuses the push. It then asks origin what it
+serves and fails if that is not the pushed commit. It prints:
+
+```
+acme-web-fix-the-login-redirect landed: 2 commits onto main at 3f9c2a1...
+To install it, in a checkout of main at 3f9c2a1:
+  just install
+```
+
+The install lines come from the landed code: `just install` when the
+justfile has an `install` recipe, else `cargo install --locked --path
+crates/<name>` for each crate that has a `src/main.rs`, else `Nothing to
+install`. kitchn installs nothing itself.
+
+## When the pass sends a task back
+
+Nothing is pushed. kitchn prints the reasons, adds a line to the task's
+activity and tells the project's sous-chef with the reasons in the message.
+The command exits with status 1. The sous-chef then has the cook change the
+history, has it reviewed again and records a new reviewed head.
+
+Each send back, and each missing verdict, counts. After two, the pass no
+longer decides alone. The next send back tells the sous-chef that it must
+decide: tell the cook what to change, or land over the pass.
+
+## `--decided`
+
+```sh
+kitchn land acme-web-fix-the-login-redirect --decided "the pass wants a rewrite we judged not worth it: ..."
+```
+
+`--decided <why>` lands over the pass's send back and records why in the
+task's history and activity. Two limits:
+
+- Only the project's sous-chef can use it, from its own pane.
+- Only after the pass has sent that task back twice. Before that, kitchn
+  refuses and says the pass still decides.
+
+The fixed checks and your project's checks still run, and the pass still
+runs. `--decided` overrides only its send back. A reason is required.
+
+## `--dry-run`
+
+```sh
+kitchn land acme-web-fix-the-login-redirect --dry-run
+```
+
+Runs the fixed checks, your checks and the pass, and pushes nothing. On
+success it prints `would land: 2 commits onto main at 3f9c2a1 (dry run:
+nothing pushed)`. A dry run is a real run of the pass: its verdict joins the
+task's history, and a send back tells the sous-chef and counts toward the
+two.
+
+## Options
+
+| Option | What it does |
+| --- | --- |
+| `--onto <branch>` | Land on this branch of origin instead of the cook's base. |
+| `--reviewed <sha>` | Record the reviewed head and land nothing. Sous-chef only. |
+| `--commits` | Run only the fixed checks and the per-commit check, reviewed or not; push nothing. |
+| `--dry-run` | Run the checks and the pass; push nothing. |
+| `--decided <why>` | Land over the pass's send back, after two. Sous-chef only. |
+| `--verbose` | On an error, print each cause, not only the first and the last. |

@@ -1,21 +1,26 @@
 ---
-title: Two-minute setup
-description: Install kitchn, give it to your agents, point it at Orca and run one real order from issue to merge.
+title: Your first kitchen
+description: Install kitchn, set it up, start it in a repository, cook a first task, watch it on the board, and land it.
 tableOfContents: false
 ---
 
 import QuickstartSteps from "../../../../components/QuickstartSteps.astro";
 
-Five steps from nothing to a brigade working one of your issues. Nothing here
-starts a worker, creates a label or uses a credential until you say so, and
-kitchn never writes a file into your repository. Parts marked **intended
-output** show how a step will look once its feature ships.
+Six steps from nothing to a finished task pushed. You need macOS with Rex,
+Claude Code logged in, git, and the CLI for your code host (`gh`, `glab` or
+`az`). [Install](/docs/start/install/) lists them. kitchn is in development:
+there is no release yet, so step 1 builds it from source.
+
+Nothing here starts an agent until you say so, and nothing is pushed or posted
+without your yes for that one action. The examples use a made-up project,
+`acme-web`.
 
 <QuickstartSteps />
 
 ## Next
 
-- What a house holds and who may change it: [Houses](/docs/concepts/houses/).
-- Start new repositories from a house template: [Templates](/docs/guides/templates/).
-- Update pinned guidance safely: [Pins and recovery](/docs/guides/pins-and-recovery/).
-- Every command and exit code: [CLI reference](/docs/reference/cli/).
+- What the board shows: [The board](/docs/guides/board/).
+- How questions reach you and how answers go back: [Questions](/docs/guides/questions/).
+- Cooks, inspections, fixes and pushing: [Working with the sous-chef](/docs/guides/sous-chef/).
+- GitLab, Azure DevOps, plain git and folders of repositories: [Code hosts and workspaces](/docs/guides/code-hosts/).
+- Every command: [CLI reference](/docs/reference/cli/).

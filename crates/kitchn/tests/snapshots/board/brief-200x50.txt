@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup         ● sous-chef   claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00   182 GB free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ NEEDS YOU                                                    3 │ ‹ back                                                                                                               brief · acme-i37
+  ? Q3  cook #35 is sound. Push dana/paginate-the-audit-…   24m │
+  ✗ #39   dark mode for the settings page                    2h │ ── ~/.kitchn-rex/tasks/acme-i37/brief.md ──
+  ↑ #35   Paginate the audit log endpoint, cursor-based     25m │
+                                                                │ Cook brief: acme-co/acme
+ WORKING                                                      6 │
+  ? #44   export invoices as csv                            12m │ - Worktree: ~/.kitchn-rex/worktrees/acme/acme-i37
+  ● Rename the export settings page to "Exports"; keep t…   38m │ - Branch: dana/acme-i37 (from origin/main at 4f2a9c1)
+ ▌● #37   Fix the flaky login-redirect test: it races th…    2m │
+  ● #41   Add a rate limiter to the API gateway (100 req…    1m │ Your role
+  ● #42   move billing webhooks onto the job queue           6m │
+  ● PR #118 review                                           3m │ Implement one owned task within its paths and authority. Read the repository's instructions before editing.
+                                                                │
+ SETTLED  f shows                                             2 │ Tests
+                                                                │
+                                                                │ Run format, lint and the tests your change can affect:
+                                                                │
+                                                                │ ```
+                                                                │ cargo test -p gateway --test limiter -- --nocapture
+                                                                │ ```
+                                                                │
+                                                                │ 1. Write the failing test first.
+                                                                │ 2. Make it pass, then run the whole package's tests once more before committing.
+                                                                │
+                                                                │ Issue
+                                                                │
+                                                                │ Fix the flaky login-redirect test: it races the session cookie
+                                                                │ https://github.com/acme-co/acme/issues/37
+                                                                │
+                                                                │ The owner wants it done this week; ask with kitchn ask if anything is unclear.
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+
+ esc back   [ ] views   q quit

@@ -1,0 +1,55 @@
+{
+  "frame": "window",
+  "tabs": ["cook: add discounted total cents code"],
+  "activeTab": 0,
+  "layout": {
+    "row": [
+      {
+        "pane": "cook"
+      },
+      {
+        "pane": "board"
+      }
+    ]
+  },
+  "alt": "A real cook on a made-up shop, sped up six times: Codex, in its own tab, reads its brief, adds a discount function and its tests to the cart, commits, and asks for an inspection. Beside it, kitchn's board follows the task to ready for PR, inspected sound.",
+  "record": {
+    "seconds": 360,
+    "every": 1.0,
+    "pace": {
+      "speed": 6,
+      "maxGap": 1.2,
+      "minGap": 0.5
+    },
+    "config": {
+      "owner": "Dana",
+      "branchPrefix": "dana/",
+      "stations": {
+        "sousChef": {
+          "agent": "codex"
+        },
+        "cook": {
+          "agent": "codex"
+        }
+      }
+    },
+    "setup": [
+      "git init -q --bare ../origin.git && git remote add origin ../origin.git && git push -q origin main",
+      "kitchn cook \"add discounted(total_cents, code) to storefront/cart.py: the code SAVE10 takes 10% off, rounded down to the cent, and any other code raises ValueError; with tests\""
+    ],
+    "panes": {
+      "cook": {
+        "cols": 92,
+        "rows": 32,
+        "attach": {
+          "window": "cook:"
+        }
+      },
+      "board": {
+        "cols": 70,
+        "rows": 32,
+        "command": ["kitchn", "board"]
+      }
+    }
+  }
+}

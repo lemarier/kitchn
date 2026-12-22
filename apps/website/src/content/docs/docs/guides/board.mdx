@@ -1,0 +1,306 @@
+---
+title: The board
+description: "The live view above the sous-chef: its views, lanes, detail pane, every key, the phone layout and the status badge."
+---
+
+import Recording from "../../../../components/Recording.astro";
+import { recordings } from "../../../../data/recordings";
+
+The board is a live view of one project: its tasks, its open issues, the
+questions waiting for you, its memory and its settings. `kitchn new` opens it
+above the sous-chef in the same Rex tab; the `boardShare` setting is how much
+of the tab it takes (80% by default).
+
+`kitchn board` opens a board for every project; `kitchn board <project>` for
+one, by its checkout's folder name, such as `acme-web`. Quitting the board
+(`q`, Esc on a list, or Ctrl-C) leaves the agents running. `kitchn board
+--demo` opens it over a made-up house of two projects, to look at and try:
+nothing is read from your projects, nothing starts, and every action says what
+it would do. The flag is left out of `kitchn board --help`. The recordings on
+this page are of it.
+
+The top line shows the views with their counts (open tasks, ready issues,
+open questions, running jobs, pending memory), then, on the right, the
+sous-chefs, what is left of Claude's and Codex's usage, free disk and how old
+the last read is. Rex's pane title already names the project, so only the
+board of every project starts with its name. Below it the view; then a status line with
+the last action's outcome; then the key bar, which lists the keys that work
+on what is focused, and only those. A count shows only when it is not zero.
+
+## Views
+
+Tab (⇥), or `]` and `[` wherever no text is being typed, moves through the
+views in this order; a click on a view's name opens it:
+
+| View | Shows |
+| --- | --- |
+| Tasks | What needs you, what works and what settled, beside the focused item. |
+| Issues | What `kitchn next` ranks: ready issues first, then the ones that wait and why. |
+| Questions | Open questions for you, one at a time, with an answer box. |
+| Jobs | Background commands the agents started with `kitchn job start`. |
+| Memory | The project context, its memory files and the facts workers proposed. |
+| Setup | Your settings, as a form. |
+
+Shift-Tab (or `[`) moves back. Two more pages sit over the views: the System
+view, opened with `u` (see [System](#system)), and, on a phone, More (see
+[On a phone](#on-a-phone)).
+
+The Issues and Memory views belong to one project. On the board of every
+project they point you to `kitchn board <project>`; starting a cook needs a
+single project's board too.
+
+## Tasks
+
+The list has three groups, each with its count, and a fourth that stays
+hidden until you ask for it:
+
+| Group | Holds |
+| --- | --- |
+| Needs you | A sous-chef's question to you, a failed cook, a cook blocked on you (a prompt in its terminal), finished work waiting to be pushed or opened as a pull request. |
+| Working | Cooks starting or cooking, being inspected or fixed, cooks that asked their sous-chef a question, finished cooks whose inspection comes next. |
+| Settled | Finished tasks, pull requests in review, and any task marked done (`kitchn done`) or whose pane tidy closed, whatever its last inspection said. A failure a later round replaced, or one you closed from its question, settles too. |
+| Parked | Tasks you set aside with `kitchn park`. Their worktree and branch stay. `kitchn unpark` brings one back. |
+
+Settled and Parked are hidden by default. The Tasks count in the header is
+the open tasks: settled and parked ones are left out. `kitchn status` groups
+tasks by the same rule. Tasks dishwash released leave the board and
+`kitchn status`.
+
+Each line is a state glyph, the issue or pull request number, the title and
+when it was last heard from. A cook's title is its brief's first sentence,
+as written; a task without a brief is titled by its branch. `f` cycles
+what shows: needs you and working, needs you only, or everything (settled and
+parked included).
+
+Beside the list is the focused item; below it when the pane is narrower than
+100 columns. A question shows its text, what a yes would push, and its
+numbered answers: a digit picks one (the digit after them types your own on
+the Questions view) and Enter opens the [confirm box](#the-confirm-box). When
+the pane is too short for all it would push, the branch and its counts stay
+above the answers and Shift-↓ / Shift-↑ (or PgDn / PgUp) scroll the rest.
+
+A task shows, from the top:
+
+- its glyph, number, title, repository, agent and when it was last heard from;
+- its pipeline: cook, inspect, fix, ready, PR, and done once it is settled;
+- `you` (what you must do) or `now` (where it stands), and `why` when it
+  failed, with the cause;
+- `asked` for each open question, and whether it went to you or to its
+  sous-chef;
+- `said` and `next`: its last note and what it does next;
+- what it runs now, from its hooks, and its busy processes;
+- its report and the inspection's verdict, its pull request (state, review,
+  checks, failing checks, conflicts), its branch, size, commits and
+  checkpoint;
+- its answered questions and its activity, newest first.
+
+| Key | Does |
+| --- | --- |
+| `n` | Start a cook (one project's board only): type an issue number, or what to do in words. In a workspace, start with the repository: `acme-web: fix the footer`. Enter starts it; Esc cancels. One cook starts at a time. |
+| ↑ ↓ or `j` `k` | Move through the list. |
+| Enter | Answer the focused question, or open the focused task. |
+| 1–9 | Pick an answer of the focused question. |
+| `b` | Read the focused task's brief. |
+| `o` | Jump to the focused task's tab, or the tab that asked. |
+| `g` | Ask the code host about the focused task's pull request again. |
+| `/` | Search by typing; Enter keeps the filter, Esc clears it. |
+| `f` | Cycle what shows. |
+| `r` | Refresh. |
+| `u` | Open the System view. |
+| `q` | Quit the board (the agents keep running). |
+
+An opened task takes its keys: `b`, `o`, `g`, `r` refreshes it, and Esc (or
+←, or Backspace) goes back to the list. On a narrow pane it takes the whole
+view.
+
+Its brief row shows the brief's first sentence, or in red why a saved brief
+cannot be read. `b`, or a tap on that row, opens the brief: the text
+`kitchn brief` prints, redacted, read only. It takes the opened task's place
+beside the list, or the whole view on a narrow pane or a phone, wrapped at
+the width with headings and lists kept readable. ↑ ↓ and PgDn / PgUp (or
+Space) scroll, a tap on its top or bottom half pages, and Esc or a tap on
+`‹ back` closes it.
+
+A click selects what it lands on and does nothing more: a click on an answer
+chooses it, and Enter opens the confirm box. While you type a new cook or a
+search, or while the confirm box is open, clicks never reach the list. The
+wheel moves through the list.
+
+## Issues
+
+The Issues view reads the code host off screen, so the board stays live while
+it loads: the count in the header shows `…` until it is read and `!` if the
+read failed. Enter on a ready issue starts a cook for it (the board asks
+nothing more: pressing Enter is your yes). Enter on a waiting issue says why
+it waits, such as "blocked by #4". On an issue with an open pull request, `a`
+adopts the pull request as a task (`kitchn adopt`); nothing starts until you
+start it. ↑ ↓ select, `r` reads the list again.
+
+## Questions
+
+The Questions view lists every open question, oldest first. Each line says
+who asked (`sous-chef · acme-web`, `cook #42`) and where the question waits:
+`→ you` for a sous-chef's question to you, and a gardener's or issue
+drafter's request to create issues; `→ sous` for a cook's question to its
+sous-chef. You can answer either kind here. The Tasks view puts only the
+questions waiting on you under Needs you, and the status badge counts only
+those.
+
+The selected question shows in full: the question, the quick answers it
+offered, a recommended one marked ★, and what a yes would push. ← → move
+between questions.
+
+↑ ↓ pick a quick answer, and a digit picks one by number. The last row,
+"type your own answer", opens with the digit after the options (or ↓ past
+them, or a tap); a question without quick answers opens on it. There every
+key types into your answer, and each question keeps its own draft.
+
+When the asker gave no `--option`, the board reads the quick answers from the
+question's text: lettered options such as `(a) … (b) …`, a last parenthesis
+such as `(yes / not yet)`, or, for a question that opens with a yes/no word,
+yes and not yet.
+
+### The confirm box
+
+Enter does not send. It opens a confirm box that names the question and the
+exact answer: `Answer Q2 with: push it`. Enter there sends it; Esc goes back
+to your draft. If the window is too small to show the whole answer, the box
+says so and Enter sends nothing until you make it bigger.
+
+<Recording recording={recordings.answer} />
+
+A sent question leaves the list at once; the board then runs
+`kitchn answer --by owner` for it. The answer is recorded, then typed into
+the tab that asked, and the board's status line says `sent: answered Q2 …`.
+If the answer is not taken, the question comes back and the line says why
+(`not sent: …`). When the sous-chef's pane is not identified yet, the answer
+is queued and typed once it is. When the question is about a push or a pull
+request, the board also shows the commits and files that would go out.
+
+On a quick answer, `a` shows the questions already answered, and back (↑ ↓
+move through them); `o` jumps to the tab that asked; `q` quits; `[` `]`
+change views. While you type your own answer the letters are text, so Ctrl-A,
+Ctrl-O and Ctrl-C do the same (and are taps on the key bar).
+
+See [Questions](/docs/guides/questions/) for how questions reach the board
+and why each is answered once.
+
+## Jobs
+
+Agents start long background commands (a script that posts for hours, a
+keep-alive loop) with `kitchn job start`, never with `nohup` or `&`, so each
+one shows here: its state, name, owner, how long ago it started, and the
+last line of its log. Running jobs come first, then the ones that ended,
+failed (with the exit code) or are gone.
+
+A running job whose log has not changed for `jobQuietMinutes` (30 by
+default) shows `quiet` and how long; the Jobs count turns to the question
+colour. The owner's sous-chef is told once when a job fails or goes quiet.
+While a job of a task runs, or one runs in its worktree, tidy keeps the
+task's tab and dishwash keeps its worktree.
+
+The view only shows: `r` reads it again. `kitchn job stop <n> --confirm`
+stops a job kitchn started (TERM to its process group, KILL after 10
+seconds); one recorded with `kitchn job add` is only watched.
+`kitchn job list` lists them in a terminal.
+
+## Memory
+
+The Memory view shows what every brief of this project carries: the
+accepted [project context](/docs/guides/memory-and-context/) (and a new draft,
+as a diff against it), each memory file with its entries, and the facts
+workers proposed.
+
+| Key | Does |
+| --- | --- |
+| Enter | Accept the selected proposal or context draft. A proposal its row cuts opens whole first; Enter there accepts it, any other key goes back. |
+| `d` | Delete the selected entry, or reject a proposal or the context draft. `y` confirms, any other key keeps it; a context draft asks for the reason first. |
+| `e` | Open the selected memory file in your editor. |
+| ↑ ↓ | Select a row. |
+| `r` | Refresh. |
+
+The tab is read only when the board belongs to a worker's tab, or to a
+sous-chef of another project: Enter, `d` and `e` then say so.
+
+## Setup
+
+The Setup view shows your settings and each station's agent and model, each
+with where its value comes from (global, the project, or kitchn's default),
+then the tools kitchn found and the code host's accounts. A project's form
+also says when its checkout's default branch is behind origin, as last
+fetched, and whether a fast-forward can run. ↑ ↓ move between
+fields, type to edit, ← → choose, Ctrl-S saves and Esc discards; the key bar
+lists only what the focused field takes. Enter on a station opens its model
+picker: ↑ ↓ or a click select, Enter confirms, Esc closes it, and you can type
+a model's name. See [Settings](/docs/reference/settings/) for every field.
+
+<Recording recording={recordings.setup} />
+
+## System
+
+`u` opens the System view over whichever view is showing. It lists:
+
+- Usage: what is left of Claude's and Codex's usage windows, and when each
+  resets;
+- disk: free space of the disk, in the warning colour under 10%;
+- the watcher: running with its process id and since when, or not running;
+- each sous-chef: running, not running, or unknown when its pane does not
+  yet say it is the agent (kitchn does nothing to it then), and whether it
+  started fresh;
+- the kitchn version;
+- the last 20 watcher events.
+
+`r` reads it again. Esc, ← or `u` goes back to the view underneath; `q`
+quits.
+
+## On a phone
+
+On a pane narrower than the header, the views take a row of their own, with
+short names (`Q` for Questions, `J` for Jobs, `Mem` for Memory) when the full
+ones do not fit, so each one stays on screen.
+
+Below 60 columns (Rex on a phone held upright is about 44) the board changes
+shape:
+
+- The header is the menu: `Tasks · Issues · Questions · More ›`, with More
+  at the right edge, a blank line, then usage, Claude's at the left edge and
+  Codex's at the right, under More. Disk moves to the System view. A
+  sous-chef that is not running says so under usage, in the warning colour
+  (`○ sous-chef off`, `? sous-chef unknown`); a running one shows nothing.
+- Jobs, Memory, Setup and System wait behind **More**. It opens a page of
+  four entries; press 1 to 4, or tap one, and Esc or `‹ back` returns. While
+  one of them shows, the tab reads `More › Jobs` (or `› Jobs` when that does
+  not fit).
+- The key bar shows every key, on as many rows as it takes, with the keys a
+  tap can press first. A status message wraps onto up to three rows, and a
+  line being typed keeps its end in sight on two rows.
+- An opened task takes the whole view, as on any pane under 100 columns.
+
+Taps are mouse clicks. A tap on a view opens it. A tap on a task, issue or
+memory row, an answer or a Setup field selects it and does nothing more. A
+tap on a key in the key bar does what the key does, so Esc, Tab and the Ctrl
+keys need no keyboard. Each half of a pair is its own tap: `↑` and `↓ move`,
+`←` and `→ choose`, `⇧↓` and `↑ scroll`, `[` and `] views`. The wheel moves
+like ↑ ↓, and over a question too long for its pane it scrolls the question.
+A right click goes back, like Esc.
+
+While an answer, a new cook, a search or a Setup field takes typing, every
+key goes to it; a tap on "type your own answer" opens it for typing. A key
+that sends or deletes takes no tap: a tap on `⏎ answer` opens the confirm box
+as Enter does, but `⏎ send` in the box, `y delete` and `y reject` act only
+from the keyboard.
+
+## The status badge
+
+The board tells Rex how the project is doing, and Rex shows a task icon and
+a status badge on the board's pane, so you can see it from another tab. The
+board reports one of three states:
+
+| State | When |
+| --- | --- |
+| Needs you (blocked, with a question) | Something is under "Needs you", or a sous-chef has a question waiting on you. |
+| Working | Something is under "Working" and nothing waits on you. |
+| Idle | Nothing works and nothing waits. |
+
+You come first: a board with a question for you reports "needs you" even
+while cooks are working.

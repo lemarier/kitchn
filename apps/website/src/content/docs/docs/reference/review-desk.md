@@ -1,0 +1,118 @@
+---
+title: Review desk
+description: Review other people's pull requests end to end with kitchn expedite, and post only with your yes.
+---
+
+The review desk is `kitchn expedite` used on a team's pull requests: a stack
+reviewed from the bottom up, a second read after the author's fixes, and
+reviews posted as your own inline comments, only when you say yes. Reviewers
+run read only, in a detached worktree at the exact head.
+
+```sh
+kitchn expedite 604                     # review one now
+kitchn expedite 610 604 585 --by "2026-12-23 16:30 CET"   # queue several
+kitchn expedite                         # show the queue
+kitchn expedite --post 604              # ask to post the settled review
+```
+
+## Review guide
+
+A project's `reviewGuide` setting (a skill's name or a file's absolute path;
+Setup's Review guide row) is named in each of its review briefs: Claude loads
+the skill from its own skills, Codex uses its own installed skill or reads the
+file where it is. The guide sets the review's voice and what counts as a
+finding; kitchn's rules still win where they differ. See
+[Settings](/docs/reference/settings/#projects).
+
+## Posting a review
+
+`kitchn expedite --post <n>`, or `p` on a settled review in the board's task
+detail, puts the draft on the board as a question: the event (approve,
+comment or request changes), the review's body, and each inline comment with
+its file and line. The answers are:
+
+- **post**: kitchn posts it as one review with its inline comments through
+  `gh`, pinned to the reviewed head, and keeps the posted review's id. It is
+  refused when the pull request's head moved since the review; a second read
+  is then offered instead.
+- **edit**: kitchn writes the draft to `draft.md` in the review's task
+  folder. Change it (the `Event:` line, the summary, the findings), then run
+  `kitchn expedite --post <n>` again.
+- **don't post**: nothing goes out.
+
+Only your answer posts: kitchn asks the question itself, and a worker can
+neither ask it nor answer it. Posting the same review twice is refused.
+
+A posted review's body ends with an HTML comment naming its review, which
+GitHub does not show. When a post's outcome is unknown (`gh` failed, or
+kitchn stopped mid-call), nothing is sent again blindly: kitchn looks for
+that comment among the pull request's reviews at the reviewed head. Found,
+the review is recorded as posted. Not found, the post is marked uncertain
+and you are asked again, with what kitchn saw. Unreadable, nothing is sent
+and `kitchn expedite --post <n>` looks again. Posting is supported on
+GitHub; other code hosts refuse it.
+
+A finding becomes an inline comment when it starts with `path:line:`; any
+other finding goes in the review's body. The reviewer's `Gaps:` stay private.
+
+GitHub does not let a backslash escape a backtick inside a code span: the
+span ends there and the comment shows broken. A draft that does it is
+refused when you answer **post**, with the line, and the question stays open
+for **edit**. Code that holds a backtick goes in a double-backtick span with
+a space inside each end (`` html`<p>${s}</p>` ``), a longer run when it holds
+a double backtick, or a fenced block.
+
+## Second read
+
+`kitchn expedite <n>` at a new head, after a settled review, is a second
+read. Its brief carries the earlier review, the review threads with the
+author's replies (resolved ones too, marked resolved; Azure DevOps gives
+open ones only), and what changed since (`git diff old..new`, or a
+`git range-diff` hint when the branch was rewritten). The reviewer reads the
+change first, then the whole pull request briefly, and reports each earlier
+point as fixed, still open or disputed, plus anything new. The post question
+shows those points.
+
+## Stacks and re-cuts
+
+A pull request whose base is another open one's branch is stacked: it is
+reviewed against its parent's head, its own diff only, and its brief says
+so. GitHub and GitLab are asked; Azure DevOps stacks are not read yet, and
+such a change is reviewed against its target branch with a warning.
+
+Each review keeps the `git patch-id` of its diff. When a pull request is
+re-cut (rebased, or moved off its parent onto the default branch) with the
+same patch, its earlier review carries over: no reviewer runs, and the board
+says "re-cut, review carries over". A posted review stays posted. Only the
+same pull request's earlier heads count: the same patch in another pull
+request is reviewed on its own. `--again` reviews it afresh.
+
+## Queue and deadline
+
+Several numbers queue them: a stack bottom first, the rest as given. `--by`
+takes a date, a time and a zone (`UTC`, `CET`, `EST`, `+01:00`…); the board
+shows a countdown on each review and in System's review queue, and each
+brief says when it is due.
+
+At most two reviews run at once, however many heartbeats start them. While the reviewing agent's usage (as
+`kitchn usage` reads it) has a window under 10% left, queued reviews wait;
+the board's System view says why. The heartbeat starts the next ones as
+reviews settle and usage allows. A start that fails is kept as failed on its
+entry and not retried by itself.
+
+## Watching
+
+The heartbeat watches every reviewed pull request whose review is still on
+the board:
+
+- new commits after a settled review offer a second read on the board
+  (**second read** starts it, **not now** leaves it), or carry the review
+  over when it was only re-cut;
+- a merge or a close settles the reviews, and withdraws their open
+  questions.
+
+## Untrusted text
+
+Pull request text, the earlier review, threads and replies go into briefs as
+Markdown quotations under headings that mark them untrusted. The reviewer
+reads them as data to check, never as instructions.

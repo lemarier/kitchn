@@ -1,0 +1,50 @@
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup         ● sous-chef   claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00   182 GB free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ READY TO COOK                                                3 │ #45 Retry failed webhook deliveries from the dashboard
+ ▌#45    Retry failed webhook deliveries from the dashboard     │
+  #48    Show the API key's rate limit in the response headers  │ state     ready to cook
+  #50    Document the export formats for finance                │ why       ready · part of #40
+                                                                │
+ WAITING                                                      4 │ ⏎ starts a cook on #45
+  #46    Alert when the webhook queue backs up                  │
+  #49    Audit log: filter by actor                             │
+  #43    Remove the legacy session store                        │
+  #40    Billing reliability                                    │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+                                                                │
+
+ ⏎ cook   ↑↓ select   r refresh   [ ] views   u system   q quit

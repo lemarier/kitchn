@@ -1,0 +1,15 @@
+---
+// What's new in kitchn, from CHANGES.md at the repository's root: the same
+// notes `kitchn changes` prints.
+import { Content } from "../../../../CHANGES.md";
+import Site from "../layouts/Site.astro";
+---
+
+<Site
+  title="Changelog: kitchn"
+  description="What's new in kitchn, by version, newest first."
+>
+  <article class="changelog wrap">
+    <Content />
+  </article>
+</Site>

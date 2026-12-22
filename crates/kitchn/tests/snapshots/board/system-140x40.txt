@@ -1,0 +1,40 @@
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup             ● sous-chef   claude ▕▌░░░▏13% · codex ▕▏░░░▏4%   182 GB free
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Usage
+ claude · read 1m ago
+   5h  ▕███▏░░░░░░░░░░░░░░░░░░░░▏ 13% left · 87% used
+       resets 16:35 · in 1h 35m
+   wk  ▕█████████▏░░░░░░░░░░░░░░▏ 38% left · 62% used
+       resets Mon 15:00 · in 3d 0h
+
+ codex · read 1m ago
+   wk  ▕█░░░░░░░░░░░░░░░░░░░░░░░▏ 4% left · 96% used
+       resets Sat 20:00 · in 1d 5h
+   5h  ▕██████████████▏░░░░░░░░░▏ 59% left · 41% used
+       resets 18:20 · in 3h 20m
+
+ disk      182 GB free of 494 GB
+ load      1.80 per core · over 1.50
+ queue     1 waiting for room
+           cook 52 · waiting 4m · load 1.80 per core, over 1.50 (queued-3f2a9c1d)
+ watcher   ● running · pid 4242
+           since Fri Dec 18 09:12:03 2026
+ sous-chef ● acme running
+ kitchn    0.2.0
+
+ Watcher events
+  2m ago  kitchn: cook #37 done
+ 13m ago  kitchn status failed: timed out
+ 24m ago  tab not marked unread: kitchn: cannot mark tabs unread in any Rex app (turn on Remote Control in Rex.app)
+ 46m ago  kitchn: review #118 blocked
+
+
+
+
+
+
+
+
+
+
+ esc back   r refresh   [ ] views   q quit

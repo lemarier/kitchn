@@ -1,0 +1,70 @@
+{
+  "frame": "window",
+  "tabs": ["acme-storefront"],
+  "activeTab": 0,
+  "layout": {
+    "row": [
+      {
+        "pane": "shell"
+      },
+      {
+        "pane": "board"
+      }
+    ]
+  },
+  "alt": "A real landing on a made-up shop, sped up: Dana runs kitchn land on a cook's branch the sous-chef reviewed; the project's six tests pass in a clean worktree, the read-only pass answers Verdict: pass, one commit lands on main, and git log shows it on origin. Beside it, kitchn's board for the project.",
+  "record": {
+    "seconds": 360,
+    "every": 1.0,
+    "pace": {
+      "speed": 6,
+      "maxGap": 1.2,
+      "minGap": 0.5
+    },
+    "setupSeconds": 1200,
+    "config": {
+      "owner": "Dana",
+      "branchPrefix": "dana/",
+      "checkCommand": "python3 -m unittest",
+      "stations": {
+        "sousChef": {
+          "agent": "codex"
+        },
+        "cook": {
+          "agent": "codex"
+        }
+      }
+    },
+    "setup": [
+      "git init -q --bare \"$PWD/../origin.git\" && git remote add origin \"$PWD/../origin.git\" && git push -q origin main",
+      "kitchn new",
+      "kitchn cook \"add discounted(total_cents, code) to storefront/cart.py: it returns total_cents * 90 // 100 for the code SAVE10 and raises ValueError for any other code; with tests\"",
+      "kitchn wait --for 1000 acme-storefront-add-discounted-total || true",
+      "sh \"$SCENES/review.sh\" acme-storefront-add-discounted-total"
+    ],
+    "panes": {
+      "shell": {
+        "cols": 92,
+        "rows": 32,
+        "command": ["bash", "--noprofile", "--norc", "-i"],
+        "steps": [
+          {
+            "at": 1,
+            "type": "kitchn land acme-storefront-add-discounted-total\r"
+          },
+          {
+            "when": " landed: ",
+            "type": "git log --oneline -3 origin/main\r"
+          }
+        ]
+      },
+      "board": {
+        "cols": 70,
+        "rows": 32,
+        "attach": {
+          "block": "board"
+        }
+      }
+    }
+  }
+}

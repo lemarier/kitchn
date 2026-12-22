@@ -1,0 +1,50 @@
+ Tasks 8 · Issues 3 · Questions 2     › Jobs
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
+────────────────────────────────────────────
+ RUNNING                                  2
+ quiet 42m poster                        3h
+   acme-sous · 13/40 ███░░░░░░░ ~6h left ·…
+ running keep-alive                      1h
+   acme-i37 · ping ok 200 (12ms)
+
+ ENDED                                    2
+ failed (exit 1) backfill                5h
+   acme-i41 · error: connection refused (d…
+ ended import watch                      7h
+   acme-sous · DONE: 1204 rows imported
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ r refresh   [ ] views   u system   q quit

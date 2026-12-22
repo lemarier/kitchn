@@ -9,8 +9,9 @@ up worktrees in the morning.
 kitchn turns your coding agents into a brigade. Every issue goes to a station
 with one owner. An independent expediter checks the exact commit before
 anything leaves the pass. Stations earn autonomy from their recorded results,
-never because you installed something. It runs on the orchestrator you already
-use; [Orca](https://github.com/stablyai/orca) is the first.
+never because you installed something. The agents (Claude Code, and Codex for
+second opinions) run in Rex terminal tabs beside you, and
+kitchn works with GitHub, GitLab and Azure DevOps.
 
 [getkitchn.com](https://getkitchn.com) · [Two-minute setup](https://getkitchn.com/docs/start/quickstart/) · [Docs](https://getkitchn.com/docs/start/introduction/)
 
@@ -46,11 +47,8 @@ earned, never assumed.
 — [David Lemarier](https://lemarier.ca)
 
 > [!NOTE]
-> kitchn is early. You can register a house, bind repositories, draft issues,
-> and claim issues and pull requests from your session today. Unattended runs
-> are still being validated ([#1](https://github.com/lemarier/kitchn/issues/1)). The install
-> script and the crates.io release arrive with
-> [#18](https://github.com/lemarier/kitchn/issues/18).
+> kitchn is early and changes quickly. It runs on macOS with Rex today, from a
+> release binary or a source build (below); there is no crates.io release.
 
 ## The brigade
 
@@ -68,192 +66,236 @@ earned, never assumed.
 Each [role card](roles/) lists what the station owes as evidence and the line it
 can't cross.
 
-For supervised work, the house writer GitHub App authors worker commits and
-opens the pull request. A separate GitHub identity, currently a person,
-reviews and attests it. Kitchen sets the writer identity in each launched
-worktree and refuses a push with a foreign author or committer.
-The checked `kitchn push` records whether that checkout is clean and at the
-pushed head. It honors ignore rules committed at that head and exempts Kitchen's
-configured report file; local exclude rules cannot hide work. A settled PR
-writer without that evidence can be confirmed at an exact live head with
-`kitchn preserve --worktree <launched-worktree>` from a separate coordinator
-checkout after its owner reviews the checkout and unpushed range. Confirmation
-requires an interactive TTY and the displayed head prefix. Workers sharing the
-OS user and credentials can still impersonate an owner; full enforcement needs
-worker isolation such as OpenShell, which is deferred.
-Before the first writer launch in a repository, its owner runs
-`kitchn house setup --registry <registry> --house <house> --workflows <list|none> --enable-worktree-config`
-from the checkout. Add `--preview` to see the repository and exact
-`extensions.worktreeConfig=true` shared Git config change first. A launch
-refuses while that setting is off; launches write identity only to the new
-worktree's `config.worktree`.
+## How it works
 
-The dishwasher recognizes a reconciled stopped launch as creation evidence.
-After a retry, it checks the worker and worktree from each attempt for backend
-ownership, settlement, and preserved work before an approved release.
-An owner can preview a stuck task with `kitchn task cancel <task> --reason
-"cannot relaunch"` from a separate checkout and repeat with `--confirm` after
-the backend proves its effects resolved and workers stopped or settled.
+Each repository you start with `kitchn new` gets a **sous-chef**: a Claude Code session in its
+own Rex tab, with a live **board** beside it. You tell the sous-chef what you
+want, or press `n` on the board. It starts a **cook** per task: a fresh
+worktree on a new branch and an agent in its own tab, briefed with the issue
+or your words.
+
+When a cook has a question, it asks the sous-chef; what the sous-chef can't
+answer lands on the board's Questions tab for you. Finished work can be
+inspected by the other agent, read only, before anything is pushed. The
+watcher keeps the board current, delivers inspections, and closes tabs that
+are done.
+
+Worktrees start warm on macOS (a cook's, new, adopted or reopened, a restored
+one, an expediter's): `target/` is a copy-on-write clone of the nearest warm
+build output (the project's `warmTarget`, a settled task's, or the one kept
+with `kitchn warm keep`), and unchanged files take the mtimes that build saw,
+so Cargo compiles only what differs. A target being built is passed over;
+where the disk cannot clone, it builds cold rather than copy.
+
+A folder of several checkouts (a client with many repositories, say) starts as
+one **workspace**: one sous-chef and board, cooks in whichever repository a
+task names.
 
 ## What stays true
 
-- **Nothing happens because you installed it.** Installing kitchn, choosing a
-  workflow or opening a role starts no worker and grants no authority.
-- **Approvals cover one commit.** When a pull request head moves, earlier
-  approvals no longer count.
-- **Your repository stays clean.** House policies, pins and repository bindings
-  live in a private registry (`~/.kitchn`), never in your working tree. Only a
-  confirmed `init` or `adopt` adds template files to the target repository.
-- **Houses never mix.** Your employer, a client and your open-source work each
-  get their own rules, credentials and history.
-- **Missing evidence counts as failure.** An unobserved check or an unsupported
-  backend capability blocks the step; it is never counted as a pass.
+- **Nothing happens because you installed it.** Installing kitchn starts no
+  agent. `kitchn new` starts the sous-chef, and it asks before every launch.
+- **Every outward action needs your yes.** Push, PR, comment, label, merge or
+  cleanup: the sous-chef names the exact action and asks. A yes covers that
+  one action, never the next.
+- **Approvals cover one commit.** When a pull request's head moves, earlier
+  reviews no longer count.
+- **One writer per branch.** A cook never shares a branch with another.
+- **Cleanup only with proof.** Worktrees with unpushed work are kept; you
+  decide on them.
+- **Missing evidence counts as failure.** A cook that ended without a report
+  failed; a check nobody saw did not pass.
 
 ## Quick start
 
-**1. Install.** Build from source for now. You need rustup (it installs the
-pinned toolchain) and [just](https://just.systems).
+**1. What you need.**
+
+- macOS with the Rex terminal app installed.
+- [Claude Code](https://claude.com/claude-code) (`claude`), logged in.
+  [Codex](https://github.com/openai/codex) is optional, for inspections.
+- git. To build from source, also rustup and [just](https://just.systems).
+- The CLI for where your code lives: `gh` for GitHub, `glab` for GitLab, or
+  `az` with the `azure-devops` extension for Azure DevOps, logged in. A
+  repository without a remote works too, with written tasks only.
+
+**2. Install.** On Apple Silicon or Intel:
+
+```sh
+curl -fsSL https://getkitchn.com/install.sh | sh
+```
+
+To read the script before it runs:
+
+```sh
+curl -fsSLO https://getkitchn.com/install.sh
+less install.sh
+sh install.sh
+```
+
+It installs the latest release's binary into `~/.local/bin` after checking it
+against the release's SHA256SUMS, and says how to add that folder to your
+`PATH` if it isn't there. Set `KITCHN_VERSION` (`... | KITCHN_VERSION=0.3.0 sh`)
+for a given release, or `KITCHN_INSTALL_DIR` for another folder. It checks for Rex and git and stops if
+either is missing.
+
+Or build from source, into `~/.cargo/bin`:
 
 ```sh
 git clone https://github.com/lemarier/kitchn && cd kitchn
 just install
 ```
 
-**2. Set up your house.** Change into the repository you want to register, then
-run this once. It takes the repository from that checkout, asks for a name,
-fills the rest from your machine and defaults, and shows you everything before
-saving it.
+**3. Set up.** Run this in a Rex tab. It writes your settings to
+`~/.kitchn-rex/config.json`, checks the tools above, and installs kitchn's
+skill (built into the binary) under `~/.kitchn-rex/skill`. It asks before
+linking `~/.claude/skills/kitchn-rex` (and Codex's, if installed) to it and
+before adding its palette to Rex; a folder or link of your own there is left
+alone. After an upgrade, `kitchn setup --check` shows whether the skill
+matches the binary and `kitchn setup` updates it.
+
+```sh
+kitchn setup
+```
+
+`kitchn setup --rex-resume` lets Rex bring kitchn's agents back after it
+restarts, with kitchn's settings and hooks. It shows the trust rules and the
+change to `~/.config/rex/init.lua` and writes them, with a backup, only on a
+yes. The rules accept kitchn's own commands, word for word, in its worktrees
+and your projects' folders.
+
+Its Stations section picks who works each post (sous-chef, cook, inspector,
+expediter, commis, gardener): an agent, claude or codex (unset keeps kitchn's
+default), and a model, passed to the agent as `--model` as written.
+A station's `subagentCap` (1 to 16, default 3) is how many subagents of its
+own the post's agent may run at once: kitchn sets Claude's
+`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` and Codex's
+`agents.max_concurrent_threads_per_session` to it, and the cook, fix,
+inspection and sous-chef briefs say to fan out reading only, never edits,
+commits, builds or tests.
+`kitchn setup <project>` sets a project's own stations, which override the
+global ones field by field; `kitchn config` lists who works each post. A Codex
+sous-chef reopens its Codex session (`codex resume`) once kitchn has found it
+in `~/.codex/sessions`; otherwise it starts again from its brief and journal.
+
+### Settings
+
+`~/.kitchn-rex/config.json` (`kitchn config edit`). A missing key keeps its
+default.
+
+| Key | Default | Does |
+| --- | --- | --- |
+| `owner` | from git | The owner's name, as briefs and messages use it. |
+| `branchPrefix` | `<name>/` | New branches start with it. `KR_BRANCH_PREFIX` overrides. |
+| `stations` | kitchn's | Which agent and model work each post (see above). |
+| `minFreeGb` | `50` | Below this many GB free (or a tenth of the disk), idle build output is trimmed after 15 minutes, largest first. `KR_MIN_FREE_GB` overrides. |
+| `diskFloorGb` | `10` | Below this many GB free, the sous-chefs and the System view are warned with the biggest worktrees. |
+| `trimIdleHours` | `2` | Build output in a worktree no agent or process works in, unchanged this long, is trimmed; 0: only when space is low. |
+| `releaseAfterDays` | `3` | A finished, protected cook whose branch is pushed and this old is offered for release; 0: only merged or closed ones. |
+| `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. `KR_LEAN_DEBUG` overrides. |
+| `warmDir` | `~/.kitchn-rex/warm` | Where `kitchn warm keep` keeps each repository's seed build output, as `<project>/<repo>/`. |
+| `boardShare` | `80` | The board's share of a sous-chef tab, in percent. |
+| `buildJobs` | `0` | Parallel compile jobs per agent tab; 0: half the cores. |
+| `testThreads` | `0` | Parallel tests per test binary; 0: a quarter of the cores. |
+| `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef once; 0: never. |
+| `localCheckMinutes` | `15` | Minutes of checks a cook runs on its own machine; longer ones are left to CI and named in its report. `kitchn land` still runs the full checks. A project's own value overrides it. |
+| `quietMinutes` | `30` | A quiet cook is asked for a status after this long, its sous-chef told after as long again; 0: never. |
+| `askGuard` | `true` | When a sous-chef, cook, gardener or issue drafter ends a turn by asking in its terminal without `kitchn ask`, its stop hook sends it back once to ask through kitchn. `false` turns it off. The one-shot expediter, commis and inspector are never sent back. |
+| `memoryMaxBytes` | `4096` | Each project memory file's size cap, and the project context's. |
+| `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale (against the local `origin/<default>`; it fetches and starts nothing); `false`: it says nothing. |
+| `contextRefreshCommits` | `50` | The accepted context is stale this many commits behind its branch. |
+| `contextRefreshDays` | `14` | Or this many days old with any new commit. |
+| `headlessBudgetUsd` | none | The most a headless Claude run (expediter, commis, inspector) may spend, as `"2.50"`; passed as `--max-budget-usd`. None: no cap. |
+| `ghUser` | none | The GitHub account kitchn and its agents use; none: gh's active account. |
+| `skills` | none | Skills the briefs tell agents to use. |
+| `projects` | none | Per-project overrides (stations, skills, `warmTarget`: a worktree whose build output is never trimmed), by the checkout's folder name. |
+
+**4. Start a repository.**
 
 ```sh
 cd /path/to/your/repository
-kitchn house init
+kitchn new
 ```
 
-**3. Give your agent the skill.** Copy or link `skills/kitchn` into your
-agent's skills directory, for example `~/.claude/skills/kitchn` for Claude Code.
-
-**4. Talk to your agent.** That's it. From here on, you work in your session.
-
-The [two-minute setup](https://getkitchn.com/docs/start/quickstart/) walks
-through each step with its output.
+kitchn says where the repository is hosted, starts its watcher, and opens the
+sous-chef with the board. Run it again any time to reopen them.
 
 ## Working with kitchn
 
-You talk to kitchn through your agent. Open a session in any repository your
-house covers and hand it work:
+Talk to the sous-chef in its tab: "cook #42", "fix the flaky login test",
+"what should we do next?". It asks before it starts anything.
 
-| You say | kitchn does |
+On the board:
+
+| Key | Does |
 | --- | --- |
-| `/kitchn work #42` | Reads the issue and its sub-issues, shows what's ready and what's blocked, and proposes a plan. With Orca, it offers to start a cook per ready sub-issue and asks before each one. |
-| `/kitchn pr #57` | Reviews, follows up, repairs or gates the pull request at its exact head. If the head moves, it starts over. |
-| `/kitchn issue new` | Drafts an issue with you (outcome, acceptance criteria, dependencies) and shows the full preview before anything is posted. |
-| `/kitchn issue refine #61` | Does the same for an existing issue. |
+| `n` | Start a cook: an issue number, or what to do in words. In a workspace, start with the repository: `web: fix the footer`. |
+| `j` / `k` | Move through the list. |
+| Enter | Answer the focused question, or open the focused task. |
+| `o` | Jump to the focused task's tab. |
+| `/` | Search; `f` shows needs you and working, needs you only, or everything. |
+| `r` | Refresh. |
+| `q` | Quit the board (the agents keep running). |
 
-The first time you use it in a repository, it asks which house the repository
-belongs to and which workflows to turn on, then shows you what's still missing.
-It never guesses a house.
-
-For a configured scheduled house, `kitchn run follow-up` handles review
-threads and change requests on Kitchen PRs. `kitchn tick` runs the same pass
-when the house gives `follow-up` an interval. A writer verifies the findings
-and pushes through `kitchn push`; Kitchen posts its thread replies and leaves
-declined findings for the owner in the house mailbox.
-
-Every comment, label, push or worker launch needs your yes, for that exact
-action, in that session. A yes never carries over to the next action.
+The list starts with what needs you. When a sous-chef asks you something, it
+is there: pick an answer with its digit and confirm with Enter, or just tell
+the sous-chef in its tab; it records your answer either way.
 
 ## The CLI
 
-`kitchn` is the engine behind the skill. Your agent runs it and reads its
-JSON; you rarely type anything beyond `house init`. The commands are precise
-for external effects. In a clean checkout at a pull request's live head, an
-expediter can run `kitchn gate attest --review-id <id>`; Kitchen infers the
-sole open pull request for that branch, or at that commit when no branch
-matches. `kitchn gate review` also infers
-`--head` from the clean checkout's `HEAD`. Explicit flags override these
-defaults.
-
-If you want to look under the hood, `kitchn --help` lists every command and
-the [CLI reference](https://getkitchn.com/docs/reference/cli/) documents
-their flags and exit codes. `house init` also creates the house state store
-where claims live, and commands find it through the registry.
-
-## Unattended merges
-
-The scheduled gate merges a pull request without a person only when the house
-grants `merge` for the repository and an independent reviewer has attested the
-exact head and base. Checks must pass, threads must be resolved, and the
-attestation must say the review was clean and read-only, acceptance and
-hardware are complete, and no risk class applies. Any risk class needs a
-separate human approval, so the gate reports the pull request instead of
-merging it. The gate also never merges a branch a person wrote.
-
-The reviewer who attests must not be the pull request's author, any author or
-committer of a commit on the branch, or a worker that a launch on the branch
-created. Kitchen reads these from the forge and the house records when the
-attestation is recorded, and the gate checks them again before merging.
-
-To attest, the reviewer posts an approved review at the pull request's head
-whose body contains exactly one `kitchen-attestation` block:
-
-```kitchen-attestation
-head=4f2c9a1e7b3d5f608192a3b4c5d6e7f809a1b2c3
-base=9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a291807
-semantic=clean
-read_only=true
-acceptance=complete
-hardware=complete
-risk=none
-```
-
-| Field | Meaning |
-| --- | --- |
-| `head` | The full SHA of the pull request head the review read. |
-| `base` | The full SHA of the base branch's live tip. |
-| `semantic` | `clean`, `findings`, `partial`, or `unavailable`. |
-| `read_only` | `true` when the review read committed content without running the pull request's code with credentials. |
-| `acceptance` | `complete` or `incomplete`: the linked issue's acceptance evidence. |
-| `hardware` | `complete` or `incomplete`; `complete` when no hardware work is required. |
-| `risk` | `none`, or distinct classes separated by commas, such as `workflow-rules,dependencies`. |
-
-Each field appears once, with no others. Then, in a clean checkout at that
-head, the reviewer records the attestation:
+The sous-chef and cooks run `kitchn` for you, so you rarely need it. A few
+you may want:
 
 ```sh
-kitchn gate attest --review-id <forge-review-id>
+kitchn status            # open tasks and their state
+kitchn board             # every project's board
+kitchn peek <task>       # a task's latest activity and screen
+kitchn souschef tell 'text'   # message this project's sous-chef: delivered or queued, with an id
+kitchn souschef messages      # what it sent and received, read or not, and the replies
+kitchn stats time [<task>]    # where each task's time went: build, test, think, wait, idle
+kitchn wait-proc <pid>        # wait for a task's own process to exit: its code and log tail
+kitchn config            # show or edit your settings
+kitchn context           # draft a project overview for every brief
+kitchn context show      # the accepted one and the draft, as a diff
+kitchn context accept <task>@<hash>   # or: kitchn context reject <task>@<hash> --why '...'
 ```
 
-A new head or base needs a new review and attestation. The
-[CLI reference](https://getkitchn.com/docs/reference/cli/) lists every risk
-class.
+A research, review or inspection run that ends tells its sous-chef in one
+line.
+
+A cook whose checks still run in a `kitchn job` when it commits starts its
+inspection at once with `kitchn inspect <task> --checks <job>`: the findings
+reach it with the checks' result once both have finished.
+
+When a finished cook's branch fast-forwards its target with every commit
+signed by the project identity, its sous-chef is told at once and the board
+row reads "ready to land"; kitchn reads git for this and lands nothing
+itself.
+
+`kitchn --help` lists every command.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `crates/kitchen` | Domain contracts, workflow policy, house registry, state store, and the Orca and GitHub adapters. |
-| `crates/kitchen-cli` | The `kitchn` package and executable, a thin layer over the library. |
-| `roles/` | The eight role cards, embedded in the binary and pinned by digest. |
-| `skills/kitchn/` | The `/kitchn` agent skill. |
-| `templates/` | The example house template and the template guide. |
+| `crates/kitchn` | The `kitchn` executable: new, cooks, the board, the watcher, and the GitHub, GitLab and Azure DevOps hosts. |
+| `crates/kitchn-core` | Task records, settings, the Rex client, and the brief templates. |
+| `skills/kitchn-rex/` | The agent skill and kitchn's Rex scripts. |
+| `roles/` | The role cards and the engineering standards (`roles/standards/`). |
 | `apps/website/` | getkitchn.com (Astro Starlight), deployed from CI on merge to `main`. |
-| `.origin89/` | Temporary engineering bootstrap and its notices. |
 
 ## Development
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) first. You
-need rustup, Python 3.11+, just, and actionlint; the website also needs Node
+need rustup, Python 3.11+, just, actionlint and shellcheck; the website also needs Node
 22.12+ and pnpm.
 
 ```sh
-just skills-sync       # install current engineering guidance into an ignored local cache
 cargo fetch --locked   # checks run offline after this
-just check             # fmt, clippy, tests, build, docs, MSRV, workflow lint
+just check             # fmt, clippy, tests, install.sh, build, docs, MSRV, workflow lint
 just website-check     # website only; kept out of `just check`
 ```
 
-`just --list` shows every recipe. `skills-sync` needs network access on first
-run; `just skills-offline` reuses the verified cache.
+`just --list` shows every recipe.
 
 ## Security
 
@@ -281,6 +323,6 @@ they come into this repository.
 ## License
 
 Kitchen-authored material is copyright lemarier, licensed under
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The
-development bootstrap keeps its [upstream notices](.origin89/NOTICE.md).
-Downloaded skills keep their own licenses.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Files
+adapted from other projects keep their notices: see [NOTICE.md](NOTICE.md) and
+[roles/standards/NOTICE.md](roles/standards/NOTICE.md).

@@ -245,6 +245,7 @@ fn step_kind(s: &Step<'_>) -> Spent {
     match s.program {
         "sleep" | "wait" => Spent::Wait,
         "kitchn" if matches!(arg, "wait" | "wait-proc") => Spent::Wait,
+        "kitchn" if arg == "ci" && has("--wait") => Spent::Wait,
         "gh" if has("watch") || has("--watch") => Spent::Wait,
         "cargo" => match arg {
             "test" | "t" | "nextest" | "bench" => Spent::Test,
@@ -1209,6 +1210,8 @@ mod tests {
                 Spent::Wait,
                 "kitchn wait",
             ),
+            ("kitchn ci --wait 11", Spent::Wait, "kitchn ci"),
+            ("kitchn ci 11", Spent::Other, "kitchn ci"),
             ("gh run watch 123", Spent::Wait, "gh run"),
             ("npm run build", Spent::Build, "npm run"),
             ("pnpm test", Spent::Test, "pnpm test"),

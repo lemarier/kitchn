@@ -738,6 +738,7 @@ mod tests {
             "landing: `kitchn land` runs them itself.",
             "Never wait in a sleep or polling loop.",
             "/bin/kitchn wait-proc <pid> --log <file>",
+            "`/bin/kitchn ci --wait <pr>` in the background",
             "run `/bin/kitchn inspect r-i7 --checks <job>` and end your turn.",
             "Start that job after `/bin/kitchn rebase`",
         ] {
@@ -1094,6 +1095,21 @@ mod tests {
         );
         assert!(text.contains("this workspace's work: `audit`"));
         assert!(!text.contains("## This repository"));
+    }
+
+    #[test]
+    fn only_a_github_brief_follows_checks_with_kitchn_ci() {
+        let text = sous("github", &[]);
+        assert!(
+            text.contains(" ci --wait <pr>` in the background"),
+            "{text}"
+        );
+        assert!(text.contains("Never follow checks with `gh run watch`"));
+        assert!(!text.contains("(each with `-C"), "{text}");
+        assert!(sous_in("github", &[], &["web", "api"]).contains("(each with `-C <repository>`)"));
+        for host in ["gitlab", "azure", "local"] {
+            assert!(!sous(host, &[]).contains(" ci --wait"), "{host}");
+        }
     }
 
     #[test]

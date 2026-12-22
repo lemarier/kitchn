@@ -14,8 +14,9 @@ use anyhow::{Context as _, Result, bail};
 use kitchn_core::{Home, TaskMeta};
 use serde::Deserialize;
 
-use crate::change_head::{ChangeHead, ChangeState};
+use crate::change_head::{ChangeState, CommitSha};
 use crate::code_host::CodeHost;
+use crate::github_status::{self, Freshness, Status};
 
 /// The longest one git command here may take, a fetch included.
 const GIT_LIMIT: Duration = Duration::from_secs(60);
@@ -83,17 +84,17 @@ fn tree_of(wt: &Path, sha: &str) -> Result<Option<String>> {
     )
 }
 
-/// How `change`'s head compares with commit `head` in `wt`. A head the
-/// repository lacks is fetched, with no ref written.
-fn compare(host: &CodeHost, change: &ChangeHead, wt: &Path, head: &str) -> Result<Files> {
-    let theirs = change.head.as_str();
+/// How a change request's head `theirs` compares with commit `head` in
+/// `wt`. A head the repository lacks is fetched as `from`, with no ref
+/// written.
+fn compare(theirs: &CommitSha, from: &str, wt: &Path, head: &str) -> Result<Files> {
+    let theirs = theirs.as_str();
     if theirs == head {
         return Ok(Files::Same);
     }
     let ours = tree_of(wt, head)?.with_context(|| format!("git has no commit {head}"))?;
     let mut tree = tree_of(wt, theirs)?;
     if tree.is_none() {
-        let from = host.change_ref(change)?;
         // An empty refmap: a source branch moves no tracking ref either.
         git(
             wt,
@@ -105,7 +106,7 @@ fn compare(host: &CodeHost, change: &ChangeHead, wt: &Path, head: &str) -> Resul
                 "--no-recurse-submodules",
                 "--refmap=",
                 "origin",
-                &from,
+                from,
             ],
         )?;
         tree = tree_of(wt, theirs)?;
@@ -118,13 +119,54 @@ fn compare(host: &CodeHost, change: &ChangeHead, wt: &Path, head: &str) -> Resul
     })
 }
 
+/// The copy of `host`'s repository every reader shares, a minute old at
+/// most; `None` when it is not on GitHub or GitHub gave no such copy.
+#[must_use]
+pub fn shared(home: &Home, host: &CodeHost) -> Option<Status> {
+    let reading = github_status::read(home, host, Freshness::Asked, None).ok()?;
+    reading.status.filter(|_| reading.trouble.is_none())
+}
+
+/// Where pull request `number` stands as `copy` has it; `None` when the copy
+/// does not say.
+fn in_copy(copy: &Status, number: u64, wt: &Path, head: &str) -> Option<Standing> {
+    let change = &copy.pull(number)?.change;
+    let theirs = CommitSha::new(&change.head).ok()?;
+    Some(Standing {
+        number,
+        state: ChangeState::of_github(&change.state).ok()?,
+        files: compare(&theirs, &format!("refs/pull/{number}/head"), wt, head).ok()?,
+        head: theirs.as_str().to_owned(),
+    })
+}
+
+/// [`standing`], taken from `copy` when what it says `settles` the matter.
+/// A copy can be older than the last push or merge, so the code host is
+/// asked about anything else.
+///
+/// # Errors
+/// As [`standing`].
+pub fn standing_from(
+    copy: Option<&Status>,
+    settles: impl FnOnce(&Standing) -> bool,
+    host: &CodeHost,
+    number: u64,
+    wt: &Path,
+    head: &str,
+) -> Result<Standing> {
+    match copy.and_then(|c| in_copy(c, number, wt, head)) {
+        Some(s) if settles(&s) => Ok(s),
+        Some(_) | None => standing(host, number, wt, head),
+    }
+}
+
 /// Where change request `number` stands against commit `head` in `wt`.
 ///
 /// # Errors
 /// When the code host does not answer, or its head cannot be had.
 pub fn standing(host: &CodeHost, number: u64, wt: &Path, head: &str) -> Result<Standing> {
     let change = host.change_head(number)?;
-    let files = compare(host, &change, wt, head)?;
+    let files = compare(&change.head, &host.change_ref(&change)?, wt, head)?;
     Ok(Standing {
         number,
         state: change.state,
@@ -133,25 +175,32 @@ pub fn standing(host: &CodeHost, number: u64, wt: &Path, head: &str) -> Result<S
     })
 }
 
-/// Where `cook`'s change request `number` stands against its branch.
+/// Where `cook`'s change request `number` stands against its branch, from
+/// this tick's `copy` when it has it.
 ///
 /// # Errors
 /// As [`standing`], or when its branch cannot be read.
-pub fn of_cook(home: &Home, cook: &TaskMeta, number: u64) -> Result<Standing> {
+pub fn of_cook(
+    home: &Home,
+    cook: &TaskMeta,
+    number: u64,
+    copy: Option<&Status>,
+) -> Result<Standing> {
     let wt = cook.worktree.as_deref().context("it has no worktree")?;
     let head = crate::pipeline::branch_head(wt, cook.branch.as_deref())
         .context("its branch names no commit")?;
-    standing(&crate::ci::host_for(home, cook), number, wt, &head)
+    let host = crate::ci::host_for(home, cook);
+    standing_from(copy, |_| true, &host, number, wt, &head)
 }
 
 /// The change request of `cook`: the one its record names, else the latest
-/// of its branch.
+/// of its branch, from `copy` when that has one.
 #[must_use]
-pub fn number_of(host: &CodeHost, cook: &TaskMeta) -> Option<u64> {
+pub fn number_of(copy: Option<&Status>, host: &CodeHost, cook: &TaskMeta) -> Option<u64> {
     cook.pr.or_else(|| {
-        cook.branch
-            .as_deref()
-            .and_then(|b| host.change_for_branch(b, true))
+        let branch = cook.branch.as_deref()?;
+        copy.and_then(|c| c.by_branch.get(branch).copied().flatten())
+            .or_else(|| host.change_for_branch(branch, true))
     })
 }
 
@@ -369,6 +418,46 @@ mod tests {
         assert!(standing(&host, 13, &wt, &head).is_err(), "no such change");
     }
 
+    /// A copy in which #12 is in `state` at `head`.
+    fn copy_of(state: &str, head: &str) -> Status {
+        let pull: github_status::Pull = serde_json::from_value(serde_json::json!({
+            "change": {"number": 12, "title": "t", "url": "", "state": state, "review": "",
+                "mergeable": "UNKNOWN", "size": [0, 0, 0], "passed": 0, "running": 0,
+                "failed": [], "reviews": [], "head": head},
+            "branch": "cook", "fork": false
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        Status {
+            pulls: [(12, Some(pull))].into(),
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn the_shared_copy_answers_when_it_settles_it_else_the_host_is_asked() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (wt, head, fold) = folded(tmp.path());
+        // Asked, GitHub says merged at the fold.
+        let host = fake::github(tmp.path(), ChangeState::Merged, &fold, "");
+        let base = sh(&wt, &["rev-parse", "main~1"]);
+        let same = |s: &Standing| s.files == Files::Same;
+        let at = |copy: Option<&Status>| {
+            standing_from(copy, same, &host, 12, &wt, &head)
+                .map_or_else(|e| unreachable!("{e:#}"), |s| (s.state, s.files))
+        };
+        let asked = (ChangeState::Merged, Files::Same);
+        // The copy holds the work, its head fetched: a draft counts as open.
+        assert_eq!(
+            at(Some(&copy_of("draft", &fold))),
+            (ChangeState::Open, Files::Same)
+        );
+        assert_eq!(at(Some(&copy_of("OPEN", &base))), asked, "pushed since");
+        assert_eq!(at(Some(&copy_of("OPEN", ""))), asked, "no head");
+        assert_eq!(at(Some(&copy_of("NEW", &fold))), asked, "unknown state");
+        assert_eq!(at(Some(&Status::default())), asked, "not in the copy");
+        assert_eq!(at(None), asked);
+    }
+
     #[test]
     fn the_cooks_change_is_the_recorded_one_else_its_branchs() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
@@ -378,11 +467,25 @@ mod tests {
             "agent": "claude", "branch": "cook", "pr": 7
         }))
         .unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(number_of(&host, &cook), Some(7));
+        assert_eq!(number_of(None, &host, &cook), Some(7));
         cook.pr = None;
-        assert_eq!(number_of(&host, &cook), Some(12));
+        let copy = Status {
+            by_branch: [("cook".to_owned(), Some(9))].into(),
+            ..Status::default()
+        };
+        assert_eq!(number_of(Some(&copy), &host, &cook), Some(9));
+        let none = Status {
+            by_branch: [("cook".to_owned(), None)].into(),
+            ..Status::default()
+        };
+        assert_eq!(
+            number_of(Some(&none), &host, &cook),
+            Some(12),
+            "opened since"
+        );
+        assert_eq!(number_of(None, &host, &cook), Some(12));
         cook.branch = None;
-        assert_eq!(number_of(&host, &cook), None);
+        assert_eq!(number_of(None, &host, &cook), None);
     }
 
     fn rules(classic: &str, kinds: &str) -> String {

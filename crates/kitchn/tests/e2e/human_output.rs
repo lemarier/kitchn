@@ -48,10 +48,11 @@ fn stable_line(line: &str) -> String {
 
 /// One word made stable.
 fn word(w: &str) -> String {
-    if is_age(w) {
-        "<age>".to_owned()
-    } else if is_sha(w) {
+    // First: `123456d` is a commit, though it reads as an age in days.
+    if is_sha(w) {
         "<sha>".to_owned()
+    } else if is_age(w) {
+        "<age>".to_owned()
     } else if is_date(w) {
         "<date>".to_owned()
     } else if w.starts_with("block:") {
@@ -132,6 +133,15 @@ fn graph() -> String {
         "pullRequests": {"nodes": []}
     })
     .to_string()
+}
+
+#[test]
+fn a_commit_id_that_reads_as_days_is_not_an_age() {
+    assert_eq!(word("123456d"), "<sha>");
+    assert_eq!(word("123456d+"), "<sha>");
+    for age in ["now", "12m", "3h", "2d", "99999d"] {
+        assert_eq!(word(age), "<age>", "{age}");
+    }
 }
 
 #[test]

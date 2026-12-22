@@ -1,17 +1,19 @@
 //! Watches the checks of each cook's pull request and tells the sous-chef when
 //! they fail, so it can have the cook fix them.
 //!
-//! Sparing with GitHub: one `gh pr view` per pull request per heartbeat, and
-//! only while its checks run or after the branch moved. Settled checks (green or
-//! red) on a commit are not asked about again; merged and closed pull requests
-//! never are. Logs are left to the cook (`gh run view --log-failed`, or the
-//! code host's own).
+//! On GitHub every pull request is read from the repository's one query a
+//! tick ([`crate::github_status`]). Other hosts are asked per request, and only
+//! while its checks run or after the branch moved: settled checks (green or red)
+//! on a commit wait half an hour. Merged and closed ones are never asked about.
+//! Logs are left to the cook (`gh run view --log-failed`, or the code host's
+//! own).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::Context as _;
 use kitchn_core::{ActivityKind, Home, Role, TaskMeta};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::activity::note;
 use crate::outbox::Key;
@@ -52,11 +54,19 @@ struct PrView {
 
 /// A reviewer's latest review.
 #[derive(Debug, Deserialize)]
-struct Review {
+pub struct Review {
     #[serde(default)]
     author: Option<Author>,
     #[serde(default)]
     state: String,
+}
+
+impl Review {
+    /// Who reviewed, and what they said.
+    #[must_use]
+    pub fn said(self) -> (String, String) {
+        (self.author.map(|a| a.login).unwrap_or_default(), self.state)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,16 +85,11 @@ pub type PrInfo = crate::code_host::Change;
 /// When it is not that JSON.
 pub fn from_github(json: &str, checked_at: &str) -> serde_json::Result<PrInfo> {
     let pr: PrView = serde_json::from_str(json)?;
-    let failed = failed_checks(&pr.status_check_rollup);
-    let running = pr
-        .status_check_rollup
-        .iter()
-        .filter(|c| is_running(c))
-        .count();
-    let passed = pr
-        .status_check_rollup
-        .len()
-        .saturating_sub(running + failed.len());
+    let Checks {
+        passed,
+        running,
+        failed,
+    } = Checks::of(&pr.status_check_rollup);
     Ok(PrInfo {
         number: pr.number,
         title: pr.title,
@@ -100,14 +105,35 @@ pub fn from_github(json: &str, checked_at: &str) -> serde_json::Result<PrInfo> {
         passed,
         running,
         failed,
-        reviews: pr
-            .latest_reviews
-            .into_iter()
-            .map(|r| (r.author.map(|a| a.login).unwrap_or_default(), r.state))
-            .collect(),
+        reviews: pr.latest_reviews.into_iter().map(Review::said).collect(),
         head: pr.head_ref_oid,
         checked_at: checked_at.to_owned(),
     })
+}
+
+/// A commit's checks, counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checks {
+    /// Those that passed (skipped and neutral ones too).
+    pub passed: usize,
+    /// Those still running or waiting to.
+    pub running: usize,
+    /// Those that failed: (name, link).
+    pub failed: Vec<(String, String)>,
+}
+
+impl Checks {
+    /// Counts `checks`.
+    #[must_use]
+    pub fn of(checks: &[Check]) -> Self {
+        let failed = failed_checks(checks);
+        let running = checks.iter().filter(|c| is_running(c)).count();
+        Self {
+            passed: checks.len().saturating_sub(running + failed.len()),
+            running,
+            failed,
+        }
+    }
 }
 
 /// Where the heartbeat keeps a task's latest copy of its change request.
@@ -173,7 +199,7 @@ fn failed_checks(checks: &[Check]) -> Vec<(String, String)> {
 /// One check: a GitHub Actions job (`CheckRun`) or a commit status.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Check {
+pub struct Check {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -264,9 +290,43 @@ pub fn worth_asking(
     }
 }
 
-/// Asks the code host about the task's change request.
-fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> Option<PrInfo> {
-    host_for(home, meta).change(pr, &now_utc()).ok()
+/// Whether the heartbeat looks at the task's change request this round:
+/// GitHub's answer is in the house already, so only an ended one is left.
+fn worth_a_look(meta: &TaskMeta) -> bool {
+    let state = meta.extra_str("ci_state");
+    if crate::github_status::on_github(&meta.repo) {
+        return state.as_deref() != Some("closed");
+    }
+    let age = meta
+        .extra_str("ci_checked_at")
+        .and_then(|at| crate::board_questions::minutes_between(&at, &now_utc()));
+    worth_asking(
+        state.as_deref(),
+        meta.extra_str("ci_head").as_deref(),
+        meta.worktree.as_deref().and_then(local_head).as_deref(),
+        age,
+    )
+}
+
+/// The task's change request now: GitHub's from the house's copy, read
+/// again when it is over a minute old; the others' from their code host.
+fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> anyhow::Result<PrInfo> {
+    let host = host_for(home, meta);
+    if !crate::github_status::on_github(&meta.repo) {
+        return host.change(pr, &now_utc());
+    }
+    let read =
+        crate::github_status::read(home, &host, crate::github_status::Freshness::Asked, None)?;
+    if let Some(why) = read.trouble {
+        anyhow::bail!(why);
+    }
+    read.status
+        .as_ref()
+        .and_then(|s| s.pull(pr))
+        .map(|p| p.change.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!("#{pr} is not in what GitHub said within the last minute; ask again")
+        })
 }
 
 /// Records the code host's answer about pull request `pr` on the task, its
@@ -323,14 +383,13 @@ pub fn refresh(home: &Home, id: &kitchn_core::TaskId) -> anyhow::Result<PrInfo> 
 fn refresh_with(
     home: &Home,
     id: &kitchn_core::TaskId,
-    fetch: impl FnOnce(&TaskMeta, u64) -> Option<PrInfo>,
+    fetch: impl FnOnce(&TaskMeta, u64) -> anyhow::Result<PrInfo>,
 ) -> anyhow::Result<PrInfo> {
     let meta = home.load(id)?;
     let pr = meta
         .pr
         .ok_or_else(|| anyhow::anyhow!("{id} has no pull request"))?;
-    let c = fetch(&meta, pr)
-        .ok_or_else(|| anyhow::anyhow!("the code host did not answer for #{pr}"))?;
+    let c = fetch(&meta, pr).with_context(|| format!("no answer about #{pr}"))?;
     // The fetch is slow: only the CI fields go over the record as it is now.
     if !record_answer(home, id, pr, &c, &c.checked_at, |_| ())? {
         anyhow::bail!("{id} names another pull request than #{pr} now: refresh again");
@@ -426,13 +485,21 @@ pub fn host_for(home: &Home, meta: &TaskMeta) -> crate::code_host::CodeHost {
     crate::code_host::CodeHost::from_repo(&meta.repo, gh)
 }
 
-/// One heartbeat's look at every cook's pull request.
-pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool) {
+/// One heartbeat's look at every cook's pull request, GitHub's from `tick`.
+pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool, tick: &crate::github_status::Tick) {
     watch_with(
         home,
         open,
         confirm,
-        |meta, pr| fetch(home, meta, pr),
+        |meta, pr| {
+            if crate::github_status::on_github(&meta.repo) {
+                return tick
+                    .status(&meta.repo)
+                    .and_then(|s| s.pull(pr))
+                    .map(|p| p.change.clone());
+            }
+            host_for(home, meta).change(pr, &now_utc()).ok()
+        },
         &mut LiveSous,
     );
 }
@@ -501,7 +568,7 @@ fn settle(
     let was = now.extra_str("ci_state");
     // The CI fields first: a drain reading the task meanwhile finds the
     // head the alert names.
-    if !record_answer_held(home, &held, &meta.id, pr, c, &now_utc(), |_| ())? {
+    if !record_answer_held(home, &held, &meta.id, pr, c, &c.checked_at, |_| ())? {
         return Ok(Settled::Superseded);
     }
     let mut queued = false;
@@ -550,19 +617,10 @@ fn watch_with(
 ) {
     for meta in open.iter().filter(|m| m.role == Role::Cook) {
         let Some(pr) = meta.pr else { continue };
-        let local = meta.worktree.as_deref().and_then(local_head);
-        let read_head = meta.extra_str("ci_head");
-        let age = meta
-            .extra_str("ci_checked_at")
-            .and_then(|at| crate::board_questions::minutes_between(&at, &now_utc()));
-        if !worth_asking(
-            meta.extra_str("ci_state").as_deref(),
-            read_head.as_deref(),
-            local.as_deref(),
-            age,
-        ) {
+        if !worth_a_look(meta) {
             continue;
         }
+        let read_head = meta.extra_str("ci_head");
         let Some(c) = fetch(meta, pr) else {
             continue;
         };
@@ -678,7 +736,7 @@ mod tests {
         refresh_with(home, &id, |_, _| {
             home.update(&id, meanwhile)
                 .unwrap_or_else(|e| unreachable!("{e}"));
-            Some(green())
+            Ok(green())
         })
         .unwrap_or_else(|e| unreachable!("{e}"));
         home.load(&id).unwrap_or_else(|e| unreachable!("{e}"))
@@ -695,7 +753,7 @@ mod tests {
         let refused = refresh_with(&home, &id, |_, _| {
             home.update(&id, |m| m.pr = Some(99))
                 .unwrap_or_else(|e| unreachable!("{e}"));
-            Some(closed)
+            Ok(closed)
         });
         assert!(refused.is_err());
         let back = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
@@ -957,12 +1015,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         let m = cook(&home);
-        assert!(refresh_with(&home, &m.id, |_, _| None).is_err());
+        assert!(refresh_with(&home, &m.id, |_, _| anyhow::bail!("no answer")).is_err());
         let back = home.load(&m.id).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(back.extra_str("ci_state").is_none());
         home.update(&m.id, |m| m.pr = None)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(refresh_with(&home, &m.id, |_, _| Some(green())).is_err());
+        assert!(refresh_with(&home, &m.id, |_, _| Ok(green())).is_err());
     }
 
     #[test]

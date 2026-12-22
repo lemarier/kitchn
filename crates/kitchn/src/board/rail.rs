@@ -556,8 +556,16 @@ fn draw_head(app: &App, frame: &mut Frame, area: Rect, plan: &HeadPlan) {
             if plan.phone.is_some() {
                 phone_usage(app, s, width)
             } else {
-                crate::usage::line(&s.usage, width.saturating_sub(2), app.zone)
-                    .map(|u| Line::from([vec![Span::raw(" ")], u.spans].concat()))
+                let paused = github_paused(s);
+                let room = width.saturating_sub(2 + paused.len());
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(
+                    crate::usage::line(&s.usage, room, app.zone)
+                        .into_iter()
+                        .flat_map(|u| u.spans),
+                );
+                spans.push(Span::from(paused).fg(WARN).bold());
+                (spans_width(&spans) > 1).then(|| Line::from(spans))
             }
         });
         match usage {
@@ -690,7 +698,27 @@ fn phone_tail(snap: &Snapshot, room: usize) -> Vec<Span<'static>> {
     if !unreadable.is_empty() && spans_width(&tail) + unreadable.len() <= room {
         tail.push(Span::from(unreadable).fg(BAD).bold());
     }
+    if !snap.github.is_empty() {
+        let gap = if tail.is_empty() { "" } else { "  " };
+        let said = format!("{gap}{GITHUB_PAUSED}");
+        if spans_width(&tail) + said.len() <= room {
+            tail.push(Span::from(said).fg(WARN));
+        }
+    }
     tail
+}
+
+/// What the header says while a GitHub account is paused; the System view
+/// says which, why and for how long.
+const GITHUB_PAUSED: &str = "GitHub paused";
+
+/// [`GITHUB_PAUSED`] after a gap when an account is; else nothing.
+fn github_paused(snap: &Snapshot) -> String {
+    if snap.github.is_empty() {
+        String::new()
+    } else {
+        format!("  {GITHUB_PAUSED}")
+    }
 }
 
 /// The header's right side, and where its usage is in it.
@@ -711,6 +739,12 @@ fn head_right(app: &App, snap: &Snapshot, room: usize, usage: bool) -> Right {
         String::new()
     } else {
         format!("  {} unreadable", snap.errors.len())
+    };
+    // Beside usage, wherever that is: it goes on usage's own row with it.
+    let paused = if usage {
+        github_paused(snap)
+    } else {
+        String::new()
     };
     // The demo's read never ages.
     let ago = match (app.at, &app.demo) {
@@ -738,15 +772,18 @@ fn head_right(app: &App, snap: &Snapshot, room: usize, usage: bool) -> Right {
     ];
     let (sous, tail) = options
         .iter()
-        .find(|(s, t)| look::width(s) + 3 + usage_w + look::width(t) + unreadable.len() <= room)
+        .find(|(s, t)| {
+            look::width(s) + 3 + usage_w + look::width(t) + unreadable.len() + paused.len() <= room
+        })
         .or(options.last())
         .cloned()
         .unwrap_or_default();
     let mut right = vec![Span::from(sous).fg(GOOD), Span::raw("   ")];
     let mut at = None;
     if usage {
-        let usage_room =
-            room.saturating_sub(spans_width(&right) + look::width(&tail) + unreadable.len());
+        let usage_room = room.saturating_sub(
+            spans_width(&right) + look::width(&tail) + unreadable.len() + paused.len(),
+        );
         if let Some(line) = crate::usage::line(&snap.usage, usage_room, app.zone) {
             at = Some((spans_width(&right), line.width()));
             // Not read yet is not unknown: same width, so nothing moves.
@@ -761,6 +798,9 @@ fn head_right(app: &App, snap: &Snapshot, room: usize, usage: bool) -> Right {
     }
     if !unreadable.is_empty() {
         right.push(Span::from(unreadable).fg(BAD).bold());
+    }
+    if !paused.is_empty() {
+        right.push(Span::from(paused).fg(WARN).bold());
     }
     right.push(if snap.disk.is_some_and(super::system::Disk::low) {
         Span::from(tail).fg(crate::palette::WARN).bold()

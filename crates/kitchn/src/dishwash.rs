@@ -63,7 +63,7 @@ use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskMeta, TaskState, observe, stage};
 
 use crate::change_head::ChangeState;
-use crate::change_work::Files;
+use crate::change_work::{Files, Standing};
 use crate::code_host::CodeHost;
 use crate::launch::{kitchn_exe, spawn_detached};
 use crate::repo::{self, Repo};
@@ -951,13 +951,15 @@ fn cook_of(home: &Home, meta: &TaskMeta) -> Option<TaskMeta> {
 
 /// What the pull request of the cook in `wt` says of its HEAD, when it has
 /// one that ended.
-fn change_proof(host: &CodeHost, cook: &TaskMeta, wt: &Path) -> Option<ChangeProof> {
-    let number = crate::change_work::number_of(host, cook)?;
+fn change_proof(home: &Home, host: &CodeHost, cook: &TaskMeta, wt: &Path) -> Option<ChangeProof> {
+    let copy = crate::change_work::shared(home, host);
+    let number = crate::change_work::number_of(copy.as_ref(), host, cook)?;
     let head = match head_of(wt) {
         Ok(head) => head,
         Err(keep) => return Some(ChangeProof::Unread(keep.to_string())),
     };
-    match crate::change_work::standing(host, number, wt, &head) {
+    let ended = |s: &Standing| s.state != ChangeState::Open && s.files == Files::Same;
+    match crate::change_work::standing_from(copy.as_ref(), ended, host, number, wt, &head) {
         Err(e) => Some(ChangeProof::Unread(crate::change_work::reason(&format!(
             "{e:#}"
         )))),
@@ -999,7 +1001,7 @@ fn changes_of(
             continue;
         }
         if let Some(cook) = cook_of(home, &meta)
-            && let Some(proof) = change_proof(&host_of(&cook), &cook, wt)
+            && let Some(proof) = change_proof(home, &host_of(&cook), &cook, wt)
         {
             changes.insert(meta.id.clone(), proof);
         }

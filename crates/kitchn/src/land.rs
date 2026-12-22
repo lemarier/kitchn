@@ -560,6 +560,7 @@ impl Scratch {
     /// a leftover from an earlier run there goes first.
     fn new(repo: &Path, dir: &Path, head: &str) -> Result<Self> {
         let at = dir.display().to_string();
+        let _held = crate::repo::hold_worktrees(repo)?;
         if dir.exists() {
             let _ = git(repo, &[], &["worktree", "remove", "--force", &at]);
             fs::remove_dir_all(dir)
@@ -584,6 +585,8 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let at = self.dir.display().to_string();
+        // Best effort, as the rest of it: a leftover goes at the next run.
+        let _held = crate::repo::hold_worktrees(&self.repo);
         let _ = git(&self.repo, &[], &["worktree", "remove", "--force", &at]);
         let _ = fs::remove_dir_all(&self.dir);
     }
@@ -1828,6 +1831,38 @@ mod tests {
     use kitchn_core::{Agent, Role};
 
     use super::*;
+
+    #[test]
+    fn a_checkout_waits_for_another_git_to_finish_its_worktree() {
+        let k = Kit::new();
+        let dir = k.home.root().join("scratch");
+        let head = sh(&k.wt, &["rev-parse", "HEAD"]);
+        let other = crate::repo::hold_worktrees(&k.wt).unwrap_or_else(|e| unreachable!("{e:#}"));
+        // Another worktree's record, half written.
+        let record = k.wt.join(".git/worktrees/half");
+        fs::create_dir_all(&record).unwrap_or_else(|e| unreachable!("{e}"));
+        for (file, text) in [("gitdir", "/nonexistent/half/.git\n"), ("commondir", "")] {
+            fs::write(record.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let at = k.home.root().join("other").display().to_string();
+        let failed = git(
+            &k.wt,
+            &[],
+            &["worktree", "add", "-q", "--detach", &at, "HEAD"],
+        )
+        .map_or_else(|e| format!("{e:#}"), |_| String::new());
+        assert!(failed.contains("commondir"), "git fails on it: {failed}");
+        std::thread::scope(|s| {
+            let made = s.spawn(|| Scratch::new(&k.wt, &dir, &head).map(|s| s.dir.exists()));
+            fs::remove_dir_all(&record).unwrap_or_else(|e| unreachable!("{e}"));
+            drop(other);
+            let made = made.join().unwrap_or_else(|_| unreachable!("it panicked"));
+            assert!(made.unwrap_or_else(|e| unreachable!("{e:#}")));
+        });
+        assert!(!dir.exists(), "gone when dropped");
+        // In no repository, there is nothing to hold.
+        assert!(crate::repo::hold_worktrees(k.home.root()).is_err());
+    }
 
     /// Lands one cook: a batch of one, its pass run at most once.
     pub(super) fn land_in(

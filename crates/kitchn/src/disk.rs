@@ -309,17 +309,27 @@ impl Outside for Live {
     }
 
     fn ended(&self, m: &TaskMeta) -> Option<Ended> {
+        let end = |state: &str| match state {
+            "MERGED" => Some(Ended::Merged),
+            "CLOSED" => Some(Ended::Closed),
+            _ => None,
+        };
+        // The heartbeat keeps the pull request GitHub has for it, until it
+        // ends. A closed one may have been reopened since: it is asked about.
+        if m.pr.is_some()
+            && crate::github_status::on_github(&m.repo)
+            && let Some(saved) = Home::from_env().ok().and_then(|h| crate::ci::saved(&h, m))
+            && saved.state != "CLOSED"
+        {
+            return end(&saved.state);
+        }
         let host = crate::code_host::CodeHost::detect(&m.root, crate::account::gh_program());
         let n = m.pr.or_else(|| {
             m.branch
                 .as_deref()
                 .and_then(|b| host.change_for_branch(b, true))
         })?;
-        match host.change(n, &now_utc()).ok()?.state.as_str() {
-            "MERGED" => Some(Ended::Merged),
-            "CLOSED" => Some(Ended::Closed),
-            _ => None,
-        }
+        end(&host.change(n, &now_utc()).ok()?.state)
     }
 
     fn pushed(&self, m: &TaskMeta) -> bool {

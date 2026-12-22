@@ -45,7 +45,7 @@ pub fn agent_said(home: &kitchn_core::Home, project: &str, block: &str) {
 }
 
 /// Records, as `project`'s board does, that it runs as `pid` in `block`,
-/// launched with `nonce`, at `at`.
+/// launched with `nonce`, at `at`, on the binary now installed.
 pub fn board_said(
     home: &kitchn_core::Home,
     project: &str,
@@ -57,7 +57,7 @@ pub fn board_said(
     let boards = home.root().join("boards").join(project);
     fs::create_dir_all(&boards).unwrap_or_else(|e| unreachable!("{e}"));
     let id = block.strip_prefix("block:").unwrap_or(block);
-    let beat = serde_json::json!({ "block": block, "nonce": nonce, "pid": pid, "at": at });
+    let beat = serde_json::json!({ "block": block, "nonce": nonce, "pid": pid, "at": at, "build": crate::build::Build::current() });
     fs::write(boards.join(format!("{id}.json")), beat.to_string())
         .unwrap_or_else(|e| unreachable!("{e}"));
 }

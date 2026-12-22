@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::harness::{Kitchen, wait_for};
 
 /// A clone of the bare origin to make pull requests in.
-fn workbench(k: &Kitchen) -> PathBuf {
+pub fn workbench(k: &Kitchen) -> PathBuf {
     let work = k.root().join("work");
     let bare = k.root().join("remote").join("shop.git");
     k.git(
@@ -25,7 +25,14 @@ fn workbench(k: &Kitchen) -> PathBuf {
 /// Commits `file` with `text` on `branch` (made from `from`); its head. The
 /// message names the branch: the same change on two branches within one second
 /// would otherwise be one commit, with one id.
-fn commit(k: &Kitchen, work: &Path, branch: &str, from: &str, file: &str, text: &str) -> String {
+pub fn commit(
+    k: &Kitchen,
+    work: &Path,
+    branch: &str,
+    from: &str,
+    file: &str,
+    text: &str,
+) -> String {
     k.git(work, &["checkout", "-q", "-B", branch, from]);
     fs::write(work.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
     k.git(work, &["add", file]);
@@ -35,7 +42,7 @@ fn commit(k: &Kitchen, work: &Path, branch: &str, from: &str, file: &str, text: 
 }
 
 /// Pushes `head` as `branch` and as pull request `number`'s head ref.
-fn publish(k: &Kitchen, work: &Path, number: u64, branch: &str, head: &str) {
+pub fn publish(k: &Kitchen, work: &Path, number: u64, branch: &str, head: &str) {
     k.git(
         work,
         &[
@@ -49,7 +56,7 @@ fn publish(k: &Kitchen, work: &Path, number: u64, branch: &str, head: &str) {
     );
 }
 
-fn pr(number: u64, head: &str, branch: &str, base: &str, body: &str) -> Value {
+pub fn pr(number: u64, head: &str, branch: &str, base: &str, body: &str) -> Value {
     json!({
         "number": number, "title": format!("Change {number}"), "body": body,
         "url": format!("https://github.com/acme/shop/pull/{number}"), "state": "OPEN",
@@ -57,7 +64,7 @@ fn pr(number: u64, head: &str, branch: &str, base: &str, body: &str) -> Value {
     })
 }
 
-fn serve(k: &Kitchen, pulls: &[Value]) {
+pub fn serve(k: &Kitchen, pulls: &[Value]) {
     fs::write(
         k.fakes().join("pulls.json"),
         Value::from(pulls.to_vec()).to_string(),
@@ -67,7 +74,7 @@ fn serve(k: &Kitchen, pulls: &[Value]) {
 
 /// Waits until `kitchn verdict <number>` finds a settled review at the
 /// live head.
-fn settled(k: &Kitchen, number: u64) -> String {
+pub fn settled(k: &Kitchen, number: u64) -> String {
     wait_for(&format!("the review of #{number}"), || {
         let run = k.kitchn(&["verdict", &number.to_string()]);
         (run.code == Some(0)).then_some(run.stdout)

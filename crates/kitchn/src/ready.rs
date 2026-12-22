@@ -267,15 +267,27 @@ impl fmt::Display for Pull {
     }
 }
 
-/// How `meta`'s `ready` branch goes on, as `host` tells.
+/// How `meta`'s `ready` branch goes on, as `host` tells. The copy `home`
+/// shares is enough to see that a pull request holds the work.
 #[must_use]
-pub fn way(host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way {
-    if let Some(number) = crate::change_work::number_of(host, meta) {
+pub fn way(home: &Home, host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way {
+    let copy = crate::change_work::shared(home, host);
+    if let Some(number) = crate::change_work::number_of(copy.as_ref(), host, meta) {
         let standing = meta
             .worktree
             .as_deref()
             .context("it has no worktree")
-            .and_then(|wt| crate::change_work::standing(host, number, wt, &ready.head));
+            .and_then(|wt| {
+                let held = |s: &Standing| s.files == Files::Same;
+                crate::change_work::standing_from(
+                    copy.as_ref(),
+                    held,
+                    host,
+                    number,
+                    wt,
+                    &ready.head,
+                )
+            });
         return match standing {
             Ok(Standing {
                 files: Files::Same, ..
@@ -511,7 +523,7 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
         Err(why) => return Ok(Outcome::Skipped(why)),
     };
     // Asked with the lock let go: the code host may be slow.
-    let way = way(&crate::ci::host_for(home, &meta), &meta, &ready);
+    let way = way(home, &crate::ci::host_for(home, &meta), &meta, &ready);
     match &way {
         Way::Land | Way::Unknown(_) => {}
         Way::Change(_) | Way::Held(_) => unmark(home, id, &ready.head)?,
@@ -1013,6 +1025,7 @@ mod tests {
     fn the_way_on_follows_the_pull_request_and_the_targets_rules() {
         use crate::change_work::fake::github;
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
         let wt = tmp.path().join("wt");
         std::fs::create_dir(&wt).unwrap_or_else(|e| unreachable!("{e}"));
         repo(&wt, "dana@acme.test");
@@ -1030,7 +1043,7 @@ mod tests {
             email: "dana@acme.test".into(),
         };
         let at = |pr_head: &str, state, meta: &TaskMeta| {
-            way(&github(tmp.path(), state, pr_head, ""), meta, &ready)
+            way(&home, &github(tmp.path(), state, pr_head, ""), meta, &ready)
         };
         // Found by its branch, then named in its record.
         assert_eq!(at(&head, ChangeState::Open, &meta), Way::Held(12));
@@ -1056,6 +1069,7 @@ mod tests {
                 "{{\"data\":{{\"repository\":{{\"ref\":{{\"branchProtectionRule\":{{\"requiresApprovingReviews\":{on}}},\"rules\":null}}}}}}}}"
             );
             way(
+                &home,
                 &github(tmp.path(), ChangeState::Open, &head, &rules),
                 &meta,
                 &ready,
@@ -1068,7 +1082,7 @@ mod tests {
             Way::Unknown(_)
         ));
         let local = CodeHost::Local { name: "app".into() };
-        assert_eq!(way(&local, &meta, &ready), Way::Land);
+        assert_eq!(way(&home, &local, &meta, &ready), Way::Land);
     }
 
     #[test]

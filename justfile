@@ -98,6 +98,18 @@ security:
     cargo deny check
     zizmor --min-severity medium .github/
 
-# Installs the kitchn CLI.
+# Installs the kitchn CLI, then restarts the boards and the watcher that
+# still run the one it replaced (the keep-alive pass the watcher runs each
+# minute). Cargo says where it put kitchn: that also covers an install.root
+# in its settings.
 install:
-    cargo install --path crates/kitchn --locked --force
+    #!/usr/bin/env bash
+    set -euo pipefail
+    said=$(CARGO_TERM_COLOR=never cargo install --path crates/kitchn --locked --force \
+        2>&1 | tee /dev/stderr)
+    kitchn=$(sed -nE 's|^ *(Installing\|Replacing) (/.*/kitchn)$|\2|p' <<<"$said" | tail -n 1)
+    if [ ! -x "$kitchn" ]; then
+        echo "kitchn is installed, but cargo did not say where: run kitchn souschef ensure --all" >&2
+        exit 1
+    fi
+    "$kitchn" souschef ensure --all

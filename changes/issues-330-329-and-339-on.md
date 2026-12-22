@@ -1,0 +1,1 @@
+- https://getkitchn.com/docs/ opens the introduction instead of a 404.

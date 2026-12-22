@@ -2836,7 +2836,11 @@ fn failure<'a>(stderr: &'a str, otherwise: &'a str) -> &'a str {
 /// `Err` when it did not, and the question is then not delivered.
 fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, String> {
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
-    match Command::new(exe).args(answer_args(task, n, text)).output() {
+    match Command::new(exe)
+        .args(answer_args(task, n, text))
+        .env(crate::ask::ON_BOARD, "1")
+        .output()
+    {
         Ok(out) => answer_outcome(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),

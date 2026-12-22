@@ -328,6 +328,20 @@ impl<'a> Sous<'a> {
             .and_then(|t| serde_json::from_str(&t).ok())
     }
 
+    /// Its record, if it was ever started; unlike [`Sous::meta`], one that
+    /// cannot be read is an error, not a sous-chef that never was.
+    pub fn meta_checked(&self) -> Result<Option<SousMeta>> {
+        let path = self.dir().join("meta.json");
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        serde_json::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("reading {}", path.display()))
+    }
+
     /// Keeps the record of a sous-chef in another checkout, before this one
     /// replaces it: `meta.<that checkout>.json`, next to it.
     fn keep_other(&self, meta: &SousMeta) -> Result<()> {

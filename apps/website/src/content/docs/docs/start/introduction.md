@@ -3,8 +3,9 @@ title: Introduction
 description: What kitchn is, how it works on Rex, and what it never does on its own.
 ---
 
-kitchn is in development and has no published release yet; you build it from
-source. See [Install](/docs/start/install/).
+kitchn is in development and changes quickly. One command installs the latest
+release on macOS, or you can build it from source. See
+[Install](/docs/start/install/).
 
 kitchn turns your coding agents into a brigade. Each task goes to one cook
 with its own worktree and branch, the other agent checks the result read only,

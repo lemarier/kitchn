@@ -322,6 +322,30 @@ else
     show
 fi
 
+# curl | sh runs whatever arrived. Every cut before the last line must stop
+# before the install starts.
+whole=$script
+script="$work/cut.sh"
+lines=$(awk 'END { print NR }' "$whole")
+cut=1
+ran_at=
+while [ "$cut" -lt "$lines" ]; do
+    head -n "$cut" "$whole" > "$script"
+    run "$fake_bin"
+    if [ -e "$dest" ] || contains "Downloading"; then
+        ran_at=$cut
+        break
+    fi
+    cut=$((cut + 1))
+done
+script=$whole
+if [ "$lines" -gt 1 ] && [ -z "$ran_at" ]; then
+    pass "a script cut short at any line installs nothing"
+else
+    fail "a script cut short installs nothing (it ran when cut after line $ran_at)"
+    show
+fi
+
 if [ "$failures" -ne 0 ]; then
     echo "install-test: $failures failed" >&2
     exit 1

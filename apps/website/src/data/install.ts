@@ -9,7 +9,10 @@ export const rexDownload = "https://www.superlogical.com/rex";
 /** What a reader pastes into their agent. */
 export const agentPrompt = `Read ${site}/install.txt and set me up.`;
 
-/** Build from source: no release is published yet. */
+/** Install the latest release's binary into ~/.local/bin. */
+export const install = `curl -fsSL ${site}/install.sh | sh`;
+
+/** The second way: build from source, into ~/.cargo/bin. */
 export const build = [`git clone ${repository} && cd kitchn`, "just install"];
 
 export const check = { version: "kitchn --version", help: "kitchn --help" };

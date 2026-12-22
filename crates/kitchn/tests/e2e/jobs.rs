@@ -1,6 +1,7 @@
 //! A background job a cook starts: it shows in the board's data, keeps tidy
 //! from closing the cook's tab while it runs, and stops with its group. And
-//! the owner's to-dos, which a cook proposes rather than adds.
+//! the to-dos: the owner's, which a cook proposes rather than adds, and the
+//! sous-chef's own.
 
 use std::process::Command;
 
@@ -236,4 +237,39 @@ fn the_owner_s_to_dos_are_kept_and_a_cook_s_are_proposed() {
             .permissions(),
     );
     assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn the_sous_chef_keeps_its_own_follow_ups_across_a_restart() {
+    let k = Kitchen::new();
+    k.start();
+    let first = k.sous();
+    let todo = |args: &[&str]| k.kitchn_as("shop-sous", &[&["todo"], args].concat());
+
+    let own = todo(&["add", "file the login issue"]).ok("the sous-chef's add");
+    assert_eq!(
+        own.stdout.trim(),
+        "to-do 1 for shop's sous-chef: file the login issue"
+    );
+    todo(&["add", "approve the invoice", "--for", "owner"]).ok("an add for the owner");
+    todo(&["add", "rerun the check"]).ok("a second follow-up");
+    // Whose it is comes from a fixed list.
+    let unknown = todo(&["add", "x", "--for", "cook"]);
+    assert_ne!(unknown.code, Some(0));
+
+    // It ticks its own; what is open outlasts its tab.
+    todo(&["done", "3"]).ok("the sous-chef's tick");
+    let block = first["block"].as_str().unwrap_or_default().to_owned();
+    k.close_pane(&block);
+    k.start();
+    assert_ne!(k.sous()["block"], first["block"], "a new tab");
+    let list = todo(&["list"]).ok("the sous-chef's list");
+    assert_eq!(
+        list.stdout,
+        "   2  owner      approve the invoice\n   1  sous-chef  file the login issue\n     (1 done: kitchn todo list --all)\n"
+    );
+    // Its brief says to keep them there.
+    let brief = std::fs::read_to_string(k.kr_home().join("sous/shop/brief.md"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(brief.contains("goes on your to-do list, not only in the journal"));
 }

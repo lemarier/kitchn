@@ -178,8 +178,8 @@ fn quiet_text(frame: &mut Frame, area: Rect, text: &str) {
 }
 
 /// A view's name and its count, unpadded (Tasks: the open ones, settled
-/// aside; Issues: ready ones; Questions: open ones; To-do: open ones, in
-/// red when one is overdue; Jobs: running ones; Memory: proposals and
+/// aside; Issues: ready ones; Questions: open ones; To-do: the owner's
+/// open ones, in red when one is overdue; Jobs: running ones; Memory: proposals and
 /// drafts); a count shows only when nonzero. `on` marks the shown view in
 /// the accent.
 pub(super) fn view_label(app: &App, view: View) -> Vec<Span<'static>> {
@@ -201,7 +201,10 @@ pub(super) fn view_label(app: &App, view: View) -> Vec<Span<'static>> {
         View::Todo => {
             let todos = snap.map_or(&[][..], |s| s.todos.as_slice());
             let now = crate::util::now_secs();
-            let open = todos.iter().filter(|t| t.todo.open());
+            // What waits on the owner: the sous-chef's own show on the tab.
+            let open = todos
+                .iter()
+                .filter(|t| t.todo.open() && t.todo.side == crate::todo::Side::Owner);
             let overdue = open.clone().any(|t| super::todo::overdue(t, now));
             label.extend(count(open.count(), if overdue { BAD } else { ASK }));
         }

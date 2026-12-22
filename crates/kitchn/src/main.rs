@@ -386,9 +386,9 @@ enum Command {
         #[arg(short = 'C', default_value = ".")]
         dir: std::path::PathBuf,
     },
-    /// Things only the owner can do, on the board's To-do tab. The owner
-    /// and the sous-chef add and tick them; a worker's add is proposed to
-    /// its sous-chef.
+    /// What the owner has to do and the sous-chef's own follow-ups, on the
+    /// board's To-do tab. The owner and the sous-chef add and tick them; a
+    /// worker's add is proposed to its sous-chef.
     Todo {
         #[command(subcommand)]
         action: TodoAction,
@@ -1023,10 +1023,14 @@ enum WarmAction {
 
 #[derive(Debug, Subcommand)]
 enum TodoAction {
-    /// Add a to-do for the owner (from a worker: propose it).
+    /// Add a to-do: yours, unless --for says whose (from a worker: propose
+    /// one for the owner).
     Add {
         /// What to do, one line.
         text: String,
+        /// Whose it is, when not yours.
+        #[arg(long = "for", value_enum)]
+        side: Option<todo::Side>,
         /// The task it is about.
         #[arg(long)]
         about: Option<String>,
@@ -1040,7 +1044,8 @@ enum TodoAction {
         /// The to-do, from kitchn todo list.
         id: todo::TodoId,
     },
-    /// The open to-dos, the soonest due first.
+    /// The open to-dos and whose each is: the owner's first, then the
+    /// soonest due.
     List {
         /// The done ones too.
         #[arg(long)]
@@ -1053,9 +1058,12 @@ enum TodoAction {
 
 fn run_todo(action: TodoAction, dir: &std::path::Path) -> Result<()> {
     match action {
-        TodoAction::Add { text, about, due } => {
-            todo::run_add(&text, about.as_deref(), due.as_deref(), dir)
-        }
+        TodoAction::Add {
+            text,
+            side,
+            about,
+            due,
+        } => todo::run_add(&text, side, about.as_deref(), due.as_deref(), dir),
         TodoAction::Done { id } => todo::run_done(id, dir),
         TodoAction::List { all, json } => todo::run_list(all, json, dir),
     }

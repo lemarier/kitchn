@@ -649,7 +649,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
 /// The owner's to-dos: one overdue, one due later today, one undated and
 /// one done.
 fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
-    use crate::todo::{Adder, Todo, TodoRow};
+    use crate::todo::{Side, Todo, TodoRow};
     let todo = |id: u32, text: &str, about: Option<&str>, due: Option<i64>, done: bool| {
         let at = |minutes: i64| {
             crate::util::utc_from_unix(NOW_SECS.saturating_add_signed(minutes.saturating_mul(60)))
@@ -660,7 +660,7 @@ fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
             "about": about,
             "due": due.map(at),
             "addedAt": ago(600),
-            "addedBy": Adder::SousChef,
+            "addedBy": Side::SousChef,
             "doneAt": done.then(|| ago(30)),
         }))
         .ok();

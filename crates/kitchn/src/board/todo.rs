@@ -1,5 +1,5 @@
-//! The board's To-do tab: the owner's open to-dos (`kitchn todo`), the
-//! soonest due first, each with its due time, number, text and the task
+//! The board's To-do tab: the open to-dos (`kitchn todo`), the owner's
+//! before the sous-chef's, the soonest due first, each with its due time, number, text and the task
 //! it is about; done ones fold into one line under them.
 
 use ratatui::Frame;
@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::look::{self, ASK, BAD, cut, quiet};
-use crate::todo::{TodoRow, due_text};
+use crate::todo::{Side, TodoRow, due_text};
 
 /// The width of the due column: "overdue 23h" and a space.
 const DUE: usize = 13;
@@ -35,10 +35,14 @@ fn todo_lines(r: &TodoRow, all: bool, now: u64, room: usize, phone: bool) -> Vec
         Some(d) => (due_text(d, now), Style::new().fg(ASK)),
         None => ("—".to_owned(), quiet()),
     };
+    let whose = match t.side {
+        Side::Owner => "",
+        Side::SousChef => "sous-chef · ",
+    };
     let project = if all {
-        format!("{} · ", r.project)
+        format!("{} · {whose}", r.project)
     } else {
-        String::new()
+        whose.to_owned()
     };
     let about = t
         .about
@@ -142,7 +146,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, rows: &[TodoRow], all: bool, n
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::todo::{Adder, Todo};
+    use crate::todo::Todo;
 
     const NOW: u64 = 1_800_000_000;
 
@@ -159,7 +163,7 @@ mod tests {
             todo: Todo {
                 due: due.map(crate::util::utc_from_unix),
                 done_at: done.then(|| "2026-12-21T11:00:00Z".to_owned()),
-                added_by: Adder::SousChef,
+                added_by: Side::SousChef,
                 ..todo
             },
         }
@@ -227,6 +231,17 @@ mod tests {
         assert_eq!(
             shown.get(1).map(String::as_str),
             Some("—            #1   acme · approve the invoice")
+        );
+    }
+
+    #[test]
+    fn a_to_do_of_the_sous_chef_says_so() {
+        let mut own = row(1, "file the login issue", None, false);
+        own.todo.side = Side::SousChef;
+        let shown = text(&lines(&[own], false, NOW, 80, 20));
+        assert_eq!(
+            shown.get(1).map(String::as_str),
+            Some("—            #1   sous-chef · file the login issue")
         );
     }
 

@@ -20,7 +20,7 @@ it would do. The flag is left out of `kitchn board --help`. The recordings on
 this page are of it.
 
 The top line shows the views with their counts (open tasks, ready issues,
-open questions, open to-dos, running jobs, pending memory), then, on the right, the
+open questions, your open to-dos, running jobs, pending memory), then, on the right, the
 sous-chefs, what is left of Claude's and Codex's usage, free disk and how old
 the last read is. Rex's pane title already names the project, so only the
 board of every project starts with its name. Below it the view; then a status line with
@@ -37,7 +37,7 @@ views in this order; a click on a view's name opens it:
 | Tasks | What needs you, what works and what settled, beside the focused item. |
 | Issues | What `kitchn next` ranks: ready issues first, then the ones that wait and why. |
 | Questions | Open questions for you, one at a time, with an answer box. |
-| To-do | What only you can do, the soonest due first. |
+| To-do | What only you can do, the soonest due first, then the sous-chef's own follow-ups. |
 | Jobs | Background commands the agents started with `kitchn job start`. |
 | Memory | The project context, its memory files and the facts workers proposed. |
 | Setup | Your settings, as a form. |
@@ -188,20 +188,27 @@ and why each is answered once.
 
 ## To-do
 
-The To-do view lists what only you can do: renew a domain, approve a payment,
-sign in somewhere. Each line has when it is due (red once it is past), its
-number, what to do and the task it is about. The soonest due comes first, then
-the ones without a due time; done ones fold into one line at the end.
+The To-do view is one list of what only you can do (renew a domain, approve a
+payment, sign in somewhere) and of the sous-chef's own follow-ups (an issue to
+file, a check to run again). Each line has when it is due (red once it is
+past), its number, `sous-chef` when it is the sous-chef's, what to do and the
+task it is about. Yours come first, each side's soonest due first, then the ones without a due time; done
+ones fold into one line at the end.
 
 You and the sous-chef add and tick them; a cook only proposes one to its
-sous-chef. The view only shows: `r` reads it again. From a terminal in the
-project:
+sous-chef. kitchn keeps the list with the project's records, so the
+sous-chef's follow-ups outlast a restart or a compaction of its conversation.
+The view only shows: `r` reads it again. From a terminal in the project:
 
 ```sh
 kitchn todo add "renew the acme.dev domain" --due 3d
+kitchn todo add "file the login issue" --for sous-chef
 kitchn todo list
 kitchn todo done 3
 ```
+
+A to-do is its adder's own: what you add is yours, what the sous-chef adds is
+its follow-up. `--for owner` or `--for sous-chef` says otherwise.
 
 `--due` takes a span (`45m`, `2h`, `3d`) or a UTC time (`2026-12-22T09:00Z`),
 `--about <task>` names the task, and `list --all` shows the done ones too.

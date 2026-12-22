@@ -212,7 +212,7 @@ struct Snapshot {
     jobs: Option<Vec<crate::jobs::JobRow>>,
     /// The review queue's waiting entries, and why they wait.
     desk: Vec<String>,
-    /// The owner's to-dos (`kitchn todo`), open ones first.
+    /// The to-dos (`kitchn todo`), open ones first.
     todos: Vec<crate::todo::TodoRow>,
     /// The watcher's newest reading of the machine, when fresh.
     load: Option<crate::load::Sample>,

@@ -133,14 +133,20 @@ fn a_worker_s_answer_is_typed_too() {
         "agent": "claude", "block": "block:1",
     })));
     ok(home.save(&meta));
-    let line = crate::orders::Line::new(crate::orders::Weight::News, "Answer from Dana (Q2): no");
+    let line = crate::orders::Line {
+        answers: Some(2),
+        ..crate::orders::Line::new(crate::orders::Weight::News, "Answer from Dana (Q2): no")
+    };
     {
         let held = ok(home.lock());
         let given = ok(crate::orders::give(&home, &rex, &held, &meta, line));
         assert_eq!(given, crate::orders::Given::Queued(Busy::Dialog));
     }
+    let waits = |n| ok(crate::orders::answer_waits(&home, &meta.id, n));
+    assert_eq!(waits(2), Some(Waits::Busy(Busy::Dialog)));
+    assert_eq!(waits(1), None, "another question's");
     ok(flush(&home, &rex, &meta.id, LONG));
-    assert!(!ok(crate::orders::any_waits(&home, &meta.id)));
+    assert_eq!(waits(2), None);
     let calls = crate::test_rex::calls(tmp.path());
     assert_eq!(calls.matches("Answer from Dana (Q2): no").count(), 1);
 }

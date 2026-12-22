@@ -21,7 +21,7 @@ use anyhow::{Context as _, Result};
 use kitchn_core::{ActivityKind, BlockId, Home, HouseLock, RexCli, TaskId, TaskMeta};
 use serde::{Deserialize, Serialize};
 
-use crate::message::MessageId;
+use crate::message::{MessageId, Waits};
 use crate::screen::{Busy, Look, Typed};
 
 /// The queue's file in the task's folder.
@@ -60,6 +60,9 @@ pub struct Line {
     /// The ledger's message it is, if one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<MessageId>,
+    /// The number of the worker's question it answers, if one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<u32>,
 }
 
 impl Line {
@@ -69,6 +72,7 @@ impl Line {
             text: text.into(),
             weight,
             message: None,
+            answers: None,
         }
     }
 }
@@ -135,6 +139,21 @@ fn waiting(home: &Home, id: &TaskId) -> Result<Vec<Waiting>> {
 /// When the queue cannot be read.
 pub fn any_waits(home: &Home, id: &TaskId) -> Result<bool> {
     Ok(!waiting(home, id)?.is_empty())
+}
+
+/// Why the answer to `id`'s question `n` still waits; `None` when it
+/// does not.
+///
+/// # Errors
+/// When the queue cannot be read.
+pub fn answer_waits(home: &Home, id: &TaskId, n: u32) -> Result<Option<Waits>> {
+    let lines = waiting(home, id)?;
+    // The first line's reason holds back every line behind it.
+    let busy = lines.first().and_then(|first| first.busy);
+    Ok(lines
+        .iter()
+        .any(|w| w.line.answers == Some(n))
+        .then_some(busy.into()))
 }
 
 fn save(home: &Home, id: &TaskId, lines: &[Waiting]) -> Result<()> {

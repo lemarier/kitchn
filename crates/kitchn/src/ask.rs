@@ -756,7 +756,10 @@ fn answer_in(
     let order = if let Some((plan, _)) = &plan {
         crate::dialog::deliver(rex, meta.agent, &block, plan)
     } else {
-        let line = Line::new(Weight::News, format!("{heading}: {text}"));
+        let line = Line {
+            answers: answered.first().copied(),
+            ..Line::new(Weight::News, format!("{heading}: {text}"))
+        };
         crate::orders::give(home, rex, &held, &meta, line).map(|g| {
             given = Some(g);
             None

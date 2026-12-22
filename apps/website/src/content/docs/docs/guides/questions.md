@@ -99,7 +99,8 @@ answer, because a restored shell would run it as a command. An answer is also
 never typed into a turn, a dialog or text you have not sent. Until the pane is
 identified and shows an empty prompt, the answer is kept, and `kitchn answer`
 prints why, such as `waiting to deliver: the pane shows a dialog`. kitchn types
-it as soon as the agent's turn ends.
+it as soon as the agent's turn ends. The board counts such answers beside
+ANSWERED, and `ctrl-a` lists each one with its reason until it is typed.
 
 Some answers kitchn acts on itself: posting a review, starting a second read,
 releasing disk space, fast-forwarding a checkout. The sous-chef that asked is

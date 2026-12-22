@@ -231,7 +231,7 @@ kitchn reads these others. None of them has a settings field.
 | `KR_HOME` | kitchn's home, where `config.json`, task records and logs live. Default `~/.kitchn-rex`. Tabs and the watcher kitchn starts get it too. |
 | `REX_BIN` | The `rex` program kitchn runs. Default: `rex` on `PATH`, then the copy inside Rex.app. See [Rex integration](/docs/reference/rex/). |
 | `KR_CLAUDE_BIN`, `KR_CODEX_BIN` | The `claude` or `codex` program, by absolute path. Default: the first one on `PATH`. |
-| `KR_NO_COW` | A non-empty value makes cook worktrees plain git worktrees even when `git-cow` is installed. |
+| `KR_NO_COW` | A non-empty value makes cook worktrees plain git worktrees even when [git-cow](https://github.com/gabrielkoerich/git-cow) is installed. git-cow is optional (`cargo install git-cow`): with it, a worktree shares its files with a template through copy-on-write clones. |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where kitchn looks for Claude Code's and Codex's own settings, sessions and usage. Defaults `~/.claude` and `~/.codex`. |
 | `VISUAL`, `EDITOR` | The editor `kitchn config edit` opens. |
 | `NO_COLOR` | Plain output, no colour. |

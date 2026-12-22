@@ -699,6 +699,30 @@ section h2 {
   font-weight: 600;
 }
 
+.tool {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: fit-content;
+  min-height: 1.5rem;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tool:hover {
+  color: var(--accent);
+}
+
+.tool picture {
+  display: flex;
+}
+
+.tool-marks {
+  margin-top: 1rem;
+  color: var(--soft);
+  font-size: 0.78rem;
+}
+
 /* The phone, on its own panel */
 
 .phone-section {

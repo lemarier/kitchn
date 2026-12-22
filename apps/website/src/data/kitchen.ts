@@ -1,3 +1,5 @@
+import { rexDownload } from "./install";
+
 // The landing page's roles. Each links to its card in the docs
 // (src/lib/roles.ts reads roles/*.md).
 
@@ -60,9 +62,15 @@ export const features: Feature[] = [
     href: "/docs/guides/questions/",
   },
   {
+    command: "kitchn todo",
+    title: "Your own list, on the board",
+    text: "What only you can do, such as a payment or a sign-in, waits on the To-do tab, the soonest due first.",
+    href: "/docs/guides/board/#to-do",
+  },
+  {
     command: "kitchn land",
     title: "Only reviewed work lands",
-    text: "Fixed checks, your project's checks and a read-only pass run on the branch. It is pushed only when all of them hold.",
+    text: "Fixed checks, your project's checks and a read-only pass must hold before the push. Several branches can land as one batch, with one combined check.",
     href: "/docs/guides/land/",
   },
   {
@@ -72,10 +80,22 @@ export const features: Feature[] = [
     href: "/docs/guides/sous-chef/",
   },
   {
-    command: "kitchn attach",
-    title: "Adopt a pull request",
-    text: "Tie a pull request that already exists to a cook, and kitchn follows it from there.",
-    href: "/docs/guides/adopt/",
+    command: "kitchn expedite",
+    title: "A desk for pull requests",
+    text: "Reviews queue and run two at a time, with a second read after the author's fixes. They post only on your yes.",
+    href: "/docs/reference/review-desk/",
+  },
+  {
+    command: "kitchn identity",
+    title: "One identity per project",
+    text: "Each project has its own GitHub account and commit author, and its commits are signed when you set signing.",
+    href: "/docs/guides/code-hosts/#github-accounts",
+  },
+  {
+    command: "kitchn job",
+    title: "Long commands report back",
+    text: "A build or a script runs in the background and shows on the board. When it ends on its own, the cook that started it is told how.",
+    href: "/docs/guides/jobs/",
   },
   {
     command: "kitchn remember",
@@ -93,13 +113,25 @@ export const features: Feature[] = [
 
 /** The small things kitchn does without being asked, each checked against
  *  the code: the setting or module named in the comment. */
-export type Builtin = { title: string; text: string };
+export type Builtin = {
+  title: string;
+  text: string;
+  /** An optional tool that adds to it, and the command that installs it. */
+  extra?: { name: string; href: string; install: string; does: string };
+};
 
 export const builtins: Builtin[] = [
-  // repo.rs: git-cow worktrees; config.rs: warmTarget.
+  // warm.rs: a clone of the nearest warm target/, with its mtimes.
   {
     title: "Cooks start warm",
-    text: "With git-cow, a cook's worktree is a copy-on-write clone, build output and all.",
+    text: "A new worktree starts from a copy-on-write clone of a recent Cargo build when there is one, and rebuilds only what changed.",
+    // repo.rs: git-cow makes the worktree when it is on PATH.
+    extra: {
+      name: "git-cow",
+      href: "https://github.com/gabrielkoerich/git-cow",
+      install: "cargo install git-cow",
+      does: "clones the worktree's files the same way.",
+    },
   },
   // launch.rs: CARGO_BUILD_JOBS and RUST_TEST_THREADS per agent.
   {
@@ -116,10 +148,10 @@ export const builtins: Builtin[] = [
     title: "A spare agent",
     text: "When Codex is out of credits, a read-only check runs with Claude, and says so.",
   },
-  // config.rs: askGuard.
+  // ready.rs: told once per head, by the stop hook or the watcher.
   {
-    title: "Questions go to the board",
-    text: "A worker that asks in its terminal is sent back to ask with kitchn ask.",
+    title: "Finished work is noticed",
+    text: "When a cook's branch is ready to land, the board shows it and the sous-chef is told.",
   },
   // heartbeat.rs.
   {
@@ -140,5 +172,65 @@ export const builtins: Builtin[] = [
   {
     title: "No secrets in the logs",
     text: "Tokens, keys and credentialed URLs never reach kitchn's logs or records.",
+  },
+];
+
+/** The tools kitchn works with, each linked to its official page. A mark
+ *  shows only where its owner's terms allow it; the others go by name. */
+export type Tool = {
+  name: string;
+  href: string;
+  /** What kitchn does with it, checked against the module in the comment. */
+  text: string;
+  mark?: "rex" | "github";
+};
+
+export const tools: Tool[] = [
+  // setup.rs: needed. The icon is the one in Superlogical's press kit.
+  {
+    name: "Rex",
+    href: rexDownload,
+    text: "Required. kitchn runs inside it, and each cook gets its own tab.",
+    mark: "rex",
+  },
+  // config.rs: the stations' default agents; each can be Codex. Anthropic's
+  // terms ask for written permission to show its marks.
+  {
+    name: "Claude Code",
+    href: "https://claude.com/claude-code",
+    text: "The default agent for the sous-chef and the cooks.",
+  },
+  // setup.rs: optional. OpenAI's terms ask for permission too.
+  {
+    name: "Codex",
+    href: "https://openai.com/codex/",
+    text: "Optional. Inspects Claude's work and reviews pull requests, or cooks if you choose.",
+  },
+  // code_host.rs. The Invertocat, unmodified, from brand.github.com, which
+  // allows it to say that a project integrates with GitHub.
+  {
+    name: "GitHub",
+    href: "https://cli.github.com",
+    text: "Issues, pull requests and checks, through gh.",
+    mark: "github",
+  },
+  // code_host.rs. GitLab allows its name, not its logos, and asks for the
+  // symbol and the statement under the list.
+  {
+    name: "GitLab™",
+    href: "https://docs.gitlab.com/cli/",
+    text: "Issues, merge requests and pipelines, through glab.",
+  },
+  // azure.rs. Microsoft's logos need a license.
+  {
+    name: "Azure DevOps",
+    href: "https://learn.microsoft.com/en-us/azure/devops/cli/",
+    text: "Work items, pull requests and their build checks, through az.",
+  },
+  // repo.rs. It has no mark.
+  {
+    name: "git-cow",
+    href: "https://github.com/gabrielkoerich/git-cow",
+    text: "Optional. Makes a cook's worktree a copy-on-write clone of a warm one.",
   },
 ];

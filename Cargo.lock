@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "kitchn"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "kitchn-core"
-version = "0.2.0"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",

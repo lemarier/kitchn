@@ -15,7 +15,8 @@ or `just install` in a source checkout). Then:
 - Each sous-chef is told the notes it has not had yet, once. An open
   sous-chef gets them when the watcher starts, or at its next keep-alive
   sweep; a closed or switched-off one gets them in its opening message when
-  it next starts.
+  it next starts. Installing a version numbered lower than the last one it
+  heard of counts as an update too.
 - The sous-chef passes on what applies to its active cooks with
   `kitchn tell`, in a line or two.
 
@@ -27,7 +28,7 @@ its first turn; if it was restarted before that, it gets them again.
 
 ```sh
 kitchn changes                 # every version, newest first
-kitchn changes --since 0.1.0   # only what came after 0.1.0
+kitchn changes --since 0.0.1   # only what came after 0.0.1
 ```
 
 The same notes are in the repository's

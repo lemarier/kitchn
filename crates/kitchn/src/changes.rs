@@ -3,7 +3,10 @@
 //! not had, once: `sous/<name>/announced` names the last version it
 //! received. The watcher tells the open ones as it starts and each
 //! keep-alive sweep retries any not yet told; one that was off or closed is
-//! told in its opening message when it next starts.
+//! told in its opening message when it next starts. A sous-chef that last
+//! heard of a version newer than the build (versions went down) has that
+//! record cleared first ([`forget_other_builds`]) and is told like one never told.
+//! A note still queued for another build is dropped: this build's replaces it.
 //!
 //! A sous-chef whose project memory is empty, and that has a journal or a
 //! handoff, is asked once, in its opening message, to import its project's
@@ -23,6 +26,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use kitchn_core::{BlockId, Home, Rex, RexCli};
 use serde::{Deserialize, Serialize};
 
+use crate::keepalive::SousLock;
+use crate::outbox::{Held, LOCK_PATIENCE};
 use crate::sous::Sous;
 
 /// The notes, as built into this binary.
@@ -346,10 +351,16 @@ impl Notes {
         notes
     }
 
-    /// [`Self::gather`] with this binary's notes; none when they cannot be
-    /// read (said, not fatal: the sous-chef still starts).
-    pub fn for_sous(home: &Home, sous: &Sous<'_>, moment: Moment) -> Self {
-        match Changes::built_in().and_then(|c| Ok((c, build_version()?))) {
+    /// [`Self::gather`] with this binary's notes, once what other builds
+    /// left is cleared ([`forget_other_builds`]); none when they cannot be read (said, not fatal:
+    /// the sous-chef still starts).
+    pub fn for_sous(home: &Home, sous: &Sous<'_>, moment: Moment, held: &Held<'_>) -> Self {
+        let read = || {
+            let (changes, current) = (Changes::built_in()?, build_version()?);
+            forget_other_builds(sous, current, held)?;
+            anyhow::Ok((changes, current))
+        };
+        match read() {
             Ok((changes, current)) => Self::gather(home, sous, moment, &changes, current),
             Err(e) => {
                 crate::util::say(&format!(
@@ -589,13 +600,22 @@ fn announce_to(
     changes: &Changes,
     current: Version,
 ) -> Result<bool> {
-    // Read first: a sweep costs one file read each.
-    if announced(sous).is_some_and(|v| v >= current) {
+    // Read first: a sweep costs one file read and one folder listing each.
+    let last = announced(sous);
+    let stale = crate::outbox::other_news_waits(sous, current)?;
+    if last == Some(current) && !stale {
         return Ok(false);
     }
     // A start in progress gives the notes in its first message itself.
     if sous.meta().is_some_and(|m| m.starting.is_some()) {
         return Ok(false);
+    }
+    if stale || last.is_some_and(|v| v > current) {
+        // Held by another kitchn: the next sweep tries again.
+        let Some(lock) = SousLock::take(&sous.dir(), LOCK_PATIENCE)? else {
+            return Ok(false);
+        };
+        forget_other_builds(sous, current, &Held::by(&lock))?;
     }
     let notes = Notes::gather(home, sous, Moment::Open, changes, current);
     news_to(home, rex, sous, &notes)
@@ -630,6 +650,23 @@ pub fn news_to(home: &Home, rex: &RexCli, sous: &Sous<'_>, notes: &Notes) -> Res
 /// The last version `sous` received.
 pub fn announced(sous: &Sous<'_>) -> Option<Version> {
     read_version(&sous.dir().join(ANNOUNCED))
+}
+
+/// Drops update notes still queued for a build other than `current`, the
+/// one running, which would announce a version not installed and record it.
+/// Then clears a record of a version newer than `current`: versions went
+/// down, so it says nothing about what `sous` has heard of this build.
+/// Under the sous-chef's lock, so a delivery's record is never cleared
+/// unread.
+///
+/// # Errors
+/// When the outbox cannot be read, or a note or the record not removed.
+fn forget_other_builds(sous: &Sous<'_>, current: Version, held: &Held<'_>) -> Result<()> {
+    crate::outbox::drop_other_news(sous, current, held)?;
+    if announced(sous).is_some_and(|told| told > current) {
+        remove_if_there(&sous.dir().join(ANNOUNCED))?;
+    }
+    Ok(())
 }
 
 /// Records that `sous` received the notes up to `version`; an older one
@@ -1123,12 +1160,127 @@ mod tests {
         assert_eq!(told(&shop), Some(v("0.4.0")));
         assert_eq!(told(&cafe), Some(v("0.4.0")));
 
-        // The same build again, or an older one, tells nothing.
+        // The same build again tells nothing.
         let before = crate::test_rex::calls(tmp.path());
         assert_eq!(announce(&home, &rex, &c, v("0.4.0"), true), (0, Vec::new()));
-        assert_eq!(announce(&home, &rex, &c, v("0.3.0"), true), (0, Vec::new()));
         assert_eq!(crate::test_rex::calls(tmp.path()), before);
         assert_eq!(told(&shop), Some(v("0.4.0")));
+    }
+
+    #[test]
+    fn a_build_numbered_below_the_last_told_is_told_once_and_so_is_the_next() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex) = house(tmp.path());
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        write_version(&shop.dir().join(ANNOUNCED), v("0.2.0"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let first = changes("\n## 0.0.1\n\n- The first release.\n");
+        for told_now in [1, 0] {
+            assert_eq!(
+                announce(&home, &rex, &first, v("0.0.1"), true),
+                (told_now, Vec::new())
+            );
+            assert_eq!(told(&shop), Some(v("0.0.1")));
+        }
+        let lines = typed(tmp.path(), "block:1");
+        assert!(
+            matches!(lines.as_slice(), [l]
+                if l.starts_with("kitchn 0.0.1 is installed: New in 0.0.1: The first release.")),
+            "{lines:?}"
+        );
+
+        // The next version, still below 0.2.0, is an update like any other.
+        let next = changes("\n## 0.0.2\n\n- More.\n\n## 0.0.1\n\n- The first release.\n");
+        assert_eq!(
+            announce(&home, &rex, &next, v("0.0.2"), true),
+            (1, Vec::new())
+        );
+        let lines = typed(tmp.path(), "block:1");
+        assert!(
+            matches!(lines.as_slice(), [_, l]
+                if l.contains("New in 0.0.2: More.") && !l.contains("New in 0.0.1")),
+            "{lines:?}"
+        );
+        assert_eq!(told(&shop), Some(v("0.0.2")));
+    }
+
+    #[test]
+    fn a_note_queued_for_another_build_is_dropped_not_typed() {
+        let first = changes("\n## 0.0.1\n\n- The first release.\n");
+        // What it last heard of, and whether 0.0.1 is still news to it.
+        for (recorded, notes) in [(None, 1), (Some("0.1.0"), 1), (Some("0.0.1"), 0)] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, rex) = house(tmp.path());
+            let shop = sous_chef(&home, "shop", Some("block:1"));
+            if let Some(r) = recorded {
+                write_version(&shop.dir().join(ANNOUNCED), v(r))
+                    .unwrap_or_else(|e| unreachable!("{e}"));
+            }
+            for (key, text) in [
+                (
+                    crate::outbox::Key::News(v("0.2.0")),
+                    "kitchn 0.2.0 is installed",
+                ),
+                (
+                    crate::outbox::Key::News(v("0.0.0")),
+                    "kitchn 0.0.0 is installed",
+                ),
+                (crate::outbox::Key::line(), "Another line."),
+            ] {
+                crate::outbox::queue(
+                    &home,
+                    &shop,
+                    &key,
+                    &crate::outbox::Sender::Kitchn(crate::outbox::Source::Update),
+                    text,
+                )
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            }
+
+            assert_eq!(
+                announce(&home, &rex, &first, v("0.0.1"), true),
+                (notes, Vec::new()),
+                "{recorded:?}"
+            );
+            // Only this build's note, and the other line, still delivered.
+            let lines = typed(tmp.path(), "block:1");
+            assert_eq!(lines.len(), notes + 1, "{lines:?}");
+            assert!(lines.iter().any(|l| l == "Another line."), "{lines:?}");
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| !l.contains("0.2.0") && !l.contains("0.0.0")),
+                "{lines:?}"
+            );
+            assert_eq!(told(&shop), Some(v("0.0.1")));
+            assert_eq!(
+                crate::outbox::other_news_waits(&shop, v("0.0.1")).ok(),
+                Some(false)
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_record_newer_than_the_build_is_cleared() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, _) = house(tmp.path());
+        let shop = sous_chef(&home, "shop", None);
+        let lock = SousLock::take(&shop.dir(), LOCK_PATIENCE)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!("the lock is free"));
+        let held = Held::by(&lock);
+        for (recorded, left) in [
+            ("0.2.0", None),
+            ("0.0.1", Some("0.0.1")),
+            ("0.0.0", Some("0.0.0")),
+        ] {
+            write_version(&shop.dir().join(ANNOUNCED), v(recorded))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            forget_other_builds(&shop, v("0.0.1"), &held).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(told(&shop), left.map(v));
+        }
     }
 
     #[test]

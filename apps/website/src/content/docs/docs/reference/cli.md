@@ -15,7 +15,7 @@ such as `ask` and `ping`, default to that tab's task through `KR_TASK`.
 would do until you pass `--confirm`.
 
 This page follows `kitchn --help` and each command's `--help` for kitchn
-0.2.0.
+0.0.1.
 
 ## Set up
 

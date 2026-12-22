@@ -852,7 +852,7 @@ pub fn ensure_by(
     } else {
         Moment::Start
     };
-    let notes = crate::changes::Notes::for_sous(&home, &sous, moment);
+    let notes = crate::changes::Notes::for_sous(&home, &sous, moment, &held);
     // Proposals wait in its outbox until its opening message is received.
     queue_untold(&home, &sous, &untold)?;
     let first = first_with_notes(first, &notes);
@@ -884,7 +884,7 @@ fn tell_open(
     held: &crate::outbox::Held<'_>,
 ) -> Result<()> {
     queue_untold(home, sous, untold)?;
-    let notes = crate::changes::Notes::for_sous(home, sous, Moment::Open);
+    let notes = crate::changes::Notes::for_sous(home, sous, Moment::Open, held);
     if let Some((note, v)) = notes.news() {
         crate::outbox::queue(
             home,

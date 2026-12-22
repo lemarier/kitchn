@@ -21,7 +21,7 @@
  watcher   ● running · pid 4242
            since Fri Dec 18 09:12:03 2026
  sous-chef ● acme running
- kitchn    0.2.0
+ kitchn    0.0.1
 
  Watcher events
   2m ago  kitchn: cook #37 done

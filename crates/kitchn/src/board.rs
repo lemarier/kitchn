@@ -67,7 +67,7 @@ fn on_board(project: Option<&str>, m: &TaskMeta) -> bool {
 
 /// The projects kitchn knows: open tasks' checkouts, sous-chefs, and
 /// projects that so far have only memory.
-fn known_projects(home: &Home) -> Vec<String> {
+pub(crate) fn known_projects(home: &Home) -> Vec<String> {
     let mut names: Vec<String> = home
         .open_tasks()
         .map(|(open, _)| open.iter().map(project_of).collect())

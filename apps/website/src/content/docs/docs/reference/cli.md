@@ -38,11 +38,14 @@ kitchn setup [--yes | --check | --rex-resume] [<project>]
 
 ### `kitchn config`
 
-Show the settings, or open them in your editor (`$VISUAL`, `$EDITOR`, VS Code
-or the system's editor). See [Settings](/docs/reference/settings/).
+Show the settings, open them in your editor (`$VISUAL`, `$EDITOR`, VS Code or
+the system's editor), or get or set one by its key, such as `minFreeGb` or
+`<project>.reviewGuide`. See [Settings](/docs/reference/settings/).
 
 ```sh
 kitchn config [edit]
+kitchn config get <key>
+kitchn config set <key> <value>
 ```
 
 ## Start a project

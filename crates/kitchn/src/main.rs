@@ -28,6 +28,7 @@ mod ci_command;
 mod code_host;
 mod codex_session;
 mod compact;
+mod config_key;
 mod context;
 mod cook;
 mod desk;
@@ -406,11 +407,10 @@ enum Command {
     /// standards, kitchn's skill, and (asked first) the agents' links to the
     /// skill and its palette in Rex.
     Setup(SetupFlags),
-    /// Show the settings, or open them in your editor.
+    /// Show the settings, open them in your editor, or get or set one.
     Config {
-        /// Open them in $VISUAL, $EDITOR, VS Code or the system's editor.
-        #[arg(value_parser = ["edit"])]
-        edit: Option<String>,
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
     },
     /// Alert each task's sous-chef once about a process it launched that runs
     /// past the settings' processAlertMinutes; stops nothing (a preview
@@ -1141,6 +1141,27 @@ enum ContextAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Open them in $VISUAL, $EDITOR, VS Code or the system's editor.
+    Edit,
+    /// Print one setting's value: a project's own, else the global one.
+    Get {
+        /// The setting: minFreeGb, stations.cook.model, <project>.reviewGuide.
+        key: String,
+    },
+    /// Set one setting, checked as setup checks it (the owner; a sous-chef
+    /// sets its own project's).
+    Set {
+        /// The setting: minFreeGb, stations.cook.model, <project>.reviewGuide.
+        key: String,
+        /// Its value: text, a number, true or false, or JSON for a list,
+        /// such as `["a","b"]`; null unsets an optional one.
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum MemoryAction {
     /// Every file's entries and the pending proposals.
     List {
@@ -1766,7 +1787,12 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Stop { task, pid } => procs::run_stop(&task, pid),
         Command::Tell { task, text, quick } => fix::run_tell(&task, &text, quick),
         cmd @ Command::Setup(_) => run_setup(cmd),
-        Command::Config { edit } => setup::run_config(edit.is_some()),
+        Command::Config { action } => match action {
+            None => setup::run_config(false),
+            Some(ConfigAction::Edit) => setup::run_config(true),
+            Some(ConfigAction::Get { key }) => config_key::run_get(&key),
+            Some(ConfigAction::Set { key, value }) => config_key::run_set(&key, &value),
+        },
         Command::Fix { args, .. } => fix::run_fix(&args),
         Command::Rebase { task } => rebase::run_rebase(task.as_deref()),
         Command::Next { dir, json } => next::run_next(&dir, json),

@@ -38,6 +38,7 @@ mod review_desk;
 mod run_ends;
 mod safety;
 mod secrets;
+mod settings;
 mod ssh_alias;
 mod subagents;
 mod sync;

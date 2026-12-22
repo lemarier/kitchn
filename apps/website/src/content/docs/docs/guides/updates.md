@@ -1,6 +1,6 @@
 ---
 title: Updates
-description: How kitchn tells each sous-chef what changed after an update, and how to read the notes yourself.
+description: How to update kitchn, what restarts on the new version, and how each sous-chef is told what changed.
 ---
 
 kitchn changes quickly, and agents that started before an update don't know
@@ -19,6 +19,15 @@ curl -fsSL https://getkitchn.com/install.sh | sh
 In a source checkout, pull and run `just install`. Either way, check that
 `kitchn --version` prints the new version: if the download failed, the old
 kitchn is still there. Then:
+
+- Each project's board and the watcher restart on the new version. A running
+  program keeps the binary it started with, so kitchn closes the old board's
+  pane and opens a new one in its place, and starts the watcher again.
+  `just install` does it at once; after any other install, the watcher's
+  next keep-alive pass does, within a minute. What was restarted is printed,
+  and kept in each sous-chef's activity feed and in `watch.log`. An answer
+  half typed on a board is lost when it restarts. A board you started
+  yourself with `kitchn board` is left alone: quit it and start it again.
 
 - Each sous-chef is told the notes it has not had yet, once. An open
   sous-chef gets them when the watcher starts, or at its next keep-alive

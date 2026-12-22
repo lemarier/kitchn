@@ -73,6 +73,16 @@ impl Trigger {
             }
         }
     }
+
+    /// Whether it also starts or restarts the watcher. A pass over every
+    /// project does that itself, once, at its end: a project it stops for
+    /// taking too long then never takes a new watcher down with it.
+    pub fn brings_the_watcher(self) -> bool {
+        match self {
+            Self::Auto(Cause::RexEvent | Cause::Sweep) => false,
+            Self::Owner | Self::Answer | Self::Refresh | Self::Auto(Cause::PaneGone) => true,
+        }
+    }
 }
 
 /// One project's hold on its sous-chef (`sous/<name>/keep.lock`): an
@@ -146,7 +156,8 @@ pub enum Keep {
     Off,
     /// Its pane and its board are there: nothing.
     Open,
-    /// Its pane is there, its board is not: re-add the board.
+    /// Its pane is there, its board is not, or runs a replaced binary:
+    /// open the board again.
     Board,
     /// Its pane is gone: reopen it.
     Reopen,
@@ -245,8 +256,9 @@ pub fn look(home: &Home, rex: &RexCli, sous: &Sous<'_>, meta: &SousMeta, now: u6
 }
 
 /// Whether the board needs `souschef ensure`: gone or idle and past its
-/// back-off, unidentified past its grace, or with a retry record its
-/// reading changes (ensure updates it under the project's lock).
+/// back-off, unidentified past its grace, running a binary an install
+/// replaced, or with a retry record its reading changes (ensure updates it
+/// under the project's lock).
 fn board_needs_work(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &SousMeta, now: u64) -> bool {
     use crate::board_keep::{Relaunches, Running};
     // A damaged record is no fresh count: nothing is relaunched on it.
@@ -263,7 +275,14 @@ fn board_needs_work(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &SousMeta,
     );
     match state {
         Running::Missing | Running::Idle { .. } => relaunches.may(now),
-        Running::Ours => relaunches.clone().seen_running(now) != relaunches,
+        Running::Ours => {
+            crate::board_keep::board_outdated(
+                home,
+                sous.name(),
+                meta.board_block.as_ref(),
+                meta.board_nonce.as_deref(),
+            ) || relaunches.clone().seen_running(now) != relaunches
+        }
         Running::Unknown => relaunches.clone().seen_not_running() != relaunches,
         Running::Unidentified => {
             let seen = relaunches.clone().seen_unidentified(now);
@@ -341,6 +360,72 @@ pub fn scan(home: &Home, rex: &RexCli, closed: Option<&BlockId>, now: u64) -> Re
         .collect())
 }
 
+/// How long one project's `kitchn souschef ensure` may take in a pass: a
+/// start waits for Rex to lay out several panes.
+const PROJECT_LIMIT: Duration = Duration::from_secs(120);
+/// How long all of them may take together.
+const PROJECTS_LIMIT: Duration = Duration::from_secs(240);
+/// How long telling the sous-chefs what's new may take in a pass.
+const NEWS_LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs `exe souschef ensure --cause <cause>` for each project, each in its
+/// own process (one account and lock each) and for at most `each`, none
+/// past `until`. Gives what failed: a stuck project is stopped and named,
+/// and the next one runs.
+fn ensure_each(
+    projects: &[(String, PathBuf)],
+    exe: &str,
+    cause: &str,
+    each: Duration,
+    until: Instant,
+) -> Vec<String> {
+    use crate::bounded::Ended;
+    let run = |root: &Path| -> std::io::Result<Ended> {
+        let mut child = std::process::Command::new(exe)
+            .args(["souschef", "ensure", "--cause", cause, "-C"])
+            .arg(root)
+            .spawn()?;
+        crate::bounded::wait(&mut child, until.min(Instant::now() + each))
+    };
+    projects
+        .iter()
+        .filter_map(|(name, root)| {
+            if Instant::now() >= until {
+                return Some(format!("{name}: skipped, the pass ran out of time"));
+            }
+            match run(root) {
+                Ok(Ended::Exited(s)) if s.success() => None,
+                Ok(Ended::Exited(s)) => Some(format!("{name}: kitchn souschef ensure exited {s}")),
+                Ok(Ended::OutOfTime) => Some(format!(
+                    "{name}: kitchn souschef ensure did not finish in time and was stopped; \
+                     kitchn souschef ensure -C {} tries again",
+                    root.display()
+                )),
+                Err(e) => Some(format!("{name}: {e}")),
+            }
+        })
+        .collect()
+}
+
+/// Tells the open sous-chefs what's new, for at most `limit`: past it the
+/// rest is left to a later pass, and this process's end stops it.
+fn announce_within(home: &Home, limit: Duration) -> Vec<String> {
+    let (done, told) = std::sync::mpsc::channel();
+    let home = home.clone();
+    std::thread::spawn(move || {
+        let failed = crate::changes::announce_built_in(&home, &RexCli::from_env(), false);
+        // Nobody listens once the time is up.
+        let _ = done.send(failed);
+    });
+    match told.recv_timeout(limit) {
+        Ok(failed) => failed
+            .into_iter()
+            .map(|e| format!("what's new: {e}"))
+            .collect(),
+        Err(_) => vec!["what's new: not every sous-chef was told in time".to_owned()],
+    }
+}
+
 /// `kitchn souschef ensure --all [--closed BLOCK]`: reopens every sous-chef
 /// that is on and closed, and re-adds missing boards, each in its own
 /// `kitchn souschef ensure --cause` process. Touches no pane when all are open.
@@ -359,34 +444,25 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
         Cause::Sweep => "sweep",
     };
     let mut failed = Vec::new();
+    let mut projects = Vec::new();
     for (name, keep) in scan(&home, &rex, closed.as_ref(), crate::sous::unix_now())? {
-        let root = match keep {
-            Ok((root, k)) if k.acts() => root,
-            Ok(_) => continue,
-            Err(e) => {
-                failed.push(format!("{name}: {e:#}"));
-                continue;
-            }
-        };
-        // Its own process: one project's account and lock each.
-        let run = std::process::Command::new(crate::launch::kitchn_exe())
-            .args(["souschef", "ensure", "--cause", cause_arg, "-C"])
-            .arg(&root)
-            .status();
-        match run {
-            Ok(s) if s.success() => {}
-            Ok(s) => failed.push(format!("{name}: kitchn souschef ensure exited {s}")),
-            Err(e) => failed.push(format!("{name}: {e}")),
+        match keep {
+            Ok((root, k)) if k.acts() => projects.push((name, root)),
+            Ok(_) => {}
+            Err(e) => failed.push(format!("{name}: {e:#}")),
         }
     }
+    failed.extend(ensure_each(
+        &projects,
+        &crate::launch::kitchn_exe(),
+        cause_arg,
+        PROJECT_LIMIT,
+        Instant::now() + PROJECTS_LIMIT,
+    ));
     // An open sous-chef not yet told what's new (its earlier tell failed,
     // or it was busy when the watcher started) is told now.
     if closed.is_none() {
-        failed.extend(
-            crate::changes::announce_built_in(&home, &rex, false)
-                .into_iter()
-                .map(|e| format!("what's new: {e}")),
-        );
+        failed.extend(announce_within(&home, NEWS_LIMIT));
     }
     // Once a sweep, whatever the projects' state: open panes alone do not
     // mean events reach them.
@@ -401,10 +477,12 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
 }
 
 /// Starts the house's watcher (`exe watch`, in the background) when it is
-/// not running and a sous-chef that is on has its agent open. `Ok(false)`
-/// when none has: there is nothing yet for it to serve.
+/// not running and a sous-chef that is on has its agent open, and restarts
+/// a running one whose binary was replaced. `Ok(false)` when none has:
+/// there is nothing yet for it to serve.
 fn house_watcher(home: &Home, rex: &RexCli, exe: &str) -> Result<bool> {
     if crate::watch::watcher_pid(home).is_some() {
+        crate::watch::start_with(home, exe)?;
         return Ok(true);
     }
     for name in recorded(home)? {
@@ -593,6 +671,7 @@ pub fn started_note(trigger: Trigger, ensured: Ensured) -> Option<String> {
         Ensured::Fresh => "started fresh with its brief",
         Ensured::FreshNoSession => "started fresh with its brief: its session could not be resumed",
         Ensured::BoardAdded => "its board was re-added",
+        Ensured::BoardRestarted => "its board was restarted on the installed kitchn",
         Ensured::Off | Ensured::Open | Ensured::Busy | Ensured::Waiting | Ensured::Capped => {
             return None;
         }
@@ -609,6 +688,52 @@ mod tests {
         Cap::Reached { asked: false },
         Cap::Reached { asked: true },
     ];
+
+    /// Two projects, and a kitchn that never finishes the first and logs
+    /// the second.
+    fn stuck_then_fine(dir: &Path) -> (Vec<(String, PathBuf)>, String) {
+        let exe = dir.join("kitchn");
+        crate::test_exe::write(
+            &exe,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *stuck) while :; do sleep 1; done ;; esac\necho \"$*\" >> '{}'\n",
+                dir.join("ran").display()
+            ),
+        );
+        let projects = ["stuck", "fine"].map(|n| (n.to_owned(), dir.join(n)));
+        (projects.into(), exe.display().to_string())
+    }
+
+    #[test]
+    fn a_stuck_project_is_named_and_the_next_one_still_runs() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (projects, exe) = stuck_then_fine(tmp.path());
+        let until = Instant::now() + Duration::from_secs(60);
+        let failed = ensure_each(&projects, &exe, "sweep", Duration::from_secs(1), until);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed[0].starts_with("stuck: ") && failed[0].contains("did not finish in time"),
+            "{failed:?}"
+        );
+        let ran = fs::read_to_string(tmp.path().join("ran")).unwrap_or_default();
+        assert_eq!(
+            ran.trim(),
+            format!(
+                "souschef ensure --cause sweep -C {}",
+                tmp.path().join("fine").display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_pass_out_of_time_names_the_projects_it_skips() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (projects, exe) = stuck_then_fine(tmp.path());
+        let failed = ensure_each(&projects, &exe, "sweep", PROJECT_LIMIT, Instant::now());
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(failed.iter().all(|f| f.contains("skipped")), "{failed:?}");
+        assert!(!tmp.path().join("ran").exists(), "nothing ran");
+    }
 
     /// A house with an open `eu` sous-chef in `block:1`, watch.pid naming
     /// `pid`, and a fake `rex` where block:1 is there and tabs open.

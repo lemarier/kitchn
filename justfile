@@ -98,6 +98,9 @@ security:
     cargo deny check
     zizmor --min-severity medium .github/
 
-# Installs the kitchn CLI.
+# Installs the kitchn CLI, then restarts the boards and the watcher that
+# still run the one it replaced (the keep-alive pass the watcher runs each
+# minute).
 install:
     cargo install --path crates/kitchn --locked --force
+    "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/kitchn" souschef ensure --all

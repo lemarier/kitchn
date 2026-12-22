@@ -50,6 +50,8 @@ pub enum Ensured {
     Open,
     /// It was open; its board was re-added.
     BoardAdded,
+    /// It was open; its board, running a replaced binary, was opened again.
+    BoardRestarted,
     /// Another kitchn holds it; keep-alive left it to that one.
     Busy,
     /// A start that did not finish left no pane yet: keep-alive waits for
@@ -527,6 +529,8 @@ enum BoardKept {
     Kept,
     /// A new board pane was opened.
     Added,
+    /// The board ran a binary an install replaced: closed and opened again.
+    Restarted,
 }
 
 /// Why a board is being opened.
@@ -544,9 +548,11 @@ enum BoardFor {
 /// two thirds; the agent keeps the bottom third). A board that is gone, or
 /// idle in its pane (it exited, or Rex restored only a shell there), is
 /// replaced; one that has not identified itself for [`board_keep::GRACE`]
-/// gets a new board beside it, its pane left alone. Every opening is
+/// gets a new board beside it, its pane left alone. Every such opening is
 /// counted before anything is closed or opened and backs off; the
-/// sous-chef is told once when it keeps failing.
+/// sous-chef is told once when it keeps failing. A running board whose
+/// binary was replaced is replaced too, uncounted: it did not fail, and the
+/// next one runs the file that is there now.
 fn ensure_board(
     rex: &RexCli,
     home: &Home,
@@ -569,6 +575,19 @@ fn ensure_board(
         now,
     );
     let close_old = match state {
+        Running::Ours
+            if board_keep::board_outdated(
+                home,
+                sous.name(),
+                meta.board_block.as_ref(),
+                meta.board_nonce.as_deref(),
+            ) =>
+        {
+            let relaunches = relaunches.seen_not_running();
+            relaunches.save(&dir)?;
+            open_board(rex, home, sous, meta, (&block, &window), relaunches, true)?;
+            return Ok(BoardKept::Restarted);
+        }
         Running::Ours => {
             relaunches.seen_running(now).save(&dir)?;
             return Ok(BoardKept::Kept);
@@ -843,7 +862,9 @@ pub fn ensure_by(
     }
     if present(&rex, meta.block.as_ref())? {
         let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
-        ensure_watcher(&home, &meta, &kitchn_exe())?;
+        if trigger.brings_the_watcher() {
+            ensure_watcher(&home, &meta, &kitchn_exe())?;
+        }
         tell_open(&home, &rex, &sous, &untold, &held)?;
         return Ok(ensured);
     }
@@ -856,7 +877,9 @@ pub fn ensure_by(
             meta.block = Some(pane.block);
             sous.save(&meta)?;
             let ensured = keep_open(&rex, &home, &sous, &mut meta, trigger)?;
-            ensure_watcher(&home, &meta, &kitchn_exe())?;
+            if trigger.brings_the_watcher() {
+                ensure_watcher(&home, &meta, &kitchn_exe())?;
+            }
             tell_open(&home, &rex, &sous, &untold, &held)?;
             return Ok(ensured);
         }
@@ -1092,7 +1115,9 @@ impl Start<'_> {
         sous.save(&meta)?;
         note_started(home, &name, self.trigger, ensured);
         ensure_board(self.rex, home, sous, &mut meta, BoardFor::Start)?;
-        ensure_watcher(home, &meta, &kitchn_exe())?;
+        if self.trigger.brings_the_watcher() {
+            ensure_watcher(home, &meta, &kitchn_exe())?;
+        }
         meta.starting = None;
         sous.save(&meta)?;
         say(&format!("Started the {name} sous-chef"));
@@ -1132,8 +1157,8 @@ impl Start<'_> {
 }
 
 /// The watcher carries the sous-chef's events: starts it in the background
-/// when it is not running, whether the sous-chef was just started or was
-/// already open.
+/// when it is not running, and restarts it when its binary was replaced,
+/// whether the sous-chef was just started or was already open.
 fn ensure_watcher(home: &Home, meta: &SousMeta, exe: &str) -> Result<()> {
     match &meta.block {
         Some(_) => crate::watch::start_with(home, exe).context("starting the watcher"),
@@ -1163,6 +1188,13 @@ fn keep_open(
     let ensured = match ensure_board(rex, home, sous, meta, BoardFor::Keep)? {
         BoardKept::Kept => return Ok(Ensured::Open),
         BoardKept::Added => Ensured::BoardAdded,
+        BoardKept::Restarted => {
+            eprintln!(
+                "kitchn: restarted the {} board on the installed kitchn",
+                sous.name()
+            );
+            Ensured::BoardRestarted
+        }
     };
     note_started(home, sous.name(), trigger, ensured);
     Ok(ensured)
@@ -1454,7 +1486,7 @@ pub fn tell_keyed(
         Ensured::Off => Ok(Delivery::Off),
         Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(Delivery::Told),
         // Another kitchn opened it meanwhile: the line was not in its start.
-        Ensured::Open | Ensured::BoardAdded => {
+        Ensured::Open | Ensured::BoardAdded | Ensured::BoardRestarted => {
             crate::outbox::tell_sous(home, rex, sous, key, from, text).map(typed)
         }
         Ensured::Capped => {
@@ -1516,7 +1548,9 @@ pub fn deliver_queued(dir: &Path) -> Result<()> {
     }
     match ensure_by(dir, None, false, Trigger::Auto(Cause::PaneGone))? {
         Ensured::Off | Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(()),
-        Ensured::Open | Ensured::BoardAdded => crate::outbox::drain(&home, &rex, &sous).map(drop),
+        Ensured::Open | Ensured::BoardAdded | Ensured::BoardRestarted => {
+            crate::outbox::drain(&home, &rex, &sous).map(drop)
+        }
         Ensured::Capped => {
             bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
         }
@@ -2453,6 +2487,37 @@ mod tests {
         let kept = ensure_board(&rex, &home, &sous, &mut meta, BoardFor::Keep);
         assert_eq!(kept.ok(), Some(BoardKept::Kept));
         assert_eq!(attempts(&sous), 0);
+    }
+
+    #[test]
+    fn a_running_board_whose_binary_was_replaced_is_opened_again_uncounted() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, rex) = board_fixture(tmp.path(), RUNNING);
+        let sous = Sous::new(&home, "eu");
+        // As a kitchn that did not name its binary recorded it.
+        let beat =
+            serde_json::json!({ "block": "block:2", "nonce": "n1", "pid": 6, "at": unix_now() });
+        fs::write(home.root().join("boards/eu/2.json"), beat.to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let sweep = Trigger::Auto(Cause::Sweep);
+        let kept = keep_open(&rex, &home, &sous, &mut meta, sweep);
+        assert_eq!(kept.ok(), Some(Ensured::BoardRestarted));
+        let calls = crate::test_rex::calls(tmp.path());
+        assert!(calls.contains("block close -s block:2 block:2"), "{calls}");
+        assert!(!calls.contains("send"), "nothing typed: {calls}");
+        assert_eq!(meta.board_block, BlockId::new("block:3").ok());
+        assert_eq!(attempts(&sous), 0, "it did not fail");
+        let feed = kitchn_core::recent_activity(
+            &home,
+            &task_id("eu").unwrap_or_else(|e| unreachable!("{e}")),
+            5,
+        );
+        assert!(
+            feed.iter().any(|a| a
+                .text
+                .starts_with("its board was restarted on the installed kitchn")),
+            "the feed says so"
+        );
     }
 
     #[test]

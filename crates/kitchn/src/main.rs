@@ -16,6 +16,7 @@ mod board_questions;
 mod board_status;
 mod bounded;
 mod briefs;
+mod build;
 mod caller;
 mod cause;
 mod change_head;

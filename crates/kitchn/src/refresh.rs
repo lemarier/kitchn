@@ -73,6 +73,22 @@ fn tail(text: &str, max: usize) -> &str {
         .unwrap_or(cut)
 }
 
+/// `text`'s first `max` bytes, cut at a line where it can be.
+fn head(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text.get(..end).unwrap_or_default();
+    cut.rfind('\n')
+        .and_then(|i| cut.get(..i))
+        .filter(|kept| !kept.is_empty())
+        .unwrap_or(cut)
+}
+
 /// `text` on one line, at most [`LINE_CHARS`] characters.
 fn one_line(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -225,6 +241,25 @@ impl Section {
         }
     }
 
+    /// The most of it a bounded record keeps, in bytes. Together under the
+    /// 10,000 characters an agent takes from a hook.
+    const fn cap(self) -> usize {
+        match self {
+            Self::Journal | Self::Questions | Self::Decisions => 1900,
+            Self::Tasks => 1500,
+            Self::Own | Self::Todos => 900,
+        }
+    }
+
+    /// `text` within [`Self::cap`]: the end of what grows at its end, the
+    /// start of a list.
+    fn cut(self, text: &str) -> &str {
+        match self {
+            Self::Journal | Self::Own | Self::Decisions => tail(text, self.cap()),
+            Self::Tasks | Self::Questions | Self::Todos => head(text, self.cap()),
+        }
+    }
+
     /// What it says with nothing in it; `None`: it is left out.
     const fn when_empty(self) -> Option<&'static str> {
         match self {
@@ -281,8 +316,41 @@ impl Record {
         })
     }
 
+    /// The lines of `section`, without their list marks or headings.
+    pub fn items(&self, section: Section) -> impl DoubleEndedIterator<Item = &str> {
+        self.sections
+            .iter()
+            .filter(move |(s, _)| *s == section)
+            .flat_map(|(_, text)| text.lines())
+            .map(str::trim)
+            // Before the list mark goes: a to-do's own number starts with #.
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.trim_start_matches("- ").trim())
+    }
+
+    /// The record cut to what a hook may hand its agent, each section
+    /// saying when it was cut.
+    #[must_use]
+    pub fn bounded(self) -> Self {
+        let sections = self
+            .sections
+            .into_iter()
+            .map(|(section, text)| {
+                let kept = section.cut(&text);
+                let text = if kept.len() < text.len() {
+                    format!("{}\n(cut: the file has all of it)", kept.trim_end())
+                } else {
+                    text
+                };
+                (section, text)
+            })
+            .collect();
+        Self { sections }
+    }
+
     /// The record as Markdown, a heading per section.
-    fn markdown(&self) -> String {
+    #[must_use]
+    pub fn markdown(&self) -> String {
         let mut out = String::new();
         for (section, text) in &self.sections {
             let text = match (text.trim().is_empty(), section.when_empty()) {
@@ -740,7 +808,7 @@ pub fn run_apply(dir: &Path, n: u32) -> Result<()> {
 // ------------------------------------------------------------ context
 
 /// How full a sous-chef's context is, as Claude's status line reported it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SousContext {
     /// Tokens in the context now.
@@ -749,12 +817,31 @@ pub struct SousContext {
     /// The context window's size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// The share used, 0 to 100.
+    /// The share used, 0 to 100, as the agent works it out: Claude Code
+    /// counts it against the size it compacts at by itself, which can be
+    /// smaller than `size`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<f64>,
+    /// When it was read (UTC, to the millisecond).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 impl SousContext {
+    /// The share used, 0 to 100: the agent's own figure, else its tokens
+    /// over the window.
+    #[must_use]
+    pub fn share(&self) -> Option<f64> {
+        self.percent.or_else(|| {
+            let tenths = self
+                .tokens?
+                .checked_mul(1000)?
+                .checked_div(self.size?)?
+                .min(1000);
+            Some(f64::from(u32::try_from(tenths).ok()?) / 10.0)
+        })
+    }
+
     /// For a header: "42%", else "85k".
     #[must_use]
     pub fn short(&self) -> String {
@@ -824,6 +911,7 @@ pub fn context_of(payload: &str) -> Option<SousContext> {
         tokens,
         size: w.context_window_size.filter(|s| *s > 0),
         percent,
+        at: None,
     };
     (!c.said().is_empty()).then_some(c)
 }
@@ -840,7 +928,10 @@ pub fn save_context(home: &Home, kr_task: &str, payload: &str) {
     let Some(meta) = crate::sous::of_task(home, kr_task) else {
         return;
     };
-    let Some(c) = context_of(payload) else { return };
+    let Some(mut c) = context_of(payload) else {
+        return;
+    };
+    c.at = Some(kitchn_core::now_utc_millis());
     let sous = Sous::new(home, &meta.name);
     if let Ok(text) = serde_json::to_string(&c) {
         let _ = kitchn_core::private::write(context_path(&sous), text);
@@ -1224,5 +1315,27 @@ mod tests {
             load_context(&sous).map(|c| c.short()).as_deref(),
             Some("10%")
         );
+        let at = load_context(&sous).and_then(|c| c.at).unwrap_or_default();
+        assert!(kitchn_core::unix_nanos_from_utc(&at).is_some(), "{at:?}");
+    }
+
+    #[test]
+    fn the_share_is_the_agents_own_else_worked_out() {
+        let c = |tokens, size, percent| SousContext {
+            tokens,
+            size,
+            percent,
+            at: None,
+        };
+        // Claude's own figure wins: its window can be under the model's.
+        assert_eq!(
+            c(Some(126_602), Some(1_000_000), Some(32.0)).share(),
+            Some(32.0)
+        );
+        assert_eq!(c(Some(129_200), Some(258_400), None).share(), Some(50.0));
+        assert_eq!(c(Some(300_000), Some(258_400), None).share(), Some(100.0));
+        assert_eq!(c(Some(5), Some(0), None).share(), None);
+        assert_eq!(c(Some(5), None, None).share(), None);
+        assert_eq!(c(None, Some(200_000), None).share(), None);
     }
 }

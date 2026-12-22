@@ -376,6 +376,7 @@ mod tests {
             tokens: Some(120_000),
             size: Some(200_000),
             percent: Some(61.6),
+            at: None,
         });
         let one = Snapshot {
             sous: vec![full],

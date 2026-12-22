@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
+use crate::refresh::SousContext;
+
 /// At most this much of a rollout is read: the tag is in its first message,
 /// after Codex's instructions.
 const READ_LIMIT: u64 = 8 * 1024 * 1024;
@@ -80,6 +82,62 @@ pub fn confirm(sessions: &Path, id: &str, cwd: &Path, tag: &str) -> bool {
                 .is_some_and(|n| n.ends_with(&suffix))
                 && session_with_tag(p, cwd, tag).as_deref() == Some(id)
         })
+}
+
+/// How full the context of session `id` is, from the last token count in
+/// its rollout; `None` when Codex has no such session or it has not said.
+pub fn context(sessions: &Path, id: &str) -> Option<SousContext> {
+    let suffix = format!("-{id}.jsonl");
+    let path = rollouts(sessions).into_iter().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(&suffix))
+    })?;
+    context_in(&crate::hook::tail_of(path.to_str()?))
+}
+
+/// The last token count in a rollout's `lines`: the tokens of Codex's
+/// latest request and its model's window.
+fn context_in(lines: &str) -> Option<SousContext> {
+    lines
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"token_count\""))
+        .find_map(|l| {
+            let count: TokenCount = serde_json::from_str(l).ok()?;
+            let info = count.payload.info?;
+            Some(SousContext {
+                tokens: Some(info.last_token_usage.total_tokens),
+                size: Some(info.model_context_window?),
+                percent: None,
+                at: Some(count.timestamp),
+            })
+        })
+}
+
+/// A rollout's token count, the parts kitchn reads of its context.
+#[derive(Debug, Deserialize)]
+struct TokenCount {
+    timestamp: String,
+    payload: TokenPayload,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenPayload {
+    #[serde(default)]
+    info: Option<TokenInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenInfo {
+    last_token_usage: LastUsage,
+    #[serde(default)]
+    model_context_window: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LastUsage {
+    total_tokens: u64,
 }
 
 /// Every `rollout-*.jsonl` under `sessions/YYYY/MM/DD/`.
@@ -205,6 +263,48 @@ mod tests {
 
     fn cli() -> serde_json::Value {
         serde_json::json!("cli")
+    }
+
+    #[test]
+    fn the_context_is_the_last_token_count_with_a_window() {
+        let count = |at: &str, info: &str| {
+            format!(
+                r#"{{"timestamp":"{at}","type":"event_msg","payload":{{"type":"token_count","info":{info},"rate_limits":null}}}}"#
+            )
+        };
+        let info = |used: u32| {
+            format!(
+                r#"{{"total_token_usage":{{"total_tokens":2402662}},"last_token_usage":{{"input_tokens":1,"total_tokens":{used}}},"model_context_window":258400}}"#
+            )
+        };
+        let log = [
+            "cut off in the middle\"}}".to_owned(),
+            count("2026-12-22T14:00:00.000Z", &info(1000)),
+            count("2026-12-22T14:44:39.937Z", &info(129_200)),
+            // Codex sends one with its limits alone.
+            count("2026-12-22T14:44:40.000Z", "null"),
+            r#"{"timestamp":"t","type":"event_msg","payload":{"type":"agent_message"}}"#.to_owned(),
+        ]
+        .join("\n");
+        let c = context_in(&log).unwrap_or_else(|| unreachable!("no context"));
+        assert_eq!((c.tokens, c.share()), (Some(129_200), Some(50.0)));
+        assert_eq!(c.at.as_deref(), Some("2026-12-22T14:44:39.937Z"));
+        assert_eq!(context_in(""), None);
+        assert_eq!(context_in(&count("t", "null")), None);
+    }
+
+    #[test]
+    fn the_context_is_read_from_the_named_session_only() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let day = tmp.path().join("2026").join("12").join("22");
+        fs::create_dir_all(&day).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(
+            day.join("rollout-2026-12-22T10-00-03-abc.jsonl"),
+            r#"{"timestamp":"t","payload":{"info":{"last_token_usage":{"total_tokens":5},"model_context_window":10},"type":"token_count"}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(context(tmp.path(), "abc").and_then(|c| c.tokens), Some(5));
+        assert_eq!(context(tmp.path(), "abd"), None);
     }
 
     #[test]

@@ -93,6 +93,10 @@ pub struct Config {
     pub context_refresh_commits: u32,
     /// Or this many days old with any new commit on its branch.
     pub context_refresh_days: u32,
+    /// kitchn compacts a sous-chef's conversation at a quiet moment once
+    /// its context is this full, in percent of what its agent reports as
+    /// the window (at most 100). 0: never.
+    pub compact_at_percent: u8,
     /// The GitHub account (`gh auth status`) kitchn and its agents use;
     /// none: gh's active account.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -682,6 +686,7 @@ impl Default for Config {
             context_refresh: true,
             context_refresh_commits: 50,
             context_refresh_days: 14,
+            compact_at_percent: 60,
             gh_user: None,
             headless_budget_usd: None,
             commit: None,
@@ -892,6 +897,11 @@ impl Config {
         if self.context_refresh_commits == 0 || self.context_refresh_days == 0 {
             return Err(Error::Invalid(
                 "contextRefreshCommits and contextRefreshDays must be at least 1; set contextRefresh to false to stop refreshes".into(),
+            ));
+        }
+        if self.compact_at_percent > 100 {
+            return Err(Error::Invalid(
+                "compactAtPercent is a percentage, at most 100 (default 60); 0 turns it off".into(),
             ));
         }
         if self.land_minutes == 0 || self.land_batch == 0 {
@@ -1880,6 +1890,19 @@ mod tests {
                 ..Config::default()
             };
             assert!(c.validate().is_err(), "{commits} {days}");
+        }
+    }
+
+    #[test]
+    fn compacting_is_a_percentage_that_zero_turns_off() {
+        assert_eq!(Config::default().compact_at_percent, 60);
+        for (json, valid) in [
+            (r#"{"compactAtPercent":0}"#, true),
+            (r#"{"compactAtPercent":100}"#, true),
+            (r#"{"compactAtPercent":101}"#, false),
+        ] {
+            let c: Config = serde_json::from_str(json).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(c.validate().is_ok(), valid, "{json}");
         }
     }
 

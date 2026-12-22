@@ -600,9 +600,34 @@ fn ensure_board(
     if why == BoardFor::Keep && !relaunches.may(now) {
         return Ok(BoardKept::Kept);
     }
-    let mut relaunches = relaunches.after_relaunch(now);
+    let relaunches = relaunches.after_relaunch(now);
     relaunches.save(&dir)?;
     tell_board_keeps_exiting(home, sous, &relaunches)?;
+    open_board(
+        rex,
+        home,
+        sous,
+        meta,
+        (&block, &window),
+        relaunches,
+        close_old,
+    )?;
+    Ok(BoardKept::Added)
+}
+
+/// Opens a new board above the sous-chef's pane (`block`, in the tab
+/// `window`) and records it, in place of the one recorded, whose pane is
+/// closed when `close_old` says so. `relaunches` is the count so far: a
+/// second try at a pane Rex sized wrong adds to it.
+fn open_board(
+    rex: &RexCli,
+    home: &Home,
+    sous: &Sous<'_>,
+    meta: &mut SousMeta,
+    (block, window): (&BlockId, &str),
+    relaunches: Relaunches,
+    close_old: bool,
+) -> Result<()> {
     if let Some(old) = meta.board_block.take() {
         if close_old {
             rex.close_block(&old)?;
@@ -613,9 +638,9 @@ fn ensure_board(
     let share = kitchn_core::Config::load(home).map_or(80, |c| c.board_share.clamp(20, 90));
     let wait = std::time::Duration::from_secs(15);
     // Split a pane only once a window has sized it.
-    rex.wait_laid_out(&block, wait)?;
+    rex.wait_laid_out(block, wait)?;
     let root = meta.root.clone();
-    let launch = |nonce: &str| board_launch(home, sous, &root, &block, &window, share, nonce);
+    let launch = |nonce: &str| board_launch(home, sous, &root, block, window, share, nonce);
     let nonce = uuid::Uuid::new_v4().to_string();
     let pane = rex.open(&launch(&nonce))?;
     record_board(rex, sous, meta, &pane.block, &nonce)?;
@@ -623,7 +648,7 @@ fn ensure_board(
     // asked; then the board is added again once, which takes, and counts.
     if let (Some(board), Some(agent)) = (
         rex.wait_laid_out(&pane.block, wait)?,
-        rex.wait_laid_out(&block, wait)?,
+        rex.wait_laid_out(block, wait)?,
     ) && !share_holds(board, agent, share)
     {
         // Closed only once its board says it runs there; otherwise it is
@@ -635,10 +660,9 @@ fn ensure_board(
                 kitchn_core::ActivityKind::Event,
                 "its new board pane was sized wrong but did not identify itself: left as it is",
             );
-            return Ok(BoardKept::Added);
+            return Ok(());
         }
-        relaunches = relaunches.after_relaunch(unix_now());
-        relaunches.save(&dir)?;
+        relaunches.after_relaunch(unix_now()).save(&sous.dir())?;
         rex.close_block(&pane.block)?;
         meta.board_block = None;
         meta.board_nonce = None;
@@ -648,7 +672,7 @@ fn ensure_board(
         let again = rex.open(&launch(&nonce))?;
         record_board(rex, sous, meta, &again.block, &nonce)?;
     }
-    Ok(BoardKept::Added)
+    Ok(())
 }
 
 /// The board's pane, split above the agent's `block` at `share` percent,

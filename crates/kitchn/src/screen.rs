@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use kitchn_core::{BlockId, Home, Rex, RexCli, TaskId};
+use serde::{Deserialize, Serialize};
 
 use crate::dialog::{FOOTERS, Prompt, SELECTED};
 use crate::pane_lock::PaneLock;
@@ -115,7 +116,8 @@ pub enum Kind {
 }
 
 /// Why a line is not typed now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Busy {
     /// A dialog covers the prompt.
     Dialog,

@@ -2853,10 +2853,15 @@ fn answer_args(task: &str, n: u32, text: &str) -> Vec<String> {
 /// What the board says once `kitchn answer` ends; see [`send_answer`].
 fn answer_outcome(ok: bool, stdout: &str, stderr: &str) -> std::result::Result<String, String> {
     let said = stdout.lines().find(|l| l.starts_with("answered "));
-    let queued = stdout.lines().any(|l| l.trim() == crate::ask::QUEUED);
+    let waits = stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(crate::ask::WAITING));
     match (ok, said) {
-        (true, Some(line)) if queued => Ok(format!("{} ({line})", crate::ask::QUEUED)),
         (true, Some(line)) => {
+            if let Some(waits) = waits {
+                return Ok(format!("{waits} ({line})"));
+            }
             let warning = stderr
                 .lines()
                 .rev()
@@ -3179,16 +3184,13 @@ mod tests {
         assert_eq!(
             answer_outcome(
                 true,
-                &format!(
-                    "answered Q33 of the sous-chef: yes\n  {}\n",
-                    crate::ask::QUEUED
-                ),
+                "answered Q33 of the sous-chef: yes\n  waiting to deliver: the pane shows a dialog\n",
                 ""
             ),
-            Ok(format!(
-                "{} (answered Q33 of the sous-chef: yes)",
-                crate::ask::QUEUED
-            )),
+            Ok(
+                "waiting to deliver: the pane shows a dialog (answered Q33 of the sous-chef: yes)"
+                    .to_owned()
+            ),
             "recorded, not typed: the board does not ask for a command"
         );
         assert_eq!(

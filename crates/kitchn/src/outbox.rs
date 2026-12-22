@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::changes::{Receipt, Version};
 use crate::keepalive::SousLock;
-use crate::message::MessageId;
+use crate::message::{MessageId, Waits};
 use crate::screen::{Busy, Look, Typed};
 use crate::sous::Sous;
 use crate::todo::TodoId;
@@ -427,6 +427,9 @@ struct Queued {
     text: String,
     /// When it was queued (UTC, to the millisecond), for the order.
     at: String,
+    /// Why the last try did not type it, when its pane was looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    busy: Option<Busy>,
 }
 
 /// Tells `sous` the line `text` from `from` under `key`: delivered now
@@ -446,7 +449,7 @@ pub fn tell_sous(
 ) -> Result<Told> {
     from.check(key)?;
     let dir = own_folder(home, sous)?;
-    queue_in(&dir, key, from, text)?;
+    queue_in(&dir, key, from, text, None)?;
     let Some(lock) = SousLock::take(&dir, LOCK_PATIENCE)? else {
         return Ok(Told::Queued);
     };
@@ -468,6 +471,15 @@ pub fn tell_sous(
 #[must_use]
 pub fn waiting(sous: &Sous<'_>, key: &Key) -> bool {
     sous.dir().join(OUTBOX).join(format!("{key}.json")).exists()
+}
+
+/// Why `key` still waits in `sous`'s outbox; `None` when it does not.
+///
+/// # Errors
+/// When the line cannot be read.
+pub fn waits_for(sous: &Sous<'_>, key: &Key) -> Result<Option<Waits>> {
+    let path = sous.dir().join(OUTBOX).join(format!("{key}.json"));
+    Ok(read_queued(&path)?.map(|line| line.busy.into()))
 }
 
 /// Update notes waiting in `dir`'s outbox for a build other than `current`.
@@ -513,7 +525,23 @@ pub fn was_delivered(sous: &Sous<'_>, key: &Key) -> bool {
 /// house's own or the line cannot be written.
 pub fn queue(home: &Home, sous: &Sous<'_>, key: &Key, from: &Sender, text: &str) -> Result<()> {
     from.check(key)?;
-    queue_in(&own_folder(home, sous)?, key, from, text)
+    queue_in(&own_folder(home, sous)?, key, from, text, None)
+}
+
+/// [`queue`] for a line whose pane was just found `busy`.
+///
+/// # Errors
+/// As [`queue`].
+pub fn queue_busy(
+    home: &Home,
+    sous: &Sous<'_>,
+    key: &Key,
+    from: &Sender,
+    text: &str,
+    busy: Option<Busy>,
+) -> Result<()> {
+    from.check(key)?;
+    queue_in(&own_folder(home, sous)?, key, from, text, busy)
 }
 
 /// Delivers what waits in `sous`'s outbox, in the order it was queued,
@@ -635,23 +663,37 @@ fn own_folder(home: &Home, sous: &Sous<'_>) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str) -> Result<()> {
+fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str, busy: Option<Busy>) -> Result<()> {
     let folder = dir.join(OUTBOX);
     kitchn_core::private::create_dir_all(&folder)
         .with_context(|| format!("creating {}", folder.display()))?;
     let path = folder.join(format!("{key}.json"));
     // Queued again (a retry): it keeps its place.
     let at = read_queued(&path)?.map_or_else(kitchn_core::now_utc_millis, |q| q.at);
-    let tmp = folder.join(format!("{key}.json.tmp"));
     let line = Queued {
         from: Some(from.clone()),
         // Kept on disk and typed into a pane: never with a secret.
         text: kitchn_core::redact(text).into_owned(),
         at,
+        busy,
     };
-    kitchn_core::private::write(&tmp, serde_json::to_string(&line)?)
+    write_queued(&path, &line)
+}
+
+fn write_queued(path: &Path, line: &Queued) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    kitchn_core::private::write(&tmp, serde_json::to_string(line)?)
         .with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
+    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Keeps `line` at `path`, with why its pane did not take it.
+fn left_waiting(path: &Path, mut line: Queued, busy: Busy) -> Result<Told> {
+    if line.busy != Some(busy) {
+        line.busy = Some(busy);
+        write_queued(path, &line)?;
+    }
+    Ok(Told::Queued)
 }
 
 fn read_queued(path: &Path) -> Result<Option<Queued>> {
@@ -805,7 +847,7 @@ fn deliver(
     // answer it, or be lost.
     match crate::screen::free(rex, block, REDRAW)? {
         Look::Free => {}
-        Look::Busy(_) => return Ok(Told::Queued),
+        Look::Busy(busy) => return left_waiting(&path, line, busy),
     }
     // A message is marked as being typed first: a run that stops before
     // the delivered mark leaves it uncertain, never typed twice.
@@ -845,11 +887,11 @@ fn deliver(
     let at = match typed {
         Ok(Typed::Entered { at }) => at,
         // Not typed, so it may go again.
-        Ok(Typed::Busy(_)) => {
+        Ok(Typed::Busy(busy)) => {
             if let Some(mark) = &delivering {
                 remove_if_there(mark)?;
             }
-            return Ok(Told::Queued);
+            return left_waiting(&path, line, busy);
         }
         Err(e) => {
             if let Some(mark) = &delivering {
@@ -1632,6 +1674,7 @@ mod tests {
             from: Some(watcher),
             text: "forged".into(),
             at: "2026-12-21T00:00:00.000Z".into(),
+            busy: None,
         };
         ok(fs::write(
             outbox.join("message.ab12cd.json"),

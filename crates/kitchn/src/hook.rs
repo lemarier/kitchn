@@ -840,6 +840,8 @@ pub fn run_hook(phase: Phase) {
         if asker == Some(Asker::Worker(Role::Cook)) {
             crate::ready::after_turn(&home, &id);
         }
+        // What came during the turn goes in now, not at the next sweep.
+        crate::flush::soon(&home, &id);
         return;
     }
     if phase == Phase::Start && input.source.as_deref() == Some(COMPACTED) {

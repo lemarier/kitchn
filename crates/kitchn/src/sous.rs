@@ -1452,7 +1452,11 @@ pub fn tell_once(
 ) -> Result<Delivery> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    tell_key(&home, &rex, dir, key, from, text)
+    let delivery = tell_key(&home, &rex, dir, key, from, text)?;
+    if delivery == Delivery::Queued {
+        crate::flush::soon(&home, &task_id(&project_name(&home, dir)?)?);
+    }
+    Ok(delivery)
 }
 
 /// [`tell_once`] in `home` through `rex`.

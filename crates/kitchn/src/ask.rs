@@ -5,9 +5,10 @@
 use anyhow::{Context, Result, bail};
 use kitchn_core::{BlockId, Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
 
+use crate::message::Waits;
 use crate::orders::{Given, Line, Turn, Weight};
 use crate::pane_lock::PaneLock;
-use crate::screen::Typed;
+use crate::screen::{Busy, Typed};
 use crate::util::now_utc;
 
 /// The owner's name, from the settings.
@@ -340,6 +341,7 @@ pub fn run_tell(task: &str, text: &str) -> Result<()> {
         crate::orders::await_prompt(&rex, block)?;
     }
     let given = tell_in(&home, &rex, task, text)?;
+    crate::flush::soon(&home, &id);
     println!("{}", told_line(&home, &id, &given));
     Ok(())
 }
@@ -551,26 +553,39 @@ fn pick_under_lock(
 /// `--by owner` (the board) also tells the sous-chef, so its journal keeps up.
 pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
     let caller = std::env::var("KR_TASK").ok();
-    answer_in(
-        &Home::from_env()?,
+    let home = Home::from_env()?;
+    let answered = answer_in(
+        &home,
         &RexCli::from_env(),
         id,
         only,
         text,
         by,
         caller.as_deref(),
-    )
+    );
+    // One left waiting goes in at the asker's next empty prompt, also when
+    // kitchn could not finish what the answer asked for.
+    crate::flush::soon(&home, &TaskId::new(id)?);
+    answered
 }
 
-/// What `kitchn answer` says when the sous-chef gets the answer later.
-pub const QUEUED: &str = "queued: delivered when the sous-chef is identified";
+/// How a line about an answer not typed yet starts, before why: printed by
+/// `kitchn answer`, read and shown by the board.
+pub const WAITING: &str = "waiting to deliver";
+
+/// "waiting to deliver: the pane shows a dialog".
+#[must_use]
+pub fn waiting_line(waits: Waits) -> String {
+    format!("{WAITING}: {waits}")
+}
 
 /// How the sous-chef gets an answer.
 enum Echo {
     /// Typed into its agent, in this pane, now.
     Typed(BlockId),
-    /// Kept in its outbox, typed once its agent is identified.
-    Queued,
+    /// Kept in its outbox, typed once its agent is identified and its
+    /// prompt empty; why it could not be typed at once, when tried.
+    Queued(Option<Busy>),
 }
 
 /// Answers are typed only into a sous-chef agent identified in `block`: a
@@ -580,7 +595,7 @@ fn sous_echo(home: &Home, rex: &RexCli, name: &str, block: BlockId) -> Result<Ec
     use crate::board_keep::Running;
     match crate::board_keep::agent(rex, home, name, Some(&block)) {
         Running::Ours => Ok(Echo::Typed(block)),
-        Running::Unidentified | Running::Unknown => Ok(Echo::Queued),
+        Running::Unidentified | Running::Unknown => Ok(Echo::Queued(None)),
         Running::Missing => {
             bail!("the sous-chef's tab is closed: kitchn souschef, then answer again")
         }
@@ -600,33 +615,40 @@ fn give_echo(
     line: &str,
     echo: Option<Echo>,
 ) -> Result<Option<Echo>> {
-    match echo {
+    let busy = match echo {
         None => return Ok(None),
         Some(Echo::Typed(block)) => {
             match crate::screen::type_line(home, rex, &block, line)
                 .with_context(|| undelivered(&numbered(answered), "the sous-chef's tab"))?
             {
                 Typed::Entered { .. } => return Ok(Some(Echo::Typed(block))),
-                Typed::Busy(_) => {}
+                Typed::Busy(busy) => Some(busy),
             }
         }
-        Some(Echo::Queued) => {}
-    }
+        Some(Echo::Queued(busy)) => busy,
+    };
     // Handed to the outbox, it is delivered once: the answer counts as
     // delivered, so answering again cannot queue it twice, and a retry after
     // a stop here replaces the line under its key.
-    queue_echo(home, name, task, answered, line)?;
-    Ok(Some(Echo::Queued))
+    queue_echo(home, name, (task, answered), line, busy)?;
+    Ok(Some(Echo::Queued(busy)))
 }
 
 /// Keeps an answer for the sous-chef `name` in its outbox.
-fn queue_echo(home: &Home, name: &str, task: &TaskId, answered: &[u32], line: &str) -> Result<()> {
-    crate::outbox::queue(
+fn queue_echo(
+    home: &Home,
+    name: &str,
+    (task, answered): (&TaskId, &[u32]),
+    line: &str,
+    busy: Option<Busy>,
+) -> Result<()> {
+    crate::outbox::queue_busy(
         home,
         &crate::sous::Sous::new(home, name),
         &crate::outbox::Key::answer(task, answered)?,
         &crate::outbox::Sender::Kitchn(crate::outbox::Source::Board),
         line,
+        busy,
     )
     .with_context(|| {
         format!(
@@ -687,7 +709,11 @@ fn answer_in(
         let line = format!("Answer from {who} ({qs}): {text}");
         let echo = give_echo(home, rex, &sous.name, (&task, &answered), &line, echo)?;
         kitchn_core::answer_delivered(home, &held, &task, &answered)?;
-        say_sous_answered(&qs, &text, matches!(echo, Some(Echo::Queued)));
+        let waits = match echo {
+            Some(Echo::Queued(busy)) => Some(waiting_line(busy.into())),
+            Some(Echo::Typed(_)) | None => None,
+        };
+        say_sous_answered(&qs, &text, waits.as_deref());
         return Ok(());
     }
     let mut meta = home.load(&task)?;
@@ -776,7 +802,7 @@ fn dialog_question(
 /// What an answer's reader must know when its agent has not taken it yet.
 fn landing(home: &Home, id: &TaskId, given: &Given) -> Option<String> {
     match given {
-        Given::Queued(busy) => Some(format!("queued: {busy}; typed once its prompt is empty")),
+        Given::Queued(busy) => Some(waiting_line(Waits::Busy(*busy))),
         Given::Typed { since } => match crate::orders::turn_after(home, id, since) {
             Turn::Started | Turn::Unrecorded => None,
             Turn::NotStarted => Some(format!(
@@ -893,8 +919,8 @@ fn answer_kitchn_asked(
     if let Some(n) = crate::sync::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, the checkout's fast-forward"))?;
-        crate::sync::answer(home, sous, &sous_meta.root, n, text, by.recorded())?;
-        return Ok(true);
+        let done = crate::sync::answer(home, sous, &sous_meta.root, n, text, by.recorded());
+        return acted(home, rex, sous, n, by, done);
     }
     // A fresh conversation: the owner's answer refreshes it or keeps it.
     if let Some(n) = crate::refresh::answered(home, sous, only) {
@@ -907,20 +933,20 @@ fn answer_kitchn_asked(
     if let Some((n, about)) = crate::incident::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about {about} being stuck"))?;
-        crate::incident::answer(home, rex, sous, n, text, by.recorded())?;
-        return Ok(true);
+        let done = crate::incident::answer(home, rex, sous, n, text, by.recorded());
+        return acted(home, rex, sous, n, by, done.map(drop));
     }
     if let Some(n) = crate::disk::release_answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, which cooks to release"))?;
-        crate::disk::answer_release(home, sous, n, text, by.recorded())?;
-        return Ok(true);
+        let done = crate::disk::answer_release(home, sous, n, text, by.recorded());
+        return acted(home, rex, sous, n, by, done);
     }
     if let Some((n, about)) = crate::desk::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about the review {about}"))?;
-        crate::desk::answer(home, rex, sous, n, text, by.recorded())?;
-        return Ok(true);
+        let done = crate::desk::answer(home, rex, sous, n, text, by.recorded());
+        return acted(home, rex, sous, n, by, done);
     }
     if only.is_none()
         && let Some(n) = crate::refresh::open_request(home, sous)
@@ -978,6 +1004,69 @@ fn relay_from(home: &Home, task: &TaskId, caller: Option<&str>) -> Result<()> {
     }
 }
 
+/// Passes on `done`, what kitchn's own action on the answer to the
+/// sous-chef `name`'s question `n` came to, once the sous-chef that asked
+/// has been told of it: it waits for its answer whoever acts on it. A
+/// question the failure left open was not answered, so nothing is said.
+/// The action stands either way: a failure to tell is a warning.
+fn acted(
+    home: &Home,
+    rex: &RexCli,
+    name: &str,
+    n: u32,
+    by: AnswerBy,
+    done: Result<()>,
+) -> Result<bool> {
+    match by {
+        AnswerBy::Owner => match tell_acted(home, rex, name, n, done.as_ref().err()) {
+            Ok(Some(waits)) => println!("  {waits}"),
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "warning: the sous-chef did not get it: {}",
+                crate::human::short(&e)
+            ),
+        },
+        // It gave the answer itself, and reads this command's output.
+        AnswerBy::OwnerInChat | AnswerBy::SousChef => {}
+    }
+    done.map(|()| true)
+}
+
+/// Tells the sous-chef `name` how its question `n` was answered, and why
+/// kitchn's action on it `failed`; its [`waiting_line`] when that waits.
+fn tell_acted(
+    home: &Home,
+    rex: &RexCli,
+    name: &str,
+    n: u32,
+    failed: Option<&anyhow::Error>,
+) -> Result<Option<String>> {
+    let sous = crate::sous::Sous::new(home, name);
+    let task = crate::sous::task_id(name)?;
+    let answer = kitchn_core::questions_checked(home, &task)?
+        .into_iter()
+        .find(|q| q.n == n && !q.is_open())
+        .and_then(|q| q.answer);
+    let Some(answer) = answer.filter(|_| !sous.is_off()) else {
+        return Ok(None);
+    };
+    let outcome = failed.map_or_else(
+        || "kitchn acted on it".to_owned(),
+        |e| format!("kitchn could not finish it: {}", crate::human::short(e)),
+    );
+    let line = one_line(&format!(
+        "Answer from {} (Q{n}): {answer} | {outcome}",
+        owner(home)
+    ));
+    let key = crate::outbox::Key::answer(&task, &[n])?;
+    let from = crate::outbox::Sender::Kitchn(crate::outbox::Source::Board);
+    let told = crate::outbox::tell_sous(home, rex, &sous, &key, &from, &line)?;
+    if told.reached() {
+        return Ok(None);
+    }
+    Ok(crate::outbox::waits_for(&sous, &key)?.map(waiting_line))
+}
+
 /// Tells the sous-chef the owner's answer to a worker (relayed answers
 /// come from the sous-chef's tab, so it knows already) and says what became
 /// of it. The answer is delivered either way: a failure is a warning.
@@ -1000,13 +1089,13 @@ fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> Option<crate
 }
 
 /// "Q3, Q4".
-/// Says what became of an answer to the sous-chef's own question: `queued`
-/// when it waits for the sous-chef to be identified.
-fn say_sous_answered(qs: &str, text: &str, queued: bool) {
+/// Says what became of an answer to the sous-chef's own question: `waits`,
+/// its [`waiting_line`], when it is not typed yet.
+fn say_sous_answered(qs: &str, text: &str, waits: Option<&str>) {
     let look = crate::human::Look::stdout();
     print!("{}", answer_said(&look, "the sous-chef", qs, text, None));
-    if queued {
-        println!("  {QUEUED}");
+    if let Some(waits) = waits {
+        println!("  {waits}");
     }
 }
 

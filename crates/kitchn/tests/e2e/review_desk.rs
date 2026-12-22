@@ -205,6 +205,14 @@ fn a_review_is_posted_once_and_only_on_the_owner_s_yes() {
     );
     let posted = &k.task(&id)["posted_review"];
     assert!(posted["id"].as_u64().is_some_and(|n| n > 9000), "{posted}");
+    // The sous-chef that waits for the answer hears it, once.
+    let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let told = "(Q1): post | kitchn acted on it\n";
+    let input = wait_for("the sous-chef told of the answer", || {
+        let input = k.pane(&sous)?.input();
+        input.contains(told).then_some(input)
+    });
+    assert_eq!(input.matches("(Q1)").count(), 1, "{input}");
     assert_eq!(posted["head"], head.as_str());
 
     let twice = k.kitchn(&["expedite", "--post", "604"]);

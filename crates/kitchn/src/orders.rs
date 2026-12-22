@@ -82,6 +82,9 @@ struct Waiting {
     /// Set just before it is typed.
     #[serde(default)]
     typing: bool,
+    /// Why the last try did not type it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    busy: Option<Busy>,
 }
 
 /// What became of a line.
@@ -124,6 +127,14 @@ fn waiting(home: &Home, id: &TaskId) -> Result<Vec<Waiting>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// Whether any line waits for `id`.
+///
+/// # Errors
+/// When the queue cannot be read.
+pub fn any_waits(home: &Home, id: &TaskId) -> Result<bool> {
+    Ok(!waiting(home, id)?.is_empty())
 }
 
 fn save(home: &Home, id: &TaskId, lines: &[Waiting]) -> Result<()> {
@@ -191,7 +202,7 @@ pub fn give(
         }
     };
     let weight = line.weight;
-    if let Given::Queued(_) = given {
+    if let Given::Queued(busy) = given {
         let mut lines = waiting(home, &meta.id)?;
         lines.push(Waiting {
             line: Line {
@@ -200,6 +211,7 @@ pub fn give(
                 ..line
             },
             typing: false,
+            busy: Some(busy),
         });
         save(home, &meta.id, &lines)?;
     }
@@ -285,6 +297,7 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
         }
         let Some(block) = &meta.block else {
             done.busy = Some(Busy::Closed);
+            left_waiting(home, &meta.id, &mut lines, Busy::Closed)?;
             break;
         };
         // The line before it may not have left the prompt yet.
@@ -295,6 +308,7 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
         };
         if let Look::Busy(busy) = crate::screen::free(rex, block, patience)? {
             done.busy = Some(busy);
+            left_waiting(home, &meta.id, &mut lines, busy)?;
             break;
         }
         mark(home, &meta.id, &mut lines, true)?;
@@ -317,6 +331,7 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
             }
             Ok(Given::Queued(busy)) => {
                 mark(home, &meta.id, &mut lines, false)?;
+                left_waiting(home, &meta.id, &mut lines, busy)?;
                 done.busy = Some(busy);
                 break;
             }
@@ -327,6 +342,15 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
         }
     }
     Ok(done)
+}
+
+/// Keeps why the first line was not typed, for the board.
+fn left_waiting(home: &Home, id: &TaskId, lines: &mut [Waiting], busy: Busy) -> Result<()> {
+    match lines.first_mut() {
+        Some(first) if first.busy != Some(busy) => first.busy = Some(busy),
+        Some(_) | None => return Ok(()),
+    }
+    save(home, id, lines)
 }
 
 /// Sets or clears the first line's typing mark.

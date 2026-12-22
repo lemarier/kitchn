@@ -126,17 +126,17 @@ export const builtins: Builtin[] = [
     title: "Quiet cooks are noticed",
     text: "The heartbeat checks on a quiet cook and tells the sous-chef if it stays quiet.",
   },
-  // CHANGES 0.2.0: failed runs.
+  // CHANGES 0.0.1: failed runs.
   {
     title: "Failures say why",
     text: "A failed run says what went wrong, then is retried once or brought to you.",
   },
-  // CHANGES 0.2.0: Rex restarts.
+  // CHANGES 0.0.1: Rex restarts.
   {
     title: "Survives a Rex restart",
     text: "A board left as a bare shell is replaced, and the watcher comes back.",
   },
-  // CHANGES 0.2.0: logs and records.
+  // CHANGES 0.0.1: logs and records.
   {
     title: "No secrets in the logs",
     text: "Tokens, keys and credentialed URLs never reach kitchn's logs or records.",

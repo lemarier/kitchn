@@ -15,7 +15,7 @@ followed by the crate version.
 
 ## Steps
 
-Examples use `0.3.0`; replace it with the version you are releasing.
+Examples use `0.0.1`; replace it with the version you are releasing.
 
 1. **Bump the version.** Set `version` under `[workspace.package]` and the
    `kitchn-core` entry under `[workspace.dependencies]` in `Cargo.toml`, run
@@ -48,8 +48,8 @@ Examples use `0.3.0`; replace it with the version you are releasing.
 
    ```sh
    git fetch origin
-   git tag -a v0.3.0 -m "kitchn 0.3.0" "$sha"
-   git push origin v0.3.0
+   git tag -a v0.0.1 -m "kitchn 0.0.1" "$sha"
+   git push origin v0.0.1
    ```
 
 4. **Check the draft.** When the workflow finishes, the draft is under
@@ -57,7 +57,7 @@ Examples use `0.3.0`; replace it with the version you are releasing.
 
    ```sh
    dir=$(mktemp -d)
-   gh release download v0.3.0 --repo lemarier/kitchn --dir "$dir"
+   gh release download v0.0.1 --repo lemarier/kitchn --dir "$dir"
    (cd "$dir" && shasum -a 256 -c SHA256SUMS)
    KITCHN_RELEASE_URL="file://$dir" KITCHN_INSTALL_DIR="$dir/bin" sh install.sh
    "$dir/bin/kitchn" --version
@@ -69,22 +69,22 @@ Examples use `0.3.0`; replace it with the version you are releasing.
 5. **Publish.** Edit the generated notes if needed, then publish the draft:
 
    ```sh
-   gh release edit v0.3.0 --repo lemarier/kitchn --draft=false --latest
+   gh release edit v0.0.1 --repo lemarier/kitchn --draft=false --latest
    ```
 
-   From then on `install.sh` installs 0.3.0 by default.
+   From then on `install.sh` installs 0.0.1 by default.
 
 ## When something goes wrong
 
 - **The tag does not match the crate version.** The build fails before
-  compiling. Delete the tag (`git push origin :refs/tags/v0.3.0` and
-  `git tag -d v0.3.0`), fix the version on `main`, and start again from the
+  compiling. Delete the tag (`git push origin :refs/tags/v0.0.1` and
+  `git tag -d v0.0.1`), fix the version on `main`, and start again from the
   dry run (step 2).
 - **A build fails after tagging.** No release is created. Fix the cause on
   `main`, delete the tag as above, and start again from the dry run (step 2)
   so the new tag names a commit that passed it.
 - **The draft is wrong.** Delete the draft
-  (`gh release delete v0.3.0 --repo lemarier/kitchn`), delete the tag, and
+  (`gh release delete v0.0.1 --repo lemarier/kitchn`), delete the tag, and
   start again from step 3. Never replace assets of a published release;
   release a new patch version instead.
 

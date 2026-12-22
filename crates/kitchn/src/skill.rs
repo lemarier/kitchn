@@ -2,7 +2,7 @@
 //! built into the binary and installed by `kitchn setup`.
 //!
 //! The files go into kitchn's home as a snapshot named after the version and
-//! the files' contents (`skill/0.2.0-<hash>`). A snapshot is written to a
+//! the files' contents (`skill/0.0.1-<hash>`). A snapshot is written to a
 //! temporary folder, read back and compared, renamed into place, and only
 //! then does the `skill/current` link move to it, in one rename. A failed
 //! install leaves the last verified snapshot current. The agents' skill
@@ -102,7 +102,7 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-/// The version part of a snapshot name (`0.2.0` of `0.2.0-<hash>`).
+/// The version part of a snapshot name (`0.0.1` of `0.0.1-<hash>`).
 fn version_of(name: &str) -> &str {
     name.rsplit_once('-').map_or(name, |(v, _)| v)
 }

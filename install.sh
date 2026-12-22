@@ -4,7 +4,7 @@
 #   curl -fsSL https://getkitchn.com/install.sh | sh
 #
 # Settings, all optional:
-#   KITCHN_VERSION       release to install, such as 0.3.0 (default: the latest)
+#   KITCHN_VERSION       release to install, such as 0.0.1 (default: the latest)
 #   KITCHN_INSTALL_DIR   where to put kitchn (default: ~/.local/bin)
 #   KITCHN_RELEASE_URL   base URL holding the release assets and SHA256SUMS
 #                        (default: the GitHub release for KITCHN_VERSION)

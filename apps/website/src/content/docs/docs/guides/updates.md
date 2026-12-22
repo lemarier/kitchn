@@ -28,7 +28,7 @@ its first turn; if it was restarted before that, it gets them again.
 
 ```sh
 kitchn changes                 # every version, newest first
-kitchn changes --since 0.1.0   # only what came after 0.1.0
+kitchn changes --since 0.0.1   # only what came after 0.0.1
 ```
 
 The same notes are in the repository's

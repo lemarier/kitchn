@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::changes::{Receipt, Version};
 use crate::keepalive::SousLock;
 use crate::message::MessageId;
-use crate::screen::{Look, Typed};
+use crate::screen::{Busy, Look, Typed};
 use crate::sous::Sous;
 use crate::todo::TodoId;
 
@@ -564,6 +564,36 @@ pub fn drain_held(home: &Home, rex: &RexCli, sous: &Sous<'_>, held: &Held<'_>) -
         }
     }
     Ok(sent)
+}
+
+/// How many lines wait in `sous`'s outbox.
+///
+/// # Errors
+/// When the outbox cannot be read.
+pub fn lines_waiting(sous: &Sous<'_>) -> Result<usize> {
+    Ok(queued_keys(&sous.dir())?.len())
+}
+
+/// Types `command` (one of its agent's own slash commands) into `sous`'s
+/// pane now, or not at all: a command is worth typing only at the moment it
+/// was decided, so it is never queued. Nothing is typed when kitchn cannot
+/// tell that its agent runs there, nor where any other line would wait.
+///
+/// # Errors
+/// As [`tell_sous`]; the command may then stand in the prompt, unsent.
+pub fn type_command(
+    home: &Home,
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    command: &str,
+    _held: &Held<'_>,
+) -> Result<Typed> {
+    own_folder(home, sous)?;
+    let Some(block) = ready(home, rex, sous)? else {
+        return Ok(Typed::Busy(Busy::Closed));
+    };
+    let agent = crate::sous::task_id(sous.name())?;
+    crate::screen::type_message(home, rex, &block, command, &agent)
 }
 
 /// The sous-chef's folder, when it is this house's own: neither `sous/`

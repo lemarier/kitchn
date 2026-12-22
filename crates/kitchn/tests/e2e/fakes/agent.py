@@ -22,6 +22,11 @@ Steps of a rule's `do` list, in order:
                                   `stops.jsonl`; "continuing": true passes
                                   stop_hook_active, as on the stop after a
                                   hook sent the agent back
+  {"context": <percent>}          report how full the context is, as Claude
+                                  Code gives it to its status line
+  {"compacted": true}             the session start that follows a compaction:
+                                  run `kitchn hook start` with source compact
+                                  and log its output to `compactions.jsonl`
   {"subagent": "<id>", "kind": "Explore", "command": "<line>",
    "last": "<message>"}           a subagent of the agent's own: its start,
                                   one command it runs (pre and post carry its
@@ -219,6 +224,15 @@ def step(action, cwd, result, brief=""):
                             "last_assistant_message": action["stop"]})
         log({"task": os.environ.get("KR_TASK", ""), "message": action["stop"],
              "continuing": continuing, "output": out}, "stops.jsonl")
+    elif "context" in action:
+        window = {"context_window_size": 1000000, "used_percentage": action["context"],
+                  "current_usage": {"input_tokens": 10, "cache_read_input_tokens": 250000}}
+        subprocess.run([os.environ["E2E_KITCHN"], "statusline"],
+                       input=json.dumps({"context_window": window}),
+                       capture_output=True, text=True, check=True)
+    elif "compacted" in action:
+        out = hook("start", {"hook_event_name": "SessionStart", "source": "compact"})
+        log({"task": os.environ.get("KR_TASK", ""), "output": out}, "compactions.jsonl")
     elif "subagent" in action:
         sub = {"agent_id": action["subagent"], "agent_type": action.get("kind", "")}
         call = {**sub, "tool_use_id": f"toolu_{os.getpid()}_{time.monotonic_ns()}",

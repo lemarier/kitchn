@@ -9,6 +9,7 @@ mod adopt;
 mod approvals;
 mod ask_guard;
 mod closed_stdout;
+mod compact;
 mod context;
 mod cook_to_done;
 mod delivery;

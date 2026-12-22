@@ -1052,6 +1052,9 @@ mod tests {
         assert!(!WATCH_LUA.contains(r#""souschef", "tell""#));
         // The marker that names it to `souschef notice`.
         assert!(WATCH_LUA.contains(&format!("  {} = \"watcher\",", crate::sous::CALLER_VAR)));
+        // It runs as no task, whoever's tab started it: compacting, a
+        // sous-chef would reach its own project only.
+        assert!(WATCH_LUA.contains("  KR_TASK = false,\n"));
     }
 
     #[test]

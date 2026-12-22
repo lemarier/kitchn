@@ -16,6 +16,7 @@ use crate::test_exe;
 const REX: &str = include_str!("fakes/rex.py");
 const AGENT: &str = include_str!("fakes/agent.py");
 const GH: &str = include_str!("fakes/gh.py");
+const BOARD: &str = include_str!("fakes/board.py");
 
 /// The project every scenario works on (the checkout's folder name).
 pub const PROJECT: &str = "shop";
@@ -413,6 +414,28 @@ impl Kitchen {
                 .current_dir(&self.repo)
                 .stdin(Stdio::null()),
         ))
+    }
+
+    /// Fails unless the board of `project`, run in a terminal, draws `text`
+    /// in its System view.
+    pub fn board_shows(&self, project: &str, text: &str) {
+        let script = self.fakes().join("board.py");
+        let env = self.cmd();
+        let board = Command::new(which("python3"))
+            .arg(script)
+            .args([env!("CARGO_BIN_EXE_kitchn"), project, text])
+            .env_clear()
+            .envs(env.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .current_dir(&self.repo)
+            .stdin(Stdio::null())
+            .output();
+        let out = board.unwrap_or_else(|e| unreachable!("starting the board: {e}"));
+        assert!(
+            out.status.success(),
+            "the board does not show {text:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A second project `name` (git only) beside the first: its main
@@ -1026,6 +1049,7 @@ fn write_fakes(fakes: &Path) {
     let script = |text: &str| format!("{shebang}{}", text.trim_start_matches(|c| c != '\n'));
     test_exe::write(&fakes.join("rex"), &script(REX));
     write(&fakes.join("agent.py"), AGENT);
+    write(&fakes.join("board.py"), BOARD);
     for agent in ["claude", "codex"] {
         test_exe::write(
             &fakes.join(agent),

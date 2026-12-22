@@ -31,6 +31,8 @@ local ENV = {
   PATH = HOME .. "/.local/bin:/opt/homebrew/bin:" .. HOME .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS" .. ":"
     .. (os.getenv("PATH") or "/usr/bin:/bin"),
   REX_BLOCK = false,
+  -- It acts for the house, whichever task's or sous-chef's tab started it.
+  KR_TASK = false,
   -- Names this process to kitchn souschef notice: only the watcher speaks as it.
   KITCHN_CALLER = "watcher",
   -- The home this watcher serves (kitchn watch passes its own); default ~/.kitchn-rex.
@@ -220,6 +222,9 @@ rex.on("block_closed", function(ctx, ev)
   local id = (ev and ev.block_id) or (ctx and ctx.block_id)
   if id then kitchn_detached({ "souschef", "ensure", "--all", "--closed", id }) end
 end)
+-- Sous-chefs whose context is past the settings' threshold: compacted when
+-- nothing runs or waits there; kitchn souschef compact.
+rex.every(60, function() kitchn_detached({ "souschef", "compact", "--confirm" }) end)
 -- Cooks' latest messages into their feeds; quiet ones asked for a status.
 rex.every(300, function() kitchn_detached({ "heartbeat", "--confirm" }) end)
 

@@ -27,6 +27,7 @@ mod ci;
 mod ci_command;
 mod code_host;
 mod codex_session;
+mod compact;
 mod context;
 mod cook;
 mod desk;
@@ -1215,11 +1216,19 @@ enum SousAction {
     },
     /// Ask the owner (a board question) to restart it with a fresh
     /// conversation; kitchn writes its handoff (journal tail, open tasks,
-    /// pending questions, decisions) and, on a yes, starts it with that.
+    /// pending questions, to-dos, decisions) and, on a yes, starts it with
+    /// that.
     Refresh {
         /// Apply the owner's yes to this question (kitchn runs it).
         #[arg(long, hide = true)]
         apply: Option<u32>,
+    },
+    /// Say how full each sous-chef's context is and whether kitchn would
+    /// compact its conversation now, or what that waits for.
+    Compact {
+        /// Compact those that are due (the watcher does this).
+        #[arg(long)]
+        confirm: bool,
     },
     /// Turn it on again.
     On,
@@ -1249,6 +1258,7 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
         SousAction::Messages { json } => message::run_messages(dir, json),
         SousAction::Refresh { apply: None } => refresh::run_ask(dir),
         SousAction::Refresh { apply: Some(n) } => refresh::run_apply(dir, n),
+        SousAction::Compact { confirm } => compact::run(confirm),
         SousAction::On => sous::switch(dir, true),
         SousAction::Off => sous::switch(dir, false),
         SousAction::List => sous::list(),

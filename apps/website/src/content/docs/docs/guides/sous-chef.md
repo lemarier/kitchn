@@ -27,6 +27,37 @@ has found it, and otherwise starts again from its brief and journal. Durable
 facts go into the project's [memory](/docs/guides/memory-and-context/), which
 every brief carries.
 
+## Its context
+
+A sous-chef runs all day, and a full context makes each turn slower and
+costlier. Left alone, its agent compacts the conversation only once the
+window is full, often in the middle of something. kitchn does it earlier, at a
+quiet moment: once the context passes `compactAtPercent` in your
+[settings](/docs/reference/settings/) (60 by default), it types `/compact`
+into the sous-chef's tab when
+
+- no turn is running and the last one ended at least two minutes ago,
+- no message or answer waits to be typed into it,
+- no dialog is open and its prompt is empty, so nothing you are typing is
+  lost.
+
+What has to survive comes from kitchn's own records: the end of the journal,
+questions that wait for an answer, open tasks with their pull requests, the
+open to-dos and the latest decisions. The most urgent of them go to Claude
+with `/compact`. After the compaction kitchn adds the record to the
+conversation, and keeps the whole of it in
+`~/.kitchn-rex/sous/<project>/compact-handoff.md`. The board's System view (`u`) says, in
+its watcher events, when kitchn asked for the compaction and when it happened,
+or why it could not.
+
+It works the same for a Codex sous-chef, except that Codex's `/compact` takes
+no instructions, and Codex adds the record, and the board says it happened,
+when its next turn starts.
+
+`kitchn souschef compact` says how full each sous-chef's context is, or what
+kitchn waits for. To start over with an empty conversation instead, use
+`kitchn souschef refresh`, which asks you first.
+
 ## Start a cook
 
 A cook is one agent on one task. `kitchn cook` (the sous-chef runs it once you

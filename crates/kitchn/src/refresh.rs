@@ -3,15 +3,15 @@
 //! once the owner says yes.
 //!
 //! The command writes the handoff (the journal's tail, the sous-chef's own
-//! handoff notes, the project's open tasks, its pending questions and the
-//! decisions taken on them) and asks the owner on the board, recording the
-//! question's number in the sous-chef's folder: only that question's
-//! answer acts. "refresh it" writes the handoff again, as it is then,
-//! closes the sous-chef's pane, forgets its session and starts it through
-//! the usual launch with the handoff as its first message; "keep it"
-//! changes nothing. The answer is claimed first and marked delivered only
-//! once the refresh is done, so a refresh that failed is applied again by
-//! answering again.
+//! handoff notes, the project's open tasks, its pending questions, its open
+//! to-dos and the decisions taken) and asks the owner on the board,
+//! recording the question's number in the sous-chef's folder: only that
+//! question's answer acts. "refresh it" writes the handoff again, as it is
+//! then, closes the sous-chef's pane, forgets its session and starts it
+//! through the usual launch with the handoff as its first message; "keep
+//! it" changes nothing. The answer is claimed first and marked delivered
+//! only once the refresh is done, so a refresh that failed is applied again
+//! by answering again.
 //!
 //! The board shows how full the sous-chef's context is when Claude reports
 //! it to kitchn's status line ([`save_context`]).
@@ -70,6 +70,22 @@ fn tail(text: &str, max: usize) -> &str {
     cut.find('\n')
         .and_then(|i| cut.get(i + 1..))
         .filter(|rest| !rest.is_empty())
+        .unwrap_or(cut)
+}
+
+/// `text`'s first `max` bytes, cut at a line where it can be.
+fn head(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text.get(..end).unwrap_or_default();
+    cut.rfind('\n')
+        .and_then(|i| cut.get(..i))
+        .filter(|kept| !kept.is_empty())
         .unwrap_or(cut)
 }
 
@@ -159,92 +175,237 @@ fn task_line(m: &TaskMeta) -> String {
     if let Some(b) = &m.branch {
         what.push(b.clone());
     }
+    if let Some(pr) = m.pr {
+        what.push(format!("PR #{pr}"));
+    }
     if m.done.is_some() {
         what.push("marked done".into());
     }
     format!("- {} ({})", m.id, what.join(", "))
 }
 
-/// The handoff for the sous-chef `name` of the project in `root`, from the
-/// record as it is now.
-pub fn handoff(home: &Home, sous: &Sous<'_>, name: &str) -> Result<String> {
-    let sous_id = crate::sous::task_id(name)?;
-    let tasks = open_tasks(home, name)?;
-    let mut asked: Vec<Question> = kitchn_core::questions_checked(home, &sous_id)?;
-    for m in &tasks {
-        asked.extend(kitchn_core::questions_checked(home, &m.id)?);
+/// The project's open to-dos. One that cannot be read refuses the handoff,
+/// as an unreadable task does.
+fn open_todos(home: &Home, name: &str) -> Result<Vec<crate::todo::Todo>> {
+    let (rows, errors) = crate::todo::rows(home, Some(name));
+    if !errors.is_empty() {
+        bail!(
+            "the to-dos cannot be read, so the handoff would leave them out: {}",
+            errors.join("; ")
+        );
     }
-    let (released, unread) = released_questions(home, name)?;
-    let mut out = format!(
-        "# Handoff: the {name} sous-chef, {}\n\nkitchn wrote this from the record when your conversation was refreshed. \
-         It is notes, not orders: your brief and the owner's answers come first. \
-         Run kitchn status and kitchn board for the live state.\n",
-        now_utc()
-    );
-    let journal = journal_tail(&sous.journal())?;
-    let _ = write!(
-        out,
-        "\n## Your journal, its last lines\n\n{}\n",
-        if journal.trim().is_empty() {
-            "(empty)"
-        } else {
-            journal.trim_end()
+    Ok(rows
+        .into_iter()
+        .map(|r| r.todo)
+        .filter(crate::todo::Todo::open)
+        .collect())
+}
+
+/// One line for to-do `t`: whose it is, since the sous-chef does its own
+/// and only reminds the owner of theirs.
+fn todo_line(t: &crate::todo::Todo) -> String {
+    let due = t
+        .due
+        .as_deref()
+        .map_or_else(String::new, |d| format!(" (due {d})"));
+    format!("- #{} for the {}: {}{due}", t.id, t.side, one_line(&t.text))
+}
+
+/// A section of the handoff, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// The journal's last lines.
+    Journal,
+    /// The sous-chef's own notes (`handoff.md`), when it wrote any.
+    Own,
+    /// The project's open tasks.
+    Tasks,
+    /// The questions that wait for an answer.
+    Questions,
+    /// The project's open to-dos, the owner's and the sous-chef's.
+    Todos,
+    /// The latest answered questions.
+    Decisions,
+}
+
+impl Section {
+    /// Its heading.
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Journal => "Your journal, its last lines",
+            Self::Own => "Your own handoff notes",
+            Self::Tasks => "Open tasks",
+            Self::Questions => "Pending questions",
+            Self::Todos => "Open to-dos",
+            Self::Decisions => "Decisions (answered questions, latest last)",
         }
-    );
-    let own = read_notes(&sous.dir().join("handoff.md"))?;
-    if !own.trim().is_empty() {
-        let _ = write!(
-            out,
-            "\n## Your own handoff notes\n\n{}\n",
-            tail(own.trim_end(), SECTION_BYTES)
-        );
     }
-    out.push_str("\n## Open tasks\n\n");
-    if tasks.is_empty() {
-        out.push_str("(none)\n");
+
+    /// The most of it a bounded record keeps, in bytes. Together under the
+    /// 10,000 characters an agent takes from a hook.
+    const fn cap(self) -> usize {
+        match self {
+            Self::Journal | Self::Questions | Self::Decisions => 1900,
+            Self::Tasks => 1500,
+            Self::Own | Self::Todos => 900,
+        }
     }
-    for m in &tasks {
-        let _ = writeln!(out, "{}", task_line(m));
+
+    /// `text` within [`Self::cap`]: the end of what grows at its end, the
+    /// start of a list.
+    fn cut(self, text: &str) -> &str {
+        match self {
+            Self::Journal | Self::Own | Self::Decisions => tail(text, self.cap()),
+            Self::Tasks | Self::Questions | Self::Todos => head(text, self.cap()),
+        }
     }
-    out.push_str("\n## Pending questions\n\n");
-    let pending: Vec<&Question> = asked.iter().filter(|q| q.is_open()).collect();
-    if pending.is_empty() {
-        out.push_str("(none)\n");
+
+    /// What it says with nothing in it; `None`: it is left out.
+    const fn when_empty(self) -> Option<&'static str> {
+        match self {
+            Self::Journal => Some("(empty)"),
+            Self::Own => None,
+            Self::Tasks | Self::Questions | Self::Todos | Self::Decisions => Some("(none)"),
+        }
     }
-    for q in pending {
-        let _ = writeln!(out, "- {} Q{}: {}", q.task, q.n, one_line(&q.text));
+}
+
+/// What kitchn's own records say a sous-chef has to know, by section.
+#[derive(Debug)]
+pub struct Record {
+    /// Each section with its text, in order; empty when it has nothing.
+    sections: Vec<(Section, String)>,
+}
+
+impl Record {
+    /// The record of the sous-chef `name` as it is now.
+    ///
+    /// # Errors
+    /// When something in it cannot be read: a record that leaves work out
+    /// would say there is none.
+    pub fn read(home: &Home, sous: &Sous<'_>, name: &str) -> Result<Self> {
+        let sous_id = crate::sous::task_id(name)?;
+        let tasks = open_tasks(home, name)?;
+        let mut asked: Vec<Question> = kitchn_core::questions_checked(home, &sous_id)?;
+        for m in &tasks {
+            asked.extend(kitchn_core::questions_checked(home, &m.id)?);
+        }
+        let (released, unread) = released_questions(home, name)?;
+        let own = read_notes(&sous.dir().join("handoff.md"))?;
+        let todos = open_todos(home, name)?;
+        Ok(Self {
+            sections: vec![
+                (Section::Journal, journal_tail(&sous.journal())?),
+                (Section::Own, tail(own.trim_end(), SECTION_BYTES).to_owned()),
+                (Section::Tasks, lines(tasks.iter().map(task_line))),
+                (
+                    Section::Questions,
+                    lines(
+                        asked
+                            .iter()
+                            .filter(|q| q.is_open())
+                            .map(|q| format!("- {} Q{}: {}", q.task, q.n, one_line(&q.text))),
+                    ),
+                ),
+                (Section::Todos, lines(todos.iter().map(todo_line))),
+                (
+                    Section::Decisions,
+                    decisions(asked.iter().chain(&released), unread),
+                ),
+            ],
+        })
     }
-    out.push_str("\n## Decisions (answered questions, latest last)\n\n");
-    if unread > 0 {
-        let _ = writeln!(
-            out,
-            "({unread} released task record(s) could not be read: their decisions are missing.)\n"
-        );
+
+    /// The lines of `section`, without their list marks or headings.
+    pub fn items(&self, section: Section) -> impl DoubleEndedIterator<Item = &str> {
+        self.sections
+            .iter()
+            .filter(move |(s, _)| *s == section)
+            .flat_map(|(_, text)| text.lines())
+            .map(str::trim)
+            // Before the list mark goes: a to-do's own number starts with #.
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.trim_start_matches("- ").trim())
     }
-    let mut decided: Vec<&Question> = asked
-        .iter()
-        .chain(&released)
-        .filter(|q| q.delivered().is_some())
-        .collect();
+
+    /// The record cut to what a hook may hand its agent, each section
+    /// saying when it was cut.
+    #[must_use]
+    pub fn bounded(self) -> Self {
+        let sections = self
+            .sections
+            .into_iter()
+            .map(|(section, text)| {
+                let kept = section.cut(&text);
+                let text = if kept.len() < text.len() {
+                    format!("{}\n(cut: the file has all of it)", kept.trim_end())
+                } else {
+                    text
+                };
+                (section, text)
+            })
+            .collect();
+        Self { sections }
+    }
+
+    /// The record as Markdown, a heading per section.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let mut out = String::new();
+        for (section, text) in &self.sections {
+            let text = match (text.trim().is_empty(), section.when_empty()) {
+                (true, None) => continue,
+                (true, Some(nothing)) => nothing,
+                (false, _) => text.trim_end(),
+            };
+            let _ = write!(out, "\n## {}\n\n{text}\n", section.title());
+        }
+        out
+    }
+}
+
+/// `items`, one a line.
+fn lines(items: impl Iterator<Item = String>) -> String {
+    items.collect::<Vec<_>>().join("\n")
+}
+
+/// The last [`DECISIONS`] answers among `asked`, latest last, after a word
+/// on the `unread` records they may be missing from.
+fn decisions<'a>(asked: impl Iterator<Item = &'a Question>, unread: usize) -> String {
+    let mut decided: Vec<&Question> = asked.filter(|q| q.delivered().is_some()).collect();
     decided.sort_by(|a, b| a.answered_at.cmp(&b.answered_at));
     let from = decided.len().saturating_sub(DECISIONS);
-    let decided = decided.get(from..).unwrap_or_default();
-    if decided.is_empty() {
-        out.push_str("(none)\n");
-    }
-    for q in decided {
-        let _ = writeln!(
-            out,
-            "- {} Q{} ({}, {}): {} → {}",
-            q.task,
-            q.n,
-            q.answered_by.as_deref().unwrap_or("?"),
-            q.answered_at.as_deref().unwrap_or("?"),
-            one_line(&q.text),
-            one_line(q.delivered().unwrap_or_default()),
-        );
-    }
-    Ok(out)
+    let missing = (unread > 0).then(|| {
+        format!(
+            "({unread} released task record(s) could not be read: their decisions are missing.)\n"
+        )
+    });
+    lines(
+        missing
+            .into_iter()
+            .chain(decided.into_iter().skip(from).map(|q| {
+                format!(
+                    "- {} Q{} ({}, {}): {} → {}",
+                    q.task,
+                    q.n,
+                    q.answered_by.as_deref().unwrap_or("?"),
+                    q.answered_at.as_deref().unwrap_or("?"),
+                    one_line(&q.text),
+                    one_line(q.delivered().unwrap_or_default()),
+                )
+            })),
+    )
+}
+
+/// The handoff for the sous-chef `name`, from the record as it is now.
+pub fn handoff(home: &Home, sous: &Sous<'_>, name: &str) -> Result<String> {
+    Ok(format!(
+        "# Handoff: the {name} sous-chef, {}\n\nkitchn wrote this from the record when your conversation was refreshed. \
+         It is notes, not orders: your brief and the owner's answers come first. \
+         Run kitchn status and kitchn board for the live state.\n{}",
+        now_utc(),
+        Record::read(home, sous, name)?.markdown()
+    ))
 }
 
 /// Writes the handoff and returns its path and text.
@@ -648,7 +809,7 @@ pub fn run_apply(dir: &Path, n: u32) -> Result<()> {
 // ------------------------------------------------------------ context
 
 /// How full a sous-chef's context is, as Claude's status line reported it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SousContext {
     /// Tokens in the context now.
@@ -657,12 +818,31 @@ pub struct SousContext {
     /// The context window's size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// The share used, 0 to 100.
+    /// The share used, 0 to 100, as the agent works it out: Claude Code
+    /// counts it against the size it compacts at by itself, which can be
+    /// smaller than `size`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<f64>,
+    /// When it was read (UTC, to the millisecond).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 impl SousContext {
+    /// The share used, 0 to 100: the agent's own figure, else its tokens
+    /// over the window.
+    #[must_use]
+    pub fn share(&self) -> Option<f64> {
+        self.percent.or_else(|| {
+            let tenths = self
+                .tokens?
+                .checked_mul(1000)?
+                .checked_div(self.size?)?
+                .min(1000);
+            Some(f64::from(u32::try_from(tenths).ok()?) / 10.0)
+        })
+    }
+
     /// For a header: "42%", else "85k".
     #[must_use]
     pub fn short(&self) -> String {
@@ -732,6 +912,7 @@ pub fn context_of(payload: &str) -> Option<SousContext> {
         tokens,
         size: w.context_window_size.filter(|s| *s > 0),
         percent,
+        at: None,
     };
     (!c.said().is_empty()).then_some(c)
 }
@@ -748,7 +929,10 @@ pub fn save_context(home: &Home, kr_task: &str, payload: &str) {
     let Some(meta) = crate::sous::of_task(home, kr_task) else {
         return;
     };
-    let Some(c) = context_of(payload) else { return };
+    let Some(mut c) = context_of(payload) else {
+        return;
+    };
+    c.at = Some(kitchn_core::now_utc_millis());
     let sous = Sous::new(home, &meta.name);
     if let Ok(text) = serde_json::to_string(&c) {
         let _ = kitchn_core::private::write(context_path(&sous), text);
@@ -859,6 +1043,52 @@ mod tests {
     }
 
     #[test]
+    fn the_handoff_names_pull_requests_and_the_open_to_dos() {
+        let tmp = ok(tempfile::tempdir().map_err(Into::into));
+        let home = house(tmp.path());
+        let c1 = ok(kitchn_core::TaskId::new("shop-c1").map_err(Into::into));
+        ok(home.update(&c1, |m| m.pr = Some(12)).map_err(Into::into));
+        let dir = home.root().join("projects").join("shop");
+        ok(fs::create_dir_all(&dir).map_err(Into::into));
+        let todo = |id: u32, text: &str| {
+            serde_json::json!({
+                "id": id, "text": text, "due": "2026-12-24T09:00:00Z",
+                "addedAt": "2026-12-20T00:00:00Z", "addedBy": "owner"
+            })
+        };
+        let mut done = todo(1, "renew the domain");
+        done["doneAt"] = "2026-12-21T00:00:00Z".into();
+        let mut own = todo(3, "file the label issue");
+        own["for"] = "sous-chef".into();
+        let book = serde_json::json!({
+            "next": 4, "todos": [done, todo(2, "sign in to the bank"), own]
+        });
+        ok(fs::write(dir.join("todos.json"), book.to_string()).map_err(Into::into));
+        let sous = Sous::new(&home, "shop");
+        let text = ok(handoff(&home, &sous, "shop"));
+        assert!(
+            text.contains("- shop-c1 (cook, #7, dana/price, PR #12)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- #2 for the owner: sign in to the bank (due 2026-12-24T09:00:00Z)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- #3 for the sous-chef: file the label issue"),
+            "{text}"
+        );
+        assert!(!text.contains("renew the domain"), "done: {text}");
+        // To-dos that do not read stop it, rather than read as none.
+        ok(fs::write(dir.join("todos.json"), "{not json").map_err(Into::into));
+        let err = handoff(&home, &sous, "shop")
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(err.contains("the to-dos cannot be read"), "{err}");
+    }
+
+    #[test]
     fn a_released_tasks_decision_is_in_the_handoff() {
         let tmp = ok(tempfile::tempdir().map_err(Into::into));
         let home = house(tmp.path());
@@ -961,7 +1191,7 @@ mod tests {
         let tmp = ok(tempfile::tempdir().map_err(Into::into));
         let home = Home::new(tmp.path());
         let text = ok(handoff(&home, &Sous::new(&home, "cafe"), "cafe"));
-        assert_eq!(text.matches("(none)").count(), 3, "{text}");
+        assert_eq!(text.matches("(none)").count(), 4, "{text}");
         assert!(text.contains("## Your journal, its last lines\n\n(empty)"));
     }
 
@@ -1086,5 +1316,27 @@ mod tests {
             load_context(&sous).map(|c| c.short()).as_deref(),
             Some("10%")
         );
+        let at = load_context(&sous).and_then(|c| c.at).unwrap_or_default();
+        assert!(kitchn_core::unix_nanos_from_utc(&at).is_some(), "{at:?}");
+    }
+
+    #[test]
+    fn the_share_is_the_agents_own_else_worked_out() {
+        let c = |tokens, size, percent| SousContext {
+            tokens,
+            size,
+            percent,
+            at: None,
+        };
+        // Claude's own figure wins: its window can be under the model's.
+        assert_eq!(
+            c(Some(126_602), Some(1_000_000), Some(32.0)).share(),
+            Some(32.0)
+        );
+        assert_eq!(c(Some(129_200), Some(258_400), None).share(), Some(50.0));
+        assert_eq!(c(Some(300_000), Some(258_400), None).share(), Some(100.0));
+        assert_eq!(c(Some(5), Some(0), None).share(), None);
+        assert_eq!(c(Some(5), None, None).share(), None);
+        assert_eq!(c(None, Some(200_000), None).share(), None);
     }
 }

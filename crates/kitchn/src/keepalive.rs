@@ -301,7 +301,7 @@ fn board_needs_work(rex: &RexCli, home: &Home, sous: &Sous<'_>, meta: &SousMeta,
 
 /// The recorded sous-chefs, by name, sorted: none when kitchn never started
 /// one; an error when their folder cannot be read.
-fn recorded(home: &Home) -> Result<Vec<String>> {
+pub(crate) fn recorded(home: &Home) -> Result<Vec<String>> {
     let dir = home.root().join("sous");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -325,7 +325,7 @@ fn recorded(home: &Home) -> Result<Vec<String>> {
 
 /// A sous-chef's record, read strictly: unlike [`Sous::meta`], an unreadable
 /// or malformed one is an error, not "never started".
-fn record(sous: &Sous<'_>) -> Result<SousMeta> {
+pub(crate) fn record(sous: &Sous<'_>) -> Result<SousMeta> {
     let path = sous.dir().join("meta.json");
     let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))

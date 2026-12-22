@@ -41,6 +41,8 @@ in the background then opens nothing) and stops every pane's process group.
 ## The fakes
 
 They are Python scripts (`fakes/*.py`), written into the kitchen at the start.
+`fakes/board.py` is no fake: it runs the real board in a terminal and reads
+what its System view draws (`Kitchen::board_shows`).
 
 **`rex`** keeps sessions, tabs and panes in `state.json` and logs each call,
 with its exit code, to `calls.jsonl`. It answers the calls kitchn makes:
@@ -75,7 +77,9 @@ a line, exit with a code (an interactive agent's exit code is what Rex's
 of the rule's own, if it gives one), write `.kr-report.md` naming the head, run `kitchn`
 (`ping`, `ask`, `remember`…), optionally as a tool call its hooks log
 (`kitchn hook pre` and `post`), end a turn through the real `kitchn hook stop`
-(its answer goes to `stops.jsonl`, `Kitchen::stops`), run a subagent of its
+(its answer goes to `stops.jsonl`, `Kitchen::stops`), report its context
+through `kitchn statusline`, run the session-start hook that follows a
+compaction (its output goes to `compactions.jsonl`), run a subagent of its
 own through the subagent hooks (`subagents.jsonl`, `Kitchen::subagents`),
 draw a screen over its prompt, ask how to resume its conversation
 (`resumed.jsonl`, `Kitchen::resume_choices`), leave a `sleep` running

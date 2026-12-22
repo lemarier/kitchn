@@ -46,6 +46,7 @@ Setup does not change the other fields. Set them with `kitchn config edit`.
   "contextRefresh": true,
   "contextRefreshCommits": 50,
   "contextRefreshDays": 14,
+  "compactAtPercent": 60,
   "projects": {
     "acme-web": {
       "branchPrefix": "acme/",
@@ -85,6 +86,7 @@ Setup does not change the other fields. Set them with `kitchn config edit`.
 | `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale. It fetches nothing and starts nothing. `false`: no notice. |
 | `contextRefreshCommits` | `50` | The context is stale this many commits behind its branch (the local `origin/<default branch>`). At least `1`. |
 | `contextRefreshDays` | `14` | Or this many days old with any new commit on its branch. At least `1`. |
+| `compactAtPercent` | `60` | At a quiet moment, kitchn compacts a sous-chef's conversation once its context is this full, in percent. For Claude Code it is the percentage its status line gives, of the size at which it would compact by itself; for Codex, the tokens of its last request over its model's window. At most `100`. `0`: never. See [Working with the sous-chef](/docs/guides/sous-chef/#its-context). |
 | `denyNames` | none | Names that must never leave the house, such as clients: `kitchn land` refuses a commit whose message or added lines contain one, case ignored. Example: `["Acme Corp"]`. |
 | `checkCommand` | none | The command `kitchn land` runs with `sh -c` in a clean checkout of the head when the repository's justfile has no `check` recipe. Without either, nothing lands. A background job (`kitchn job`) running it, or one whose name or command says `check`, is a check: its sous-chef is told how it ended. A project can set its own. |
 | `commitCheckCommand` | none | The fast check `kitchn land` runs with `sh -c` on every commit before the pass, in a clean checkout. Unset, a repository with a `Cargo.toml` gets `cargo fmt --all --check && cargo check --all-targets -q`, and others get none. An empty string turns it off. A project can set its own. |
@@ -210,6 +212,7 @@ kitchn refuses to load settings when:
   to `false` to stop refreshes instead);
 - `ghUser`, global or in a project, is not a GitHub login (letters, digits and
   single inner dashes, at most 39 characters);
+- `compactAtPercent` is above `100`;
 - `slowAfterMinutes` is `0` (set `loadThresholdPercent` to `0` to stop
   slowing builds instead).
 

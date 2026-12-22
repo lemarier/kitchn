@@ -28,8 +28,13 @@
 //! the `kitchn ask` line instead ([`dialog_guard`]); the owner's and the
 //! sous-chefs' own sessions keep their dialogs.
 //!
+//! start with source `compact` hands a sous-chef whose conversation kitchn
+//! compacted what kitchn's records say it has to know ([`crate::compact`]):
+//! Claude Code and Codex both add what this hook prints to the context.
+//!
 //! A hook must never get in the agent's way: it reads its input, appends one
-//! line, prints nothing but the ask guard's answer and always succeeds.
+//! line, prints nothing but the ask guard's answer and that record, and
+//! always succeeds.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -103,6 +108,9 @@ impl HookInput {
             .map(|a| a.chars().take(MAX_ID).collect())
     }
 }
+
+/// The `source` of a session start that follows a compaction.
+const COMPACTED: &str = "compact";
 
 /// The longest id kept from an agent's input.
 const MAX_ID: usize = 80;
@@ -336,7 +344,7 @@ fn last_message_in(transcript: &str) -> Option<String> {
 }
 
 /// The last 256 KiB of a file, where a transcript's last turn is.
-fn tail_of(path: &str) -> String {
+pub(crate) fn tail_of(path: &str) -> String {
     use std::io::{Seek as _, SeekFrom};
     let Ok(mut f) = fs::File::open(path) else {
         return String::new();
@@ -831,6 +839,12 @@ pub fn run_hook(phase: Phase) {
         }
         if asker == Some(Asker::Worker(Role::Cook)) {
             crate::ready::after_turn(&home, &id);
+        }
+        return;
+    }
+    if phase == Phase::Start && input.source.as_deref() == Some(COMPACTED) {
+        if let Some(record) = crate::compact::compacted(&home, &id) {
+            println!("{record}");
         }
         return;
     }

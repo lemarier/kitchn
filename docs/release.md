@@ -3,15 +3,18 @@
 kitchn ships as macOS binaries on GitHub releases: one archive for Apple
 Silicon (`aarch64-apple-darwin`) and one for Intel (`x86_64-apple-darwin`),
 plus `SHA256SUMS`. There is no crates.io or Linux release.
-[`install.sh`](../install.sh) installs from the latest published release.
+[`install.sh`](../install.sh) and `kitchn update` install from the latest
+published release, and both rely on these file names.
 
 The [release workflow](../.github/workflows/release.yml) runs on a pushed
 tag `vX.Y.Z`. It builds both targets on a macOS runner with the locked
 dependencies, strips them, packages each as `kitchn-X.Y.Z-<target>.tar.gz`
 (the binary, both licenses and the README in a `kitchn-X.Y.Z-<target>/`
 folder), writes `SHA256SUMS` and creates a **draft** release. Nothing is
-public until you publish the draft. The job fails if the tag is not `v`
-followed by the crate version.
+public until you publish the draft. It builds with `KITCHN_BUILD=release`,
+which tells `kitchn update` that it may replace the binary; a build without
+it is a source build, which `kitchn update` leaves alone. The job fails if
+the tag is not `v` followed by the crate version.
 
 ## Steps
 
@@ -72,7 +75,8 @@ Examples use `0.0.1`; replace it with the version you are releasing.
    gh release edit v0.0.1 --repo lemarier/kitchn --draft=false --latest
    ```
 
-   From then on `install.sh` installs 0.0.1 by default.
+   From then on `install.sh` installs 0.0.1 by default, and `kitchn update`
+   finds it.
 
 ## When something goes wrong
 

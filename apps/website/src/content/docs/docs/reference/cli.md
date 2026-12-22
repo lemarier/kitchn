@@ -910,6 +910,20 @@ kitchn clean [--confirm]
 
 ## About kitchn
 
+### `kitchn update`
+
+Replace this kitchn with the latest release, checked against its checksum,
+then restart the boards and the watcher on it. See
+[Updates](/docs/guides/updates/).
+
+```sh
+kitchn update [--check]
+```
+
+`--check` only says whether there is a newer release. A kitchn built from
+source is not replaced: the command says how to update it. Cooks and other
+workers can only use `--check`.
+
 ### `kitchn changes`
 
 What's new in kitchn, by version, newest first. See

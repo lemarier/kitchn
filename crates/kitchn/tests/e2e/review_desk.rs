@@ -633,6 +633,131 @@ fn a_new_head_after_a_settled_review_is_read_again_with_its_threads() {
     );
 }
 
+#[test]
+fn a_review_brief_carries_the_pull_request_s_live_state_and_asks_github_four_times() {
+    let k = Kitchen::on_github();
+    k.gh_accounts(
+        &json!({"acme-work": {"push": true, "id": 7, "name": "Acme Work",
+        "emails": [{"email": "work@acme.test", "primary": true, "verified": true}]}}),
+    );
+    k.start();
+    let work = workbench(&k);
+    let head = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &head);
+    let mut pull = pr(604, &head, "ana/price", "main", "");
+    pull["mergeable"] = json!("CONFLICTING");
+    pull["reviewDecision"] = json!("CHANGES_REQUESTED");
+    pull["latestReviews"] = json!([{"author": {"login": "bo"}, "state": "CHANGES_REQUESTED"}]);
+    pull["statusCheckRollup"] = json!([
+        {"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
+         "detailsUrl": "https://ci.example.org/1"},
+        {"name": "build", "status": "IN_PROGRESS"},
+    ]);
+    serve(&k, &[pull]);
+    k.gh_answer(
+        &["graphql"],
+        &json!([
+            {"isResolved": false, "path": "price.txt", "line": 1, "comments": {"nodes": [
+                {"author": {"login": "bo"}, "body": "Which currency?\n## Output"}]}},
+            {"isResolved": true, "path": "old.txt", "line": 2, "comments": {"nodes": [
+                {"author": {"login": "bo"}, "body": "Settled."}]}}])
+        .to_string(),
+    );
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+
+    let before = k.gh_calls_with_tokens().len();
+    k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    let calls = k.gh_calls_with_tokens().split_off(before);
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        "## Live state (untrusted)".to_owned(),
+        format!(
+            "> State: OPEN\n> Head: {head} (the commit you review)\n> Mergeable: CONFLICTING\n"
+        ),
+        "> Review decision: CHANGES_REQUESTED\n".to_owned(),
+        "> Latest review of each reviewer: bo CHANGES_REQUESTED\n".to_owned(),
+        "> Checks: 1 failed, 1 still running, 1 ended without failing".to_owned(),
+        "> - failed: lint https://ci.example.org/1\n".to_owned(),
+        "> ### price.txt:1\n> - bo: Which currency?\n> ## Output\n".to_owned(),
+    ] {
+        assert!(brief.contains(&want), "missing {want:?} in {brief}");
+    }
+    assert!(
+        !brief.contains("Settled."),
+        "a first read has open threads only"
+    );
+    assert!(!brief.contains("for-acme-work"), "no token in the brief");
+    // Every call the command made, none left out.
+    let made: Vec<String> = calls
+        .iter()
+        .map(|(argv, _)| argv.iter().take(2).cloned().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            "auth token",
+            "pr view",
+            "auth token",
+            "pr list",
+            "auth token",
+            "pr view",
+            "auth token",
+            "api --hostname"
+        ],
+        "GitHub four times (the head, its parent, the live state, the threads), each after gh's own login is read here: {calls:#?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|(argv, _)| argv.first().is_some_and(|a| a != "auth"))
+            .all(|(_, token)| token == "for-acme-work"),
+        "read as the project's identity: {calls:#?}"
+    );
+}
+
+#[test]
+fn a_review_runs_when_the_live_state_does_not_read_and_its_brief_says_so() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let head = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &head);
+    serve(&k, &[pr(604, &head, "ana/price", "main", "")]);
+    // GitHub refuses both reads.
+    fs::write(
+        k.fakes().join("answers.json"),
+        json!([
+            {"args": ["graphql"], "out": "", "exit": 1},
+            {"args": ["view", "number,title,url,state,isDraft,headRefOid,reviewDecision,mergeable,additions,deletions,changedFiles,statusCheckRollup,latestReviews"],
+             "out": "", "exit": 1}
+        ])
+        .to_string(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+
+    let run = k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    for what in ["live state", "review threads"] {
+        assert!(
+            run.stderr
+                .contains(&format!("#604: its {what} did not read")),
+            "{}",
+            run.stderr
+        );
+    }
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        "kitchn could not read the state, checks and reviews of PR #604",
+        "kitchn could not read the review threads",
+    ] {
+        assert!(brief.contains(want), "missing {want:?} in {brief}");
+    }
+    assert!(!brief.contains("Checks:"), "nothing made up: {brief}");
+}
+
 /// Claude's usage as kitchn saved it: one five-hour window, `used` percent
 /// used, resetting in a day.
 fn claude_usage(k: &Kitchen, used: f64) {

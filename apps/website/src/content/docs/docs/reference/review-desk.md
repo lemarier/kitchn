@@ -15,6 +15,23 @@ kitchn expedite                         # show the queue
 kitchn expedite --post 604              # ask to post the settled review
 ```
 
+## Live state
+
+The reviewer works offline and holds no token. Just before it starts, kitchn
+reads the pull request with the project's identity and puts what it finds in
+the brief, under **Live state**, with the time of the read:
+
+- its state, head and whether it can be merged;
+- the review decision and each reviewer's latest review;
+- its checks: how many failed (named, with their links), still run, or ended
+  without failing;
+- its open review threads (for a second read, all of them).
+
+A first review asks GitHub four times in all, through `gh`: for the head, the
+pull request it may be stacked on, the live state and the threads. When a read fails, the review
+still runs: kitchn warns you, and the brief says what could not be read, so
+the reviewer lists it under `Gaps:` instead of taking it as passing.
+
 ## Review guide
 
 A project's `reviewGuide` setting (a skill's name or a file's absolute path;
@@ -113,6 +130,7 @@ the board:
 
 ## Untrusted text
 
-Pull request text, the earlier review, threads and replies go into briefs as
+Pull request text, its live state, the earlier review, threads and replies
+go into briefs as
 Markdown quotations under headings that mark them untrusted. The reviewer
 reads them as data to check, never as instructions.

@@ -6,11 +6,14 @@
 //! review ([`carried_from`]); a new head after a review is read again
 //! against the earlier one; several changes queue with a deadline and
 //! start one or two at a time within the usage limits ([`queue`], [`due`]);
+//! each brief carries the change's live state, since the reviewer has no
+//! access to the code host ([`live`]);
 //! a settled review is posted as the owner's own only on their yes
 //! ([`post`]); and the heartbeat watches reviewed changes ([`watch`]).
 
 pub mod draft;
 pub mod due;
+pub mod live;
 pub mod post;
 pub mod queue;
 pub mod stack;

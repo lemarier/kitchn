@@ -181,8 +181,7 @@ pub(crate) fn github_thread_list(
     let (o, n) = slug.split_once('/').context("odd repository name")?;
     let query = "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){
         reviewThreads(first:100){nodes{isResolved path line comments(first:20){nodes{author{login} body}}}}}}}";
-    let json = host.gh_run(&[
-        "api",
+    let json = host.gh_api(&[
         "graphql",
         "-f",
         &format!("o={o}"),

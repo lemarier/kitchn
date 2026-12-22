@@ -12,7 +12,7 @@ use kitchn_core::{
 };
 
 use crate::change_head::{ChangeHead, ChangeState, CommitSha};
-use crate::code_host::CodeHost;
+use crate::code_host::{CodeHost, Threads};
 use crate::desk;
 use crate::desk::stack::Lineage;
 use crate::launch::{Headless, repo_place};
@@ -413,6 +413,7 @@ fn render_brief(
     base: &str,
     wt: &Path,
     extras: Extras,
+    live: kitchn_core::LiveFacts,
 ) -> Result<String> {
     let standards_dir = install_standards(home.root())?;
     let memory =
@@ -439,6 +440,7 @@ fn render_brief(
             due: extras.due,
             previous: extras.previous,
             guide: extras.guide,
+            live,
         },
         &memory,
     )?)
@@ -517,14 +519,6 @@ fn second_read(
     } else {
         format!("git diff {head}..{}", change.head)
     };
-    let threads = match repo
-        .host
-        .review_threads_of(change.number, crate::code_host::Threads::All)
-    {
-        Ok(t) if t.trim().is_empty() => String::new(),
-        Ok(t) => quoted(&t),
-        Err(e) => format!("(kitchn could not read the threads: {e})"),
-    };
     Ok(kitchn_core::PreviousReview {
         head,
         text: quoted(&text),
@@ -532,7 +526,6 @@ fn second_read(
             .map(|p| format!("review {} {}", p.id, p.url).trim_end().to_owned())
             .unwrap_or_default(),
         delta,
-        threads,
     })
 }
 
@@ -656,6 +649,16 @@ pub fn carry_over(
     Ok(Some(Started::Carried { id, from: from.id }))
 }
 
+/// How `agent` loads the project's review guide; empty when it has none.
+fn review_guide(home: &Home, config: &kitchn_core::Config, repo: &Repo, agent: Agent) -> String {
+    config
+        .projects
+        .get(&crate::workspace::project_of(home, &repo.root))
+        .and_then(|p| p.review_guide.as_ref())
+        .map(|g| g.instruction(agent))
+        .unwrap_or_default()
+}
+
 /// Starts the review of change `number` in `repo` at its live head: a
 /// second read when an earlier head was reviewed, nothing but a carried
 /// record when the change was re-cut with the same patch.
@@ -687,12 +690,7 @@ pub fn start(
         opts.model.clone(),
         Agent::Codex,
     );
-    let guide = config
-        .projects
-        .get(&crate::workspace::project_of(home, &repo.root))
-        .and_then(|p| p.review_guide.as_ref())
-        .map(|g| g.instruction(agent))
-        .unwrap_or_default();
+    let guide = review_guide(home, &config, repo, agent);
     // Before anything is replaced: a missing agent must not cost the last review.
     crate::launch::agent_bin(agent)?;
     let prepared = prepare(repo, &change)?;
@@ -721,7 +719,14 @@ pub fn start(
             .map(|p| second_read(home, repo, &change, &prepared.base, p))
             .transpose()?,
     };
-    let brief = render_brief(home, repo, &change, &prepared.base, &wt, extras)?;
+    // Last, so the facts are as fresh as the run.
+    let threads = if previous.is_some() {
+        Threads::All
+    } else {
+        Threads::Unresolved
+    };
+    let live = desk::live::fetch(&repo.host, &change, threads);
+    let brief = render_brief(home, repo, &change, &prepared.base, &wt, extras, live)?;
     kitchn_core::private::write(tdir.join("brief.md"), &brief).context("writing the brief")?;
 
     // Placed before the record is replaced, so a refusal here leaves none.
@@ -1206,6 +1211,14 @@ mod tests {
         }
     }
 
+    fn live() -> kitchn_core::LiveFacts {
+        kitchn_core::LiveFacts {
+            at: "t".into(),
+            change: kitchn_core::Fetched::Read("> State: OPEN".into()),
+            threads: kitchn_core::Fetched::Read(String::new()),
+        }
+    }
+
     fn brief_on(home: &Home, slug: &str) -> String {
         render_brief(
             home,
@@ -1214,6 +1227,7 @@ mod tests {
             "f00d",
             Path::new("/w"),
             Extras::default(),
+            live(),
         )
         .unwrap_or_else(|e| unreachable!("{e}"))
     }
@@ -1231,6 +1245,7 @@ mod tests {
             "f00d",
             Path::new("/w"),
             Extras::default(),
+            live(),
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(

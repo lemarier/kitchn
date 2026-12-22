@@ -15,6 +15,8 @@ use kitchn_core::{
 };
 
 use crate::activity::note;
+use crate::change_head::ChangeState;
+use crate::change_work::{Files, Standing};
 use crate::push::Upstream;
 use crate::screen::Typed;
 use crate::tidy::last_message;
@@ -281,13 +283,47 @@ fn idle_for(turn_at: &str, last_run_at: Option<&str>, now: &str) -> Option<i64> 
     crate::board_questions::minutes_between(turn_at, now)
 }
 
-/// What the sous-chef is told about an idle cook.
+/// What is left of a cook's `n` commits origin does not have, given where
+/// its pull request `pr` stands: a folded or squash-merged one holds the
+/// same files in other commits.
+fn left_for(pr: u64, n: usize, standing: &Result<Standing>) -> String {
+    match standing {
+        Ok(Standing {
+            state,
+            files: Files::Same,
+            ..
+        }) => format!("PR #{pr} is {state} with all its work."),
+        Ok(Standing {
+            state: ChangeState::Merged,
+            files: Files::Differ,
+            ..
+        }) => format!("PR #{pr} is merged; its branch now has other files."),
+        Ok(Standing {
+            state: ChangeState::Closed,
+            files: Files::Differ,
+            ..
+        }) => format!("{n} commits not on PR #{pr}, which is closed."),
+        Ok(Standing {
+            state: ChangeState::Open,
+            files: Files::Differ,
+            ..
+        }) => format!("{n} commits not on PR #{pr} yet."),
+        Err(e) => {
+            let why = crate::change_work::reason(&format!("{e:#}"));
+            format!("{n} commits not on origin; PR #{pr} could not be read: {why}.")
+        }
+    }
+}
+
+/// What the sous-chef is told about an idle cook. `standing` is where its
+/// pull request stands, read when commits look unpushed.
 fn idle_message(
     meta: &TaskMeta,
     minutes: i64,
     said: &str,
     unpushed: Option<(usize, Upstream)>,
     no_remote: bool,
+    standing: Option<&Result<Standing>>,
 ) -> String {
     let label = crate::ask::label(meta);
     let id = &meta.id;
@@ -303,9 +339,10 @@ fn idle_message(
         (Some((0, Upstream::Pushed | Upstream::NeverPushed)), None) => {
             "Nothing to push, and no pull request.".to_owned()
         }
-        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => {
-            format!("{n} commits not on PR #{pr} yet.")
-        }
+        (Some((n, Upstream::Pushed | Upstream::NeverPushed)), Some(pr)) => standing.map_or_else(
+            || format!("{n} commits not on PR #{pr} yet."),
+            |s| left_for(pr, n, s),
+        ),
         (Some((n, Upstream::Pushed | Upstream::NeverPushed)), None) => {
             format!("{n} commits not pushed, no pull request.")
         }
@@ -398,7 +435,19 @@ fn check_idle(home: &Home, rex: &impl Rex, open: &[TaskMeta], confirm: bool) {
         let unpushed =
             crate::push::preview(meta, String::new()).map(|p| (p.commits.len(), p.upstream));
         let no_remote = unpushed.is_none() && crate::push::remote_absent(meta);
-        let text = idle_message(meta, minutes, &turn.message, unpushed, no_remote);
+        // Asked only when commits look unpushed: a fold leaves them so.
+        let standing = unpushed
+            .filter(|(n, upstream)| *n > 0 && *upstream != Upstream::NoRemote)
+            .and(meta.pr)
+            .map(|pr| crate::change_work::of_cook(home, meta, pr));
+        let text = idle_message(
+            meta,
+            minutes,
+            &turn.message,
+            unpushed,
+            no_remote,
+            standing.as_ref(),
+        );
         if !confirm {
             println!("would tell the sous-chef: {text}");
             continue;
@@ -599,6 +648,7 @@ mod tests {
             "Should I push\n the fix?",
             Some((0, Upstream::Pushed)),
             false,
+            None,
         );
         assert!(
             text.contains("cook #105 (eu-i105) has been idle 7 min"),
@@ -607,15 +657,70 @@ mod tests {
         assert!(text.contains("\"Should I push the fix?\""));
         assert!(text.contains("Everything is pushed to PR #113."));
         assert!(
-            idle_message(&m, 7, "", Some((2, Upstream::Pushed)), false)
+            idle_message(&m, 7, "", Some((2, Upstream::Pushed)), false, None)
                 .contains("2 commits not on PR #113 yet.")
         );
-        let none = idle_message(&m, 7, "", Some((3, Upstream::NoRemote)), false);
+        let none = idle_message(&m, 7, "", Some((3, Upstream::NoRemote)), false, None);
         assert!(none.contains("No remote: 3 commits of its own"), "{none}");
         assert!(!none.contains("could not be read"));
-        assert!(idle_message(&m, 7, "", None, false).contains("could not be read"));
-        let bare = idle_message(&m, 7, "", None, true);
+        assert!(idle_message(&m, 7, "", None, false, None).contains("could not be read"));
+        let bare = idle_message(&m, 7, "", None, true, None);
         assert!(bare.contains("No remote, and no base"), "{bare}");
+    }
+
+    #[test]
+    fn commits_a_folded_or_merged_pull_request_holds_are_not_left() {
+        let m: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "eu-i105", "role": "cook", "repo": "x/eu", "root": "/r",
+            "agent": "claude", "pr": 113
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let said = |standing: Result<Standing>| {
+            idle_message(
+                &m,
+                7,
+                "",
+                Some((3, Upstream::Pushed)),
+                false,
+                Some(&standing),
+            )
+        };
+        let at = |state, files| {
+            said(Ok(Standing {
+                number: 113,
+                state,
+                head: "f".repeat(40),
+                files,
+            }))
+        };
+        for (state, word) in [
+            (ChangeState::Open, "open"),
+            (ChangeState::Merged, "merged"),
+            (ChangeState::Closed, "closed"),
+        ] {
+            let text = at(state, Files::Same);
+            assert!(
+                text.contains(&format!(" PR #113 is {word} with all its work. ")),
+                "{text}"
+            );
+            assert!(!text.contains("commits not"), "{text}");
+        }
+        let merged = at(ChangeState::Merged, Files::Differ);
+        assert!(
+            merged.contains("PR #113 is merged; its branch now has other files."),
+            "{merged}"
+        );
+        assert!(!merged.contains("commits not"), "{merged}");
+        assert!(at(ChangeState::Open, Files::Differ).contains("3 commits not on PR #113 yet."));
+        assert!(
+            at(ChangeState::Closed, Files::Differ)
+                .contains("3 commits not on PR #113, which is closed.")
+        );
+        let unread = said(Err(anyhow::anyhow!("no answer")));
+        assert!(
+            unread.contains("3 commits not on origin; PR #113 could not be read: no answer."),
+            "{unread}"
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use kitchn_core::TaskMeta;
+use kitchn_core::{Home, TaskMeta};
 use serde::Deserialize;
 
 use crate::change_head::{ChangeHead, ChangeState};
@@ -131,6 +131,17 @@ pub fn standing(host: &CodeHost, number: u64, wt: &Path, head: &str) -> Result<S
         head: change.head.as_str().to_owned(),
         files,
     })
+}
+
+/// Where `cook`'s change request `number` stands against its branch.
+///
+/// # Errors
+/// As [`standing`], or when its branch cannot be read.
+pub fn of_cook(home: &Home, cook: &TaskMeta, number: u64) -> Result<Standing> {
+    let wt = cook.worktree.as_deref().context("it has no worktree")?;
+    let head = crate::pipeline::branch_head(wt, cook.branch.as_deref())
+        .context("its branch names no commit")?;
+    standing(&crate::ci::host_for(home, cook), number, wt, &head)
 }
 
 /// The change request of `cook`: the one its record names, else the latest

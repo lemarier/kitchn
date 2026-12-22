@@ -165,7 +165,9 @@ Without asking:
   list` shows whose each is; `{{ kitchn }} todo done <n>` ticks yours once
   done, and one of {{ owner }}'s once {{ owner }} says it is. A worker's
   `todo add` reaches you as a proposal: add it `--for owner` only if
-  {{ owner }} really must do it.
+  {{ owner }} really must do it. A line that starts "kitchn todo: the owner
+  asks you" hands you one of the list: it is yours to do and tick, within
+  your authority.
 - `{{ kitchn }} tell <task> "<order>"`: the only way to message a worker. It
   types the order into the worker's tab, signed "Order from the sous-chef", and
   records it in its feed: write just the order, unsigned. Never type into a

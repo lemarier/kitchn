@@ -190,15 +190,25 @@ and why each is answered once.
 
 The To-do view is one list of what only you can do (renew a domain, approve a
 payment, sign in somewhere) and of the sous-chef's own follow-ups (an issue to
-file, a check to run again). Each line has when it is due (red once it is
-past), its number, `sous-chef` when it is the sous-chef's, what to do and the
-task it is about. Yours come first, each side's soonest due first, then the ones without a due time; done
-ones fold into one line at the end.
+file, a check to run again). Each row has whose it is (`you` or `sous-chef`),
+when it is due (red once it is past) and what to do. Yours come first, each
+side's soonest due first, then the ones without a due time. The selected row
+shows its whole text, its number, the task it is about and who added it. The
+count in the header is yours alone.
+
+| Key | Does |
+| --- | --- |
+| ↑ ↓ | Select a to-do; one taller than the pane scrolls first. |
+| x | Tick it, whoever's it is. |
+| s | Ask the sous-chef to do it: it becomes the sous-chef's, and the sous-chef is told once, or as soon as it can take the message. |
+| a | Add one of yours, on a single project's board. |
+| h | Show or hide the done ones. |
+| r | Read the list again. |
 
 You and the sous-chef add and tick them; a cook only proposes one to its
 sous-chef. kitchn keeps the list with the project's records, so the
 sous-chef's follow-ups outlast a restart or a compaction of its conversation.
-The view only shows: `r` reads it again. From a terminal in the project:
+From a terminal in the project:
 
 ```sh
 kitchn todo add "renew the acme.dev domain" --due 3d
@@ -304,7 +314,7 @@ shape:
   line being typed keeps its end in sight on two rows.
 - An opened task takes the whole view, as on any pane under 100 columns.
 
-Taps are mouse clicks. A tap on a view opens it. A tap on a task, issue or
+Taps are mouse clicks. A tap on a view opens it. A tap on a task, issue, to-do or
 memory row, an answer or a Setup field selects it and does nothing more. A
 tap on a key in the key bar does what the key does, so Esc, Tab and the Ctrl
 keys need no keyboard. Each half of a pair is its own tap: `↑` and `↓ move`,
@@ -312,11 +322,11 @@ keys need no keyboard. Each half of a pair is its own tap: `↑` and `↓ move`,
 like ↑ ↓, and over a question too long for its pane it scrolls the question.
 A right click goes back, like Esc.
 
-While an answer, a new cook, a search or a Setup field takes typing, every
+While an answer, a new cook, a to-do, a search or a Setup field takes typing, every
 key goes to it; a tap on "type your own answer" opens it for typing. A key
 that sends or deletes takes no tap: a tap on `⏎ answer` opens the confirm box
-as Enter does, but `⏎ send` in the box, `y delete` and `y reject` act only
-from the keyboard.
+as Enter does, but `⏎ send` in the box, `y delete`, `y reject`, and a
+to-do's `x done` and `s ask the sous-chef` act only from the keyboard.
 
 ## The status badge
 

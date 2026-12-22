@@ -90,7 +90,7 @@ fn view(app: &App, frame: &mut Frame, body: Rect, now: &str) {
             None => quiet_text(frame, body, "reading questions…"),
         },
         View::Todo => match &app.snap {
-            Some(s) => super::todo::draw(
+            Some(s) => app.todo.draw(
                 frame,
                 look::inset(body, 1),
                 &s.todos,
@@ -798,6 +798,14 @@ fn status_lines(app: &App, room: usize) -> Vec<Line<'static>> {
                 "#issue or a short task"
             };
             return vec![Line::from(vec![prompt, Span::styled(hint, quiet())])];
+        }
+        return typed_rows(&prompt, draft, None, room, rows);
+    }
+    if let Some(draft) = app.todo.draft() {
+        let prompt = Span::from(" to-do: ").fg(ACCENT).bold();
+        if draft.is_empty() {
+            let hint = Span::styled("what you have to do", quiet());
+            return vec![Line::from(vec![prompt, hint])];
         }
         return typed_rows(&prompt, draft, None, room, rows);
     }

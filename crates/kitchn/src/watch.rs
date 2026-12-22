@@ -5,11 +5,14 @@
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, RexCli, now_utc};
+use serde::{Deserialize, Serialize};
 
+use crate::build::Build;
 use crate::launch::{kitchn_exe, with_kitchn_self};
 
 /// The watcher script, built into the binary.
@@ -17,6 +20,218 @@ const WATCH_LUA: &str = include_str!("../../../skills/kitchn-rex/rex/watch.lua")
 
 fn pidfile(home: &Home) -> PathBuf {
     home.root().join("watch.pid")
+}
+
+/// The binary the watcher runs, next to watch.pid.
+fn build_file(home: &Home) -> PathBuf {
+    home.root().join("watch.build")
+}
+
+/// What `watch.build` holds: the watcher it is about, and its binary.
+#[derive(Debug, Serialize, Deserialize)]
+struct Running {
+    pid: u32,
+    build: Build,
+}
+
+/// Records `pid`, running `build`, as the watcher. Call it under [`lock`].
+fn record(home: &Home, pid: u32, build: &Build) -> Result<()> {
+    let running = Running {
+        pid,
+        build: build.clone(),
+    };
+    kitchn_core::private::write(build_file(home), serde_json::to_string(&running)?)
+        .context("writing watch.build")?;
+    kitchn_core::private::write(pidfile(home), pid.to_string()).context("writing watch.pid")
+}
+
+/// Whether the running watcher `pid` runs a binary an install has since
+/// replaced. One with no record of its own was started by a kitchn older
+/// than this one.
+fn outdated(home: &Home, pid: &str) -> bool {
+    fs::read_to_string(build_file(home))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Running>(&t).ok())
+        .filter(|r| r.pid.to_string() == pid)
+        .is_none_or(|r| r.build.replaced())
+}
+
+/// The command line of process `pid`; `None` once it ended, also while its
+/// parent has not yet collected it.
+fn command_of(pid: &str) -> Result<Option<String>> {
+    let out = kitchn_core::child::output(
+        Command::new("ps").args(["-ww", "-o", "stat=,command=", "-p", pid]),
+        std::time::Duration::from_secs(30),
+    )
+    .context("running ps")?;
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok(line
+        .split_once(char::is_whitespace)
+        .filter(|(stat, _)| !stat.starts_with('Z'))
+        .map(|(_, command)| command.trim_start().to_owned()))
+}
+
+/// Whether process `pid` is this house's watcher: `rex do` on its script.
+/// watch.pid alone does not say so, since a pid is used again.
+fn is_watcher(home: &Home, pid: &str) -> Result<bool> {
+    Ok(command_of(pid)?.is_some_and(|c| watches(home, &c)))
+}
+
+/// Whether `command` is `rex do` on this house's script.
+fn watches(home: &Home, command: &str) -> bool {
+    let script = home.root().join("rex").join("watch.lua");
+    command.ends_with(&format!(" do {} --all", script.display()))
+}
+
+/// What the process watch.pid names is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holder {
+    /// None: no watch.pid, or its process ended.
+    Nobody,
+    /// This house's watcher.
+    Watcher(String),
+    /// A `kitchn watch` that claimed the house and has not started Rex yet.
+    Starting,
+    /// Another program: the watcher ended and its pid was used again.
+    Reused,
+}
+
+/// Who holds watch.pid.
+///
+/// # Errors
+/// When `ps` cannot say.
+fn holder(home: &Home) -> Result<Holder> {
+    let Some(pid) = watcher_pid(home) else {
+        return Ok(Holder::Nobody);
+    };
+    Ok(match command_of(&pid)? {
+        None => Holder::Nobody,
+        Some(c) if watches(home, &c) => Holder::Watcher(pid),
+        Some(c) if c.ends_with(" watch") || c.ends_with(" watch --relay") => Holder::Starting,
+        Some(_) => Holder::Reused,
+    })
+}
+
+/// Whether a watcher runs or is starting; a pid used again by another
+/// program is none.
+///
+/// # Errors
+/// When `ps` cannot say.
+pub fn held(home: &Home) -> Result<bool> {
+    Ok(match holder(home)? {
+        Holder::Watcher(_) | Holder::Starting => true,
+        Holder::Nobody | Holder::Reused => false,
+    })
+}
+
+/// Removes a watch.pid that names another program, so that a watcher can
+/// claim the house; that program is left alone. Call it under [`lock`].
+fn forget_reused(home: &Home) -> Result<()> {
+    if holder(home)? == Holder::Reused {
+        fs::remove_file(pidfile(home)).context("removing watch.pid")?;
+    }
+    Ok(())
+}
+
+/// How long the watcher has to end once asked, then once killed.
+const STOP_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long a restarted watcher has to be seen watching. It first tells
+/// the open sous-chefs what's new, which waits for each one's lock.
+const START_PATIENCE: Duration = Duration::from_secs(60);
+/// How long it must then stay: a `rex do` that fails ends at once.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// Waits until the house's watcher is `rex do` on its script and stays so
+/// for [`SETTLE`]. `child` is the one just started; should another have
+/// claimed the house first, that one counts. Call it without [`lock`],
+/// which the new watcher takes to claim.
+///
+/// # Errors
+/// When none is by `patience`, or `child` ended and left none. `child` is
+/// then stopped, so that the next start is free.
+fn confirm(
+    home: &Home,
+    child: &mut Child,
+    patience: Duration,
+    is_watcher: impl Fn(&Home, &str) -> Result<bool>,
+) -> Result<()> {
+    let Err(why) = seen_watching(home, child, patience, is_watcher) else {
+        return Ok(());
+    };
+    crate::bounded::stop(child);
+    let _ = fs::remove_file(starting_file(home));
+    bail!(
+        "the old watcher is gone, and the new one did not start: {why:#}. \
+         Start it with kitchn watch --background; {} may say more",
+        home.root().join("watch.log").display()
+    )
+}
+
+/// The waiting of [`confirm`]. A look that fails (`ps` did not answer) is
+/// taken again until `patience` ends: the watcher may be fine.
+fn seen_watching(
+    home: &Home,
+    child: &mut Child,
+    patience: Duration,
+    is_watcher: impl Fn(&Home, &str) -> Result<bool>,
+) -> Result<()> {
+    let until = Instant::now() + patience;
+    let mut seen: Option<(String, Instant)> = None;
+    loop {
+        // Read before watch.pid: a watcher that lost to another ends only
+        // once the other has claimed.
+        let ended = child.try_wait().context("waiting for it")?;
+        let mut unread = None;
+        match (watcher_pid(home), ended) {
+            (Some(pid), _) => match is_watcher(home, &pid) {
+                Ok(true) => match &seen {
+                    Some((p, since)) if *p == pid => {
+                        if since.elapsed() >= SETTLE {
+                            return Ok(());
+                        }
+                    }
+                    _ => seen = Some((pid, Instant::now())),
+                },
+                Ok(false) => seen = None,
+                Err(e) => {
+                    seen = None;
+                    unread = Some(e);
+                }
+            },
+            (None, Some(status)) => bail!("it ended ({status})"),
+            (None, None) => seen = None,
+        }
+        if Instant::now() >= until {
+            let late = format!("it was not seen watching in {} s", patience.as_secs());
+            return Err(match unread {
+                Some(e) => e.context(late),
+                None => anyhow::anyhow!(late),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Stops the watcher `pid` and waits until it is gone; its relay ends with
+/// it. Commands it started detached go on.
+fn stop(pid: &str) -> Result<()> {
+    for signal in ["-TERM", "-KILL"] {
+        // One that ended meanwhile fails this, and is found gone below.
+        let _ = Command::new("kill")
+            .args([signal, pid])
+            .stderr(Stdio::null())
+            .status()
+            .context("running kill")?;
+        let until = Instant::now() + STOP_PATIENCE;
+        while Instant::now() < until {
+            if command_of(pid)?.is_none() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    bail!("the watcher (pid {pid}) does not stop")
 }
 
 /// Written by a start that spawned the watcher, removed once the watcher
@@ -57,12 +272,12 @@ fn start_pending(home: &Home) -> bool {
 /// Makes `pid` the house's watcher unless one runs: under the watcher lock,
 /// watch.pid is checked again and written before the lock is let go.
 /// `Ok(false)` when another watcher holds it.
-fn claim(home: &Home, pid: u32) -> Result<bool> {
+fn claim(home: &Home, pid: u32, build: &Build) -> Result<bool> {
     let _lock = lock(home)?;
     if watcher_pid(home).is_some() {
         return Ok(false);
     }
-    kitchn_core::private::write(pidfile(home), pid.to_string()).context("writing watch.pid")?;
+    record(home, pid, build)?;
     match fs::remove_file(starting_file(home)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -287,17 +502,37 @@ fn install_script(home: &Home, exe: &str) -> Result<PathBuf> {
 /// start would leave one more. Under the watcher lock, and not again within
 /// [`STARTING_SECS`] of a start whose watcher has not claimed yet, so of
 /// several starts at once only one spawns; should two spawn all the same,
-/// [`claim`] lets one watch and the other exit.
+/// [`claim`] lets one watch and the other exit. A running watcher whose
+/// binary was replaced is stopped first, under the same lock. A watch.pid
+/// whose pid another program now has counts as no watcher. In both cases
+/// the new one is then seen watching ([`confirm`]) or its failure returned.
 pub fn start(home: &Home) -> Result<()> {
     start_with(home, &kitchn_exe())
 }
 
 /// [`start`] running `exe` as kitchn.
 pub(crate) fn start_with(home: &Home, exe: &str) -> Result<()> {
-    let _lock = lock(home)?;
-    if watcher_pid(home).is_some() || start_pending(home) {
-        return Ok(());
-    }
+    start_within(home, exe, START_PATIENCE)
+}
+
+/// [`start_with`], a new watcher having `patience` to be watching when it
+/// takes the place of one.
+fn start_within(home: &Home, exe: &str, patience: Duration) -> Result<()> {
+    let held = lock(home)?;
+    let said = match holder(home)? {
+        Holder::Watcher(pid) if outdated(home, &pid) => {
+            stop(&pid)?;
+            fs::remove_file(pidfile(home)).context("removing watch.pid")?;
+            Some("restarted the watcher on the installed kitchn")
+        }
+        Holder::Watcher(_) | Holder::Starting => return Ok(()),
+        Holder::Nobody | Holder::Reused if start_pending(home) => return Ok(()),
+        Holder::Reused => {
+            fs::remove_file(pidfile(home)).context("removing watch.pid")?;
+            Some("started the watcher: watch.pid named another program")
+        }
+        Holder::Nobody => None,
+    };
     kitchn_core::private::write(starting_file(home), now_utc())
         .context("writing watch.starting")?;
     let spawned = spawn(home, exe);
@@ -305,12 +540,24 @@ pub(crate) fn start_with(home: &Home, exe: &str) -> Result<()> {
         // Nothing started: the next start must not wait on this one.
         let _ = fs::remove_file(starting_file(home));
     }
-    spawned
+    let mut child = spawned?;
+    drop(held);
+    if let Some(said) = said {
+        if let Err(e) = confirm(home, &mut child, patience, is_watcher) {
+            // Returned as well; the log is where a later look finds it.
+            let _ = append_event(home, EventLevel::Error, &format!("{e:#}"));
+            return Err(e);
+        }
+        eprintln!("kitchn: {said}");
+        // Said above; a log that cannot be written undoes nothing.
+        let _ = append_event(home, EventLevel::Info, said);
+    }
+    Ok(())
 }
 
 /// Spawns `exe watch` detached from this process and its terminal.
-fn spawn(home: &Home, exe: &str) -> Result<()> {
-    // Not waited for: once this kitchn exits, the system adopts it.
+fn spawn(home: &Home, exe: &str) -> Result<Child> {
+    // Left running: once this kitchn exits, the system adopts it.
     Command::new(exe)
         .args(["watch", "--relay"])
         .current_dir(home.root())
@@ -324,11 +571,10 @@ fn spawn(home: &Home, exe: &str) -> Result<()> {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map(drop)
         .with_context(|| format!("starting {exe} watch"))
 }
 
-/// Starts the watcher unless one is running.
+/// Starts the watcher unless one runs the installed binary.
 pub fn ensure_running(home: &Home) -> Result<()> {
     start(home)
 }
@@ -337,8 +583,17 @@ pub fn ensure_running(home: &Home) -> Result<()> {
 /// `--background`, detached. `relay`: the detached watcher's own run (see
 /// [`relay`]).
 pub fn run(background: bool, relay: bool) -> Result<()> {
+    let build = Build::current();
     let home = Home::from_env()?;
-    if let Some(pid) = watcher_pid(&home) {
+    if !background {
+        // --background does this itself, and confirms the new watcher.
+        let _lock = lock(&home)?;
+        forget_reused(&home)?;
+    }
+    if held(&home)?
+        && let Some(pid) = watcher_pid(&home)
+        && !(background && outdated(&home, &pid))
+    {
         eprintln!("kitchn: watcher already running (pid {pid})");
         return Ok(());
     }
@@ -346,7 +601,7 @@ pub fn run(background: bool, relay: bool) -> Result<()> {
         return start(&home);
     }
     let script = install_script(&home, &kitchn_exe())?;
-    if !claim(&home, std::process::id())? {
+    if !claim(&home, std::process::id(), &build)? {
         eprintln!("kitchn: another watcher started first");
         return Ok(());
     }
@@ -360,7 +615,7 @@ pub fn run(background: bool, relay: bool) -> Result<()> {
     // A newer build tells each open sous-chef what's new, once.
     crate::changes::announce_on_watch(&home);
     if relay {
-        return self::relay(&home, &script);
+        return self::relay(&home, &script, &build);
     }
     // exec: the watcher keeps this process id, so watch.pid stays right.
     // KITCHN_BIN: the script calls this binary, not whatever is on PATH.
@@ -386,13 +641,14 @@ const RELAY_LINE: u64 = 4096;
 /// process group (stopping the group stops both), and relays each line it
 /// prints, redacted, into watch.log: stdout as information, stderr as
 /// [`stderr_level`] says (the script's own log echoes dropped).
+/// The child runs this process's `build` through `KITCHN_BIN`.
 /// watch.pid names the child, which is the watcher: the System view and
 /// every start check follow it, so a relay stopped alone never leaves a
 /// second watcher to be started beside it.
 ///
 /// # Errors
 /// When the child cannot be started or watch.pid cannot be written.
-fn relay(home: &Home, script: &std::path::Path) -> Result<()> {
+fn relay(home: &Home, script: &std::path::Path, build: &Build) -> Result<()> {
     let spawned = Command::new(RexCli::from_env().bin())
         .env("KITCHN_BIN", kitchn_exe())
         .arg("do")
@@ -415,8 +671,7 @@ fn relay(home: &Home, script: &std::path::Path) -> Result<()> {
     };
     {
         let _lock = lock(home)?;
-        kitchn_core::private::write(pidfile(home), child.id().to_string())
-            .context("writing watch.pid")?;
+        record(home, child.id(), build)?;
     }
     let err = child.stderr.take();
     let errs = std::thread::spawn({
@@ -826,7 +1081,7 @@ mod tests {
         assert!(!written.contains("/old/kitchn"));
     }
 
-    use super::test_kitchn::{stand_in, starts};
+    use super::test_kitchn::{live_watcher, stand_in, starts};
 
     /// A home whose watch.pid names a dead process, and a stand-in kitchn.
     fn dead_watcher(dir: &std::path::Path) -> (Home, String) {
@@ -897,12 +1152,195 @@ exec '{exe}' \"$@\"\n"
     fn a_running_watcher_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, exe) = dead_watcher(tmp.path());
-        fs::write(pidfile(&home), std::process::id().to_string())
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _old = live_watcher(&home, &Build::current());
         assert!(start_with(&home, &exe).is_ok());
         assert!(!starting_file(&home).exists());
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!tmp.path().join("starts").exists(), "nothing started");
+    }
+
+    #[test]
+    fn a_kitchn_that_claimed_and_is_starting_rex_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        let kitchn = tmp.path().join("other").join("kitchn");
+        fs::create_dir_all(tmp.path().join("other")).unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_exe::write(&kitchn, "#!/bin/sh\nread -r _\n");
+        let mut starting = Command::new(&kitchn)
+            .args(["watch", "--relay"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        record(&home, starting.id(), &Build::current()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(start_with(&home, &exe).is_ok());
+        assert!(starts(tmp.path(), 0).is_empty(), "nothing started");
+        assert!(matches!(starting.try_wait(), Ok(None)), "it goes on");
+        drop(starting.stdin.take());
+        assert!(starting.wait().is_ok());
+    }
+
+    #[test]
+    fn a_pid_used_again_is_no_watcher_and_its_program_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        // This test's own process has the pid now; it also has a record.
+        record(&home, std::process::id(), &Build::current())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(held(&home).ok(), Some(false));
+
+        // A watcher that does not come up is then no success.
+        let err = start_within(&home, &exe, START_PATIENCE)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(err.contains("kitchn watch --background"), "{err}");
+
+        record(&home, std::process::id(), &Build::current())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        watching_stand_in(tmp.path(), &home);
+        assert!(start_with(&home, &exe).is_ok());
+        assert_eq!(held(&home).ok(), Some(true));
+        assert!(stop(&watcher_pid(&home).unwrap_or_default()).is_ok());
+    }
+
+    #[test]
+    fn a_new_watcher_that_cannot_be_looked_at_is_stopped_with_the_way_back() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        watching_stand_in(tmp.path(), &home);
+        fs::write(starting_file(&home), "t").unwrap_or_else(|e| unreachable!("{e}"));
+        // A live pid from the start, however slowly the new one claims.
+        record(&home, std::process::id(), &Build::current())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let mut child = spawn(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
+        let err = confirm(&home, &mut child, Duration::from_secs(2), |_, _| {
+            bail!("ps did not answer")
+        })
+        .err()
+        .map(|e| format!("{e:#}"))
+        .unwrap_or_default();
+        assert!(err.contains("ps did not answer"), "{err}");
+        assert!(err.contains("kitchn watch --background"), "{err}");
+        assert!(matches!(child.try_wait(), Ok(Some(_))), "stopped");
+        assert!(!starting_file(&home).exists(), "the next start is free");
+    }
+
+    #[test]
+    fn one_failed_look_does_not_fail_a_new_watcher() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        watching_stand_in(tmp.path(), &home);
+        let mut child = spawn(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
+        let first = std::cell::Cell::new(true);
+        let seen = confirm(&home, &mut child, START_PATIENCE, |home, pid| {
+            if first.replace(false) {
+                bail!("ps did not answer");
+            }
+            is_watcher(home, pid)
+        });
+        assert!(seen.is_ok(), "{seen:?}");
+        crate::bounded::stop(&mut child);
+    }
+
+    /// Makes `dir`'s stand-in kitchn one that logs its run, then watches:
+    /// it holds watch.pid and runs `rex do` on the script.
+    fn watching_stand_in(dir: &std::path::Path, home: &Home) {
+        let rex = dir.join("watching-rex");
+        crate::test_exe::write(&rex, "#!/bin/sh\nwhile :; do sleep 1; done\n");
+        crate::test_exe::write(
+            &dir.join("kitchn"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho $$ > '{}'\nexec '{}' do '{}' --all\n",
+                dir.join("starts").display(),
+                pidfile(home).display(),
+                rex.display(),
+                home.root().join("rex/watch.lua").display()
+            ),
+        );
+    }
+
+    #[test]
+    fn a_watcher_whose_binary_was_replaced_is_stopped_and_started_again() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        let mut old = live_watcher(&home, &Build::at(&exe));
+        assert!(start_with(&home, &exe).is_ok());
+        assert!(
+            matches!(old.try_wait(), Ok(None)),
+            "current: left alone, and it runs"
+        );
+        assert!(!starting_file(&home).exists());
+
+        // Installed again: another file at the same path.
+        watching_stand_in(tmp.path(), &home);
+        assert!(start_with(&home, &exe).is_ok());
+        assert!(old.wait().is_ok_and(|s| !s.success()), "stopped");
+        assert_eq!(starts(tmp.path(), 1).len(), 1, "one new watcher");
+        let new = watcher_pid(&home).unwrap_or_default();
+        assert_ne!(new, old.id().to_string());
+        assert!(is_watcher(&home, &new).unwrap_or(false), "it watches");
+        assert!(stop(&new).is_ok());
+        assert!(
+            recent_events(&home, 1)
+                .iter()
+                .any(|e| e.ends_with("restarted the watcher on the installed kitchn"))
+        );
+    }
+
+    #[test]
+    fn a_watcher_that_names_no_binary_is_older_and_restarted() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        let mut old = live_watcher(&home, &Build::at(&exe));
+        fs::remove_file(build_file(&home)).unwrap_or_else(|e| unreachable!("{e}"));
+        watching_stand_in(tmp.path(), &home);
+        assert!(start_with(&home, &exe).is_ok());
+        assert!(old.wait().is_ok_and(|s| !s.success()), "stopped");
+        assert_eq!(starts(tmp.path(), 1).len(), 1);
+        assert!(stop(&watcher_pid(&home).unwrap_or_default()).is_ok());
+    }
+
+    /// Restarts an outdated watcher as `exe`, which does not come to watch,
+    /// and gives the error, once it has checked what a failure leaves.
+    fn failed_restart(home: &Home, exe: &str, patience: Duration) -> String {
+        let mut old = live_watcher(home, &Build::at(exe));
+        fs::remove_file(build_file(home)).unwrap_or_else(|e| unreachable!("{e}"));
+        let err = start_within(home, exe, patience)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(old.wait().is_ok_and(|s| !s.success()), "stopped");
+        assert!(err.contains("kitchn watch --background"), "{err}");
+        assert!(watcher_pid(home).is_none(), "none is left half started");
+        assert!(!starting_file(home).exists(), "the next start is free");
+        let log = recent_events(home, 5).join("\n");
+        assert!(log.contains("the new one did not start"), "{log}");
+        assert!(!log.contains("restarted the watcher"), "{log}");
+        err
+    }
+
+    #[test]
+    fn a_restarted_watcher_that_ends_at_once_is_a_failure() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        // The stand-in logs its run and exits.
+        let err = failed_restart(&home, &exe, START_PATIENCE);
+        assert!(err.contains("it ended"), "{err}");
+    }
+
+    #[test]
+    fn a_restarted_watcher_that_claims_but_never_runs_rex_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, exe) = dead_watcher(tmp.path());
+        crate::test_exe::write(
+            std::path::Path::new(&exe),
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nwhile :; do sleep 1; done\n",
+                pidfile(&home).display()
+            ),
+        );
+        let err = failed_restart(&home, &exe, Duration::from_secs(2));
+        assert!(err.contains("not seen watching in 2 s"), "{err}");
     }
 
     #[test]
@@ -922,7 +1360,9 @@ exec '{exe}' \"$@\"\n"
         fs::write(starting_file(&home), "t").unwrap_or_else(|e| unreachable!("{e}"));
         let me = std::process::id();
         let won = std::thread::scope(|s| {
-            let runs: Vec<_> = (0..4).map(|_| s.spawn(|| claim(&home, me))).collect();
+            let runs: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| claim(&home, me, &Build::current())))
+                .collect();
             runs.into_iter()
                 .map(std::thread::ScopedJoinHandle::join)
                 .filter(|r| matches!(r, Ok(Ok(true))))
@@ -948,6 +1388,11 @@ exec '{exe}' \"$@\"\n"
 pub(crate) mod test_kitchn {
     use std::fs;
     use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use kitchn_core::Home;
+
+    use crate::build::Build;
 
     /// A `kitchn` in `dir` that logs each run (its arguments, `KR_HOME`
     /// and `REX_BLOCK`) to `dir/starts` and exits.
@@ -961,6 +1406,46 @@ pub(crate) mod test_kitchn {
             ),
         );
         exe.display().to_string()
+    }
+
+    /// A stand-in process, ended (its input closes) and collected on drop.
+    pub struct Live(std::process::Child);
+
+    impl std::ops::Deref for Live {
+        type Target = std::process::Child;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for Live {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A process whose command line is this house's watcher's, recorded in
+    /// watch.pid, running the binary `build`.
+    pub fn live_watcher(home: &Home, build: &Build) -> Live {
+        let script =
+            super::install_script(home, "/a/kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = home.root().join("fake-rex");
+        crate::test_exe::write(&rex, "#!/bin/sh\nread -r _\n");
+        let child = Command::new(&rex)
+            .arg("do")
+            .arg(&script)
+            .arg("--all")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        super::record(home, child.id(), build).unwrap_or_else(|e| unreachable!("{e}"));
+        Live(child)
     }
 
     fn lines(dir: &Path) -> Vec<String> {

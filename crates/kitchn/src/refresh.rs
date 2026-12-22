@@ -697,6 +697,7 @@ fn apply(home: &Home, rex: &kitchn_core::RexCli, name: &str, root: &Path, n: u32
         ),
         Ensured::Open
         | Ensured::BoardAdded
+        | Ensured::BoardRestarted
         | Ensured::Busy
         | Ensured::Waiting
         | Ensured::Capped => {

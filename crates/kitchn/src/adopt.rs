@@ -774,6 +774,7 @@ fn checkout(plan: &Plan<'_>, wt: &Path) -> Result<()> {
             }
             repo.git(&["branch", "-q", "-f", branch, head])?;
         }
+        let _held = crate::repo::hold_worktrees(&repo.root)?;
         repo.git(&["worktree", "add", "-q", &p, branch])?;
     } else {
         cook_worktree(repo, wt, branch, head)?;

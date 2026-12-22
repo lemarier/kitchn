@@ -92,6 +92,22 @@ pub enum ChangeState {
     Closed,
 }
 
+impl ChangeState {
+    /// GitHub's word for it; "draft" is kitchn's own for an open draft
+    /// ([`crate::code_host::Change::state`]).
+    ///
+    /// # Errors
+    /// When it is none kitchn knows.
+    pub fn of_github(word: &str) -> Result<Self> {
+        match word {
+            "OPEN" | "draft" => Ok(Self::Open),
+            "MERGED" => Ok(Self::Merged),
+            "CLOSED" => Ok(Self::Closed),
+            other => bail!("unknown pull request state {other:?}"),
+        }
+    }
+}
+
 impl fmt::Display for ChangeState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(match self {
@@ -146,12 +162,7 @@ struct GitHubView {
 /// When it is not that JSON, or names an unknown state or a bad commit.
 pub fn from_github(json: &str) -> Result<ChangeHead> {
     let v: GitHubView = serde_json::from_str(json).context("reading the pull request")?;
-    let state = match v.state.as_str() {
-        "OPEN" => ChangeState::Open,
-        "MERGED" => ChangeState::Merged,
-        "CLOSED" => ChangeState::Closed,
-        other => bail!("unknown pull request state {other:?}"),
-    };
+    let state = ChangeState::of_github(&v.state)?;
     Ok(ChangeHead {
         number: v.number,
         title: v.title,

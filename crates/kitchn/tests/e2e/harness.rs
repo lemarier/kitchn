@@ -159,7 +159,8 @@ pub struct Run {
 }
 
 impl Run {
-    fn from(out: &Output) -> Self {
+    /// What `out`, a finished kitchn, printed and how it ended.
+    pub fn from(out: &Output) -> Self {
         Self {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),

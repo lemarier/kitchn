@@ -173,6 +173,17 @@ pub(super) fn system_lines(
     };
     lines.push(Line::from(vec![label("disk"), disk]));
     lines.extend(load_lines(snap, room));
+    for paused in &snap.github {
+        for (i, l) in look::wrapped(paused, room.saturating_sub(10))
+            .into_iter()
+            .enumerate()
+        {
+            lines.push(Line::from(vec![
+                label(if i == 0 { "github" } else { "" }),
+                Span::from(l).fg(WARN),
+            ]));
+        }
+    }
     match &snap.watcher {
         Some(w) => {
             lines.push(Line::from(vec![

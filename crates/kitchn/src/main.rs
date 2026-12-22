@@ -16,12 +16,14 @@ mod board_questions;
 mod board_status;
 mod bounded;
 mod briefs;
+mod build;
 mod caller;
 mod cause;
 mod change_head;
 mod changes;
 mod check_runs;
 mod ci;
+mod ci_command;
 mod code_host;
 mod codex_session;
 mod compact;
@@ -34,6 +36,8 @@ mod disk;
 mod done;
 mod expedite;
 mod fix;
+mod github_budget;
+mod github_status;
 mod headless;
 mod heartbeat;
 mod hook;
@@ -100,6 +104,7 @@ mod tidy;
 mod time_use;
 mod todo;
 mod trust;
+mod update;
 mod usage;
 mod util;
 mod verdict;
@@ -125,6 +130,8 @@ struct Cli {
     verbose: bool,
 }
 
+// A command with several options takes a struct of its own: clap builds every
+// option written here in one stack frame, over a megabyte in a debug build.
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start kitchn on this repository: where it is hosted, the watcher, and
@@ -136,98 +143,17 @@ enum Command {
     },
     /// Start a cook for an issue or a written task: a worktree on a new branch, and the agent
     /// in a tab with its brief.
-    Cook {
-        /// A folder inside the repository, or a workspace folder.
-        #[arg(short = 'C', default_value = ".")]
-        dir: std::path::PathBuf,
-        /// In a workspace: the repository to work in (else "<repo>: <task>").
-        #[arg(long)]
-        repo: Option<String>,
-        /// claude or codex (default: the cook station in kitchn's settings).
-        #[arg(long)]
-        agent: Option<kitchn_core::Agent>,
-        /// The agent's model (default: the cook station's).
-        #[arg(long)]
-        model: Option<String>,
-        /// Start the branch from this instead of the default branch or a stack.
-        #[arg(long)]
-        base: Option<String>,
-        /// The task, written out instead of on the command line.
-        #[arg(long, conflicts_with = "what")]
-        from: Option<std::path::PathBuf>,
-        /// An issue number, or the task in words: "rename the export settings page".
-        #[arg(required_unless_present = "from")]
-        what: Option<String>,
-        /// Start now even when the house is full (the owner and sous-chef
-        /// only; without it, a full house queues it).
-        #[arg(long)]
-        now: bool,
-    },
+    Cook(CookFlags),
     /// A read-only commis answers a question about the repository in a
     /// detached worktree and writes research.md.
-    Research {
-        /// A folder inside the repository.
-        #[arg(short = 'C', default_value = ".")]
-        dir: std::path::PathBuf,
-        /// claude or codex (default: the commis station in kitchn's settings).
-        #[arg(long)]
-        agent: Option<kitchn_core::Agent>,
-        /// The agent's model (default: the commis station's).
-        #[arg(long)]
-        model: Option<String>,
-        /// Read this commit instead of the default branch.
-        #[arg(long)]
-        base: Option<String>,
-        /// The question.
-        #[arg(required = true)]
-        question: Vec<String>,
-    },
+    Research(ResearchFlags),
     /// Plan a goal: Claude and Codex research it, then a gardener writes the
     /// plan, has it inspected and creates issues only after you approve.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-    Plan {
-        #[command(subcommand)]
-        action: Option<PlanAction>,
-        /// A folder inside the repository.
-        #[arg(short = 'C', default_value = ".")]
-        dir: std::path::PathBuf,
-        /// The gardener's agent: claude or codex (default: the gardener station's).
-        #[arg(long)]
-        agent: Option<kitchn_core::Agent>,
-        /// The gardener's model (default: the gardener station's).
-        #[arg(long)]
-        model: Option<String>,
-        /// Who researches first: claude,codex, one of them, or none.
-        #[arg(long, default_value = "claude,codex")]
-        research: plan::ResearchSet,
-        /// Read this commit instead of the default branch.
-        #[arg(long)]
-        base: Option<String>,
-        /// The goal, with its context.
-        #[arg(required = true)]
-        goal: Vec<String>,
-    },
+    Plan(PlanFlags),
     /// Have the other agent check a finished result, read only, in a pane
     /// under the subject's tab.
-    Inspect {
-        /// claude or codex (default: the one that did not write it).
-        #[arg(long)]
-        agent: Option<kitchn_core::Agent>,
-        /// The agent's model.
-        #[arg(long)]
-        model: Option<String>,
-        /// The task to inspect.
-        subject: String,
-        /// A job still running the cook's checks (kitchn job list): the
-        /// inspection starts now, and its findings reach the cook with the
-        /// checks' result once both have finished.
-        #[arg(long)]
-        checks: Option<jobs::JobId>,
-        /// Start now even when the house is full (the owner and sous-chef
-        /// only; without it, a full house queues it).
-        #[arg(long)]
-        now: bool,
-    },
+    Inspect(InspectFlags),
     /// Push cooks' reviewed branches onto their target, together, through
     /// the pass: fixed checks and a build of every commit, a read-only agent
     /// on each history, then the repository's checks once on the result.
@@ -242,47 +168,7 @@ enum Command {
     /// detached worktrees (once per head without --again). One starts now;
     /// several (or --by) are queued bottom of stack first; none shows the
     /// queue; --post asks the owner to post a settled review.
-    Expedite {
-        /// A folder inside the repository.
-        #[arg(short = 'C', default_value = ".")]
-        dir: std::path::PathBuf,
-        /// claude or codex (default: the expediter station's, else codex).
-        #[arg(long)]
-        agent: Option<kitchn_core::Agent>,
-        /// The agent's model (default: the expediter station's).
-        #[arg(long)]
-        model: Option<String>,
-        /// Review again at a head already reviewed.
-        #[arg(long)]
-        again: bool,
-        /// The repository the request was picked from (`owner/name`, as the
-        /// code host names it): refused when origin resolves to another.
-        #[arg(long)]
-        repo: Option<String>,
-        /// Ask the owner, on the board, to post the settled review as their
-        /// own (post, edit or don't post).
-        #[arg(long, conflicts_with_all = ["again", "by", "agent", "model"])]
-        post: bool,
-        /// When the owner needs the reviews, with its zone:
-        /// "2026-12-23 16:30 CET". Shown on the board and in each brief.
-        #[arg(long)]
-        by: Option<String>,
-        /// Read again from this commit, the head an earlier review was at,
-        /// also when that review was not made here: what changed since comes
-        /// first. One pull request at a time.
-        #[arg(long, value_name = "SHA", conflicts_with_all = ["by", "post"])]
-        since: Option<change_head::CommitPrefix>,
-        /// What this read is asked: an earlier ask to check, or an order for
-        /// the reviewer (from the owner or the sous-chef only).
-        #[arg(long, value_name = "TEXT", conflicts_with_all = ["by", "post"])]
-        note: Option<String>,
-        /// The pull or merge requests' numbers.
-        numbers: Vec<u64>,
-        /// Start now even when the house is full (the owner and sous-chef
-        /// only; without it, a full house queues it).
-        #[arg(long)]
-        now: bool,
-    },
+    Expedite(ExpediteFlags),
     /// Print the settled review at a pull or merge request's live head; exits
     /// 1 when there is none. Reviews at older heads are noted as stale.
     Verdict {
@@ -324,37 +210,7 @@ enum Command {
     /// refs/kitchn/kept/<task>-<time> first. `--restore <task>` brings a
     /// trashed worktree back. `--empty` deletes trash entries and `--trim`
     /// their build output, each only past every check; no pin is deleted.
-    Dishwash {
-        /// Do it; without this, only show what would be kept or released.
-        /// With `--empty` or `--trim`, `--confirm=<token>` gives the token
-        /// their preview printed, and acts only if nothing changed since.
-        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
-        confirm: Option<String>,
-        /// Move this task's latest trashed worktree back and open the task
-        /// again (protected), so `kitchn reopen` works.
-        #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "confirm", "empty", "trim"])]
-        restore: Option<String>,
-        /// Empty the trash with `git worktree remove` (no `--force`): the
-        /// entries (the ids are entry names, default: all) whose task is
-        /// released and unprotected and whose pin names their commit, even
-        /// when the commits are only in that pin ("pin only"), and whose
-        /// ignored files are only build output (`target/`, `node_modules/`)
-        /// or kitchn's archived report and plan: any other ignored file (a
-        /// `.env`, a local database) keeps the entry. Git refuses changes,
-        /// untracked files and locks. Pins and branches stay. A preview
-        /// without `--confirm=<token>`.
-        #[arg(long, conflicts_with = "trim")]
-        empty: bool,
-        /// Run `cargo clean` next to each tracked `Cargo.toml` with a
-        /// `target/`, and remove `node_modules/` next to a tracked lockfile,
-        /// in trash entries and released, unprotected tasks' leftover
-        /// worktrees, keeping the checkouts (the ids are entry names or task
-        /// ids, default: all). A preview without `--confirm=<token>`.
-        #[arg(long)]
-        trim: bool,
-        /// The tasks (default: every open one).
-        ids: Vec<String>,
-    },
+    Dishwash(DishwashFlags),
     /// Bring a closed cook's whole conversation back in a new tab, and wait
     /// for its empty prompt.
     Reopen {
@@ -470,24 +326,7 @@ enum Command {
     },
     /// Answer a worker's open question: recorded, then typed into its tab.
     /// A question is answered once: an answered one is refused, nothing typed.
-    Answer {
-        /// Who answers: sous-chef (default) or owner (owner also tells the
-        /// sous-chef); owner with --relayed.
-        #[arg(long, value_enum)]
-        by: Option<ask::Answerer>,
-        /// The question to answer (default: the task's one open question;
-        /// refused, with the open ones listed, when several are open).
-        #[arg(long = "q")]
-        question: Option<u32>,
-        /// The owner said it in the sous-chef's tab and the sous-chef records
-        /// it: kept as the owner's answer, and not sent back to the sous-chef.
-        #[arg(long)]
-        relayed: bool,
-        /// The task that asked.
-        id: String,
-        /// The answer.
-        text: String,
-    },
+    Answer(AnswerFlags),
     /// The project's sous-chef: start or reopen it (default), say something to
     /// it, turn it on or off, or list every project's.
     #[command(name = "souschef", alias = "sous")]
@@ -506,6 +345,13 @@ enum Command {
         /// Only what came after this version.
         #[arg(long)]
         since: Option<String>,
+    },
+    /// Replace this kitchn with the latest release, checked against its
+    /// checksum, then restart the boards and the watcher on it.
+    Update {
+        /// Only say whether there is a newer release.
+        #[arg(long)]
+        check: bool,
     },
     /// Append one of the watcher's events, redacted, to watch.log. Run by
     /// the watcher, not by hand.
@@ -554,22 +400,7 @@ enum Command {
     /// Set kitchn up: your settings, a check of the tools it needs, the
     /// standards, kitchn's skill, and (asked first) the agents' links to the
     /// skill and its palette in Rex.
-    Setup {
-        /// A project (its checkout's folder name, as on the board): set its
-        /// GitHub account, branch prefix and agent.
-        project: Option<String>,
-        /// Keep current settings and answer yes (for scripts).
-        #[arg(long)]
-        yes: bool,
-        /// Only report: the tools, and the installed skill next to this
-        /// kitchn's, its links and the palette. Changes nothing.
-        #[arg(long, conflicts_with_all = ["project", "yes"])]
-        check: bool,
-        /// Show the trust rules that let Rex bring kitchn's agents back after
-        /// it restarts, and add them to Rex's init.lua if you say yes.
-        #[arg(long, conflicts_with_all = ["project", "yes", "check"])]
-        rex_resume: bool,
-    },
+    Setup(SetupFlags),
     /// Show the settings, or open them in your editor.
     Config {
         /// Open them in $VISUAL, $EDITOR, VS Code or the system's editor.
@@ -712,23 +543,7 @@ enum Command {
     /// Tells the owner, through Rex, what happened to a task or what a
     /// palette action did. Run by kitchn's Rex scripts.
     #[command(hide = true)]
-    Notify {
-        /// The task that reached --state.
-        #[arg(long, conflicts_with_all = ["title", "body"])]
-        task: Option<String>,
-        /// What the task reached, as `kitchn status` says it.
-        #[arg(long, requires = "task")]
-        state: Option<String>,
-        /// The title, without a task.
-        #[arg(long, requires = "body")]
-        title: Option<String>,
-        /// The line under it.
-        #[arg(long, requires = "title")]
-        body: Option<String>,
-        /// The pane to post it from; by default the task's.
-        #[arg(long)]
-        block: Option<String>,
-    },
+    Notify(NotifyFlags),
     /// What an agent's tab runs: puts `KR_PATH` first in `PATH`, reports how Rex
     /// can resume the agent, and becomes it. Run by Rex, not by hand.
     #[command(hide = true)]
@@ -743,23 +558,7 @@ enum Command {
     /// Reports an agent's resume record to its terminal once it runs. Run by
     /// kitchn, not by hand.
     #[command(hide = true)]
-    ResumeReport {
-        /// The agent's pid.
-        #[arg(long)]
-        pid: u32,
-        /// Its working directory.
-        #[arg(long)]
-        cwd: std::path::PathBuf,
-        /// Its plan (JSON).
-        #[arg(long)]
-        plan: String,
-        /// Milliseconds to wait before reporting.
-        #[arg(long, default_value_t = 0)]
-        wait_ms: u64,
-        /// Start in the background and return.
-        #[arg(long)]
-        detach: bool,
-    },
+    ResumeReport(ResumeReportFlags),
     /// Claude's and Codex's remaining usage: what is left of each window,
     /// as a bar and a percentage, and when it resets.
     Usage {
@@ -774,35 +573,7 @@ enum Command {
     },
     /// Runs one read-only worker in its pane (kitchn starts it; not by hand).
     #[command(hide = true)]
-    Headless {
-        /// Its run in the house's run ledger.
-        #[arg(long)]
-        run: Option<kitchn_core::RunId>,
-        /// How many subagents the agent may run at once.
-        #[arg(long, default_value_t = kitchn_core::DEFAULT_SUBAGENT_CAP,
-              value_parser = clap::value_parser!(u8).range(1..=i64::from(kitchn_core::MAX_SUBAGENT_CAP)))]
-        subagent_cap: u8,
-        /// What a Claude run may spend, in US dollars.
-        #[arg(long, value_parser = |s: &str| kitchn_core::UsdBudget::try_from(s.to_owned()))]
-        max_budget_usd: Option<kitchn_core::UsdBudget>,
-        /// claude or codex.
-        agent: kitchn_core::Agent,
-        /// The checkout it reads.
-        worktree: std::path::PathBuf,
-        /// Where its final message goes.
-        out: std::path::PathBuf,
-        /// The brief.
-        prompt: String,
-        /// Where the exit code goes.
-        exit_file: std::path::PathBuf,
-        /// The agent's program.
-        bin: String,
-        /// The pane's label.
-        label: String,
-        /// Extra agent arguments, such as `--model x`.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        extra: Vec<String>,
-    },
+    Headless(HeadlessFlags),
     /// Open tasks and their state, as a table or JSON.
     Status {
         /// Print JSON: each record with its state and output path.
@@ -840,25 +611,16 @@ enum Command {
         /// Only these tasks (default: every open task).
         ids: Vec<String>,
     },
+    /// The checks of the default branch, or of one pull request, from the copy
+    /// kitchn reads from GitHub every five minutes and shares: failed ones with
+    /// their link. Never asks GitHub more often than that. With --wait, exits 0
+    /// once they pass (or it is merged), 1 when one fails (or it is closed), 124
+    /// on timeout.
+    Ci(CiFlags),
     /// Wait until a process the task launched exits, instead of a sleep
     /// loop: prints its exit code (known for a kitchn job) and the last lines
     /// of its log. Exits with the process's failing code, 124 on timeout.
-    WaitProc {
-        /// The process, from kitchn procs or kitchn job list.
-        pid: u32,
-        /// Give up after this many minutes.
-        #[arg(long, default_value_t = 60)]
-        timeout: u64,
-        /// The log whose last lines are printed (default: a job's own).
-        #[arg(long)]
-        log: Option<std::path::PathBuf>,
-        /// How many of its last lines (at most 200).
-        #[arg(long, default_value_t = 20)]
-        lines: usize,
-        /// The task (default: this tab's, `KR_TASK`).
-        #[arg(long)]
-        task: Option<String>,
-    },
+    WaitProc(WaitProcFlags),
     /// Whether a finished cook's branch is ready to land, read only; its
     /// sous-chef is told once per head (the cook's stop hook and the watcher
     /// run it). The result goes to watch.log.
@@ -1505,19 +1267,19 @@ fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> R
 /// `--now`, and an inspection's subject.
 fn admission(cmd: &Command) -> Option<(queue::Kind, bool, Option<&str>)> {
     match cmd {
-        Command::Cook { now, .. } => Some((queue::Kind::Cook, *now, None)),
-        Command::Inspect { now, subject, .. } => {
+        Command::Cook(CookFlags { now, .. }) => Some((queue::Kind::Cook, *now, None)),
+        Command::Inspect(InspectFlags { now, subject, .. }) => {
             Some((queue::Kind::Inspect, *now, Some(subject.as_str())))
         }
         // One review started now; several, or one with a deadline, go to
         // the review desk's queue, and --post starts no agent.
-        Command::Expedite {
+        Command::Expedite(ExpediteFlags {
             numbers,
             by: None,
             post: false,
             now,
             ..
-        } if numbers.len() == 1 => Some((queue::Kind::Expedite, *now, None)),
+        }) if numbers.len() == 1 => Some((queue::Kind::Expedite, *now, None)),
         Command::Fix { now, .. } => Some((queue::Kind::Fix, *now, None)),
         Command::Recover { now, .. } => Some((queue::Kind::Recover, *now, None)),
         Command::Adopt {
@@ -1536,6 +1298,328 @@ fn run_load(cmd: Command) -> Result<()> {
         Command::Resume { task } => pause::run_resume(&task),
         _ => anyhow::bail!("not a load command"),
     }
+}
+
+/// `kitchn expedite`'s arguments.
+#[derive(Debug, Args)]
+struct ExpediteFlags {
+    /// A folder inside the repository.
+    #[arg(short = 'C', default_value = ".")]
+    dir: std::path::PathBuf,
+    /// claude or codex (default: the expediter station's, else codex).
+    #[arg(long)]
+    agent: Option<kitchn_core::Agent>,
+    /// The agent's model (default: the expediter station's).
+    #[arg(long)]
+    model: Option<String>,
+    /// Review again at a head already reviewed.
+    #[arg(long)]
+    again: bool,
+    /// The repository the request was picked from (`owner/name`, as the
+    /// code host names it): refused when origin resolves to another.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Ask the owner, on the board, to post the settled review as their
+    /// own (post, edit or don't post).
+    #[arg(long, conflicts_with_all = ["again", "by", "agent", "model"])]
+    post: bool,
+    /// When the owner needs the reviews, with its zone:
+    /// "2026-12-23 16:30 CET". Shown on the board and in each brief.
+    #[arg(long)]
+    by: Option<String>,
+    /// Read again from this commit, the head an earlier review was at,
+    /// also when that review was not made here: what changed since comes
+    /// first. One pull request at a time.
+    #[arg(long, value_name = "SHA", conflicts_with_all = ["by", "post"])]
+    since: Option<change_head::CommitPrefix>,
+    /// What this read is asked: an earlier ask to check, or an order for
+    /// the reviewer (from the owner or the sous-chef only).
+    #[arg(long, value_name = "TEXT", conflicts_with_all = ["by", "post"])]
+    note: Option<String>,
+    /// The pull or merge requests' numbers.
+    numbers: Vec<u64>,
+    /// Start now even when the house is full (the owner and sous-chef
+    /// only; without it, a full house queues it).
+    #[arg(long)]
+    now: bool,
+}
+
+/// `kitchn cook`'s arguments.
+#[derive(Debug, Args)]
+struct CookFlags {
+    /// A folder inside the repository, or a workspace folder.
+    #[arg(short = 'C', default_value = ".")]
+    dir: std::path::PathBuf,
+    /// In a workspace: the repository to work in (else "<repo>: <task>").
+    #[arg(long)]
+    repo: Option<String>,
+    /// claude or codex (default: the cook station in kitchn's settings).
+    #[arg(long)]
+    agent: Option<kitchn_core::Agent>,
+    /// The agent's model (default: the cook station's).
+    #[arg(long)]
+    model: Option<String>,
+    /// Start the branch from this instead of the default branch or a stack.
+    #[arg(long)]
+    base: Option<String>,
+    /// The task, written out instead of on the command line.
+    #[arg(long, conflicts_with = "what")]
+    from: Option<std::path::PathBuf>,
+    /// An issue number, or the task in words: "rename the export settings page".
+    #[arg(required_unless_present = "from")]
+    what: Option<String>,
+    /// Start now even when the house is full (the owner and sous-chef
+    /// only; without it, a full house queues it).
+    #[arg(long)]
+    now: bool,
+}
+
+/// `kitchn plan`'s arguments.
+#[derive(Debug, Args)]
+struct PlanFlags {
+    #[command(subcommand)]
+    action: Option<PlanAction>,
+    /// A folder inside the repository.
+    #[arg(short = 'C', default_value = ".")]
+    dir: std::path::PathBuf,
+    /// The gardener's agent: claude or codex (default: the gardener station's).
+    #[arg(long)]
+    agent: Option<kitchn_core::Agent>,
+    /// The gardener's model (default: the gardener station's).
+    #[arg(long)]
+    model: Option<String>,
+    /// Who researches first: claude,codex, one of them, or none.
+    #[arg(long, default_value = "claude,codex")]
+    research: plan::ResearchSet,
+    /// Read this commit instead of the default branch.
+    #[arg(long)]
+    base: Option<String>,
+    /// The goal, with its context.
+    #[arg(required = true)]
+    goal: Vec<String>,
+}
+
+/// `kitchn resume-report`'s arguments.
+#[derive(Debug, Args)]
+struct ResumeReportFlags {
+    /// The agent's pid.
+    #[arg(long)]
+    pid: u32,
+    /// Its working directory.
+    #[arg(long)]
+    cwd: std::path::PathBuf,
+    /// Its plan (JSON).
+    #[arg(long)]
+    plan: String,
+    /// Milliseconds to wait before reporting.
+    #[arg(long, default_value_t = 0)]
+    wait_ms: u64,
+    /// Start in the background and return.
+    #[arg(long)]
+    detach: bool,
+}
+
+/// `kitchn research`'s arguments.
+#[derive(Debug, Args)]
+struct ResearchFlags {
+    /// A folder inside the repository.
+    #[arg(short = 'C', default_value = ".")]
+    dir: std::path::PathBuf,
+    /// claude or codex (default: the commis station in kitchn's settings).
+    #[arg(long)]
+    agent: Option<kitchn_core::Agent>,
+    /// The agent's model (default: the commis station's).
+    #[arg(long)]
+    model: Option<String>,
+    /// Read this commit instead of the default branch.
+    #[arg(long)]
+    base: Option<String>,
+    /// The question.
+    #[arg(required = true)]
+    question: Vec<String>,
+}
+
+/// `kitchn notify`'s arguments.
+#[derive(Debug, Args)]
+struct NotifyFlags {
+    /// The task that reached --state.
+    #[arg(long, conflicts_with_all = ["title", "body"])]
+    task: Option<String>,
+    /// What the task reached, as `kitchn status` says it.
+    #[arg(long, requires = "task")]
+    state: Option<String>,
+    /// The title, without a task.
+    #[arg(long, requires = "body")]
+    title: Option<String>,
+    /// The line under it.
+    #[arg(long, requires = "title")]
+    body: Option<String>,
+    /// The pane to post it from; by default the task's.
+    #[arg(long)]
+    block: Option<String>,
+}
+
+/// `kitchn wait-proc`'s arguments.
+#[derive(Debug, Args)]
+struct WaitProcFlags {
+    /// The process, from kitchn procs or kitchn job list.
+    pid: u32,
+    /// Give up after this many minutes.
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    /// The log whose last lines are printed (default: a job's own).
+    #[arg(long)]
+    log: Option<std::path::PathBuf>,
+    /// How many of its last lines (at most 200).
+    #[arg(long, default_value_t = 20)]
+    lines: usize,
+    /// The task (default: this tab's, `KR_TASK`).
+    #[arg(long)]
+    task: Option<String>,
+}
+
+/// `kitchn inspect`'s arguments.
+#[derive(Debug, Args)]
+struct InspectFlags {
+    /// claude or codex (default: the one that did not write it).
+    #[arg(long)]
+    agent: Option<kitchn_core::Agent>,
+    /// The agent's model.
+    #[arg(long)]
+    model: Option<String>,
+    /// The task to inspect.
+    subject: String,
+    /// A job still running the cook's checks (kitchn job list): the
+    /// inspection starts now, and its findings reach the cook with the
+    /// checks' result once both have finished.
+    #[arg(long)]
+    checks: Option<jobs::JobId>,
+    /// Start now even when the house is full (the owner and sous-chef
+    /// only; without it, a full house queues it).
+    #[arg(long)]
+    now: bool,
+}
+
+/// `kitchn headless`'s arguments.
+#[derive(Debug, Args)]
+struct HeadlessFlags {
+    /// Its run in the house's run ledger.
+    #[arg(long)]
+    run: Option<kitchn_core::RunId>,
+    /// How many subagents the agent may run at once.
+    #[arg(long, default_value_t = kitchn_core::DEFAULT_SUBAGENT_CAP,
+          value_parser = clap::value_parser!(u8).range(1..=i64::from(kitchn_core::MAX_SUBAGENT_CAP)))]
+    subagent_cap: u8,
+    /// What a Claude run may spend, in US dollars.
+    #[arg(long, value_parser = |s: &str| kitchn_core::UsdBudget::try_from(s.to_owned()))]
+    max_budget_usd: Option<kitchn_core::UsdBudget>,
+    /// claude or codex.
+    agent: kitchn_core::Agent,
+    /// The checkout it reads.
+    worktree: std::path::PathBuf,
+    /// Where its final message goes.
+    out: std::path::PathBuf,
+    /// The brief.
+    prompt: String,
+    /// Where the exit code goes.
+    exit_file: std::path::PathBuf,
+    /// The agent's program.
+    bin: String,
+    /// The pane's label.
+    label: String,
+    /// Extra agent arguments, such as `--model x`.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    extra: Vec<String>,
+}
+
+/// `kitchn dishwash`'s arguments.
+#[derive(Debug, Args)]
+struct DishwashFlags {
+    /// Do it; without this, only show what would be kept or released.
+    /// With `--empty` or `--trim`, `--confirm=<token>` gives the token
+    /// their preview printed, and acts only if nothing changed since.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    confirm: Option<String>,
+    /// Move this task's latest trashed worktree back and open the task
+    /// again (protected), so `kitchn reopen` works.
+    #[arg(long, value_name = "TASK", conflicts_with_all = ["ids", "confirm", "empty", "trim"])]
+    restore: Option<String>,
+    /// Empty the trash with `git worktree remove` (no `--force`): the
+    /// entries (the ids are entry names, default: all) whose task is
+    /// released and unprotected and whose pin names their commit, even
+    /// when the commits are only in that pin ("pin only"), and whose
+    /// ignored files are only build output (`target/`, `node_modules/`)
+    /// or kitchn's archived report and plan: any other ignored file (a
+    /// `.env`, a local database) keeps the entry. Git refuses changes,
+    /// untracked files and locks. Pins and branches stay. A preview
+    /// without `--confirm=<token>`.
+    #[arg(long, conflicts_with = "trim")]
+    empty: bool,
+    /// Run `cargo clean` next to each tracked `Cargo.toml` with a
+    /// `target/`, and remove `node_modules/` next to a tracked lockfile,
+    /// in trash entries and released, unprotected tasks' leftover
+    /// worktrees, keeping the checkouts (the ids are entry names or task
+    /// ids, default: all). A preview without `--confirm=<token>`.
+    #[arg(long)]
+    trim: bool,
+    /// The tasks (default: every open one).
+    ids: Vec<String>,
+}
+
+/// `kitchn setup`'s arguments.
+#[derive(Debug, Args)]
+struct SetupFlags {
+    /// A project (its checkout's folder name, as on the board): set its
+    /// GitHub account, branch prefix and agent.
+    project: Option<String>,
+    /// Keep current settings and answer yes (for scripts).
+    #[arg(long)]
+    yes: bool,
+    /// Only report: the tools, and the installed skill next to this
+    /// kitchn's, its links and the palette. Changes nothing.
+    #[arg(long, conflicts_with_all = ["project", "yes"])]
+    check: bool,
+    /// Show the trust rules that let Rex bring kitchn's agents back after
+    /// it restarts, and add them to Rex's init.lua if you say yes.
+    #[arg(long, conflicts_with_all = ["project", "yes", "check"])]
+    rex_resume: bool,
+}
+
+/// `kitchn ci`'s arguments.
+#[derive(Debug, Args)]
+struct CiFlags {
+    /// The pull request (default: the default branch).
+    pr: Option<u64>,
+    /// Wait until its checks end.
+    #[arg(long, requires = "pr")]
+    wait: bool,
+    /// Give up waiting after this many minutes.
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    /// A folder of the repository.
+    #[arg(short = 'C', long = "dir", default_value = ".")]
+    dir: std::path::PathBuf,
+}
+
+/// `kitchn answer`'s arguments.
+#[derive(Debug, Args)]
+struct AnswerFlags {
+    /// Who answers: sous-chef (default) or owner (owner also tells the
+    /// sous-chef); owner with --relayed.
+    #[arg(long, value_enum)]
+    by: Option<ask::Answerer>,
+    /// The question to answer (default: the task's one open question;
+    /// refused, with the open ones listed, when several are open).
+    #[arg(long = "q")]
+    question: Option<u32>,
+    /// The owner said it in the sous-chef's tab and the sous-chef records
+    /// it: kept as the owner's answer, and not sent back to the sous-chef.
+    #[arg(long)]
+    relayed: bool,
+    /// The task that asked.
+    id: String,
+    /// The answer.
+    text: String,
 }
 
 /// `kitchn watch`'s flags.
@@ -1557,13 +1641,13 @@ struct WatchArgs {
 
 /// `kitchn notify`.
 fn run_notify(cmd: Command) -> Result<()> {
-    let Command::Notify {
+    let Command::Notify(NotifyFlags {
         task,
         state,
         title,
         body,
         block,
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a notify command");
     };
@@ -1582,16 +1666,16 @@ fn run_launcher(cmd: Command) -> Result<()> {
     if let Command::TabExec { resume, argv } = cmd {
         return resume::tab_exec(resume.as_deref(), &argv);
     }
-    if matches!(cmd, Command::Notify { .. }) {
+    if matches!(cmd, Command::Notify(_)) {
         return run_notify(cmd);
     }
-    let Command::ResumeReport {
+    let Command::ResumeReport(ResumeReportFlags {
         pid,
         cwd,
         plan,
         wait_ms,
         detach,
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a launcher command");
     };
@@ -1605,12 +1689,12 @@ fn run_launcher(cmd: Command) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    if let Command::Expedite {
+    if let Command::Expedite(ExpediteFlags {
         numbers,
         since,
         note,
         ..
-    } = &cli.command
+    }) = &cli.command
     {
         expedite::check_ask(numbers, since.as_ref(), note.as_deref())?;
     }
@@ -1639,7 +1723,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         // The agents' hook and status line: main runs them, outside the error path.
         Command::Hook { .. } | Command::Statusline => Ok(()),
         Command::Redact => util::run_redact(),
-        cmd @ (Command::TabExec { .. } | Command::ResumeReport { .. } | Command::Notify { .. }) => {
+        cmd @ (Command::TabExec { .. } | Command::ResumeReport(_) | Command::Notify(_)) => {
             run_launcher(cmd)
         }
         cmd @ (Command::Usage { .. } | Command::Stats { .. }) => run_numbers(&cmd),
@@ -1657,12 +1741,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Procs { id, json } => procs::run_procs(id.as_deref(), json),
         Command::Stop { task, pid } => procs::run_stop(&task, pid),
         Command::Tell { task, text, quick } => fix::run_tell(&task, &text, quick),
-        cmd @ Command::Setup { .. } => run_setup(cmd),
+        cmd @ Command::Setup(_) => run_setup(cmd),
         Command::Config { edit } => setup::run_config(edit.is_some()),
         Command::Fix { args, .. } => fix::run_fix(&args),
         Command::Rebase { task } => rebase::run_rebase(task.as_deref()),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
+        Command::Update { check } => update::run(check),
         Command::Watch(w) => watch::run(w.background, w.relay),
         Command::WatchLog { level, text } => watch::run_log(level, &text),
         Command::WatchUnread { block } => watch::run_unread(&block),
@@ -1673,27 +1758,27 @@ fn dispatch(cli: Cli) -> Result<()> {
         cmd @ (Command::Remember { .. } | Command::Memory { .. }) => run_memory(cmd),
         Command::Todo { action, dir } => run_todo(action, &dir),
         cmd @ Command::Context { .. } => run_context(cmd),
-        Command::Answer {
+        Command::Answer(AnswerFlags {
             by,
             question,
             relayed,
             id,
             text,
-        } => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(by, relayed)?),
+        }) => ask::run_answer(&id, question, &text, ask::AnswerBy::from_cli(by, relayed)?),
         Command::Protect { off, ids } => ops::protect(off, &ids),
         Command::Hold { off, task } => ops::hold(off, &task),
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
         Command::Land(args) => land::run(&args),
-        cmd @ Command::Inspect { .. } => run_inspect(cmd),
+        cmd @ Command::Inspect(_) => run_inspect(cmd),
         Command::New { dir } => new::run_new(&dir),
-        cmd @ Command::Cook { .. } => run_cook(cmd),
+        cmd @ Command::Cook(_) => run_cook(cmd),
         Command::Issue { action } => run_issue(action),
-        cmd @ Command::Expedite { .. } => run_expedite(cmd),
+        cmd @ Command::Expedite(_) => run_expedite(cmd),
         Command::Verdict { dir, number } => verdict::run(&dir, number),
-        cmd @ Command::Research { .. } => run_research(cmd),
-        cmd @ Command::Plan { .. } => run_plan(cmd),
-        cmd @ (Command::Wait { .. } | Command::WaitProc { .. }) => run_waits(cmd),
+        cmd @ Command::Research(_) => run_research(cmd),
+        cmd @ Command::Plan(_) => run_plan(cmd),
+        cmd @ (Command::Wait { .. } | Command::WaitProc(_) | Command::Ci(_)) => run_waits(cmd),
         Command::Deliver { id, pending } => match id {
             Some(id) if !pending => ops::deliver(&id),
             Some(_) | None => ops::deliver_pending(),
@@ -1703,19 +1788,19 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Clean { confirm } => ops::clean(confirm),
         cmd @ (Command::Job { .. } | Command::Identity { .. }) => run_jobs_or_identity(cmd),
         Command::Warm { action } => run_warm(action),
-        cmd @ Command::Dishwash { .. } => run_dishwash(cmd),
-        cmd @ Command::Headless { .. } => run_headless(cmd),
+        cmd @ Command::Dishwash(_) => run_dishwash(cmd),
+        cmd @ Command::Headless(_) => run_headless(cmd),
     }
 }
 
 /// `kitchn setup [<project>] [--yes | --check]`.
 fn run_setup(cmd: Command) -> Result<()> {
-    let Command::Setup {
+    let Command::Setup(SetupFlags {
         project,
         yes,
         check,
         rex_resume,
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a setup command");
     };
@@ -1730,13 +1815,13 @@ fn run_setup(cmd: Command) -> Result<()> {
 
 /// `kitchn dishwash`: release, `--restore`, `--empty` or `--trim`.
 fn run_dishwash(cmd: Command) -> Result<()> {
-    let Command::Dishwash {
+    let Command::Dishwash(DishwashFlags {
         confirm,
         restore,
         empty,
         trim,
         ids,
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a dishwash command");
     };
@@ -1757,13 +1842,13 @@ fn run_dishwash(cmd: Command) -> Result<()> {
 /// `kitchn context`.
 /// `kitchn inspect`.
 fn run_inspect(cmd: Command) -> Result<()> {
-    let Command::Inspect {
+    let Command::Inspect(InspectFlags {
         agent,
         model,
         subject,
         checks,
         ..
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not an inspect command");
     };
@@ -1776,17 +1861,28 @@ fn run_inspect(cmd: Command) -> Result<()> {
     })
 }
 
-/// `kitchn wait` and `kitchn wait-proc`.
+/// `kitchn wait`, `kitchn wait-proc` and `kitchn ci`.
 fn run_waits(cmd: Command) -> Result<()> {
     match cmd {
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
-        Command::WaitProc {
+        Command::Ci(CiFlags {
+            pr,
+            wait,
+            timeout,
+            dir,
+        }) => ci_command::run(&ci_command::Args {
+            dir: &dir,
+            pr,
+            wait,
+            timeout_minutes: timeout,
+        }),
+        Command::WaitProc(WaitProcFlags {
             pid,
             timeout,
             log,
             lines,
             task,
-        } => wait_proc::run(&wait_proc::WaitArgs {
+        }) => wait_proc::run(&wait_proc::WaitArgs {
             pid,
             timeout_minutes: timeout,
             log: log.as_deref(),
@@ -1867,7 +1963,7 @@ fn run_memory(cmd: Command) -> Result<()> {
 
 /// `kitchn headless`.
 fn run_headless(cmd: Command) -> Result<()> {
-    let Command::Headless {
+    let Command::Headless(HeadlessFlags {
         run,
         subagent_cap,
         max_budget_usd,
@@ -1879,7 +1975,7 @@ fn run_headless(cmd: Command) -> Result<()> {
         bin,
         label,
         extra,
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a headless command");
     };
@@ -1922,7 +2018,7 @@ fn run_issue(action: IssueAction) -> Result<()> {
 
 /// `kitchn expedite`.
 fn run_expedite(cmd: Command) -> Result<()> {
-    let Command::Expedite {
+    let Command::Expedite(ExpediteFlags {
         dir,
         agent,
         model,
@@ -1934,7 +2030,7 @@ fn run_expedite(cmd: Command) -> Result<()> {
         note,
         numbers,
         ..
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not an expedite command");
     };
@@ -1983,13 +2079,13 @@ fn run_adopt(cmd: Command) -> Result<()> {
 
 /// `kitchn research`.
 fn run_research(cmd: Command) -> Result<()> {
-    let Command::Research {
+    let Command::Research(ResearchFlags {
         dir,
         agent,
         model,
         base,
         question,
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a research command");
     };
@@ -2004,7 +2100,7 @@ fn run_research(cmd: Command) -> Result<()> {
 
 /// `kitchn plan` and `kitchn plan issues`.
 fn run_plan(cmd: Command) -> Result<()> {
-    let Command::Plan {
+    let Command::Plan(PlanFlags {
         action,
         dir,
         agent,
@@ -2012,7 +2108,7 @@ fn run_plan(cmd: Command) -> Result<()> {
         research,
         base,
         goal,
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a plan command");
     };
@@ -2052,7 +2148,7 @@ fn run_plan(cmd: Command) -> Result<()> {
 
 /// `kitchn cook`, in a repository or a workspace.
 fn run_cook(cmd: Command) -> Result<()> {
-    let Command::Cook {
+    let Command::Cook(CookFlags {
         dir,
         repo,
         agent,
@@ -2061,7 +2157,7 @@ fn run_cook(cmd: Command) -> Result<()> {
         from,
         what,
         ..
-    } = cmd
+    }) = cmd
     else {
         anyhow::bail!("not a cook command");
     };
@@ -2089,6 +2185,9 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         secure_home(&cli.command);
+        if let Ok(home) = kitchn_core::Home::from_env() {
+            github_budget::keep_in(home);
+        }
         let verbose = cli.verbose;
         match run(cli) {
             Ok(()) => ExitCode::SUCCESS,
@@ -2145,12 +2244,12 @@ mod tests {
         match Cli::try_parse_from(std::iter::once("kitchn".to_owned()).chain(args))
             .map(|c| c.command)
         {
-            Ok(Command::Headless {
+            Ok(Command::Headless(HeadlessFlags {
                 subagent_cap,
                 max_budget_usd,
                 extra,
                 ..
-            }) => Some((
+            })) => Some((
                 subagent_cap,
                 max_budget_usd.map(|b| b.as_str().to_owned()),
                 extra,
@@ -2173,6 +2272,19 @@ mod tests {
             budget: budget.and_then(|b| kitchn_core::UsdBudget::try_from(b.to_owned()).ok()),
             extra: vec!["--model".into(), "sonnet".into()],
         }
+    }
+
+    /// A test's thread has 2 MB of stack, and a debug build keeps all that
+    /// clap builds for one enum in one frame. This has a little less, to
+    /// fail first: then give a command's options a struct of their own
+    /// ([`Command`]).
+    #[test]
+    fn the_command_line_parses_with_stack_to_spare() {
+        let parsed = std::thread::Builder::new()
+            .stack_size(1792 * 1024)
+            .spawn(|| Cli::try_parse_from(["kitchn", "status"]).is_ok())
+            .and_then(|t| t.join().map_err(|_| std::io::Error::other("panicked")));
+        assert!(parsed.is_ok_and(|ok| ok));
     }
 
     #[test]
@@ -2252,7 +2364,7 @@ mod tests {
     fn answer_by(args: &[&str]) -> std::result::Result<ask::AnswerBy, String> {
         let cli = Cli::try_parse_from(["kitchn", "answer"].iter().chain(args))
             .map_err(|e| e.to_string())?;
-        let Command::Answer { by, relayed, .. } = cli.command else {
+        let Command::Answer(AnswerFlags { by, relayed, .. }) = cli.command else {
             return Err("not answer".into());
         };
         ask::AnswerBy::from_cli(by, relayed).map_err(|e| e.to_string())
@@ -2334,7 +2446,7 @@ mod tests {
         let parsed =
             |args: &[&str]| match Cli::try_parse_from(["kitchn", "dishwash"].iter().chain(args)) {
                 Ok(Cli {
-                    command: Command::Dishwash { confirm, ids, .. },
+                    command: Command::Dishwash(DishwashFlags { confirm, ids, .. }),
                     ..
                 }) => Ok((confirm, ids)),
                 Ok(_) => Err("not dishwash".to_owned()),

@@ -358,11 +358,30 @@ impl CodeHost {
 
     fn gh(&self, args: &[&str]) -> Result<String> {
         match self {
-            Self::GitHub { gh, .. } => output(gh, args, None),
+            Self::GitHub { gh, .. } => crate::github_budget::guarded(gh, || output(gh, args, None)),
             Self::GitLab { .. } | Self::Azure(_) | Self::Local { .. } => {
                 bail!("not a GitHub repository")
             }
         }
+    }
+
+    /// Runs `gh` with `args` (GitHub only) for at most `limit` and gives all
+    /// it said, whatever its exit code: a GraphQL answer can be partly an
+    /// error. The caller keeps the account's budget
+    /// ([`crate::github_budget`]).
+    ///
+    /// # Errors
+    /// When this is not GitHub, or `gh` does not run or end in time.
+    pub fn gh_output(
+        &self,
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Result<std::process::Output> {
+        let Self::GitHub { gh, .. } = self else {
+            bail!("not a GitHub repository");
+        };
+        kitchn_core::child::output(Command::new(gh).args(args), limit)
+            .with_context(|| format!("running {}", gh.display()))
     }
 
     fn gitlab(&self, endpoint: &str) -> Result<serde_json::Value> {

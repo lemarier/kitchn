@@ -85,7 +85,8 @@ open a second one.
   Codex reopens the session kitchn finds in `~/.codex/sessions`, else starts
   again from its brief and journal.
 - A tab Rex restored as a bare shell after a restart is closed and opened again.
-- A board that is gone or keeps exiting is opened again. After repeated
+- A board that is gone or keeps exiting is opened again, and so is one that
+  runs a kitchn binary an install has replaced. After repeated
   exits, kitchn tells the sous-chef.
 - A start that recorded no pane is left to finish for two minutes when
   keep-alive finds it (at once when you run `kitchn new`). Then kitchn adopts
@@ -129,7 +130,9 @@ background, in its own process group. It runs `rex do watch.lua --all`: Rex's
 own Lua runner, with kitchn's script. kitchn writes the script to
 `~/.kitchn-rex/rex/watch.lua`, and rewrites it when kitchn changes. One
 watcher serves every project and session. Its pid is in `watch.pid`. Its
-events, redacted, go to `watch.log` and the board's System view.
+events, redacted, go to `watch.log` and the board's System view. `watch.build`
+names the kitchn binary it runs: once an install replaces that file, the next
+keep-alive pass, `kitchn new` or `kitchn watch --background` restarts it.
 
 The script reacts to Rex events and runs these timers. All the deciding is
 kitchn's; the script only calls `kitchn`.

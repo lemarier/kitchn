@@ -42,7 +42,9 @@ git clone https://github.com/lemarier/kitchn && cd kitchn
 just install   # into ~/.cargo/bin
 ```
 
-kitchn is in development and changes quickly.
+kitchn is in development and changes quickly. `kitchn update` installs the
+latest release; [Updates](https://getkitchn.com/docs/guides/updates/) says how
+to update a source build.
 
 ## Quick start
 

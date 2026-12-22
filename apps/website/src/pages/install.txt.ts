@@ -5,6 +5,7 @@ import {
   build,
   check,
   firstRequest,
+  install,
   llms,
   openRex,
   rexDownload,
@@ -22,8 +23,9 @@ of coding agents inside the Rex terminal app: a sous-chef per project, a cook
 per task, and an inspector that reviews the work. The install guide for
 people is ${site}/docs/start/install/.
 
-kitchn is in development. No release is published yet, so it is built from
-source.
+kitchn is in development and changes quickly. Install it from the latest
+release with ${site}/install.sh; building from source is
+the fallback.
 
 Rules, for the whole setup:
 
@@ -31,7 +33,8 @@ Rules, for the whole setup:
   yes. Say what you will run and why.
 - Never use sudo.
 - Never download or run an installer on your own. Give the person the link
-  and let them install it.
+  and let them install it. The one exception is kitchn's own install.sh, in
+  step 3, once the person says yes.
 - Never edit the person's shell or editor configuration (.zshrc, .bashrc,
   init.lua and the like). kitchn setup asks before its own changes; leave
   those to it. If something has to go on PATH, tell the person what to add.
@@ -50,14 +53,11 @@ Run these and report what is there and what is missing, in one short list:
     gh auth status                 (GitHub; or glab for GitLab, az for Azure DevOps)
     claude --version               (Claude Code)
     codex --version                (Codex, optional: it inspects Claude's work)
-    rustup --version
-    just --version
 
 kitchn needs git, and Claude Code or Codex logged in. The code host's CLI
 (gh, glab or az) is needed for that host, logged in; a repository without a
-remote works with written tasks only. rustup and just are needed to build
-kitchn: rustup from https://rustup.rs, just from https://just.systems. Offer
-the person the steps; install nothing without their yes.
+remote works with written tasks only. Offer the person the steps; install
+nothing without their yes.
 
 2. Rex
 
@@ -76,18 +76,33 @@ Rex also has an iPhone app, to follow the board from a phone.
 
 3. Install kitchn
 
-With the person's yes, in a folder they choose:
+With the person's yes:
+
+${block([install])}
+
+The script picks the Apple Silicon or Intel build, checks it against the
+release's SHA256SUMS, and puts kitchn in ~/.local/bin. It stops if Rex or git
+is missing, and never uses sudo. If the person wants to read it first, show
+them ${site}/install.sh.
+
+It worked only if it printed "✓ Installed kitchn" with the version and the
+path. Do not go by the exit status: a failed download can still exit 0, and
+an older kitchn may answer the version check below.
+
+If that line is missing, show the error and stop. If the person would rather
+build from source, that needs rustup (https://rustup.rs) and just
+(https://just.systems), which are theirs to install. With their yes, in a
+folder they choose:
 
 ${block(build)}
 
 This builds kitchn with the toolchain the repository pins and puts kitchn in
-~/.cargo/bin. If that folder is not on PATH, tell the person what to add;
-do not edit their shell configuration. Then check it:
+~/.cargo/bin.
+
+Either way, if the folder kitchn went into is not on PATH, tell the person
+what to add; do not edit their shell configuration. Then check it:
 
 ${block([check.version])}
-
-Once releases are published, ${site}/install.sh will install a release
-instead. It has nothing to download yet.
 
 4. Set kitchn up
 

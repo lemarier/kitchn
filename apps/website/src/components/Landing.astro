@@ -5,7 +5,7 @@ import rexIcon from "../assets/rex-icon.webp";
 // headline and a recorded real cook at full width, the roles, the phone,
 // and how to install. Scenes are recorded terminal panes (scenes/*.json)
 // played in kitchn's own frames; the docs carry the rest.
-import { agentPrompt, build, rexDownload } from "../data/install";
+import { agentPrompt, build, install, rexDownload } from "../data/install";
 import { builtins, features, roles } from "../data/kitchen";
 import Site from "../layouts/Site.astro";
 import Scene from "./Scene.astro";
@@ -163,7 +163,7 @@ const moments = [
       <p class="eyebrow">Get started</p>
       <h2 id="install-title">Ready to cook?</h2>
       <p class="in-development">
-        kitchn is in development, and no release is published yet. For now you build it from source.
+        kitchn is in development and changes quickly. One command installs the latest release.
       </p>
     </div>
     <div class="install-body">
@@ -182,7 +182,14 @@ const moments = [
         your phone.
       </li>
       <li>
-        Build kitchn (you need rustup and <a href="https://just.systems">just</a>):
+        Install kitchn:
+        <div class="command">
+          <pre id="install-command"><code>{install}</code></pre>
+          <button type="button" class="copy-button" data-copy="install-command">Copy</button>
+        </div>
+        <p class="or-build">
+          Or build it from source (you need rustup and <a href="https://just.systems">just</a>):
+        </p>
         <div class="command">
           <pre id="build-command"><code>{build.join("\n")}</code></pre>
           <button type="button" class="copy-button" data-copy="build-command">Copy</button>

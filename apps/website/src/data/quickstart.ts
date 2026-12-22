@@ -11,7 +11,7 @@
 // Blocks marked `planned: true` show the intended behavior of features that
 // are still being built; deploys list any that remain.
 
-import { build, check, setup, start } from "./install";
+import { build, check, install, setup, start } from "./install";
 import type { TermLine } from "./terminal";
 
 const cmd = (text: string): TermLine => ({ tone: "cmd", text });
@@ -50,11 +50,20 @@ export const steps: Step[] = [
   {
     id: "install",
     title: "Install kitchn",
-    lede: "kitchn has no published release yet, so build it from source. This needs rustup and just. It puts `kitchn` in `~/.cargo/bin` and starts nothing.",
+    lede: "One command installs the latest release for Apple Silicon or Intel. It puts `kitchn` in `~/.local/bin` and starts nothing.",
     blocks: [
       {
         kind: "term",
         label: "In any terminal",
+        lines: [
+          cmd(install),
+          dim("Checks the download against the release's SHA256SUMS."),
+          dim("Says how to add ~/.local/bin to your PATH if it isn't there."),
+        ],
+      },
+      {
+        kind: "term",
+        label: "Or build from source, with rustup and just",
         lines: [
           cmd(build.join(" && ")),
           dim(
@@ -69,9 +78,8 @@ export const steps: Step[] = [
       },
     ],
     worked: [
-      "`kitchn --version` prints a version.",
+      "`kitchn --version` prints the version you just installed, such as `0.0.1`.",
       "`kitchn --help` lists `new`, `cook`, `land` and `setup`.",
-      "The curl installer at getkitchn.com/install.sh works once the first release is published.",
     ],
   },
   {

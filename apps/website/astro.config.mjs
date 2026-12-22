@@ -24,7 +24,7 @@ export default defineConfig({
       plugins: [
         starlightLlmsTxt({
           details: [
-            "kitchn is in development: no release is published yet, and it is built from source.",
+            "kitchn is in development. Install the latest release with `curl -fsSL https://getkitchn.com/install.sh | sh`, or build it from source.",
             "To install kitchn for someone, follow https://getkitchn.com/install.txt: it checks the Mac, asks before every install or change, and never uses sudo.",
             "kitchn runs on macOS inside the Rex terminal app. Agents run only when the person or the sous-chef starts them, and nothing leaves the machine (a push, a pull request, a comment) without the person's yes.",
           ].join("\n\n"),

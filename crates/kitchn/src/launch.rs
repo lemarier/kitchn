@@ -148,6 +148,7 @@ fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Vec<(String,
         ("KR_TASK".to_owned(), task_id.to_owned()),
         ("KR_PATH".to_owned(), kr_path(gh.as_deref())),
         ("KR_HOME".to_owned(), home.root().display().to_string()),
+        (NO_CLAUDE_UPDATE.0.to_owned(), NO_CLAUDE_UPDATE.1.to_owned()),
     ];
     let mut config = Vec::new();
     match (&gh, gh_ok) {
@@ -427,6 +428,19 @@ pub fn codex_cap_args(cap: u8) -> Vec<String> {
     vec!["-c".to_owned(), format!("{CODEX_SUBAGENT_CAP}={cap}")]
 }
 
+/// The environment that keeps Claude Code from updating itself: its notice
+/// would cover the prompt kitchn types at.
+const NO_CLAUDE_UPDATE: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
+
+/// Codex's flags that keep it from offering an update as it starts, a menu
+/// over its prompt.
+fn codex_no_update_args() -> [String; 2] {
+    [
+        "-c".to_owned(),
+        "check_for_update_on_startup=false".to_owned(),
+    ]
+}
+
 /// How many subagents a run as `role` in `cwd` may have at once: its
 /// station's cap in the project's settings, else kitchn's default.
 #[must_use]
@@ -448,17 +462,21 @@ pub fn fixed_args(agent: Agent) -> Vec<String> {
 
 /// `args` with kitchn's agent settings first ([`fixed_args`]), then, for
 /// Codex, its subagent cap (Claude's is in the environment,
-/// [`subagent_env`]). The cap follows the fixed part, since it differs from
-/// one station to the next.
+/// [`subagent_env`]) and no update check. The cap follows the fixed part,
+/// since it differs from one station to the next; the update flag does too,
+/// so the resume rules already in Rex still match.
 #[must_use]
 pub fn agent_args(agent: Agent, cap: u8, args: Vec<String>) -> Vec<String> {
-    let cap = match agent {
+    let own = match agent {
         Agent::Claude => Vec::new(),
-        Agent::Codex => codex_cap_args(cap),
+        Agent::Codex => codex_cap_args(cap)
+            .into_iter()
+            .chain(codex_no_update_args())
+            .collect(),
     };
     fixed_args(agent)
         .into_iter()
-        .chain(cap)
+        .chain(own)
         .chain(args)
         .collect()
 }
@@ -1236,6 +1254,28 @@ mod tests {
                 "{event}"
             );
         }
+    }
+
+    #[test]
+    fn no_agent_looks_for_an_update_in_its_pane() {
+        let codex = agent_args(Agent::Codex, 3, vec!["resume".into()]);
+        assert!(
+            codex
+                .windows(2)
+                .any(|w| w == ["-c", "check_for_update_on_startup=false"]),
+            "{codex:?}"
+        );
+        let claude = agent_args(Agent::Claude, 3, Vec::new());
+        assert!(!claude.iter().any(|a| a.contains("check_for_update")));
+        let home = Home::new("/h");
+        for env in [
+            tab_env(&home, "r-i1", Path::new("/nowhere")),
+            sous_tab_env(&home, "r-sous", Path::new("/nowhere")),
+        ] {
+            assert!(env.contains(&("DISABLE_AUTOUPDATER".into(), "1".into())));
+        }
+        // Kept when Rex brings the agent back.
+        assert!(crate::resume::KEPT_ENV.contains(&NO_CLAUDE_UPDATE.0));
     }
 
     #[test]

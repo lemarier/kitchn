@@ -3,3 +3,5 @@
   the prompt is empty; answers, inspections and messages wait the same way.
 - `kitchn reopen` answers Claude's resume question with the full session, and
   returns once the prompt is empty.
+- Agents start without their update check, so no update menu covers a cook's
+  prompt.

@@ -20,7 +20,7 @@ jobs:
   build:
     # One Apple Silicon runner builds both targets; the Intel one is
     # cross-compiled and checked by its architecture.
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     permissions:
       contents: read

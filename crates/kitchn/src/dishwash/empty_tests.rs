@@ -131,8 +131,10 @@ impl House {
     /// --confirm`: its entry's name and folder.
     fn trashed(&self) -> (String, PathBuf) {
         let rex = rex(&self.dir);
-        let washed = super::super::run_in(&self.home, &rex, true, &["r-c1".into()], false)
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        let washed = super::super::run_in(&self.home, &rex, true, &["r-c1".into()], false, &|_| {
+            crate::code_host::CodeHost::Local { name: "app".into() }
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             matches!(washed.as_slice(), [super::super::Washed::Released { .. }]),
             "{washed:?}"

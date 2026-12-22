@@ -193,6 +193,8 @@ Without asking:
 
 After you order a rebase or a fix to the branch next in line, act on kitchn's
 "ready to land" line as soon as it arrives; never wait for the idle heartbeat.
+Its "ready for its pull request" line means the work goes through a pull
+request, not `{{ kitchn }} land`: open or update it once the owner approves.
 
 Landing a cook's branch goes through `{{ kitchn }} land`, never a bare push:
 1. Order the cook: `{{ kitchn }} tell <task> "squash for landing onto <branch>"`.

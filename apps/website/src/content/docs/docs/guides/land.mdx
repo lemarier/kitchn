@@ -82,6 +82,10 @@ Then each commit is checked, the message and the lines it adds:
 | Secrets | The message or an added line looks like a private key header, a GitHub or GitLab token, an Anthropic key, a Slack token or an AWS access key. The line is not printed back. |
 | Why-bodies | A body line (not the subject) talks about the review instead of the change: "review round", "review finding", "as the review asked", "as ordered by the sous-chef", "second round" and the like. "As ordered" alone is fine. Say why the code changes. Role names such as the sous-chef do not count. |
 
+Each commit not yet on origin must also be made, committed and signed as the
+project's identity (`kitchn identity show`). A project without one goes by
+git's `user.name`, `user.email` and `commit.gpgsign` for the checkout. An adopted pull request keeps its authors.
+
 Each problem prints the short hash, the place (`message line 3` or
 `src/login.ts:41`) and the rule it broke.
 

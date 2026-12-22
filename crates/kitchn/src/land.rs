@@ -1,7 +1,7 @@
 //! `kitchn land`: pushes cooks' reviewed branches onto their target, but
 //! only through the pass. Each branch is judged by itself: the fixed checks
-//! (each commit's subject, attribution, deny-listed names, secrets and
-//! body; the reviewed tree; nothing pushed rewritten) on its
+//! (each commit's author, signature, subject, attribution, deny-listed names,
+//! secrets and body; the reviewed tree; nothing pushed rewritten) on its
 //! commits with their fixups folded in ([`fold`]), the per-commit check
 //! ([`commits`]), then a read-only agent on the history, once in full and
 //! later only against its own findings ([`reading`]). Those that pass land
@@ -28,6 +28,7 @@ use crate::land_checks::{self, Commit};
 mod batch;
 mod commits;
 mod fold;
+mod identity;
 mod reading;
 
 /// The options of `kitchn land`.
@@ -1210,6 +1211,9 @@ fn fixed_layer(
             "origin/{onto} already has {}: nothing to land",
             short(&head)
         ));
+    }
+    if !commits.is_empty() {
+        refused.extend(identity::problems(home, &wt, cook, &target, &head)?);
     }
     refused.extend(
         land_checks::check(&commits, &policy.deny_names)

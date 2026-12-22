@@ -8,3 +8,6 @@
   findings on commits it had read.
 - A commit body may say "as ordered" or "as requested" of the product; only
   who asked in a review ("as the review asked") is refused.
+- `kitchn land` refuses a commit not made, committed and signed as the
+  project's identity (git's own settings while it has none). An adopted
+  pull request keeps its authors.

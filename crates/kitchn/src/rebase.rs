@@ -187,7 +187,7 @@ fn published(wt: &Path, branch: &str) -> bool {
 }
 
 /// Whether commit `sha` carries a signature.
-fn signed(wt: &Path, sha: &str) -> Result<bool> {
+pub(crate) fn signed(wt: &Path, sha: &str) -> Result<bool> {
     let raw = git(wt, &["cat-file", "commit", sha])?;
     Ok(raw
         .lines()

@@ -58,8 +58,12 @@ its file and line. The answers are:
   `kitchn expedite --post <n>` again.
 - **don't post**: nothing goes out.
 
-Only your answer posts: kitchn asks the question itself, and a worker can
-neither ask it nor answer it. Posting the same review twice is refused.
+Only your own answer posts, given on the board or in your own terminal. On
+the board nothing is picked for you: pick post, then confirm it. kitchn asks
+the question itself; a worker can neither ask it nor answer it, and the
+sous-chef may pass on your "edit" or "don't post" but never a "post". The
+sous-chef is told what you answered and what came of it. Posting the same
+review twice is refused.
 
 A posted review's body ends with an HTML comment naming its review, which
 GitHub does not show. When a post's outcome is unknown (`gh` failed, or

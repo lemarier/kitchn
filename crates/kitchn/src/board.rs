@@ -1636,15 +1636,15 @@ impl App {
     /// A digit on a focused question: picks that option, or, one past
     /// them, opens the Questions tab to type an answer of one's own.
     fn pick(&mut self, digit: char) {
-        let Some(q) = self.current_question() else {
+        let Some(q) = self.current_question().cloned() else {
             return;
         };
         let options = q.options.len();
         match digit.to_digit(10).and_then(|d| usize::try_from(d).ok()) {
-            Some(d) if (1..=options).contains(&d) => self.inbox.choose(d - 1),
+            Some(d) if (1..=options).contains(&d) => self.inbox.choose(&q, d - 1),
             Some(d) if d == options + 1 => {
                 self.switch(View::Questions);
-                self.inbox.choose(options);
+                self.inbox.choose(&q, options);
             }
             Some(_) | None => {}
         }
@@ -2369,16 +2369,21 @@ impl App {
                 // The line being typed belongs to the list: it closes.
                 self.new_cook = None;
                 self.searching = false;
-                let typed = self
-                    .current_question()
-                    .filter(|_| self.view == View::Tasks)
-                    .is_some_and(|q| i == q.options.len());
-                if typed {
+                let on_tasks = self.view == View::Tasks;
+                let shown = if on_tasks {
+                    self.current_question()
+                } else {
+                    self.selected_question()
+                };
+                let Some(q) = shown.cloned() else {
+                    return;
+                };
+                if on_tasks && i == q.options.len() {
                     // Your own answer is typed on the Questions view, as
                     // its digit does: every key goes to it there.
                     self.switch(View::Questions);
                 }
-                self.inbox.choose(i);
+                self.inbox.choose(&q, i);
             }
             Some(Click::More) => {
                 let shown = if self.view == View::Questions {
@@ -2858,7 +2863,11 @@ fn failure<'a>(stderr: &'a str, otherwise: &'a str) -> &'a str {
 /// `Err` when it did not, and the question is then not delivered.
 fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, String> {
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
-    match Command::new(exe).args(answer_args(task, n, text)).output() {
+    match Command::new(exe)
+        .args(answer_args(task, n, text))
+        .env(crate::ask::ON_BOARD, "1")
+        .output()
+    {
         Ok(out) => answer_outcome(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),

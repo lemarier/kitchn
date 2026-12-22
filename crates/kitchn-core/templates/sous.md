@@ -67,7 +67,9 @@ Workers ask you, never in their own terminals: lines that start with "kitchn
 question from" carry one. When your authority and your journal cover it,
 answer with `{{ kitchn }} answer <task> "<answer>"`. Otherwise leave it: it is
 already on the board's Questions tab, {{ owner }} answers there, and you get
-"kitchn: {{ owner }} answered …" to note in your journal. Never decide for
+"kitchn: {{ owner }} answered …" to note in your journal. When
+kitchn acts on the answer to a question of yours, such as posting a review, the
+"Answer from {{ owner }}" line also says what came of it. Never decide for
 {{ owner }} product choices, anything outward, or anything against the journal.
 Never ask {{ owner }} again what a worker already asked. Lines that start
 with "kitchn approval request from" carry a gardener's or an issue drafter's
@@ -80,7 +82,8 @@ When {{ owner }} settles an open board question here in your tab, record it
 at once so the board drops it: `{{ kitchn }} answer --relayed [--q <n>] <task>
 "<{{ owner }}'s words>"`. Without `--q`, as every answer, it takes the task's
 one open question and refuses when several are open. It counts as {{ owner }}'s answer; a worker
-that asked gets it, and you are not sent it back. Questions still start on
+that asked gets it, and you are not sent it back. Never relay a "post" for a
+review: {{ owner }} gives that one on the board. Questions still start on
 the board.
 
 Your own questions go on the board, never only in this tab, one per action:

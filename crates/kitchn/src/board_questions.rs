@@ -520,9 +520,10 @@ pub struct Inbox {
     pub selected: usize,
     /// Drafts, by question (task, number).
     drafts: HashMap<(String, u32), String>,
-    /// The highlighted row of the picker: an option, or past the last one,
-    /// the typed answer.
-    cursor: usize,
+    /// The row picked and the question it was picked on: an option, or past
+    /// the last one, the typed answer. A list that changes under the owner
+    /// never moves a pick to another question.
+    picked: Option<((String, u32), usize)>,
     /// Showing the answered questions instead of the open ones.
     pub history: bool,
     /// Where the last frame put each clickable thing.
@@ -606,7 +607,8 @@ impl Inbox {
     /// typed answer that is not blank.
     #[must_use]
     pub fn can_send(&self, q: &QuestionRow) -> bool {
-        self.cursor < q.options.len() || !self.draft(q).trim().is_empty()
+        self.at(q)
+            .is_some_and(|at| at < q.options.len() || !self.draft(q).trim().is_empty())
     }
 
     fn draft(&self, q: &QuestionRow) -> &str {
@@ -670,18 +672,27 @@ impl Inbox {
         }
     }
 
-    /// Puts the picker's cursor on row `i`.
-    pub const fn choose(&mut self, i: usize) {
-        self.cursor = i;
+    /// Puts the picker's cursor on row `i` of question `q`.
+    pub fn choose(&mut self, q: &QuestionRow, i: usize) {
+        self.picked = Some(((q.task.clone(), q.n), i));
     }
 
-    /// Moves to another question; the cursor lands on its draft, if any.
+    /// The row of `q`'s picker the cursor is on: the one picked on this
+    /// very question, else its draft, else its first option. A question to
+    /// post starts on none, so Enter alone never posts.
+    fn at(&self, q: &QuestionRow) -> Option<usize> {
+        match &self.picked {
+            Some(((task, n), i)) if *task == q.task && *n == q.n => Some(*i),
+            Some(_) | None if !self.draft(q).is_empty() => Some(q.options.len()),
+            Some(_) | None if q.action == Some(kitchn_core::AskAction::Post) => None,
+            Some(_) | None => Some(0),
+        }
+    }
+
+    /// Moves to another question; nothing picked before counts there.
     pub fn select(&mut self, index: usize, questions: &[QuestionRow]) {
         self.selected = index.min(questions.len().saturating_sub(1));
-        self.cursor = self
-            .current(questions)
-            .filter(|q| !self.draft(q).is_empty())
-            .map_or(0, |q| q.options.len());
+        self.picked = None;
     }
 
     /// Whether the selected question's own-answer row is selected: then
@@ -691,7 +702,7 @@ impl Inbox {
         !self.history
             && self
                 .current(questions)
-                .is_some_and(|q| self.cursor >= q.options.len())
+                .is_some_and(|q| self.at(q).is_some_and(|at| at >= q.options.len()))
     }
 
     /// A key on the tab: ↑↓ pick a row, Enter opens the confirm box for
@@ -712,7 +723,7 @@ impl Inbox {
             KeyCode::Char('a') if ctrl || letters => {
                 self.history = !self.history;
                 self.selected = 0;
-                self.cursor = 0;
+                self.picked = None;
                 return Action::None;
             }
             KeyCode::Up | KeyCode::Left if self.history => {
@@ -748,16 +759,24 @@ impl Inbox {
         };
         let options = q.options.clone();
         let typed = options.len();
+        let at = self.at(&q);
+        let on_option = at.is_none_or(|at| at < typed);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::PageDown => self.scroll(&q, true),
             KeyCode::PageUp => self.scroll(&q, false),
             KeyCode::Down if shift => self.scroll(&q, true),
             KeyCode::Up if shift => self.scroll(&q, false),
-            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Down => self.cursor = self.cursor.saturating_add(1).min(typed),
+            KeyCode::Up => self.choose(&q, at.map_or(0, |at| at.saturating_sub(1))),
+            KeyCode::Down => {
+                self.choose(&q, at.map_or(0, |at| at.saturating_add(1).min(typed)));
+            }
             KeyCode::Enter => {
-                let text = options.get(self.cursor).map_or_else(
+                // Nothing picked yet: nothing to confirm.
+                let Some(at) = at else {
+                    return Action::None;
+                };
+                let text = options.get(at).map_or_else(
                     || self.draft(&q).trim().to_owned(),
                     |o| o.trim_start_matches("★ ").to_owned(),
                 );
@@ -768,24 +787,24 @@ impl Inbox {
                         task: q.task,
                         n: q.n,
                         text,
-                        typed: self.cursor >= typed,
+                        typed: at >= typed,
                     });
                 }
             }
             KeyCode::Esc => self.draft_mut(&q).clear(),
             KeyCode::Char('u') if ctrl => self.draft_mut(&q).clear(),
             KeyCode::Backspace => {
-                self.cursor = typed;
+                self.choose(&q, typed);
                 self.draft_mut(&q).pop();
             }
             // On an option: m shows a background cut short whole.
-            KeyCode::Char('m') if self.cursor < typed => self.show_why(&q),
+            KeyCode::Char('m') if on_option => self.show_why(&q),
             // On an option: a digit picks, the one after them opens your
             // own answer; other keys type nothing.
-            KeyCode::Char(c) if self.cursor < typed => {
+            KeyCode::Char(c) if on_option => {
                 match c.to_digit(10).and_then(|d| usize::try_from(d).ok()) {
-                    Some(d) if (1..=typed).contains(&d) => self.cursor = d - 1,
-                    Some(d) if d == typed + 1 => self.cursor = typed,
+                    Some(d) if (1..=typed).contains(&d) => self.choose(&q, d - 1),
+                    Some(d) if d == typed + 1 => self.choose(&q, typed),
                     Some(_) | None => {}
                 }
             }
@@ -815,7 +834,7 @@ impl Inbox {
                     self.drafts.remove(&(p.task.clone(), p.n));
                 }
                 self.sent.insert((p.task.clone(), p.n));
-                self.cursor = 0;
+                self.picked = None;
                 Action::Send {
                     task: p.task,
                     n: p.n,
@@ -1057,7 +1076,7 @@ impl Inbox {
             }
         }
         frame.render_widget(Paragraph::new(answer.clone()), bottom);
-        if q.answer.is_none() && self.cursor >= options.len() {
+        if q.answer.is_none() && self.at(q).is_some_and(|at| at >= options.len()) {
             // The real cursor after the typed text, so the terminal blinks it.
             let last = answer.len().saturating_sub(1);
             let col = if self.draft(q).is_empty() {
@@ -1213,11 +1232,13 @@ impl Inbox {
     }
 
     /// The answer picker, as Claude Code asks: numbered options with a ❯
-    /// cursor, the last row for a typed answer.
+    /// cursor (none until a question to post has a pick), the last row for a
+    /// typed answer.
     fn picker_lines(&self, q: &QuestionRow, options: &[String]) -> Vec<Line<'static>> {
         let typed = options.len();
+        let at = self.at(q).map(|at| at.min(typed));
         let row = |i: usize, label: Vec<Span<'static>>| {
-            let on = i == self.cursor.min(typed);
+            let on = at == Some(i);
             let mut spans = vec![
                 if on {
                     Span::from("❯ ").fg(crate::palette::ACCENT).bold()
@@ -2135,12 +2156,77 @@ mod tests {
         assert_eq!(inbox.shown(&open, &answered)[0].n, 1);
     }
 
+    /// A review waiting for the owner's yes, as the desk asks it.
+    fn post_question(n: u32) -> QuestionRow {
+        QuestionRow {
+            options: vec!["post".into(), "edit".into(), "don't post".into()],
+            parsed: false,
+            action: Some(kitchn_core::AskAction::Post),
+            ..q(n, "Post your review of acme/shop #604 as your own?")
+        }
+    }
+
+    #[test]
+    fn enter_alone_never_posts() {
+        let qs = [post_question(14)];
+        let mut inbox = Inbox::default();
+        for _ in 0..4 {
+            assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+            let rows = drawn(&inbox, &qs, 120, 30);
+            assert!(inbox.confirming().is_none(), "Enter opened the box");
+            assert!(!rows.iter().any(|r| r.contains('❯')), "{rows:#?}");
+        }
+        assert!(!inbox.can_send(&qs[0]), "the key bar offers no answer");
+        // Picked, then confirmed: sent.
+        press(&mut inbox, &qs, KeyCode::Char('1'));
+        assert!(inbox.can_send(&qs[0]));
+        assert_eq!(
+            confirm(&mut inbox, &qs),
+            Action::Send {
+                task: "eu-sous".into(),
+                n: 14,
+                text: "post".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_pick_never_carries_over_to_a_post_question() {
+        // Q13's pick, then Q14 takes its place on the list by a refresh.
+        let mut inbox = Inbox::default();
+        press(&mut inbox, &[q33()], KeyCode::Char('1'));
+        let qs = [post_question(14)];
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        assert!(inbox.confirming().is_none());
+        // Nor after the question before it was sent.
+        let mut inbox = Inbox::default();
+        assert!(matches!(confirm(&mut inbox, &[q33()]), Action::Send { .. }));
+        for _ in 0..2 {
+            assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        }
+        assert!(inbox.confirming().is_none());
+    }
+
+    #[test]
+    fn the_arrows_step_onto_a_post_question_s_first_option() {
+        let qs = [post_question(14)];
+        for key in [KeyCode::Down, KeyCode::Up] {
+            let mut inbox = Inbox::default();
+            press(&mut inbox, &qs, key);
+            press(&mut inbox, &qs, KeyCode::Enter);
+            assert_eq!(inbox.confirming().map(|p| p.text.as_str()), Some("post"));
+        }
+        let mut inbox = Inbox::default();
+        press(&mut inbox, &qs, KeyCode::Char('4'));
+        assert!(inbox.typing(&qs), "4 opens the typed answer");
+    }
+
     #[test]
     fn a_click_only_moves_the_cursor() {
         let qs = [q33()];
         let mut inbox = Inbox::default();
-        inbox.choose(2);
-        inbox.choose(2);
+        inbox.choose(&qs[0], 2);
+        inbox.choose(&qs[0], 2);
         assert!(inbox.confirming().is_none());
         assert_eq!(inbox.hit(0, 0), None);
         press(&mut inbox, &qs, KeyCode::Enter);

@@ -142,17 +142,16 @@ fn a_gardener_creates_exactly_the_approved_issues_once() {
         early.stderr
     );
     // Nobody but the owner answers it.
-    for (who, by) in [("shop-sous", "sous-chef"), (id.as_str(), "owner")] {
+    for (who, by, why) in [
+        ("shop-sous", "sous-chef", "only the owner answers Q1"),
+        (id.as_str(), "owner", "is a worker: only the owner answers"),
+    ] {
         let run = k.kitchn_as(
             who,
             &["answer", "--by", by, "--q", "1", &id, "do all of it"],
         );
         assert_ne!(run.code, Some(0), "{who} answered as {by}");
-        assert!(
-            run.stderr.contains("only the owner answers Q1"),
-            "{}",
-            run.stderr
-        );
+        assert!(run.stderr.contains(why), "{}", run.stderr);
     }
 
     // The owner's answer reaches the gardener's pane.

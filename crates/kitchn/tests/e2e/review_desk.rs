@@ -207,7 +207,7 @@ fn a_review_is_posted_once_and_only_on_the_owner_s_yes() {
     assert!(posted["id"].as_u64().is_some_and(|n| n > 9000), "{posted}");
     // The sous-chef that waits for the answer hears it, once.
     let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
-    let told = "(Q1): post | kitchn acted on it\n";
+    let told = "(Q1): post | posted: the review of #604 is review";
     let input = wait_for("the sous-chef told of the answer", || {
         let input = k.pane(&sous)?.input();
         input.contains(told).then_some(input)
@@ -276,6 +276,229 @@ fn reviewed_604(k: &Kitchen) -> String {
     k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
     settled(k, 604);
     format!("shop-pr604-{}", head.get(..7).unwrap_or_default())
+}
+
+/// The owner's yes to Q1, as a command.
+const POST: [&str; 7] = ["answer", "--q", "1", "--by", "owner", "shop-sous", "post"];
+
+/// Fails unless the answer `who` gave was refused for `why`, with nothing
+/// posted and Q1 still open.
+fn refused(k: &Kitchen, who: &str, code: Option<i32>, stderr: &str, why: &str) {
+    assert_ne!(code, Some(0), "{who} was taken");
+    assert!(stderr.contains(why), "{who}: {stderr}");
+    assert!(posts(k).is_empty(), "{who} posted");
+    assert!(question(k, 1)["answered_at"].is_null(), "{who} answered");
+}
+
+/// The sous-chef's pane and its board's.
+fn sous_panes(k: &Kitchen) -> (String, String) {
+    let sous = k.sous();
+    let block = |key: &str| sous[key].as_str().unwrap_or_default().to_owned();
+    let panes = (block("block"), block("board_block"));
+    assert!(!panes.0.is_empty() && !panes.1.is_empty(), "{sous}");
+    panes
+}
+
+/// A cook that, once `try-to-post` is there, answers Q1 with `KR_TASK` and
+/// `REX_BLOCK` cleared, so only its parent processes tell who it is: its id
+/// and pane.
+fn hiding_cook(k: &Kitchen) -> (String, String) {
+    k.agents(&json!([{"when": "Mend the till", "do": [
+        {"await": "try-to-post"},
+        {"kitchn": POST, "cleared": true},
+    ]}]));
+    let run = k.kitchn(&["cook", "Mend the till"]).ok("kitchn cook");
+    let mut line = run
+        .stdout
+        .lines()
+        .find(|l| l.split('\t').count() == 3)
+        .unwrap_or_default()
+        .split('\t');
+    let cook = line.next().unwrap_or_default().to_owned();
+    let pane = line.next().unwrap_or_default().to_owned();
+    (cook, pane)
+}
+
+#[test]
+fn a_worker_whose_record_is_unreadable_is_not_the_owner() {
+    let k = Kitchen::on_github();
+    k.start();
+    reviewed_604(&k);
+    let (cook, _) = hiding_cook(&k);
+    k.kitchn(&["expedite", "--post", "604"]).ok("ask to post");
+    let record = k.kr_home().join("tasks").join(&cook).join("meta.json");
+    assert!(fs::write(&record, "{ cut sho").is_ok());
+
+    assert!(fs::write(k.fakes().join("try-to-post"), "").is_ok());
+    let hidden = wait_for("the hidden cook's try", || k.cleared().pop());
+    let stderr = hidden["stderr"].as_str().unwrap_or_default();
+    let why = "cannot tell who is calling";
+    let code = hidden["code"].as_i64().and_then(|c| i32::try_from(c).ok());
+    refused(&k, "the hidden cook", code, stderr, why);
+    // The owner is refused too, and told which record to repair.
+    let run = k.kitchn(&POST);
+    refused(&k, "the owner", run.code, &run.stderr, why);
+    assert!(run.stderr.contains(&cook), "{}", run.stderr);
+}
+
+#[test]
+fn a_worker_never_posts_whoever_it_says_it_is() {
+    let k = Kitchen::on_github();
+    k.start();
+    reviewed_604(&k);
+    let (cook, pane) = hiding_cook(&k);
+    k.kitchn(&["expedite", "--post", "604"]).ok("ask to post");
+
+    for (who, task) in [
+        ("the cook", cook.as_str()),
+        ("the cook without KR_TASK", ""),
+        ("the cook as the board", "shop-board"),
+    ] {
+        let run = k.kitchn_from_pane(task, &pane, &POST);
+        refused(&k, who, run.code, &run.stderr, "is a worker");
+    }
+    assert!(fs::write(k.fakes().join("try-to-post"), "").is_ok());
+    let hidden = wait_for("the hidden cook's try", || k.cleared().pop());
+    refused(
+        &k,
+        "the hidden cook",
+        hidden["code"].as_i64().and_then(|c| i32::try_from(c).ok()),
+        hidden["stderr"].as_str().unwrap_or_default(),
+        "is a worker",
+    );
+    let given = k.answers_given("shop-sous");
+    assert_eq!(given.len(), 4, "refused answers are noted: {given:#?}");
+    assert!(
+        given.iter().all(|g| g["from"] == cook.as_str()),
+        "with who gave them: {given:#?}"
+    );
+}
+
+#[test]
+fn neither_the_sous_chef_the_watcher_nor_an_unknown_caller_posts() {
+    let k = Kitchen::on_github();
+    k.start();
+    reviewed_604(&k);
+    k.kitchn(&["expedite", "--post", "604"]).ok("ask to post");
+    let (pane, _) = sous_panes(&k);
+
+    let owner_only = "only the owner answers Q1";
+    let relayed = "a post is never relayed";
+    for (task, args, why) in [
+        ("shop-sous", &["--by", "owner"][..], owner_only),
+        ("shop-board", &["--by", "owner"], owner_only),
+        ("shop-sous", &["--by", "sous-chef"], owner_only),
+        ("shop-sous", &["--relayed"], relayed),
+        ("shop-sous", &["--by", "owner", "--relayed"], relayed),
+    ] {
+        // By its words or its number, the option is the same.
+        for text in ["post", "1"] {
+            let mut all = vec!["answer", "--q", "1"];
+            all.extend(args);
+            all.extend(["shop-sous", text]);
+            let run = k.kitchn_from_pane(task, &pane, &all);
+            refused(
+                &k,
+                &format!("{task} {args:?} {text}"),
+                run.code,
+                &run.stderr,
+                why,
+            );
+        }
+    }
+
+    k.watcher_kitchn(None, &["heartbeat", "--confirm"])
+        .ok("the watcher's heartbeat");
+    assert!(posts(&k).is_empty(), "the heartbeat posted");
+    assert!(question(&k, 1)["answered_at"].is_null());
+
+    // Rex not saying what a pane runs, kitchn cannot tell who answers.
+    k.refuse("block call");
+    let run = k.kitchn(&POST);
+    let why = "cannot tell who is answering";
+    refused(&k, "an unknown caller", run.code, &run.stderr, why);
+}
+
+#[test]
+fn the_owner_posts_on_the_board_and_the_sous_chef_hears_of_it() {
+    let k = Kitchen::on_github();
+    k.start();
+    k.sous_ready("shop");
+    reviewed_604(&k);
+    k.kitchn(&["expedite", "--post", "604"]).ok("ask to post");
+    let (sous_pane, board_pane) = sous_panes(&k);
+
+    let run = k
+        .kitchn_from_pane("shop-board", &board_pane, &POST)
+        .ok("the owner's answer on the board");
+    // The board reads this line as "sent".
+    assert!(
+        run.stdout
+            .lines()
+            .any(|l| l == "answered Q1 of the sous-chef: post"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(posts(&k).len(), 1);
+    wait_for("the sous-chef to hear of the post", || {
+        k.pane(&sous_pane)?
+            .input()
+            .contains("(Q1): post | posted: the review of #604 is review")
+            .then_some(())
+    });
+    let given = k.answers_given("shop-sous");
+    let last = given.last().cloned().unwrap_or_default();
+    assert_eq!(
+        (&last["channel"], &last["from"], &last["pane"], &last["q"]),
+        (
+            &json!("board"),
+            &json!("shop-board"),
+            &json!(board_pane),
+            &json!(1)
+        ),
+        "{last}"
+    );
+}
+
+#[test]
+fn a_relayed_no_closes_a_post_question_and_the_owner_s_no_reaches_the_sous_chef() {
+    let k = Kitchen::on_github();
+    k.start();
+    k.sous_ready("shop");
+    reviewed_604(&k);
+    let sous_pane = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let input = || k.pane(&sous_pane).map(|p| p.input()).unwrap_or_default();
+
+    k.kitchn(&["expedite", "--post", "604"]).ok("ask to post");
+    k.kitchn_from_pane(
+        "shop-sous",
+        &sous_pane,
+        &["answer", "--relayed", "--q", "1", "shop-sous", "don't post"],
+    )
+    .ok("a relayed no");
+    assert!(question(&k, 1)["answered_at"].is_string());
+    assert!(!input().contains("(Q1)"), "a relay is typed back");
+
+    k.kitchn(&["expedite", "--post", "604"]).ok("ask again");
+    k.kitchn(&[
+        "answer",
+        "--by",
+        "owner",
+        "--q",
+        "2",
+        "shop-sous",
+        "don't post",
+    ])
+    .ok("the owner's no from a terminal");
+    wait_for("the sous-chef to hear the no", || {
+        input()
+            .contains("(Q2): don't post | not posted: the review of #604 stays here")
+            .then_some(())
+    });
+    assert!(posts(&k).is_empty());
+    let last = k.answers_given("shop-sous").pop().unwrap_or_default();
+    assert_eq!(last["channel"], "command");
+    assert!(last["from"].is_null(), "{last}");
 }
 
 #[test]

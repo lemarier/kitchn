@@ -27,6 +27,7 @@ use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, MarkedDone, RexCli, TaskMeta, TaskState, output_path, state_of};
 use serde::{Deserialize, Serialize};
 
+use crate::ask::AnswerBy;
 use crate::change_head::ChangeHead;
 use crate::expedite::Prepared;
 use crate::repo::Repo;
@@ -286,15 +287,22 @@ pub fn open_questions(home: &Home, name: &str) -> Vec<u32> {
 }
 
 /// Acts on the owner's answer to the desk's question `n` of the sous-chef
-/// `name`.
+/// `name`, and says what came of it.
 ///
 /// # Errors
 /// When the question is no longer the desk's or its action fails.
-pub fn answer(home: &Home, rex: &RexCli, name: &str, n: u32, text: &str, by: &str) -> Result<()> {
+pub fn answer(
+    home: &Home,
+    rex: &RexCli,
+    name: &str,
+    n: u32,
+    text: &str,
+    by: AnswerBy,
+) -> Result<String> {
     if post::answered(home, name, Some(n)).is_some() {
         post::answer(home, name, n, text, by)
     } else if watch::answered(home, name, Some(n)).is_some() {
-        watch::answer(home, rex, name, n, text, by)
+        watch::answer(home, rex, name, n, text, by.recorded())
     } else {
         bail!("Q{n} is not a review desk question")
     }

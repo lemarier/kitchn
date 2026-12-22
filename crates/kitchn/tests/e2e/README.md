@@ -80,7 +80,8 @@ a line, exit with a code (an interactive agent's exit code is what Rex's
 `process` then reports), commit a file (under a message
 of the rule's own, if it gives one), write `.kr-report.md` naming the head, run `kitchn`
 (`ping`, `ask`, `remember`…), optionally as a tool call its hooks log
-(`kitchn hook pre` and `post`), end a turn through the real `kitchn hook stop`
+(`kitchn hook pre` and `post`) or with `KR_TASK` and `REX_BLOCK` cleared
+(`cleared.jsonl`, `Kitchen::cleared`), end a turn through the real `kitchn hook stop`
 (its answer goes to `stops.jsonl`, `Kitchen::stops`), report its context
 through `kitchn statusline`, run the session-start hook that follows a
 compaction (its output goes to `compactions.jsonl`), run a subagent of its

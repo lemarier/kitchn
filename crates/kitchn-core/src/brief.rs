@@ -1220,12 +1220,14 @@ mod tests {
     }
 
     #[test]
-    fn cooks_and_fix_rounds_repair_their_commits_with_fixups() {
+    fn cooks_and_fix_rounds_fold_repairs_and_report_the_landing_checks() {
         for (name, text) in every_brief("") {
             let rule = text.contains("`git commit --fixup=<sha>`, naming");
             let asked = text.contains("a `git commit --fixup=<sha>`, never a new fix commit");
             let cook = matches!(name, "cook.md" | "fix.md");
             assert_eq!((rule, asked), (cook, cook), "{name}");
+            let report = text.contains("Landing checks: <the line `kitchn land");
+            assert_eq!(report, cook, "{name}: the report names the checks' result");
         }
     }
 

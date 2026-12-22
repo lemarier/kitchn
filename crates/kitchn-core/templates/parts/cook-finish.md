@@ -9,6 +9,7 @@ Outcome: draft | done | partial | blocked
 Head: <40-hex sha of your last commit>
 Acceptance: <each criterion: met / not met, with evidence>
 Checks: <commands run and their results>
+Landing checks: <the line `kitchn land {{ task_id }} --commits` printed at this head, or each reason it gave>
 Self-check: <one line per question above: - Base: …>
 Inspection: <per round: the verdict, then each finding fixed (commit) or declined (why)>
 Limitations: <what is unverified or left out>
@@ -17,6 +18,9 @@ Limitations: <what is unverified or left out>
 1. When you believe the work is done and committed, run
    `{{ kitchn }} rebase {{ task_id }}`: it puts your branch on its target's
    current head when that rebases cleanly, and says what to do on a conflict.
+   Then run `{{ kitchn }} land {{ task_id }} --commits`: every check landing
+   makes itself, with no agent and no push. Fix what it names and run it
+   again until it passes: nothing it can find may wait for the landing.
    Then answer the self-check and write the report with `Outcome: draft` and
    the head it printed. `kitchn inspect` refuses a report without an answer
    to each self-check question.
@@ -41,4 +45,5 @@ Limitations: <what is unverified or left out>
 4. If you changed code, inspect once more (step 2). Never more than two rounds:
    if the second round still finds problems, stop and list them as open.
 5. Write the final report: `Outcome: done` (or partial / blocked), the
-   Inspection section filled in, the head after your last commit. Then stop.
+   Inspection section filled in, the head after your last commit, and the
+   landing checks' line from a run at that head. Then stop.

@@ -264,8 +264,12 @@ others, so a commit that passed is skipped. The branches of a batch take turns
 in two clean checkouts, two branches at once, and each commit builds only what
 changed since the one before it; the default check builds in a folder kitchn
 removes afterwards, whatever `CARGO_TARGET_DIR` says. A failure
-names the commit and shows the output, before any agent runs. A cook runs the
-same check on its branch with `--commits`, which pushes nothing.
+names the commit and shows the output, before any agent runs.
+
+A cook runs all of these on its branch with `--commits` before it reports,
+but what needs the sous-chef's review or the combined head: no agent runs and
+nothing is pushed. A branch behind the target must also rebase onto it without
+a conflict. Its report names the result.
 
 Then the pass, a read-only agent, judges the history. A send back blocks
 the push and tells the sous-chef, as does a failed run or a missing

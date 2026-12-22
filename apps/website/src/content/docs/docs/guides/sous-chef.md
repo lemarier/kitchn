@@ -94,6 +94,7 @@ Outcome: draft | done | partial | blocked
 Head: <the commit after its last change>
 Acceptance: <each criterion: met / not met, with evidence>
 Checks: <commands run and their results>
+Landing checks: <what `kitchn land <task> --commits` printed at that commit>
 Inspection: <per round: the verdict, then each finding fixed or declined>
 Limitations: <what is unverified or left out>
 ```

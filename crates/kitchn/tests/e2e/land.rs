@@ -253,6 +253,14 @@ fn a_fixup_commit_lands_folded_into_the_commit_it_repairs() {
     let checked = k
         .kitchn_as(&id, &["land", &id, "--commits"])
         .ok("the cook's own check");
+    assert!(
+        checked
+            .stdout
+            .contains("2 commits pass landing's fixed checks for origin/main"),
+        "folded: {}",
+        checked.stdout
+    );
+    assert!(pass_runs(&k).is_empty(), "no agent runs for it");
     let run = k.kitchn(&["land", &id]).ok("kitchn land");
     assert!(
         run.stdout.contains("landed: 2 commits onto main"),

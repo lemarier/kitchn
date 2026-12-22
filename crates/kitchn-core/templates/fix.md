@@ -56,11 +56,13 @@ Outcome: done | partial | blocked
 Head: <40-hex sha of your last commit>
 Acceptance: <each criterion: met / not met, with evidence>
 Checks: <commands run and their results>
+Landing checks: <the line `kitchn land {{ task_id }} --commits` printed at this head, or each reason it gave>
 Self-check: <one line per question above: - Base: …>
 Inspection: <none this round: the sous-chef starts it if due>
 Limitations: <what is unverified or left out>
 ```
 
-When the work is committed, run `{{ kitchn }} rebase {{ task_id }}`, answer the
-self-check, and write the report with the head it printed. Then stop.
+When the work is committed, run `{{ kitchn }} rebase {{ task_id }}`, then
+`{{ kitchn }} land {{ task_id }} --commits` until it passes, answer the
+self-check, and write the report with the head the rebase printed. Then stop.
 {% else %}{% include "parts/cook-finish.md" %}{% endif %}{% include "parts/landing.md" %}

@@ -11,3 +11,5 @@
 - `kitchn land` refuses a commit not made, committed and signed as the
   project's identity (git's own settings while it has none). An adopted
   pull request keeps its authors.
+- `kitchn land <task> --commits` runs every check landing makes itself.
+  Cooks run it before they report, and the report names its result.

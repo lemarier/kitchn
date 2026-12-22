@@ -1,15 +1,19 @@
 //! The per-commit check: a fast command `kitchn land` runs on every commit
 //! of a branch before the pass, so a commit that is not formatted or does
-//! not build is named by a machine, not looked for in diffs. A cook runs
-//! the same one with `kitchn land <task> --commits`.
+//! not build is named by a machine, not looked for in diffs; and
+//! `kitchn land <task> --commits`, with which a cook runs it and the other
+//! checks landing makes itself.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use kitchn_core::{Home, TaskMeta};
 
-use super::{Checks, ChecksPassed, Env, NotPassed, Policy, Run, Scratch, git, shell, short};
+use super::{
+    Checks, ChecksPassed, Env, NotPassed, Policy, Run, Scratch, git, is_ancestor, shell, short,
+};
 
 /// The check of a Rust repository that sets none.
 pub const RUST: &str = "cargo fmt --all --check && cargo check --all-targets -q";
@@ -198,89 +202,76 @@ fn move_to(dir: &Path, sha: &str) -> Result<String> {
         .to_owned())
 }
 
-/// `kitchn land <task> --commits`: the per-commit check on `cook`'s branch,
-/// its fixups folded as landing folds them, from where it left `onto`
-/// (default: its base) on origin. Origin is asked, as landing asks it, for
-/// that branch and for what of the cook's own is pushed. Pushes and records nothing but the passes. The line to print;
-/// `Err` inside names the commit that does not pass.
+/// `kitchn land <task> --commits`: every check landing makes itself before
+/// the pass ([`super::fixed_checks`]), on `cook`'s branch as it is, reviewed
+/// or not, for landing on `onto` (default: its base). Pushes nothing, runs
+/// no agent, and records nothing but the per-commit passes. The line to
+/// print and report; `Err` inside is each reason it would not land.
 ///
 /// # Errors
 /// When the branch cannot be read, origin does not answer or has no such
-/// branch, or the check cannot run.
+/// branch, or a check cannot run.
 pub(super) fn check_branch(
     home: &Home,
     cook: &TaskMeta,
     onto: Option<&str>,
     policy: &Policy,
     git_env: &Env,
-) -> Result<std::result::Result<String, String>> {
+) -> Result<std::result::Result<String, Vec<String>>> {
     let id = &cook.id;
-    let wt = cook
-        .worktree
-        .as_deref()
-        .with_context(|| format!("{id} has no worktree"))?;
-    let branch = cook
-        .branch
-        .as_deref()
-        .with_context(|| format!("{id} has no branch"))?;
-    let until = policy.until;
-    let origin = super::batch::look(
-        wt,
-        &super::target_branch(cook, onto)?,
-        git_env,
-        until,
-        &[branch],
-    )?;
-    let base = format!("origin/{}", origin.onto);
+    let (wt, branch) = super::checkout_of(cook)?;
+    let onto = super::target_branch(cook, onto)?;
+    let origin = super::batch::look(&wt, &onto, git_env, policy.until, &[branch.as_str()])?;
     let target = origin
         .target
-        .with_context(|| format!("origin has no branch {}", origin.onto))?;
-    let head = super::commit_of(wt, &format!("refs/heads/{branch}"))?;
-    let fork = git(wt, &[], &["merge-base", &target, &head])
-        .with_context(|| format!("finding where {branch} left {base}"))?;
-    let range = super::fold::Range {
-        wt,
-        base: fork.trim(),
-        head: &head,
-        pushed: origin.pushed.get(branch).map(String::as_str),
-    };
-    let head = match super::fold::folded(home, id, &range, until)? {
-        Ok(head) => head,
+        .as_deref()
+        .with_context(|| format!("origin has no branch {onto}"))?;
+    let checkouts = Checkouts::new(home.task_dir(id).join("commit-check"), 1);
+    let checked = super::fixed_checks(home, policy, cook, &origin, target, None, &checkouts)?;
+    let (c, passed) = match checked {
+        Ok(done) => done,
         Err(why) => return Ok(Err(why)),
     };
-    let list = git(
-        wt,
-        &[],
-        &["rev-list", "--reverse", &format!("{}..{head}", fork.trim())],
-    )?;
-    let commits: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
-    let checks = Checks {
-        home,
-        task: id,
-        wt,
-        env: &policy.env,
-        until,
-    };
-    let checkouts = Checkouts::new(home.task_dir(id).join("commit-check"), 1);
-    let passed = match checks.commits(&checkouts, &commits, policy.commit_check.as_deref()) {
-        Ok(passed) => passed,
-        Err(NotPassed::Failed(why)) => return Ok(Err(why)),
-        Err(NotPassed::Unknown(why)) => bail!(why),
-    };
-    let checked = passed.ran.saturating_add(passed.cached);
-    Ok(Ok(if commits.is_empty() {
-        format!("{id}: no commits since {base}")
-    } else if checked == 0 {
-        format!(
-            "{id}: no commit check to run: set commitCheckCommand (kitchn config edit), or have a Cargo.toml"
-        )
+    let behind = !is_ancestor(&wt, target, &c.head)?;
+    if behind {
+        // As the batch does it, so a conflict is known before landing.
+        let scratch = Scratch::new(&wt, &home.task_dir(id).join("commit-rebase"), &c.head)?;
+        let left = policy.until.saturating_duration_since(Instant::now());
+        let who = crate::identity::rewrite_env(home, &scratch.dir);
+        let rebased = crate::rebase::replay(&scratch.dir, &c.head, target, left, &who)?;
+        if let Err(why) = rebased {
+            return Ok(Err(vec![format!(
+                "{} is behind origin/{onto} ({}) and does not rebase onto it: {why}",
+                short(&c.own),
+                short(target)
+            )]));
+        }
+    }
+    let own = short(&c.own);
+    if c.commits.is_empty() {
+        return Ok(Ok(format!(
+            "{id} at {own}: no commits to land on origin/{onto}"
+        )));
+    }
+    let built = passed.ran.saturating_add(passed.cached);
+    let per_commit = if built == 0 {
+        "no commit check to run: set commitCheckCommand (kitchn config edit), or have a Cargo.toml"
+            .to_owned()
     } else {
         format!(
-            "{id}: {checked} of {} commits checked since {base}, all passing ({} already known)",
-            commits.len(),
+            "commit check passed on {built} ({} already known)",
             passed.cached
         )
-    }))
+    };
+    Ok(Ok(format!(
+        "{id} at {own}: {} pass landing's fixed checks for origin/{onto}{}; {per_commit}",
+        super::commits_said(c.commits.len()),
+        if behind {
+            " (behind it: landing rebases them)"
+        } else {
+            ""
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -555,19 +546,120 @@ mod tests {
             check_branch(&k.home, &k.cook, None, &with(setting), &[])
                 .unwrap_or_else(|e| unreachable!("{e:#}"))
         };
-        let said = run(Some("true")).unwrap_or_else(|e| unreachable!("{e}"));
+        let said = run(Some("true")).unwrap_or_else(|e| unreachable!("{e:?}"));
         assert!(
-            said.contains("3 of 3 commits checked since origin/main"),
+            said.contains(
+                "3 commits pass landing's fixed checks for origin/main; commit check passed on 3"
+            ),
             "{said}"
         );
         let why = run(Some("test ! -f bad.txt")).err().unwrap_or_default();
-        assert!(why.starts_with(short(&bad)), "{why}");
-        let none = run(None).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(why.len() == 1 && why[0].starts_with(short(&bad)), "{why:?}");
+        let none = run(None).unwrap_or_else(|e| unreachable!("{e:?}"));
         assert!(none.contains("no commit check to run"), "{none}");
         assert_eq!(k.remote_main(), before);
         assert!(
             check_branch(&k.home, &k.cook, Some("gone"), &with(None), &[]).is_err(),
             "a branch origin does not have"
+        );
+    }
+
+    #[test]
+    fn a_cook_hears_all_that_landing_would_refuse() {
+        use super::super::tests::sh;
+        let k = Kit::new();
+        let check = |cook: &TaskMeta| {
+            let policy = Policy {
+                deny_names: vec!["Acme".into()],
+                ..policy()
+            };
+            check_branch(&k.home, cook, None, &policy, &[])
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert!(check(&k.cook).is_ok(), "its control");
+        let token = format!("ghp_{}", "a1".repeat(18));
+        sh(&k.wt, &["config", "commit.gpgsign", "true"]);
+        std::fs::write(k.wt.join("key.txt"), token).unwrap_or_else(|e| unreachable!("{e}"));
+        sh(&k.wt, &["add", "key.txt"]);
+        sh(
+            &k.wt,
+            &[
+                "commit",
+                "-q",
+                "--author=Someone <else@acme.test>",
+                "-m",
+                "Add the acme key",
+            ],
+        );
+        k.reviewed();
+        let bad = short(&k.head()).to_owned();
+        let why = check(&k.cook).err().unwrap_or_default();
+        for want in [
+            "is by Someone <else@acme.test>, not t <t@t>",
+            "is not signed",
+            "not a Conventional Commit",
+            "names \"Acme\"",
+            "looks like a GitHub token",
+        ] {
+            assert!(
+                why.iter().any(|w| w.starts_with(&bad) && w.contains(want)),
+                "{want}: {why:?}"
+            );
+        }
+        // Not reviewed yet is no reason, and landing gives the same ones.
+        let landed = {
+            let cook = k
+                .home
+                .load(&k.cook.id)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            let policy = Policy {
+                deny_names: vec!["Acme".into()],
+                ..policy()
+            };
+            let out = land_in(&k.home, &cook, None, false, &policy, &[], |_, _| {
+                unreachable!("the pass never runs")
+            });
+            out.unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert_eq!(landed, Outcome::Refused(why));
+    }
+
+    #[test]
+    fn a_branch_behind_its_target_passes_only_if_landing_can_rebase_it() {
+        let check = |k: &Kit| {
+            check_branch(&k.home, &k.cook, None, &policy(), &[])
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        let k = Kit::new();
+        k.main_moves("news.txt", "news\n");
+        let said = check(&k).unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(said.contains("landing rebases them"), "{said}");
+        // Its commits on origin cannot be rebased.
+        super::super::tests::sh(&k.wt, &["push", "-q", "origin", "cook"]);
+        let why = check(&k).err().unwrap_or_default();
+        assert!(
+            why.len() == 1 && why[0].contains("cannot be rebased"),
+            "{why:?}"
+        );
+        let k = Kit::new();
+        k.main_moves("basket.txt", "their basket\n");
+        let why = check(&k).err().unwrap_or_default();
+        assert!(
+            why.len() == 1 && why[0].contains("conflicts in basket.txt"),
+            "{why:?}"
+        );
+    }
+
+    #[test]
+    fn a_cook_hears_that_its_base_was_taken_out_of_the_target() {
+        let (k, a, _) = super::super::tests::target_replaced(false);
+        let why = check_branch(&k.home, &k.cook, None, &policy(), &[])
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            why.len() == 1 && why[0].contains(&format!("no longer has {}", short(&a))),
+            "{why:?}"
         );
     }
 
@@ -587,10 +679,13 @@ mod tests {
         let checked = check_branch(&k.home, &k.cook, None, &policy(), &[])
             .unwrap_or_else(|e| unreachable!("{e:#}"));
         let why = checked.err().unwrap_or_default();
-        assert!(why.contains("not pushed yet"), "{why}");
+        assert!(
+            why.len() == 1 && why[0].contains("not pushed yet"),
+            "{why:?}"
+        );
         sh(&k.wt, &["update-ref", "-d", "refs/remotes/origin/cook"]);
         let (landed, judged) = land(&k, None);
-        assert_eq!(landed, Outcome::Refused(vec![why]), "landing says the same");
+        assert_eq!(landed, Outcome::Refused(why), "landing says the same");
         assert!(!judged);
         // An origin that does not answer is an error, not "nothing pushed".
         sh(&k.wt, &["remote", "set-url", "origin", "/no/such/remote"]);

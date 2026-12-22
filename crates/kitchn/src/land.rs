@@ -50,8 +50,10 @@ pub struct LandArgs {
     /// twice: before that the pass decides.
     #[arg(long, value_name = "WHY", conflicts_with = "reviewed")]
     pub decided: Option<String>,
-    /// Only run the per-commit check on the branch's commits, as landing
-    /// does before the pass; push nothing.
+    /// Run every check landing runs before the pass on the branch, reviewed
+    /// or not: its commits' authors, signatures, messages, names and
+    /// secrets, whether its fixups fold and it rebases onto the target, and the
+    /// per-commit check. No agent runs, and nothing is pushed.
     #[arg(long, conflicts_with_all = ["dry_run", "reviewed", "decided"])]
     pub commits: bool,
     /// Every cook of this repository reviewed for `--onto` whose branch is
@@ -992,16 +994,16 @@ fn built_on(wt: &Path, onto: &str, head: &str) -> Result<Option<String>> {
 }
 
 /// Why landing `head` could bring back commits origin's `onto`, now at
-/// `target`, no longer has: the one it was built on is gone from there, or
+/// `target`, no longer has: `base`, which it was built on, is gone from there, or
 /// is not known for a branch that has to be rebased.
 fn brings_back(
-    cook: &TaskMeta,
+    cook: &TaskId,
+    base: Option<&str>,
     wt: &Path,
     (onto, target): (&str, &str),
     head: &str,
 ) -> Result<Option<String>> {
-    let base = cook.extra_str(REVIEWED_BASE);
-    if let Some(base) = &base
+    if let Some(base) = base
         && is_ancestor(wt, base, head)?
     {
         return Ok((!is_ancestor(wt, base, target)?).then(|| {
@@ -1019,7 +1021,7 @@ fn brings_back(
             "{} is behind origin/{onto} ({}), and its review does not say which commits are its own: review it again, then kitchn land {} --reviewed <sha>",
             short(head),
             short(target),
-            cook.id
+            cook
         )
     }))
 }
@@ -1095,44 +1097,150 @@ struct Checked {
     commits: Vec<Commit>,
 }
 
-/// The per-commit check on `commits` of `cook`'s branch. `Err` inside names
-/// the one that does not pass.
-///
-/// # Errors
-/// When it could not run: nothing is known of the commits then.
-fn machine_check(
-    b: &batch::Batch<'_>,
-    cook: &TaskMeta,
+/// Why landing `head` would rewrite commits already on origin: the cook
+/// rewrote what is `pushed` of its branch, or the branch is behind `onto`,
+/// at `target`, and would have to be rebased with them.
+fn rewrites_pushed(
     wt: &Path,
-    commits: &[Commit],
-    checkouts: &commits::Checkouts,
-) -> Result<std::result::Result<(), String>> {
-    let checks = Checks {
-        home: b.home,
-        task: &cook.id,
-        wt,
-        env: &b.policy.env,
-        until: b.policy.until,
+    (onto, target): (&str, &str),
+    (branch, pushed): (&str, Option<&str>),
+    head: &str,
+) -> Result<Vec<String>> {
+    let mut refused = Vec::new();
+    let Some(p) = pushed else {
+        return Ok(refused);
     };
-    let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
-    match checks.commits(checkouts, &shas, b.policy.commit_check.as_deref()) {
-        Ok(_) => Ok(Ok(())),
-        Err(NotPassed::Failed(why)) => Ok(Err(why)),
-        Err(NotPassed::Unknown(why)) => bail!(why),
+    if !is_ancestor(wt, p, head)? {
+        refused.push(format!(
+            "origin/{branch} ({}) has commits {} rewrote: pushed commits are never rewritten",
+            short(p),
+            short(head)
+        ));
     }
+    // A branch behind the target is rebased onto it with the batch, unless
+    // that would rewrite commits on origin: said before an agent runs.
+    if !is_ancestor(wt, target, head)? && !is_ancestor(wt, p, target)? {
+        refused.push(format!(
+            "{} is behind origin/{onto} ({}) and its commits are on origin/{branch}, so it cannot be rebased: pushed commits are never rewritten",
+            short(head),
+            short(target)
+        ));
+    }
+    Ok(refused)
 }
 
-/// The fixed layer: everything kitchn checks itself about one branch
-/// before the pass, but the repository's checks, which run once for the
-/// batch. `Err` inside is what it came to instead: refused, or landed by a
-/// kitchn that was cut short.
-fn fixed_layer(
-    b: &batch::Batch<'_>,
+/// Every check kitchn makes itself on `cook`'s branch before the pass, on
+/// top of `target`, `origin`'s head: landing and `--commits` share it. With
+/// `reviewed`, the branch must hold that tree and something to land. `Err`
+/// inside is each reason it does not land.
+///
+/// # Errors
+/// When git or the per-commit check cannot run: nothing is known then.
+fn fixed_checks(
+    home: &Home,
+    policy: &Policy,
     cook: &TaskMeta,
     origin: &batch::Origin,
+    target: &str,
+    reviewed: Option<&str>,
     checkouts: &commits::Checkouts,
-) -> Result<std::result::Result<Checked, Outcome>> {
-    let (home, policy, onto) = (b.home, b.policy, &origin.onto);
+) -> Result<std::result::Result<(Checked, commits::Passed), Vec<String>>> {
+    let onto = &origin.onto;
+    let (wt, branch) = checkout_of(cook)?;
+    let own = commit_of(&wt, &format!("refs/heads/{branch}"))?;
+    let pushed = origin.pushed.get(&branch).cloned();
+
+    let range = fold::Range {
+        wt: &wt,
+        base: target,
+        head: &own,
+        pushed: pushed.as_deref(),
+    };
+    let head = match fold::folded(home, &cook.id, &range, policy.until)? {
+        Ok(head) => head,
+        Err(why) => return Ok(Err(vec![why])),
+    };
+
+    let mut refused = Vec::new();
+    if let Some(reviewed) = reviewed
+        && tree_of(&wt, &head)? != tree_of(&wt, reviewed)?
+    {
+        refused.push(format!(
+            "the tree at {} is not the reviewed one ({}): review it again, then kitchn land {} --reviewed <sha>",
+            short(&head),
+            short(reviewed),
+            cook.id
+        ));
+    }
+    let base = match reviewed {
+        Some(_) => cook.extra_str(REVIEWED_BASE),
+        None => built_on(&wt, onto, &own)?,
+    };
+    refused.extend(brings_back(
+        &cook.id,
+        base.as_deref(),
+        &wt,
+        (onto, target),
+        &own,
+    )?);
+    refused.extend(rewrites_pushed(
+        &wt,
+        (onto, target),
+        (&branch, pushed.as_deref()),
+        &head,
+    )?);
+    let merges = merges_in(&wt, target, &head)?;
+    refused.extend(merges.iter().cloned());
+    let commits = if merges.is_empty() {
+        read_commits(&wt, target, &head)?
+    } else {
+        Vec::new()
+    };
+    if reviewed.is_some() && merges.is_empty() && commits.is_empty() {
+        refused.push(format!(
+            "origin/{onto} already has {}: nothing to land",
+            short(&head)
+        ));
+    }
+    if !commits.is_empty() {
+        refused.extend(identity::problems(home, &wt, cook, target, &head)?);
+    }
+    refused.extend(
+        land_checks::check(&commits, &policy.deny_names)
+            .iter()
+            .map(ToString::to_string),
+    );
+    if !refused.is_empty() {
+        return Ok(Err(refused));
+    }
+    let checks = Checks {
+        home,
+        task: &cook.id,
+        wt: &wt,
+        env: &policy.env,
+        until: policy.until,
+    };
+    let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
+    let passed = match checks.commits(checkouts, &shas, policy.commit_check.as_deref()) {
+        Ok(passed) => passed,
+        Err(NotPassed::Failed(why)) => return Ok(Err(vec![why])),
+        // Nothing is known of the commits: not a refusal of them.
+        Err(NotPassed::Unknown(why)) => bail!(why),
+    };
+    let checked = Checked {
+        wt,
+        pushed,
+        onto: onto.clone(),
+        own,
+        head,
+        target: target.to_owned(),
+        commits,
+    };
+    Ok(Ok((checked, passed)))
+}
+
+/// `cook`'s worktree and branch.
+fn checkout_of(cook: &TaskMeta) -> Result<(PathBuf, String)> {
     let wt = cook
         .worktree
         .clone()
@@ -1141,102 +1249,36 @@ fn fixed_layer(
         .branch
         .clone()
         .with_context(|| format!("{} has no branch", cook.id))?;
-    let own = commit_of(&wt, &format!("refs/heads/{branch}"))?;
+    Ok((wt, branch))
+}
+
+/// The fixed layer of a landing: the branch is reviewed, and passes
+/// [`fixed_checks`]; the repository's checks run once for the batch. `Err`
+/// inside is what it came to instead: refused, or landed by a kitchn that
+/// was cut short.
+fn fixed_layer(
+    b: &batch::Batch<'_>,
+    cook: &TaskMeta,
+    origin: &batch::Origin,
+    checkouts: &commits::Checkouts,
+) -> Result<std::result::Result<Checked, Outcome>> {
+    let (wt, _) = checkout_of(cook)?;
+    let onto = &origin.onto;
     let reviewed = match review_for(cook, &wt, onto)? {
         Ok(r) => r,
         Err(why) => return Ok(Err(Outcome::Refused(why))),
     };
-    let Some(target) = origin.target.clone() else {
+    let Some(target) = &origin.target else {
         return Ok(Err(Outcome::Refused(vec![format!(
             "origin has no branch {onto}: landing creates no branch"
         )])));
     };
-    if let Some(l) = batch::resumed(home, cook, &wt, onto, &target)? {
+    if let Some(l) = batch::resumed(b.home, cook, &wt, onto, target)? {
         return Ok(Err(Outcome::Landed(l)));
     }
-    let pushed = origin.pushed.get(&branch).cloned();
-
-    let range = fold::Range {
-        wt: &wt,
-        base: &target,
-        head: &own,
-        pushed: pushed.as_deref(),
-    };
-    let head = match fold::folded(home, &cook.id, &range, policy.until)? {
-        Ok(head) => head,
-        Err(why) => return Ok(Err(Outcome::Refused(vec![why]))),
-    };
-
-    let mut refused = Vec::new();
-    if tree_of(&wt, &head)? != tree_of(&wt, &reviewed)? {
-        refused.push(format!(
-            "the tree at {} is not the reviewed one ({}): review it again, then kitchn land {} --reviewed <sha>",
-            short(&head),
-            short(&reviewed),
-            cook.id
-        ));
-    }
-    if let Some(p) = &pushed
-        && !is_ancestor(&wt, p, &head)?
-    {
-        refused.push(format!(
-            "origin/{branch} ({}) has commits {} rewrote: pushed commits are never rewritten",
-            short(p),
-            short(&head)
-        ));
-    }
-    // The cook's own head: folding gives what the review names new hashes.
-    refused.extend(brings_back(cook, &wt, (onto, &target), &own)?);
-    // A branch behind the target is rebased onto it with the batch, unless
-    // that would rewrite commits on origin: said before an agent runs.
-    if let Some(p) = &pushed
-        && !is_ancestor(&wt, &target, &head)?
-        && !is_ancestor(&wt, p, &target)?
-    {
-        refused.push(format!(
-            "{} is behind origin/{onto} ({}) and its commits are on origin/{branch}, so it cannot be rebased: pushed commits are never rewritten",
-            short(&head),
-            short(&target)
-        ));
-    }
-    let merges = merges_in(&wt, &target, &head)?;
-    refused.extend(merges.iter().cloned());
-    let commits = if merges.is_empty() {
-        read_commits(&wt, &target, &head)?
-    } else {
-        Vec::new()
-    };
-    if merges.is_empty() && commits.is_empty() {
-        refused.push(format!(
-            "origin/{onto} already has {}: nothing to land",
-            short(&head)
-        ));
-    }
-    if !commits.is_empty() {
-        refused.extend(identity::problems(home, &wt, cook, &target, &head)?);
-    }
-    refused.extend(
-        land_checks::check(&commits, &policy.deny_names)
-            .iter()
-            .map(ToString::to_string),
-    );
-    if refused.is_empty()
-        && let Err(why) = machine_check(b, cook, &wt, &commits, checkouts)?
-    {
-        refused.push(why);
-    }
-    if !refused.is_empty() {
-        return Ok(Err(Outcome::Refused(refused)));
-    }
-    Ok(Ok(Checked {
-        wt,
-        pushed,
-        onto: onto.clone(),
-        own,
-        head,
-        target,
-        commits,
-    }))
+    let reviewed = Some(reviewed.as_str());
+    let checked = fixed_checks(b.home, b.policy, cook, origin, target, reviewed, checkouts)?;
+    Ok(checked.map(|(c, _)| c).map_err(Outcome::Refused))
 }
 
 /// What `pass` says of `c`, given the task's verdicts `since` it last
@@ -1578,7 +1620,7 @@ fn run_reviewed(home: &Home, cook: &TaskMeta, rev: &str, onto: Option<&str>) -> 
     Ok(())
 }
 
-/// `--commits`: the per-commit check alone.
+/// `--commits`: landing's own checks, for a cook to run before it reports.
 fn run_commits(
     home: &Home,
     cook: &TaskMeta,
@@ -1593,7 +1635,10 @@ fn run_commits(
             Ok(())
         }
         Err(why) => {
-            eprintln!("kitchn: {}: {why}", cook.id);
+            eprintln!("kitchn: {} would not land:", cook.id);
+            for w in why {
+                eprintln!("  - {w}");
+            }
             Err(crate::util::Exit(1).into())
         }
     }
@@ -2318,7 +2363,7 @@ mod tests {
     /// Main at `O-A`, the cook's own commit C on A, then main replaced by
     /// `O-B`: the kit, A and B. The review comes before the replacement, or
     /// after it was fetched.
-    fn target_replaced(reviewed_after: bool) -> (Kit, String, String) {
+    pub(super) fn target_replaced(reviewed_after: bool) -> (Kit, String, String) {
         let k = Kit::new();
         let a = k.main_moves("leak.txt", "a leak\n");
         sh(&k.wt, &["fetch", "-q", "origin"]);

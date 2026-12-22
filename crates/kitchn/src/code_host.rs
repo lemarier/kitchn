@@ -114,6 +114,16 @@ pub struct Change {
     pub checked_at: String,
 }
 
+/// A change request as one read gave it, with what did not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRead {
+    /// What was read; a part in `unread` is empty here.
+    pub change: Change,
+    /// Each part the code host did not give, and why: an empty list of
+    /// checks may be a failed read, not a change without checks.
+    pub unread: Vec<String>,
+}
+
 impl Change {
     /// Whether it is still open (a draft counts).
     #[must_use]
@@ -537,6 +547,14 @@ impl CodeHost {
     /// # Errors
     /// When there is no code host or it does not answer.
     pub fn change(&self, number: u64, checked_at: &str) -> Result<Change> {
+        self.change_read(number, checked_at).map(|r| r.change)
+    }
+
+    /// [`CodeHost::change`], with the parts that did not read.
+    ///
+    /// # Errors
+    /// When there is no code host or it does not answer.
+    pub fn change_read(&self, number: u64, checked_at: &str) -> Result<ChangeRead> {
         match self {
             Self::GitHub { slug, .. } => {
                 let json = self.gh(&[
@@ -548,29 +566,38 @@ impl CodeHost {
                     "--json",
                     crate::ci::FIELDS,
                 ])?;
-                Ok(crate::ci::from_github(&json, checked_at)?)
+                Ok(ChangeRead {
+                    change: crate::ci::from_github(&json, checked_at)?,
+                    unread: Vec::new(),
+                })
             }
             Self::GitLab { .. } => self.gitlab_change(number, checked_at),
-            Self::Azure(az) => az.change(number, checked_at),
+            Self::Azure(az) => az.change_read(number, checked_at),
             Self::Local { .. } => bail!("this repository has no pull requests"),
         }
     }
 
-    fn gitlab_change(&self, number: u64, checked_at: &str) -> Result<Change> {
+    fn gitlab_change(&self, number: u64, checked_at: &str) -> Result<ChangeRead> {
+        let mut unread = Vec::new();
         let mr = self.gitlab(&format!("merge_requests/{number}"))?;
         let jobs = mr
             .pointer("/head_pipeline/id")
             .and_then(serde_json::Value::as_u64)
             .and_then(|id| {
                 self.gitlab(&format!("pipelines/{id}/jobs?per_page=100"))
+                    .map_err(|e| unread.push(format!("its checks: {e:#}")))
                     .ok()
             })
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
         let approvals = self
             .gitlab(&format!("merge_requests/{number}/approvals"))
+            .map_err(|e| unread.push(format!("its approvals: {e:#}")))
             .ok();
-        Ok(gitlab_change(&mr, &jobs, approvals.as_ref(), checked_at))
+        Ok(ChangeRead {
+            change: gitlab_change(&mr, &jobs, approvals.as_ref(), checked_at),
+            unread,
+        })
     }
 
     /// A change request's unresolved review threads, as Markdown.

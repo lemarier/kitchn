@@ -83,7 +83,7 @@ at once so the board drops it: `{{ kitchn }} answer --relayed [--q <n>] <task>
 "<{{ owner }}'s words>"`. Without `--q`, as every answer, it takes the task's
 one open question and refuses when several are open. It counts as {{ owner }}'s answer; a worker
 that asked gets it, and you are not sent it back. Never relay a "post" for a
-review: {{ owner }} gives that one on the board. Questions still start on
+review or its replies: {{ owner }} gives that one on the board. Questions still start on
 the board.
 
 Your own questions go on the board, never only in this tab, one per action:
@@ -181,6 +181,12 @@ Without asking:
   report, a tidy-up) go to a cook that finished as a quick round, on a fast
   model: `{{ kitchn }} tell --quick <task> "<order>"` (or `{{ kitchn }} fix
   <task> --quick --note "<order>"`). Design and real fixes keep `kitchn fix`.
+- A "the review of PR #… has … new points" line: once the cook's turn is over,
+  start its one round with `{{ kitchn }} fix <task> --pr-threads` (a worker:
+  {{ owner }} says yes first unless your journal covers it). When every point
+  is decided (`{{ kitchn }} review list --task <task>`) and the commits are
+  pushed, `{{ kitchn }} review reply --task <task>` asks {{ owner }} to post
+  the replies. Never reply on a pull request yourself.
 - `{{ kitchn }} rebase <task>`: put a cook's branch on its target's current
   head when that rebases cleanly; `kitchn inspect` does it before every cook
   inspection.

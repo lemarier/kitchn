@@ -28,6 +28,7 @@ mod load;
 mod memory;
 mod messages;
 mod new_project;
+mod pr_review;
 mod questions;
 mod ready;
 mod refresh;

@@ -1,6 +1,7 @@
 //! What GitHub says about a repository, read once a tick and shared: one
 //! GraphQL query asks for the default branch's checks and for every open or
-//! attached pull request's checks, review and mergeability, and the answer
+//! attached pull request's checks, review, mergeability and how much was said
+//! on it ([`Activity`]), and the answer
 //! is kept in the house with when it was read. The heartbeat, the board and
 //! the watcher read that copy, so ten pull requests cost the one request
 //! that one does.
@@ -107,6 +108,33 @@ pub struct Pull {
     pub branch: String,
     /// Whether that branch is in a fork.
     pub fork: bool,
+    /// What was said on it.
+    #[serde(default)]
+    pub activity: Activity,
+}
+
+/// How much was said on a pull request, and the last of it: when it moves
+/// there is something new to read ([`crate::review`]), and nothing is read
+/// before. A reply in a review thread counts as a review, as GitHub has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Activity {
+    /// Its submitted reviews.
+    pub reviews: u64,
+    /// The last of them, by its id.
+    pub last_review: Option<String>,
+    /// The comments on its page.
+    pub comments: u64,
+    /// The last of them, by its id.
+    pub last_comment: Option<String>,
+}
+
+impl Activity {
+    /// Whether nobody said anything.
+    #[must_use]
+    pub const fn is_silent(&self) -> bool {
+        self.reviews == 0 && self.comments == 0
+    }
 }
 
 /// One read of a repository.
@@ -500,7 +528,9 @@ fn query(numbers: &[u64], branches: usize, lead: bool) -> String {
         "}}
 fragment Pull on PullRequest{number title url state isDraft headRefOid headRefName isCrossRepository
   reviewDecision mergeable additions deletions changedFiles
-  latestReviews(first:20){nodes{author{login} state}} statusCheckRollup{...Rollup}}
+  latestReviews(first:20){nodes{author{login} state}} statusCheckRollup{...Rollup}
+  reviews(last:1,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){totalCount nodes{id}}
+  comments(last:1){totalCount nodes{id}}}
 fragment Rollup on StatusCheckRollup{state contexts(first:100){totalCount nodes{
   ... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}",
     );
@@ -604,6 +634,28 @@ struct PullNode {
     changed_files: u64,
     latest_reviews: Option<Nodes<crate::ci::Review>>,
     status_check_rollup: Option<Rollup>,
+    /// The submitted ones: a draft review is its author's alone.
+    reviews: Option<Tail>,
+    comments: Option<Tail>,
+}
+
+/// How many a list holds, and its last.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Tail {
+    total_count: u64,
+    nodes: Vec<Id>,
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+impl Tail {
+    fn last(self) -> Option<String> {
+        self.nodes.into_iter().next_back().map(|n| n.id)
+    }
 }
 
 impl PullNode {
@@ -612,9 +664,17 @@ impl PullNode {
             .status_check_rollup
             .map(|r| r.checks(&format!("{}/checks", self.url)))
             .unwrap_or_default();
+        let reviews = self.reviews.unwrap_or_default();
+        let comments = self.comments.unwrap_or_default();
         Pull {
             branch: self.head_ref_name,
             fork: self.is_cross_repository,
+            activity: Activity {
+                reviews: reviews.total_count,
+                last_review: reviews.last(),
+                comments: comments.total_count,
+                last_comment: comments.last(),
+            },
             change: Change {
                 number: self.number,
                 title: self.title,
@@ -835,6 +895,8 @@ mod tests {
             "additions": 3, "deletions": 1, "changedFiles": 2,
             "latestReviews": {"nodes": [{"author": {"login": "dana"}, "state": "APPROVED"}]},
             "statusCheckRollup": rollup,
+            "reviews": {"totalCount": 2, "nodes": [{"id": "PRR_2"}]},
+            "comments": {"totalCount": 0, "nodes": []},
         })
     }
 
@@ -878,6 +940,15 @@ mod tests {
         assert_eq!(
             p.change.checked_at,
             crate::util::utc_from_unix(1_797_948_000)
+        );
+        assert_eq!(
+            p.activity,
+            Activity {
+                reviews: 2,
+                last_review: Some("PRR_2".to_owned()),
+                comments: 0,
+                last_comment: None,
+            }
         );
         let state = |n| s.pull(n).map(|p| p.change.state.clone());
         assert_eq!(state(12).as_deref(), Some("MERGED"));

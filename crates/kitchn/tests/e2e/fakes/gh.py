@@ -20,7 +20,13 @@ call answers from `answers.json` (a list of {"args": [...], "out": "..."},
 matched when every listed word is in the call), else fails like gh with no
 network would. kitchn's one status query (`query KitchnStatus`) answers from
 `pulls.json` and `default-branch.json`. A `gh-limit.json` makes GitHub refuse
-every call for its rate.
+every call for its rate, and one with "only" ("KitchnReview") just the
+calls holding that word.
+
+`reviews.json` ({"<number>": {"threads", "reviews", "comments"}}, GraphQL's
+own nodes) is what was said on each pull request: the status query counts it,
+`query KitchnReview` reads it, and kitchn's reply, resolve and comment writes
+change it, as GitHub would.
 """
 
 import fcntl
@@ -130,6 +136,10 @@ def destination(argv):
             owner = fields.get("o", fields.get("owner"))
             name = fields.get("n", fields.get("name"))
             repo = f"{owner}/{name}" if owner and name else ""
+            # A thread is named by its id alone: those of the fixtures.
+            said = (fixture("reviews.json") or {}).values()
+            if any(t["id"] == fields.get("t") for s in said for t in s.get("threads", [])):
+                repo = REPO
     if repo is None:
         repo = origin_repo()
     for prefix in ("https://", "http://", "github.com/"):
@@ -218,9 +228,84 @@ def rollup(checks):
     return {"state": state, "contexts": {"totalCount": len(checks), "nodes": checks}}
 
 
+def said_on(number):
+    """What `reviews.json` holds of a pull request."""
+    said = (fixture("reviews.json") or {}).get(str(number), {})
+    return {k: said.get(k, []) for k in ("threads", "reviews", "comments")}
+
+
+def tail(nodes):
+    return {"totalCount": len(nodes), "nodes": [{"id": n["id"]} for n in nodes[-1:]]}
+
+
+def page_of(comments, before):
+    """The hundred comments before index `before` (a cursor), as GraphQL pages."""
+    end = len(comments) if before is None else int(before)
+    start = max(0, end - 100)
+    return {"pageInfo": {"hasPreviousPage": start > 0, "startCursor": str(start)}, "nodes": comments[start:end]}
+
+
+def older_answer(argv):
+    """Answers `query KitchnOlder`."""
+    fields = api_parts(argv)[1]
+    page = page_of(said_on(fields["p"])["comments"], fields["c"])
+    print(json.dumps({"data": {"repository": {"pullRequest": {"comments": page}}}}))
+    return 0
+
+
+def said_answer(argv):
+    """Answers `query KitchnReview` from `reviews.json`."""
+    number = api_parts(argv)[1]["p"]
+    said = said_on(number)
+    threads = [{**t, "opening": {"nodes": t["comments"]["nodes"][:1]},
+                "comments": {"nodes": t["comments"]["nodes"][-50:]}} for t in said["threads"]]
+    states = {str(p["number"]): p.get("state") for p in fixture("pulls.json") or []}
+    print(json.dumps({"data": {"repository": {"pullRequest": {
+        "state": states.get(number) or "OPEN", "reviewThreads": {"totalCount": len(threads), "nodes": threads[-100:]},
+        "reviews": {"nodes": said["reviews"]}, "comments": page_of(said["comments"], None)}}}}))
+    return 0
+
+
+def review_write(argv, count):
+    """Makes a reply, resolve or comment write in `reviews.json`: GitHub's
+    answer to it, or None when the write is none of them."""
+    endpoint, fields = api_parts(argv)
+    query = fields.get("query", "")
+    everything = fixture("reviews.json") or {}
+    threads = {t["id"]: (n, t) for n, said in everything.items() for t in said.get("threads", [])}
+
+    def mine(number, kind):
+        return {"id": f"{kind}_kitchn{count}", "body": fields.get("b", fields.get("body")),
+                "url": f"https://github.com/{REPO}/pull/{number}#{kind}{count}", "state": "SUBMITTED",
+                "viewerDidAuthor": True, "author": {"__typename": "User", "login": "owner"}}
+
+    if "mutation KitchnReply(" in query:
+        number, thread = threads[fields["t"]]
+        made = mine(number, "PRRC")
+        thread["comments"]["nodes"].append(made)
+        everything[number].setdefault("reviews", []).append(
+            {**mine(number, "PRR"), "body": "", "state": "COMMENTED", "comments": {"totalCount": 1}})
+        answer = {"data": {"addPullRequestReviewThreadReply": {"comment": {"url": made["url"]}}}}
+    elif "mutation KitchnResolve(" in query:
+        threads[fields["t"]][1]["isResolved"] = True
+        answer = {"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}}
+    elif re.fullmatch(rf"repos/{REPO}/issues/\d+/comments", endpoint):
+        number = endpoint.split("/")[-2]
+        made = mine(number, "IC")
+        everything.setdefault(number, {}).setdefault("comments", []).append(made)
+        answer = {"html_url": made["url"]}
+    else:
+        return None
+    with open(os.path.join(HERE, "reviews.json"), "w") as f:
+        json.dump(everything, f)
+    return answer
+
+
 def pull_node(p):
     """A pull request of `pulls.json` as kitchn's status query reads it."""
+    said = said_on(p["number"])
     return {
+        "reviews": tail(said["reviews"]), "comments": tail(said["comments"]),
         "number": p["number"], "title": p.get("title", ""), "url": p.get("url", ""),
         "state": p.get("state", "OPEN"), "isDraft": p.get("isDraft", False),
         "headRefOid": p["headRefOid"], "headRefName": p.get("headRefName", ""),
@@ -272,6 +357,8 @@ def limited(argv):
     limit = fixture("gh-limit.json")
     if not limit or argv[:1] in (["auth"], ["config"]):
         return None
+    if limit.get("only", "") not in " ".join(argv):
+        return None
     if "-i" in argv:
         heads = "".join(f"{k}: {v}\r\n" for k, v in limit["headers"].items())
         print(f"HTTP/2.0 {limit['status']} Refused\n{heads}\r")
@@ -288,6 +375,10 @@ def main():
         return refused
     if argv[:1] == ["api"] and "query KitchnStatus(" in api_parts(argv)[1].get("query", ""):
         return status(argv)
+    if argv[:1] == ["api"] and "query KitchnReview(" in api_parts(argv)[1].get("query", ""):
+        return said_answer(argv)
+    if argv[:1] == ["api"] and "query KitchnOlder(" in api_parts(argv)[1].get("query", ""):
+        return older_answer(argv)
     answered = accounts_call(argv)
     if answered is not None:
         return answered
@@ -310,9 +401,12 @@ def main():
             return fail("HTTP 502: the write did not go through")
         append("gh-writes.jsonl", entry)
         count = sum(1 for _ in open(os.path.join(HERE, "gh-writes.jsonl")))
+        made = review_write(argv, count) if argv[:1] == ["api"] else None
         if os.path.exists(os.path.join(HERE, "gh-lose")):
             return fail("the connection closed before an answer came")
-        if argv[:2] == ["issue", "create"]:
+        if made is not None:
+            print(json.dumps(made))
+        elif argv[:2] == ["issue", "create"]:
             print(f"https://github.com/acme/shop/issues/{1000 + count}")
         elif argv[:1] == ["api"] and api_parts(argv)[0].endswith("/reviews"):
             number = api_parts(argv)[0].split("/")[-2]

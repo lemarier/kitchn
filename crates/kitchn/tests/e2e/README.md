@@ -108,7 +108,9 @@ them go through with their answer lost; it refuses a write to any repository but
 (`query KitchnStatus`) answers from `pulls.json` and, for the default branch,
 `default-branch.json` (`{"name", "oid", "checks"}`). A file `gh-limit.json`
 (`{"status", "headers", "message"}`) makes GitHub refuse every call for its
-rate. It does not evaluate
+rate, or with `"only"` the calls holding that word. What was said on each
+pull request is in `reviews.json`: the status query counts it, `query
+KitchnReview` reads it, and kitchn's replies change it. It does not evaluate
 `--jq`: such a call answers from `answers.json` or fails, as
 gh without a network would.
 Accounts come from `accounts.json` (`Kitchen::gh_accounts`): `auth status`

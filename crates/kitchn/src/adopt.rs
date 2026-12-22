@@ -435,14 +435,14 @@ fn ci_words(c: &Change) -> String {
 
 /// `text` without control characters but newlines and tabs: nothing in it
 /// can move the cursor or end the quote.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
         .collect()
 }
 
 /// At most `max` characters of `text`, marked when cut.
-fn clip_chars(text: &str, max: usize) -> String {
+pub(crate) fn clip_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{} …(cut)", text.get(..at).unwrap_or(text)),
         None => text.to_owned(),
@@ -450,7 +450,7 @@ fn clip_chars(text: &str, max: usize) -> String {
 }
 
 /// One line of a fact the pull request gave: its newlines folded.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

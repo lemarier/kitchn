@@ -333,6 +333,29 @@ kitchn fix [options] <task>
 | `--again` | Allow a third round or more. |
 | `--quick` | A mechanical order (rebase, squash, docs, report, tidy-up), given with `--note`: a fresh agent at the `quick` station (its agent when set, else the cook's) does only that, reads no findings (`--from` and `--pr-threads` are refused), starts no inspection, and counts as no fix round. |
 
+### `kitchn review`
+
+The points people and review bots made on a cook's pull request, and what
+became of each. GitHub only; GitLab and Azure DevOps are not supported yet.
+[Reviews of your own pull requests](/docs/reference/review-desk/#reviews-of-your-own-pull-requests)
+says how they are noticed and answered.
+
+```sh
+kitchn review <command> [--task <cook>]
+```
+
+| Command | Does |
+| --- | --- |
+| `list` | Each point: its number, place, author and state. |
+| `fixed <n> --commit <sha> [--note <text>]` | A commit of the branch settles it. The reply is "Fixed in <commit>." and the note. |
+| `reject <n> --why <text>` | It is not to be changed. The reply is the reason. |
+| `asks <n>` | It waits for your decision, asked with `kitchn ask`. |
+| `skip <n>` | It asks for nothing: no reply. |
+| `reply` | Asks you, on the board, to post every reply and resolve the threads. You and the sous-chef only. |
+
+`--task` defaults to the caller's own task. The cook, its sous-chef and you
+may decide; another worker may not.
+
 ### `kitchn reopen`
 
 Bring a closed cook's conversation back in a new tab.

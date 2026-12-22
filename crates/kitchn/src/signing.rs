@@ -162,12 +162,17 @@ fn short(fpr: &str) -> &str {
     fpr.get(fpr.len().saturating_sub(16)..).unwrap_or(fpr)
 }
 
+/// The end of an SSH key's body, which tells keys apart on screen.
+fn tail(body: &str) -> &str {
+    body.get(body.len().saturating_sub(6)..).unwrap_or(body)
+}
+
 /// What the owner may pick instead: the account's SSH signing keys, gpg
 /// keys with `email`, or not signing.
 fn choices(src: &impl Sources, login: &str, email: &str) -> Vec<Choice> {
     let ssh = account_ssh_keys(src, login).into_iter().filter_map(|k| {
         let (kind, body) = ssh_id(&k.key)?;
-        let tail = body.get(body.len().saturating_sub(6)..).unwrap_or(&body);
+        let tail = tail(&body);
         let title = if k.title.is_empty() {
             kind.clone()
         } else {
@@ -196,6 +201,114 @@ fn choices(src: &impl Sources, login: &str, email: &str) -> Vec<Choice> {
             signing: Signing::Off,
         }))
         .collect()
+}
+
+/// The addresses git's signing key is known by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEmails {
+    /// The key, as a message names it: `GPG key AAAABBBBCCCCDDDD`.
+    pub key: String,
+    /// Its addresses, lowercase; never empty.
+    pub emails: Vec<String>,
+}
+
+impl KeyEmails {
+    /// Whether the key is known by `email`.
+    #[must_use]
+    pub fn has(&self, email: &str) -> bool {
+        self.emails.iter().any(|e| e.eq_ignore_ascii_case(email))
+    }
+}
+
+/// The addresses `allowed` (an allowed-signers file) gives the SSH key `id`:
+/// its principals that are plain addresses, lowercase. A pattern
+/// (`*@acme.test`) names none.
+fn allowed_emails(allowed: &str, id: &(String, String)) -> Vec<String> {
+    allowed
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|line| {
+            let (principals, rest) = line.trim().split_once(char::is_whitespace)?;
+            // Options may stand between the principals and the key.
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            let ours = words
+                .windows(2)
+                .any(|w| ssh_id(&w.join(" ")).as_ref() == Some(id));
+            ours.then_some(principals)
+        })
+        .flat_map(|principals| principals.trim_matches('"').split(','))
+        .filter(|p| p.contains('@') && !p.contains(['*', '?', '!']))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// What the key git signs with here says of whose it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOwner {
+    /// Nothing to go by: git does not sign or names no key, or it is an SSH
+    /// or x509 key kitchn finds no address for. Any address may do.
+    Unsaid,
+    /// It is known by these addresses only.
+    Known(KeyEmails),
+    /// Its identities cannot be listed, or none is usable; why.
+    Unreadable(String),
+}
+
+/// Whose the key git signs with here is: a gpg key's user IDs, or what
+/// git's allowed-signers file gives an SSH key. An SSH key's comment is no
+/// address; it often is a login and a machine.
+pub fn key_owner(src: &impl Sources) -> KeyOwner {
+    if !on(src.git_config("commit.gpgsign").as_deref()) {
+        return KeyOwner::Unsaid;
+    }
+    let format = src
+        .git_config("gpg.format")
+        .map_or(Ok(SignFormat::Openpgp), |f| f.parse())
+        .unwrap_or(SignFormat::Openpgp);
+    let Some(key) = src.git_config("user.signingkey") else {
+        return KeyOwner::Unsaid;
+    };
+    match format {
+        SignFormat::Openpgp => {
+            let keys = src
+                .gpg_list(&key)
+                .map(|l| parse_gpg(&l))
+                .unwrap_or_default();
+            let Some(first) = keys.first() else {
+                return KeyOwner::Unreadable(format!(
+                    "gpg lists no usable key for {key}, which git signs with"
+                ));
+            };
+            let name = format!("GPG key {}", short(&first.fingerprint));
+            let emails: Vec<String> = keys.into_iter().flat_map(|k| k.emails).collect();
+            if emails.is_empty() {
+                return KeyOwner::Unreadable(format!(
+                    "the {name} git signs with has no usable user ID with an address"
+                ));
+            }
+            KeyOwner::Known(KeyEmails { key: name, emails })
+        }
+        SignFormat::Ssh => {
+            let public = ssh_public_key(|p| src.read_public_key(p), &key).and_then(|k| ssh_id(&k));
+            let Some(id) = public else {
+                return KeyOwner::Unreadable(format!(
+                    "kitchn cannot read the public half of the SSH key git signs with ({key})"
+                ));
+            };
+            let emails = src
+                .allowed_signers()
+                .map(|a| allowed_emails(&a, &id))
+                .unwrap_or_default();
+            if emails.is_empty() {
+                return KeyOwner::Unsaid;
+            }
+            KeyOwner::Known(KeyEmails {
+                key: format!("SSH key …{}", tail(&id.1)),
+                emails,
+            })
+        }
+        SignFormat::X509 => KeyOwner::Unsaid,
+    }
 }
 
 /// The signing setup for `login`'s commits as `email`, from git's settings
@@ -546,6 +659,65 @@ uid:r::::1600000000::HASH3::Acme Dev <dev@acme.test>::::::::::0:
         assert!(matches!(
             infer(&src, "acme-work", "work@acme.test"),
             Plan::Choose(why, c) if why.contains("cannot read the public half") && c.len() == 1
+        ));
+    }
+
+    #[test]
+    fn a_gpg_keys_addresses_are_its_live_user_ids() {
+        let key = "AAAABBBBCCCCDDDD";
+        let found = KeyEmails {
+            key: "GPG key AAAABBBBCCCCDDDD".into(),
+            emails: vec!["dev@acme.test".into()],
+        };
+        assert!(found.has("Dev@Acme.test") && !found.has("old@acme.test"));
+        assert_eq!(
+            key_owner(&signs("openpgp", key).gpg(key, GPG)),
+            KeyOwner::Known(found)
+        );
+        // Not in the keyring, or with no address: said, never passed over.
+        assert!(matches!(
+            key_owner(&signs("openpgp", key)),
+            KeyOwner::Unreadable(why) if why.contains("gpg lists no usable key for AAAABBBBCCCCDDDD")
+        ));
+        let nameless = "pub:u:255:22:AAAABBBBCCCCDDDD:1700000000:::u:::scESC:\n\
+             fpr:::::::::0123456789ABCDEF0123AAAABBBBCCCCDDDD:\n\
+             uid:u::::1700000000::H::Acme Dev::::\n";
+        assert!(matches!(
+            key_owner(&signs("openpgp", key).gpg(key, nameless)),
+            KeyOwner::Unreadable(why) if why.contains("no usable user ID")
+        ));
+        // git does not sign: no key to go by.
+        let off = Fake::default().git("user.signingkey", key).gpg(key, GPG);
+        assert_eq!(key_owner(&off), KeyOwner::Unsaid);
+    }
+
+    #[test]
+    fn an_ssh_keys_addresses_come_from_the_allowed_signers() {
+        let src = || signs("ssh", &format!("key::{KEY}"));
+        let mut file = src();
+        file.allowed = Some(format!(
+            "# team\n\
+             other@acme.test {OTHER}\n\
+             Dev@acme.test,*@acme.test,build namespaces=\"git\" {KEY}\n\
+             \"home@acme.test\" {KEY}\n"
+        ));
+        assert_eq!(
+            key_owner(&file),
+            KeyOwner::Known(KeyEmails {
+                key: "SSH key …AIACME".into(),
+                emails: vec!["dev@acme.test".into(), "home@acme.test".into()],
+            })
+        );
+        // No file, no line for the key, or only a pattern: any address does.
+        assert_eq!(key_owner(&src()), KeyOwner::Unsaid);
+        for allowed in [format!("other@acme.test {OTHER}"), format!("* {KEY}")] {
+            let mut file = src();
+            file.allowed = Some(allowed);
+            assert_eq!(key_owner(&file), KeyOwner::Unsaid);
+        }
+        assert!(matches!(
+            key_owner(&signs("ssh", "/k/missing")),
+            KeyOwner::Unreadable(why) if why.contains("cannot read the public half")
         ));
     }
 

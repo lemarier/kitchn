@@ -34,6 +34,8 @@ use kitchn_core::{BlockId, Home, PaneProcess, Rex, TaskId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::build::Build;
+
 /// The environment variable that carries a board's launch nonce.
 pub const BOARD_NONCE: &str = "KR_BOARD_NONCE";
 /// How often a board writes its record.
@@ -112,6 +114,9 @@ pub struct BoardBeat {
     pub pid: u32,
     /// When it wrote this, in seconds since 1970.
     pub at: u64,
+    /// The binary it runs; none from a kitchn too old to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<Build>,
 }
 
 /// A sous-chef agent's own record of itself, from its hooks.
@@ -178,8 +183,8 @@ pub fn own_block() -> Option<BlockId> {
         .and_then(|b| BlockId::new(&b).ok())
 }
 
-/// Writes `project`'s board record: this process, in `block`, launched
-/// with `nonce`.
+/// Writes `project`'s board record: this process, running `build`, in
+/// `block`, launched with `nonce`.
 ///
 /// # Errors
 /// When the record cannot be written.
@@ -188,6 +193,7 @@ pub fn board_beat(
     project: &str,
     block: BlockId,
     nonce: String,
+    build: Build,
     at: u64,
 ) -> Result<()> {
     let path = board_beat_path(home, project, &block)
@@ -197,6 +203,7 @@ pub fn board_beat(
         nonce,
         pid: std::process::id(),
         at,
+        build: Some(build),
     };
     write_beat(&path, &beat)
 }
@@ -228,6 +235,7 @@ pub fn spawn_board_beat(home: Home, project: String) {
         return;
     };
     let started = now();
+    let build = Build::current();
     std::thread::spawn(move || {
         loop {
             // Past its start (the sous-chef records a new board just after
@@ -240,7 +248,14 @@ pub fn spawn_board_beat(home: Home, project: String) {
             }
             // A record that cannot be written now is tried again next time;
             // the board itself goes on either way.
-            let _ = board_beat(&home, &project, block.clone(), nonce.clone(), now());
+            let _ = board_beat(
+                &home,
+                &project,
+                block.clone(),
+                nonce.clone(),
+                build.clone(),
+                now(),
+            );
             std::thread::sleep(BOARD_EVERY);
         }
     });
@@ -355,6 +370,23 @@ pub fn board_seen(home: &Home, project: &str, block: &BlockId, nonce: Option<&st
     read_beat::<BoardBeat>(&board_beat_path(home, project, block)?)
         .filter(|b| &b.block == block && Some(b.nonce.as_str()) == nonce)
         .map(|b| b.at)
+}
+
+/// Whether `project`'s board in `block`, launched with `nonce`, runs a
+/// binary an install has since replaced. A record that names no binary was
+/// written by a kitchn older than this one.
+#[must_use]
+pub fn board_outdated(
+    home: &Home,
+    project: &str,
+    block: Option<&BlockId>,
+    nonce: Option<&str>,
+) -> bool {
+    block
+        .and_then(|b| board_beat_path(home, project, b))
+        .and_then(|path| read_beat::<BoardBeat>(&path))
+        .filter(|b| Some(&b.block) == block && Some(b.nonce.as_str()) == nonce)
+        .is_some_and(|b| b.build.is_none_or(|build| build.replaced()))
 }
 
 /// Whether `project`'s board pane `block`, which has not identified
@@ -679,6 +711,7 @@ mod tests {
             nonce: nonce.into(),
             pid,
             at,
+            build: Some(Build::current()),
         };
         let path = board_beat_path(home, "shop", &block(b)).unwrap_or_else(|| unreachable!());
         write_beat(&path, &beat).unwrap_or_else(|e| unreachable!("{e}"));
@@ -1092,11 +1125,36 @@ mod tests {
     fn a_board_writes_its_own_record() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
-        assert!(board_beat(&home, "shop", block(2), "n1".into(), 50).is_ok());
+        assert!(board_beat(&home, "shop", block(2), "n1".into(), Build::current(), 50).is_ok());
         assert_eq!(board_seen(&home, "shop", &block(2), Some("n1")), Some(50));
         assert_eq!(board_seen(&home, "shop", &block(2), Some("n2")), None);
         assert_eq!(board_seen(&home, "shop", &block(3), Some("n1")), None);
         assert_eq!(board_seen(&home, "cafe", &block(2), Some("n1")), None);
+    }
+
+    #[test]
+    fn a_board_is_outdated_once_its_binary_is_replaced_or_when_it_names_none() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let exe = tmp.path().join("kitchn");
+        fs::write(&exe, "one").unwrap_or_else(|e| unreachable!("{e}"));
+        let b = block(2);
+        let outdated = |nonce: &str| board_outdated(&home, "shop", Some(&b), Some(nonce));
+        assert!(!outdated("n1"), "no record says nothing");
+        board_beat(&home, "shop", b.clone(), "n1".into(), Build::at(&exe), 50)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!outdated("n1"));
+
+        fs::write(tmp.path().join("new"), "newer").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::rename(tmp.path().join("new"), &exe).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(outdated("n1"));
+        assert!(!outdated("n2"), "another launch's record");
+
+        // As a kitchn from before boards named their binary wrote it.
+        let path = board_beat_path(&home, "shop", &b).unwrap_or_else(|| unreachable!());
+        fs::write(&path, r#"{"block":"block:2","nonce":"n1","pid":6,"at":50}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(outdated("n1"));
     }
 
     #[test]

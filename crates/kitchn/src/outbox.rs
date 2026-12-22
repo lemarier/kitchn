@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::changes::{Receipt, Version};
 use crate::keepalive::SousLock;
 use crate::message::MessageId;
+use crate::screen::{Look, Typed};
 use crate::sous::Sous;
 use crate::todo::TodoId;
 
@@ -413,6 +414,9 @@ impl<'a> Held<'a> {
     }
 }
 
+/// How long the prompt is waited for: the line before may not have left it.
+const REDRAW: Duration = Duration::from_secs(2);
+
 /// A line waiting in the outbox.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -539,7 +543,7 @@ pub fn drain_held(home: &Home, rex: &RexCli, sous: &Sous<'_>, held: &Held<'_>) -
     }
     // Checked first: confirming the opening receipt updates the records
     // that make a line unneeded.
-    let block = ready(home, rex, sous)?;
+    let mut block = ready(home, rex, sous)?;
     let mut sent = 0;
     for key in &keys {
         match settled(home, sous, &dir, key, held) {
@@ -551,9 +555,12 @@ pub fn drain_held(home: &Home, rex: &RexCli, sous: &Sous<'_>, held: &Held<'_>) -
                 continue;
             }
         }
-        let Some(block) = &block else { continue };
-        if deliver(home, rex, sous, &dir, block, key, held)? == Told::Delivered {
-            sent += 1;
+        let Some(pane) = &block else { continue };
+        match deliver(home, rex, sous, &dir, pane, key, held)? {
+            Told::Delivered => sent += 1,
+            Told::Already => {}
+            // It cannot take this line, nor then the ones after it.
+            Told::Queued => block = None,
         }
     }
     Ok(sent)
@@ -716,9 +723,9 @@ fn ready(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<BlockId>> 
     }
 }
 
-/// Under the lock, with the pane ready: clears the input line, types the
-/// queued line and presses Enter, then marks the key delivered. A refused
-/// call leaves it queued.
+/// Under the lock, with the pane ready: types the queued line and presses
+/// Enter when the prompt is empty, then marks the key delivered. A refused
+/// call or a covered prompt leaves it queued.
 fn deliver(
     home: &Home,
     rex: &RexCli,
@@ -764,12 +771,16 @@ fn deliver(
     if !identified(home, rex, sous, block) {
         return Ok(Told::Queued);
     }
+    // Its prompt is empty, or the line waits: typed into a dialog it would
+    // answer it, or be lost.
+    match crate::screen::free(rex, block, REDRAW)? {
+        Look::Free => {}
+        Look::Busy(_) => return Ok(Told::Queued),
+    }
     // A message is marked as being typed first: a run that stops before
     // the delivered mark leaves it uncertain, never typed twice.
     let delivering = match key {
-        Key::Message(id) => {
-            // Its read receipt counts turns started from here.
-            crate::message::typing(home, id)?;
+        Key::Message(_) => {
             let marks = dir.join(DELIVERING);
             kitchn_core::private::create_dir_all(&marks)
                 .with_context(|| format!("creating {}", marks.display()))?;
@@ -787,21 +798,40 @@ fn deliver(
         | Key::Todo(_)
         | Key::Question { .. } => None,
     };
-    let typed = rex
-        .clear_input(block)
-        .and_then(|()| rex.send_line(block, &line.text));
-    if let Err(e) = typed {
-        // Refused: not typed, so it may go again.
-        if let Some(mark) = &delivering {
-            remove_if_there(mark)?;
+    let typed = match key {
+        Key::Message(_) => {
+            let agent = crate::sous::task_id(sous.name())?;
+            crate::screen::type_message(home, rex, block, &line.text, &agent)
         }
-        return Err(e.into());
-    }
+        Key::News(_)
+        | Key::Proposal(_)
+        | Key::ContextStale(_)
+        | Key::ContextDraft(_)
+        | Key::Line(_)
+        | Key::CiFailed { .. }
+        | Key::Question { .. } => crate::screen::type_line(home, rex, block, &line.text),
+    };
+    let at = match typed {
+        Ok(Typed::Entered { at }) => at,
+        // Not typed, so it may go again.
+        Ok(Typed::Busy(_)) => {
+            if let Some(mark) = &delivering {
+                remove_if_there(mark)?;
+            }
+            return Ok(Told::Queued);
+        }
+        Err(e) => {
+            if let Some(mark) = &delivering {
+                remove_if_there(mark)?;
+            }
+            return Err(e);
+        }
+    };
     let marks = dir.join(DELIVERED);
     kitchn_core::private::create_dir_all(&marks)
         .with_context(|| format!("creating {}", marks.display()))?;
     let mark = marks.join(key.to_string());
-    kitchn_core::private::write(&mark, format!("{}\n", crate::util::now_utc()))
+    kitchn_core::private::write(&mark, format!("{at}\n"))
         .with_context(|| format!("writing {}", mark.display()))?;
     remove_if_there(&path)?;
     if let Some(mark) = &delivering {
@@ -830,7 +860,10 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
         // Typed already: a ledger it cannot update leaves the outbox's own
         // mark, which the listing reads.
         Key::Message(id) => {
-            crate::message::record_delivered(home, id);
+            let mark = sous.dir().join(DELIVERED).join(key.to_string());
+            let typed_at =
+                fs::read_to_string(&mark).with_context(|| format!("reading {}", mark.display()))?;
+            crate::message::record_delivered(home, id, typed_at.trim());
             Ok(())
         }
         // The heartbeat records these when it finds the key delivered.
@@ -1244,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_cleared_typed_entered_then_marked_once() {
+    fn a_line_is_typed_entered_then_marked_once() {
         let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
         let (home, rex) = house(tmp.path(), "");
         let shop = sous_chef(&home, "shop", Some("block:1"));
@@ -1255,10 +1288,7 @@ mod tests {
         );
         let sent = calls(tmp.path());
         let at = |s: &str| sent.find(s).unwrap_or(usize::MAX);
-        assert!(
-            at("ctrl+u") < at("send -s block:1 -b block:1 hello"),
-            "{sent}"
-        );
+        assert!(!sent.contains("ctrl+u"), "nothing to clear: {sent}");
         assert!(
             at("send -s block:1 -b block:1 hello") < at(" enter"),
             "{sent}"
@@ -1276,6 +1306,35 @@ mod tests {
     }
 
     #[test]
+    fn a_covered_prompt_keeps_every_line_queued_and_untyped() {
+        let card = include_str!("../tests/fixtures/screens/claude-announcement.txt");
+        let shown = [
+            format!("  capture*) cat <<'CARD'\n{card}\nCARD\nexit 0 ;;"),
+            crate::test_rex::unsent("a line the owner is writing"),
+        ];
+        for screen in shown {
+            let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+            let (home, rex) = house(tmp.path(), &screen);
+            let shop = sous_chef(&home, "shop", Some("block:1"));
+            assert_eq!(
+                ok(tell_sous(&home, &rex, &shop, &Key::line(), "one")),
+                Told::Queued
+            );
+            ok(queue(&home, &shop, &Key::line(), "two"));
+            assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+            assert!(!calls(tmp.path()).contains("send"), "{screen}");
+            // Its prompt is empty again: both, in order.
+            let (_, rex) = house(tmp.path(), "");
+            assert_eq!(ok(drain(&home, &rex, &shop)), 2);
+            let sent = calls(tmp.path());
+            assert!(
+                sent.find("block:1 one") < sent.find("block:1 two"),
+                "{sent}"
+            );
+        }
+    }
+
+    #[test]
     fn a_refused_enter_leaves_the_line_queued_and_unmarked() {
         let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
         let (home, rex) = house(
@@ -1288,8 +1347,11 @@ mod tests {
         assert!(!shop.dir().join("delivered/news.0.4.0").exists());
         assert!(shop.dir().join("outbox/news.0.4.0.json").exists());
 
-        // Rex takes Enter again: the next drain clears the half-typed line
-        // first and delivers it once.
+        // The half-typed line is in the prompt: never cleared, so it waits.
+        let (_, rex) = house(tmp.path(), &crate::test_rex::unsent("hello"));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert!(!calls(tmp.path()).contains("ctrl+u"));
+        // Once the prompt is empty again it is delivered.
         let (_, rex) = house(tmp.path(), "");
         let before = calls(tmp.path()).len();
         assert_eq!(ok(drain(&home, &rex, &shop)), 1);
@@ -1302,7 +1364,6 @@ mod tests {
             retry.starts_with("block call -s block:1 -b block:1 process"),
             "{retry}"
         );
-        assert_eq!(retry.matches("ctrl+u").count(), 1, "{retry}");
         assert!(shop.dir().join("delivered/news.0.4.0").exists());
     }
 

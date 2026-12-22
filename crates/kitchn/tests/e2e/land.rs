@@ -558,7 +558,9 @@ fn branches_behind_their_target_are_rebased_and_land_together() {
     assert!(k.task(rug)["landed"].is_null());
     assert_eq!(
         t.files_on_main(),
-        "README.md lamp.txt news.txt rug.txt sofa.txt"
+        "README.md lamp.txt news.txt rug.txt sofa.txt",
+        "{}",
+        run.stderr
     );
     assert_eq!(t.pushes(), 2, "theirs, and one for the batch");
     let mut below = theirs;

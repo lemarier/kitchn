@@ -1,0 +1,9 @@
+────────────────────────────────────────────────────────────────────────────────
+ Resuming the full session uses a lot of your usage limits. Resuming from a
+ summary uses less.
+
+ ❯ Resume from summary (instant, recommended)
+   Resume full session as-is
+   Don't ask again
+
+ enter to confirm · esc to cancel

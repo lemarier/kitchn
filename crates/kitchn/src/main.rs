@@ -57,8 +57,10 @@ mod new;
 mod next;
 mod notify;
 mod ops;
+mod orders;
 mod outbox;
 mod palette;
+mod pane_lock;
 mod pause;
 mod peek;
 mod pipe;
@@ -77,6 +79,7 @@ mod repo;
 mod research;
 mod resume;
 mod run_notice;
+mod screen;
 mod setup;
 mod setup_tui;
 mod signing;
@@ -351,7 +354,8 @@ enum Command {
         /// The tasks (default: every open one).
         ids: Vec<String>,
     },
-    /// Bring a closed cook's conversation back in a new tab.
+    /// Bring a closed cook's whole conversation back in a new tab, and wait
+    /// for its empty prompt.
     Reopen {
         /// The cook's task id.
         id: String,
@@ -673,7 +677,9 @@ enum Command {
         /// The process, from kitchn procs.
         pid: u32,
     },
-    /// Give a worker an order: typed into its tab, recorded in its feed.
+    /// Give a worker an order: typed into its tab once its prompt is empty,
+    /// recorded in its feed. Says "told" once a turn started, "queued" when
+    /// a dialog or unsent text is in the way: do not tell it again then.
     Tell {
         /// The task.
         task: String,

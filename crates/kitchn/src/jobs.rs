@@ -35,6 +35,7 @@ use kitchn_core::{Config, Home, RexCli, TaskId, TaskMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::job_log::{self, Count, LogEnd, Watch};
+use crate::orders::{Given, Line, Weight};
 use crate::procs::{START_SLACK_SECS, etime_secs};
 use crate::util::{now_secs, utc_from_unix};
 
@@ -1055,7 +1056,8 @@ pub(crate) enum To<'a> {
 /// What became of a line for a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reach {
-    /// Typed, or kept in the sous-chef's outbox until it can take it.
+    /// Typed, or kept (the sous-chef's outbox, the task's waiting orders)
+    /// until it can take it.
     Told,
     /// Its tab is closed: it stays due until the task is reopened.
     Later,
@@ -1322,21 +1324,19 @@ fn type_into_task(home: &Home, rex: &RexCli, task: &TaskId, text: &str) -> Resul
     if !meta.is_open() {
         return Ok(Reach::Nobody);
     }
-    let Some(block) = meta.block.clone() else {
+    let Some(block) = &meta.block else {
         return Ok(Reach::Later);
     };
-    if !rex.pane_exists(&block)? {
+    if !rex.pane_exists(block)? {
         return Ok(Reach::Later);
     }
-    rex.clear_input(&block)
-        .and_then(|()| rex.send_line(&block, text))
-        .with_context(|| format!("Rex refused the line for task {task}"))?;
-    let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
-        m.extra.insert(
-            kitchn_core::ORDER_AT.into(),
-            kitchn_core::now_utc_precise().into(),
-        );
-    })?;
+    // Typed, or kept until its prompt is empty: told either way.
+    let line = Line::new(Weight::Nudge, text);
+    match crate::orders::give(home, rex, &lock, &meta, line)
+        .with_context(|| format!("the line for task {task} was refused"))?
+    {
+        Given::Typed { .. } | Given::Queued(_) => {}
+    }
     crate::activity::note(home, &meta, kitchn_core::ActivityKind::Event, text);
     Ok(Reach::Told)
 }

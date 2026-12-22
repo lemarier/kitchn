@@ -16,6 +16,7 @@ use kitchn_core::{
 
 use crate::activity::note;
 use crate::push::Upstream;
+use crate::screen::Typed;
 use crate::tidy::last_message;
 use crate::util::{now_utc, utc_from_unix};
 
@@ -118,12 +119,16 @@ fn beat(
         }
         Step::Escalate if !confirm => println!("would tell the sous-chef {label} is still quiet"),
         Step::Request => {
-            rex.send_line(
-                block,
-                &format!(
-                    "Status check from the sous-chef: nothing from you in {quiet} min. Run kitchn ping \"<one line: where you are>\" --next \"<what you do next>\" now, then carry on. If you are stuck, say so with kitchn ask."
-                ),
-            )?;
+            let held = home.lock()?;
+            let text = format!(
+                "Status check from the sous-chef: nothing from you in {quiet} min. Run kitchn ping \"<one line: where you are>\" --next \"<what you do next>\" now, then carry on. If you are stuck, say so with kitchn ask."
+            );
+            match crate::screen::type_line(home, rex, block, &text)? {
+                Typed::Entered { .. } => {}
+                // Not asked, so not counted as asked: the next beat tries.
+                Typed::Busy(_) => return Ok(()),
+            }
+            drop(held);
             note(
                 home,
                 meta,
@@ -511,6 +516,49 @@ mod tests {
             Some("2026-12-17T10:05:00Z"),
             now
         ));
+    }
+
+    #[test]
+    fn a_status_counts_as_asked_only_once_it_was_typed() {
+        let card = include_str!("../tests/fixtures/screens/claude-announcement.txt");
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(dir.path().join("home"));
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "acme-c1", "role": "cook", "repo": "acme/app", "root": "/r", "agent": "claude",
+            "block": "block:1", "created_at": "2026-12-17T08:00:00Z"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        // What it said last is already in its feed.
+        let said = latest_message(card).unwrap_or_default();
+        note(&home, &meta, ActivityKind::Screen, &said);
+        let screen = dir.path().join("screen");
+        let rex = crate::test_rex::script(
+            dir.path(),
+            &format!(
+                "  capture*) cat '{}'; exit 0 ;;\n  send*) exit 0 ;;",
+                screen.display()
+            ),
+        );
+        let asked = |shown: &str| {
+            std::fs::write(&screen, shown).unwrap_or_else(|e| unreachable!("{e}"));
+            beat(&home, &rex, &meta, "9999", 30, true).unwrap_or_else(|e| unreachable!("{e:#}"));
+            let now = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+            let typed = crate::test_rex::calls(dir.path()).contains("Status check");
+            (now.extra_str("status_requested_at").is_some(), typed)
+        };
+        assert_eq!(asked(card), (false, false));
+        let prompt = format!("{said}\n\n{}", prompt_box());
+        assert_eq!(asked(&prompt), (true, true));
+    }
+
+    /// The empty prompt's box alone.
+    fn prompt_box() -> &'static str {
+        let prompt = crate::test_rex::PROMPT;
+        prompt
+            .find("──")
+            .and_then(|at| prompt.get(at..))
+            .unwrap_or(prompt)
     }
 
     #[test]

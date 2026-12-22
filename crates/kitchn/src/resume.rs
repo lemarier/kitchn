@@ -74,6 +74,7 @@ pub const KEPT_ENV: &[&str] = &[
     "CARGO_PROFILE_DEV_DEBUG",
     "CARGO_PROFILE_TEST_DEBUG",
     "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
+    "DISABLE_AUTOUPDATER",
 ];
 
 /// What a flag of an agent's command line does on a resume.
@@ -1145,13 +1146,17 @@ rex.set(\"resume.trust.kitchn-claude\", {{
                 .collect();
             assert_eq!(command.get(..rule.len()), Some(&rule[..]), "{agent}");
             // What follows is only flags the rule knows: Codex's subagent cap
-            // (a `-c`, which a resume drops) and the model.
+            // and no update check (each a `-c`, which a resume drops) and
+            // the model.
             let rest = command.get(rule.len()..).unwrap_or_default();
             let rest = match agent {
                 Agent::Claude => rest,
                 Agent::Codex => rest
                     .strip_prefix(crate::launch::codex_cap_args(3).as_slice())
-                    .unwrap_or_else(|| unreachable!("no cap: {rest:?}")),
+                    .and_then(|r| {
+                        r.strip_prefix(&strings(&["-c", "check_for_update_on_startup=false"])[..])
+                    })
+                    .unwrap_or_else(|| unreachable!("no cap or update flag: {rest:?}")),
             };
             assert!(
                 rest.is_empty() || rest == ["--model", "m"],

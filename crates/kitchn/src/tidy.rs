@@ -43,7 +43,9 @@ use kitchn_core::{
 };
 
 use crate::launch::{agent_bin, repo_place};
+use crate::pane_lock::PaneLock;
 use crate::repo;
+use crate::screen::{Busy, Look};
 use crate::util::{now_utc, say};
 
 /// Why a pane may close, or why it stays.
@@ -867,11 +869,57 @@ pub(crate) fn base(home: &Home, rex: &RexCli, id: &kitchn_core::TaskId) -> Resul
 /// Reopens a closed cook's tab on its conversation; `say` is its first
 /// message.
 pub fn reopen(id: &str, say: Option<&str>) -> Result<()> {
-    reopen_with(&Home::from_env()?, &RexCli::from_env(), id, say, None)
+    let opened = reopen_with(&Home::from_env()?, &RexCli::from_env(), id, say, None)?;
+    match opened {
+        Reopened::Forward | Reopened::Ready => Ok(()),
+        Reopened::Covered(busy) => anyhow::bail!(
+            "{id}'s tab is open, but {busy}: look at it (kitchn peek {id}); what you tell it waits until its prompt is empty"
+        ),
+    }
+}
+
+/// How long a reopened agent is given to load its conversation and show its
+/// prompt.
+const REOPEN_WAIT: Duration = Duration::from_secs(45);
+
+/// How long the prompt of a tab that was still open is waited for.
+const OPEN_WAIT: Duration = Duration::from_secs(3);
+
+/// What reopening a cook came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopened {
+    /// Its tab was still open, at an empty prompt: brought to the front.
+    Forward,
+    /// In a new tab, at an empty prompt.
+    Ready,
+    /// Its tab, new or still open, shows no empty prompt.
+    Covered(Busy),
+}
+
+/// Brings a cook's open tab forward, answering a resume question left in
+/// it.
+fn bring_forward(
+    home: &Home,
+    rex: &RexCli,
+    id: &str,
+    block: &kitchn_core::BlockId,
+) -> Result<Reopened> {
+    rex.focus(block)?;
+    println!("{id} is still open; brought its tab to the front");
+    let Some(pane) = PaneLock::take(home, block)? else {
+        return Ok(Reopened::Covered(Busy::Writer));
+    };
+    Ok(match crate::screen::settle(&pane, rex, block, OPEN_WAIT)? {
+        Look::Free => Reopened::Forward,
+        Look::Busy(busy) => Reopened::Covered(busy),
+    })
 }
 
 /// [`reopen`] in `home`, on `session` when given (a paused cook's
-/// recorded conversation), else the cook's latest.
+/// recorded conversation), else the cook's latest. Returns once its agent
+/// shows an empty prompt, with Claude's question about how to resume
+/// answered on the way, or says what the tab shows instead; orders that
+/// waited are typed then.
 ///
 /// # Errors
 /// When the task is not a cook, was released, has no worktree, or its tab
@@ -882,7 +930,7 @@ pub fn reopen_with(
     id: &str,
     say: Option<&str>,
     session: Option<&str>,
-) -> Result<()> {
+) -> Result<Reopened> {
     let meta = home.load(&id.parse()?)?;
     crate::account::use_root(home, &meta.root)?;
     if meta.role != Role::Cook {
@@ -894,9 +942,7 @@ pub fn reopen_with(
     if let Some(block) = meta.block.as_ref()
         && rex.pane_exists(block)?
     {
-        rex.focus(block)?;
-        println!("{id} is still open; brought its tab to the front");
-        return Ok(());
+        return bring_forward(home, rex, id, block);
     }
     // The house lock until the new tab is saved, so a dishwash cannot remove
     // the worktree under the reopened agent; the save starts from the record
@@ -904,9 +950,8 @@ pub fn reopen_with(
     let lock = home.lock()?;
     let meta = match base(home, rex, &meta.id)? {
         Reopen::Focus(block) => {
-            rex.focus(&block)?;
-            println!("{id} is still open; brought its tab to the front");
-            return Ok(());
+            drop(lock);
+            return bring_forward(home, rex, id, &block);
         }
         Reopen::From(meta) => *meta,
     };
@@ -964,6 +1009,9 @@ pub fn reopen_with(
         place: repo_place(rex, &name)?,
     })?;
     worker.note_started(home);
+    // Held before anyone can find the pane, until it is settled: an order
+    // told meanwhile waits, and never answers how to resume.
+    let hold = PaneLock::take(home, &pane.block);
     let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
         reopened(m, pane.window, pane.block.clone());
     })?;
@@ -974,12 +1022,51 @@ pub fn reopen_with(
         "tab reopened",
     );
     println!("{id}\t{}", pane.block);
-    Ok(())
+    // Its hooks may need the house while it loads.
+    drop(lock);
+    let Some(hold) = hold? else {
+        return Ok(Reopened::Covered(Busy::Writer));
+    };
+    match crate::screen::settle(&hold, rex, &pane.block, REOPEN_WAIT)? {
+        Look::Free => {
+            drop(hold);
+            crate::orders::sweep_one(home, rex, &meta.id)?;
+            Ok(Reopened::Ready)
+        }
+        Look::Busy(busy) => Ok(Reopened::Covered(busy)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_still_open_is_forward_only_at_an_empty_prompt() {
+        let prompt = include_str!("../tests/fixtures/screens/claude-prompt.txt");
+        let card = include_str!("../tests/fixtures/screens/claude-announcement.txt");
+        for (screen, came_to) in [
+            (prompt, Reopened::Forward),
+            (card, Reopened::Covered(Busy::Dialog)),
+            ("$ ", Reopened::Covered(Busy::NoPrompt)),
+        ] {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let shown = dir.path().join("screen");
+            std::fs::write(&shown, screen).unwrap_or_else(|e| unreachable!("{e}"));
+            let rex = crate::test_rex::script(
+                dir.path(),
+                &format!(
+                    "  capture*) cat '{}'; exit 0 ;;\n  *) exit 0 ;;",
+                    shown.display()
+                ),
+            );
+            let block =
+                kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+            let got = bring_forward(&Home::new(dir.path().join("home")), &rex, "acme-c1", &block)
+                .unwrap_or_else(|e| unreachable!("{e:#}"));
+            assert_eq!(got, came_to);
+        }
+    }
 
     #[test]
     fn the_last_message_stops_at_the_next_tool_call() {

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskState, output_path, state_of};
 
+use crate::orders::{Given, Line, Weight};
+use crate::screen::Busy;
 use crate::status;
 use crate::util::{Exit, human_kb, now_utc, say};
 
@@ -174,6 +176,8 @@ pub const HELD_AT: &str = "held_at";
 enum Delivery {
     /// Typed into the cook's tab, with this verdict.
     Sent(String),
+    /// Kept, with this verdict, until the cook's prompt is empty.
+    Queued(String, Busy),
     /// Its cook is held: it waits.
     Held(Box<kitchn_core::TaskMeta>),
     /// Not for delivery, and why.
@@ -187,6 +191,7 @@ pub fn deliver(id: &str) -> Result<()> {
     let home = Home::from_env()?;
     match deliver_in(&home, &RexCli::from_env(), &TaskId::new(id)?)? {
         Delivery::Sent(v) => say(&format!("Sent the {v} inspection {id}")),
+        Delivery::Queued(v, busy) => say(&format!("Queued the {v} inspection {id}: {busy}")),
         Delivery::Held(cook) => tell_held(&home, &cook, id)?,
         Delivery::Skipped(why) => eprintln!("{why}"),
     }
@@ -306,23 +311,21 @@ fn deliver_in(home: &Home, rex: &RexCli, id: &TaskId) -> Result<Delivery> {
         out.display(),
         report.display()
     );
-    rex.send_line(&block, &msg).with_context(|| {
-        format!("{subject_id}'s tab is gone; run kitchn fix {subject_id} instead")
-    })?;
+    if !rex.pane_exists(&block)? {
+        bail!("{subject_id}'s tab is gone; run kitchn fix {subject_id} instead");
+    }
+    // New work for the cook, as `kitchn tell` gives it: tidy keeps its tab
+    // and it reads working until it reports again.
+    let given = crate::orders::give(home, rex, &lock, &subject, Line::new(Weight::Order, msg))
+        .with_context(|| format!("{id} was not typed into {subject_id}'s tab"))?;
     let at = now_utc();
     home.update_held(&lock, id, |m| {
         m.extra.insert("delivered_at".into(), at.clone().into());
     })?;
-    // New work for the cook, as `kitchn tell` gives it: tidy keeps its tab
-    // and it reads working until it reports again.
-    home.update_held(&lock, &subject_id, |m| {
-        m.done = None;
-        m.extra.insert(
-            kitchn_core::ORDER_AT.into(),
-            kitchn_core::now_utc_precise().into(),
-        );
-    })?;
-    Ok(Delivery::Sent(v))
+    Ok(match given {
+        Given::Typed { .. } => Delivery::Sent(v),
+        Given::Queued(busy) => Delivery::Queued(v, busy),
+    })
 }
 
 /// What a pipelined inspection's message adds: the checks' result and,
@@ -359,15 +362,22 @@ fn pipelined_checks(
 
 /// `kitchn deliver --pending`: every finished pipelined inspection whose
 /// checks have ended, and every finished one a cook asked for itself and
-/// has not read, goes to its cook (the watcher runs it each minute).
+/// has not read, goes to its cook, after every line that waits for a
+/// worker's empty prompt ([`crate::orders`]; the watcher runs it each
+/// minute).
 ///
 /// # Errors
 /// When the house cannot be read.
 pub fn deliver_pending() -> Result<()> {
     let home = Home::from_env()?;
-    for (id, done) in deliver_pending_in(&home, &RexCli::from_env())? {
+    let rex = RexCli::from_env();
+    crate::orders::sweep(&home, &rex)?;
+    for (id, done) in deliver_pending_in(&home, &rex)? {
         match done {
             Ok(Delivery::Sent(v)) => say(&format!("Sent the {v} inspection {id}")),
+            Ok(Delivery::Queued(v, busy)) => {
+                say(&format!("Queued the {v} inspection {id}: {busy}"));
+            }
             Ok(Delivery::Held(cook)) => tell_held(&home, &cook, id.as_str())?,
             Ok(Delivery::Skipped(_)) => {}
             Err(e) => eprintln!("kitchn: {id} not delivered: {e:#}"),
@@ -408,6 +418,7 @@ pub fn hold(off: bool, task: &str) -> Result<()> {
     for (insp, done) in hold_in(&home, &rex, off, &TaskId::new(task)?)? {
         match done {
             Ok(Delivery::Sent(v)) => println!("delivered {insp} ({v})"),
+            Ok(Delivery::Queued(v, busy)) => println!("queued {insp} ({v}): {busy}"),
             Ok(Delivery::Held(_)) => println!("{insp} waits: {task} is held again"),
             Ok(Delivery::Skipped(why)) => println!("{why}"),
             Err(e) => {

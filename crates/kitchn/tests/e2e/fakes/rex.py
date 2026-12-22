@@ -18,6 +18,11 @@ stand-in writes that once and exits, as a board that fails at once.
 `fake-restore <block>` (the tests' own call) stops a pane's process and
 leaves it a login shell, as Rex restores a pane after a restart.
 
+Enter in a pane whose screen ends in an agent's prompt starts a turn, as
+in a real agent: `kitchn hook prompt` runs with the pane's environment. A
+file `no-turns` (next to this one) stops that: an agent that takes nothing.
+Keys are appended to `panes/<n>/keys` by name.
+
 Calls whose words start with a line of `refuse` (next to it) exit 1, as a
 Rex that refuses them would. Calls whose words start with a line of
 `unanswered` exit 0 and print nothing, doing nothing: a Rex whose answer
@@ -302,6 +307,33 @@ def process(b):
     return {"last_exit": last_exit, "child": None, "foreground": None, "pid": b["pid"], "running": False}
 
 
+def start_turn(b):
+    """Runs the prompt hook of the agent at its prompt in `b`, detached:
+    the hook may call rex, whose lock this call holds."""
+    if os.path.exists(os.path.join(HERE, "no-turns")):
+        return
+    with open(os.path.join(b["dir"], "screen"), "rb") as f:
+        lines = [l for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
+    if not any(l.startswith(("❯", "›")) for l in lines[-4:]):
+        return
+    with open(os.path.join(b["dir"], "command.json")) as f:
+        launched = json.load(f)
+    env = launched["env"]
+    kitchn = env.get("E2E_KITCHN")
+    if not kitchn or not env.get("KR_TASK"):
+        return
+    hook = subprocess.Popen(
+        [kitchn, "hook", "prompt"],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    hook.stdin.write(b'{"hook_event_name":"UserPromptSubmit"}')
+    hook.stdin.close()
+
+
 def quits():
     try:
         with open(os.path.join(HERE, "quits")) as f:
@@ -413,13 +445,22 @@ def run(state, argv):
         target, _ = option(args, "-b")
         b = block(state, target)
         with open(os.path.join(b["dir"], "screen"), "rb") as f:
-            raise Exit(0, out=ESCAPES.sub("", f.read().decode("utf-8", "replace")))
+            screen = ESCAPES.sub("", f.read().decode("utf-8", "replace"))
+        if any(l.startswith(("❯", "›")) for l in screen.splitlines()):
+            # Its prompt was seen: what an agent's resume question waits for.
+            open(os.path.join(b["dir"], "looked"), "w").close()
+        raise Exit(0, out=screen)
     if cmd in (["send"], ["send-key"]):
         target, args = option(args, "-b")
         b = block(state, target)
         text = args[0] if cmd == ["send"] else {"enter": "\n"}.get(args[0], "")
         with open(os.path.join(b["dir"], "input"), "a") as f:
             f.write(text)
+        if cmd == ["send-key"]:
+            with open(os.path.join(b["dir"], "keys"), "a") as f:
+                f.write(args[0] + "\n")
+            if args[0] == "enter":
+                start_turn(b)
         return None
     if cmd == ["fake-restore"]:
         b = block(state, args[0])

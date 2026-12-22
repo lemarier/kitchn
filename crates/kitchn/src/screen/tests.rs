@@ -1,0 +1,403 @@
+use std::path::Path;
+
+use super::*;
+
+/// Captured from Claude Code 2.1.355: idle at its prompt.
+const PROMPT: &str = include_str!("../../tests/fixtures/screens/claude-prompt.txt");
+/// Captured: text typed, not sent.
+const DRAFT: &str = include_str!("../../tests/fixtures/screens/claude-draft.txt");
+/// Captured: mid-turn, one line queued by Claude itself.
+const QUEUED: &str = include_str!("../../tests/fixtures/screens/claude-queued.txt");
+/// Captured: the help, a card closed with esc.
+const HELP: &str = include_str!("../../tests/fixtures/screens/claude-help-card.txt");
+/// Captured: the folder-trust prompt, its options unnumbered.
+const TRUST: &str = include_str!("../../tests/fixtures/screens/claude-trust.txt");
+/// Written in the help card's layout: an announcement.
+const ANNOUNCEMENT: &str = include_str!("../../tests/fixtures/screens/claude-announcement.txt");
+/// Written in the trust prompt's layout, with the text of Claude Code's own
+/// resume question.
+const RESUME: &str = include_str!("../../tests/fixtures/screens/claude-resume.txt");
+/// Captured from Codex 0.177: idle, its placeholder in the prompt.
+const CODEX: &str = include_str!("../../tests/fixtures/screens/codex-prompt.txt");
+/// Captured: Codex's update menu.
+const CODEX_UPDATE_WIDE: &str = include_str!("../../tests/fixtures/screens/codex-update-wide.txt");
+const CODEX_UPDATE: &str = include_str!("../../tests/fixtures/screens/codex-update.txt");
+const PERMISSION: &str = include_str!("../../tests/fixtures/dialogs/claude-permission.txt");
+const QUESTION: &str = include_str!("../../tests/fixtures/dialogs/claude-question.txt");
+const CODEX_APPROVAL: &str = include_str!("../../tests/fixtures/dialogs/codex-approval.txt");
+const CODEX_CENTER: &str =
+    include_str!("../../../kitchn-core/tests/fixtures/screens/codex-command-center.txt");
+
+fn ok<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> T {
+    r.unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+fn block() -> BlockId {
+    ok(BlockId::new("block:1"))
+}
+
+#[test]
+fn an_empty_prompt_is_free_idle_or_mid_turn() {
+    assert_eq!(classify(PROMPT), Showing::Prompt);
+    // Both as Rex gives them with their styles: the placeholder is dim, the
+    // same text typed is not.
+    let queued = "Press up to edit queued messages";
+    let codex = "Ask Codex to do anything";
+    for (screen, text, before, typed) in [
+        (
+            QUEUED,
+            queued,
+            "\u{1b}[0m\u{1b}[38;2;169;171;174m❯\u{a0}\u{1b}[0m\u{1b}[2m",
+            "\u{1b}[0m\u{1b}[38;2;169;171;174m❯\u{a0}\u{1b}[0m",
+        ),
+        (
+            CODEX,
+            codex,
+            "\u{1b}[1m\u{1b}[48;2;48;44;57m›\u{1b}[0m \u{1b}[2m\u{1b}[48;2;48;44;57m",
+            "\u{1b}[1m\u{1b}[48;2;48;44;57m›\u{1b}[0m\u{1b}[48;2;48;44;57m ",
+        ),
+    ] {
+        for (before, shown) in [
+            (before, Showing::Prompt),
+            (typed, Showing::Draft(text.to_owned())),
+        ] {
+            let tmp = ok(tempfile::tempdir());
+            let vt = tmp.path().join("vt");
+            ok(std::fs::write(&vt, format!("{before}{text}\u{1b}[0m\r\n")));
+            ok(std::fs::write(tmp.path().join("screen"), screen));
+            let styled = crate::test_rex::script(
+                tmp.path(),
+                &format!(
+                    "  capture*vt) cat '{}'; exit 0 ;;\n  capture*) cat '{}'; exit 0 ;;",
+                    vt.display(),
+                    tmp.path().join("screen").display()
+                ),
+            );
+            assert_eq!(ok(showing(&styled, &block())), Some(shown), "{before:?}");
+        }
+    }
+}
+
+#[test]
+fn unsent_text_is_a_draft_over_all_its_lines() {
+    assert_eq!(classify(DRAFT), Showing::Draft("half typed line".into()));
+    let two = PROMPT.replace("❯\u{a0}\n", "❯\u{a0}first line\n  second line\n");
+    assert_ne!(two, PROMPT);
+    assert_eq!(
+        classify(&two),
+        Showing::Draft("first line second line".into())
+    );
+}
+
+#[test]
+fn each_dialog_is_told_apart() {
+    for (screen, kind) in [
+        (
+            RESUME,
+            Kind::Resume {
+                full_selected: false,
+            },
+        ),
+        (ANNOUNCEMENT, Kind::Card),
+        (HELP, Kind::Card),
+        (PERMISSION, Kind::Permission),
+        (CODEX_APPROVAL, Kind::Permission),
+        (QUESTION, Kind::Question),
+        (TRUST, Kind::Other),
+        (CODEX_UPDATE, Kind::Update),
+        (CODEX_UPDATE_WIDE, Kind::Update),
+    ] {
+        assert_eq!(classify(screen), Showing::Dialog(kind), "{screen}");
+    }
+}
+
+#[test]
+fn a_dialog_below_an_older_prompt_is_the_dialog() {
+    for dialog in [RESUME, ANNOUNCEMENT, PERMISSION, TRUST] {
+        let screen = format!("{PROMPT}\n{dialog}");
+        assert!(matches!(classify(&screen), Showing::Dialog(_)), "{screen}");
+        // And once it closed, the prompt below it.
+        let closed = format!("{screen}\n{PROMPT}");
+        assert_eq!(classify(&closed), Showing::Prompt, "{closed}");
+    }
+}
+
+#[test]
+fn the_resume_question_says_which_option_is_selected() {
+    let full = RESUME
+        .replace(" ❯ Resume from", "   Resume from")
+        .replace("   Resume full", " ❯ Resume full");
+    let numbered = full
+        .replace("Resume from", "1. Resume from")
+        .replace("Resume full session as", "2. Resume full session as");
+    for screen in [full, numbered] {
+        assert_eq!(
+            classify(&screen),
+            Showing::Dialog(Kind::Resume {
+                full_selected: true
+            }),
+            "{screen}"
+        );
+    }
+    // An agent only talking about it is at its prompt.
+    let talk = format!("⏺ Pick Resume from summary or\n  Resume full session.\n\n{PROMPT}");
+    assert_eq!(classify(&talk), Showing::Prompt);
+}
+
+#[test]
+fn an_answered_dialog_above_the_current_one_is_not_read() {
+    let numbered = RESUME
+        .replace("Resume from", "1. Resume from")
+        .replace("Resume full session as", "2. Resume full session as");
+    let no_keys = RESUME.replace("enter to confirm · esc to cancel", "");
+    for older in [RESUME, &numbered, &no_keys, PERMISSION] {
+        for (current, kind) in [(TRUST, Kind::Other), (ANNOUNCEMENT, Kind::Card)] {
+            assert_eq!(
+                classify(&format!("{older}\n{current}")),
+                Showing::Dialog(kind),
+                "{older}\n{current}"
+            );
+        }
+    }
+    assert_eq!(
+        classify(&format!("{TRUST}\n{RESUME}")),
+        Showing::Dialog(Kind::Resume {
+            full_selected: false
+        })
+    );
+}
+
+#[test]
+fn a_screen_not_known_is_no_prompt() {
+    for screen in [
+        "",
+        "\n\n",
+        CODEX_CENTER,
+        "Last login: Mon Dec 21 on ttys001\n~/src/shop $ ",
+        "❯ npm test",
+        // Shell mode: a line would run as a command.
+        &PROMPT.replace('❯', "!"),
+        // A rule and text, no prompt mark.
+        "──────────────\ntext\n──────────────",
+    ] {
+        assert_eq!(classify(screen), Showing::Unknown, "{screen:?}");
+    }
+}
+
+/// A fake `rex` whose screen is `dir/screen`; `keys` are extra arms, for
+/// what a key does to it.
+fn rex(dir: &Path, screen: &str, keys: &str) -> RexCli {
+    ok(std::fs::write(dir.join("screen"), screen));
+    crate::test_rex::script(
+        dir,
+        &format!(
+            "  capture*) cat '{}'; exit 0 ;;\n{keys}\n  send*) exit 0 ;;",
+            dir.join("screen").display()
+        ),
+    )
+}
+
+/// The keys and text sent, in order.
+fn sent(dir: &Path) -> Vec<String> {
+    crate::test_rex::calls(dir)
+        .lines()
+        .filter(|l| l.starts_with("send"))
+        .filter_map(|l| l.split_once("-b block:1 ").map(|(_, k)| k.to_owned()))
+        .collect()
+}
+
+fn house(dir: &Path) -> Home {
+    Home::new(dir.join("home"))
+}
+
+/// The test's hold on `block:1`.
+fn held(dir: &Path) -> PaneLock {
+    ok(PaneLock::take(&house(dir), &block())).unwrap_or_else(|| unreachable!("held"))
+}
+
+#[test]
+fn a_line_is_typed_only_into_an_empty_prompt() {
+    for (screen, busy) in [
+        (PROMPT, None),
+        (ANNOUNCEMENT, Some(Busy::Dialog)),
+        (DRAFT, Some(Busy::Draft)),
+        (CODEX_UPDATE, Some(Busy::Dialog)),
+        (CODEX_UPDATE_WIDE, Some(Busy::Dialog)),
+        ("$ ", Some(Busy::NoPrompt)),
+    ] {
+        let tmp = ok(tempfile::tempdir());
+        let rex = rex(tmp.path(), screen, "");
+        let typed = ok(type_line(&house(tmp.path()), &rex, &block(), "rebase it"));
+        match busy {
+            None => {
+                assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+                assert_eq!(sent(tmp.path()), ["rebase it", "enter"]);
+            }
+            Some(busy) => {
+                assert_eq!(typed, Typed::Busy(busy));
+                assert!(sent(tmp.path()).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_closed_pane_takes_nothing_and_a_refusal_is_an_error() {
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    let closed = crate::test_rex::script(tmp.path(), "  capture*) exit 3 ;;\n  *) exit 0 ;;");
+    assert_eq!(
+        ok(type_line(&home, &closed, &block(), "go")),
+        Typed::Busy(Busy::Closed)
+    );
+    assert!(sent(tmp.path()).is_empty());
+    let down = crate::test_rex::script(tmp.path(), "  capture*) exit 1 ;;\n  *) exit 0 ;;");
+    assert!(type_line(&home, &down, &block(), "go").is_err());
+}
+
+#[test]
+fn text_in_the_prompt_is_never_cleared_not_even_kitchns_own() {
+    let line = "Order from the sous-chef: rebase it";
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    // A refused Enter leaves the line there.
+    let refusing = rex(tmp.path(), PROMPT, "  *' enter') exit 1 ;;");
+    assert!(type_line(&home, &refusing, &block(), line).is_err());
+    assert_eq!(sent(tmp.path()), [line, "enter"]);
+    for left in [line, "Order from the sous-chef: rebase"] {
+        let left = PROMPT.replace("❯\u{a0}", &format!("❯\u{a0}{left}"));
+        let tmp = ok(tempfile::tempdir());
+        let rex = rex(tmp.path(), &left, "");
+        assert_eq!(
+            ok(type_line(&home, &rex, &block(), line)),
+            Typed::Busy(Busy::Draft)
+        );
+        assert!(sent(tmp.path()).is_empty());
+    }
+}
+
+#[test]
+fn two_writers_never_mix_their_lines() {
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    // A text on its own in the prompt covers it until its Enter.
+    let d = tmp.path().display().to_string();
+    let draft = PROMPT.replace("❯\u{a0}", "❯\u{a0}typed");
+    ok(std::fs::write(tmp.path().join("draft"), draft));
+    ok(std::fs::write(tmp.path().join("prompt"), PROMPT));
+    let rex = rex(
+        tmp.path(),
+        PROMPT,
+        &format!(
+            "  *' enter') cp '{d}/prompt' '{d}/screen'; exit 0 ;;\n  'send -s'*) cp '{d}/draft' '{d}/screen'; exit 0 ;;"
+        ),
+    );
+    std::thread::scope(|s| {
+        for text in ["one", "two"] {
+            let (home, rex) = (&home, &rex);
+            s.spawn(move || {
+                for _ in 0..3 {
+                    let typed = ok(type_line(home, rex, &block(), text));
+                    assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+                }
+            });
+        }
+    });
+    let sent = sent(tmp.path());
+    assert_eq!(sent.len(), 12, "{sent:?}");
+    assert!(
+        sent.chunks(2)
+            .all(|c| matches!(c, [text, enter] if text != "enter" && enter == "enter")),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_pane_another_kitchn_types_into_is_busy_and_another_pane_is_not() {
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    let rex = rex(tmp.path(), PROMPT, "");
+    let other = ok(PaneLock::take(&home, &block()));
+    assert!(other.is_some());
+    assert_eq!(
+        ok(type_line(&home, &rex, &block(), "go")),
+        Typed::Busy(Busy::Writer)
+    );
+    assert!(sent(tmp.path()).is_empty());
+    let next = ok(BlockId::new("block:2"));
+    assert!(ok(PaneLock::take(&home, &next)).is_some());
+    drop(other);
+    let typed = ok(type_line(&home, &rex, &block(), "go"));
+    assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+}
+
+#[test]
+fn settling_answers_the_resume_question_with_the_full_session() {
+    let tmp = ok(tempfile::tempdir());
+    let d = tmp.path().display().to_string();
+    let full = RESUME
+        .replace(" ❯ Resume from", "   Resume from")
+        .replace("   Resume full", " ❯ Resume full");
+    ok(std::fs::write(tmp.path().join("full"), full));
+    ok(std::fs::write(tmp.path().join("prompt"), PROMPT));
+    let rex = rex(
+        tmp.path(),
+        RESUME,
+        &format!(
+            "  *' down') cp '{d}/full' '{d}/screen'; exit 0 ;;\n  *' enter') cp '{d}/prompt' '{d}/screen'; exit 0 ;;"
+        ),
+    );
+    assert_eq!(
+        ok(settle(
+            &held(tmp.path()),
+            &rex,
+            &block(),
+            Duration::from_secs(30)
+        )),
+        Look::Free
+    );
+    assert_eq!(sent(tmp.path()), ["down", "enter"]);
+}
+
+#[test]
+fn settling_waits_out_a_prompt_drawn_before_the_resume_question() {
+    let tmp = ok(tempfile::tempdir());
+    let d = tmp.path().display().to_string();
+    let full = RESUME
+        .replace(" ❯ Resume from", "   Resume from")
+        .replace("   Resume full", " ❯ Resume full");
+    for (name, text) in [("asked", RESUME), ("full", &full), ("prompt", PROMPT)] {
+        ok(std::fs::write(tmp.path().join(name), text));
+    }
+    ok(std::fs::write(tmp.path().join("screen"), PROMPT));
+    // The question takes the prompt's place after a few looks at it.
+    let rex = crate::test_rex::script(
+        tmp.path(),
+        &format!(
+            "  capture*) cat '{d}/screen'; echo >> '{d}/looks'; [ $(wc -l < '{d}/looks') -ne 3 ] || cp '{d}/asked' '{d}/screen'; exit 0 ;;\n  *' down') cp '{d}/full' '{d}/screen'; exit 0 ;;\n  *' enter') cp '{d}/prompt' '{d}/screen'; exit 0 ;;"
+        ),
+    );
+    assert_eq!(
+        ok(settle(
+            &held(tmp.path()),
+            &rex,
+            &block(),
+            Duration::from_secs(30)
+        )),
+        Look::Free
+    );
+    assert_eq!(sent(tmp.path()), ["down", "enter"]);
+}
+
+#[test]
+fn settling_presses_nothing_in_any_other_dialog() {
+    for screen in [TRUST, PERMISSION, ANNOUNCEMENT] {
+        let tmp = ok(tempfile::tempdir());
+        let rex = rex(tmp.path(), screen, "");
+        assert_eq!(
+            ok(settle(&held(tmp.path()), &rex, &block(), Duration::ZERO)),
+            Look::Busy(Busy::Dialog)
+        );
+        assert!(sent(tmp.path()).is_empty());
+    }
+}

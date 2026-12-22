@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use kitchn_core::{ActivityKind, Home, Role, TaskMeta};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::activity::note;
 use crate::outbox::Key;
@@ -75,16 +75,11 @@ pub type PrInfo = crate::code_host::Change;
 /// When it is not that JSON.
 pub fn from_github(json: &str, checked_at: &str) -> serde_json::Result<PrInfo> {
     let pr: PrView = serde_json::from_str(json)?;
-    let failed = failed_checks(&pr.status_check_rollup);
-    let running = pr
-        .status_check_rollup
-        .iter()
-        .filter(|c| is_running(c))
-        .count();
-    let passed = pr
-        .status_check_rollup
-        .len()
-        .saturating_sub(running + failed.len());
+    let Checks {
+        passed,
+        running,
+        failed,
+    } = Checks::of(&pr.status_check_rollup);
     Ok(PrInfo {
         number: pr.number,
         title: pr.title,
@@ -108,6 +103,31 @@ pub fn from_github(json: &str, checked_at: &str) -> serde_json::Result<PrInfo> {
         head: pr.head_ref_oid,
         checked_at: checked_at.to_owned(),
     })
+}
+
+/// A commit's checks, counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checks {
+    /// Those that passed (skipped and neutral ones too).
+    pub passed: usize,
+    /// Those still running or waiting to.
+    pub running: usize,
+    /// Those that failed: (name, link).
+    pub failed: Vec<(String, String)>,
+}
+
+impl Checks {
+    /// Counts `checks`.
+    #[must_use]
+    pub fn of(checks: &[Check]) -> Self {
+        let failed = failed_checks(checks);
+        let running = checks.iter().filter(|c| is_running(c)).count();
+        Self {
+            passed: checks.len().saturating_sub(running + failed.len()),
+            running,
+            failed,
+        }
+    }
 }
 
 /// Where the heartbeat keeps a task's latest copy of its change request.
@@ -173,7 +193,7 @@ fn failed_checks(checks: &[Check]) -> Vec<(String, String)> {
 /// One check: a GitHub Actions job (`CheckRun`) or a commit status.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Check {
+pub struct Check {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]

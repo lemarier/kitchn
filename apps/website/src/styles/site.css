@@ -881,6 +881,67 @@ section h2 {
   width: min(100%, 25rem);
 }
 
+/* Why Rex: a row per point, what Rex does beside what kitchn does with it. */
+
+.why-rex {
+  padding-block: var(--section);
+}
+
+.why-rex-head h2 {
+  margin-top: 1.1rem;
+}
+
+.why-rex-head > p:last-child {
+  max-width: 36rem;
+  margin-top: 1.5rem;
+  color: var(--soft);
+  font-size: 1.07rem;
+}
+
+.rex-points {
+  list-style: none;
+  margin: 3rem 0 0;
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.rex-points > li {
+  display: grid;
+  gap: 0.6rem 3rem;
+  padding-block: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+@media (min-width: 60rem) {
+  .rex-points > li {
+    grid-template-columns: minmax(0, 4fr) minmax(0, 5fr) minmax(0, 5fr);
+    align-items: baseline;
+  }
+}
+
+.rex-points h3 {
+  font-size: 1.3rem;
+  letter-spacing: -0.03em;
+}
+
+.rex-points h3 a {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.rex-points h3 a:hover {
+  color: var(--accent);
+}
+
+.rex-points > li > p {
+  color: var(--soft);
+  font-size: 0.95rem;
+}
+
+.rex-points .rex-so {
+  color: var(--ink);
+}
+
 /* Install */
 
 .install {

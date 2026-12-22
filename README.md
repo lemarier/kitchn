@@ -7,13 +7,12 @@ order, read every diff, decide what's good enough, merge at midnight and clean
 up worktrees in the morning.
 
 kitchn turns your coding agents into a brigade. Every issue goes to a station
-with one owner. An independent expediter checks the exact commit before
-anything leaves the pass. Stations earn autonomy from their recorded results,
-never because you installed something. The agents (Claude Code, and Codex for
-second opinions) run in Rex terminal tabs beside you, and
-kitchn works with GitHub, GitLab and Azure DevOps.
+with one owner. The other agent inspects the finished work, read only, and
+nothing leaves the pass until you say yes to that one action. The agents
+(Claude Code, and Codex for second opinions) run in Rex terminal tabs beside
+you, and kitchn works with GitHub, GitLab and Azure DevOps.
 
-[getkitchn.com](https://getkitchn.com) · [Two-minute setup](https://getkitchn.com/docs/start/quickstart/) · [Docs](https://getkitchn.com/docs/start/introduction/)
+[getkitchn.com](https://getkitchn.com) · [Your first kitchen](https://getkitchn.com/docs/start/quickstart/) · [Docs](https://getkitchn.com/docs/start/introduction/)
 
 ## Why I built this
 
@@ -41,14 +40,15 @@ That was the missing piece. Speed was never the problem. Trust that's earned,
 step by step, with evidence, was.
 
 kitchn is that Michelin kitchen, built as a product: one owner per task, an
-independent check at the exact commit, cleanup only with proof, and autonomy
-earned, never assumed.
+independent check at the exact commit, cleanup only with proof, and nothing
+sent out without your yes.
 
 — [David Lemarier](https://lemarier.ca)
 
 > [!NOTE]
-> kitchn is early and changes quickly. It runs on macOS with Rex today, from a
-> release binary or a source build (below); there is no crates.io release.
+> kitchn is in development and changes quickly. It runs on macOS with Rex,
+> from a release binary or a source build (below); there is no crates.io
+> release.
 
 ## The brigade
 
@@ -59,8 +59,9 @@ earned, never assumed.
 | Station cook | Implements one owned task, inside its paths and authority. |
 | Commis | Bounded prep and research for a station. |
 | Expediter | Checks the exact head against checks, reviewers and findings. A green build is not enough. |
-| Inspector | Samples delivered work independently of its author. |
-| Gardener | Keeps issues specified, deduplicated and ready. |
+| Inspector | Checks finished work independently of its author, read only. |
+| Pass | Judges the history a landing would push, read only. A send back blocks it. |
+| Gardener | Turns a goal into a plan, then into issues once you approve them. |
 | Dishwasher | Reclaims worktrees only with positive proof they're finished. Keeps anything uncertain. |
 
 Each [role card](roles/) lists what the station owes as evidence and the line it
@@ -68,17 +69,17 @@ can't cross.
 
 ## How it works
 
-Each repository you start with `kitchn new` gets a **sous-chef**: a Claude Code session in its
-own Rex tab, with a live **board** beside it. You tell the sous-chef what you
-want, or press `n` on the board. It starts a **cook** per task: a fresh
-worktree on a new branch and an agent in its own tab, briefed with the issue
-or your words.
+Each repository you start with `kitchn new` gets a **sous-chef**: an agent
+(Claude Code unless you choose Codex) in its own Rex tab, with a live
+**board** above it. You tell the sous-chef what you want, or press `n` on the
+board. It starts a **cook** per task: a fresh worktree on a new branch and an
+agent in its own tab, briefed with the issue or your words.
 
 When a cook has a question, it asks the sous-chef; what the sous-chef can't
-answer lands on the board's Questions tab for you. Finished work can be
-inspected by the other agent, read only, before anything is pushed. The
-watcher keeps the board current, delivers inspections, and closes tabs that
-are done.
+answer lands on the board's Questions tab for you. Finished work is inspected
+by the other agent, read only, before anything is pushed; `kitchn land` then
+pushes a reviewed branch through fixed checks. The watcher keeps the board
+current, delivers inspections, and closes tabs that are done.
 
 Worktrees start warm on macOS (a cook's, new, adopted or reopened, a restored
 one, an expediter's): `target/` is a copy-on-write clone of the nearest warm
@@ -95,9 +96,9 @@ task names.
 
 - **Nothing happens because you installed it.** Installing kitchn starts no
   agent. `kitchn new` starts the sous-chef, and it asks before every launch.
-- **Every outward action needs your yes.** Push, PR, comment, label, merge or
+- **Every outward action needs your yes.** Push, PR, comment, label or
   cleanup: the sous-chef names the exact action and asks. A yes covers that
-  one action, never the next.
+  one action, never the next. No station merges a pull request; you do.
 - **Approvals cover one commit.** When a pull request's head moves, earlier
   reviews no longer count.
 - **One writer per branch.** A cook never shares a branch with another.
@@ -134,9 +135,10 @@ sh install.sh
 
 It installs the latest release's binary into `~/.local/bin` after checking it
 against the release's SHA256SUMS, and says how to add that folder to your
-`PATH` if it isn't there. Set `KITCHN_VERSION` (`... | KITCHN_VERSION=0.3.0 sh`)
-for a given release, or `KITCHN_INSTALL_DIR` for another folder. It checks for Rex and git and stops if
-either is missing.
+`PATH` if it isn't there.
+Set `KITCHN_VERSION` (`... | KITCHN_VERSION=0.0.1 sh`) for a given release, or
+`KITCHN_INSTALL_DIR` for another folder. It checks for Rex and git and stops
+if either is missing.
 
 Or build from source, into `~/.cargo/bin`:
 
@@ -164,23 +166,25 @@ yes. The rules accept kitchn's own commands, word for word, in its worktrees
 and your projects' folders.
 
 Its Stations section picks who works each post (sous-chef, cook, inspector,
-expediter, commis, gardener): an agent, claude or codex (unset keeps kitchn's
-default), and a model, passed to the agent as `--model` as written.
-A station's `subagentCap` (1 to 16, default 3) is how many subagents of its
-own the post's agent may run at once: kitchn sets Claude's
-`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` and Codex's
+expediter, commis, gardener, the pass, and quick for mechanical steps): an
+agent, claude or codex (unset keeps kitchn's default), and a model, passed to
+the agent as `--model` as written. A station's `subagentCap` (1 to 16, default
+3) is how many subagents of its own the post's agent may run at once: kitchn
+sets Claude's `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` and Codex's
 `agents.max_concurrent_threads_per_session` to it, and the cook, fix,
 inspection and sous-chef briefs say to fan out reading only, never edits,
-commits, builds or tests.
-`kitchn setup <project>` sets a project's own stations, which override the
-global ones field by field; `kitchn config` lists who works each post. A Codex
-sous-chef reopens its Codex session (`codex resume`) once kitchn has found it
-in `~/.codex/sessions`; otherwise it starts again from its brief and journal.
+commits, builds or tests. `kitchn setup <project>` sets a project's own
+stations, which override the global ones field by field; `kitchn config` lists
+who works each post. A Codex sous-chef reopens its Codex session
+(`codex resume`) once kitchn has found it in `~/.codex/sessions`; otherwise it
+starts again from its brief and journal.
 
 ### Settings
 
 `~/.kitchn-rex/config.json` (`kitchn config edit`). A missing key keeps its
-default.
+default. These are the ones you may want first;
+[Settings](https://getkitchn.com/docs/reference/settings/) covers others, such
+as those for landing and load.
 
 | Key | Default | Does |
 | --- | --- | --- |
@@ -194,7 +198,7 @@ default.
 | `leanDebug` | `false` | Line tables instead of full debug info in cooks' Rust builds. `KR_LEAN_DEBUG` overrides. |
 | `warmDir` | `~/.kitchn-rex/warm` | Where `kitchn warm keep` keeps each repository's seed build output, as `<project>/<repo>/`. |
 | `boardShare` | `80` | The board's share of a sous-chef tab, in percent. |
-| `buildJobs` | `0` | Parallel compile jobs per agent tab; 0: half the cores. |
+| `buildJobs` | `0` | Parallel compile jobs per agent tab; 0: the cores shared among the agents allowed at once (`maxActiveAgents`), at least 2. |
 | `testThreads` | `0` | Parallel tests per test binary; 0: a quarter of the cores. |
 | `processAlertMinutes` | `30` | A process a task launched that runs longer is reported to its sous-chef once; 0: never. |
 | `localCheckMinutes` | `15` | Minutes of checks a cook runs on its own machine; longer ones are left to CI and named in its report. `kitchn land` still runs the full checks. A project's own value overrides it. |
@@ -204,7 +208,7 @@ default.
 | `contextRefresh` | `true` | The heartbeat tells the sous-chef once when the accepted project context is stale (against the local `origin/<default>`; it fetches and starts nothing); `false`: it says nothing. |
 | `contextRefreshCommits` | `50` | The accepted context is stale this many commits behind its branch. |
 | `contextRefreshDays` | `14` | Or this many days old with any new commit. |
-| `headlessBudgetUsd` | none | The most a headless Claude run (expediter, commis, inspector) may spend, as `"2.50"`; passed as `--max-budget-usd`. None: no cap. |
+| `headlessBudgetUsd` | none | The most a headless Claude run (expediter, commis, inspector, pass) may spend, as `"2.50"`; passed as `--max-budget-usd`. None: no cap. |
 | `ghUser` | none | The GitHub account kitchn and its agents use; none: gh's active account. |
 | `skills` | none | Skills the briefs tell agents to use. |
 | `projects` | none | Per-project overrides (stations, skills, `warmTarget`: a worktree whose build output is never trimmed), by the checkout's folder name. |
@@ -237,8 +241,9 @@ On the board:
 | `q` | Quit the board (the agents keep running). |
 
 The list starts with what needs you. When a sous-chef asks you something, it
-is there: pick an answer with its digit and confirm with Enter, or just tell
-the sous-chef in its tab; it records your answer either way.
+is there: pick an answer with its digit, press Enter, and Enter again in the
+confirm box to send it, or just tell the sous-chef in its tab; it records your
+answer either way.
 
 ## The CLI
 
@@ -249,6 +254,11 @@ you may want:
 kitchn status            # open tasks and their state
 kitchn board             # every project's board
 kitchn peek <task>       # a task's latest activity and screen
+kitchn expedite <pr>     # review a pull request at its exact head, read only
+kitchn adopt <pr>        # take an open pull request on as a task (GitHub only)
+kitchn land <task>       # push a reviewed branch onto its target, once every check holds
+kitchn identity show     # the project's account, and who its commits are by
+kitchn todo list         # what only you can do
 kitchn souschef tell 'text'   # message this project's sous-chef: delivered or queued, with an id
 kitchn souschef messages      # what it sent and received, read or not, and the replies
 kitchn stats time [<task>]    # where each task's time went: build, test, think, wait, idle
@@ -291,7 +301,7 @@ need rustup, Python 3.11+, just, actionlint and shellcheck; the website also nee
 
 ```sh
 cargo fetch --locked   # checks run offline after this
-just check             # fmt, clippy, tests, install.sh, build, docs, MSRV, workflow lint
+just check             # fmt, clippy, tests, install.sh, change notes, build, docs, MSRV, workflow lint
 just website-check     # website only; kept out of `just check`
 ```
 

@@ -876,6 +876,7 @@ section h2 {
   margin: 0;
   padding-left: 1.4rem;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.25rem;
   max-width: 46rem;
 }

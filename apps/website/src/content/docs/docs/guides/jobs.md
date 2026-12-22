@@ -5,8 +5,8 @@ description: Run long commands detached with kitchn job, how they show on the bo
 
 An agent that starts a long command in its tab loses it when the tab
 closes, and nobody sees it. `kitchn job` runs it detached and records it, so
-the board shows it, the agent that started it is told how it ended, and the
-sous-chef hears when it fails.
+the board shows it. When it ends on its own, the agent that started it is told
+how, and the sous-chef hears when it fails.
 
 ## Start a job
 
@@ -123,16 +123,16 @@ kitchn did not start it, there is no exit code: it ends as `gone`.
 
 ## When a job ends or goes quiet
 
-The watcher checks every job once a minute. When one ends, it types a line
-into the tab of the agent that started it, once: how it ended (`ended: exit 0`,
+The watcher checks every job once a minute. When one ends on its own, it
+types a line into the tab of the agent that started it, once: how it ended (`ended: exit 0`,
 `failed: exit 2`, `gone`), the last log line and the log path. If that tab is
-closed, the line waits until the task is reopened.
+closed, the line waits until the task is reopened. A job you stopped with
+`kitchn job stop` sends nothing, to the agent or the sous-chef.
 
 It also tells the owner's sous-chef, once each:
 
 - **Failed.** A job that exited with a non-zero code. The message gives the
-  job, its exit code, the last log line and the log path. A job you stopped
-  with `kitchn job stop` is reported to nobody.
+  job, its exit code, the last log line and the log path.
 - **Checks.** A job that runs the project's checks, however it ended.
 - **Quiet.** A running job whose log has not changed for `jobQuietMinutes`
   (30 by default; `0` turns it off). The message gives the minutes of

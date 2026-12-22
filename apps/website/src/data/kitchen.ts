@@ -94,7 +94,7 @@ export const features: Feature[] = [
   {
     command: "kitchn job",
     title: "Long commands report back",
-    text: "A build or a script runs in the background and shows on the board. The cook that started it is told how it ended.",
+    text: "A build or a script runs in the background and shows on the board. When it ends on its own, the cook that started it is told how.",
     href: "/docs/guides/jobs/",
   },
   {

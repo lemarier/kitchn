@@ -9,3 +9,5 @@
   folder kitchn was never told to use, the prompt waits for you.
 - `kitchn new` is refused from a worker's pane, also once its task is marked
   done; from a sous-chef's it opens the project without trusting its folder.
+- `kitchn tell` and `kitchn souschef tell` no longer say now and then that no
+  turn started on a line the agent had taken.

@@ -43,6 +43,44 @@ impl fmt::Display for CommitSha {
     }
 }
 
+/// A commit as a person gives it: 7 to 64 hex digits, never a branch, a tag
+/// or an option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitPrefix(String);
+
+impl CommitPrefix {
+    /// The digits as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether these are a full commit id.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        CommitSha::new(&self.0).is_ok()
+    }
+}
+
+impl std::str::FromStr for CommitPrefix {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let s = s.trim().to_ascii_lowercase();
+        if (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(Self(s))
+        } else {
+            bail!("not a commit id: {s:?} (give 7 or more of its hex digits)")
+        }
+    }
+}
+
+impl fmt::Display for CommitPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(&self.0)
+    }
+}
+
 /// Whether a change request is still open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeState {
@@ -272,6 +310,20 @@ mod tests {
         assert!(CommitSha::new(&"a".repeat(64)).is_ok());
         for bad in ["", "0123456", "z123456789abcdef0123456789abcdef01234567"] {
             assert!(CommitSha::new(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_given_commit_is_seven_or_more_hex_digits() {
+        let read = |s: &str| s.parse::<CommitPrefix>();
+        assert_eq!(
+            read("ABCDEF0").ok().as_ref().map(CommitPrefix::as_str),
+            Some("abcdef0")
+        );
+        assert!(read("abcdef0").is_ok_and(|p| !p.is_full()));
+        assert!(read(SHA).is_ok_and(|p| p.is_full()));
+        for bad in ["", "abcdef", "main", "--upload-pack=x", &"a".repeat(65)] {
+            assert!(read(bad).is_err(), "{bad:?} should be refused");
         }
     }
 

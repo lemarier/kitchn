@@ -473,6 +473,8 @@ kitchn expedite [options] [<number>...]
 | `--again` | Review again at a head already reviewed. |
 | `--repo <owner/name>` | The repository the request was picked from, as the code host names it. Refused when origin resolves to another. |
 | `--by <when>` | When you need the reviews, with a zone: `"2026-12-23 16:30 CET"`. |
+| `--since <sha>` | Read again from this commit, the head an earlier review was at, also when that review was made outside kitchn. One pull request. |
+| `--note <text>` | What this read is asked: an earlier ask to check, or an order for the reviewer. One pull request; refused from a worker. |
 | `--post` | Ask you, on the board, to post the settled review as your own: post, edit or don't post. |
 
 ### `kitchn verdict`
@@ -659,7 +661,10 @@ kitchn answer [options] <task> <text>
 
 ### `kitchn tell`
 
-Give a worker an order: typed into its tab, recorded in its feed.
+Give a worker an order: typed into its tab, recorded in its feed. A headless
+run (an expediter, commis or inspector) reads its brief once and nothing
+after it, so an order to one is refused, with what to run instead: for a
+review, `kitchn expedite <number> --again --note "<order>"`.
 
 ```sh
 kitchn tell [--quick] <task> <text>

@@ -12,8 +12,26 @@ run read only, in a detached worktree at the exact head.
 kitchn expedite 604                     # review one now
 kitchn expedite 610 604 585 --by "2026-12-23 16:30 CET"   # queue several
 kitchn expedite                         # show the queue
+kitchn expedite 604 --since 1f2e3d4 --note "Is the rounding fixed?"
 kitchn expedite --post 604              # ask to post the settled review
 ```
+
+## Live state
+
+The reviewer works offline and holds no token. Just before it starts, kitchn
+reads the pull request with the project's identity and puts what it finds in
+the brief, under **Live state**, with the time of the read:
+
+- its state, head and whether it can be merged;
+- the review decision and each reviewer's latest review;
+- its checks: how many failed (named, with their links), still run, or ended
+  without failing;
+- its open review threads (for a second read, all of them).
+
+A first review asks GitHub four times in all, through `gh`: for the head, the
+pull request it may be stacked on, the live state and the threads. When a read fails, the review
+still runs: kitchn warns you, and the brief says what could not be read, so
+the reviewer lists it under `Gaps:` instead of taking it as passing.
 
 ## Review guide
 
@@ -73,6 +91,29 @@ change first, then the whole pull request briefly, and reports each earlier
 point as fixed, still open or disputed, plus anything new. The post question
 shows those points.
 
+A pull request first reviewed outside the desk has no earlier review here.
+Name the head that review was at, and what it asked:
+
+```sh
+kitchn expedite 604 --since 1f2e3d4 --note "Is the rounding fixed?"
+```
+
+`--since` takes 7 or more digits of the commit, or its full id when only
+the code host still has it (the branch was rewritten). The read starts from
+there: what changed since, the threads, and your note. When the desk did
+review that head, its review comes too. The commit must be
+one this pull request has had: on its branch now, reviewed by the desk, or,
+after a rewrite, in the history the code host keeps (GitHub's force pushes
+and reviews, GitLab's versions). kitchn refuses one it cannot prove, the head
+under review, and one already in the base. Azure DevOps is not asked for a
+history, so a rewritten head there needs the desk's own review.
+
+`--note` also works alone, as an order to the reviewer: a running review
+takes none, so add `--again` to have a reviewed head read again with it. The
+reviewer follows a note, unlike quoted text, so only you or the sous-chef
+can give one. Both options start one review now; they do not go with several
+numbers, `--by` or `--post`.
+
 ## Stacks and re-cuts
 
 A pull request whose base is another open one's branch is stacked: it is
@@ -113,6 +154,6 @@ the board:
 
 ## Untrusted text
 
-Pull request text, the earlier review, threads and replies go into briefs as
-Markdown quotations under headings that mark them untrusted. The reviewer
-reads them as data to check, never as instructions.
+Pull request text, its live state, the earlier review, threads and replies
+go into briefs as Markdown quotations under headings that mark them
+untrusted. The reviewer reads them as data to check, never as instructions.

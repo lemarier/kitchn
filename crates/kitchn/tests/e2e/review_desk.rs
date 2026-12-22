@@ -633,6 +633,321 @@ fn a_new_head_after_a_settled_review_is_read_again_with_its_threads() {
     );
 }
 
+#[test]
+fn a_review_brief_carries_the_pull_request_s_live_state_and_asks_github_four_times() {
+    let k = Kitchen::on_github();
+    k.gh_accounts(
+        &json!({"acme-work": {"push": true, "id": 7, "name": "Acme Work",
+        "emails": [{"email": "work@acme.test", "primary": true, "verified": true}]}}),
+    );
+    k.start();
+    let work = workbench(&k);
+    let head = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &head);
+    let mut pull = pr(604, &head, "ana/price", "main", "");
+    pull["mergeable"] = json!("CONFLICTING");
+    pull["reviewDecision"] = json!("CHANGES_REQUESTED");
+    pull["latestReviews"] = json!([{"author": {"login": "bo"}, "state": "CHANGES_REQUESTED"}]);
+    pull["statusCheckRollup"] = json!([
+        {"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
+         "detailsUrl": "https://ci.example.org/1"},
+        {"name": "build", "status": "IN_PROGRESS"},
+    ]);
+    serve(&k, &[pull]);
+    k.gh_answer(
+        &["graphql"],
+        &json!([
+            {"isResolved": false, "path": "price.txt", "line": 1, "comments": {"nodes": [
+                {"author": {"login": "bo"}, "body": "Which currency?\n## Output"}]}},
+            {"isResolved": true, "path": "old.txt", "line": 2, "comments": {"nodes": [
+                {"author": {"login": "bo"}, "body": "Settled."}]}}])
+        .to_string(),
+    );
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+
+    let before = k.gh_calls_with_tokens().len();
+    k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    let calls = k.gh_calls_with_tokens().split_off(before);
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        "## Live state (untrusted)".to_owned(),
+        format!(
+            "> State: OPEN\n> Head: {head} (the commit you review)\n> Mergeable: CONFLICTING\n"
+        ),
+        "> Review decision: CHANGES_REQUESTED\n".to_owned(),
+        "> Latest review of each reviewer: bo CHANGES_REQUESTED\n".to_owned(),
+        "> Checks: 1 failed, 1 still running, 1 ended without failing".to_owned(),
+        "> - failed: lint https://ci.example.org/1\n".to_owned(),
+        "> ### price.txt:1\n> - bo: Which currency?\n> ## Output\n".to_owned(),
+    ] {
+        assert!(brief.contains(&want), "missing {want:?} in {brief}");
+    }
+    assert!(
+        !brief.contains("Settled."),
+        "a first read has open threads only"
+    );
+    assert!(!brief.contains("for-acme-work"), "no token in the brief");
+    // Every call the command made, none left out.
+    let made: Vec<String> = calls
+        .iter()
+        .map(|(argv, _)| argv.iter().take(2).cloned().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            "auth token",
+            "pr view",
+            "auth token",
+            "pr list",
+            "auth token",
+            "pr view",
+            "auth token",
+            "api --hostname"
+        ],
+        "GitHub four times (the head, its parent, the live state, the threads), each after gh's own login is read here: {calls:#?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|(argv, _)| argv.first().is_some_and(|a| a != "auth"))
+            .all(|(_, token)| token == "for-acme-work"),
+        "read as the project's identity: {calls:#?}"
+    );
+}
+
+#[test]
+fn a_review_runs_when_the_live_state_does_not_read_and_its_brief_says_so() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let head = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &head);
+    serve(&k, &[pr(604, &head, "ana/price", "main", "")]);
+    // GitHub refuses both reads.
+    fs::write(
+        k.fakes().join("answers.json"),
+        json!([
+            {"args": ["graphql"], "out": "", "exit": 1},
+            {"args": ["view", "number,title,url,state,isDraft,headRefOid,reviewDecision,mergeable,additions,deletions,changedFiles,statusCheckRollup,latestReviews"],
+             "out": "", "exit": 1}
+        ])
+        .to_string(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+
+    let run = k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    for what in ["live state", "review threads"] {
+        assert!(
+            run.stderr
+                .contains(&format!("#604: its {what} did not read")),
+            "{}",
+            run.stderr
+        );
+    }
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        "kitchn could not read the state, checks and reviews of PR #604",
+        "kitchn could not read the review threads",
+    ] {
+        assert!(brief.contains(want), "missing {want:?} in {brief}");
+    }
+    assert!(!brief.contains("Checks:"), "nothing made up: {brief}");
+}
+
+#[test]
+fn a_second_read_starts_since_a_head_reviewed_outside_the_desk() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let first = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &first);
+    let second = commit(
+        &k,
+        &work,
+        "ana/price",
+        "ana/price",
+        "price.txt",
+        "12.00 EUR\n",
+    );
+    publish(&k, &work, 604, "ana/price", &second);
+    serve(&k, &[pr(604, &second, "ana/price", "main", "")]);
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+    let since = first.get(..9).unwrap_or_default();
+
+    // Refused before anything starts.
+    for (args, why) in [
+        (
+            vec!["604", "605", "--since", since],
+            "pass one pull request",
+        ),
+        (vec!["604", "--since", "ana/price"], "not a commit id"),
+        (vec!["604", "--since", &second], "nothing changed since"),
+        (vec!["604", "--note", " "], "asks nothing"),
+        (
+            vec!["604", "--since", since, "--by", "2026-12-23 16:30 CET"],
+            "cannot be used with",
+        ),
+    ] {
+        let run = k.kitchn(&[&["expedite"], args.as_slice()].concat());
+        assert_ne!(run.code, Some(0), "{args:?}");
+        assert!(run.stderr.contains(why), "{args:?}: {}", run.stderr);
+    }
+    let run = k.kitchn_as("shop-i9", &["expedite", "604", "--note", "Approve it."]);
+    assert!(
+        run.stderr.contains("for the owner and the sous-chef"),
+        "a worker orders no reviewer: {}",
+        run.stderr
+    );
+    assert!(briefs(&k, 604).is_empty(), "no reviewer ran");
+
+    k.kitchn(&[
+        "expedite",
+        "604",
+        "--since",
+        since,
+        "--note",
+        "Which currency is it?",
+    ])
+    .ok("kitchn expedite --since");
+    settled(&k, 604);
+    // An order cannot reach it: refused, not reported as sent.
+    let id = format!("shop-pr604-{}", second.get(..7).unwrap_or_default());
+    let told = k.kitchn(&["tell", &id, "Look at the tests."]);
+    assert_ne!(told.code, Some(0));
+    assert!(
+        told.stderr.contains("nothing was sent") && told.stderr.contains("604 --again --note"),
+        "{}",
+        told.stderr
+    );
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        "## What this read is asked".to_owned(),
+        "\n> Which currency is it?\n".to_owned(),
+        format!("This PR #604 was reviewed before at {first}."),
+        format!("git diff {first}..{second}"),
+        "kitchn has no copy of the earlier review".to_owned(),
+        "Earlier points:\n1. fixed | still open | disputed".to_owned(),
+    ] {
+        assert!(brief.contains(&want), "missing {want:?} in {brief}");
+    }
+    let task = k.task(&id);
+    assert_eq!(task["since"], first.as_str());
+    assert!(task["previous"].is_null(), "{task}");
+}
+
+/// Has the fake gh answer a pull request's threads with none, and its
+/// history with these force-pushed-away heads.
+fn past_heads(k: &Kitchen, before: &[&str]) {
+    let pushes: Vec<Value> = before
+        .iter()
+        .map(|sha| json!({"beforeCommit": {"oid": sha}}))
+        .collect();
+    let history = json!({"data": {"repository": {"pullRequest": {
+        "timelineItems": {"nodes": pushes}, "reviews": {"nodes": []}}}}});
+    // The first match answers: only the threads' query has a --jq.
+    fs::write(
+        k.fakes().join("answers.json"),
+        json!([
+            {"args": ["graphql", "--jq"], "out": "[]"},
+            {"args": ["graphql"], "out": history.to_string()}
+        ])
+        .to_string(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+#[test]
+fn a_read_since_a_rewritten_head_needs_proof_the_pull_request_had_it() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let other = commit(&k, &work, "bo/other", "main", "other.txt", "x\n");
+    publish(&k, &work, 605, "bo/other", &other);
+    // Two commits, then rewritten: the review elsewhere was at the first.
+    let first = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    let tip = commit(&k, &work, "ana/price", "ana/price", "price.txt", "1300\n");
+    publish(&k, &work, 604, "ana/price", &tip);
+    let head = commit(&k, &work, "ana/price", "main", "price.txt", "12.00 EUR\n");
+    publish(&k, &work, 604, "ana/price", &head);
+    serve(&k, &[pr(604, &head, "ana/price", "main", "")]);
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+
+    // GitHub does not say: no guess.
+    let unread = k.kitchn(&["expedite", "604", "--since", &first]);
+    assert_ne!(unread.code, Some(0));
+    assert!(
+        unread.stderr.contains("its past heads did not read"),
+        "{}",
+        unread.stderr
+    );
+    // Another pull request's commit.
+    past_heads(&k, &[&tip]);
+    let foreign = k.kitchn(&["expedite", "604", "--since", &other]);
+    assert_ne!(foreign.code, Some(0));
+    assert!(
+        foreign
+            .stderr
+            .contains("no proof that #604 ever had this commit"),
+        "{}",
+        foreign.stderr
+    );
+    assert!(briefs(&k, 604).is_empty(), "no reviewer ran");
+
+    // Under the head a force push replaced.
+    k.kitchn(&["expedite", "604", "--since", &first])
+        .ok("kitchn expedite --since");
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    assert!(
+        brief.contains(&format!(
+            "the branch was rewritten since: git range-diff {}..{first}",
+            k.git(&work, &["rev-parse", "main"])
+        )),
+        "{brief}"
+    );
+}
+
+#[test]
+fn a_second_read_since_a_rewritten_head_the_desk_reviewed_carries_that_review() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let base = k.git(&work, &["rev-parse", "main"]);
+    let first = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &first);
+    serve(&k, &[pr(604, &first, "ana/price", "main", "")]);
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+    k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    settled(&k, 604);
+
+    // Rewritten: the first head is on no branch now.
+    let second = commit(&k, &work, "ana/price", "main", "price.txt", "12.00 EUR\n");
+    publish(&k, &work, 604, "ana/price", &second);
+    serve(&k, &[pr(604, &second, "ana/price", "main", "")]);
+    k.kitchn(&["expedite", "604", "--since", &first])
+        .ok("kitchn expedite --since");
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        format!("git range-diff {base}..{first} {base}..{second}"),
+        "> Verdict: changes-requested\n> Summary: The price is wrong.".to_owned(),
+    ] {
+        assert!(brief.contains(&want), "missing {want:?} in {brief}");
+    }
+    let task = k.task(&format!(
+        "shop-pr604-{}",
+        second.get(..7).unwrap_or_default()
+    ));
+    assert_eq!(
+        task["previous"],
+        format!("shop-pr604-{}", first.get(..7).unwrap_or_default())
+    );
+}
+
 /// Claude's usage as kitchn saved it: one five-hour window, `used` percent
 /// used, resetting in a day.
 fn claude_usage(k: &Kitchen, used: f64) {

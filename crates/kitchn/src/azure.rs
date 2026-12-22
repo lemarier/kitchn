@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::code_host::{Change, Issue};
+use crate::code_host::{Change, ChangeRead, Issue};
 
 /// Where a repository lives in Azure DevOps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,24 +186,24 @@ impl AzureRepo {
         .as_u64()
     }
 
-    /// A pull request now, with its policies.
+    /// A pull request now, with its policies, and what did not read.
     ///
     /// # Errors
     /// When `az` fails.
-    pub fn change(&self, number: u64, checked_at: &str) -> Result<Change> {
+    pub fn change_read(&self, number: u64, checked_at: &str) -> Result<ChangeRead> {
         let id = number.to_string();
         let pr = self.az(&["repos", "pr", "show", "--id", &id])?;
+        let mut unread = Vec::new();
         let policies = self
             .az(&["repos", "pr", "policy", "list", "--id", &id])
+            .map_err(|e| unread.push(format!("its checks: {e:#}")))
             .ok()
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        Ok(azure_change(
-            &pr,
-            &policies,
-            &self.project_url(),
-            checked_at,
-        ))
+        Ok(ChangeRead {
+            change: azure_change(&pr, &policies, &self.project_url(), checked_at),
+            unread,
+        })
     }
 
     /// A pull request as `az repos pr show` gives it.

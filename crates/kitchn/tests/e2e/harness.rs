@@ -535,6 +535,11 @@ impl Kitchen {
         write(&self.fakes().join("refuse"), &format!("{words}\n"));
     }
 
+    /// What each fake agent answered Claude's resume question.
+    pub fn resume_choices(&self) -> Vec<Value> {
+        read_lines(&self.fakes().join("resumed.jsonl"))
+    }
+
     /// Makes the fake Rex answer calls starting with `words` with nothing
     /// and do nothing: kitchn cannot tell whether a pane opened.
     pub fn unanswer(&self, words: &str) {

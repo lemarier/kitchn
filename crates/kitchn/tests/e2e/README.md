@@ -51,7 +51,8 @@ with its exit code, to `calls.jsonl`. It answers the calls kitchn makes:
 login shell as Rex restores one after a restart; a line typed into it runs
 as its program, unless a word of it is in `quits` (`Kitchen::quits`). A pane runs its command as a
 real detached process: its output is the pane's screen (`panes/<n>/screen`),
-and what kitchn types into it is appended to `panes/<n>/input`. A pane's
+and what kitchn types into it is appended to `panes/<n>/input`
+(each key's name to `keys`). A pane's
 program status comes from the OSC 7501 records on its screen, as in Rex. A
 missing pane exits 3, like Rex. `process` gives a pane's child while its
 command runs, else its last exit code. Calls starting with a line of `refuse`
@@ -74,7 +75,8 @@ of the rule's own, if it gives one), write `.kr-report.md` naming the head, run 
 (`kitchn hook pre` and `post`), end a turn through the real `kitchn hook stop`
 (its answer goes to `stops.jsonl`, `Kitchen::stops`), run a subagent of its
 own through the subagent hooks (`subagents.jsonl`, `Kitchen::subagents`),
-leave a `sleep` running
+draw a screen over its prompt, ask how to resume its conversation
+(`resumed.jsonl`, `Kitchen::resume_choices`), leave a `sleep` running
 in the worktree, report a status, or give a headless run its result; see the
 script's header. An
 interactive agent then reports idle and waits, as a `sleep` whose name is the

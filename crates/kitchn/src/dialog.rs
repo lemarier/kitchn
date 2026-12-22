@@ -69,7 +69,7 @@ const SETTLE: Duration = Duration::from_millis(250);
 const CLOSE_LOOKS: u32 = 20;
 
 /// What a dialog's footer says, one of these with "esc".
-const FOOTERS: [&str; 6] = [
+pub(crate) const FOOTERS: [&str; 6] = [
     "enter to select",
     "enter to submit",
     "enter to confirm",
@@ -90,7 +90,7 @@ const LASTING: [&str; 7] = [
 ];
 
 /// The marks an agent draws before its selected option.
-const SELECTED: [char; 3] = ['❯', '›', '>'];
+pub(crate) const SELECTED: [char; 3] = ['❯', '›', '>'];
 
 /// What choosing an option does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,6 +18,8 @@ stand-in writes that once and exits, as a board that fails at once.
 `fake-restore <block>` (the tests' own call) stops a pane's process and
 leaves it a login shell, as Rex restores a pane after a restart.
 
+Keys are appended to `panes/<n>/keys` by name.
+
 Calls whose words start with a line of `refuse` (next to it) exit 1, as a
 Rex that refuses them would. Calls whose words start with a line of
 `unanswered` exit 0 and print nothing, doing nothing: a Rex whose answer
@@ -413,13 +415,20 @@ def run(state, argv):
         target, _ = option(args, "-b")
         b = block(state, target)
         with open(os.path.join(b["dir"], "screen"), "rb") as f:
-            raise Exit(0, out=ESCAPES.sub("", f.read().decode("utf-8", "replace")))
+            screen = ESCAPES.sub("", f.read().decode("utf-8", "replace"))
+        if any(l.startswith(("❯", "›")) for l in screen.splitlines()):
+            # Its prompt was seen: what an agent's resume question waits for.
+            open(os.path.join(b["dir"], "looked"), "w").close()
+        raise Exit(0, out=screen)
     if cmd in (["send"], ["send-key"]):
         target, args = option(args, "-b")
         b = block(state, target)
         text = args[0] if cmd == ["send"] else {"enter": "\n"}.get(args[0], "")
         with open(os.path.join(b["dir"], "input"), "a") as f:
             f.write(text)
+        if cmd == ["send-key"]:
+            with open(os.path.join(b["dir"], "keys"), "a") as f:
+                f.write(args[0] + "\n")
         return None
     if cmd == ["fake-restore"]:
         b = block(state, args[0])

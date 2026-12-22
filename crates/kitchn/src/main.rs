@@ -77,6 +77,7 @@ mod repo;
 mod research;
 mod resume;
 mod run_notice;
+mod screen;
 mod setup;
 mod setup_tui;
 mod signing;
@@ -351,7 +352,8 @@ enum Command {
         /// The tasks (default: every open one).
         ids: Vec<String>,
     },
-    /// Bring a closed cook's conversation back in a new tab.
+    /// Bring a closed cook's whole conversation back in a new tab, and wait
+    /// for its empty prompt.
     Reopen {
         /// The cook's task id.
         id: String,

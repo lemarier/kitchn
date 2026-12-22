@@ -32,6 +32,13 @@ Steps of a rule's `do` list, in order:
   {"await": "<name>"}             stay in this step until the file `<name>`
                                   is next to agents.json
   {"status": "idle"}              report a program status (OSC 7501)
+  {"screen": "<text>"}            print a screen that covers the prompt, such
+                                  as a dialog; the prompt is drawn again
+                                  after the next step
+  {"resume_question": true}       once someone looked at the prompt, ask how to resume the conversation, as
+                                  Claude Code does: down moves the choice,
+                                  enter takes it; the option taken goes to
+                                  `resumed.jsonl`
   {"result": "<text>"}            a headless agent's final message (Codex
                                   with --json also reports a turn's usage)
   {"print": "<text>"}             print a line (a headless agent's log)
@@ -39,7 +46,8 @@ Steps of a rule's `do` list, in order:
                                   non-zero writes no result
 When it ends in a pane, its exit code goes to the pane's `exit` file, which
 the fake Rex reports as the pane's last exit.
-An interactive agent that has not exited reports idle and stays until its
+An interactive agent draws its prompt after each step. One that has not
+exited reports idle and stays until its
 pane closes, as a `sleep` whose argv[0] is the agent's name.
 """
 
@@ -127,6 +135,52 @@ def parse(argv):
     return "interactive", brief, os.getcwd(), None
 
 
+PROMPT = "\n{rule}\n{mark}\u00a0\n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
+
+def draw_prompt():
+    """The agent's empty prompt, as it draws it at the bottom of its pane."""
+    mark = "❯" if NAME == "claude" else "›"
+    print(PROMPT.format(rule="─" * 60, mark=mark), flush=True)
+
+
+RESUME = ["Resume from summary (instant, recommended)", "Resume full session as-is",
+          "Don't ask again"]
+
+
+def resume_question():
+    """Asks how to resume until enter takes an option. As Claude Code can,
+    it draws an empty prompt first: the question comes only once a capture
+    showed that prompt."""
+    looked = os.path.join(os.environ["FAKE_REX_PANE"], "looked")
+    while not os.path.exists(looked) and os.path.isdir(HERE):
+        time.sleep(0.02)
+    keys = os.path.join(os.environ["FAKE_REX_PANE"], "keys")
+    at, seen = 0, 0
+    while True:
+        print("\n" + "─" * 60 + "\n Resuming the full session uses a lot of your usage limits.\n")
+        for n, option in enumerate(RESUME):
+            print((" ❯ " if n == at else "   ") + option)
+        print("\n enter to confirm · esc to cancel", flush=True)
+        while True:
+            try:
+                with open(keys) as f:
+                    pressed = f.read().split()
+            except FileNotFoundError:
+                pressed = []
+            if len(pressed) > seen or not os.path.isdir(HERE):
+                break
+            time.sleep(0.05)
+        if len(pressed) <= seen:
+            return
+        key, seen = pressed[seen], seen + 1
+        if key == "down":
+            at = (at + 1) % len(RESUME)
+        elif key == "enter":
+            log({"task": os.environ.get("KR_TASK", ""), "chose": RESUME[at]}, "resumed.jsonl")
+            return
+
+
 def self_check(brief):
     """The report's Self-check field: one answer per `- **Label**:` question
     of the brief, so the fake reads the questions as a cook would."""
@@ -198,6 +252,10 @@ def step(action, cwd, result, brief=""):
         status(action["status"])
     elif "result" in action:
         result.append(action["result"])
+    elif "screen" in action:
+        print(action["screen"], flush=True)
+    elif "resume_question" in action:
+        resume_question()
     elif "print" in action:
         print(action["print"], flush=True)
     elif "exit" in action:
@@ -239,6 +297,8 @@ def main():
             "brief": brief,
         }
     )
+    if mode == "interactive":
+        draw_prompt()
     result = []
     for action in rule["do"] if rule else []:
         code = step(action, cwd, result, brief)
@@ -246,9 +306,12 @@ def main():
             if mode == "headless" and code == 0:
                 finish_headless(result, out)
             return code
+        if mode == "interactive" and "screen" not in action:
+            draw_prompt()
     if mode == "headless":
         finish_headless(result, out)
         return 0
+    draw_prompt()
     status("idle")
     # Its session-start hook, as Claude Code runs it (Codex has none): a
     # sous-chef's records its pane. A failing hook does not stop the agent.

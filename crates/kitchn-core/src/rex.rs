@@ -338,6 +338,16 @@ impl RexCli {
         Ok(())
     }
 
+    /// Presses the down arrow in a pane: a dialog's next option.
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when the pane is gone or Rex refuses.
+    pub fn press_down(&self, block: &BlockId) -> Result<()> {
+        let b = block.as_str();
+        self.must("send-key", &["send-key", "-s", b, "-b", b, "down"])?;
+        Ok(())
+    }
+
     /// Clears the pane's input line (Ctrl-U), such as text typed whose
     /// Enter Rex refused.
     ///

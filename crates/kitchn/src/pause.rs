@@ -434,7 +434,7 @@ pub fn resume_with(
 fn resume_live(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<()> {
     crate::account::use_root(home, &meta.root)?;
     resume_with(home, meta, |session, note| {
-        crate::tidy::reopen_with(home, rex, meta.id.as_str(), Some(note), session)
+        crate::tidy::reopen_with(home, rex, meta.id.as_str(), Some(note), session).map(drop)
     })
 }
 

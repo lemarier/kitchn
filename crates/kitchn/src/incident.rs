@@ -1394,7 +1394,7 @@ fn restart(
                 fresh_cook(home, rex, meta, agent, model)
             } else {
                 free_pane(rex, meta)?;
-                crate::tidy::reopen(meta.id.as_str(), None)
+                crate::tidy::reopen_with(home, rex, meta.id.as_str(), None, None).map(drop)
             }
         }
         Role::Inspector => {

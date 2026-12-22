@@ -927,6 +927,11 @@ impl Kitchen {
         write(&self.fakes().join("issues.json"), &issues.to_string());
     }
 
+    /// Serves these pull requests from the fake gh.
+    pub fn gh_pulls(&self, pulls: &Value) {
+        write(&self.fakes().join("pulls.json"), &pulls.to_string());
+    }
+
     /// `git args` in `dir`, with the kitchen's settings.
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
         let out = output_within(git_command(&self.root(), dir).args(args));

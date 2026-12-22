@@ -75,6 +75,7 @@ mod queue;
 mod ready;
 mod rebase;
 mod refresh;
+mod release_kept;
 mod remote_host;
 mod repo;
 mod research;

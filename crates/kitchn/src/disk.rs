@@ -35,7 +35,8 @@
 //! branch is pushed and `releaseAfterDays` (3) old, are listed in one
 //! question to the owner on the board: release all, keep, or pick. A cook
 //! is listed once. Released ones are unprotected and handed to `kitchn
-//! dishwash --confirm`, which still proves nothing would be lost.
+//! dishwash --confirm`, which still proves nothing would be lost; one it
+//! keeps comes back to the board with the reason ([`crate::release_kept`]).
 //!
 //! Every trim goes in the task's feed and in the watcher's events, which the
 //! System view shows; both go through the shared redaction filter.
@@ -788,7 +789,8 @@ impl std::fmt::Display for Why {
 }
 
 /// The cook's issue (`#89`) or its id.
-fn cook_label(m: &TaskMeta) -> String {
+#[must_use]
+pub fn cook_label(m: &TaskMeta) -> String {
     m.issue
         .map_or_else(|| m.id.to_string(), |n| format!("#{n}"))
 }
@@ -982,8 +984,8 @@ fn names(m: &TaskMeta, name: &str) -> bool {
 
 /// Acts on the owner's answer to release question `n` of `project`:
 /// unprotects the chosen cooks and starts `kitchn dishwash --confirm` on
-/// them (which keeps any whose commits are not safe elsewhere, and reports
-/// in their feeds), then records the answer. Until both are done the
+/// them (which keeps any whose commits are not safe elsewhere, and says so
+/// on the board and to the sous-chef), then records the answer. Until both are done the
 /// answer stays open, so answering again finishes it.
 ///
 /// # Errors
@@ -1042,12 +1044,15 @@ fn answer_release_with(
     }
     let ids: Vec<String> = chosen.iter().map(|m| m.id.to_string()).collect();
     if !ids.is_empty() {
-        crate::ops::protect_in(home, true, &ids)
+        // Marked first: whatever dishwash then keeps is told to the owner.
+        crate::release_kept::choose(home, &ids, Some(n))
+            .and_then(|()| crate::ops::protect_in(home, true, &ids))
             .with_context(|| format!("Q{n} is not applied yet: answer it again to finish"))?;
         if let Err(e) = dishwash(&ids) {
             // Protected again before the failure is told: a later "keep"
             // finds them as they were.
-            let restored = crate::ops::protect_in(home, false, &ids);
+            let restored = crate::ops::protect_in(home, false, &ids)
+                .and_then(|()| crate::release_kept::choose(home, &ids, None));
             let e = e.context(format!(
                 "Q{n} is not applied yet: answer it again to finish"
             ));

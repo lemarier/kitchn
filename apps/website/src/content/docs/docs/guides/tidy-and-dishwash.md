@@ -166,7 +166,9 @@ stay protected. Those whose pull request merged or closed, or whose branch is
 pushed and finished `releaseAfterDays` (3) ago, come to you as one board question per
 project: release all, keep, or "pick #89 #91". Each cook is asked about once.
 Released ones are unprotected and handed to `kitchn dishwash --confirm`,
-which still keeps any whose commits are not safe elsewhere.
+which still keeps any whose commits are not safe elsewhere. When it keeps one
+you released, the board asks what now, with the reason, and the sous-chef
+hears it too, once per reason.
 
 `kitchn clean` removes `target/` from worktrees whose worker is not running,
 on request.

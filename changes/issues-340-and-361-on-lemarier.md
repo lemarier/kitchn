@@ -5,3 +5,5 @@
   holds the same files after a fold, or is merged.
 - `kitchn dishwash` releases a cook whose pull request merged or closed with
   exactly its files, as after a squash merge.
+- When cleanup keeps a cook the owner released, the board asks what now and
+  the sous-chef hears it, with the reason.

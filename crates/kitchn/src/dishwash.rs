@@ -1659,7 +1659,11 @@ pub fn run(confirm: bool, ids: &[String]) -> Result<()> {
     let cow = std::env::var_os("KR_NO_COW").is_none_or(|v| v.is_empty()) && on_path("git-cow");
     let home = Home::from_env()?;
     let host_of = |m: &TaskMeta| crate::ci::host_for(&home, m);
-    let washed = run_in(&home, &RexCli::from_env(), confirm, ids, cow, &host_of)?;
+    let washed = run_in(&home, &RexCli::from_env(), confirm, ids, cow, &host_of);
+    if confirm {
+        report_kept(&home, &fates(&washed, ids)?);
+    }
+    let washed = washed?;
     let trash = home.root().join("trash");
     print!(
         "{}",
@@ -1673,6 +1677,54 @@ pub fn run(confirm: bool, ids: &[String]) -> Result<()> {
         say(&format!("Released {released} task(s)"));
     }
     Ok(())
+}
+
+/// What a confirmed run did with each task, for the owner who chose to
+/// release it: a run that failed kept every task it was given. One the owner
+/// protected since is left out: that is their own later choice.
+fn fates(
+    washed: &Result<Vec<Washed>>,
+    ids: &[String],
+) -> Result<Vec<(TaskId, crate::release_kept::Fate)>> {
+    use crate::release_kept::Fate;
+    match washed {
+        Ok(washed) => Ok(washed
+            .iter()
+            .filter_map(|w| {
+                let fate = match w {
+                    Washed::Kept {
+                        why: Keep::Protected,
+                        ..
+                    }
+                    | Washed::WouldRelease { .. } => return None,
+                    Washed::Kept { why, .. } => Fate::Kept(why.to_string()),
+                    Washed::Released { .. } | Washed::Skipped { .. } => Fate::Released,
+                };
+                Some((w.meta().id.clone(), fate))
+            })
+            .collect()),
+        Err(e) => ids
+            .iter()
+            .map(|id| Ok((TaskId::new(id)?, Fate::Kept(format!("{e:#}")))))
+            .collect(),
+    }
+}
+
+/// Tells the owner and the sous-chef of released cooks that stay. A failure
+/// to tell undoes no release: it goes to watch.log, as the board starts this
+/// run with nobody reading its output.
+fn report_kept(home: &Home, fates: &[(TaskId, crate::release_kept::Fate)]) {
+    let from = crate::outbox::Sender::Kitchn(crate::outbox::Source::Watcher);
+    let told = crate::release_kept::report(home, fates, |root, text| {
+        crate::sous::tell(root, &from, text)
+    });
+    if let Err(e) = told {
+        let line = format!("kitchn dishwash: telling what was kept: {e:#}");
+        eprintln!("{line}");
+        if let Err(e) = crate::watch::append_event(home, crate::watch::EventLevel::Warn, &line) {
+            eprintln!("kitchn: watch.log: {e:#}");
+        }
+    }
 }
 
 /// What dishwash decided, or did, about one task.
@@ -3182,6 +3234,44 @@ mod tests {
             "released r-c1-inspect-1\n"
         );
         assert!(!k.wt.exists());
+    }
+
+    #[test]
+    fn a_failed_run_kept_every_task_and_a_later_protection_is_not_reported() {
+        use crate::release_kept::Fate;
+        let ids = ["r-c1".to_owned()];
+        assert_eq!(
+            fates(&Err(anyhow::anyhow!("Rex does not answer")), &ids).ok(),
+            Some(vec![(
+                task_id("r-c1"),
+                Fate::Kept("Rex does not answer".into())
+            )])
+        );
+        let m = |id: &str| meta(id, Role::Cook, Path::new("/r"), None);
+        let washed = Ok(vec![
+            Washed::Kept {
+                meta: m("r-c1"),
+                why: Keep::Protected,
+            },
+            Washed::Kept {
+                meta: m("r-c2"),
+                why: Keep::Dirty,
+            },
+            Washed::Released {
+                meta: m("r-c3"),
+                trash: None,
+            },
+        ]);
+        assert_eq!(
+            fates(&washed, &[]).ok(),
+            Some(vec![
+                (
+                    task_id("r-c2"),
+                    Fate::Kept("worktree has uncommitted or untracked changes".into())
+                ),
+                (task_id("r-c3"), Fate::Released)
+            ])
+        );
     }
 
     #[test]

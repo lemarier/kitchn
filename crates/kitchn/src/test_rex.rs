@@ -5,12 +5,28 @@ use std::path::Path;
 
 use kitchn_core::RexCli;
 
+/// An agent's empty prompt, as Claude Code draws it.
+pub const PROMPT: &str = include_str!("../tests/fixtures/screens/claude-prompt.txt");
+
+/// A `capture` arm showing `typed` left unsent in the agent's prompt; for a
+/// `typed` without quotes.
+pub fn unsent(typed: &str) -> String {
+    let screen = PROMPT.replace("❯\u{a0}\n", &format!("❯\u{a0}{typed}\n"));
+    format!("  capture*) printf '%s\\n' '{screen}'; exit 0 ;;")
+}
+
 /// A `rex` that logs each call to `dir/calls` and then runs `cases`, the
-/// arms of a `case "$*" in … esac` (default: exit 1).
+/// arms of a `case "$*" in … esac` (default: exit 1). Its panes show an
+/// agent's empty prompt, unless `cases` has a `capture` arm of its own.
 pub fn script(dir: &Path, cases: &str) -> RexCli {
     let bin = dir.join("rex");
+    let prompt = if cases.contains("capture") {
+        String::new()
+    } else {
+        format!("  capture*) printf '%s\\n' '{PROMPT}'; exit 0 ;;\n")
+    };
     let body = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n{cases}\nesac\nexit 1\n",
+        "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n{prompt}{cases}\nesac\nexit 1\n",
         dir.join("calls").display()
     );
     crate::test_exe::write(&bin, &body);

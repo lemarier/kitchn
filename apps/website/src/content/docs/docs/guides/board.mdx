@@ -20,7 +20,7 @@ it would do. The flag is left out of `kitchn board --help`. The recordings on
 this page are of it.
 
 The top line shows the views with their counts (open tasks, ready issues,
-open questions, open to-dos, running jobs, pending memory), then, on the right, the
+open questions, your open to-dos, running jobs, pending memory), then, on the right, the
 sous-chefs, what is left of Claude's and Codex's usage, free disk and how old
 the last read is. Rex's pane title already names the project, so only the
 board of every project starts with its name. Below it the view; then a status line with
@@ -37,7 +37,7 @@ views in this order; a click on a view's name opens it:
 | Tasks | What needs you, what works and what settled, beside the focused item. |
 | Issues | What `kitchn next` ranks: ready issues first, then the ones that wait and why. |
 | Questions | Open questions for you, one at a time, with an answer box. |
-| To-do | What only you can do, the soonest due first. |
+| To-do | What only you can do, the soonest due first, then the sous-chef's own follow-ups. |
 | Jobs | Background commands the agents started with `kitchn job start`. |
 | Memory | The project context, its memory files and the facts workers proposed. |
 | Setup | Your settings, as a form. |
@@ -188,20 +188,37 @@ and why each is answered once.
 
 ## To-do
 
-The To-do view lists what only you can do: renew a domain, approve a payment,
-sign in somewhere. Each line has when it is due (red once it is past), its
-number, what to do and the task it is about. The soonest due comes first, then
-the ones without a due time; done ones fold into one line at the end.
+The To-do view is one list of what only you can do (renew a domain, approve a
+payment, sign in somewhere) and of the sous-chef's own follow-ups (an issue to
+file, a check to run again). Each row has whose it is (`you` or `sous-chef`),
+when it is due (red once it is past) and what to do. Yours come first, each
+side's soonest due first, then the ones without a due time. The selected row
+shows its whole text, its number, the task it is about and who added it. The
+count in the header is yours alone.
+
+| Key | Does |
+| --- | --- |
+| ↑ ↓ | Select a to-do; one taller than the pane scrolls first. |
+| x | Tick it, whoever's it is. |
+| s | Ask the sous-chef to do it: it becomes the sous-chef's, and the sous-chef is told once, or as soon as it can take the message. |
+| a | Add one of yours, on a single project's board. |
+| h | Show or hide the done ones. |
+| r | Read the list again. |
 
 You and the sous-chef add and tick them; a cook only proposes one to its
-sous-chef. The view only shows: `r` reads it again. From a terminal in the
-project:
+sous-chef. kitchn keeps the list with the project's records, so the
+sous-chef's follow-ups outlast a restart or a compaction of its conversation.
+From a terminal in the project:
 
 ```sh
 kitchn todo add "renew the acme.dev domain" --due 3d
+kitchn todo add "file the login issue" --for sous-chef
 kitchn todo list
 kitchn todo done 3
 ```
+
+A to-do is its adder's own: what you add is yours, what the sous-chef adds is
+its follow-up. `--for owner` or `--for sous-chef` says otherwise.
 
 `--due` takes a span (`45m`, `2h`, `3d`) or a UTC time (`2026-12-22T09:00Z`),
 `--about <task>` names the task, and `list --all` shows the done ones too.
@@ -297,7 +314,7 @@ shape:
   line being typed keeps its end in sight on two rows.
 - An opened task takes the whole view, as on any pane under 100 columns.
 
-Taps are mouse clicks. A tap on a view opens it. A tap on a task, issue or
+Taps are mouse clicks. A tap on a view opens it. A tap on a task, issue, to-do or
 memory row, an answer or a Setup field selects it and does nothing more. A
 tap on a key in the key bar does what the key does, so Esc, Tab and the Ctrl
 keys need no keyboard. Each half of a pair is its own tap: `↑` and `↓ move`,
@@ -305,11 +322,11 @@ keys need no keyboard. Each half of a pair is its own tap: `↑` and `↓ move`,
 like ↑ ↓, and over a question too long for its pane it scrolls the question.
 A right click goes back, like Esc.
 
-While an answer, a new cook, a search or a Setup field takes typing, every
+While an answer, a new cook, a to-do, a search or a Setup field takes typing, every
 key goes to it; a tap on "type your own answer" opens it for typing. A key
 that sends or deletes takes no tap: a tap on `⏎ answer` opens the confirm box
-as Enter does, but `⏎ send` in the box, `y delete` and `y reject` act only
-from the keyboard.
+as Enter does, but `⏎ send` in the box, `y delete`, `y reject`, and a
+to-do's `x done` and `s ask the sous-chef` act only from the keyboard.
 
 ## The status badge
 

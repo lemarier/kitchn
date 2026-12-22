@@ -212,7 +212,7 @@ struct Snapshot {
     jobs: Option<Vec<crate::jobs::JobRow>>,
     /// The review queue's waiting entries, and why they wait.
     desk: Vec<String>,
-    /// The owner's to-dos (`kitchn todo`), open ones first.
+    /// The to-dos (`kitchn todo`), open ones first.
     todos: Vec<crate::todo::TodoRow>,
     /// The watcher's newest reading of the machine, when fresh.
     load: Option<crate::load::Sample>,
@@ -1047,6 +1047,8 @@ struct App {
     cook_rx: Option<mpsc::Receiver<String>>,
     /// The Issues tab: `kitchn next`'s list for this project.
     issues: crate::board_issues::Issues,
+    /// The To-do tab: what is selected, and a to-do being typed.
+    todo: todo::TodoTab,
     /// The Memory tab: this project's context, memory files and proposals.
     memory: crate::board_memory::MemoryTab,
     /// The Setup tab's form, and the one being made (it asks gh for the
@@ -1214,6 +1216,7 @@ impl App {
             new_cook: None,
             cook_rx: None,
             issues: crate::board_issues::Issues::default(),
+            todo: todo::TodoTab::default(),
             memory: crate::board_memory::MemoryTab::default(),
             setup: None,
             setup_rx: None,
@@ -1395,7 +1398,7 @@ impl App {
                 }
             }
             View::Jobs => Mode::Jobs,
-            View::Todo => Mode::Todo,
+            View::Todo => self.todo.mode(self.todos(), self.project.is_some()),
             View::Memory => self.memory.mode(),
             View::Setup => {
                 let (text, choose) = self
@@ -1413,6 +1416,11 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The to-dos last read.
+    fn todos(&self) -> &[crate::todo::TodoRow] {
+        self.snap.as_ref().map_or(&[], |s| s.todos.as_slice())
     }
 
     /// The Questions view's selected question.
@@ -1453,6 +1461,14 @@ impl App {
             (Some(b), None) => focus(&b),
         };
     }
+}
+
+/// Does `act` on `project`'s to-dos as whoever runs this board.
+fn act_on_todos(project: &str, act: &crate::todo::Act) -> Result<String> {
+    let home = Home::from_env()?;
+    let caller = crate::memory::Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
+    let now = crate::util::now_secs();
+    crate::todo::act(&home, &RexCli::from_env(), &caller, project, act, now)
 }
 
 /// Whether a task has a pull request to ask the code host about.
@@ -1508,7 +1524,8 @@ impl App {
             }
             View::Issues => self.issues_key(key.code),
             View::Questions => self.questions_key(key, refresh),
-            View::Jobs | View::Todo => self.shown_key(key, refresh),
+            View::Jobs => self.jobs_key(key, refresh),
+            View::Todo => self.todo_key(key, refresh),
             View::Memory => self.memory_key(key.code),
             View::Tasks if confirming => self.questions_key(key, refresh),
             View::Tasks if self.searching => {
@@ -1795,6 +1812,9 @@ impl App {
     /// asked for once it rested.
     fn receive(&mut self) {
         self.issues.receive();
+        if let Some(said) = self.todo.receive() {
+            self.message = said;
+        }
         if let Some(outcome) = self.cook_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.message = outcome;
             self.cook_rx = None;
@@ -1914,6 +1934,9 @@ impl App {
         self.snap = Some(snap);
         if records_again {
             self.memory.reload();
+        }
+        if let Some(s) = &self.snap {
+            self.todo.settle(&s.todos);
         }
         self.at = Some(Instant::now());
         if self.message == REFRESHING {
@@ -2200,6 +2223,7 @@ impl App {
         self.brief = None;
         self.inbox.cancel();
         self.memory.cancel();
+        self.todo.cancel();
         self.view = view;
         if view == View::Setup && self.setup.is_none() && self.setup_rx.is_none() {
             self.setup_rx = Some(load_setup(self.project.clone()));
@@ -2218,7 +2242,7 @@ impl App {
     /// item, a question, an answer). No click ever sends, deletes or
     /// confirms: the key bar offers no tap for those, so Enter (or `y`)
     /// does. While the confirm box is open only the key bar is clicked;
-    /// while a line is being typed (a new cook, a search) the key bar and
+    /// while a line is being typed (a new cook, a to-do, a search) the key bar and
     /// an answer can be, and an answer closes the line first. Returns the
     /// key it stands for, if any.
     fn mouse(&mut self, m: event::MouseEvent) -> Option<KeyEvent> {
@@ -2237,7 +2261,7 @@ impl App {
         if self.inbox.confirming().is_some() {
             return None;
         }
-        let typing = self.new_cook.is_some() || self.searching;
+        let typing = self.new_cook.is_some() || self.searching || self.todo.draft().is_some();
         // The wheel over a question's card that is longer than its pane
         // scrolls the card, as ⇧↓ ⇧↑ do; elsewhere it moves like ↑↓.
         let card = !typing && self.scrolls_card(m.column, m.row);
@@ -2261,7 +2285,12 @@ impl App {
                         View::Memory => {
                             self.memory.tap(m.column, m.row);
                         }
-                        View::Jobs | View::Todo => {}
+                        View::Jobs => {}
+                        View::Todo => {
+                            if let Some(s) = &self.snap {
+                                self.todo.tap(m.column, m.row, &s.todos);
+                            }
+                        }
                         // The open picker's entry, else the field's row.
                         View::Setup => {
                             if let Some(form) = self.setup.as_mut()
@@ -2339,9 +2368,48 @@ impl App {
         }
     }
 
-    /// A key on the Jobs or To-do tab: they only show, so `r` reads them
-    /// again and `q` quits.
-    fn shown_key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
+    /// A key on the To-do tab. What it asks for runs off the UI thread, as
+    /// it may wait for the house's lock or for Rex; the list is read again
+    /// once it is done.
+    fn todo_key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match key.code {
+                KeyCode::Char('c') => Step::Quit,
+                _ => Step::Continue,
+            };
+        }
+        let rows = self.snap.as_ref().map_or(&[][..], |s| s.todos.as_slice());
+        match self.todo.key(key.code, rows, self.project.as_deref()) {
+            todo::Asked::None => {}
+            todo::Asked::Quit => return Step::Quit,
+            todo::Asked::Refresh => self.refresh(refresh),
+            todo::Asked::Say(said) => self.message = said,
+            todo::Asked::Act { act, .. } if self.demo.is_some() => {
+                use crate::todo::Act;
+                self.message = match act {
+                    Act::Add(text) => format!("demo: would add a to-do: {text}"),
+                    Act::Done(id) => format!("demo: would tick to-do {id}"),
+                    Act::Ask(id) => format!("demo: would ask the sous-chef to do to-do {id}"),
+                };
+            }
+            todo::Asked::Act { project, act } => {
+                let (tx, rx) = mpsc::channel();
+                self.todo.wait_for(rx);
+                let refresh = refresh.clone();
+                std::thread::spawn(move || {
+                    let said = act_on_todos(&project, &act);
+                    // A board closed meanwhile reads neither.
+                    let _ = tx.send(said.unwrap_or_else(|e| format!("{e:#}")));
+                    let _ = refresh.send(());
+                });
+            }
+        }
+        Step::Continue
+    }
+
+    /// A key on the Jobs tab: it only shows, so `r` reads it again and `q`
+    /// quits.
+    fn jobs_key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => Step::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Step::Quit,
@@ -2443,7 +2511,11 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
         terminal.draw(|f| rail::draw(&app, f))?;
         // Poll faster while something loads, so it shows the moment it is read.
         let waited = app.setup_rx.is_some() || (app.view == View::Issues && app.issues.loading());
-        let tick = if waited || app.panel.busy() { 50 } else { 250 };
+        let tick = if waited || app.panel.busy() || app.todo.busy() {
+            50
+        } else {
+            250
+        };
         if !event::poll(Duration::from_millis(tick))? {
             continue;
         }
@@ -3427,7 +3499,17 @@ mod tests {
     fn every_key_on_the_bar_acts_on_what_is_focused() {
         // Each state the Tasks view can be in, made afresh for each key.
         type Make = fn(&mut App);
-        let states: [(&str, Make); 9] = [
+        let states: [(&str, Make); 12] = [
+            ("a to-do", |app| app.switch(View::Todo)),
+            ("the done to-dos too", |app| {
+                app.switch(View::Todo);
+                press(app, KeyCode::Char('h'));
+            }),
+            ("a new to-do", |app| {
+                app.switch(View::Todo);
+                press(app, KeyCode::Char('a'));
+                press(app, KeyCode::Char('x'));
+            }),
             ("a question", |_| {}),
             ("a task with a brief", |app| focus_task(app, "acme-i41")),
             // Drawn once so it knows its page, then a row down.
@@ -4338,6 +4420,78 @@ mod tests {
         }
         assert!(app.inbox.confirming().is_none());
         assert!(app.message.is_empty(), "nothing sent: {}", app.message);
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn a_to_do_is_selected_by_tap_and_acted_on_by_key_only() {
+        let (_house, mut app) = demo_board(false);
+        app.switch(View::Todo);
+        let (w, h) = PHONE;
+        let lines = screen(&app, w, h);
+        let row = lines
+            .iter()
+            .position(|l| l.contains("approve the staging"))
+            .and_then(|y| u16::try_from(y).ok())
+            .unwrap_or_else(|| unreachable!("{lines:#?}"));
+        assert_eq!(app.mouse(click(3, row)), None);
+        assert!(app.message.is_empty(), "a tap only selects");
+        let after = screen(&app, w, h).join("\n");
+        assert!(after.contains("#1 · about acme-i41"), "{after}");
+        assert_eq!(
+            key_entry(&app, KeyCode::Char('x'), KeyModifiers::NONE),
+            None
+        );
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.message, "demo: would tick to-do 1");
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.message, "demo: would ask the sous-chef to do to-do 1");
+        // While one is typed, its letters are text and a tap selects
+        // nothing; leaving the tab closes the line.
+        press(&mut app, KeyCode::Char('a'));
+        for c in "x]u".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.todo.draft(), Some("x]u"));
+        assert!(screen(&app, w, h).join("\n").contains("to-do: x]u"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.message, "demo: would add a to-do: x]u");
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!((app.view, app.todo.draft()), (View::Jobs, None));
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn on_a_short_phone_pane_the_longest_to_do_is_read_whole() {
+        let (house, mut app) = demo_board(false);
+        // 40 words of 5 characters and their spaces, then one of 60.
+        let mut words: Vec<String> = (10..50).map(|n| format!("wor{n}")).collect();
+        words.push("z".repeat(crate::todo::TEXT_CHARS - 6 * words.len()));
+        let long = words.join(" ");
+        assert_eq!(long.chars().count(), crate::todo::TEXT_CHARS);
+        let mut snap = house.snap.clone();
+        snap.todos.truncate(1);
+        for r in &mut snap.todos {
+            r.todo.text.clone_from(&long);
+        }
+        app.take(snap);
+        app.switch(View::Todo);
+        let mut seen = String::new();
+        for _ in 0..30 {
+            let lines = screen(&app, 44, 14);
+            assert_eq!(lines.len(), 14);
+            assert!(!lines.join("").contains('…'), "{lines:#?}");
+            seen.push_str(&lines.join("\n"));
+            press(&mut app, KeyCode::Down);
+        }
+        // The last word is wider than a row: it is broken, never cut.
+        let end = screen(&app, 44, 14).join("\n");
+        assert_eq!(end.matches('z').count(), 60, "{end}");
+        for word in words.iter().take(40) {
+            assert!(seen.contains(word.as_str()), "{word} never shown: {seen}");
+        }
+        assert!(seen.contains("#3 · added by"), "{seen}");
         crate::util::freeze_clock(None);
     }
 

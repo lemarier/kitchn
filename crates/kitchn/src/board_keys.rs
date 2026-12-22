@@ -185,8 +185,20 @@ pub enum Mode {
     },
     /// The Jobs tab: it only shows.
     Jobs,
-    /// The To-do tab: it only shows.
-    Todo,
+    /// The To-do tab.
+    Todo {
+        /// The board shows one project (a to-do can be added here).
+        project: bool,
+        /// ↑↓ move: there is another to-do, or the selected one is taller
+        /// than the pane.
+        moves: bool,
+        /// What the selected one is, if any.
+        selected: Option<TodoSel>,
+        /// Whether the done ones show; None when there are none.
+        done: Option<bool>,
+    },
+    /// Typing a new to-do.
+    NewTodo,
     /// The Memory tab.
     Memory {
         /// The board shows one project (memory belongs to one).
@@ -264,6 +276,15 @@ pub enum MemorySel {
     Diff,
 }
 
+/// What the selected row of the To-do tab is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoSel {
+    /// One that still waits.
+    Open,
+    /// One that is done: nothing acts on it.
+    Done,
+}
+
 /// What the Memory tab asks `y` to confirm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirming {
@@ -290,7 +311,7 @@ impl Mode {
             | Self::Brief { .. }
             | Self::Issues { .. }
             | Self::Jobs
-            | Self::Todo
+            | Self::Todo { .. }
             | Self::System
             | Self::More => true,
             // Typing goes into the selected question's answer.
@@ -305,7 +326,7 @@ impl Mode {
                 ready, text, pick, ..
             } => !ready || (!text && matches!(pick, PickState::None | PickState::Shut)),
             Self::Memory { confirming, .. } => confirming.is_none(),
-            Self::NewCook | Self::Search | Self::ConfirmAnswer => false,
+            Self::NewCook | Self::NewTodo | Self::Search | Self::ConfirmAnswer => false,
         }
     }
 }
@@ -329,6 +350,7 @@ pub fn keys(mode: Mode) -> Vec<Key> {
     };
     let list: Vec<Option<Key>> = match mode {
         Mode::NewCook => vec![Some(key("⏎", "start", 0)), Some(key("esc", "cancel", 0))],
+        Mode::NewTodo => vec![Some(key("⏎", "add", 0)), Some(key("esc", "cancel", 0))],
         Mode::Search => vec![Some(key("⏎", "done", 0)), Some(key("esc", "clear", 0))],
         Mode::ConfirmAnswer => vec![
             Some(by_key_only("⏎", "send", 0)),
@@ -352,7 +374,8 @@ pub fn keys(mode: Mode) -> Vec<Key> {
         Mode::Detail { .. } => detail_keys(mode, views),
         Mode::Issues { .. } => issue_keys(mode, views),
         Mode::Questions { .. } => question_keys(mode, views),
-        Mode::Jobs | Mode::Todo => jobs_keys(views),
+        Mode::Jobs => jobs_keys(views),
+        Mode::Todo { .. } => todo_keys(mode, views),
         Mode::Memory { .. } => memory_keys(mode, views),
         Mode::Setup {
             ready: true,
@@ -433,7 +456,31 @@ fn issue_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
     ]
 }
 
-/// The Jobs and To-do tabs' keys: they only show.
+/// The To-do tab's keys. Ticking and asking act at once, so no tap does.
+fn todo_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
+    let Mode::Todo {
+        project,
+        moves,
+        selected,
+        done,
+    } = mode
+    else {
+        return Vec::new();
+    };
+    let open = selected == Some(TodoSel::Open);
+    vec![
+        only(open, by_key_only("x", "done", 0)),
+        only(open, by_key_only("s", "ask the sous-chef", 1)),
+        only(project, key("a", "add", 0)),
+        done.map(|shown| key("h", if shown { "hide done" } else { "show done" }, 2)),
+        only(moves, key("↑↓", "select", 1)),
+        Some(views),
+        Some(key("r", "refresh", 4)),
+        Some(key("q", "quit", 3)),
+    ]
+}
+
+/// The Jobs tab's keys: it only shows.
 fn jobs_keys(views: Key) -> Vec<Option<Key>> {
     vec![
         Some(key("r", "refresh", 2)),
@@ -610,7 +657,8 @@ fn question_keys(mode: Mode, views: Key) -> Vec<Option<Key>> {
         | Mode::Brief { .. }
         | Mode::Issues { .. }
         | Mode::Jobs
-        | Mode::Todo
+        | Mode::Todo { .. }
+        | Mode::NewTodo
         | Mode::Memory { .. }
         | Mode::System
         | Mode::More
@@ -1304,6 +1352,38 @@ mod tests {
         // `d` only asks: a tap may press it.
         let entry = memory(Some(MemorySel::Entry), None);
         assert_eq!(tap(entry, "delete"), plain(KeyCode::Char('d')));
+    }
+
+    #[test]
+    fn to_do_keys_follow_the_selected_to_do() {
+        let todo = |project, moves, selected, done| Mode::Todo {
+            project,
+            moves,
+            selected,
+            done,
+        };
+        assert_eq!(
+            line(todo(true, true, Some(TodoSel::Open), Some(false))),
+            "x done   s ask the sous-chef   a add   h show done   ↑↓ select   [ ] views   u system   r refresh   q quit"
+        );
+        // A done one is only looked at; every project's board adds none.
+        assert_eq!(
+            line(todo(false, false, Some(TodoSel::Done), Some(true))),
+            "h hide done   [ ] views   u system   r refresh   q quit"
+        );
+        assert_eq!(
+            line(todo(true, false, None, None)),
+            "a add   [ ] views   u system   r refresh   q quit"
+        );
+        // Ticking and asking are the key's alone.
+        let tapped: Vec<&str> = keys(todo(true, false, Some(TodoSel::Open), None))
+            .iter()
+            .filter(|k| k.targets().is_empty())
+            .map(|k| k.does)
+            .collect();
+        assert_eq!(tapped, ["done", "ask the sous-chef"]);
+        assert_eq!(line(Mode::NewTodo), "⏎ add   esc cancel");
+        assert!(!Mode::NewTodo.views_by_letter());
     }
 
     #[test]

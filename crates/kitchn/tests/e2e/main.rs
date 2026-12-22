@@ -11,6 +11,7 @@ mod ask_guard;
 mod closed_stdout;
 mod context;
 mod cook_to_done;
+mod delivery;
 mod disk;
 mod failed_start;
 mod fix_race;

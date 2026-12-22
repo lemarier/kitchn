@@ -646,32 +646,37 @@ fn snapshot(project: Option<&str>) -> Snapshot {
     }
 }
 
-/// The owner's to-dos: one overdue, one due later today, one undated and
-/// one done.
+/// The to-dos: the owner's (one overdue, one due later today, one undated,
+/// one done), then two follow-ups of the sous-chef's.
 fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
-    use crate::todo::{Adder, Todo, TodoRow};
-    let todo = |id: u32, text: &str, about: Option<&str>, due: Option<i64>, done: bool| {
-        let at = |minutes: i64| {
-            crate::util::utc_from_unix(NOW_SECS.saturating_add_signed(minutes.saturating_mul(60)))
+    use crate::todo::{Side, Todo, TodoRow};
+    let todo =
+        |id: u32, side: Side, text: &str, about: Option<&str>, due: Option<i64>, done: bool| {
+            let at = |minutes: i64| {
+                crate::util::utc_from_unix(
+                    NOW_SECS.saturating_add_signed(minutes.saturating_mul(60)),
+                )
+            };
+            let parsed: Option<Todo> = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "for": side,
+                "text": text,
+                "about": about,
+                "due": due.map(at),
+                "addedAt": ago(600),
+                "addedBy": Side::SousChef,
+                "doneAt": done.then(|| ago(30)),
+            }))
+            .ok();
+            parsed.map(|todo| TodoRow {
+                project: "acme".into(),
+                todo,
+            })
         };
-        let parsed: Option<Todo> = serde_json::from_value(serde_json::json!({
-            "id": id,
-            "text": text,
-            "about": about,
-            "due": due.map(at),
-            "addedAt": ago(600),
-            "addedBy": Adder::SousChef,
-            "doneAt": done.then(|| ago(30)),
-        }))
-        .ok();
-        parsed.map(|todo| TodoRow {
-            project: "acme".into(),
-            todo,
-        })
-    };
     [
         todo(
             3,
+            Side::Owner,
             "renew the acme.dev domain (expires tonight)",
             None,
             Some(-120),
@@ -679,6 +684,7 @@ fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
         ),
         todo(
             1,
+            Side::Owner,
             "approve the staging database invoice",
             Some("acme-i41"),
             Some(180),
@@ -686,12 +692,29 @@ fn todos(project: Option<&str>) -> Vec<crate::todo::TodoRow> {
         ),
         todo(
             4,
+            Side::Owner,
             "sign in to the package registry",
             Some("acme-i37"),
             None,
             false,
         ),
-        todo(2, "rotate the deploy key", None, None, true),
+        todo(
+            6,
+            Side::SousChef,
+            "file an issue for the flaky checkout test, with the log of its last three runs",
+            Some("acme-i41"),
+            Some(60),
+            false,
+        ),
+        todo(
+            5,
+            Side::SousChef,
+            "run the link check again",
+            None,
+            None,
+            false,
+        ),
+        todo(2, Side::Owner, "rotate the deploy key", None, None, true),
     ]
     .into_iter()
     .flatten()

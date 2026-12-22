@@ -17,11 +17,13 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use kitchn_core::{Home, RexCli, TaskId};
+use kitchn_core::{Home, RexCli, TaskId, TaskMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::keepalive::SousLock;
+use crate::orders::{Given, Line, Turn, Weight};
 use crate::outbox::{Key, Sender};
+use crate::screen::{Busy, Look};
 use crate::sous::{Delivery, Sous};
 
 /// The ledger's folder under the house.
@@ -238,7 +240,7 @@ pub struct Message {
     /// The message it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<MessageId>,
-    /// When it was last about to be typed.
+    /// Just before its Enter was pressed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed_at: Option<String>,
     /// When it was typed.
@@ -354,9 +356,9 @@ impl Ledger {
                 from,
                 to,
                 text,
-                sent_at: at.clone(),
+                sent_at: at,
                 reply_to,
-                typed_at: Some(at),
+                typed_at: None,
                 delivered_at: None,
                 read_at: None,
                 uncertain_at: None,
@@ -492,31 +494,48 @@ fn state_of(home: &Home, message: &Message) -> State {
     }
 }
 
-/// Records that message `id` is about to be typed (the outbox, before it
-/// types the line).
+/// What message `id` is now, if it is there.
+#[cfg(test)]
+pub fn listed_state(home: &Home, id: &MessageId) -> Result<Option<State>> {
+    Ok(Ledger::open(home)?.load(id)?.map(|m| state_of(home, &m)))
+}
+
+/// Records, before message `id` is typed, that it may have been: a kitchn
+/// that stops before it says more leaves it uncertain, not queued.
 ///
 /// # Errors
 /// When the ledger cannot be read or written.
 pub fn typing(home: &Home, id: &MessageId) -> Result<()> {
     Ledger::open(home)?.update(id, |_, m| {
-        m.typed_at = Some(kitchn_core::now_utc_millis());
+        m.uncertain_at = Some(kitchn_core::now_utc_millis());
     })
 }
 
-/// Records that message `id` was typed; read at once when its receiver
-/// started a turn since (its hook fired before this record).
+/// Takes [`typing`] back: message `id` was not typed after all.
 ///
 /// # Errors
 /// When the ledger cannot be read or written.
-pub fn delivered(home: &Home, id: &MessageId) -> Result<()> {
+pub fn not_typed(home: &Home, id: &MessageId) -> Result<()> {
+    Ledger::open(home)?.update(id, |_, m| m.uncertain_at = None)
+}
+
+/// Records that message `id` was typed, its Enter pressed just after
+/// `typed_at`; read at once when its receiver started a turn since (its hook
+/// fired before this record).
+///
+/// # Errors
+/// When the ledger cannot be read or written.
+pub fn delivered(home: &Home, id: &MessageId, typed_at: &str) -> Result<()> {
     Ledger::open(home)?.update(id, |ledger, m| {
+        m.typed_at = Some(typed_at.to_owned());
+        m.uncertain_at = None;
         if m.delivered_at.is_none() {
             m.delivered_at = Some(kitchn_core::now_utc_millis());
         }
         if m.read_at.is_none()
-            && let (Some(task), Some(typed)) = (m.to.task(), m.typed_at.as_deref())
+            && let Some(task) = m.to.task()
             && let Some(turn) = ledger.last_turn(&task)
-            && turn_after(&turn, typed)
+            && turn_after(&turn, typed_at)
         {
             m.read_at = Some(turn);
         }
@@ -538,24 +557,23 @@ pub fn uncertain(home: &Home, id: &MessageId) -> Result<()> {
 
 /// [`delivered`] after the line went: a ledger it cannot update is said,
 /// not an error, since the line was typed.
-pub fn record_delivered(home: &Home, id: &MessageId) {
-    if let Err(e) = delivered(home, id) {
+pub fn record_delivered(home: &Home, id: &MessageId, typed_at: &str) {
+    if let Err(e) = delivered(home, id, typed_at) {
         eprintln!("kitchn: message {id} was typed but not recorded as delivered: {e:#}");
     }
 }
 
-/// `kitchn hook prompt`: `task`'s agent starts a turn, so what was typed
-/// into its pane before is read. Best effort: a hook never fails.
-pub fn turn_started(home: &Home, task: &TaskId) {
-    if let Err(e) = mark_read(home, task) {
+/// `kitchn hook prompt`: `task`'s agent started a turn at `now`, so what was
+/// typed into its pane before is read. Best effort: a hook never fails.
+pub fn turn_started(home: &Home, task: &TaskId, now: &str) {
+    if let Err(e) = mark_read(home, task, now) {
         crate::util::say(&format!("kitchn: read receipts for {task}: {e:#}"));
     }
 }
 
-fn mark_read(home: &Home, task: &TaskId) -> Result<()> {
+fn mark_read(home: &Home, task: &TaskId, now: &str) -> Result<()> {
     let ledger = Ledger::open(home)?;
     let lock = ledger.lock(HOOK_PATIENCE)?;
-    let now = kitchn_core::now_utc_millis();
     let turn = ledger.turn_path(task);
     if let Some(folder) = turn.parent() {
         kitchn_core::private::create_dir_all(folder)
@@ -564,13 +582,13 @@ fn mark_read(home: &Home, task: &TaskId) -> Result<()> {
     kitchn_core::private::write(&turn, format!("{now}\n"))
         .with_context(|| format!("writing {}", turn.display()))?;
     for mut m in ledger.all(home, &lock)? {
-        let typed_before = m.typed_at.as_deref().is_some_and(|t| turn_after(&now, t));
+        let typed_before = m.typed_at.as_deref().is_some_and(|t| turn_after(now, t));
         if m.read_at.is_none()
             && m.delivered_at.is_some()
             && typed_before
             && m.to.task().as_ref() == Some(task)
         {
-            m.read_at = Some(now.clone());
+            m.read_at = Some(now.to_owned());
             ledger.save(&m)?;
         }
     }
@@ -587,7 +605,27 @@ pub struct Sent {
     /// What became of it.
     pub state: State,
     /// Why it waits, when it does.
-    pub reason: Option<&'static str>,
+    pub reason: Option<Waits>,
+}
+
+/// Why a message waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waits {
+    /// Its receiver's pane cannot take a line now.
+    Busy(Busy),
+    /// Its receiver is not known to run there yet.
+    Starting,
+}
+
+impl fmt::Display for Waits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy(busy) => write!(f, "{busy}"),
+            Self::Starting => {
+                f.write_str("it is busy or starting; it is typed once it can take it")
+            }
+        }
+    }
 }
 
 impl fmt::Display for Sent {
@@ -597,12 +635,15 @@ impl fmt::Display for Sent {
                 f,
                 "queued for {}: {} (message {})",
                 self.to,
-                reason.unwrap_or("it cannot take it yet"),
+                reason.unwrap_or(Waits::Starting),
                 self.id
             ),
-            (State::Delivered | State::Read, _) => {
-                write!(f, "delivered to {} (message {})", self.to, self.id)
-            }
+            (State::Read, _) => write!(f, "delivered to {} (message {})", self.to, self.id),
+            (State::Delivered, _) => write!(
+                f,
+                "typed for {}, but it has not started a turn on it (message {})",
+                self.to, self.id
+            ),
             (State::Uncertain, _) => write!(
                 f,
                 "maybe delivered to {}: kitchn stopped while typing it, and never types it twice (message {})",
@@ -692,7 +733,6 @@ fn send_to_sous(
         &message.line(),
     ) {
         Ok(Delivery::Told) => {
-            record_delivered(home, &id);
             let state = ledger
                 .load(&id)?
                 .map_or(State::Delivered, |m| state_of(home, &m));
@@ -704,19 +744,20 @@ fn send_to_sous(
             })
         }
         Ok(Delivery::Queued) => {
-            let open = match sous.meta().and_then(|m| m.block) {
-                Some(b) => crate::keepalive::present(rex, Some(&b)).unwrap_or(false),
-                None => false,
+            let waits = match sous.meta().and_then(|m| m.block) {
+                Some(b) if crate::keepalive::present(rex, Some(&b)).unwrap_or(false) => {
+                    match crate::screen::free(rex, &b, Duration::ZERO) {
+                        Ok(Look::Busy(busy)) => Waits::Busy(busy),
+                        Ok(Look::Free) | Err(_) => Waits::Starting,
+                    }
+                }
+                Some(_) | None => Waits::Busy(Busy::Closed),
             };
             Ok(Sent {
                 id,
                 to,
                 state: State::Queued,
-                reason: Some(if open {
-                    "it is busy or starting; it is typed once it can take it"
-                } else {
-                    "its pane is closed"
-                }),
+                reason: Some(waits),
             })
         }
         Ok(Delivery::Off) => {
@@ -741,9 +782,15 @@ fn send_to_task(
     text: String,
     reply_to: Option<MessageId>,
 ) -> Result<Sent> {
+    if let Ok(TaskMeta {
+        block: Some(block), ..
+    }) = home.load(task)
+    {
+        crate::orders::await_prompt(rex, &block)?;
+    }
     // Under the house lock, as `kitchn tell`: tidy never closes the pane
     // between this look and the line.
-    let _house = home
+    let house = home
         .lock()
         .context("the house is busy (another kitchn holds its lock): try again in a moment")?;
     let meta = match home.load(task) {
@@ -753,29 +800,40 @@ fn send_to_task(
     };
     let block = meta
         .block
+        .as_ref()
         .with_context(|| format!("task {task} has no tab"))?;
-    if !rex.pane_exists(&block)? {
+    if !rex.pane_exists(block)? {
         bail!("task {task}'s tab is closed: kitchn reopen {task}, then reply again");
     }
     let ledger = Ledger::open(home)?;
     let to = Party::Task { task: task.clone() };
     let message = ledger.create(from, to.clone(), text, reply_to)?;
     let id = message.id.clone();
-    let typed = rex
-        .clear_input(&block)
-        .and_then(|()| rex.send_line(&block, &message.line()));
-    if let Err(e) = typed {
-        ledger.remove(&id)?;
-        return Err(anyhow::Error::new(e).context(format!(
-            "Rex refused the line for task {task}: nothing was sent; reply again once its tab answers"
-        )));
-    }
-    record_delivered(home, &id);
+    let line = Line {
+        message: Some(id.clone()),
+        ..Line::new(Weight::News, message.line())
+    };
+    let given = match crate::orders::give(home, rex, &house, &meta, line) {
+        Ok(given) => given,
+        Err(e) => {
+            ledger.remove(&id)?;
+            return Err(e.context(format!(
+                "the line for task {task} was refused: nothing was sent; reply again once its tab answers"
+            )));
+        }
+    };
+    let (state, reason) = match given {
+        Given::Typed { since } => {
+            record_delivered(home, &id, &since);
+            (State::Delivered, None)
+        }
+        Given::Queued(busy) => (State::Queued, Some(Waits::Busy(busy))),
+    };
     Ok(Sent {
         id,
         to,
-        state: State::Delivered,
-        reason: None,
+        state,
+        reason,
     })
 }
 
@@ -967,6 +1025,7 @@ pub fn run_tell(dir: &Path, text: &str, json: bool) -> Result<()> {
         text,
         None,
     )?;
+    let sent = taken(&home, sent)?;
     if json {
         println!(
             "{}",
@@ -976,6 +1035,26 @@ pub fn run_tell(dir: &Path, text: &str, json: bool) -> Result<()> {
         println!("{sent}");
     }
     Ok(())
+}
+
+/// `sent` once its receiver had time to start a turn on it: read, when its
+/// prompt hook said so.
+fn taken(home: &Home, mut sent: Sent) -> Result<Sent> {
+    match sent.state {
+        State::Delivered => {
+            let typed_at = Ledger::open(home)?.load(&sent.id)?.and_then(|m| m.typed_at);
+            if let (Some(task), Some(typed_at)) = (sent.to.task(), typed_at)
+                && crate::orders::turn_after(home, &task, &typed_at) == Turn::Started
+            {
+                // The hook marks it read; it may have run before the record
+                // said delivered.
+                read_by_reply(&Ledger::open(home)?, &sent.id)?;
+                sent.state = State::Read;
+            }
+            Ok(sent)
+        }
+        State::Queued | State::Read | State::Uncertain => Ok(sent),
+    }
 }
 
 /// `kitchn souschef reply ID TEXT`: answers a message, as its receiver.
@@ -989,6 +1068,7 @@ pub fn run_reply(id: &str, text: &str, json: bool) -> Result<()> {
     let caller = Party::caller(&home, kr_task().as_deref())?;
     own_pane(&home, &caller, std::env::var("REX_BLOCK").ok().as_deref())?;
     let sent = reply(&home, &rex, caller, &id, text)?;
+    let sent = taken(&home, sent)?;
     if json {
         println!(
             "{}",
@@ -1172,7 +1252,10 @@ mod tests {
         assert_eq!(sent.state, State::Delivered);
         assert_eq!(
             sent.to_string(),
-            format!("delivered to shop's sous-chef (message {})", sent.id)
+            format!(
+                "typed for shop's sous-chef, but it has not started a turn on it (message {})",
+                sent.id
+            )
         );
         let typed = crate::test_rex::calls(dir.path());
         assert!(
@@ -1267,11 +1350,11 @@ mod tests {
             id: ok(MessageId::new("abc123")),
             to: sous("shop"),
             state: State::Queued,
-            reason: Some("its pane is closed"),
+            reason: Some(Waits::Busy(Busy::Closed)),
         };
         assert_eq!(
             sent.to_string(),
-            "queued for shop's sous-chef: its pane is closed (message abc123)"
+            "queued for shop's sous-chef: the pane is closed (message abc123)"
         );
     }
 
@@ -1320,14 +1403,14 @@ mod tests {
         let (home, rex) = house(dir.path(), "");
         sous_chef(&home, "shop", Some("block:1"));
         // A turn before the message: not its read receipt.
-        turn_started(&home, &sous_task("shop"));
+        turn_started(&home, &sous_task("shop"), &kitchn_core::now_utc_millis());
         std::thread::sleep(Duration::from_millis(5));
         let sent = ok(send(&home, &rex, Party::Owner, &sous("shop"), "hi", None));
         assert_eq!(sent.state, State::Delivered);
         // Another agent's turn says nothing about it.
-        turn_started(&home, &sous_task("mill"));
+        turn_started(&home, &sous_task("mill"), &kitchn_core::now_utc_millis());
         assert_eq!(state_of(&home, &record(&home, &sent.id)), State::Delivered);
-        turn_started(&home, &sous_task("shop"));
+        turn_started(&home, &sous_task("shop"), &kitchn_core::now_utc_millis());
         let m = record(&home, &sent.id);
         assert_eq!(state_of(&home, &m), State::Read);
         assert!(m.read_at.is_some());
@@ -1362,8 +1445,9 @@ mod tests {
         assert_eq!(state_of(&home, &m), State::Read);
         let first = m.read_at.clone();
         assert!(first.is_some());
-        // Only the message answered: another one, and the reply itself, wait.
-        assert_eq!(state_of(&home, &record(&home, &other.id)), State::Delivered);
+        // Only the message answered: another one waits for a turn on the
+        // first, and the reply itself is not read.
+        assert_eq!(state_of(&home, &record(&home, &other.id)), State::Queued);
         assert_eq!(
             state_of(&home, &record(&home, &answer.id)),
             State::Delivered
@@ -1417,13 +1501,14 @@ mod tests {
         let ledger = ok(Ledger::open(&home));
         let m = ok(ledger.create(Party::Owner, sous("shop"), "hi".into(), None));
         // Typed, and its agent's hook fires before the ledger hears of it.
+        let typed_at = kitchn_core::now_utc_millis();
         std::thread::sleep(Duration::from_millis(5));
-        turn_started(&home, &sous_task("shop"));
+        turn_started(&home, &sous_task("shop"), &kitchn_core::now_utc_millis());
         assert_eq!(state_of(&home, &record(&home, &m.id)), State::Queued);
-        ok(delivered(&home, &m.id));
+        ok(delivered(&home, &m.id, &typed_at));
         assert_eq!(state_of(&home, &record(&home, &m.id)), State::Read);
         // A record that is gone is nothing to update.
-        ok(delivered(&home, &ok(MessageId::new("zzzzzz"))));
+        ok(delivered(&home, &ok(MessageId::new("zzzzzz")), &typed_at));
     }
 
     #[test]
@@ -1512,7 +1597,7 @@ mod tests {
             answer.id, asked.id
         )));
         // A turn of the cook's reads it.
-        turn_started(&home, &cook);
+        turn_started(&home, &cook, &kitchn_core::now_utc_millis());
         assert_eq!(state_of(&home, &record(&home, &answer.id)), State::Read);
 
         let from_gone = Party::Task { task: gone };
@@ -1549,7 +1634,11 @@ mod tests {
         let ledger = ok(Ledger::open(&home));
         let queued = ok(ledger.create(Party::Owner, sous("shop"), "a".into(), None));
         let settled = ok(ledger.create(Party::Owner, sous("shop"), "b".into(), None));
-        ok(delivered(&home, &settled.id));
+        ok(delivered(
+            &home,
+            &settled.id,
+            &kitchn_core::now_utc_millis(),
+        ));
         let long_ago = SystemTime::now() - KEEP - Duration::from_hours(1);
         for id in [&queued.id, &settled.id] {
             let f = ok(fs::File::options()

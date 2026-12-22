@@ -1,0 +1,22 @@
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /tmp/acme · /rc
+
+
+❯ Run the shell command: sleep 12 (foreground), then run: echo two. Then reply
+  done.
+
+  Sleeping for 12 seconds · 6s
+  ⎿  $ sleep 12 (7s)
+     (ctrl+b to run in background)
+
+❯ Order: also reply with the word banana.
+  ⎿  Queued · ctrl+enter to send now
+
+
+✽ Shenaniganing… (9s · ↓ 154 tokens)
+
+────────────────────────────────────────────────────────────────────────────────
+❯ Press up to edit queued messages
+────────────────────────────────────────────────────────────────────────────────
+  Est. usage: $0.01
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← 3 agents

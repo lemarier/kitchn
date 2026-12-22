@@ -54,7 +54,10 @@ settled but it sits idle, so tidy can close it.
 
 The proof is where the worktree's commit already lives. With an `origin`
 remote, origin must list a branch that contains it right now; a remote that
-doesn't answer keeps the task. Without a remote, another branch or a tag
+doesn't answer keeps the task. A squash merge leaves the cook's own commits on
+no branch, so a pull request that merged or closed at a head with exactly the
+worktree's files counts too; one that ended at an older head does not. Without
+a remote, another branch or a tag
 must contain it, so the work stays until it is merged.
 
 When a task passes, dishwash first pins its commit at
@@ -163,7 +166,9 @@ stay protected. Those whose pull request merged or closed, or whose branch is
 pushed and finished `releaseAfterDays` (3) ago, come to you as one board question per
 project: release all, keep, or "pick #89 #91". Each cook is asked about once.
 Released ones are unprotected and handed to `kitchn dishwash --confirm`,
-which still keeps any whose commits are not safe elsewhere.
+which still keeps any whose commits are not safe elsewhere. When it keeps one
+you released, the board asks what now, with the reason, and the sous-chef
+hears it too, once per reason.
 
 `kitchn clean` removes `target/` from worktrees whose worker is not running,
 on request.

@@ -487,6 +487,14 @@ fn finished_cooks_whose_pr_ended_are_offered_once_per_project() {
             .extra_str("protected_at")
             .is_some()
     );
+    let chosen = |m: &TaskMeta| {
+        h.home
+            .load(&m.id)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .extra
+            .contains_key(crate::release_kept::CHOSEN)
+    };
+    assert!(!chosen(&merged), "nothing was handed to dishwash");
     answer_release_with(&h.home, "app", q.n, "pick #89", "owner", |ids| {
         washed.extend_from_slice(ids);
         Ok(())
@@ -496,6 +504,7 @@ fn finished_cooks_whose_pr_ended_are_offered_once_per_project() {
     let load = |m: &TaskMeta| h.home.load(&m.id).unwrap_or_else(|e| unreachable!("{e}"));
     assert!(load(&merged).extra_str("protected_at").is_none());
     assert!(load(&pushed).extra_str("protected_at").is_some());
+    assert!(chosen(&merged) && !chosen(&pushed));
     assert_eq!(open_release(&h.home, "app"), None);
     // Answered once: a second answer is refused.
     assert!(answer_release_with(&h.home, "app", q.n, "release all", "owner", |_| Ok(())).is_err());

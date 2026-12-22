@@ -7,8 +7,13 @@
 //! goes to watch.log, with why when nobody was told. The board shows
 //! "ready to land".
 //!
-//! Read only: kitchn fetches nothing, writes nothing to git and never lands
-//! on its own; landing stays the sous-chef's, with the owner's approval.
+//! How the branch goes on depends on the project: through `kitchn land`, or
+//! through a pull request when the task has one or its target takes nothing
+//! else ([`Way`]). A pull request that already holds the work needs nothing,
+//! so nobody is told.
+//!
+//! kitchn moves no ref here and never lands or pushes on its own; that stays
+//! the sous-chef's, with the owner's approval.
 
 use std::fmt;
 use std::path::Path;
@@ -17,6 +22,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result};
 use kitchn_core::{Cause, Home, Mark, Observation, RexCli, Role, TaskId, TaskMeta, TaskState};
 
+use crate::change_head::ChangeState;
+use crate::change_work::{Files, Standing};
+use crate::code_host::CodeHost;
 use crate::outbox::{Key, Sender, Source};
 use crate::watch::{EventLevel, append_event};
 
@@ -210,18 +218,132 @@ pub fn check(meta: &TaskMeta) -> Result<Ready, NotReady> {
     })
 }
 
-/// The line for the sous-chef.
+/// How a ready branch goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Way {
+    /// Through `kitchn land`.
+    Land,
+    /// Through a pull request.
+    Change(Pull),
+    /// Its pull request already holds this work: nothing to do.
+    Held(u64),
+    /// Whether its target takes only pull requests could not be read.
+    Unknown(String),
+}
+
+/// The pull request a ready branch goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pull {
+    /// It has none yet.
+    New,
+    /// It has this one, without this work.
+    At {
+        /// Its number.
+        number: u64,
+        /// Open, merged or closed.
+        state: ChangeState,
+    },
+    /// It has this one, which could not be read.
+    Unread {
+        /// Its number.
+        number: u64,
+        /// Why.
+        why: String,
+    },
+}
+
+impl fmt::Display for Pull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Open or update its pull request")?;
+        match self {
+            Self::New => Ok(()),
+            Self::At { number, state } => {
+                write!(f, " (#{number} is {state}, without this work)")
+            }
+            Self::Unread { number, why } => {
+                write!(f, " (#{number}, which kitchn could not read: {why})")
+            }
+        }
+    }
+}
+
+/// How `meta`'s `ready` branch goes on, as `host` tells. The copy `home`
+/// shares is enough to see that a pull request holds the work.
 #[must_use]
-pub fn line(meta: &TaskMeta, ready: &Ready) -> String {
+pub fn way(home: &Home, host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way {
+    let copy = crate::change_work::shared(home, host);
+    if let Some(number) = crate::change_work::number_of(copy.as_ref(), host, meta) {
+        let standing = meta
+            .worktree
+            .as_deref()
+            .context("it has no worktree")
+            .and_then(|wt| {
+                let held = |s: &Standing| s.files == Files::Same;
+                crate::change_work::standing_from(
+                    copy.as_ref(),
+                    held,
+                    host,
+                    number,
+                    wt,
+                    &ready.head,
+                )
+            });
+        return match standing {
+            Ok(Standing {
+                files: Files::Same, ..
+            }) => Way::Held(number),
+            Ok(Standing {
+                files: Files::Differ,
+                state,
+                ..
+            }) => Way::Change(Pull::At { number, state }),
+            Err(e) => Way::Change(Pull::Unread {
+                number,
+                why: crate::change_work::reason(&format!("{e:#}")),
+            }),
+        };
+    }
+    let base = ready
+        .target
+        .strip_prefix("origin/")
+        .unwrap_or(&ready.target);
+    match crate::change_work::only_by_change(host, base) {
+        Ok(true) => Way::Change(Pull::New),
+        Ok(false) => Way::Land,
+        Err(e) => Way::Unknown(crate::change_work::reason(&format!("{e:#}"))),
+    }
+}
+
+/// The line for the sous-chef; `None` when there is nothing to do.
+#[must_use]
+pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
+    let (what, next) = match way {
+        Way::Held(_) => return None,
+        Way::Land => (
+            "ready to land",
+            "Take it through kitchn land now; kitchn lands nothing on its own.".to_owned(),
+        ),
+        Way::Change(pull) => (
+            "ready for its pull request",
+            format!("{pull}; kitchn pushes nothing on its own."),
+        ),
+        Way::Unknown(why) => (
+            "ready to land",
+            format!(
+                "Take it through kitchn land, or open its pull request if {} takes only those (kitchn could not tell: {why}).",
+                ready.target
+            ),
+        ),
+    };
     let id = &meta.id;
     let branch = meta.branch.as_deref().unwrap_or_default();
     let short: String = ready.head.chars().take(8).collect();
     let n = ready.commits;
     let s = if n == 1 { "" } else { "s" };
-    format!(
-        "kitchn: {id} is ready to land: {branch} at {short} fast-forwards {}, {n} commit{s} signed by {}, its last order done. Take it through kitchn land now, as your brief says; kitchn lands nothing on its own.",
+    Some(format!(
+        "kitchn: {id} is {what}: {branch} at {short} fast-forwards {}, {n} commit{s} signed by {}, its last order done. {next}",
         ready.target, ready.email
-    )
+    ))
 }
 
 /// The key a ready head is told under: once per task and head.
@@ -283,8 +405,12 @@ fn turn_over(home: &Home, id: &TaskId) -> bool {
 enum Outcome {
     /// Not ready: nobody told.
     Skipped(NotReady),
-    /// Ready, and what became of the notice.
-    Ready { head: String, notice: Notice },
+    /// Ready, how it goes on, and what became of the notice.
+    Ready {
+        head: String,
+        way: Way,
+        notice: Notice,
+    },
 }
 
 /// What became of a ready head's notice.
@@ -298,21 +424,32 @@ enum Notice {
     Queued,
     /// The sous-chef is off.
     Off,
+    /// Nothing to tell: its pull request holds the work.
+    Needless,
 }
 
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Skipped(why) => write!(f, "not ready to land: {why}"),
-            Self::Ready { head, notice } => {
+            Self::Ready { head, way, notice } => {
                 let short: String = head.chars().take(8).collect();
+                let ready = match way {
+                    Way::Land => format!("ready to land at {short}"),
+                    Way::Unknown(why) => {
+                        format!("ready to land at {short} (branch rules unread: {why})")
+                    }
+                    Way::Change(_) => format!("ready for its pull request at {short}"),
+                    Way::Held(n) => format!("pull request #{n} holds {short}"),
+                };
                 let what = match notice {
                     Notice::Told => "sous-chef told",
                     Notice::Already => "sous-chef told before",
                     Notice::Queued => "notice waits in the sous-chef's outbox",
                     Notice::Off => "nobody told: the sous-chef is off",
+                    Notice::Needless => "nobody told",
                 };
-                write!(f, "ready to land at {short}: {what}")
+                write!(f, "{ready}: {what}")
             }
         }
     }
@@ -385,11 +522,33 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
         Ok(ready) => ready,
         Err(why) => return Ok(Outcome::Skipped(why)),
     };
-    let notice = tell(home, &meta, &key(id, &ready.head)?, &line(&meta, &ready))?;
+    // Asked with the lock let go: the code host may be slow.
+    let way = way(home, &crate::ci::host_for(home, &meta), &meta, &ready);
+    match &way {
+        Way::Land | Way::Unknown(_) => {}
+        Way::Change(_) | Way::Held(_) => unmark(home, id, &ready.head)?,
+    }
+    let notice = match line(&meta, &ready, &way) {
+        Some(text) => tell(home, &meta, &key(id, &ready.head)?, &text)?,
+        None => Notice::Needless,
+    };
     Ok(Outcome::Ready {
         head: ready.head,
+        way,
         notice,
     })
+}
+
+/// Clears the mark of `head`: the board calls only a branch that lands
+/// "ready to land". A head marked since stays.
+fn unmark(home: &Home, id: &TaskId, head: &str) -> Result<()> {
+    home.update(id, |m| {
+        if m.extra_str(READY_HEAD).as_deref() == Some(head) {
+            m.extra.remove(READY_HEAD);
+            m.extra.remove(READY_TARGET);
+        }
+    })?;
+    Ok(())
 }
 
 /// `kitchn ready <task>`: when the cook has finished and its branch is
@@ -794,10 +953,20 @@ mod tests {
         assert_eq!(
             Outcome::Ready {
                 head: "0123456789abcdef".into(),
+                way: Way::Land,
                 notice: Notice::Queued
             }
             .to_string(),
             "ready to land at 01234567: notice waits in the sous-chef's outbox"
+        );
+        assert_eq!(
+            Outcome::Ready {
+                head: "0123456789abcdef".into(),
+                way: Way::Held(12),
+                notice: Notice::Needless
+            }
+            .to_string(),
+            "pull request #12 holds 01234567: nobody told"
         );
     }
 
@@ -812,12 +981,126 @@ mod tests {
             email: "dana@acme.test".into(),
         };
         assert_eq!(
-            line(&meta, &ready),
-            "kitchn: acme-1 is ready to land: dana/feature at 01234567 fast-forwards origin/main, 3 commits signed by dana@acme.test, its last order done. Take it through kitchn land now, as your brief says; kitchn lands nothing on its own."
+            line(&meta, &ready, &Way::Land).as_deref(),
+            Some(
+                "kitchn: acme-1 is ready to land: dana/feature at 01234567 fast-forwards origin/main, 3 commits signed by dana@acme.test, its last order done. Take it through kitchn land now; kitchn lands nothing on its own."
+            )
+        );
+        let pull = |p: Pull| line(&meta, &ready, &Way::Change(p)).unwrap_or_default();
+        assert_eq!(
+            pull(Pull::New),
+            "kitchn: acme-1 is ready for its pull request: dana/feature at 01234567 fast-forwards origin/main, 3 commits signed by dana@acme.test, its last order done. Open or update its pull request; kitchn pushes nothing on its own."
+        );
+        let at = pull(Pull::At {
+            number: 12,
+            state: ChangeState::Merged,
+        });
+        assert!(
+            at.contains("its pull request (#12 is merged, without this work);"),
+            "{at}"
+        );
+        let unread = pull(Pull::Unread {
+            number: 12,
+            why: "no answer".into(),
+        });
+        assert!(
+            unread.contains("(#12, which kitchn could not read: no answer)"),
+            "{unread}"
+        );
+        for text in [pull(Pull::New), at, unread] {
+            assert!(!text.contains("kitchn land"), "{text}");
+        }
+        assert_eq!(line(&meta, &ready, &Way::Held(12)), None);
+        let unknown = line(&meta, &ready, &Way::Unknown("no answer".into())).unwrap_or_default();
+        assert!(
+            unknown.contains("if origin/main takes only those (kitchn could not tell: no answer)"),
+            "{unknown}"
         );
         let id = meta.id.clone();
         assert_eq!(key(&id, &ready.head).ok(), key(&id, &ready.head).ok());
         assert_ne!(key(&id, &ready.head).ok(), key(&id, "other").ok());
+    }
+
+    #[test]
+    fn the_way_on_follows_the_pull_request_and_the_targets_rules() {
+        use crate::change_work::fake::github;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        repo(&wt, "dana@acme.test");
+        std::fs::write(wt.join("x.txt"), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        git_in(&wt, &["add", "x.txt"]);
+        git_in(&wt, &["commit", "-q", "-m", "feat: a file"]);
+        let mut meta = cook(&wt);
+        let head = git_in(&wt, &["rev-parse", "dana/feature"]);
+        let main = git_in(&wt, &["rev-parse", "main"]);
+        let ready = Ready {
+            head: head.clone(),
+            target: "origin/main".into(),
+            target_sha: main.clone(),
+            commits: 1,
+            email: "dana@acme.test".into(),
+        };
+        let at = |pr_head: &str, state, meta: &TaskMeta| {
+            way(&home, &github(tmp.path(), state, pr_head, ""), meta, &ready)
+        };
+        // Found by its branch, then named in its record.
+        assert_eq!(at(&head, ChangeState::Open, &meta), Way::Held(12));
+        meta.pr = Some(12);
+        assert_eq!(at(&head, ChangeState::Merged, &meta), Way::Held(12));
+        assert_eq!(
+            at(&main, ChangeState::Open, &meta),
+            Way::Change(Pull::At {
+                number: 12,
+                state: ChangeState::Open
+            })
+        );
+        meta.pr = Some(13);
+        assert!(matches!(
+            at(&head, ChangeState::Open, &meta),
+            Way::Change(Pull::Unread { number: 13, .. })
+        ));
+        // No pull request, and no branch to find one by: the rules decide.
+        meta.pr = None;
+        meta.branch = None;
+        let ruled = |on: bool| {
+            let rules = format!(
+                "{{\"data\":{{\"repository\":{{\"ref\":{{\"branchProtectionRule\":{{\"requiresApprovingReviews\":{on}}},\"rules\":null}}}}}}}}"
+            );
+            way(
+                &home,
+                &github(tmp.path(), ChangeState::Open, &head, &rules),
+                &meta,
+                &ready,
+            )
+        };
+        assert_eq!(ruled(true), Way::Change(Pull::New));
+        assert_eq!(ruled(false), Way::Land);
+        assert!(matches!(
+            at(&head, ChangeState::Open, &meta),
+            Way::Unknown(_)
+        ));
+        let local = CodeHost::Local { name: "app".into() };
+        assert_eq!(way(&home, &local, &meta, &ready), Way::Land);
+    }
+
+    #[test]
+    fn only_the_head_that_goes_elsewhere_loses_its_mark() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut meta = cook(Path::new("/w"));
+        meta.extra.insert(READY_HEAD.into(), "h2".into());
+        meta.extra.insert(READY_TARGET.into(), "t".into());
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let marked = |head: &str| {
+            unmark(&home, &meta.id, head).unwrap_or_else(|e| unreachable!("{e:#}"));
+            home.load(&meta.id)
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .extra_str(READY_HEAD)
+        };
+        assert_eq!(marked("h1").as_deref(), Some("h2"), "marked since");
+        assert_eq!(marked("h2"), None);
     }
 
     #[test]

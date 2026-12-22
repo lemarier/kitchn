@@ -30,6 +30,7 @@ mod new_project;
 mod questions;
 mod ready;
 mod refresh;
+mod release;
 mod research;
 mod restart;
 mod review_desk;

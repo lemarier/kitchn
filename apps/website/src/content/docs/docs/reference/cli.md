@@ -843,8 +843,9 @@ kitchn tidy [--confirm]
 ### `kitchn dishwash`
 
 Release finished tasks and move their worktrees to the trash, only with proof
-nothing in them would be lost: the work is pushed, or, without an origin, on
-another branch. HEAD is pinned at `refs/kitchn/kept/<task>-<time>` first.
+nothing in them would be lost: the work is pushed, or its pull request merged
+or closed with exactly its files, or, without an origin, it is on another
+branch. HEAD is pinned at `refs/kitchn/kept/<task>-<time>` first.
 `--empty` (`git worktree remove`) and `--trim` (`cargo clean`,
 `node_modules/`) delete from the trash; no pin is ever deleted.
 

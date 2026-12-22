@@ -162,9 +162,8 @@ pub fn tab_env(dir: &Path) -> (Pairs, Pairs) {
 /// `GH_HOST`, else `unpinned` (gh's own default would follow `GH_HOST`).
 #[cfg(test)]
 pub(crate) fn fake_gh(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("gh");
-    std::fs::write(
+    crate::test_exe::write(
         &path,
         concat!(
             "#!/bin/sh\n",
@@ -175,10 +174,7 @@ pub(crate) fn fake_gh(dir: &std::path::Path) -> std::path::PathBuf {
             "\"api \"*) printf '{\"token\":\"%s\",\"path\":\"%s\",\"host\":\"%s\"}\\n' \"$GH_TOKEN\" \"$2\" \"$host\";;\n",
             "*) exit 2;;\nesac\n",
         ),
-    )
-    .unwrap_or_else(|e| unreachable!("{e}"));
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| unreachable!("{e}"));
+    );
     path
 }
 
@@ -212,14 +208,10 @@ mod tests {
 
     #[test]
     fn the_wrapper_runs_gh_with_the_accounts_token_only() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let real = fake_gh(tmp.path());
         let wrapper = tmp.path().join("wrapper");
-        fs::write(&wrapper, wrapper_script("acme-work", &real))
-            .unwrap_or_else(|e| unreachable!("{e}"));
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| unreachable!("{e}"));
+        crate::test_exe::write(&wrapper, &wrapper_script("acme-work", &real));
         // A token already in the caller's environment is not the account's.
         let out = std::process::Command::new(&wrapper)
             .args(["api", "user"])

@@ -60,8 +60,10 @@ mod new;
 mod next;
 mod notify;
 mod ops;
+mod orders;
 mod outbox;
 mod palette;
+mod pane_lock;
 mod pause;
 mod peek;
 mod pipe;
@@ -80,6 +82,7 @@ mod repo;
 mod research;
 mod resume;
 mod run_notice;
+mod screen;
 mod setup;
 mod setup_tui;
 mod signing;
@@ -205,7 +208,8 @@ enum Command {
     /// trashed worktree back. `--empty` deletes trash entries and `--trim`
     /// their build output, each only past every check; no pin is deleted.
     Dishwash(DishwashFlags),
-    /// Bring a closed cook's conversation back in a new tab.
+    /// Bring a closed cook's whole conversation back in a new tab, and wait
+    /// for its empty prompt.
     Reopen {
         /// The cook's task id.
         id: String,
@@ -240,9 +244,9 @@ enum Command {
         #[arg(short = 'C', default_value = ".")]
         dir: std::path::PathBuf,
     },
-    /// Things only the owner can do, on the board's To-do tab. The owner
-    /// and the sous-chef add and tick them; a worker's add is proposed to
-    /// its sous-chef.
+    /// What the owner has to do and the sous-chef's own follow-ups, on the
+    /// board's To-do tab. The owner and the sous-chef add and tick them; a
+    /// worker's add is proposed to its sous-chef.
     Todo {
         #[command(subcommand)]
         action: TodoAction,
@@ -495,7 +499,9 @@ enum Command {
         /// The process, from kitchn procs.
         pid: u32,
     },
-    /// Give a worker an order: typed into its tab, recorded in its feed.
+    /// Give a worker an order: typed into its tab once its prompt is empty,
+    /// recorded in its feed. Says "told" once a turn started, "queued" when
+    /// a dialog or unsent text is in the way: do not tell it again then.
     Tell {
         /// The task.
         task: String,
@@ -776,10 +782,14 @@ enum WarmAction {
 
 #[derive(Debug, Subcommand)]
 enum TodoAction {
-    /// Add a to-do for the owner (from a worker: propose it).
+    /// Add a to-do: yours, unless --for says whose (from a worker: propose
+    /// one for the owner).
     Add {
         /// What to do, one line.
         text: String,
+        /// Whose it is, when not yours.
+        #[arg(long = "for", value_enum)]
+        side: Option<todo::Side>,
         /// The task it is about.
         #[arg(long)]
         about: Option<String>,
@@ -793,7 +803,8 @@ enum TodoAction {
         /// The to-do, from kitchn todo list.
         id: todo::TodoId,
     },
-    /// The open to-dos, the soonest due first.
+    /// The open to-dos and whose each is: the owner's first, then the
+    /// soonest due.
     List {
         /// The done ones too.
         #[arg(long)]
@@ -806,9 +817,12 @@ enum TodoAction {
 
 fn run_todo(action: TodoAction, dir: &std::path::Path) -> Result<()> {
     match action {
-        TodoAction::Add { text, about, due } => {
-            todo::run_add(&text, about.as_deref(), due.as_deref(), dir)
-        }
+        TodoAction::Add {
+            text,
+            side,
+            about,
+            due,
+        } => todo::run_add(&text, side, about.as_deref(), due.as_deref(), dir),
         TodoAction::Done { id } => todo::run_done(id, dir),
         TodoAction::List { all, json } => todo::run_list(all, json, dir),
     }

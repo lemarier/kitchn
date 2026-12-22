@@ -36,7 +36,8 @@ pub(super) enum Screen {
     Brief,
     Issues,
     Questions,
-    /// The owner's to-dos: one overdue, one due, one undated, one done.
+    /// The to-dos: the owner's (one overdue, one due, one undated), the
+    /// sous-chef's, and a done one folded away.
     Todo,
     /// Background jobs: one quiet, one running, one failed, one ended.
     Jobs,

@@ -64,7 +64,7 @@ export const features: Feature[] = [
   {
     command: "kitchn todo",
     title: "Your own list, on the board",
-    text: "What only you can do, such as a payment or a sign-in, waits on the To-do tab, the soonest due first.",
+    text: "What only you can do, such as a payment or a sign-in, waits on the To-do tab, the soonest due first. The sous-chef's own follow-ups come after it.",
     href: "/docs/guides/board/#to-do",
   },
   {

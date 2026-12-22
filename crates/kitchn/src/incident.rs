@@ -22,6 +22,7 @@
 //! two looks at once take one action.
 
 use std::fmt::{self, Write as _};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, CauseKind};
 use crate::lane::{PARKED, SUPERSEDED_BY};
+use crate::screen::{Look, Typed};
 use crate::util::now_utc;
 
 /// The record's field holding the task's latest incident.
@@ -1011,6 +1013,11 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
     if !continue_due(&fresh, &run) || !rex.pane_exists(&block)? {
         return Ok(false);
     }
+    // Not at its prompt: still due, and the next look tries again.
+    match crate::screen::free(rex, &block, Duration::ZERO)? {
+        Look::Free => {}
+        Look::Busy(_) => return Ok(false),
+    }
     // Saved before it is typed: a crash between the two never types it twice.
     let (fresh, ()) = home.update_held(&held, &meta.id, |m| {
         m.extra.insert(CONTINUED_RUN.into(), run.clone().into());
@@ -1019,7 +1026,14 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
             kitchn_core::now_utc_precise().into(),
         );
     })?;
-    rex.send_line(&block, "continue")?;
+    match crate::screen::type_line(home, rex, &block, "continue")? {
+        Typed::Entered { .. } => {}
+        // Taken over meanwhile, nothing typed: due again.
+        Typed::Busy(_) => {
+            home.update_held(&held, &meta.id, |m| m.extra.remove(CONTINUED_RUN))?;
+            return Ok(false);
+        }
+    }
     drop(held);
     crate::activity::note(
         home,
@@ -1394,7 +1408,7 @@ fn restart(
                 fresh_cook(home, rex, meta, agent, model)
             } else {
                 free_pane(rex, meta)?;
-                crate::tidy::reopen(meta.id.as_str(), None)
+                crate::tidy::reopen_with(home, rex, meta.id.as_str(), None, None).map(drop)
             }
         }
         Role::Inspector => {

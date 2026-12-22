@@ -729,21 +729,19 @@ fn session_of(raw: &str) -> Option<String> {
 /// A turn of task `id`'s agent starts (its prompt hook, with its payload
 /// `raw`): when, and the conversation it runs, are recorded.
 fn turn_started(home: &Home, id: &TaskId, raw: &str) {
+    // One time for every record: a line typed once `prompt.at` is there must
+    // not find its message read by this turn.
+    let now = kitchn_core::now_utc_millis();
     crate::time_use::log_turn(
         home,
         id,
-        &crate::time_use::TurnMark::Prompt {
-            at: kitchn_core::now_utc_millis(),
-        },
+        &crate::time_use::TurnMark::Prompt { at: now.clone() },
     );
-    let _ = kitchn_core::private::write(
-        home.task_dir(id).join(PROMPT_AT),
-        kitchn_core::now_utc_millis(),
-    );
+    let _ = kitchn_core::private::write(home.task_dir(id).join(PROMPT_AT), &now);
     if let Some(session) = uuid_session(raw) {
         let _ = kitchn_core::private::write(home.task_dir(id).join(SESSION_ID), session);
     }
-    crate::message::turn_started(home, id);
+    crate::message::turn_started(home, id, &now);
 }
 
 /// `kitchn hook <phase>`, from Claude Code or Codex. Always succeeds.

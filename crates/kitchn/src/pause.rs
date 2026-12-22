@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hook::later_than;
 use crate::load::{History, Priority};
+use crate::screen::{Busy, Typed};
 use crate::util::{now_secs, now_utc};
 
 /// The record's field (in [`TaskMeta::extra`]) for a pause waiting on the
@@ -68,6 +69,10 @@ pub struct Asked {
     /// Asked by the watcher.
     #[serde(default)]
     pub auto: bool,
+    /// Its prompt was covered, so it is still to be told; `at` is then when
+    /// that was first tried.
+    #[serde(default)]
+    pub covered: bool,
 }
 
 impl Asked {
@@ -151,11 +156,11 @@ pub trait Pane {
     /// # Errors
     /// When Rex cannot say.
     fn open(&self) -> Result<bool>;
-    /// Types a line into it.
+    /// Types a line into it, when its prompt is empty.
     ///
     /// # Errors
     /// When Rex refuses.
-    fn say(&self, text: &str) -> Result<()>;
+    fn say(&self, text: &str) -> Result<Typed>;
     /// Closes it.
     ///
     /// # Errors
@@ -165,6 +170,8 @@ pub trait Pane {
 
 /// A pane through Rex.
 pub struct RexPane<'a> {
+    /// The house.
+    pub home: &'a Home,
     /// Rex.
     pub rex: &'a RexCli,
     /// The pane.
@@ -175,8 +182,10 @@ impl Pane for RexPane<'_> {
     fn open(&self) -> Result<bool> {
         Ok(self.rex.pane_exists(&self.block)?)
     }
-    fn say(&self, text: &str) -> Result<()> {
-        Ok(self.rex.send_line(&self.block, text)?)
+    fn say(&self, text: &str) -> Result<Typed> {
+        // Not through the task's waiting orders: a checkpoint typed after
+        // the pause was given up would stop a cook for nothing.
+        crate::screen::type_line(self.home, self.rex, &self.block, text)
     }
     fn close(&self) -> Result<()> {
         self.rex.close_block(&self.block)?;
@@ -191,7 +200,9 @@ pub enum Step {
     Paused,
     /// Told to reach a checkpoint; waits for its turn to end.
     Asked,
-    /// Still mid-turn after the order.
+    /// Its prompt is covered: told once it is empty.
+    Covered(Busy),
+    /// Still mid-turn after the order, or still to be told.
     Waiting,
     /// Mid-turn past [`CHECKPOINT_SECS`]: the pause is given up.
     GaveUp,
@@ -227,7 +238,8 @@ pub fn step(
     let (why, auto) = asked
         .as_ref()
         .map_or((why, auto), |a| (a.why.as_str(), a.auto));
-    if at_boundary(facts, asked.as_ref().map(|a| a.at.as_str())) {
+    let told_at = asked.as_ref().filter(|a| !a.covered).map(|a| a.at.as_str());
+    if at_boundary(facts, told_at) {
         let stopped = stop_builds(meta)?;
         pane.close()?;
         let mark = Paused {
@@ -251,23 +263,8 @@ pub fn step(
         );
         return Ok(Step::Paused);
     }
-    let Some(asked) = asked else {
-        pane.say(CHECKPOINT)?;
-        let mark = Asked {
-            at: kitchn_core::now_utc_millis(),
-            why: why.to_owned(),
-            auto,
-        };
-        let (meta, ()) = home.update(&meta.id, |m| {
-            m.extra.insert(PAUSE_ASKED.into(), serde_json::json!(mark));
-        })?;
-        crate::activity::note(
-            home,
-            &meta,
-            ActivityKind::Guard,
-            &format!("pausing ({why}): told to reach a checkpoint first"),
-        );
-        return Ok(Step::Asked);
+    let Some(asked) = &asked else {
+        return checkpoint(home, meta, pane, why, auto, false);
     };
     let asked_secs = kitchn_core::unix_from_utc(&asked.at).unwrap_or(0);
     if now_secs().saturating_sub(asked_secs) > CHECKPOINT_SECS {
@@ -283,7 +280,49 @@ pub fn step(
         );
         return Ok(Step::GaveUp);
     }
+    if asked.covered {
+        return Ok(match checkpoint(home, meta, pane, why, auto, true)? {
+            Step::Covered(_) => Step::Waiting,
+            step @ (Step::Paused
+            | Step::Asked
+            | Step::Waiting
+            | Step::GaveUp
+            | Step::Refused(_)) => step,
+        });
+    }
     Ok(Step::Waiting)
+}
+
+/// Tells `meta`'s cook to reach a checkpoint, or records that it is still to
+/// be told (`again`: it was recorded before, and keeps its time).
+fn checkpoint(
+    home: &Home,
+    meta: &TaskMeta,
+    pane: &impl Pane,
+    why: &str,
+    auto: bool,
+    again: bool,
+) -> Result<Step> {
+    let (at, covered) = match pane.say(CHECKPOINT)? {
+        Typed::Entered { at } => (at, None),
+        Typed::Busy(busy) if again => return Ok(Step::Covered(busy)),
+        Typed::Busy(busy) => (kitchn_core::now_utc_millis(), Some(busy)),
+    };
+    let mark = Asked {
+        at,
+        why: why.to_owned(),
+        auto,
+        covered: covered.is_some(),
+    };
+    let (meta, ()) = home.update(&meta.id, |m| {
+        m.extra.insert(PAUSE_ASKED.into(), serde_json::json!(mark));
+    })?;
+    let said = match covered {
+        None => format!("pausing ({why}): told to reach a checkpoint first"),
+        Some(busy) => format!("pausing ({why}): to be told to reach a checkpoint, but {busy}"),
+    };
+    crate::activity::note(home, &meta, ActivityKind::Guard, &said);
+    Ok(covered.map_or(Step::Asked, Step::Covered))
 }
 
 /// What the pause rules read about `meta` now.
@@ -349,7 +388,7 @@ fn step_live(
         home,
         meta,
         &facts,
-        &RexPane { rex, block },
+        &RexPane { home, rex, block },
         why,
         auto,
         &mut stop_builds,
@@ -380,6 +419,9 @@ pub fn run_pause(task: &str, why: &str) -> Result<()> {
                 return Ok(());
             }
             Step::Asked => println!("{id} is mid-turn: told to reach a checkpoint; waiting"),
+            Step::Covered(busy) => {
+                println!("{id} is mid-turn, but {busy}: told to reach a checkpoint once it can be");
+            }
             Step::Waiting => {}
             Step::GaveUp => bail!(
                 "{id} stayed mid-turn {}m after the checkpoint order; not paused",
@@ -434,7 +476,7 @@ pub fn resume_with(
 fn resume_live(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<()> {
     crate::account::use_root(home, &meta.root)?;
     resume_with(home, meta, |session, note| {
-        crate::tidy::reopen_with(home, rex, meta.id.as_str(), Some(note), session)
+        crate::tidy::reopen_with(home, rex, meta.id.as_str(), Some(note), session).map(drop)
     })
 }
 
@@ -549,7 +591,7 @@ pub fn tick(home: &Home, config: &Config, history: &History) -> Result<()> {
     let mut pausing = false;
     for m in open.iter().filter(|m| m.extra.contains_key(PAUSE_ASKED)) {
         match step_live(home, &rex, &open, m, "load", true) {
-            Ok(Step::Asked | Step::Waiting) => pausing = true,
+            Ok(Step::Asked | Step::Covered(_) | Step::Waiting) => pausing = true,
             Ok(Step::Paused | Step::GaveUp | Step::Refused(_)) => {}
             Err(e) => eprintln!("kitchn load: {}: {e:#}", m.id),
         }
@@ -595,7 +637,7 @@ pub fn tick(home: &Home, config: &Config, history: &History) -> Result<()> {
             };
             match step_live(home, &rex, &open, m, "load", true)? {
                 Step::Refused(why) => eprintln!("kitchn load: not pausing {id}: {why}"),
-                Step::Paused | Step::Asked | Step::Waiting | Step::GaveUp => {}
+                Step::Paused | Step::Asked | Step::Covered(_) | Step::Waiting | Step::GaveUp => {}
             }
             Ok(())
         }

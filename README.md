@@ -279,7 +279,8 @@ reach it with the checks' result once both have finished.
 When a finished cook's branch fast-forwards its target with every commit
 signed by the project identity, its sous-chef is told at once and the board
 row reads "ready to land"; kitchn reads git for this and lands nothing
-itself.
+itself. `watch.log` keeps the result of each such check, with the reason when
+the branch was not ready.
 
 `kitchn --help` lists every command.
 

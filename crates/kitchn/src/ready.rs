@@ -1,17 +1,20 @@
 //! Ready to land: a finished cook whose branch fast-forwards its target,
 //! with every commit signed and committed by the project's identity. The
 //! watcher runs `kitchn ready <task>` when a cook finishes; its sous-chef
-//! is told once per head, and the board shows "ready to land".
+//! is told once per head, and the board shows "ready to land". Every result
+//! goes to watch.log, with why when nobody was told.
 //!
 //! Read only: kitchn fetches nothing, writes nothing to git and never lands
 //! on its own; landing stays the sous-chef's, with the owner's approval.
 
+use std::fmt;
 use std::path::Path;
 
-use anyhow::Result;
-use kitchn_core::{Home, RexCli, Role, TaskId, TaskMeta, TaskState};
+use anyhow::{Context as _, Result};
+use kitchn_core::{Home, Observation, RexCli, Role, TaskId, TaskMeta, TaskState};
 
 use crate::outbox::{Key, Sender, Source};
+use crate::watch::{EventLevel, append_event};
 
 /// The record's mark: the head found ready to land (full SHA).
 pub const READY_HEAD: &str = "ready_head";
@@ -38,81 +41,151 @@ pub struct Ready {
     pub email: String,
 }
 
+/// Why a cook's branch is not ready to land.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotReady {
+    /// The task is no cook.
+    Role(Role),
+    /// The cook has not finished: its state, and what decided it.
+    Unfinished(Observation),
+    /// Its record lacks this.
+    Unrecorded(&'static str),
+    /// Neither `origin/<base>` nor `<base>` names a commit.
+    NoTarget(String),
+    /// Its branch names no commit.
+    NoBranch(String),
+    /// The target has commits the branch lacks.
+    Behind {
+        /// The target.
+        target: String,
+        /// How many.
+        by: String,
+    },
+    /// The worktree has no `user.email`.
+    NoIdentity,
+    /// The branch adds nothing to the target.
+    NoCommits,
+    /// The branch adds more than [`MAX_COMMITS`].
+    TooMany,
+    /// This commit is not signed and committed by the project's identity.
+    Foreign(String),
+    /// Git failed.
+    Git(String),
+}
+
+impl fmt::Display for NotReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Role(role) => write!(f, "it is a {role}, not a cook"),
+            Self::Unfinished(seen) => write!(f, "it is {} ({seen})", seen.state),
+            Self::Unrecorded(what) => write!(f, "its record has no {what}"),
+            Self::NoTarget(base) => write!(f, "its target {base} names no commit"),
+            Self::NoBranch(branch) => write!(f, "its branch {branch} names no commit"),
+            Self::Behind { target, by } => {
+                write!(f, "{target} has {by} commit(s) its branch lacks")
+            }
+            Self::NoIdentity => f.write_str("its worktree has no user.email"),
+            Self::NoCommits => f.write_str("its branch adds no commit"),
+            Self::TooMany => write!(f, "its branch adds more than {MAX_COMMITS} commits"),
+            Self::Foreign(sha) => write!(
+                f,
+                "commit {sha} is not signed and committed by the project's identity"
+            ),
+            Self::Git(why) => write!(f, "git failed: {why}"),
+        }
+    }
+}
+
 /// How many commits `log` lists when each is signed (`%G?` G, or U: good,
 /// of unknown validity) by a key whose identity names `email` (`%GS`:
 /// the allowed signer's principal, or a GPG key's user id) and committed
-/// as `email`; `None` when one is not, or there are none or too many.
+/// as `email`; why not when one is not, or there are none or too many.
 /// `log` is `git log --format=%H%x09%G?%x09%ce%x09%GS`.
-fn commits_ok(log: &str, email: &str) -> Option<usize> {
+fn commits_ok(log: &str, email: &str) -> Result<usize, NotReady> {
     let mut n = 0_usize;
     let email = email.to_ascii_lowercase();
     for line in log.lines().filter(|l| !l.trim().is_empty()) {
         let mut parts = line.split('\t');
-        let (_, Some(sig), Some(committer), Some(signer)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        let sha = parts.next().unwrap_or_default();
+        let foreign = || NotReady::Foreign(sha.chars().take(8).collect());
+        let (Some(sig), Some(committer), Some(signer)) = (parts.next(), parts.next(), parts.next())
         else {
-            return None;
+            return Err(foreign());
         };
         let signer = signer.to_ascii_lowercase();
         let signer_is = signer == email || signer.contains(&format!("<{email}>"));
         if !matches!(sig, "G" | "U") || !committer.eq_ignore_ascii_case(&email) || !signer_is {
-            return None;
+            return Err(foreign());
         }
         n = n.saturating_add(1);
     }
-    (n > 0 && n <= MAX_COMMITS).then_some(n)
+    match n {
+        0 => Err(NotReady::NoCommits),
+        n if n > MAX_COMMITS => Err(NotReady::TooMany),
+        n => Ok(n),
+    }
 }
 
-fn git(wt: &Path, args: &[&str]) -> Option<String> {
+fn git(wt: &Path, args: &[&str]) -> Result<String, NotReady> {
     crate::repo::run("git", args, Some(wt))
-        .ok()
         .map(|s| s.trim().to_owned())
+        .map_err(|e| NotReady::Git(format!("{e:#}")))
 }
 
-/// The ref `base` names locally: `origin/<base>` when there is one, else
-/// `base` itself.
-fn target_ref(wt: &Path, base: &str) -> Option<String> {
-    let remote = if base.starts_with("origin/") {
-        None
-    } else {
-        Some(format!("origin/{base}"))
-    };
+/// The commit `rev` names in `wt`, if any.
+fn commit_of(wt: &Path, rev: &str) -> Option<String> {
+    git(
+        wt,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .ok()
+    .filter(|h| !h.is_empty())
+}
+
+/// The ref `base` names locally, and its commit: `origin/<base>` when there
+/// is one, else `base` itself.
+fn target_ref(wt: &Path, base: &str) -> Option<(String, String)> {
+    let remote = (!base.starts_with("origin/")).then(|| format!("origin/{base}"));
     remote
         .into_iter()
         .chain(std::iter::once(base.to_owned()))
-        .find(|r| {
-            git(
-                wt,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{r}^{{commit}}"),
-                ],
-            )
-            .is_some_and(|h| !h.is_empty())
-        })
+        .find_map(|r| commit_of(wt, &r).map(|sha| (r, sha)))
 }
 
 /// Whether `meta`'s branch is ready to land, read from git in its worktree.
-/// `None` when it is not, or cannot be read.
-#[must_use]
-pub fn check(meta: &TaskMeta) -> Option<Ready> {
-    let wt = meta.worktree.as_deref()?;
-    let branch = meta.branch.as_deref()?;
-    let base = meta.extra_str("base")?;
-    let target = target_ref(wt, &base)?;
-    let head = crate::pipeline::branch_head(wt, Some(branch))?;
-    let ff = crate::repo::run(
-        "git",
-        &["merge-base", "--is-ancestor", &target, &head],
-        Some(wt),
-    )
-    .is_ok();
-    if !ff {
-        return None;
+///
+/// # Errors
+/// Why it is not, or what could not be read.
+pub fn check(meta: &TaskMeta) -> Result<Ready, NotReady> {
+    let wt = meta
+        .worktree
+        .as_deref()
+        .ok_or(NotReady::Unrecorded("worktree"))?;
+    let branch = meta
+        .branch
+        .as_deref()
+        .ok_or(NotReady::Unrecorded("branch"))?;
+    let base = meta.extra_str("base").ok_or(NotReady::Unrecorded("base"))?;
+    let (target, target_sha) = target_ref(wt, &base).ok_or(NotReady::NoTarget(base))?;
+    let head = crate::pipeline::branch_head(wt, Some(branch))
+        .ok_or_else(|| NotReady::NoBranch(branch.to_owned()))?;
+    let by = git(
+        wt,
+        &["rev-list", "--count", &format!("{head}..{target_sha}")],
+    )?;
+    if by != "0" {
+        return Err(NotReady::Behind { target, by });
     }
-    let email = git(wt, &["config", "user.email"]).filter(|e| !e.is_empty())?;
+    // Unset, git fails without a word.
+    let email = git(wt, &["config", "user.email"])
+        .ok()
+        .filter(|e| !e.is_empty())
+        .ok_or(NotReady::NoIdentity)?;
     let log = git(
         wt,
         &[
@@ -120,12 +193,11 @@ pub fn check(meta: &TaskMeta) -> Option<Ready> {
             // One past the limit, so a longer branch is seen as such.
             &format!("--max-count={}", MAX_COMMITS.saturating_add(1)),
             "--format=%H%x09%G?%x09%ce%x09%GS",
-            &format!("{target}..{head}"),
+            &format!("{target_sha}..{head}"),
         ],
     )?;
     let commits = commits_ok(&log, &email)?;
-    let target_sha = git(wt, &["rev-parse", "--verify", "--quiet", &target])?;
-    Some(Ready {
+    Ok(Ready {
         head,
         target,
         target_sha,
@@ -180,59 +252,137 @@ pub fn shown(meta: &TaskMeta, state: &TaskState) -> bool {
     shown_with(meta, state, |m| {
         let wt = m.worktree.as_deref()?;
         let head = crate::pipeline::branch_head(wt, m.branch.as_deref())?;
-        let target = target_ref(wt, &m.extra_str("base")?)?;
-        Some((
-            head,
-            git(wt, &["rev-parse", "--verify", "--quiet", &target])?,
-        ))
+        let (_, target) = target_ref(wt, &m.extra_str("base")?)?;
+        Some((head, target))
     })
 }
 
-/// `kitchn ready <task>`: when the cook has finished and its branch is
-/// ready to land, records the head and tells its sous-chef once; else
-/// clears the mark.
-///
-/// # Errors
-/// When the task or its state cannot be read, or the record not written.
-pub fn run(task: &str) -> Result<()> {
-    let home = Home::from_env()?;
-    let id = TaskId::new(task)?;
-    let meta = home.load(&id)?;
-    let state = kitchn_core::observe(&home, &meta, &RexCli::from_env())?;
-    let ready = (meta.role == Role::Cook && state == TaskState::Done)
-        .then(|| check(&meta))
-        .flatten();
-    let marks = ready
-        .as_ref()
-        .map(|r| (r.head.clone(), r.target_sha.clone()));
-    home.update(&id, |m| {
-        if let Some((h, t)) = &marks {
-            m.extra.insert(READY_HEAD.into(), h.clone().into());
-            m.extra.insert(READY_TARGET.into(), t.clone().into());
+/// What one `kitchn ready` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// Not ready: nobody told.
+    Skipped(NotReady),
+    /// Ready, and what became of the notice.
+    Ready { head: String, notice: Notice },
+}
+
+/// What became of a ready head's notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    /// Typed into the sous-chef's tab.
+    Told,
+    /// Typed there before.
+    Already,
+    /// In its outbox, typed once it can take it.
+    Queued,
+    /// The sous-chef is off.
+    Off,
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Skipped(why) => write!(f, "not ready to land: {why}"),
+            Self::Ready { head, notice } => {
+                let short: String = head.chars().take(8).collect();
+                let what = match notice {
+                    Notice::Told => "sous-chef told",
+                    Notice::Already => "sous-chef told before",
+                    Notice::Queued => "notice waits in the sous-chef's outbox",
+                    Notice::Off => "nobody told: the sous-chef is off",
+                };
+                write!(f, "ready to land at {short}: {what}")
+            }
+        }
+    }
+}
+
+/// Tells the sous-chef of `meta`'s project `text` under `key`. The line is
+/// kept in its outbox first: two triggers at once type it once, and a
+/// sous-chef that is closed or starting gets it later.
+fn tell(home: &Home, meta: &TaskMeta, key: &Key, text: &str) -> Result<Notice> {
+    let name = crate::sous::project_name(home, &meta.root)?;
+    let sous = crate::sous::Sous::new(home, &name);
+    if crate::outbox::was_delivered(&sous, key) {
+        return Ok(Notice::Already);
+    }
+    if !crate::sous::queue(&meta.root, key, &Sender::Kitchn(Source::Run), text)? {
+        return Ok(Notice::Off);
+    }
+    crate::sous::deliver_queued(&meta.root).context("the notice waits in the outbox")?;
+    Ok(if crate::outbox::waiting(&sous, key) {
+        Notice::Queued
+    } else {
+        Notice::Told
+    })
+}
+
+/// Checks `id`, marks its record with the head found ready (or clears the
+/// mark) and tells its sous-chef.
+fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
+    let meta = home.load(id)?;
+    let ready = if meta.role == Role::Cook {
+        let seen = kitchn_core::observe_why(home, &meta, &RexCli::from_env())?;
+        if seen.state == TaskState::Done {
+            check(&meta)
+        } else {
+            Err(NotReady::Unfinished(seen))
+        }
+    } else {
+        Err(NotReady::Role(meta.role))
+    };
+    home.update(id, |m| {
+        if let Ok(r) = &ready {
+            m.extra.insert(READY_HEAD.into(), r.head.clone().into());
+            m.extra
+                .insert(READY_TARGET.into(), r.target_sha.clone().into());
         } else {
             m.extra.remove(READY_HEAD);
             m.extra.remove(READY_TARGET);
         }
     })?;
-
-    let Some(ready) = ready else {
-        println!("{id} is not ready to land");
-        return Ok(());
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(why) => return Ok(Outcome::Skipped(why)),
     };
-    let text = line(&meta, &ready);
-    crate::sous::tell_once(
-        &meta.root,
-        &key(&id, &ready.head)?,
-        &Sender::Kitchn(Source::Run),
-        &text,
-    )?;
-    println!("{text}");
+    let notice = tell(home, &meta, &key(id, &ready.head)?, &line(&meta, &ready))?;
+    Ok(Outcome::Ready {
+        head: ready.head,
+        notice,
+    })
+}
+
+/// `kitchn ready <task>`: when the cook has finished and its branch is
+/// ready to land, records the head and tells its sous-chef once; else
+/// clears the mark. What came of it is printed and kept in watch.log: its
+/// callers run it detached, where nobody reads its output.
+///
+/// # Errors
+/// When the task or its state cannot be read, the record not written or
+/// the sous-chef not reached.
+pub fn run(task: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    let outcome = TaskId::new(task)
+        .map_err(anyhow::Error::from)
+        .and_then(|id| settle(&home, &id));
+    let (level, text) = match &outcome {
+        Ok(o) => (EventLevel::Info, format!("kitchn ready {task}: {o}")),
+        Err(e) => (
+            EventLevel::Warn,
+            format!("kitchn ready {task} failed: {e:#}"),
+        ),
+    };
+    if let Err(e) = append_event(&home, level, &text) {
+        eprintln!("kitchn: watch.log: {e:#}");
+    }
+    println!("{task}: {}", outcome?);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kitchn_core::{Cause, Mark};
 
     fn git_in(dir: &Path, args: &[&str]) -> String {
         crate::repo::run("git", args, Some(dir))
@@ -315,7 +465,7 @@ mod tests {
         let head = git_in(&dir, &["rev-parse", "dana/feature"]);
         assert_eq!(
             check(&cook(&dir)),
-            Some(Ready {
+            Ok(Ready {
                 head,
                 target: "main".into(),
                 target_sha: git_in(&dir, &["rev-parse", "main"]),
@@ -363,7 +513,8 @@ mod tests {
                 "feat: x",
             ],
         );
-        assert_eq!(check(&cook(&dir)), None);
+        let foreign = git_in(&dir, &["rev-parse", "--short=8", "dana/feature"]);
+        assert_eq!(check(&cook(&dir)), Err(NotReady::Foreign(foreign)));
     }
 
     #[test]
@@ -371,7 +522,7 @@ mod tests {
         let email = "dana@acme.test";
         let good =
             "a\tG\tdana@acme.test\tdana@acme.test\nb\tU\tDANA@acme.test\tDana <dana@acme.test>\n";
-        assert_eq!(commits_ok(good, email), Some(2));
+        assert_eq!(commits_ok(good, email), Ok(2));
         for (log, why) in [
             ("a\tN\tdana@acme.test\t\n", "unsigned"),
             ("a\tB\tdana@acme.test\tdana@acme.test\n", "bad signature"),
@@ -388,19 +539,26 @@ mod tests {
                 "a look-alike signer",
             ),
             ("a\tG\tdana@acme.test\n", "no signer column"),
-            ("", "nothing to land"),
-            ("garbage", "unreadable"),
         ] {
-            assert_eq!(commits_ok(log, email), None, "{why}");
+            assert_eq!(
+                commits_ok(log, email),
+                Err(NotReady::Foreign("a".into())),
+                "{why}"
+            );
         }
+        assert_eq!(commits_ok("", email), Err(NotReady::NoCommits));
+        assert_eq!(
+            commits_ok("garbage", email),
+            Err(NotReady::Foreign("garbage".into()))
+        );
         let line = "a\tG\tdana@acme.test\tdana@acme.test\n";
         assert_eq!(
             commits_ok(&line.repeat(MAX_COMMITS), email),
-            Some(MAX_COMMITS)
+            Ok(MAX_COMMITS)
         );
         assert_eq!(
             commits_ok(&line.repeat(MAX_COMMITS + 1), email),
-            None,
+            Err(NotReady::TooMany),
             "past the limit, not every commit was looked at"
         );
     }
@@ -412,11 +570,20 @@ mod tests {
         repo(dir, "dana@acme.test");
         let before = git_in(dir, &["rev-parse", "dana/feature"]);
         // Fast-forwards main, but its commit is unsigned.
-        assert_eq!(check(&cook(dir)), None);
+        assert_eq!(
+            check(&cook(dir)),
+            Err(NotReady::Foreign(before.chars().take(8).collect()))
+        );
         // main moved: no fast-forward either.
         git_in(dir, &["checkout", "-q", "main"]);
         git_in(dir, &["commit", "-q", "--allow-empty", "-m", "other"]);
-        assert_eq!(check(&cook(dir)), None);
+        assert_eq!(
+            check(&cook(dir)),
+            Err(NotReady::Behind {
+                target: "main".into(),
+                by: "1".into()
+            })
+        );
         assert_eq!(
             git_in(dir, &["rev-parse", "dana/feature"]),
             before,
@@ -425,7 +592,46 @@ mod tests {
         // No base recorded: nothing to compare against.
         let mut no_base = cook(dir);
         no_base.extra.remove("base");
-        assert_eq!(check(&no_base), None);
+        assert_eq!(check(&no_base), Err(NotReady::Unrecorded("base")));
+        let mut gone = cook(dir);
+        gone.extra.insert("base".into(), "nowhere".into());
+        assert_eq!(check(&gone), Err(NotReady::NoTarget("nowhere".into())));
+    }
+
+    fn seen(state: TaskState, rex: &str, result: Mark) -> Observation {
+        Observation {
+            state,
+            cause: Cause::RexStatus(rex.into()),
+            result,
+        }
+    }
+
+    #[test]
+    fn a_result_says_why_nobody_was_told() {
+        let skipped = |why| Outcome::Skipped(why).to_string();
+        assert_eq!(
+            skipped(NotReady::Unfinished(seen(
+                TaskState::Working,
+                "working",
+                Mark::Draft
+            ))),
+            "not ready to land: it is working (rex status working, draft report)"
+        );
+        assert_eq!(
+            skipped(NotReady::Behind {
+                target: "origin/main".into(),
+                by: "2".into()
+            }),
+            "not ready to land: origin/main has 2 commit(s) its branch lacks"
+        );
+        assert_eq!(
+            Outcome::Ready {
+                head: "0123456789abcdef".into(),
+                notice: Notice::Queued
+            }
+            .to_string(),
+            "ready to land at 01234567: notice waits in the sous-chef's outbox"
+        );
     }
 
     #[test]

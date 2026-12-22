@@ -48,6 +48,11 @@ const OPEN_LIMIT: usize = 50;
 /// more take another ([`Wants::batches`]).
 const NAMED_LIMIT: usize = 100;
 
+/// The most changed files read of each pull request. They make the query
+/// cost GitHub 2 points instead of 1, and take no longer (measured on fifty
+/// open pull requests).
+const FILES_LIMIT: usize = 100;
+
 /// How long a pull request asked about by number stays in the query.
 const ASKED_FOR_SECS: u64 = 24 * 3600;
 
@@ -107,6 +112,13 @@ pub struct Pull {
     pub branch: String,
     /// Whether that branch is in a fork.
     pub fork: bool,
+    /// The branch it goes into.
+    #[serde(default)]
+    pub base: String,
+    /// The files it changes, the first [`FILES_LIMIT`]: `change.size` says
+    /// how many there are.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// One read of a repository.
@@ -496,10 +508,15 @@ fn query(numbers: &[u64], branches: usize, lead: bool) -> String {
             "\n  b{i}:pullRequests(headRefName:$b{i},first:1,orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number}}}}"
         );
     }
+    let _ = write!(
+        q,
+        "}}}}
+fragment Files on PullRequest{{files(first:{FILES_LIMIT}){{nodes{{path}}}}}}"
+    );
     q.push_str(
-        "}}
+        "
 fragment Pull on PullRequest{number title url state isDraft headRefOid headRefName isCrossRepository
-  reviewDecision mergeable additions deletions changedFiles
+  baseRefName ...Files reviewDecision mergeable additions deletions changedFiles
   latestReviews(first:20){nodes{author{login} state}} statusCheckRollup{...Rollup}}
 fragment Rollup on StatusCheckRollup{state contexts(first:100){totalCount nodes{
   ... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl}}}}",
@@ -597,6 +614,8 @@ struct PullNode {
     head_ref_oid: String,
     head_ref_name: String,
     is_cross_repository: bool,
+    base_ref_name: String,
+    files: Option<Nodes<FileNode>>,
     review_decision: Option<String>,
     mergeable: String,
     additions: u64,
@@ -604,6 +623,11 @@ struct PullNode {
     changed_files: u64,
     latest_reviews: Option<Nodes<crate::ci::Review>>,
     status_check_rollup: Option<Rollup>,
+}
+
+#[derive(Deserialize)]
+struct FileNode {
+    path: String,
 }
 
 impl PullNode {
@@ -615,6 +639,13 @@ impl PullNode {
         Pull {
             branch: self.head_ref_name,
             fork: self.is_cross_repository,
+            base: self.base_ref_name,
+            files: self
+                .files
+                .into_iter()
+                .flat_map(|f| f.nodes)
+                .map(|f| f.path)
+                .collect(),
             change: Change {
                 number: self.number,
                 title: self.title,
@@ -831,7 +862,9 @@ mod tests {
         serde_json::json!({
             "number": number, "title": "Prices in euros", "url": format!("https://x/pull/{number}"),
             "state": "OPEN", "isDraft": false, "headRefOid": "abc", "headRefName": "ana/price",
-            "isCrossRepository": false, "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
+            "isCrossRepository": false, "baseRefName": "main",
+            "files": {"nodes": [{"path": "src/price.rs"}, {"path": "docs/price.md"}]},
+            "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
             "additions": 3, "deletions": 1, "changedFiles": 2,
             "latestReviews": {"nodes": [{"author": {"login": "dana"}, "state": "APPROVED"}]},
             "statusCheckRollup": rollup,
@@ -869,6 +902,8 @@ mod tests {
         let p = s.pull(11).unwrap_or_else(|| unreachable!("#11"));
         assert_eq!((p.change.passed, p.change.running), (1, 1));
         assert_eq!((p.branch.as_str(), p.fork), ("ana/price", false));
+        assert_eq!(p.base, "main");
+        assert_eq!(p.files, ["src/price.rs", "docs/price.md"]);
         assert_eq!(p.change.review, "APPROVED");
         assert_eq!(p.change.size, (3, 1, 2));
         assert_eq!(

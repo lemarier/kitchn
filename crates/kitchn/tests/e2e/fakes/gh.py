@@ -225,6 +225,8 @@ def pull_node(p):
         "state": p.get("state", "OPEN"), "isDraft": p.get("isDraft", False),
         "headRefOid": p["headRefOid"], "headRefName": p.get("headRefName", ""),
         "isCrossRepository": p.get("isCrossRepository", False),
+        "baseRefName": p.get("baseRefName", "main"),
+        "files": {"nodes": [{"path": f} for f in p.get("files", [])[:100]]},
         "reviewDecision": p.get("reviewDecision"), "mergeable": p.get("mergeable", "UNKNOWN"),
         "additions": p.get("additions", 0), "deletions": p.get("deletions", 0),
         "changedFiles": p.get("changedFiles", 0),

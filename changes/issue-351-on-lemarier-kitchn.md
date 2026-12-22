@@ -8,3 +8,5 @@
 - `kitchn ci` shows the default branch's checks, `kitchn ci <pr>` a pull
   request's, and `kitchn ci --wait <pr>` waits for them, all from the shared
   copy. GitHub only.
+- Sous-chef and cook briefs follow checks with `kitchn ci`, no longer with
+  `gh run watch`.

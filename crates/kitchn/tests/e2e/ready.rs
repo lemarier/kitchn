@@ -1,0 +1,229 @@
+//! "Ready to land": a cook's own stop hook and the watcher both ask, in
+//! either order, and its sous-chef hears once per head; watch.log says what
+//! each asking came to.
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::harness::{Kitchen, wait_for};
+
+const TASK: &str = "Add a basket to the shop";
+
+/// A kitchen whose commits are signed by its identity, its sous-chef open.
+fn signing_kitchen() -> Kitchen {
+    let k = Kitchen::new();
+    let key = k.root().join("key");
+    k.shell(&format!(
+        "ssh-keygen -q -t ed25519 -N '' -C test -f '{}'",
+        key.display()
+    ))
+    .ok("ssh-keygen");
+    let public = fs::read_to_string(key.with_extension("pub"))
+        .unwrap_or_else(|e| unreachable!("the public key: {e}"));
+    let signers = k.root().join("allowed_signers");
+    fs::write(&signers, format!("cook@example.com {public}"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let repo = k.repo.clone();
+    for (name, value) in [
+        ("gpg.format", "ssh".to_owned()),
+        ("user.signingkey", key.display().to_string()),
+        ("gpg.ssh.allowedSignersFile", signers.display().to_string()),
+        ("commit.gpgsign", "true".to_owned()),
+    ] {
+        k.git(&repo, &["config", "--global", name, &value]);
+    }
+    k.start();
+    k.sous_ready("shop");
+    k
+}
+
+/// Lets the agents waiting for `name` go on.
+fn signal(k: &Kitchen, name: &str) {
+    fs::write(k.fakes().join(name), "").unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+/// How many times the sous-chef was told `id` is ready at `head`.
+fn told(k: &Kitchen, id: &str, head: &str) -> usize {
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let short: String = head.chars().take(8).collect();
+    k.pane(&block)
+        .map(|p| p.input())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(&format!("{id} is ready to land:")) && l.contains(&short))
+        .count()
+}
+
+/// What each `kitchn ready` for `id` came to, once `n` have ended.
+fn results(k: &Kitchen, id: &str, n: usize) -> Vec<String> {
+    wait_for(&format!("{n} ready result(s) in watch.log"), || {
+        let log = fs::read_to_string(k.kr_home().join("watch.log")).unwrap_or_default();
+        let found: Vec<String> = log
+            .lines()
+            .filter_map(|l| l.split_once(&format!("kitchn ready {id}: ")))
+            .map(|(_, what)| what.to_owned())
+            .collect();
+        (found.len() >= n).then_some(found)
+    })
+}
+
+/// The cook's report, once written, and its branch's head.
+fn reported(k: &Kitchen, wt: &Path) -> String {
+    wait_for("the cook's final report", || {
+        fs::read_to_string(wt.join(".kr-report.md"))
+            .ok()
+            .filter(|r| r.starts_with("Outcome: done"))
+    });
+    k.git(wt, &["rev-parse", "HEAD"])
+}
+
+fn state(k: &Kitchen, id: &str) -> Value {
+    let run = k.kitchn(&["status", "--json", id]).ok("kitchn status");
+    serde_json::from_str::<Value>(&run.stdout)
+        .unwrap_or_else(|e| unreachable!("{e}: {}", run.stdout))[0]["state"]
+        .clone()
+}
+
+#[test]
+fn a_turn_end_recorded_before_rex_shows_idle_tells_the_sous_chef_once() {
+    let k = signing_kitchen();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+        {"await": "idle-now"},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let head = reported(&k, &wt);
+
+    // No watcher asks here: the stop hook alone must be enough.
+    let first = results(&k, &id, 1);
+    let short: String = head.chars().take(8).collect();
+    assert_eq!(first, [format!("ready to land at {short}: sous-chef told")]);
+    assert_eq!(state(&k, &id), "working", "Rex has not seen the end yet");
+    assert_eq!(told(&k, &id, &head), 1);
+    assert_eq!(k.task(&id)["ready_head"], head.as_str());
+
+    // Rex catches up and the watcher asks too: not said again.
+    signal(&k, "idle-now");
+    wait_for("the cook to show idle", || {
+        (state(&k, &id) == "done").then_some(())
+    });
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    assert_eq!(
+        results(&k, &id, 2)[1],
+        format!("ready to land at {short}: sous-chef told before")
+    );
+    assert_eq!(told(&k, &id, &head), 1);
+}
+
+#[test]
+fn rex_idle_before_the_turn_end_is_recorded_tells_the_sous_chef_once_per_head() {
+    let k = signing_kitchen();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"status": "idle"},
+        {"await": "stop-now"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let head = reported(&k, &wt);
+    wait_for("the cook to show idle", || {
+        (state(&k, &id) == "done").then_some(())
+    });
+    let turn = k.kr_home().join("tasks").join(&id).join("turn.json");
+    assert!(!turn.exists(), "the turn's end is not recorded yet");
+
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    signal(&k, "stop-now");
+    let both = results(&k, &id, 2);
+    assert!(both[1].ends_with(": sous-chef told before"), "{both:?}");
+    assert!(turn.exists());
+    assert_eq!(told(&k, &id, &head), 1);
+
+    // Another head is news again.
+    k.git(&wt, &["commit", "-q", "--allow-empty", "-m", "fix: size"]);
+    let next = k.git(&wt, &["rev-parse", "HEAD"]);
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    assert_eq!(told(&k, &id, &next), 1);
+    assert_eq!(told(&k, &id, &head), 1);
+}
+
+#[test]
+fn a_closed_sous_chef_hears_once_when_it_is_back() {
+    let k = signing_kitchen();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"await": "stop-now"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let head = reported(&k, &wt);
+    k.close_pane(k.sous()["block"].as_str().unwrap_or_default());
+    signal(&k, "stop-now");
+    // The hook alone keeps the notice: nothing else has asked yet.
+    let kept = results(&k, &id, 1);
+    assert!(
+        kept[0].ends_with(": notice waits in the sous-chef's outbox"),
+        "{kept:?}"
+    );
+    let outbox = k.kr_home().join("sous").join("shop").join("outbox");
+    let waiting: Vec<String> = fs::read_dir(&outbox)
+        .unwrap_or_else(|e| unreachable!("the outbox: {e}"))
+        .filter_map(|e| fs::read_to_string(e.ok()?.path()).ok())
+        .filter(|l| l.contains(&format!("{id} is ready to land:")))
+        .collect();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    // The notice reaches the reopened tab, whoever types it.
+    wait_for("the notice in the reopened tab", || {
+        k.watcher_kitchn(None, &["souschef", "ensure", "--all"]);
+        (told(&k, &id, &head) > 0).then_some(())
+    });
+    k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    assert_eq!(told(&k, &id, &head), 1);
+    let opening = k.brief_of("shop-sous");
+    assert!(!opening.contains("is ready to land:"), "{opening}");
+}
+
+#[test]
+fn a_branch_that_is_not_ready_is_logged_with_the_reason() {
+    let k = signing_kitchen();
+    let repo = k.repo.clone();
+    k.git(&repo, &["config", "--global", "commit.gpgsign", "false"]);
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"stop": "Reading the shop first."},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let head = reported(&k, &wt);
+    let short: String = head.chars().take(8).collect();
+    let mut all = results(&k, &id, 2);
+    // The two run detached: either may end first.
+    all.sort();
+    assert_eq!(
+        all[0],
+        format!(
+            "not ready to land: commit {short} is not signed and committed by the project's identity"
+        )
+    );
+    assert_eq!(told(&k, &id, &head), 0);
+
+    // A task kitchn does not know fails, and says so in the log too.
+    let unknown = k.watcher_kitchn(None, &["ready", "shop-none"]);
+    assert_ne!(unknown.code, Some(0));
+    let log = fs::read_to_string(k.kr_home().join("watch.log")).unwrap_or_default();
+    assert!(
+        log.contains("warn kitchn ready shop-none failed: "),
+        "{log}"
+    );
+}

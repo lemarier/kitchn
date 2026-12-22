@@ -1,17 +1,21 @@
 //! Ready to land: a finished cook whose branch fast-forwards its target,
-//! with every commit signed and committed by the project's identity. The
-//! watcher runs `kitchn ready <task>` when a cook finishes; its sous-chef
-//! is told once per head, and the board shows "ready to land". Every result
-//! goes to watch.log, with why when nobody was told.
+//! with every commit signed and committed by the project's identity. Two
+//! triggers run `kitchn ready <task>` when a cook finishes: its own stop
+//! hook, once the turn's end is recorded ([`after_turn`]), and the watcher,
+//! when Rex shows it idle. Either may come first, and either alone is
+//! enough; the sous-chef is told once per head whichever does. Every result
+//! goes to watch.log, with why when nobody was told. The board shows
+//! "ready to land".
 //!
 //! Read only: kitchn fetches nothing, writes nothing to git and never lands
 //! on its own; landing stays the sous-chef's, with the owner's approval.
 
 use std::fmt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
-use kitchn_core::{Home, Observation, RexCli, Role, TaskId, TaskMeta, TaskState};
+use kitchn_core::{Cause, Home, Mark, Observation, RexCli, Role, TaskId, TaskMeta, TaskState};
 
 use crate::outbox::{Key, Sender, Source};
 use crate::watch::{EventLevel, append_event};
@@ -257,6 +261,23 @@ pub fn shown(meta: &TaskMeta, state: &TaskState) -> bool {
     })
 }
 
+/// Whether a cook seen as `seen` has finished. `turn_over`: its stop hook
+/// recorded its last turn's end, and no turn started since. Rex may still
+/// say working then, as its own look at the agent can come after the hook.
+fn finished(seen: &Observation, turn_over: bool) -> bool {
+    let rex_lags = matches!(&seen.cause, Cause::RexStatus(s) if s == "working")
+        && matches!(seen.result, Mark::Final | Mark::MarkedDone);
+    seen.state == TaskState::Done || (turn_over && rex_lags)
+}
+
+/// Whether the last turn `id`'s agent started has a recorded end.
+fn turn_over(home: &Home, id: &TaskId) -> bool {
+    crate::hook::last_turn(home, id).is_some_and(|turn| {
+        crate::hook::last_prompt_at(home, id)
+            .is_none_or(|prompt| crate::hook::later_than(&turn.at, &prompt))
+    })
+}
+
 /// What one `kitchn ready` came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
@@ -317,13 +338,23 @@ fn tell(home: &Home, meta: &TaskMeta, key: &Key, text: &str) -> Result<Notice> {
     })
 }
 
-/// Checks `id`, marks its record with the head found ready (or clears the
-/// mark) and tells its sous-chef.
-fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
+/// Decides whether `id` is ready and marks its record with the head found
+/// (or clears the mark), all under the record's lock: two triggers can
+/// overlap, and an older `look` at the cook must not clear what a newer one
+/// marked. The record as saved, and the decision.
+fn mark(
+    home: &Home,
+    id: &TaskId,
+    look: impl FnOnce(&TaskMeta) -> Result<Observation>,
+) -> Result<(TaskMeta, Result<Ready, NotReady>)> {
+    let held = home.lock()?;
     let meta = home.load(id)?;
     let ready = if meta.role == Role::Cook {
-        let seen = kitchn_core::observe_why(home, &meta, &RexCli::from_env())?;
-        if seen.state == TaskState::Done {
+        // Read before Rex: a turn that starts meanwhile shows as working
+        // with its order newer than the report.
+        let over = turn_over(home, id);
+        let seen = look(&meta)?;
+        if finished(&seen, over) {
             check(&meta)
         } else {
             Err(NotReady::Unfinished(seen))
@@ -331,7 +362,7 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     } else {
         Err(NotReady::Role(meta.role))
     };
-    home.update(id, |m| {
+    let (meta, ()) = home.update_held(&held, id, |m| {
         if let Ok(r) = &ready {
             m.extra.insert(READY_HEAD.into(), r.head.clone().into());
             m.extra
@@ -340,6 +371,15 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
             m.extra.remove(READY_HEAD);
             m.extra.remove(READY_TARGET);
         }
+    })?;
+    Ok((meta, ready))
+}
+
+/// Marks `id`'s record ([`mark`]) and, when it is ready, tells its
+/// sous-chef, with the record's lock let go.
+fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
+    let (meta, ready) = mark(home, id, |meta| {
+        Ok(kitchn_core::observe_why(home, meta, &RexCli::from_env())?)
     })?;
     let ready = match ready {
         Ok(ready) => ready,
@@ -379,10 +419,44 @@ pub fn run(task: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs `kitchn ready` for cook `id`, whose turn's end was just recorded,
+/// without waiting for it: a stop hook must not hold its agent. It runs the
+/// kitchn installed now, so it works beside a watcher started by an older
+/// one.
+pub fn after_turn(home: &Home, id: &TaskId) {
+    use std::os::unix::process::CommandExt as _;
+    let started = Command::new(crate::launch::kitchn_exe())
+        .args(["ready", id.as_str()])
+        .current_dir(home.root())
+        .env("KR_HOME", home.root())
+        // It speaks for kitchn, not for the cook's pane.
+        .env_remove("KR_TASK")
+        .env_remove("KR_SESSION")
+        .env_remove("REX_BLOCK")
+        .env_remove("REX_SESSION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own group: ending the agent's does not end it.
+        .process_group(0)
+        .spawn();
+    if let Err(e) = started {
+        // A hook says nothing to its agent; the log is where this is read.
+        let _ = append_event(
+            home,
+            EventLevel::Warn,
+            &format!("kitchn ready {id} did not start: {e}"),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use super::*;
-    use kitchn_core::{Cause, Mark};
 
     fn git_in(dir: &Path, args: &[&str]) -> String {
         crate::repo::run("git", args, Some(dir))
@@ -415,12 +489,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_signed_fast_forward_by_the_project_identity_is_ready() {
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let dir = tmp.path().join("repo");
+    /// [`repo`] in `tmp`, its commit signed by dana's key: the checkout, the
+    /// allowed signers' file and dana's public key.
+    fn signed_repo(tmp: &Path) -> (PathBuf, PathBuf, String) {
+        let dir = tmp.join("repo");
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
-        let key = tmp.path().join("key");
+        let key = tmp.join("key");
         crate::repo::run(
             "ssh-keygen",
             &[
@@ -439,7 +513,7 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("ssh-keygen: {e}"));
         let public = std::fs::read_to_string(key.with_extension("pub"))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let signers = tmp.path().join("allowed_signers");
+        let signers = tmp.join("allowed_signers");
         std::fs::write(&signers, format!("dana@acme.test {public}"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         repo(&dir, "dana@acme.test");
@@ -462,6 +536,13 @@ mod tests {
                 "feat: x",
             ],
         );
+        (dir, signers, public)
+    }
+
+    #[test]
+    fn a_signed_fast_forward_by_the_project_identity_is_ready() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (dir, signers, public) = signed_repo(tmp.path());
         let head = git_in(&dir, &["rev-parse", "dana/feature"]);
         assert_eq!(
             check(&cook(&dir)),
@@ -604,6 +685,92 @@ mod tests {
             cause: Cause::RexStatus(rex.into()),
             result,
         }
+    }
+
+    #[test]
+    fn a_recorded_turn_end_outranks_only_a_lagging_working_status() {
+        let working = |result| seen(TaskState::Working, "working", result);
+        // Rex's own word is enough, turn recorded or not.
+        assert!(finished(&seen(TaskState::Done, "idle", Mark::Final), false));
+        // The hook ran before Rex noticed the end.
+        assert!(finished(&working(Mark::Final), true));
+        assert!(!finished(&working(Mark::Final), false), "a turn is on");
+        for result in [Mark::Missing, Mark::Draft, Mark::BeforeNewWork] {
+            assert!(!finished(&working(result), true), "{result}");
+        }
+        let blocked = seen(
+            TaskState::Blocked("permission".into()),
+            "blocked",
+            Mark::Final,
+        );
+        assert!(!finished(&blocked, true));
+        assert!(!finished(
+            &seen(TaskState::Failed, "error", Mark::Final),
+            true
+        ));
+    }
+
+    #[test]
+    fn a_turn_is_over_only_once_its_own_end_is_recorded() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("acme-1").unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&id);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let put = |file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        assert!(!turn_over(&home, &id), "no turn ended yet");
+        put(
+            "turn.json",
+            r#"{"at":"2026-12-22T10:00:05.000Z","message":"Done."}"#,
+        );
+        assert!(turn_over(&home, &id), "no prompt recorded");
+        put("prompt.at", "2026-12-22T10:00:01.000Z");
+        assert!(turn_over(&home, &id));
+        put("prompt.at", "2026-12-22T10:00:05.001Z");
+        assert!(!turn_over(&home, &id), "a turn started since");
+    }
+
+    #[test]
+    fn an_older_check_cannot_clear_a_newer_mark() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (dir, _, _) = signed_repo(tmp.path());
+        let home = Home::new(tmp.path().join("home"));
+        let cook = cook(&dir);
+        let id = cook.id.clone();
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let (looked, look_done) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            // Looks while the cook works, and is slow to go on.
+            let older = s.spawn(|| {
+                mark(&home, &id, move |_| {
+                    let _ = looked.send(());
+                    let _ = wait.recv();
+                    Ok(seen(TaskState::Working, "working", Mark::Final))
+                })
+            });
+            look_done.recv().unwrap_or_else(|e| unreachable!("{e}"));
+            // Nobody can mark the record between its look and its write.
+            assert!(
+                home.try_lock(Duration::ZERO)
+                    .is_ok_and(|held| held.is_none())
+            );
+            let newer = s.spawn(|| {
+                mark(&home, &id, |_| {
+                    Ok(seen(TaskState::Done, "idle", Mark::Final))
+                })
+            });
+            let _ = go_on.send(());
+            let older = older.join().ok().and_then(Result::ok);
+            assert!(matches!(older, Some((_, Err(NotReady::Unfinished(_))))));
+            let newer = newer.join().ok().and_then(Result::ok);
+            assert!(matches!(newer, Some((_, Ok(_)))));
+        });
+        let head = git_in(&dir, &["rev-parse", "dana/feature"]);
+        let saved = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str(READY_HEAD), Some(head));
     }
 
     #[test]

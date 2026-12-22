@@ -844,7 +844,8 @@ enum Command {
         task: Option<String>,
     },
     /// Whether a finished cook's branch is ready to land, read only; its
-    /// sous-chef is told once per head (the watcher runs it).
+    /// sous-chef is told once per head (the cook's stop hook and the watcher
+    /// run it). The result goes to watch.log.
     #[command(hide = true)]
     Ready {
         /// The cook's task id.

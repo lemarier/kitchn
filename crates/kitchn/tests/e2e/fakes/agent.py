@@ -29,6 +29,8 @@ Steps of a rule's `do` list, in order:
                                   stop with its last message, each through
                                   `kitchn hook`; outputs go to `subagents.jsonl`
   {"child": <seconds>}            leave a `sleep` running in the worktree
+  {"await": "<name>"}             stay in this step until the file `<name>`
+                                  is next to agents.json
   {"status": "idle"}              report a program status (OSC 7501)
   {"result": "<text>"}            a headless agent's final message (Codex
                                   with --json also reports a turn's usage)
@@ -188,6 +190,10 @@ def step(action, cwd, result, brief=""):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+    elif "await" in action:
+        # Until the test says so, or its kitchen is gone.
+        while os.path.isdir(HERE) and not os.path.exists(os.path.join(HERE, action["await"])):
+            time.sleep(0.05)
     elif "status" in action:
         status(action["status"])
     elif "result" in action:

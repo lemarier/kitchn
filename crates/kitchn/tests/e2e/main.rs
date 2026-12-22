@@ -25,6 +25,7 @@ mod memory;
 mod messages;
 mod new_project;
 mod questions;
+mod ready;
 mod refresh;
 mod research;
 mod restart;

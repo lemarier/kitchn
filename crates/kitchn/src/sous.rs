@@ -529,8 +529,11 @@ enum BoardKept {
     Kept,
     /// A new board pane was opened.
     Added,
-    /// The board ran a binary an install replaced: closed and opened again.
+    /// The board ran a binary an install replaced: closed and opened again,
+    /// and the new one says it runs.
     Restarted,
+    /// As [`Self::Restarted`], but the new one has not said it runs.
+    Unconfirmed,
 }
 
 /// Why a board is being opened.
@@ -586,7 +589,17 @@ fn ensure_board(
             let relaunches = relaunches.seen_not_running();
             relaunches.save(&dir)?;
             open_board(rex, home, sous, meta, (&block, &window), relaunches, true)?;
-            return Ok(BoardKept::Restarted);
+            let runs = match (&meta.board_block, &meta.board_nonce) {
+                (Some(board), Some(nonce)) => {
+                    board_identified(rex, home, sous.name(), board, nonce, RESTART_WAIT)
+                }
+                _ => false,
+            };
+            return Ok(if runs {
+                BoardKept::Restarted
+            } else {
+                BoardKept::Unconfirmed
+            });
         }
         Running::Ours => {
             relaunches.seen_running(now).save(&dir)?;
@@ -672,7 +685,7 @@ fn open_board(
     {
         // Closed only once its board says it runs there; otherwise it is
         // left as it is, at the size Rex gave it.
-        if !board_identified(rex, home, sous.name(), &pane.block, &nonce) {
+        if !board_identified(rex, home, sous.name(), &pane.block, &nonce, RESIZE_WAIT) {
             keepalive::note(
                 home,
                 sous.name(),
@@ -745,16 +758,22 @@ fn record_board(
     Ok(())
 }
 
+/// How long a board opened in place of an outdated one has to say it runs.
+const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The same for one Rex sized wrong, before it is closed.
+const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Whether the board just opened in `block` with `nonce` says it runs
-/// there, waiting up to a few seconds for its first record.
+/// there, waiting up to `patience` for its first record.
 fn board_identified(
     rex: &RexCli,
     home: &Home,
     project: &str,
     block: &BlockId,
     nonce: &str,
+    patience: std::time::Duration,
 ) -> bool {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let until = std::time::Instant::now() + patience;
     loop {
         let state = board_keep::board(rex, home, project, Some(block), Some(nonce), unix_now());
         if state == Running::Ours {
@@ -1194,6 +1213,17 @@ fn keep_open(
                 sous.name()
             );
             Ensured::BoardRestarted
+        }
+        BoardKept::Unconfirmed => {
+            let said = format!(
+                "its board was opened again on the installed kitchn, but did not say it runs in {} s",
+                RESTART_WAIT.as_secs()
+            );
+            keepalive::note(home, sous.name(), kitchn_core::ActivityKind::Event, &said);
+            bail!(
+                "the {} sous-chef: {said}; the next keep-alive pass looks again",
+                sous.name()
+            );
         }
     };
     note_started(home, sous.name(), trigger, ensured);
@@ -2499,6 +2529,15 @@ mod tests {
             serde_json::json!({ "block": "block:2", "nonce": "n1", "pid": 6, "at": unix_now() });
         fs::write(home.root().join("boards/eu/2.json"), beat.to_string())
             .unwrap_or_else(|e| unreachable!("{e}"));
+        // The board Rex then opens says so, as a real one does.
+        let says = home.root().join("boards/eu/3.json");
+        edit_rex(
+            tmp.path(),
+            &format!(
+                "  split*) n=$(echo \"$*\" | sed -n 's/.*KR_BOARD_NONCE=\\([0-9a-f-]*\\).*/\\1/p'); echo \"{{\\\"block\\\":\\\"block:3\\\",\\\"nonce\\\":\\\"$n\\\",\\\"pid\\\":6,\\\"at\\\":$(date +%s)}}\" > '{}'; echo '{{\"block_ids\":[\"block:3\"]}}'; exit 0 ;;\n  *block:3*process) echo '{RUNNING}'; exit 0 ;;\n",
+                says.display()
+            ),
+        );
         let sweep = Trigger::Auto(Cause::Sweep);
         let kept = keep_open(&rex, &home, &sous, &mut meta, sweep);
         assert_eq!(kept.ok(), Some(Ensured::BoardRestarted));
@@ -2517,6 +2556,37 @@ mod tests {
                 .text
                 .starts_with("its board was restarted on the installed kitchn")),
             "the feed says so"
+        );
+    }
+
+    #[test]
+    fn a_board_opened_again_that_never_says_it_runs_is_no_restart() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, mut meta, rex) = board_fixture(tmp.path(), RUNNING);
+        let sous = Sous::new(&home, "eu");
+        let old =
+            serde_json::json!({ "block": "block:2", "nonce": "n1", "pid": 6, "at": unix_now() });
+        fs::write(home.root().join("boards/eu/2.json"), old.to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let sweep = Trigger::Auto(Cause::Sweep);
+        let err = keep_open(&rex, &home, &sous, &mut meta, sweep)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(err.contains("did not say it runs"), "{err}");
+        assert_eq!(
+            meta.board_block,
+            BlockId::new("block:3").ok(),
+            "recorded, so the next pass looks at it"
+        );
+        let feed = kitchn_core::recent_activity(
+            &home,
+            &task_id("eu").unwrap_or_else(|e| unreachable!("{e}")),
+            5,
+        );
+        assert!(
+            !feed.iter().any(|a| a.text.contains("was restarted")),
+            "never reported as restarted"
         );
     }
 

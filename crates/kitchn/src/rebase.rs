@@ -172,6 +172,23 @@ fn fetch(wt: &Path, base: &str) -> Option<anyhow::Error> {
     .err()
 }
 
+/// Whether `head` has commit `sha` in its history.
+pub(crate) fn holds(wt: &Path, head: &str, sha: &str) -> bool {
+    probe("git", &["merge-base", "--is-ancestor", sha, head], Some(wt)).is_some()
+}
+
+/// `from`, the commit a branch at `head` was recorded to start after, when
+/// a rebase onto `target` has to be told it. Not when `head` lost it (moved
+/// by hand), nor when `target` has it: git finds a start at least as late.
+pub(crate) fn starts_after<'a>(
+    wt: &Path,
+    head: &str,
+    target: &str,
+    from: Option<&'a str>,
+) -> Option<&'a str> {
+    from.filter(|from| holds(wt, head, from) && !holds(wt, target, from))
+}
+
 /// Whether `branch` is on a remote: pushed, so rewriting it would need a
 /// force push.
 pub(crate) fn published(wt: &Path, branch: &str) -> bool {
@@ -235,13 +252,7 @@ fn settle(
             fetch_failed: fetch_failed.map(str::to_owned),
         })
     };
-    if probe(
-        "git",
-        &["merge-base", "--is-ancestor", &target, &head],
-        Some(wt),
-    )
-    .is_some()
-    {
+    if holds(wt, &head, &target) {
         return done(Ok(Synced::Current { target }));
     }
     if published(wt, branch) {
@@ -261,11 +272,8 @@ fn settle(
     if let Some(why) = not_clean(wt, branch)? {
         return done(Err(why));
     }
-    let replayed = match from {
-        Some(from) => {
-            let from = git(wt, &["merge-base", from, &head])?;
-            replay_after(wt, &head, &from, &target)?
-        }
+    let replayed = match starts_after(wt, &head, &target, from) {
+        Some(from) => replay_after(wt, &head, from, &target)?,
         None => replay(wt, &head, &target, Duration::MAX, &[])?,
     };
     done(replayed.map(|to| Synced::Rebased {
@@ -425,8 +433,7 @@ fn abort(wt: &Path, head: &str) -> Result<()> {
 #[must_use]
 pub fn order(meta: &TaskMeta, base: &str, why: &NotSynced) -> String {
     let branch = meta.branch.as_deref().unwrap_or("your branch");
-    let onto = meta
-        .extra_str(crate::stack::OWN_FROM)
+    let onto = crate::stack::own_from(meta)
         .map_or_else(|| base.to_owned(), |from| format!("--onto {base} {from}"));
     match why {
         NotSynced::Conflict { target, .. } => format!(
@@ -531,7 +538,7 @@ pub fn sync_cook(
         bail!("{id} changed worktree, branch or base meanwhile: run it again");
     }
     let rewrite = may && may_rewrite(home, rex, &meta, requester)?;
-    let from = meta.extra_str(crate::stack::OWN_FROM);
+    let from = crate::stack::own_from(&meta);
     let outcome = settle(
         wt,
         branch,
@@ -540,15 +547,17 @@ pub fn sync_cook(
         rewrite,
         fetch_failed.as_deref(),
     )?;
-    let there = matches!(
-        outcome.synced,
-        Ok(Synced::Current { .. } | Synced::Rebased { .. })
-    );
-    let meta = if from.is_some() && there {
-        let clear = |m: &mut TaskMeta| m.extra.remove(crate::stack::OWN_FROM);
-        home.update_held(&lock, id, clear)?.0
-    } else {
-        meta.clone()
+    let on = match &outcome.synced {
+        Ok(Synced::Current { target } | Synced::Rebased { target, .. }) => Some(target),
+        Ok(Synced::Published { .. }) | Err(_) => None,
+    };
+    let stacked = from.is_some() || crate::stack::of(&meta).is_some();
+    let meta = match on.filter(|_| stacked) {
+        Some(on) => {
+            home.update_held(&lock, id, |m| crate::stack::put_on(m, on))?
+                .0
+        }
+        None => meta.clone(),
     };
     drop(lock);
     Ok((meta, base, outcome))
@@ -790,10 +799,13 @@ mod tests {
         let own = ok(settle(&wt, "feat", "main", Some(&below), true, None));
         assert!(matches!(own.synced, Ok(Synced::Rebased { .. })));
         assert_eq!(g(&wt, &["log", "--format=%s", "main..HEAD"]), "feat: c");
-        // A commit git does not have is an error, not a guess.
+        // A commit the branch no longer holds, even one git dropped, says
+        // nothing of where its own start.
         g(&r, &["commit", "-q", "--allow-empty", "-m", "on"]);
         let gone = "1".repeat(40);
-        assert!(settle(&wt, "feat", "main", Some(&gone), true, None).is_err());
+        let moved = ok(settle(&wt, "feat", "main", Some(&gone), true, None));
+        assert!(matches!(moved.synced, Ok(Synced::Rebased { .. })));
+        assert_eq!(g(&wt, &["log", "--format=%s", "main..HEAD"]), "feat: c");
     }
 
     #[test]

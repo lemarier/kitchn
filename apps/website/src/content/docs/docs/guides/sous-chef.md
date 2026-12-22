@@ -182,17 +182,28 @@ rest wait.
 Two pull requests that change the same file conflict: whichever merges second
 has to be fixed and checked again. So on GitHub kitchn compares each cook's
 files with those of the open pull requests, and puts a cook that shares one on
-top of that pull request's branch. It looks twice:
+top of that pull request's branch. It looks three times:
 
 - when the cook starts, at the file paths its issue or task names;
 - when the cook runs `kitchn rebase` before it reports, at what it changed.
-  Only a branch that was never pushed moves.
+  Only a branch that was never pushed moves;
+- when the cook is done, before the sous-chef is told to open its pull request.
+  A cook that has to move is sent to `kitchn rebase` first.
+
+A branch has one base. When a cook shares files with a second pull request, the
+sous-chef is told, and decides which goes first or asks you.
 
 The cook's brief and its detail on the board say "stacked on #N". When its work
 is ready, the sous-chef is told how to open its pull request on top of the
 other, linked with [`gh stack`](https://docs.github.com/en/pull-requests/how-tos/stacked-pull-requests).
 A stack is a line, so a cook that shares a file with a pull request in the
 middle of one goes on its top, and waits for all of it.
+
+When the lower pull request merges, the cook's own commits have to move onto
+what it merged into. If the cook's branch was never pushed, `kitchn rebase` does
+it. If it was, the sous-chef is told once to restack it with `gh stack`. That
+ends in a force push, so it asks you first. When the lower one is closed without
+merging, the sous-chef asks you what becomes of the work on top.
 
 `kitchn cook --base origin/main` keeps a cook off a stack. Pull requests from
 forks and those into another branch are left out, and so is any beyond the fifty

@@ -51,5 +51,15 @@ When a lower layer gets a new head, the layers above must be rebased onto it
 head) and pushed with a lease. A review verdict for an upper layer still holds
 when its own patch is unchanged (`git patch-id` matches); otherwise review again.
 
+When a lower PR merges, restack the one above it. In its worktree, with no local
+stack yet:
+
+1. `gh stack checkout <upper PR>` takes the stack from GitHub.
+2. `gh stack rebase` moves the branch onto what the lower PR merged into, without
+   the merged commits, squashed or not.
+3. `gh stack push` force-pushes it, with a lease. Get the owner's yes first,
+   always for a PR they reviewed. `gh stack sync` does both steps at once, so
+   run it only with that yes.
+
 Merging is the owner's, with `gh stack merge <target> --yes`; `gh pr merge`
 cannot merge a stack.

@@ -256,8 +256,8 @@ def status(argv):
             errors.append({"type": "NOT_FOUND", "path": ["repository", f"p{number}"],
                            "message": f"Could not resolve to a PullRequest with the number of {number}."})
     for alias in re.findall(r"\b(b\d+):pullRequests\(", query):
-        of = [p["number"] for p in pulls if p.get("headRefName") == fields[alias]]
-        repo[alias] = {"nodes": [{"number": n} for n in of[-1:]]}
+        of = [p for p in pulls if p.get("headRefName") == fields[alias]]
+        repo[alias] = {"nodes": [pull_node(p) for p in of[-1:]]}
     answer = {"data": {"repository": repo}}
     if errors:
         answer["errors"] = errors

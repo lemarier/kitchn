@@ -2,22 +2,32 @@
 //! whichever of the two merged second would conflict, so the cook builds on
 //! the other's branch and its own pull request is opened on top of it.
 //!
-//! The files a cook touches are compared with the open pull requests' twice:
+//! The files a cook touches are compared with the open pull requests':
 //! when it starts, from the paths its issue or task names ([`at_start`]),
 //! and when it runs `kitchn rebase` before its report, from what it changed
-//! ([`before_rebase`]). The pull requests come from the read every command
+//! ([`before_rebase`]). `kitchn ready` compares once more before it suggests
+//! a pull request ([`check`]). The pull requests come from the read every command
 //! shares ([`crate::github_status`]).
+//!
+//! Once the pull request below merges, the cook's own commits go onto what
+//! it merged into, without those below them ([`watch`]): `kitchn rebase`
+//! moves a branch nobody has, and the sous-chef is told to restack a
+//! published one with `gh stack`. kitchn never pushes it: that is a force
+//! push, the owner's to allow.
 //!
 //! Only GitHub: pull requests are stacked there with `gh stack`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
-use kitchn_core::{ActivityKind, Home, StackInfo, TaskMeta};
+use anyhow::{Context as _, Result, bail};
+use kitchn_core::{ActivityKind, Config, Home, Role, StackInfo, TaskMeta};
 
+use crate::change_head::ChangeState;
 use crate::code_host::CodeHost;
-use crate::github_status::{self, Freshness, Pull, Status};
+use crate::github_status::{self, Freshness, Pull, Status, Tick};
+use crate::outbox::{Key, Source};
 use crate::repo::{Repo, run};
 
 /// The record's field holding what the cook is stacked on ([`StackInfo`]).
@@ -32,6 +42,10 @@ pub const BASE_GIVEN: &str = "base_given";
 /// below that commit stays behind.
 pub const OWN_FROM: &str = "own_from";
 
+/// The record's field naming the lower branch's commit the cook was last put
+/// on: its own commits start after it, whatever that branch becomes.
+pub const STACK_TIP: &str = "stack_tip";
+
 /// The most shared files a brief or a line names.
 const NAMED_FILES: usize = 5;
 
@@ -40,6 +54,25 @@ const NAMED_FILES: usize = 5;
 #[must_use]
 pub fn of(meta: &TaskMeta) -> Option<StackInfo> {
     serde_json::from_value(meta.extra.get(STACK_ON)?.clone()).ok()
+}
+
+/// The commit `meta`'s own commits start after, when its record tells: a
+/// move's still to be made, else the lower branch's commit it is on.
+#[must_use]
+pub fn own_from(meta: &TaskMeta) -> Option<String> {
+    meta.extra_str(OWN_FROM)
+        .or_else(|| of(meta).and_then(|_| meta.extra_str(STACK_TIP)))
+}
+
+/// Records that `m`'s branch is on `tip`, its base's commit: no move is left
+/// to make, and a stacked one's own commits start there.
+pub fn put_on(m: &mut TaskMeta, tip: &str) {
+    m.extra.remove(OWN_FROM);
+    if of(m).is_some() {
+        m.extra.insert(STACK_TIP.into(), tip.into());
+    } else {
+        m.extra.remove(STACK_TIP);
+    }
 }
 
 /// What the board says of `meta`'s stack: what it is on, and a move to
@@ -342,6 +375,17 @@ fn touched_since(wt: &Path, from: &str) -> Result<BTreeSet<String>> {
         .collect())
 }
 
+/// Fetches origin's `branch` into `wt`'s repository.
+fn fetch(wt: &Path, branch: &str) -> Result<()> {
+    run(
+        "git",
+        &["fetch", "--quiet", "--no-tags", "origin", branch],
+        Some(wt),
+    )
+    .with_context(|| format!("fetching origin/{branch}"))?;
+    Ok(())
+}
+
 /// Where `HEAD` and `other` part.
 fn fork(wt: &Path, other: &str) -> Result<String> {
     Ok(run("git", &["merge-base", other, "HEAD"], Some(wt))?
@@ -381,33 +425,143 @@ fn record(home: &Home, was: &TaskMeta, to: &Move) -> Result<bool> {
     Ok(moved)
 }
 
+/// An open pull request that changes files a cook also changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlap {
+    /// Its number.
+    pub number: u64,
+    /// Those files, the first few.
+    pub files: Vec<String>,
+}
+
+impl fmt::Display for Overlap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{} also changes {}", self.number, named(&self.files))
+    }
+}
+
+/// What a cook that touched `touched` on branch `own`, stacked on `on`, goes
+/// on next, if its branch is `movable` and that is another; and the open
+/// pull requests it overlaps that it is neither under nor on top of then.
+fn compare<'a>(
+    open: &Open<'a>,
+    own: &str,
+    on: Option<&StackInfo>,
+    files: impl Fn(&'a Pull) -> Vec<String>,
+    touched: &BTreeSet<String>,
+    movable: bool,
+) -> (Option<StackInfo>, Vec<Overlap>) {
+    let below = |branch: &str| open.0.get(branch).copied();
+    let next = match on {
+        _ if !movable => None,
+        None => overlap(open, own, &files, touched),
+        Some(on) => below(&on.branch)
+            .map(|p| open.top(p, own))
+            .filter(|top| top.branch != on.branch)
+            .map(|top| StackInfo {
+                pr: Some(top.change.number),
+                branch: top.branch.clone(),
+                ..on.clone()
+            }),
+    };
+    let line: BTreeSet<&str> = next
+        .as_ref()
+        .or(on)
+        .and_then(|s| below(&s.branch))
+        .map(|p| open.down(p).iter().map(|p| p.branch.as_str()).collect())
+        .unwrap_or_default();
+    let others = open
+        .0
+        .values()
+        .filter(|p| !line.contains(p.branch.as_str()))
+        // Its own pull request, and those on top of it.
+        .filter(|p| open.down(p).iter().all(|b| b.branch != own))
+        .filter_map(|p| {
+            let mut files = files(p);
+            files.retain(|f| touched.contains(f));
+            files.truncate(NAMED_FILES);
+            (!files.is_empty()).then_some(Overlap {
+                number: p.change.number,
+                files,
+            })
+        })
+        .collect();
+    (next, others)
+}
+
+/// A cook whose changed files are compared with the open pull requests'.
+struct Compared<'a> {
+    wt: &'a Path,
+    own: &'a str,
+    base: String,
+    /// Whether its branch may go elsewhere: nobody has it.
+    movable: bool,
+}
+
+/// `meta` as [`Compared`]; `None` for one that is not: on another host, on
+/// the base its owner gave, or on another branch than `default` without
+/// being stacked.
+fn compared<'a>(meta: &'a TaskMeta, default: &str) -> Option<Compared<'a>> {
+    let (wt, own) = (meta.worktree.as_deref()?, meta.branch.as_deref()?);
+    let base = meta.extra_str("base")?;
+    let elsewhere = of(meta).is_none() && base != default;
+    if !github_status::on_github(&meta.repo) || meta.extra.contains_key(BASE_GIVEN) || elsewhere {
+        return None;
+    }
+    Some(Compared {
+        wt,
+        own,
+        base,
+        movable: meta.pr.is_none() && !crate::rebase::published(wt, own),
+    })
+}
+
+impl Compared<'_> {
+    /// The commit its own commits start after.
+    fn start(&self, meta: &TaskMeta) -> Result<String> {
+        let from = own_from(meta);
+        match crate::rebase::starts_after(self.wt, "HEAD", &self.base, from.as_deref()) {
+            Some(from) => Ok(from.to_owned()),
+            None => fork(self.wt, &self.base),
+        }
+    }
+
+    /// [`compare`] of what it changed, all of it read from git, with every
+    /// pull request of `open`.
+    fn look(
+        &self,
+        host: &CodeHost,
+        open: &Open<'_>,
+        meta: &TaskMeta,
+    ) -> Result<(Option<StackInfo>, Vec<Overlap>)> {
+        let touched = touched_since(self.wt, &self.start(meta)?)?;
+        let files = files_by_branch(host, open);
+        let of_pull = |p: &Pull| files.get(p.branch.as_str()).cloned().unwrap_or_default();
+        let on = of(meta);
+        Ok(compare(
+            open,
+            self.own,
+            on.as_ref(),
+            of_pull,
+            &touched,
+            self.movable,
+        ))
+    }
+}
+
 /// Before `kitchn rebase` puts `meta`'s branch on its base: compares what it
-/// changed with the open pull requests, and moves its base to the one that
-/// changes the same files (or to the top of the stack it is on already, when
-/// that grew). Only for a branch nobody has: a published one is not
-/// rewritten. `default` is the repository's default base.
+/// changed with every open pull request, stacked or not, and moves its base
+/// to the one that changes the same files (or to the top of the stack it is
+/// on already, when that grew). Only a branch nobody has moves: a published
+/// one is not rewritten. An overlap its base does not cover is said, and its
+/// sous-chef told once. `default` is the repository's default base.
 ///
 /// # Errors
 /// When git or the record cannot be read or written.
 pub fn before_rebase(home: &Home, meta: &TaskMeta, default: &str) -> Result<()> {
-    if !github_status::on_github(&meta.repo) {
-        return Ok(());
-    }
-    let (Some(wt), Some(own), Some(base)) = (
-        meta.worktree.as_deref(),
-        meta.branch.as_deref(),
-        meta.extra_str("base"),
-    ) else {
+    let Some(cook) = compared(meta, default) else {
         return Ok(());
     };
-    let on = of(meta);
-    let settled = meta.pr.is_some()
-        || meta.extra.contains_key(BASE_GIVEN)
-        || (on.is_none() && base != default)
-        || crate::rebase::published(wt, own);
-    if settled {
-        return Ok(());
-    }
     let host = crate::ci::host_for(home, meta);
     let status = match asked(home, &host) {
         Ok(status) => status,
@@ -418,53 +572,375 @@ pub fn before_rebase(home: &Home, meta: &TaskMeta, default: &str) -> Result<()> 
             return Ok(());
         }
     };
-    let open = Open::of(&status, trunk_of(default));
-    let next = if let Some(on) = on {
-        let Some(pull) = open.0.get(on.branch.as_str()) else {
-            return Ok(());
-        };
-        let top = open.top(pull, own);
-        if top.branch == on.branch {
-            return Ok(());
-        }
-        Some(StackInfo {
-            pr: Some(top.change.number),
-            branch: top.branch.clone(),
-            ..on
-        })
-    } else {
-        let touched = touched_since(wt, &fork(wt, &base)?)?;
-        overlap(&open, own, |p| files_of(&host, p), &touched)
+    let said = |line: &str| {
+        crate::human::warn(line);
+        crate::activity::note(home, meta, ActivityKind::Event, line);
     };
-    let Some(stack) = next else {
+    if cook.movable
+        && let Some(on) = of(meta)
+        && let Some((n, to)) = after_merge(&status, cook.wt, meta, &on)?
+        && record(home, meta, &to)?
+    {
+        // Nobody has the branch: it moves here, with nobody to tell. Then
+        // it is compared as any other.
+        said(&format!("#{n} merged: your branch goes onto {}", to.base));
+        return before_rebase(home, &home.load(&meta.id)?, default);
+    }
+    let open = Open::of(&status, trunk_of(default));
+    let (next, others) = cook.look(&host, &open, meta)?;
+    if let Some(stack) = next {
+        // The branch may be newer than this checkout's last fetch.
+        fetch(cook.wt, &stack.branch)?;
+        let line = if stack.files.is_empty() {
+            format!("{} now", stack.label())
+        } else {
+            format!("{} now: both change {}", stack.label(), named(&stack.files))
+        };
+        let to = Move {
+            // A move not made yet keeps where its own commits start.
+            from: cook.start(meta)?,
+            base: format!("origin/{}", stack.branch),
+            stack: Some(stack),
+        };
+        if record(home, meta, &to)? {
+            said(&line);
+        }
+    }
+    for other in &others {
+        said(&format!(
+            "{other}, and your branch is not on it: ask the sous-chef which goes first"
+        ));
+        let key = Key::once(&format!("overlap\0{}\0{}", meta.id, other.number))?;
+        let text = format!(
+            "kitchn: {other}, as {} does, which is not stacked on it: whichever merges second will conflict. Decide which goes first, or ask the owner with kitchn ask.",
+            meta.id
+        );
+        if let Err(e) = crate::ready::tell(home, meta, &key, Source::Run, &text) {
+            crate::human::warn(&format!("the sous-chef is not told: {e:#}"));
+        }
+    }
+    Ok(())
+}
+
+/// What comparing a finished cook's files with the open pull requests' says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// Nothing against its pull request.
+    Clear,
+    /// It has to be rebased first, for this reason.
+    Rebase(String),
+    /// It overlaps these, which it is not stacked on.
+    Beside(Vec<Overlap>),
+    /// They could not be compared, for this reason.
+    Unread(String),
+}
+
+/// Compares the finished cook `meta` with the open pull requests as
+/// [`before_rebase`] does, changing nothing: a cook that skipped its rebase,
+/// or that another pull request overlapped since, is not sent on.
+#[must_use]
+pub fn check(home: &Home, host: &CodeHost, meta: &TaskMeta) -> Checked {
+    let look = || -> Result<Checked> {
+        let default = Repo::default_base_of(&meta.root);
+        let Some(cook) = compared(meta, &default) else {
+            return Ok(Checked::Clear);
+        };
+        let status = match asked(home, host) {
+            Ok(status) => status,
+            Err(why) => return Ok(Checked::Unread(why)),
+        };
+        let on = of(meta);
+        if cook.movable
+            && let Some(on) = &on
+            && let Some((n, _)) = after_merge(&status, cook.wt, meta, on)?
+        {
+            return Ok(Checked::Rebase(format!(
+                "#{n}, which it is stacked on, merged"
+            )));
+        }
+        let open = Open::of(&status, trunk_of(&default));
+        Ok(match cook.look(host, &open, meta)? {
+            (Some(next), _) if on.is_some() => {
+                Checked::Rebase(format!("its stack grew: it goes on top, {}", next.label()))
+            }
+            (Some(next), _) => Checked::Rebase(format!(
+                "it changes {}, as an open pull request does, and goes on top, {}",
+                named(&next.files),
+                next.label()
+            )),
+            (None, others) if others.is_empty() => Checked::Clear,
+            (None, others) => Checked::Beside(others),
+        })
+    };
+    look().unwrap_or_else(|e| Checked::Unread(crate::change_work::reason(&format!("{e:#}"))))
+}
+
+/// The pull request `stack` is on: by its number, else the latest from its
+/// branch, merged and closed ones too.
+fn lower<'a>(status: &'a Status, stack: &StackInfo) -> Option<&'a Pull> {
+    match stack.pr {
+        Some(n) => status.pull(n),
+        None => status
+            .by_branch
+            .get(&stack.branch)
+            .copied()
+            .flatten()
+            .and_then(|n| status.pull(n))
+            .filter(|p| !p.fork)
+            .or_else(|| open_from(status, &stack.branch)),
+    }
+}
+
+/// The open pull request from the repository's own `branch`.
+fn open_from<'a>(status: &'a Status, branch: &str) -> Option<&'a Pull> {
+    status
+        .pulls
+        .values()
+        .flatten()
+        .find(|p| p.branch == branch && !p.fork && p.change.is_open())
+}
+
+/// The commit `branch`'s own commits start after, `pull` being what they
+/// were stacked on: the last commit it shares with that pull request's
+/// head, with its base as recorded, or where its record says they start (the
+/// pull request may have been rewritten since).
+fn own_start(wt: &Path, meta: &TaskMeta, branch: &str, pull: &Pull) -> Result<String> {
+    let git = |args: &[&str]| run("git", args, Some(wt)).map(|s| s.trim().to_owned());
+    let head = &pull.change.head;
+    if git(&["cat-file", "-e", &format!("{head}^{{commit}}")]).is_err() {
+        let from = format!("refs/pull/{}/head", pull.change.number);
+        git(&["fetch", "-q", "--no-tags", "--refmap=", "origin", &from])
+            .with_context(|| format!("fetching the head of #{}", pull.change.number))?;
+    }
+    let branch = format!("refs/heads/{branch}");
+    let mut nearest: Option<(u64, String)> = None;
+    let recorded = [meta.extra_str("base"), own_from(meta)];
+    for other in std::iter::once(head.clone()).chain(recorded.into_iter().flatten()) {
+        // The base is often deleted with its merge.
+        let Ok(shared) = git(&["merge-base", &other, &branch]) else {
+            continue;
+        };
+        let own = git(&["rev-list", "--count", &format!("{shared}..{branch}")])?
+            .parse()
+            .context("counting the branch's own commits")?;
+        if nearest.as_ref().is_none_or(|(n, _)| own < *n) {
+            nearest = Some((own, shared));
+        }
+    }
+    nearest
+        .map(|(_, sha)| sha)
+        .with_context(|| format!("it shares no commit with #{}", pull.change.number))
+}
+
+/// Where `meta`'s branch goes once what it is stacked on (`stack`) merged,
+/// and that pull request's number: onto the branch it merged into, stacked
+/// still when that one has an open pull request. `None` while it has not
+/// merged.
+fn after_merge(
+    status: &Status,
+    wt: &Path,
+    meta: &TaskMeta,
+    stack: &StackInfo,
+) -> Result<Option<(u64, Move)>> {
+    let Some(pull) = lower(status, stack) else {
+        return Ok(None);
+    };
+    if ChangeState::of_github(&pull.change.state)? != ChangeState::Merged {
+        return Ok(None);
+    }
+    let branch = meta.branch.as_deref().context("it has no branch")?;
+    if !plain_name(&pull.base) {
+        bail!(
+            "#{} went into a branch with an odd name",
+            pull.change.number
+        );
+    }
+    // As last fetched, the branch would still seem to be on it.
+    fetch(wt, &pull.base)?;
+    let to = Move {
+        base: format!("origin/{}", pull.base),
+        stack: open_from(status, &pull.base).map(|p| StackInfo {
+            pr: Some(p.change.number),
+            branch: p.branch.clone(),
+            ..StackInfo::default()
+        }),
+        from: own_start(wt, meta, branch, pull)?,
+    };
+    Ok(Some((pull.change.number, to)))
+}
+
+/// What the sous-chef is told once `below`, which `meta` was stacked on,
+/// merged. `reviewers` reviewed its own pull request.
+fn restack_line(
+    meta: &TaskMeta,
+    below: u64,
+    to: &Move,
+    published: bool,
+    owner: &str,
+    reviewers: &[String],
+) -> String {
+    let id = &meta.id;
+    let base = &to.base;
+    let wt = meta
+        .worktree
+        .as_deref()
+        .map_or_else(String::new, |w| w.display().to_string());
+    let merged = format!("kitchn: #{below}, which {id} is stacked on, merged.");
+    if !published {
+        return format!(
+            "{merged} Its branch is not pushed: have it run kitchn rebase {id} (kitchn tell), or run that yourself once it has finished; it goes onto {base}."
+        );
+    }
+    let restack = match meta.pr {
+        Some(n) => format!(
+            "Restack its #{n} onto {base}: in {wt}, gh stack checkout {n}, then gh stack rebase. gh stack push then force-pushes it"
+        ),
+        None => format!(
+            "Restack it onto {base}: in {wt}, git rebase --onto {base} {}. Its branch is pushed, so that needs a force push (--force-with-lease)",
+            to.from
+        ),
+    };
+    let reviewed = if reviewers.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} reviewed it)", reviewers.join(", "))
+    };
+    format!(
+        "{merged} {restack}{reviewed}: ask {owner} with kitchn ask first, and push only on a yes."
+    )
+}
+
+/// The heartbeat's look at each stacked cook: once what it is on merged, its
+/// base is moved and its sous-chef told, once, to restack it; closed without
+/// merging, its sous-chef is told that instead.
+pub fn watch(home: &Home, open: &[TaskMeta], confirm: bool, tick: &Tick) {
+    for meta in open.iter().filter(|m| m.role == Role::Cook) {
+        let Some(status) = tick.status(&meta.repo) else {
+            continue;
+        };
+        if let Err(e) = follow(home, meta, status, confirm) {
+            eprintln!("kitchn heartbeat: {}: its stack: {e:#}", meta.id);
+        }
+    }
+}
+
+/// [`watch`] for one cook.
+fn follow(home: &Home, meta: &TaskMeta, status: &Status, confirm: bool) -> Result<()> {
+    let (Some(wt), Some(branch)) = (
+        meta.worktree.as_deref().filter(|w| w.is_dir()),
+        meta.branch.as_deref(),
+    ) else {
         return Ok(());
     };
-    let below = format!("origin/{}", stack.branch);
-    // The branch may be newer than this checkout's last fetch.
-    run(
-        "git",
-        &["fetch", "--quiet", "--no-tags", "origin", &stack.branch],
-        Some(wt),
-    )
-    .with_context(|| format!("fetching {below}, which changes the same files"))?;
-    let line = if stack.files.is_empty() {
-        format!("{} now", stack.label())
-    } else {
-        format!("{} now: both change {}", stack.label(), named(&stack.files))
+    if confirm {
+        note_made_move(home, meta, wt, branch)?;
+    }
+    let own_ended = meta.extra_str("ci_state").as_deref() == Some("closed");
+    let Some(stack) = of(meta).filter(|_| !own_ended) else {
+        return Ok(());
     };
-    // A move not made yet keeps where its own commits start.
-    let from = match meta.extra_str(OWN_FROM) {
-        Some(from) => from,
-        None => fork(wt, &base)?,
+    let Some(pull) = lower(status, &stack) else {
+        return Ok(());
     };
-    let to = Move {
-        from,
-        base: below,
-        stack: Some(stack),
+    let n = pull.change.number;
+    let tell = |what: &str, text: &str| -> Result<()> {
+        let key = Key::once(&format!("{what}\0{}\0{n}", meta.id))?;
+        crate::ready::tell(home, meta, &key, Source::Heartbeat, text)?;
+        Ok(())
     };
-    if record(home, meta, &to)? {
-        crate::human::warn(&line);
-        crate::activity::note(home, meta, ActivityKind::Event, &line);
+    match ChangeState::of_github(&pull.change.state)? {
+        ChangeState::Open => {
+            if stack.pr.is_none() && confirm {
+                let known = serde_json::to_value(StackInfo {
+                    pr: Some(n),
+                    ..stack
+                })?;
+                home.update(&meta.id, |m| {
+                    if m.extra.get(STACK_ON) == meta.extra.get(STACK_ON) {
+                        m.extra.insert(STACK_ON.into(), known);
+                    }
+                })?;
+            }
+            Ok(())
+        }
+        ChangeState::Closed => {
+            let text = format!(
+                "kitchn: #{n}, which {} is stacked on, was closed without merging, and its commits are still under the cook's. Ask the owner with kitchn ask whether that work is dropped or goes on.",
+                meta.id
+            );
+            if !confirm {
+                println!("would tell the sous-chef: {text}");
+                return Ok(());
+            }
+            tell("stack-closed", &text)
+        }
+        ChangeState::Merged => {
+            let Some((_, to)) = after_merge(status, wt, meta, &stack)? else {
+                return Ok(());
+            };
+            let published = meta.pr.is_some() || crate::rebase::published(wt, branch);
+            let reviewers: Vec<String> = meta
+                .pr
+                .and_then(|own| status.pull(own))
+                .map(|p| {
+                    p.change
+                        .reviews
+                        .iter()
+                        .map(|(who, _)| who.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let owner = Config::load(home)?.owner;
+            let text = restack_line(meta, n, &to, published, &owner, &reviewers);
+            if !confirm {
+                println!("would tell the sous-chef: {text}");
+                return Ok(());
+            }
+            // Told first: a stop in between tells nobody twice (the key),
+            // while a move recorded first would never be told.
+            tell("restack", &text)?;
+            if record(home, meta, &to)? {
+                let line = format!("#{n} merged: to restack onto {}", to.base);
+                crate::activity::note(home, meta, ActivityKind::Event, &line);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Takes note of a move made without `kitchn rebase` (by `gh stack`): the
+/// branch is on its base, or no longer holds the commit its own started
+/// after.
+fn note_made_move(home: &Home, meta: &TaskMeta, wt: &Path, branch: &str) -> Result<()> {
+    let Some(base) = meta.extra_str("base") else {
+        return Ok(());
+    };
+    let (pending, stacked) = (meta.extra_str(OWN_FROM), of(meta).is_some());
+    if pending.is_none() && !stacked {
+        return Ok(());
+    }
+    let head = format!("refs/heads/{branch}");
+    let same = |m: &TaskMeta| {
+        [OWN_FROM, STACK_ON, "base"]
+            .iter()
+            .all(|f| m.extra.get(*f) == meta.extra.get(*f))
+    };
+    if crate::rebase::holds(wt, &head, &base) {
+        let tip = run("git", &["rev-parse", &base], Some(wt))?;
+        let tip = tip.trim();
+        if pending.is_some() || meta.extra_str(STACK_TIP).as_deref() != Some(tip) {
+            home.update(&meta.id, |m| {
+                if same(m) {
+                    put_on(m, tip);
+                }
+            })?;
+        }
+    } else if pending.is_some_and(|from| !crate::rebase::holds(wt, &head, &from)) {
+        home.update(&meta.id, |m| {
+            if same(m) {
+                m.extra.remove(OWN_FROM);
+            }
+        })?;
     }
     Ok(())
 }
@@ -595,6 +1071,88 @@ mod tests {
         assert_eq!(below(Some(&s), &stack(None, "six")), [5, 6]);
         assert_eq!(below(Some(&s), &stack(None, "no-pr")), Vec::<u64>::new());
         assert_eq!(below(None, &stack(Some(9), "six")), [9]);
+    }
+
+    #[test]
+    fn an_overlap_beside_the_stack_is_told_not_dropped() {
+        let s = status([
+            pull(5, "five", "main", &["a"]),
+            pull(6, "six", "five", &["b"]),
+            pull(8, "eight", "main", &["b", "c"]),
+            pull(9, "me", "six", &["a", "c"]),
+            pull(10, "ten", "me", &["a"]),
+        ]);
+        let open = Open::of(&s, "main");
+        let seen = |on: Option<&str>, touched: &[&str], movable: bool| {
+            let on = on.map(|b| StackInfo {
+                branch: b.into(),
+                ..StackInfo::default()
+            });
+            let touched = touched.iter().map(|f| (*f).to_owned()).collect();
+            let files = |p: &Pull| p.files.clone();
+            let (next, others) = compare(&open, "me", on.as_ref(), files, &touched, movable);
+            (
+                next.and_then(|n| n.pr),
+                others.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            )
+        };
+        let c = || vec!["#8 also changes c".to_owned()];
+        // Those under it, its own and the one on it are its stack.
+        assert_eq!(seen(Some("six"), &["a", "c"], true), (None, c()));
+        assert_eq!(seen(Some("six"), &["a"], true), (None, vec![]));
+        assert_eq!(seen(Some("five"), &["a", "c"], true), (Some(6), c()));
+        // Two at once: on the one, and the other told.
+        assert_eq!(seen(None, &["a", "c"], true), (Some(6), c()));
+        // It cannot move: all are told.
+        let all = vec!["#5 also changes a".to_owned(), "#8 also changes c".into()];
+        let mut told = seen(None, &["a", "c"], false).1;
+        told.sort();
+        assert_eq!(told, all);
+    }
+
+    #[test]
+    fn a_lower_pull_request_is_found_by_its_branch_once_merged() {
+        let (n, mut merged) = pull(5, "five", "main", &["a"]);
+        if let Some(p) = merged.as_mut() {
+            p.change.state = "MERGED".into();
+        }
+        let mut s = status([(n, merged)]);
+        let on = StackInfo {
+            issue: Some(3),
+            branch: "five".into(),
+            ..StackInfo::default()
+        };
+        assert!(lower(&s, &on).is_none());
+        s.by_branch.insert("five".into(), Some(5));
+        assert_eq!(lower(&s, &on).map(|p| p.change.number), Some(5));
+        s.by_branch.insert("five".into(), None);
+        assert!(lower(&s, &on).is_none());
+    }
+
+    #[test]
+    fn a_restack_is_never_pushed_without_the_owners_yes() {
+        let mut meta: TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "acme-1", "role": "cook", "repo": "acme/app", "root": "/r",
+            "agent": "claude", "worktree": "/w", "branch": "dana/upper"
+        })));
+        let to = Move {
+            base: "origin/main".into(),
+            stack: None,
+            from: "abc".into(),
+        };
+        assert_eq!(
+            restack_line(&meta, 7, &to, false, "Dana", &[]),
+            "kitchn: #7, which acme-1 is stacked on, merged. Its branch is not pushed: have it run kitchn rebase acme-1 (kitchn tell), or run that yourself once it has finished; it goes onto origin/main."
+        );
+        assert_eq!(
+            restack_line(&meta, 7, &to, true, "Dana", &[]),
+            "kitchn: #7, which acme-1 is stacked on, merged. Restack it onto origin/main: in /w, git rebase --onto origin/main abc. Its branch is pushed, so that needs a force push (--force-with-lease): ask Dana with kitchn ask first, and push only on a yes."
+        );
+        meta.pr = Some(9);
+        assert_eq!(
+            restack_line(&meta, 7, &to, true, "Dana", &["dana".into()]),
+            "kitchn: #7, which acme-1 is stacked on, merged. Restack its #9 onto origin/main: in /w, gh stack checkout 9, then gh stack rebase. gh stack push then force-pushes it (dana reviewed it): ask Dana with kitchn ask first, and push only on a yes."
+        );
     }
 
     #[test]

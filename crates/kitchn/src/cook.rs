@@ -556,6 +556,10 @@ fn start(
     disk_check(home);
     cook_worktree(repo, wt, branch, &plan.base)?;
     crate::identity::give_worktree(home, wt);
+    if plan.stack.is_some() {
+        let tip = run("git", &["rev-parse", "HEAD"], Some(wt))?;
+        home.update(&meta.id, |m| crate::stack::put_on(m, tip.trim()))?;
+    }
     exclude_add(wt, &format!("/{COOK_REPORT}"))?;
     let brief = render_brief(
         home,

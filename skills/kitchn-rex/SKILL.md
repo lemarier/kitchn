@@ -113,7 +113,9 @@ On GitHub it also stacks a cook on an open PR that changes the same files: at
 the start from the paths the issue or task names, and at the cook's own
 `kitchn rebase` from what it changed. It builds on the top of that PR's stack.
 `--base origin/main` keeps a cook off a stack; GitLab and Azure DevOps are not
-stacked by files.
+stacked by files. When it also shares files with a PR it is not stacked on,
+kitchn tells you: decide which goes first, or `kitchn ask`. A ready line that
+says to rebase first means no PR yet: have the cook run `kitchn rebase`.
 Such a branch ships as a stacked PR. Push the lower branch first if it isn't on
 origin yet, open this PR with `--base <stack_on.branch>`, then link them with
 `gh stack link <each PR below, lowest first> <branch>` (API-driven, works across
@@ -121,6 +123,11 @@ worktrees; the ready line has the command filled in).
 Follow the gh-stack skill: non-interactive flags only, and never `gh pr merge`
 on a stack (merging is the owner's, with `gh stack merge`). Each of these
 outward steps needs the user's approval, like any push.
+When the lower PR merges, kitchn tells you once to restack the upper one: the
+line has the commands. An unpushed branch moves with `kitchn rebase`; a pushed
+one with `gh stack checkout <pr>` and `gh stack rebase` in its worktree, then
+`gh stack push`. That push is forced: `kitchn ask` first, always, and most of
+all when the owner reviewed the PR.
 
 **Review a PR.** Confirm intent and scope, then `kitchn expedite`. For hazardous
 changes (auth, secrets, data loss, public API or protocol) run one Codex and one

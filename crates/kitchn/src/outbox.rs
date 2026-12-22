@@ -30,6 +30,7 @@ use crate::changes::{Receipt, Version};
 use crate::keepalive::SousLock;
 use crate::message::MessageId;
 use crate::sous::Sous;
+use crate::todo::TodoId;
 
 /// The folder of lines waiting to be delivered.
 const OUTBOX: &str = "outbox";
@@ -88,6 +89,9 @@ pub enum Key {
         /// The question's number within the task.
         n: u32,
     },
+    /// A to-do the owner asks the sous-chef to do: said once, and only
+    /// while the to-do is open.
+    Todo(TodoId),
 }
 
 impl Key {
@@ -205,6 +209,7 @@ impl fmt::Display for Key {
             Self::Message(id) => write!(f, "message.{id}"),
             Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
             Self::Question { task, n } => write!(f, "question.{task}@{n}"),
+            Self::Todo(id) => write!(f, "todo.{id}"),
         }
     }
 }
@@ -221,6 +226,7 @@ impl FromStr for Key {
             "context-stale" => Ok(Self::ContextStale(checked(value)?)),
             "context-draft" => Ok(Self::ContextDraft(checked(value)?)),
             "line" => Ok(Self::Line(checked(value)?)),
+            "todo" => Ok(Self::Todo(value.parse()?)),
             "message" => Ok(Self::Message(MessageId::new(value)?)),
             "ci-failed" => {
                 let mut parts = value.splitn(3, '@');
@@ -353,6 +359,7 @@ impl Sender {
                 | Key::ContextDraft(_)
                 | Key::Line(_)
                 | Key::CiFailed { .. }
+                | Key::Todo(_)
                 | Key::Question { .. },
             ) => Ok(()),
         }
@@ -739,6 +746,7 @@ fn deliver(
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::Message(_)
+        | Key::Todo(_)
         | Key::Question { .. } => None,
     };
     let Some(line) = read_queued(&path)? else {
@@ -776,6 +784,7 @@ fn deliver(
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::CiFailed { .. }
+        | Key::Todo(_)
         | Key::Question { .. } => None,
     };
     let typed = rex
@@ -829,6 +838,7 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::CiFailed { .. }
+        | Key::Todo(_)
         | Key::Question { .. } => Ok(()),
     }
 }
@@ -872,6 +882,10 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
                 .any(|q| q.n == *n && q.is_open());
             Ok(!open)
         }
+        // Ticked meanwhile: nothing left to do. A list that cannot be read
+        // keeps the line queued.
+        Key::Todo(id) => Ok(!crate::todo::is_open(home, sous.name(), *id)
+            .with_context(|| format!("to-do {id} stays queued"))?),
         Key::ContextDraft(name) => {
             let memory = crate::memory::open(home, sous.name())?;
             Ok(memory
@@ -940,6 +954,7 @@ mod tests {
             | Key::ContextDraft(_)
             | Key::Line(_)
             | Key::CiFailed { .. }
+            | Key::Todo(_)
             | Key::Question { .. } => Sender::Kitchn(Source::Heartbeat),
         }
     }
@@ -1025,6 +1040,7 @@ mod tests {
                 42,
                 "d4349a69aa",
             )),
+            Key::Todo("3".parse().unwrap_or_else(|e| unreachable!("{e}"))),
             Key::Question {
                 task: ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)),
                 n: 3,

@@ -1,11 +1,14 @@
  Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup
  claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
 ──────────────────────────────────────────────────────────────────────────────────────────
- TO DO                                                                                  3
- overdue 2h   #3   renew the acme.dev domain (expires tonight)
- due in 3h    #1   approve the staging database invoice  about acme-i41
- —            #4   sign in to the package registry  about acme-i37
- 1 done: kitchn todo list --all
+ TO DO                                                            3 for you · 2 sous-chef
+ ▌you        overdue 2h   renew the acme.dev domain (expires tonight)
+ ▌                        #3 · added by the sous-chef 10h ago
+  you        due in 3h    approve the staging database invoice
+  you                     sign in to the package registry
+  sous-chef  due in 1h    file an issue for the flaky checkout test, with the log of its…
+  sous-chef               run the link check again
+ 1 done: h shows
 
 
 
@@ -24,7 +27,4 @@
 
 
 
-
-
-
- r refresh   [ ] views   u system   q quit
+ x done   s ask the sous-chef   a add   h show done   ↑↓ select   [ ] views   q quit

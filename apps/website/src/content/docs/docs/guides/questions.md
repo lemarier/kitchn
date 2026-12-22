@@ -78,8 +78,8 @@ kitchn answer --by owner acme-i42 "fix here"
 | Flag | Does |
 | --- | --- |
 | `--by sous-chef` | The default. The sous-chef answers a worker within its authority. |
-| `--by owner` | You answer. It is refused from a worker: kitchn reads who is calling from the processes and the tab it runs in, not from the flag, and refuses when Rex cannot say. The sous-chef is told what you answered, so its journal keeps up. |
-| `--relayed` | You said the answer in the sous-chef's tab, and the sous-chef records it. Only the sous-chef of that project may do this. The answer is kept as yours and is not sent back to the sous-chef. |
+| `--by owner` | You answer. It is refused from a worker: kitchn reads who is calling from the processes and the tab it runs in, not from the flag, and refuses when Rex cannot say or a task's record cannot be read. The sous-chef is told what you answered, so its journal keeps up. |
+| `--relayed` | You said the answer in the sous-chef's tab, and the sous-chef records it. Only the sous-chef of that project may do this. The answer is kept as yours and is not sent back to the sous-chef. A review is never posted this way. |
 | `--q <n>` | Answer only question `n`. Without it, `kitchn answer` answers all of the task's open questions. With `--relayed` it answers the one open question and is refused when several are open. |
 
 kitchn notes how each answer given as yours came in (the board, a command or

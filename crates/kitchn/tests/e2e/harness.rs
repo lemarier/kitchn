@@ -635,6 +635,17 @@ impl Kitchen {
         read_lines(&self.fakes().join("agents.jsonl"))
     }
 
+    /// What kitchn said to each fake agent that ran it with `KR_TASK` and
+    /// `REX_BLOCK` cleared: its exit code and errors.
+    pub fn cleared(&self) -> Vec<Value> {
+        read_lines(&self.fakes().join("cleared.jsonl"))
+    }
+
+    /// How each answer given as the owner's to `id`'s questions came in.
+    pub fn answers_given(&self, id: &str) -> Vec<Value> {
+        read_lines(&self.kr_home().join("tasks").join(id).join("answers.jsonl"))
+    }
+
     /// Every turn a fake agent ended with a `stop` step, in order: its task,
     /// message, whether it was continuing, and the stop hook's output.
     pub fn stops(&self) -> Vec<Value> {

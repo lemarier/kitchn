@@ -134,12 +134,19 @@ fn close(home: &Home, name: &str, n: u32, note: &str, by: &str) -> Result<()> {
 }
 
 /// Acts on the owner's answer to second-read offer `n`: "second read"
-/// starts it; "not now" closes the offer.
+/// starts it; "not now" closes the offer. Says what came of it.
 ///
 /// # Errors
 /// When the answer is neither, or the review does not start (answering
 /// again retries it).
-pub fn answer(home: &Home, rex: &RexCli, name: &str, n: u32, text: &str, by: &str) -> Result<()> {
+pub fn answer(
+    home: &Home,
+    rex: &RexCli,
+    name: &str,
+    n: u32,
+    text: &str,
+    by: &str,
+) -> Result<String> {
     let (_, task) = answered(home, name, Some(n))
         .with_context(|| format!("Q{n} is not an open offer of a second read"))?;
     let sous = crate::sous::task_id(name)?;
@@ -169,15 +176,17 @@ pub fn answer(home: &Home, rex: &RexCli, name: &str, n: u32, text: &str, by: &st
                 })?;
             let held = home.lock()?;
             kitchn_core::answer_delivered(home, &held, &sous, &[n])?;
-            match started {
-                Started::Launched(id) => println!("second read of #{number} started: {id}"),
+            Ok(match started {
+                Started::Launched(id) => format!("second read of #{number} started: {id}"),
                 Started::Carried { id, from } => {
-                    println!("#{number} was re-cut: {from}'s review carries over as {id}");
+                    format!("#{number} was re-cut: {from}'s review carries over as {id}")
                 }
-            }
-            Ok(())
+            })
         }
-        NOT_NOW => close(home, name, n, text, by),
+        NOT_NOW => {
+            close(home, name, n, text, by)?;
+            Ok("no second read".to_owned())
+        }
         other => bail!("Q{n} has no option {other:?}"),
     }
 }

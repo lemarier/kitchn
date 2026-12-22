@@ -1019,7 +1019,8 @@ fn answer_kitchn_asked(
     if let Some((n, about)) = crate::desk::answered(home, sous, only) {
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about the review {about}"))?;
-        crate::desk::answer(home, rex, sous, n, text, by.recorded())?;
+        let came = crate::desk::answer(home, rex, sous, n, text, by);
+        answer_acted_on(home, rex, sous, n, (text, by), came)?;
         return Ok(true);
     }
     if only.is_none()
@@ -1058,6 +1059,53 @@ fn answer_kitchn_asked(
         }
     }
     Ok(false)
+}
+
+/// Says what came of an answer kitchn acted on itself, to whoever gave it
+/// and, when the owner did, to the sous-chef `sous` that waits on question
+/// `n`: it asked, and nothing else tells it the question is closed. An
+/// answer that failed and left its question open is not told: it is given
+/// again.
+fn answer_acted_on(
+    home: &Home,
+    rex: &RexCli,
+    sous: &str,
+    n: u32,
+    (text, by): (&str, AnswerBy),
+    came: Result<String>,
+) -> Result<()> {
+    let task = crate::sous::task_id(sous)?;
+    let closed = kitchn_core::questions_checked(home, &task)?
+        .iter()
+        .any(|q| q.n == n && !q.is_open());
+    if by == AnswerBy::Owner && closed {
+        let outcome = match &came {
+            Ok(said) => said.clone(),
+            Err(e) => format!("{e:#}"),
+        };
+        let line = one_line(&format!(
+            "kitchn: {} answered your Q{n}: {text} | {outcome}",
+            owner(home)
+        ));
+        // The answer stands either way.
+        if let Err(e) = crate::outbox::tell_sous(
+            home,
+            rex,
+            &crate::sous::Sous::new(home, sous),
+            &crate::outbox::Key::answer(&task, &[n])?,
+            &crate::outbox::Sender::Kitchn(crate::outbox::Source::Board),
+            &line,
+        ) {
+            eprintln!(
+                "warning: the sous-chef was not told: {}",
+                crate::human::short(&e)
+            );
+        }
+    }
+    let said = came?;
+    say_sous_answered(&format!("Q{n}"), text, false);
+    println!("{said}");
+    Ok(())
 }
 
 /// Refuses `--by owner` from a worker, whatever the question.

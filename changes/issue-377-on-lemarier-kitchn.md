@@ -3,3 +3,6 @@
 - `kitchn answer --by owner` checks the processes and the pane it runs in,
   not only `KR_TASK`: a worker is refused on every question. How each such
   answer came in is noted in the task's `answers.jsonl`.
+- Only the owner's own answer posts a review: `--relayed post` is refused.
+- The sous-chef is told how the owner answered its review questions and what
+  came of it.

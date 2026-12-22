@@ -3,6 +3,12 @@ packages:
 allowBuilds:
   esbuild: true
   workerd: true
+# Patched versions of packages whose dependents pin or cap an older one. The rest
+# of the locked indirect packages move within their ranges (`pnpm update <name>`).
 overrides:
-  # GHSA: undici < 7.29.1 WebSocket permessage-deflate DoS (Dependabot alert #1), via wrangler > miniflare.
-  undici@<7.29.1: ^7.29.1
+  # wrangler > miniflare pins undici, ws and sharp to versions with advisories.
+  undici@<7.30.1: ^7.30.1
+  ws@>=8.0.0 <8.23.0: ^8.23.0
+  sharp@<0.35.5: ^0.35.5
+  # astro > svgo > css-select caps css-what at 7; its advisories are fixed only in 8.1.0.
+  css-what@<8.1.0: ^8.1.0

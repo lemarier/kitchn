@@ -20,6 +20,8 @@
   --font-soft: "Newsreader", Georgia, serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
   --radius: 0.4rem;
+  /* The space above and below every line between sections. */
+  --section: clamp(4rem, 8vw, 6.5rem);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -219,7 +221,7 @@ main > section + section::before {
 
 .bottom {
   border-top: 1px solid var(--line);
-  margin-top: 6rem;
+  margin-top: var(--section);
   color: var(--soft);
   font-size: 0.95rem;
 }
@@ -283,7 +285,7 @@ main > section + section::before {
 /* Hero: the headline, then the recorded cook at full width */
 
 .hero {
-  padding-block: 0.5rem clamp(3rem, 6vw, 5rem);
+  padding-block: 0.5rem var(--section);
   display: grid;
   justify-items: center;
 }
@@ -454,7 +456,7 @@ section h2 {
 /* Roles */
 
 .roles {
-  padding-block: 6.5rem;
+  padding-block: var(--section);
 }
 
 .roles-head h2 {
@@ -598,8 +600,8 @@ section h2 {
 
 /* What comes with the line: quieter than the roles, a command over each. */
 .features {
-  margin-top: 6rem;
-  padding-top: 3.5rem;
+  margin-top: var(--section);
+  padding-top: var(--section);
   border-top: 1px dashed var(--line);
 }
 
@@ -760,7 +762,7 @@ section h2 {
   display: grid;
   gap: 2.8rem;
   align-items: center;
-  padding-block: 6.5rem;
+  padding-block: var(--section);
 }
 
 @media (min-width: 60rem) {
@@ -873,7 +875,7 @@ section h2 {
 /* Install */
 
 .install {
-  padding-block: 7.5rem 0;
+  padding-block: var(--section) 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 2rem 4rem;
@@ -979,7 +981,7 @@ section h2 {
 }
 
 .note {
-  margin-top: 0.6rem;
+  margin-top: 1.25rem;
   color: var(--soft);
   font-size: 0.95rem;
 }

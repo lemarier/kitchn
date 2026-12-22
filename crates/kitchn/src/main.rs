@@ -1451,7 +1451,8 @@ enum SousAction {
     },
     /// Ask the owner (a board question) to restart it with a fresh
     /// conversation; kitchn writes its handoff (journal tail, open tasks,
-    /// pending questions, decisions) and, on a yes, starts it with that.
+    /// pending questions, to-dos, decisions) and, on a yes, starts it with
+    /// that.
     Refresh {
         /// Apply the owner's yes to this question (kitchn runs it).
         #[arg(long, hide = true)]

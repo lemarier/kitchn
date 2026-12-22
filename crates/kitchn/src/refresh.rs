@@ -3,15 +3,15 @@
 //! once the owner says yes.
 //!
 //! The command writes the handoff (the journal's tail, the sous-chef's own
-//! handoff notes, the project's open tasks, its pending questions and the
-//! decisions taken on them) and asks the owner on the board, recording the
-//! question's number in the sous-chef's folder: only that question's
-//! answer acts. "refresh it" writes the handoff again, as it is then,
-//! closes the sous-chef's pane, forgets its session and starts it through
-//! the usual launch with the handoff as its first message; "keep it"
-//! changes nothing. The answer is claimed first and marked delivered only
-//! once the refresh is done, so a refresh that failed is applied again by
-//! answering again.
+//! handoff notes, the project's open tasks, its pending questions, its open
+//! to-dos and the decisions taken) and asks the owner on the board,
+//! recording the question's number in the sous-chef's folder: only that
+//! question's answer acts. "refresh it" writes the handoff again, as it is
+//! then, closes the sous-chef's pane, forgets its session and starts it
+//! through the usual launch with the handoff as its first message; "keep
+//! it" changes nothing. The answer is claimed first and marked delivered
+//! only once the refresh is done, so a refresh that failed is applied again
+//! by answering again.
 //!
 //! The board shows how full the sous-chef's context is when Claude reports
 //! it to kitchn's status line ([`save_context`]).
@@ -159,10 +159,40 @@ fn task_line(m: &TaskMeta) -> String {
     if let Some(b) = &m.branch {
         what.push(b.clone());
     }
+    if let Some(pr) = m.pr {
+        what.push(format!("PR #{pr}"));
+    }
     if m.done.is_some() {
         what.push("marked done".into());
     }
     format!("- {} ({})", m.id, what.join(", "))
+}
+
+/// The project's open to-dos. One that cannot be read refuses the handoff,
+/// as an unreadable task does.
+fn open_todos(home: &Home, name: &str) -> Result<Vec<crate::todo::Todo>> {
+    let (rows, errors) = crate::todo::rows(home, Some(name));
+    if !errors.is_empty() {
+        bail!(
+            "the to-dos cannot be read, so the handoff would leave them out: {}",
+            errors.join("; ")
+        );
+    }
+    Ok(rows
+        .into_iter()
+        .map(|r| r.todo)
+        .filter(crate::todo::Todo::open)
+        .collect())
+}
+
+/// One line for to-do `t`: whose it is, since the sous-chef does its own
+/// and only reminds the owner of theirs.
+fn todo_line(t: &crate::todo::Todo) -> String {
+    let due = t
+        .due
+        .as_deref()
+        .map_or_else(String::new, |d| format!(" (due {d})"));
+    format!("- #{} for the {}: {}{due}", t.id, t.side, one_line(&t.text))
 }
 
 /// A section of the handoff, in its order.
@@ -176,6 +206,8 @@ pub enum Section {
     Tasks,
     /// The questions that wait for an answer.
     Questions,
+    /// The project's open to-dos, the owner's and the sous-chef's.
+    Todos,
     /// The latest answered questions.
     Decisions,
 }
@@ -188,6 +220,7 @@ impl Section {
             Self::Own => "Your own handoff notes",
             Self::Tasks => "Open tasks",
             Self::Questions => "Pending questions",
+            Self::Todos => "Open to-dos",
             Self::Decisions => "Decisions (answered questions, latest last)",
         }
     }
@@ -197,7 +230,7 @@ impl Section {
         match self {
             Self::Journal => Some("(empty)"),
             Self::Own => None,
-            Self::Tasks | Self::Questions | Self::Decisions => Some("(none)"),
+            Self::Tasks | Self::Questions | Self::Todos | Self::Decisions => Some("(none)"),
         }
     }
 }
@@ -224,6 +257,7 @@ impl Record {
         }
         let (released, unread) = released_questions(home, name)?;
         let own = read_notes(&sous.dir().join("handoff.md"))?;
+        let todos = open_todos(home, name)?;
         Ok(Self {
             sections: vec![
                 (Section::Journal, journal_tail(&sous.journal())?),
@@ -238,6 +272,7 @@ impl Record {
                             .map(|q| format!("- {} Q{}: {}", q.task, q.n, one_line(&q.text))),
                     ),
                 ),
+                (Section::Todos, lines(todos.iter().map(todo_line))),
                 (
                     Section::Decisions,
                     decisions(asked.iter().chain(&released), unread),
@@ -916,6 +951,52 @@ mod tests {
     }
 
     #[test]
+    fn the_handoff_names_pull_requests_and_the_open_to_dos() {
+        let tmp = ok(tempfile::tempdir().map_err(Into::into));
+        let home = house(tmp.path());
+        let c1 = ok(kitchn_core::TaskId::new("shop-c1").map_err(Into::into));
+        ok(home.update(&c1, |m| m.pr = Some(12)).map_err(Into::into));
+        let dir = home.root().join("projects").join("shop");
+        ok(fs::create_dir_all(&dir).map_err(Into::into));
+        let todo = |id: u32, text: &str| {
+            serde_json::json!({
+                "id": id, "text": text, "due": "2026-12-24T09:00:00Z",
+                "addedAt": "2026-12-20T00:00:00Z", "addedBy": "owner"
+            })
+        };
+        let mut done = todo(1, "renew the domain");
+        done["doneAt"] = "2026-12-21T00:00:00Z".into();
+        let mut own = todo(3, "file the label issue");
+        own["for"] = "sous-chef".into();
+        let book = serde_json::json!({
+            "next": 4, "todos": [done, todo(2, "sign in to the bank"), own]
+        });
+        ok(fs::write(dir.join("todos.json"), book.to_string()).map_err(Into::into));
+        let sous = Sous::new(&home, "shop");
+        let text = ok(handoff(&home, &sous, "shop"));
+        assert!(
+            text.contains("- shop-c1 (cook, #7, dana/price, PR #12)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- #2 for the owner: sign in to the bank (due 2026-12-24T09:00:00Z)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- #3 for the sous-chef: file the label issue"),
+            "{text}"
+        );
+        assert!(!text.contains("renew the domain"), "done: {text}");
+        // To-dos that do not read stop it, rather than read as none.
+        ok(fs::write(dir.join("todos.json"), "{not json").map_err(Into::into));
+        let err = handoff(&home, &sous, "shop")
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(err.contains("the to-dos cannot be read"), "{err}");
+    }
+
+    #[test]
     fn a_released_tasks_decision_is_in_the_handoff() {
         let tmp = ok(tempfile::tempdir().map_err(Into::into));
         let home = house(tmp.path());
@@ -1018,7 +1099,7 @@ mod tests {
         let tmp = ok(tempfile::tempdir().map_err(Into::into));
         let home = Home::new(tmp.path());
         let text = ok(handoff(&home, &Sous::new(&home, "cafe"), "cafe"));
-        assert_eq!(text.matches("(none)").count(), 3, "{text}");
+        assert_eq!(text.matches("(none)").count(), 4, "{text}");
         assert!(text.contains("## Your journal, its last lines\n\n(empty)"));
     }
 

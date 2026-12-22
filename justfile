@@ -48,7 +48,7 @@ msrv-check:
 
 check: fmt-check lint test install-test changelog-test build docs msrv-check workflow-check
 
-# Website at apps/website (Node 22.12+, pnpm). Kept out of `check` so Rust
+# Website at apps/website (Node 22.13+, pnpm). Kept out of `check` so Rust
 # work doesn't need Node; CI runs it as its own job.
 website-dev:
     pnpm --filter website run dev

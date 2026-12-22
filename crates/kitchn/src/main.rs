@@ -19,6 +19,7 @@ mod briefs;
 mod caller;
 mod cause;
 mod change_head;
+mod change_work;
 mod changes;
 mod check_runs;
 mod ci;

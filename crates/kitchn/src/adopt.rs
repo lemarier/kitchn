@@ -948,6 +948,7 @@ fn launch(
             meta.branch.as_deref().unwrap_or("?")
         ),
     );
+    crate::trust::accept_for_task(home, rex, &meta);
     crate::launch::spawn_detached(
         Path::new(&crate::launch::kitchn_exe()),
         &["souschef", "-C", &repo.root.display().to_string()],

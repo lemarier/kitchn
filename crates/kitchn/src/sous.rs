@@ -829,10 +829,31 @@ pub fn ensure(dir: &Path, first: Option<&str>, force: bool) -> Result<bool> {
     ensure_by(dir, first, force, Trigger::Owner).map(|e| e != Ensured::Off)
 }
 
-/// [`ensure`] for `trigger`, holding the project's lock: keep-alive gives way
+/// [`ensure`] for `trigger`; then, with the project's lock free again, the
+/// agent's trust prompt accepted in a folder the owner told kitchn to use.
+pub fn ensure_by(
+    dir: &Path,
+    first: Option<&str>,
+    force: bool,
+    trigger: Trigger,
+) -> Result<Ensured> {
+    let ensured = ensure_locked(dir, first, force, trigger)?;
+    let patience = match ensured {
+        Ensured::Off | Ensured::Busy | Ensured::Waiting | Ensured::Capped => return Ok(ensured),
+        Ensured::Open | Ensured::BoardAdded | Ensured::BoardRestarted => std::time::Duration::ZERO,
+        Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => crate::trust::START_WAIT,
+    };
+    let home = Home::from_env()?;
+    let (_, name, _) = project(&home, dir)?;
+    let sous = Sous::new(&home, &name);
+    crate::trust::accept_for_sous(&home, &RexCli::from_env(), &sous, patience);
+    Ok(ensured)
+}
+
+/// [`ensure_by`], holding the project's lock: keep-alive gives way
 /// to another kitchn at work on it, and past the start cap raises the notice
 /// instead of failing. Each start is recorded in its activity with the trigger.
-pub fn ensure_by(
+fn ensure_locked(
     dir: &Path,
     first: Option<&str>,
     force: bool,

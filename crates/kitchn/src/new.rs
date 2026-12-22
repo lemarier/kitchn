@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::Result;
 use kitchn_core::Home;
 
+use crate::caller::Caller;
 use crate::code_host::CodeHost;
 use crate::human::{Glyph, Look, report};
 use crate::remote_host::Detected;
@@ -17,7 +18,7 @@ use crate::trust::{TrustFiles, station_agents, untrusted_lines};
 /// A line for each agent of `project`'s stations that does not trust the
 /// main checkout of the repository at `root` yet (`root` may be a linked
 /// worktree). Reads only; unreadable settings mean kitchn's defaults.
-fn trust_lines(home: &Home, project: &str, root: &Path) -> Vec<String> {
+fn trust_lines(home: &Home, project: &str, root: &Path, told: bool) -> Vec<String> {
     let Some(files) = TrustFiles::from_env() else {
         return Vec::new();
     };
@@ -25,7 +26,26 @@ fn trust_lines(home: &Home, project: &str, root: &Path) -> Vec<String> {
         .unwrap_or_default()
         .for_project(project);
     let main = crate::workspace::main_checkout(root);
-    untrusted_lines(&files, &station_agents(&config), &main)
+    untrusted_lines(&files, &station_agents(&config), &main, told)
+}
+
+/// Takes `kitchn new` as the owner's word that kitchn may use `folders`, so
+/// it accepts the agents' trust prompts there: only from the owner's own
+/// terminal, never from an agent's pane. Whether it was taken; a failure
+/// only leaves the prompts to the owner.
+fn told_to_use(home: &Home, caller: &Result<Caller>, folders: &[&Path]) -> bool {
+    let told = match caller {
+        Ok(Caller::Owner) => crate::trust::tell(home, folders).map(|()| true),
+        Ok(Caller::Sous | Caller::Worker(_)) => return false,
+        Err(e) => Err(anyhow::anyhow!("who runs this is not known: {e:#}")),
+    };
+    told.unwrap_or_else(|e| {
+        eprintln!(
+            "warning: the agents' trust prompts are left to you: {}",
+            crate::human::short(&e)
+        );
+        false
+    })
 }
 
 /// What `kitchn new` says when the project's sous-chef is off: nothing was
@@ -91,7 +111,12 @@ fn host_counts(hosts: &[CodeHost]) -> Vec<String> {
 }
 
 /// `kitchn new` on a workspace folder.
-fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Result<()> {
+fn boot_workspace(
+    home: &Home,
+    caller: &Result<Caller>,
+    dir: &Path,
+    members: &[std::path::PathBuf],
+) -> Result<()> {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let hosts: Vec<CodeHost> = members
         .iter()
@@ -104,8 +129,16 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
     facts.extend(first_time(home));
     // The workspace's own settings: its sous-chef, which makes members
     // known as its own, may not be saved yet.
+    let folders: Vec<&Path> = std::iter::once(dir)
+        .chain(members.iter().map(std::path::PathBuf::as_path))
+        .collect();
+    let told = told_to_use(home, caller, &folders);
     for m in members {
-        facts.extend(trust_lines(home, name, m).into_iter().map(|l| ("trust", l)));
+        facts.extend(
+            trust_lines(home, name, m, told)
+                .into_iter()
+                .map(|l| ("trust", l)),
+        );
     }
     crate::watch::ensure_running(home)?;
     let text = if crate::sous::ensure(dir, None, false)? {
@@ -128,10 +161,14 @@ fn boot_workspace(home: &Home, dir: &Path, members: &[std::path::PathBuf]) -> Re
 /// `kitchn new`.
 pub fn run_new(dir: &Path) -> Result<()> {
     let home = Home::from_env()?;
+    let caller = crate::caller::identify(&home);
+    if let Ok(caller) = &caller {
+        crate::caller::lead_only(caller, "kitchn new")?;
+    }
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let members = crate::workspace::members(&dir);
     if !members.is_empty() {
-        return boot_workspace(&home, &dir, &members);
+        return boot_workspace(&home, &caller, &dir, &members);
     }
     let repo = Repo::resolve(&dir)?;
     let (_, found) = CodeHost::detection(&repo.root, crate::account::gh_program());
@@ -151,8 +188,9 @@ pub fn run_new(dir: &Path) -> Result<()> {
         Ok(None) => {}
         Err(e) => facts.push(("identity", format!("not inferred: {e:#}"))),
     }
+    let told = told_to_use(&home, &caller, &[&repo.root]);
     facts.extend(
-        trust_lines(&home, &repo.project, &repo.root)
+        trust_lines(&home, &repo.project, &repo.root, told)
             .into_iter()
             .map(|l| ("trust", l)),
     );

@@ -348,8 +348,8 @@ fn bounded(text: &str, max: usize) -> String {
 
 /// The question dialog at the bottom of `screen`, if one is there: its
 /// footer is the screen's last line and offers enter and esc, numbered
-/// options 1 to n stand above it, and the question above them. Codex's
-/// folder-trust prompt is not a question (see [`crate::incident`]).
+/// options 1 to n stand above it, and the question above them. A
+/// folder-trust prompt is not a question (see [`crate::trust`]).
 #[must_use]
 pub fn parse(screen: &str) -> Option<Dialog> {
     let lines: Vec<&str> = screen.lines().collect();
@@ -360,7 +360,8 @@ pub fn parse(screen: &str) -> Option<Dialog> {
     }
     if lines
         .iter()
-        .any(|l| l.to_lowercase().contains("trust this folder"))
+        .map(|l| l.to_lowercase())
+        .any(|l| l.contains("trust this folder") || l.contains("trust this repository"))
     {
         return None;
     }

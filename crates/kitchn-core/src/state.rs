@@ -794,7 +794,12 @@ fn stalled_screen(agent: Agent, screen: &str) -> Option<&'static str> {
     let screen = screen.to_lowercase();
     match agent {
         Agent::Claude => {
-            (screen.contains("do you trust") || screen.contains("one you trust")).then_some("trust")
+            let has = |text| screen.contains(text);
+            (has("do you trust")
+                || has("one you trust")
+                || has("yes, i trust this folder")
+                || has("yes, i trust this repository"))
+            .then_some("trust")
         }
         Agent::Codex => {
             let lines = || {
@@ -1281,6 +1286,26 @@ mod tests {
             state_of(&home, &m, &center).ok(),
             Some(TaskState::Blocked("stalled".into()))
         );
+    }
+
+    #[test]
+    fn claude_s_trust_prompts_block() {
+        let (_t, home, wt) = setup();
+        let m = cook(&home, &wt);
+        for screen in [
+            " Trust this folder?\n\n │ /src/shop\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel",
+            " Trust this repository?\n\n │ /src/shop\n │ Opened from /wt/shop-1\n\n ❯ No, exit\n   Yes, I trust this repository\n\n enter to confirm · esc to cancel",
+        ] {
+            let trust = FakeRex {
+                status: Some(ProgramStatus::default()),
+                screen,
+            };
+            assert_eq!(
+                state_of(&home, &m, &trust).ok(),
+                Some(TaskState::Blocked("trust".into())),
+                "{screen}"
+            );
+        }
     }
 
     #[test]

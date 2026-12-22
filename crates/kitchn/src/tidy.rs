@@ -896,19 +896,24 @@ pub enum Reopened {
     Covered(Busy),
 }
 
-/// Brings a cook's open tab forward, answering a resume question left in
-/// it.
+/// Brings a cook's tab, open in `block`, forward, answering a trust prompt
+/// or a resume question left in it.
 fn bring_forward(
     home: &Home,
     rex: &RexCli,
-    id: &str,
+    meta: &TaskMeta,
     block: &kitchn_core::BlockId,
 ) -> Result<Reopened> {
     rex.focus(block)?;
-    println!("{id} is still open; brought its tab to the front");
+    println!("{} is still open; brought its tab to the front", meta.id);
     let Some(pane) = PaneLock::take(home, block)? else {
         return Ok(Reopened::Covered(Busy::Writer));
     };
+    let found = TaskMeta {
+        block: Some(block.clone()),
+        ..meta.clone()
+    };
+    crate::trust::accept_in(home, rex, &found, Some(&pane), std::time::Duration::ZERO);
     Ok(match crate::screen::settle(&pane, rex, block, OPEN_WAIT)? {
         Look::Free => Reopened::Forward,
         Look::Busy(busy) => Reopened::Covered(busy),
@@ -942,7 +947,7 @@ pub fn reopen_with(
     if let Some(block) = meta.block.as_ref()
         && rex.pane_exists(block)?
     {
-        return bring_forward(home, rex, id, block);
+        return bring_forward(home, rex, &meta, block);
     }
     // The house lock until the new tab is saved, so a dishwash cannot remove
     // the worktree under the reopened agent; the save starts from the record
@@ -951,7 +956,7 @@ pub fn reopen_with(
     let meta = match base(home, rex, &meta.id)? {
         Reopen::Focus(block) => {
             drop(lock);
-            return bring_forward(home, rex, id, &block);
+            return bring_forward(home, rex, &meta, &block);
         }
         Reopen::From(meta) => *meta,
     };
@@ -1027,6 +1032,7 @@ pub fn reopen_with(
     let Some(hold) = hold? else {
         return Ok(Reopened::Covered(Busy::Writer));
     };
+    crate::trust::accept_in(home, rex, &meta, Some(&hold), crate::trust::START_WAIT);
     match crate::screen::settle(&hold, rex, &pane.block, REOPEN_WAIT)? {
         Look::Free => {
             drop(hold);
@@ -1062,8 +1068,13 @@ mod tests {
             );
             let block =
                 kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
-            let got = bring_forward(&Home::new(dir.path().join("home")), &rex, "acme-c1", &block)
-                .unwrap_or_else(|e| unreachable!("{e:#}"));
+            let got = bring_forward(
+                &Home::new(dir.path().join("home")),
+                &rex,
+                &meta("acme-c1", Role::Cook),
+                &block,
+            )
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
             assert_eq!(got, came_to);
         }
     }

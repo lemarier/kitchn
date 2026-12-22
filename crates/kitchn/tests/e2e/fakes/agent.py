@@ -8,6 +8,12 @@ interactive agent goes idle and a headless one answers "Verdict: approve".
 Every run is logged to `agents.jsonl` with its brief, so tests can assert
 what each agent was told.
 
+A rule with "trust" makes an interactive agent ask whether to trust its
+folder before anything else, as both agents do: `true` names the repository's
+main checkout, a path names that folder instead. It waits for the keys, logs
+the option taken to `trusted.jsonl`, saves a yes in the agent's own settings
+under HOME (and does not ask again), and exits on a no.
+
 Steps of a rule's `do` list, in order:
   {"commit": "<file>"}            write the file and commit it; "message"
                                   replaces the usual one
@@ -186,6 +192,87 @@ def resume_question():
             return
 
 
+def pressed_key(seen):
+    """The pane's key after the first `seen`; None once the test is over."""
+    keys = os.path.join(os.environ["FAKE_REX_PANE"], "keys")
+    while os.path.isdir(HERE):
+        try:
+            with open(keys) as f:
+                pressed = f.read().split()
+        except FileNotFoundError:
+            pressed = []
+        if len(pressed) > seen:
+            return pressed[seen]
+        time.sleep(0.05)
+    return None
+
+
+def trusts(folder):
+    """Whether the agent's own settings trust `folder`."""
+    try:
+        if NAME == "claude":
+            with open(os.path.expanduser("~/.claude.json")) as f:
+                return folder in json.load(f)["projects"]
+        with open(os.path.expanduser("~/.codex/config.toml")) as f:
+            return f'[projects."{folder}"]' in f.read()
+    except FileNotFoundError:
+        return False
+
+
+def save_trust(folder):
+    if NAME == "claude":
+        with open(os.path.expanduser("~/.claude.json"), "w") as f:
+            json.dump({"projects": {folder: {"hasTrustDialogAccepted": True}}}, f)
+        return
+    os.makedirs(os.path.expanduser("~/.codex"), exist_ok=True)
+    with open(os.path.expanduser("~/.codex/config.toml"), "a") as f:
+        f.write(f'[projects."{folder}"]\ntrust_level = "trusted"\n')
+
+
+def trust_question(named, cwd):
+    """Asks whether to trust the folder until enter takes an option; whether
+    that was yes."""
+    main = os.path.dirname(git("-C", cwd, "rev-parse", "--path-format=absolute",
+                               "--git-common-dir"))
+    folder = main if named is True else named
+    if trusts(folder):
+        return True
+    linked = os.path.realpath(cwd) != os.path.realpath(main)
+    if NAME == "claude":
+        what = "repository" if linked else "folder"
+        options, at = ["No, exit", f"Yes, I trust this {what}"], 0
+        text = (["─" * 60, f" Trust this {what}?", "", f" │ {folder}"]
+                + ([f" │ Opened from {cwd}"] if linked else [])
+                + ["", " Files here can run code without asking. Learn more", ""])
+        mark, foot = " ❯ ", " enter to confirm · esc to cancel"
+    else:
+        options, at = ["1. Trust and continue", "2. Back to Agent Command Center"], 0
+        note = ["", "  Note: You’re in a subdirectory of a Git project. Trusting will apply to the",
+                "  repository root:", f"  {folder}"]
+        text = (["  Folder access", f"  {cwd if linked else folder}"]
+                + (note if linked else [])
+                + ["", "  Trust this folder? Codex can read, edit, and run files here.", ""])
+        mark, foot = "› ", "  enter continue · esc back · ⌃c quit"
+    seen = 0
+    while True:
+        print("\n" + "\n".join(text))
+        for n, option in enumerate(options):
+            print((mark if n == at else " " * len(mark)) + option)
+        print("\n" + foot, flush=True)
+        key, seen = pressed_key(seen), seen + 1
+        if key is None:
+            return False
+        if key == "down":
+            at = (at + 1) % len(options)
+        elif key == "enter":
+            log({"task": os.environ.get("KR_TASK", ""), "agent": NAME,
+                 "folder": folder, "chose": options[at]}, "trusted.jsonl")
+            yes = "rust" in options[at]
+            if yes:
+                save_trust(folder)
+            return yes
+
+
 def self_check(brief):
     """The report's Self-check field: one answer per `- **Label**:` question
     of the brief, so the fake reads the questions as a cook would."""
@@ -312,6 +399,8 @@ def main():
         }
     )
     if mode == "interactive":
+        if rule and rule.get("trust") and not trust_question(rule["trust"], cwd):
+            return 1
         draw_prompt()
         # Its brief is its first prompt: a turn, as both agents run it.
         if brief and os.environ.get("KR_TASK"):

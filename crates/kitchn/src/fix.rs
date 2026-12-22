@@ -532,6 +532,8 @@ fn relaunch(
         // A new round is not done until it says so again.
         meta.done = None;
     })?;
+    drop(lock);
+    crate::trust::accept_for_task(home, rex, &meta);
     Ok(meta)
 }
 

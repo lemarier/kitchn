@@ -81,7 +81,8 @@ of the rule's own, if it gives one), write `.kr-report.md` naming the head, run 
 through `kitchn statusline`, run the session-start hook that follows a
 compaction (its output goes to `compactions.jsonl`), run a subagent of its
 own through the subagent hooks (`subagents.jsonl`, `Kitchen::subagents`),
-draw a screen over its prompt, ask how to resume its conversation
+draw a screen over its prompt, ask first whether to trust its folder (a rule's
+`"trust"`; the answers go to `trusted.jsonl`), ask how to resume its conversation
 (`resumed.jsonl`, `Kitchen::resume_choices`), leave a `sleep` running
 in the worktree, report a status, or give a headless run its result; see the
 script's header. An

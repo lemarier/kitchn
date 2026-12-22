@@ -18,14 +18,18 @@ page, and `api .../reviews` lists the reviews posted. With a file
 its answer is lost. A `--jq` filter is not evaluated: such a
 call answers from `answers.json` (a list of {"args": [...], "out": "..."},
 matched when every listed word is in the call), else fails like gh with no
-network would.
+network would. kitchn's one status query (`query KitchnStatus`) answers from
+`pulls.json` and `default-branch.json`. A `gh-limit.json` makes GitHub refuse
+every call for its rate.
 """
 
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WRITES = {"create", "edit", "comment", "close", "reopen", "merge", "review"}
@@ -200,9 +204,90 @@ def reviews(endpoint):
     return 0
 
 
+def rollup(checks):
+    """`gh ... --json`'s list of checks as GraphQL's rollup of them."""
+    if not checks:
+        return None
+    ends = [c.get("conclusion") or c.get("state") for c in checks]
+    if any(e in ("FAILURE", "ERROR") for e in ends):
+        state = "FAILURE"
+    elif all(ends):
+        state = "SUCCESS"
+    else:
+        state = "PENDING"
+    return {"state": state, "contexts": {"totalCount": len(checks), "nodes": checks}}
+
+
+def pull_node(p):
+    """A pull request of `pulls.json` as kitchn's status query reads it."""
+    return {
+        "number": p["number"], "title": p.get("title", ""), "url": p.get("url", ""),
+        "state": p.get("state", "OPEN"), "isDraft": p.get("isDraft", False),
+        "headRefOid": p["headRefOid"], "headRefName": p.get("headRefName", ""),
+        "isCrossRepository": p.get("isCrossRepository", False),
+        "reviewDecision": p.get("reviewDecision"), "mergeable": p.get("mergeable", "UNKNOWN"),
+        "additions": p.get("additions", 0), "deletions": p.get("deletions", 0),
+        "changedFiles": p.get("changedFiles", 0),
+        "latestReviews": {"nodes": p.get("latestReviews", [])},
+        "statusCheckRollup": rollup(p.get("statusCheckRollup")),
+    }
+
+
+def status(argv):
+    """Answers kitchn's one status query from `pulls.json` and
+    `default-branch.json` ({"name", "oid", "checks"}): exit 1 beside the
+    answer when it names a pull request there is none of, as gh does."""
+    fields = api_parts(argv)[1]
+    query = fields["query"]
+    pulls = fixture("pulls.json")
+    main = fixture("default-branch.json") or {"name": "main", "oid": "0" * 40, "checks": []}
+    repo = {
+        "defaultBranchRef": {"name": main["name"], "target": {
+            "oid": main["oid"], "statusCheckRollup": rollup(main["checks"])}},
+        "pullRequests": {"nodes": [pull_node(p) for p in pulls if p.get("state") == "OPEN"]},
+    }
+    errors = []
+    for number in map(int, re.findall(r"\bp(\d+):pullRequest\(", query)):
+        found = next((p for p in pulls if p["number"] == number), None)
+        repo[f"p{number}"] = pull_node(found) if found else None
+        if not found:
+            errors.append({"type": "NOT_FOUND", "path": ["repository", f"p{number}"],
+                           "message": f"Could not resolve to a PullRequest with the number of {number}."})
+    for alias in re.findall(r"\b(b\d+):pullRequests\(", query):
+        of = [p["number"] for p in pulls if p.get("headRefName") == fields[alias]]
+        repo[alias] = {"nodes": [{"number": n} for n in of[-1:]]}
+    answer = {"data": {"repository": repo}}
+    if errors:
+        answer["errors"] = errors
+    if "-i" in argv:
+        print("HTTP/2.0 200 OK\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4999\r\n"
+              f"X-Ratelimit-Reset: {int(time.time()) + 3600}\r\n\r")
+    print(json.dumps(answer))
+    return 1 if errors else 0
+
+
+def limited(argv):
+    """With a `gh-limit.json` ({"status", "headers", "message"}), GitHub
+    refuses every call that reaches it, as gh shows it; else None."""
+    limit = fixture("gh-limit.json")
+    if not limit or argv[:1] in (["auth"], ["config"]):
+        return None
+    if "-i" in argv:
+        heads = "".join(f"{k}: {v}\r\n" for k, v in limit["headers"].items())
+        print(f"HTTP/2.0 {limit['status']} Refused\n{heads}\r")
+        print(json.dumps({"message": limit["message"]}))
+    sys.stderr.write(f"gh: {limit['message']} (HTTP {limit['status']})\n")
+    return 1
+
+
 def main():
     argv = sys.argv[1:]
     append("gh-calls.jsonl", {"argv": argv, "token": os.environ.get("GH_TOKEN", "")})
+    refused = limited(argv)
+    if refused is not None:
+        return refused
+    if argv[:1] == ["api"] and "query KitchnStatus(" in api_parts(argv)[1].get("query", ""):
+        return status(argv)
     answered = accounts_call(argv)
     if answered is not None:
         return answered

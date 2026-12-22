@@ -295,11 +295,33 @@ pub fn on_path(program: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
+/// Holds the worktree list of the repository `dir` is in until dropped:
+/// taken around each `git worktree add` and `remove`. Git reads every
+/// worktree's record while it adds one, and fails on one that another git is
+/// writing or deleting. The lock is on git's own folder, so it leaves no
+/// file, and other kitchn commands wait for it too.
+///
+/// # Errors
+/// When `dir` is in no repository, or its folder cannot be locked.
+pub fn hold_worktrees(dir: &Path) -> Result<fs::File> {
+    let common = run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        Some(dir),
+    )?;
+    let common = Path::new(common.trim());
+    let held = fs::File::open(common).with_context(|| format!("opening {}", common.display()))?;
+    held.lock()
+        .with_context(|| format!("locking {}", common.display()))?;
+    Ok(held)
+}
+
 /// A cook's worktree on a new branch. With git-cow it is a copy-on-write clone
 /// of a warm extra checkout, so build output costs no disk until a build changes
 /// it; `KR_NO_COW=1` makes a plain worktree.
 pub fn cook_worktree(repo: &Repo, path: &Path, branch: &str, base: &str) -> Result<()> {
     let p = path.display().to_string();
+    let _held = hold_worktrees(&repo.root)?;
     if std::env::var_os("KR_NO_COW").is_none() && on_path("git-cow") {
         // git-cow passes options it does not know (-q, --detach) to plain git
         // worktree add, so give it only -b, the path and the commit.

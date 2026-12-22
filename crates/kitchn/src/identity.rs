@@ -75,20 +75,20 @@ impl Sources for System {
     }
 
     fn api(&self, login: &str, path: &str) -> Option<String> {
-        if !valid_login(login) {
-            return None;
-        }
+        let account = crate::github_budget::Account::login(login)?;
         let token = self.token(login)?;
-        let out = Command::new(&self.gh)
-            .args(["api", path, "--hostname", "github.com"])
-            .env("GH_TOKEN", token)
-            .env_remove("GITHUB_TOKEN")
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        crate::github_budget::guarded_as(&account, || {
+            let out = Command::new(&self.gh)
+                .args(["api", path, "--hostname", "github.com"])
+                .env("GH_TOKEN", token)
+                .env_remove("GITHUB_TOKEN")
+                .output()?;
+            if !out.status.success() {
+                anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+        .ok()
     }
 
     fn git_config(&self, key: &str) -> Option<String> {
@@ -135,7 +135,7 @@ pub enum AccountPick {
 }
 
 /// Whether `slug` is `owner/repo` and safe in an API path.
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     let ok = |s: &str| {
         !s.is_empty()
             && s != "."

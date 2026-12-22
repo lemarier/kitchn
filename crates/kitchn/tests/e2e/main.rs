@@ -15,6 +15,7 @@ mod delivery;
 mod disk;
 mod failed_start;
 mod fix_race;
+mod gh_calls;
 mod github;
 mod human_output;
 mod identity;

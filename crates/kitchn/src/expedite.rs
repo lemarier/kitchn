@@ -375,6 +375,7 @@ fn detached_worktree(repo: &Repo, wt: &Path, head: &CommitSha) -> Result<()> {
         kitchn_core::private::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    let _held = crate::repo::hold_worktrees(&repo.root)?;
     repo.git(&[
         "worktree",
         "add",

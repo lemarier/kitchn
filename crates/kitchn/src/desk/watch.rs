@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::CHANGE_ENDED;
 use crate::change_head::{ChangeHead, ChangeState};
 use crate::expedite::{StartOpts, Started};
+use crate::github_status::{Tick, on_github};
 use crate::repo::Repo;
 use crate::util::now_utc;
 
@@ -210,13 +211,12 @@ pub enum Step {
 }
 
 /// What the watch does about a change whose latest review is `latest`
-/// (settled or not), now that the code host reports `change`.
+/// (settled or not), now that the code host reports it `state` at `head`.
 #[must_use]
-pub fn step(latest: &TaskMeta, settled: bool, change: &ChangeHead) -> Step {
-    match change.state {
-        ChangeState::Merged | ChangeState::Closed => Step::Ended(change.state),
+pub fn step(latest: &TaskMeta, settled: bool, state: ChangeState, head: &str) -> Step {
+    match state {
+        ChangeState::Merged | ChangeState::Closed => Step::Ended(state),
         ChangeState::Open => {
-            let head = change.head.as_str();
             if !settled
                 || latest.extra_str("head").as_deref() == Some(head)
                 || offered_head(latest).as_deref() == Some(head)
@@ -313,10 +313,10 @@ fn moved(
     ))
 }
 
-/// The heartbeat's pass: each reviewed change still watched is asked
-/// about once; a failure on one is reported and the rest go on. With
-/// `confirm` false it only says what it would do.
-pub fn heartbeat(home: &Home, rex: &RexCli, confirm: bool) {
+/// The heartbeat's pass: each reviewed change still watched is looked at
+/// once, GitHub's in `tick`; a failure on one is reported and the rest go
+/// on. With `confirm` false it only says what it would do.
+pub fn heartbeat(home: &Home, rex: &RexCli, confirm: bool, tick: &Tick) {
     let open = match home.open_tasks() {
         Ok((open, _)) => open,
         Err(e) => {
@@ -335,7 +335,7 @@ pub fn heartbeat(home: &Home, rex: &RexCli, confirm: bool) {
         let Some(repo) = repo.as_ref().filter(|r| r.slug == slug) else {
             continue;
         };
-        if let Err(e) = watch_one(home, rex, repo, number, &all, confirm) {
+        if let Err(e) = watch_one(home, rex, repo, number, &all, confirm, tick) {
             eprintln!("kitchn heartbeat: review of {slug} #{number}: {e}");
         }
     }
@@ -348,11 +348,27 @@ fn watch_one(
     number: u64,
     all: &[TaskMeta],
     confirm: bool,
+    tick: &Tick,
 ) -> Result<()> {
     let latest = all.last().context("no review")?;
     let settled = super::settled(home, rex, latest);
-    let change = repo.host.change_head(number)?;
-    match step(latest, settled, &change) {
+    let step = if on_github(&repo.slug) {
+        // Not in the copy: opened since, or GitHub did not answer (said once
+        // for the repository). The next tick looks again.
+        let Some(pull) = tick.status(&repo.slug).and_then(|s| s.pull(number)) else {
+            return Ok(());
+        };
+        step(
+            latest,
+            settled,
+            ChangeState::of_github(&pull.change.state)?,
+            &pull.change.head,
+        )
+    } else {
+        let change = repo.host.change_head(number)?;
+        step(latest, settled, change.state, change.head.as_str())
+    };
+    match step {
         Step::Nothing => Ok(()),
         Step::Ended(state) if !confirm => {
             println!("would settle the reviews of #{number}: it is {state}");
@@ -364,6 +380,8 @@ fn watch_one(
             Ok(())
         }
         Step::Moved(_) => {
+            // Its text and exact head, for the review: once per move.
+            let change = repo.host.change_head(number)?;
             let said = moved(home, rex, repo, latest, &change)?;
             crate::activity::note(home, latest, kitchn_core::ActivityKind::Event, &said);
             Ok(())
@@ -374,7 +392,6 @@ fn watch_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::change_head::CommitSha;
 
     fn review(head: &str, extra: serde_json::Value) -> TaskMeta {
         let mut m: TaskMeta = serde_json::from_value(serde_json::json!({
@@ -389,33 +406,17 @@ mod tests {
         m
     }
 
-    fn change(state: ChangeState, head: &str) -> ChangeHead {
-        ChangeHead {
-            number: 7,
-            title: String::new(),
-            body: String::new(),
-            url: String::new(),
-            state,
-            head: CommitSha::new(head).unwrap_or_else(|e| unreachable!("{e}")),
-            head_branch: "ana/x".into(),
-            base_branch: "main".into(),
-        }
-    }
-
     #[test]
     fn new_commits_after_a_settled_review_are_offered_once() {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         let m = review(&a, serde_json::json!({}));
+        assert_eq!(step(&m, true, ChangeState::Open, &a), Step::Nothing);
         assert_eq!(
-            step(&m, true, &change(ChangeState::Open, &a)),
-            Step::Nothing
-        );
-        assert_eq!(
-            step(&m, true, &change(ChangeState::Open, &b)),
+            step(&m, true, ChangeState::Open, &b),
             Step::Moved(b.clone())
         );
         assert_eq!(
-            step(&m, false, &change(ChangeState::Open, &b)),
+            step(&m, false, ChangeState::Open, &b),
             Step::Nothing,
             "a review still running is not read again"
         );
@@ -423,10 +424,7 @@ mod tests {
             &a,
             serde_json::json!({"second_read_offer": {"project": "shop", "q": 3, "head": b}}),
         );
-        assert_eq!(
-            step(&offered, true, &change(ChangeState::Open, &b)),
-            Step::Nothing
-        );
+        assert_eq!(step(&offered, true, ChangeState::Open, &b), Step::Nothing);
         assert_eq!(offered_head(&offered), Some(b));
     }
 
@@ -435,11 +433,11 @@ mod tests {
         let a = "a".repeat(40);
         let m = review(&a, serde_json::json!({}));
         assert_eq!(
-            step(&m, false, &change(ChangeState::Merged, &a)),
+            step(&m, false, ChangeState::Merged, &a),
             Step::Ended(ChangeState::Merged)
         );
         assert_eq!(
-            step(&m, true, &change(ChangeState::Closed, &a)),
+            step(&m, true, ChangeState::Closed, &a),
             Step::Ended(ChangeState::Closed)
         );
     }

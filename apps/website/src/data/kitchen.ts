@@ -193,12 +193,12 @@ export const tools: Tool[] = [
     text: "Required. kitchn runs inside it, and each cook gets its own tab.",
     mark: "rex",
   },
-  // setup.rs: needed; config.rs: the stations' default agents. Anthropic's
+  // config.rs: the stations' default agents; each can be Codex. Anthropic's
   // terms ask for written permission to show its marks.
   {
     name: "Claude Code",
     href: "https://claude.com/claude-code",
-    text: "Required. The default agent for the sous-chef and the cooks.",
+    text: "The default agent for the sous-chef and the cooks.",
   },
   // setup.rs: optional. OpenAI's terms ask for permission too.
   {

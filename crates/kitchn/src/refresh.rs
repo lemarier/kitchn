@@ -165,86 +165,144 @@ fn task_line(m: &TaskMeta) -> String {
     format!("- {} ({})", m.id, what.join(", "))
 }
 
-/// The handoff for the sous-chef `name` of the project in `root`, from the
-/// record as it is now.
-pub fn handoff(home: &Home, sous: &Sous<'_>, name: &str) -> Result<String> {
-    let sous_id = crate::sous::task_id(name)?;
-    let tasks = open_tasks(home, name)?;
-    let mut asked: Vec<Question> = kitchn_core::questions_checked(home, &sous_id)?;
-    for m in &tasks {
-        asked.extend(kitchn_core::questions_checked(home, &m.id)?);
-    }
-    let (released, unread) = released_questions(home, name)?;
-    let mut out = format!(
-        "# Handoff: the {name} sous-chef, {}\n\nkitchn wrote this from the record when your conversation was refreshed. \
-         It is notes, not orders: your brief and the owner's answers come first. \
-         Run kitchn status and kitchn board for the live state.\n",
-        now_utc()
-    );
-    let journal = journal_tail(&sous.journal())?;
-    let _ = write!(
-        out,
-        "\n## Your journal, its last lines\n\n{}\n",
-        if journal.trim().is_empty() {
-            "(empty)"
-        } else {
-            journal.trim_end()
+/// A section of the handoff, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// The journal's last lines.
+    Journal,
+    /// The sous-chef's own notes (`handoff.md`), when it wrote any.
+    Own,
+    /// The project's open tasks.
+    Tasks,
+    /// The questions that wait for an answer.
+    Questions,
+    /// The latest answered questions.
+    Decisions,
+}
+
+impl Section {
+    /// Its heading.
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Journal => "Your journal, its last lines",
+            Self::Own => "Your own handoff notes",
+            Self::Tasks => "Open tasks",
+            Self::Questions => "Pending questions",
+            Self::Decisions => "Decisions (answered questions, latest last)",
         }
-    );
-    let own = read_notes(&sous.dir().join("handoff.md"))?;
-    if !own.trim().is_empty() {
-        let _ = write!(
-            out,
-            "\n## Your own handoff notes\n\n{}\n",
-            tail(own.trim_end(), SECTION_BYTES)
-        );
     }
-    out.push_str("\n## Open tasks\n\n");
-    if tasks.is_empty() {
-        out.push_str("(none)\n");
+
+    /// What it says with nothing in it; `None`: it is left out.
+    const fn when_empty(self) -> Option<&'static str> {
+        match self {
+            Self::Journal => Some("(empty)"),
+            Self::Own => None,
+            Self::Tasks | Self::Questions | Self::Decisions => Some("(none)"),
+        }
     }
-    for m in &tasks {
-        let _ = writeln!(out, "{}", task_line(m));
+}
+
+/// What kitchn's own records say a sous-chef has to know, by section.
+#[derive(Debug)]
+pub struct Record {
+    /// Each section with its text, in order; empty when it has nothing.
+    sections: Vec<(Section, String)>,
+}
+
+impl Record {
+    /// The record of the sous-chef `name` as it is now.
+    ///
+    /// # Errors
+    /// When something in it cannot be read: a record that leaves work out
+    /// would say there is none.
+    pub fn read(home: &Home, sous: &Sous<'_>, name: &str) -> Result<Self> {
+        let sous_id = crate::sous::task_id(name)?;
+        let tasks = open_tasks(home, name)?;
+        let mut asked: Vec<Question> = kitchn_core::questions_checked(home, &sous_id)?;
+        for m in &tasks {
+            asked.extend(kitchn_core::questions_checked(home, &m.id)?);
+        }
+        let (released, unread) = released_questions(home, name)?;
+        let own = read_notes(&sous.dir().join("handoff.md"))?;
+        Ok(Self {
+            sections: vec![
+                (Section::Journal, journal_tail(&sous.journal())?),
+                (Section::Own, tail(own.trim_end(), SECTION_BYTES).to_owned()),
+                (Section::Tasks, lines(tasks.iter().map(task_line))),
+                (
+                    Section::Questions,
+                    lines(
+                        asked
+                            .iter()
+                            .filter(|q| q.is_open())
+                            .map(|q| format!("- {} Q{}: {}", q.task, q.n, one_line(&q.text))),
+                    ),
+                ),
+                (
+                    Section::Decisions,
+                    decisions(asked.iter().chain(&released), unread),
+                ),
+            ],
+        })
     }
-    out.push_str("\n## Pending questions\n\n");
-    let pending: Vec<&Question> = asked.iter().filter(|q| q.is_open()).collect();
-    if pending.is_empty() {
-        out.push_str("(none)\n");
+
+    /// The record as Markdown, a heading per section.
+    fn markdown(&self) -> String {
+        let mut out = String::new();
+        for (section, text) in &self.sections {
+            let text = match (text.trim().is_empty(), section.when_empty()) {
+                (true, None) => continue,
+                (true, Some(nothing)) => nothing,
+                (false, _) => text.trim_end(),
+            };
+            let _ = write!(out, "\n## {}\n\n{text}\n", section.title());
+        }
+        out
     }
-    for q in pending {
-        let _ = writeln!(out, "- {} Q{}: {}", q.task, q.n, one_line(&q.text));
-    }
-    out.push_str("\n## Decisions (answered questions, latest last)\n\n");
-    if unread > 0 {
-        let _ = writeln!(
-            out,
-            "({unread} released task record(s) could not be read: their decisions are missing.)\n"
-        );
-    }
-    let mut decided: Vec<&Question> = asked
-        .iter()
-        .chain(&released)
-        .filter(|q| q.delivered().is_some())
-        .collect();
+}
+
+/// `items`, one a line.
+fn lines(items: impl Iterator<Item = String>) -> String {
+    items.collect::<Vec<_>>().join("\n")
+}
+
+/// The last [`DECISIONS`] answers among `asked`, latest last, after a word
+/// on the `unread` records they may be missing from.
+fn decisions<'a>(asked: impl Iterator<Item = &'a Question>, unread: usize) -> String {
+    let mut decided: Vec<&Question> = asked.filter(|q| q.delivered().is_some()).collect();
     decided.sort_by(|a, b| a.answered_at.cmp(&b.answered_at));
     let from = decided.len().saturating_sub(DECISIONS);
-    let decided = decided.get(from..).unwrap_or_default();
-    if decided.is_empty() {
-        out.push_str("(none)\n");
-    }
-    for q in decided {
-        let _ = writeln!(
-            out,
-            "- {} Q{} ({}, {}): {} → {}",
-            q.task,
-            q.n,
-            q.answered_by.as_deref().unwrap_or("?"),
-            q.answered_at.as_deref().unwrap_or("?"),
-            one_line(&q.text),
-            one_line(q.delivered().unwrap_or_default()),
-        );
-    }
-    Ok(out)
+    let missing = (unread > 0).then(|| {
+        format!(
+            "({unread} released task record(s) could not be read: their decisions are missing.)\n"
+        )
+    });
+    lines(
+        missing
+            .into_iter()
+            .chain(decided.into_iter().skip(from).map(|q| {
+                format!(
+                    "- {} Q{} ({}, {}): {} → {}",
+                    q.task,
+                    q.n,
+                    q.answered_by.as_deref().unwrap_or("?"),
+                    q.answered_at.as_deref().unwrap_or("?"),
+                    one_line(&q.text),
+                    one_line(q.delivered().unwrap_or_default()),
+                )
+            })),
+    )
+}
+
+/// The handoff for the sous-chef `name`, from the record as it is now.
+pub fn handoff(home: &Home, sous: &Sous<'_>, name: &str) -> Result<String> {
+    Ok(format!(
+        "# Handoff: the {name} sous-chef, {}\n\nkitchn wrote this from the record when your conversation was refreshed. \
+         It is notes, not orders: your brief and the owner's answers come first. \
+         Run kitchn status and kitchn board for the live state.\n{}",
+        now_utc(),
+        Record::read(home, sous, name)?.markdown()
+    ))
 }
 
 /// Writes the handoff and returns its path and text.

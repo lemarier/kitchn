@@ -169,8 +169,10 @@ there `kitchn fix --pr-threads` only shows the unresolved threads.
 - **Points.** Each unresolved thread, review text and page comment is a
   numbered point; an outdated thread is marked so. A bot's summary or
   walkthrough is left out. New words in a thread open its point again.
-- **Decisions.** The sous-chef is told once. `kitchn review` records each
-  point as fixed by a commit, rejected with a reason, or asked of you.
+- **One round per review.** The sous-chef is told once and runs
+  `kitchn fix <task> --pr-threads`: a fresh agent fixes each point in new
+  commits on top, rejects it with a reason, or asks you. A fourth round needs
+  `--again`.
 - **The board** shows "review: 6 points, 4 fixed, 1 rejected, 1 asks you" on
   the task.
 - **Replies.** Once every point is decided and the fixes are pushed,

@@ -137,9 +137,14 @@ if the cook skipped one.
 
 `kitchn fix <task>` starts a fresh agent on the cook's branch with the original
 brief, the previous report and the findings: the latest inspection by
-default, plus pull request review threads with `--pr-threads`, or your words
+default, what was said on the pull request with `--pr-threads`, or your words
 with `--note`. The old tab closes. It is refused while the cook is still
 working, and after two rounds unless you pass `--again`.
+
+When someone, or a review bot, reviews a cook's pull request on GitHub, the
+sous-chef hears of it and offers one round for it. Each point is fixed,
+rejected with a reason or asked about, and the replies go out only on your own
+yes: see [reviews of your own pull requests](/docs/reference/review-desk/#reviews-of-your-own-pull-requests).
 
 `kitchn reopen <task>` brings a closed cook's conversation back in a new tab
 instead.

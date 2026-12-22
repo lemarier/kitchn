@@ -318,7 +318,8 @@ time. A task left out makes the command exit 1, though the others landed.
 ### `kitchn fix`
 
 A fresh agent fixes a cook's branch from inspections, a review, pull request
-threads or your note. At most two rounds without `--again`.
+threads or your note. At most two rounds without `--again`, and three on
+the pull request's reviews.
 
 ```sh
 kitchn fix [options] <task>
@@ -328,9 +329,9 @@ kitchn fix [options] <task>
 | --- | --- |
 | `--agent <claude\|codex>` | Default: the cook's. |
 | `--from <task>` | A task whose output holds findings. Repeatable. |
-| `--pr-threads` | Add the open pull request's unresolved review threads. |
+| `--pr-threads` | What people and bots said on the open pull request. On GitHub: each point no round took yet, one round per review ([`kitchn review`](#kitchn-review)); without `--from`, no inspection is read. Elsewhere it adds the unresolved threads. |
 | `--note <text>` | A note from you. |
-| `--again` | Allow a third round or more. |
+| `--again` | Allow a third round or more (a fourth on reviews), and give a review's undecided points another. |
 | `--quick` | A mechanical order (rebase, squash, docs, report, tidy-up), given with `--note`: a fresh agent at the `quick` station (its agent when set, else the cook's) does only that, reads no findings (`--from` and `--pr-threads` are refused), starts no inspection, and counts as no fix round. |
 
 ### `kitchn review`

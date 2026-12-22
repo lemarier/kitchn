@@ -140,6 +140,7 @@ fn state(p: &Point) -> String {
         None if p.resolved => "resolved on GitHub".to_owned(),
         None => match p.round {
             None => "new".to_owned(),
+            Some(super::round::ADOPTION) => "in its first brief, not decided".to_owned(),
             Some(r) => format!("in fix round {r}, not decided"),
         },
         Some(Decision::Fixed { commit, .. }) => {

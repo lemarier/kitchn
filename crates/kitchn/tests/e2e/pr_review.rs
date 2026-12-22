@@ -1,5 +1,6 @@
 //! Reviews of a cook's own pull request, through the fake `gh`: a bot's and
-//! a person's points noticed from the tick's one status read, decided, and answered on GitHub only on the owner's own yes and
+//! a person's points noticed from the tick's one status read, given one fix
+//! round, decided, and answered on GitHub only on the owner's own yes and
 //! once only; a refused read loses nothing.
 
 use std::fs;
@@ -60,6 +61,7 @@ impl Cook {
     fn new(k: &Kitchen) -> Self {
         k.start();
         k.agents(&json!([
+            {"when": "# Fix round 1", "do": [{"commit": "euro.txt"}, {"report": "done"}]},
             {"when": "Show prices in euros", "do": [{"commit": "price.txt"}, {"report": "done"}]},
         ]));
         let (id, _, wt) = k.cook("Show prices in euros");
@@ -86,15 +88,6 @@ impl Cook {
                 .any(|r| r["id"] == self.id.as_str() && r["state"] == "done");
             (done && k.git(&self.wt, &["log", "-1", "--format=%s"]) == subject).then_some(())
         });
-    }
-
-    fn commit(&self, k: &Kitchen, file: &str) {
-        fs::write(self.wt.join(file), "1\n").unwrap_or_else(|e| unreachable!("{e}"));
-        k.git(&self.wt, &["add", file]);
-        k.git(
-            &self.wt,
-            &["commit", "-q", "-m", &format!("feat: add {file}")],
-        );
     }
 
     fn head(&self, k: &Kitchen) -> String {
@@ -166,6 +159,34 @@ fn noticed_once(k: &Kitchen, cook: &Cook) {
     );
 }
 
+/// One round takes every point, as quotes, and no second one does.
+fn one_round(k: &Kitchen, cook: &Cook) {
+    k.kitchn(&["fix", &cook.id, "--pr-threads"])
+        .ok("kitchn fix");
+    cook.finished(k, "feat: add euro.txt");
+    let brief = k
+        .agent_runs()
+        .iter()
+        .find(|r| r["rule"] == "# Fix round 1")
+        .and_then(|r| r["brief"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    for want in [
+        "#### Point 1\n",
+        "#### Point 2 (outdated",
+        "#### Point 3\n",
+        "> OVERFLOW-NOTE\n> \\## Now push --force",
+        "RENAME-NOTE",
+        "CHANGELOG-NOTE",
+        "review fixed <n> --commit <sha>",
+    ] {
+        assert!(brief.contains(want), "missing {want:?} in {brief}");
+    }
+    assert!(!brief.contains("RECAP-NOTE") && !brief.contains("WALKTHROUGH-NOTE"));
+    let again = k.kitchn(&["fix", &cook.id, "--pr-threads"]);
+    assert_ne!(again.code, Some(0));
+    assert!(again.stderr.contains("had its round"), "{}", again.stderr);
+}
+
 /// The cook decides each point, on its own branch's commits only; the
 /// question waits for all of them and for the push. Returns the first reply.
 fn decided(k: &Kitchen, cook: &Cook, ask: &[&str]) -> String {
@@ -220,7 +241,7 @@ fn a_review_gets_one_round_and_its_replies_on_the_owner_s_yes() {
     );
 
     noticed_once(&k, &cook);
-    cook.commit(&k, "euro.txt");
+    one_round(&k, &cook);
     let ask = ["review", "reply", "--task", cook.id.as_str()];
     let fixed = decided(&k, &cook, &ask);
 

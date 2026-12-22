@@ -3,9 +3,9 @@
 //!
 //! The heartbeat learns from the tick's one status read that something was
 //! said ([`crate::github_status::Activity`]) and only then reads it
-//! ([`watch`], [`github`]). `kitchn review` records for each point
-//! whether it was fixed, rejected or waits for the owner ([`command`]).
-//! The replies go out
+//! ([`watch`], [`github`]). `kitchn fix --pr-threads` hands the points that
+//! had no round yet to a fresh agent ([`round`]), which records for each
+//! whether it was fixed, rejected or waits for the owner ([`command`]). The replies go out
 //! behind the review desk's gate, on the owner's own yes ([`reply`]).
 //!
 //! `tasks/<cook>/review.json` holds the points. Whoever changes it holds
@@ -15,6 +15,7 @@
 pub mod command;
 pub mod github;
 pub mod reply;
+pub mod round;
 pub mod watch;
 
 use std::collections::BTreeSet;
@@ -163,7 +164,7 @@ pub struct Point {
     pub said: Vec<Said>,
     /// Whether its thread is resolved.
     pub resolved: bool,
-    /// The fix round it was given to.
+    /// The fix round it was given to; [`round::ADOPTION`] for a first brief.
     pub round: Option<u32>,
     /// What was decided.
     pub decision: Option<Decision>,

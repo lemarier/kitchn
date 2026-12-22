@@ -35,10 +35,16 @@ Its finish steps are replaced by the ones at the end of this brief.
 
 {{ f.text }}
 {% endfor %}{% if threads %}
-### Open review threads on PR #{{ pr }}
+{% if points %}### The review of PR #{{ pr }}
+
+{% include "parts/review-points.md" %}
+Below, quoted, is each point given to this round, as its author wrote it.
 
 {{ threads }}
-{% endif %}{% if note %}
+{% else %}### Open review threads on PR #{{ pr }}
+
+{{ threads }}
+{% endif %}{% endif %}{% if note %}
 ### From the owner
 
 {{ note }}

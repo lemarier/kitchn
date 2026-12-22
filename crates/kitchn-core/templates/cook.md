@@ -24,7 +24,7 @@ what this pull request needs, and if the lower one needs a change, stop and
 say so.
 {% endif %}
 - Read its review threads and CI state, address what is still open, and say
-  in your report what you did for each thread.
+  in your report what you did for each thread. Record it too, as below.
 - Pushes go only to the pull request's own head branch, never forced, and
   only through the sous-chef once {{ owner }} says yes. Do not rebase, amend
   or reword commits that are already on the pull request.
@@ -34,6 +34,9 @@ say so.
   what the author should apply.
 {% endif %}- CI: {{ adopted.ci }}
 
+### Its review's points
+
+{% include "parts/review-points.md" %}
 {% endif %}## Your role
 
 {{ role_card }}

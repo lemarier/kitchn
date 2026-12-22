@@ -372,11 +372,38 @@ const NEWS_LIMIT: Duration = Duration::from_secs(60);
 /// this long.
 pub const PASS_LIMIT: Duration = Duration::from_secs(480);
 
+/// When a pass last tried this project, in milliseconds since 1970.
+fn tried_file(home: &Home, name: &str) -> PathBuf {
+    Sous::new(home, name).dir().join("tried")
+}
+
+/// What [`tried_file`] says; 0 when no pass has, or it does not read.
+fn last_tried(home: &Home, name: &str) -> u64 {
+    fs::read_to_string(tried_file(home, name))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Records that a pass tries this project now.
+fn note_tried(home: &Home, name: &str) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("reading the clock")?
+        .as_millis();
+    let file = tried_file(home, name);
+    kitchn_core::private::create_dir_all(Sous::new(home, name).dir())
+        .and_then(|()| kitchn_core::private::write(&file, now.to_string()))
+        .with_context(|| format!("writing {}", file.display()))
+}
+
 /// Runs `exe souschef ensure --cause <cause>` for each project, each in its
 /// own process (one account and lock each) and for at most `each`, none
 /// past `until`. Gives what failed: a stuck project is stopped and named,
-/// and the next one runs.
+/// and the next one runs. The one tried longest ago goes first, so projects
+/// that use up a pass every time cannot keep the others from theirs.
 fn ensure_each(
+    home: &Home,
     projects: &[(String, PathBuf)],
     exe: &str,
     cause: &str,
@@ -391,11 +418,21 @@ fn ensure_each(
             .spawn()?;
         crate::bounded::wait(&mut child, until.min(Instant::now() + each))
     };
-    projects
-        .iter()
+    let mut order: Vec<_> = projects.iter().collect();
+    order.sort_by_cached_key(|(name, _)| last_tried(home, name));
+    order
+        .into_iter()
         .filter_map(|(name, root)| {
             if Instant::now() >= until {
-                return Some(format!("{name}: skipped, the pass ran out of time"));
+                return Some(format!(
+                    "{name}: skipped, the pass ran out of time; it goes first in the next one, \
+                     or run kitchn souschef ensure -C {}",
+                    root.display()
+                ));
+            }
+            // Before it runs, so that one that never ends counts too.
+            if let Err(e) = note_tried(home, name) {
+                eprintln!("kitchn: {name}: its place in the next pass: {e:#}");
             }
             match run(root) {
                 Ok(Ended::Exited(s)) if s.success() => None,
@@ -457,6 +494,7 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
         }
     }
     failed.extend(ensure_each(
+        &home,
         &projects,
         &crate::launch::kitchn_exe(),
         cause_arg,
@@ -713,11 +751,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (projects, exe) = stuck_then_fine(tmp.path());
         let until = Instant::now() + Duration::from_secs(60);
-        let failed = ensure_each(&projects, &exe, "sweep", Duration::from_secs(1), until);
+        let home = Home::new(tmp.path().join("home"));
+        // Long enough for the second to run on a busy machine.
+        let each = Duration::from_secs(5);
+        let failed = ensure_each(&home, &projects, &exe, "sweep", each, until);
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(
             failed[0].starts_with("stuck: ") && failed[0].contains("did not finish in time"),
             "{failed:?}"
+        );
+        assert!(
+            last_tried(&home, "stuck") > 0,
+            "its turn counts all the same"
         );
         let ran = fs::read_to_string(tmp.path().join("ran")).unwrap_or_default();
         assert_eq!(
@@ -733,10 +778,42 @@ mod tests {
     fn a_pass_out_of_time_names_the_projects_it_skips() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (projects, exe) = stuck_then_fine(tmp.path());
-        let failed = ensure_each(&projects, &exe, "sweep", PROJECT_LIMIT, Instant::now());
+        let home = Home::new(tmp.path().join("home"));
+        let now = Instant::now();
+        let failed = ensure_each(&home, &projects, &exe, "sweep", PROJECT_LIMIT, now);
         assert_eq!(failed.len(), 2, "{failed:?}");
         assert!(failed.iter().all(|f| f.contains("skipped")), "{failed:?}");
         assert!(!tmp.path().join("ran").exists(), "nothing ran");
+    }
+
+    #[test]
+    fn the_project_tried_longest_ago_goes_first() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let exe = tmp.path().join("kitchn");
+        crate::test_exe::write(
+            &exe,
+            &format!(
+                "#!/bin/sh\nbasename \"$6\" >> '{}'\n",
+                tmp.path().join("ran").display()
+            ),
+        );
+        let projects = ["a", "b", "c", "d"].map(|n| (n.to_owned(), tmp.path().join(n)));
+        let pass = |until| {
+            let exe = exe.display().to_string();
+            ensure_each(&home, &projects, &exe, "sweep", PROJECT_LIMIT, until)
+        };
+        // A pass that reached a and b only, which come first by name.
+        for name in ["a", "b"] {
+            assert!(note_tried(&home, name).is_ok());
+        }
+        // One out of time tries nobody, so nobody loses their turn by it.
+        assert_eq!(pass(Instant::now()).len(), 4);
+        assert_eq!(last_tried(&home, "c"), 0);
+
+        assert!(pass(Instant::now() + PROJECTS_LIMIT).is_empty());
+        let ran = fs::read_to_string(tmp.path().join("ran")).unwrap_or_default();
+        assert_eq!(ran.lines().collect::<Vec<_>>(), ["c", "d", "a", "b"]);
     }
 
     /// A house with an open `eu` sous-chef in `block:1`, watch.pid naming

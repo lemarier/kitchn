@@ -46,16 +46,19 @@ Once a new version is installed, by `kitchn update`, `install.sh` or
   program keeps the binary it started with, so kitchn closes the old board's
   pane and opens a new one in its place, and starts the watcher again.
   `kitchn update` and `just install` do it at once; after any other install,
-  the watcher's next keep-alive pass does, within a minute. What was
-  restarted is printed, and kept in each sous-chef's activity feed and in
-  `watch.log`. An answer half typed on a board is lost when it restarts. A
-  board you started yourself with `kitchn board` is left alone: quit it and
-  start it again.
+  the watcher's next keep-alive pass does. A pass starts every minute, and
+  takes longer to finish with many projects. What was restarted is printed,
+  and kept in each sous-chef's activity feed and in `watch.log`. An answer
+  half typed on a board is lost when it restarts. A board you started
+  yourself with `kitchn board` is left alone: quit it and start it again.
 
-  A project that takes more than two minutes is stopped, named and skipped,
-  and the others go on. If the new watcher does not come up within a minute,
-  kitchn says so: start it with `kitchn watch --background`. In both cases
-  the new version stays installed, and `kitchn update` ends with an error.
+  In a pass, a project that takes more than two minutes is stopped and named,
+  and the next one runs. All projects share four minutes: those not reached
+  by then are named too, and go first in the next pass. To retry one at once,
+  run `kitchn souschef ensure -C /path/to/project`. If the new watcher does
+  not come up within a minute, kitchn says so: start it with
+  `kitchn watch --background`. In all these cases the new version stays
+  installed, and `kitchn update` ends with an error.
 - Each sous-chef is told the notes it has not had yet, once. An open
   sous-chef gets them when the watcher starts, or at its next keep-alive
   sweep; a closed or switched-off one gets them in its opening message when

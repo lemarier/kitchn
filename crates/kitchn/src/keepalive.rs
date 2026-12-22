@@ -367,6 +367,10 @@ const PROJECT_LIMIT: Duration = Duration::from_secs(120);
 const PROJECTS_LIMIT: Duration = Duration::from_secs(240);
 /// How long telling the sous-chefs what's new may take in a pass.
 const NEWS_LIMIT: Duration = Duration::from_secs(60);
+/// How long a whole pass may take: the limits above, the watcher's restart
+/// and a margin. Whoever waits for `kitchn souschef ensure --all` waits
+/// this long.
+pub const PASS_LIMIT: Duration = Duration::from_secs(480);
 
 /// Runs `exe souschef ensure --cause <cause>` for each project, each in its
 /// own process (one account and lock each) and for at most `each`, none

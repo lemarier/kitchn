@@ -97,6 +97,7 @@ mod tidy;
 mod time_use;
 mod todo;
 mod trust;
+mod update;
 mod usage;
 mod util;
 mod verdict;
@@ -502,6 +503,13 @@ enum Command {
         /// Only what came after this version.
         #[arg(long)]
         since: Option<String>,
+    },
+    /// Replace this kitchn with the latest release, checked against its
+    /// checksum, then restart the boards and the watcher on it.
+    Update {
+        /// Only say whether there is a newer release.
+        #[arg(long)]
+        check: bool,
     },
     /// Append one of the watcher's events, redacted, to watch.log. Run by
     /// the watcher, not by hand.
@@ -1640,6 +1648,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Rebase { task } => rebase::run_rebase(task.as_deref()),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
+        Command::Update { check } => update::run(check),
         Command::Watch(w) => watch::run(w.background, w.relay),
         Command::WatchLog { level, text } => watch::run_log(level, &text),
         Command::WatchUnread { block } => watch::run_unread(&block),

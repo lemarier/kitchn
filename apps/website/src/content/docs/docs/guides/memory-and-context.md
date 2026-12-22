@@ -35,7 +35,11 @@ Who writes decides what happens:
 kitchn memory list                 # every file and the pending proposals
 kitchn memory accept <id>          # keep a proposal
 kitchn memory reject <id> --why "only true for the old build"
+kitchn memory forget <id>          # drop a fact that no longer holds
 ```
+
+`forget` also takes some of the fact's text instead of its id, and shows what
+it removed. Only you and the sous-chef can use it.
 
 On the board's Memory view, Enter accepts a proposal, `d` deletes an entry
 or rejects a proposal, and `e` opens a file in your editor.

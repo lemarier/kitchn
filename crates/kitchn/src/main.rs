@@ -262,7 +262,8 @@ enum Command {
         #[arg(short = 'C', default_value = ".", global = true)]
         dir: std::path::PathBuf,
     },
-    /// The project's memory: list it, or accept or reject a proposed fact.
+    /// The project's memory: list it, forget a fact, or accept or reject a
+    /// proposed one.
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
@@ -1170,6 +1171,18 @@ enum MemoryAction {
         #[arg(long)]
         why: Option<String>,
     },
+    /// Remove a kept fact that no longer holds, and show it (the sous-chef
+    /// or the owner). Text that several facts have is refused, with
+    /// their ids.
+    Forget {
+        /// Its id, as the list shows it, or some of its text.
+        #[arg(value_name = "ID|TEXT")]
+        fact: String,
+        /// Only in this role's file: all, cook, inspector, expediter,
+        /// commis, gardener or sous.
+        #[arg(long)]
+        role: Option<kitchn_core::MemoryFile>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1974,6 +1987,7 @@ fn run_memory(cmd: Command) -> Result<()> {
             } => memory::run_list(role, proposals, path, &dir),
             MemoryAction::Accept { id, edit } => memory::run_accept(&id, edit.as_deref(), &dir),
             MemoryAction::Reject { id, why } => memory::run_reject(&id, why.as_deref(), &dir),
+            MemoryAction::Forget { fact, role } => memory::run_forget(&fact, role, &dir),
         },
         _ => anyhow::bail!("not a memory command"),
     }

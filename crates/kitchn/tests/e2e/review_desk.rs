@@ -415,7 +415,7 @@ fn neither_the_sous_chef_the_watcher_nor_an_unknown_caller_posts() {
     // Rex not saying what a pane runs, kitchn cannot tell who answers.
     k.refuse("block call");
     let run = k.kitchn(&POST);
-    let why = "cannot tell who is answering";
+    let why = "cannot tell who is calling";
     refused(&k, "an unknown caller", run.code, &run.stderr, why);
 }
 

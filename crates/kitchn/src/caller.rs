@@ -265,7 +265,7 @@ fn seats(home: &Home, rex: &RexCli) -> Result<Vec<(Seat, Place)>> {
     for (seat, block, window) in panes {
         let runs = rex.pane_process(&block).with_context(|| {
             format!(
-                "cannot tell who is answering: Rex does not say what runs in {}; nothing answered",
+                "cannot tell who is calling: Rex does not say what runs in {}; nothing changed",
                 block.as_str()
             )
         })?;
@@ -294,7 +294,7 @@ pub fn my_seat(home: &Home, rex: &RexCli) -> Result<Seat> {
     let window = match &block {
         Some(b) => rex
             .window_of(b)
-            .context("cannot tell who is answering: Rex does not say which tab this is")?,
+            .context("cannot tell who is calling: Rex does not say which tab this is")?,
         None => None,
     };
     let here = Place {

@@ -584,13 +584,14 @@ own project.
 
 ### `kitchn memory`
 
-The project's memory: list it, or accept or reject a proposed fact. Accepting
-and rejecting are for the sous-chef or you.
+The project's memory: list it, forget a fact, or accept or reject a proposed
+one. Forgetting, accepting and rejecting are for the sous-chef or you.
 
 ```sh
 kitchn memory list [--role <role>] [--proposals]
 kitchn memory accept [--edit <text>] <id>
 kitchn memory reject [--why <text>] <id>
+kitchn memory forget [--role <role>] <id|text>
 ```
 
 | Subcommand | Does |
@@ -598,6 +599,7 @@ kitchn memory reject [--why <text>] <id>
 | `list` | Every file's entries and the pending proposals. `--role` shows one file; `--proposals` only the proposals. |
 | `accept <id>` | Keep a proposed fact; `--edit` keeps your wording instead. |
 | `reject <id>` | Drop a proposed fact; `--why` is noted in the proposer's feed. |
+| `forget <id\|text>` | Remove a kept fact, named by the id `list` shows or by some of its text, and show it. Text that several facts have is refused, with their ids; `--role` looks in one file. |
 
 Each takes `-C <dir>` from your terminal.
 

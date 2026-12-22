@@ -8,9 +8,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Config, Fact, Home, Memory, MemoryFile, Notes, Proposal, ProposalId, TaskId, TaskMeta,
+    Config, Fact, Home, Memory, MemoryFile, Notes, Proposal, ProposalId, RexCli, TaskId, TaskMeta,
     entry_line,
 };
+
+use sha2::{Digest as _, Sha256};
 
 use crate::human::{Cell, Look, Table, Tone};
 use crate::util::now_utc;
@@ -30,6 +32,17 @@ pub enum Caller {
 }
 
 impl Caller {
+    /// This process's caller, from where it runs ([`crate::caller::my_seat`]):
+    /// its parent processes, then its pane, and `KR_TASK` only last, so a
+    /// worker that unsets or changes it is still that worker.
+    ///
+    /// # Errors
+    /// When kitchn cannot tell who calls: nobody is taken for the owner.
+    pub fn here(home: &Home) -> Result<Self> {
+        let seat = crate::caller::my_seat(home, &RexCli::from_env())?;
+        Self::of(home, seat.task().as_deref())
+    }
+
     /// The caller named by `kr_task` (the value of `KR_TASK`).
     ///
     /// # Errors
@@ -358,6 +371,126 @@ pub fn run_reject(id: &str, why: Option<&str>, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A kept fact: the file it is in and its bullet there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// Its file.
+    pub file: MemoryFile,
+    /// Its bullet, as the file has it.
+    pub line: String,
+}
+
+impl Kept {
+    /// Its short id, as `kitchn memory list` shows it: six hex digits of a
+    /// hash of its file and bullet, so it holds as long as they do.
+    #[must_use]
+    pub fn id(&self) -> String {
+        let hash = Sha256::digest(format!("{}\0{}", self.file, self.line));
+        let digits = format!("{hash:x}");
+        digits.chars().take(6).collect()
+    }
+
+    /// `3fa2c1 in cook.md: <fact>`.
+    fn shown(&self) -> String {
+        let (_, _, fact) = entry_parts(&self.line);
+        format!("{} in {}: {fact}", self.id(), self.file.file_name())
+    }
+}
+
+/// The one kept fact `typed` names, in `only` or any file: by its id, else
+/// by its whole text, else by a part of its text (letter case ignored).
+///
+/// # Errors
+/// When the files cannot be read, `typed` is blank, or it names no fact or
+/// several, which are then listed: kitchn never picks one.
+pub fn find_kept(memory: &Memory, only: Option<MemoryFile>, typed: &str) -> Result<Kept> {
+    let wanted = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if wanted.is_empty() {
+        bail!("say which fact: its id (kitchn memory list) or some of its text");
+    }
+    let wanted = wanted.to_lowercase();
+    let mut kept: Vec<Kept> = Vec::new();
+    for f in memory.files()? {
+        if only.is_some_and(|o| o != f.file) {
+            continue;
+        }
+        for line in f.entries {
+            let one = Kept { file: f.file, line };
+            // The same bullet twice in a file is one fact.
+            if !kept.contains(&one) {
+                kept.push(one);
+            }
+        }
+    }
+    let text = |k: &Kept| entry_parts(&k.line).2.to_lowercase();
+    let by_id = |k: &Kept| k.id() == wanted;
+    let whole = |k: &Kept| text(k) == wanted;
+    let part = |k: &Kept| text(k).contains(&wanted);
+    let rules: [&dyn Fn(&Kept) -> bool; 3] = [&by_id, &whole, &part];
+    let found: Vec<&Kept> = rules
+        .iter()
+        .map(|rule| kept.iter().filter(|k| rule(k)).collect::<Vec<_>>())
+        .find(|found| !found.is_empty())
+        .unwrap_or_default();
+    match found.as_slice() {
+        [] => bail!(
+            "no kept fact has the id or text {typed:?} in {}: kitchn memory list shows them",
+            only.map_or("any file", MemoryFile::file_name)
+        ),
+        [one] => Ok((*one).clone()),
+        many => bail!(
+            "{typed:?} names {} facts; give one's id:\n{}",
+            many.len(),
+            many.iter()
+                .map(|k| format!("  {}", k.shown()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    }
+}
+
+/// Removes the fact `typed` names for `caller`: what it removed.
+///
+/// # Errors
+/// When `caller` is a worker, [`find_kept`] refuses, or the file cannot be
+/// written or changed meanwhile.
+pub fn forget_in(
+    memory: &Memory,
+    caller: &Caller,
+    only: Option<MemoryFile>,
+    typed: &str,
+) -> Result<Kept> {
+    match caller {
+        Caller::Owner | Caller::SousChef { .. } => {}
+        Caller::Worker(meta) => bail!(
+            "{} cannot forget a fact: the sous-chef or the owner does (kitchn ask, to propose it)",
+            meta.id
+        ),
+    }
+    let kept = find_kept(memory, only, typed)?;
+    memory.delete(kept.file, &kept.line)?;
+    // A fact remembered twice in a day is the same bullet twice.
+    while memory.read(kept.file)?.lines().any(|l| l == kept.line) {
+        memory.delete(kept.file, &kept.line)?;
+    }
+    Ok(kept)
+}
+
+/// `kitchn memory forget`.
+pub fn run_forget(typed: &str, only: Option<MemoryFile>, dir: &Path) -> Result<()> {
+    let home = Home::from_env()?;
+    let caller = Caller::here(&home)?;
+    let project = project(&home, &caller, dir)?;
+    let memory = open(&home, &project)?;
+    let gone = forget_in(&memory, &caller, only, typed)?;
+    println!(
+        "forgotten from {project}'s {}: {}",
+        gone.file.file_name(),
+        gone.line
+    );
+    Ok(())
+}
+
 /// One bullet of a memory file, `- 2026-12-02 (owner): <fact>`, as its
 /// date, source and fact; a bullet in another form is all fact.
 fn entry_parts(line: &str) -> (&str, &str, &str) {
@@ -379,8 +512,25 @@ fn counted(n: usize, one: &str, many: &str) -> String {
     }
 }
 
+/// A row for each fact of `f`: its id, date, source and text.
+fn fact_rows(table: &mut Table, f: &kitchn_core::MemoryFileState) {
+    for line in &f.entries {
+        let (date, source, fact) = entry_parts(line);
+        let kept = Kept {
+            file: f.file,
+            line: line.clone(),
+        };
+        table.row(vec![
+            Cell::new(kept.id()).tone(Tone::Dim),
+            Cell::new(date).tone(Tone::Dim),
+            Cell::new(source).tone(Tone::Dim),
+            Cell::new(fact),
+        ]);
+    }
+}
+
 /// What `kitchn memory list` prints: a summary, the proposals waiting for a
-/// decision, then each file's facts (source first, the fact last, cut to a
+/// decision, then each file's facts (id and source first, the fact last, cut to a
 /// terminal's width), the empty files on one line, and the next step.
 /// `folder` adds where the files are; `scope` (` -C <dir>`) goes into the
 /// suggested command when the list was read from another project.
@@ -474,15 +624,8 @@ pub fn listing(
             f.bytes,
             memory.cap()
         ));
-        let mut table = facts_in(2);
-        for e in &f.entries {
-            let (date, source, fact) = entry_parts(e);
-            table.row(vec![
-                Cell::new(date).tone(Tone::Dim),
-                Cell::new(source).tone(Tone::Dim),
-                Cell::new(fact),
-            ]);
-        }
+        let mut table = facts_in(3);
+        fact_rows(&mut table, f);
         out.extend(table.lines(look, 2));
     }
     if !empty.is_empty() {
@@ -855,6 +998,9 @@ mod tests {
             .first()
             .map(|p| p.id.to_string())
             .unwrap_or_default();
+        let fact = find_kept(&memory, None, "a")
+            .map(|k| k.id())
+            .unwrap_or_default();
         assert_eq!(
             all,
             format!(
@@ -862,7 +1008,7 @@ mod tests {
                  \n\
                  TO REVIEW\n  {id}  cook.md  from kitchen-i7 (cook)  now  b\n\
                  \n\
-                 ALL.MD  4 / 4096 B\n  a\n\
+                 ALL.MD  4 / 4096 B\n  {fact}  a\n\
                  \n\
                  empty: cook.md · inspector.md · expediter.md · commis.md · gardener.md · sous.md\n\
                  \n\
@@ -876,6 +1022,104 @@ mod tests {
         assert_eq!(
             list(&memory, Some(MemoryFile::Inspector), true),
             "kitchen: no proposal waits"
+        );
+    }
+
+    /// A house with three facts, two of them about the build.
+    fn remembering() -> (tempfile::TempDir, Home, Memory) {
+        let (tmp, home, memory) = setup();
+        for (file, line) in [
+            (MemoryFile::All, "- 2026-12-02 (owner): Run just check"),
+            (
+                MemoryFile::Cook,
+                "- 2026-12-03 (owner): run just check first",
+            ),
+            (MemoryFile::Cook, "- 2026-12-04 (owner): prices are cents"),
+            // Remembered twice.
+            (MemoryFile::Cook, "- 2026-12-04 (owner): prices are cents"),
+        ] {
+            memory
+                .append(file, line)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        (tmp, home, memory)
+    }
+
+    #[test]
+    fn a_fact_is_forgotten_by_its_id_or_its_text() {
+        let (_tmp, _home, memory) = remembering();
+        let sous = Caller::SousChef {
+            project: "kitchen".into(),
+        };
+        // Some of its text, in any case.
+        let gone =
+            forget_in(&memory, &sous, None, "PRICES  are").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(gone.file, MemoryFile::Cook);
+        assert_eq!(gone.line, "- 2026-12-04 (owner): prices are cents");
+        assert_eq!(
+            memory.read(MemoryFile::Cook).unwrap_or_default(),
+            "- 2026-12-03 (owner): run just check first\n"
+        );
+        // The id the list shows.
+        let shown = list(&memory, Some(MemoryFile::Cook), false);
+        let id = shown
+            .lines()
+            .find(|l| l.contains("just check first"))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(id.len(), 6, "{shown}");
+        forget_in(&memory, &Caller::Owner, None, &id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(memory.read(MemoryFile::Cook).unwrap_or_default(), "");
+        assert_eq!(
+            memory.read(MemoryFile::All).unwrap_or_default(),
+            "- 2026-12-02 (owner): Run just check\n"
+        );
+    }
+
+    #[test]
+    fn text_that_names_several_facts_is_refused_with_their_ids() {
+        let (_tmp, _home, memory) = remembering();
+        let err = |only, typed| {
+            find_kept(&memory, only, typed)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        let both = err(None, "just");
+        assert!(both.contains("names 2 facts"), "{both}");
+        for file in [
+            "in all.md: Run just check",
+            "in cook.md: run just check first",
+        ] {
+            assert!(both.contains(file), "{both}");
+        }
+        // One file, or the whole of one fact, singles it out.
+        assert!(find_kept(&memory, Some(MemoryFile::Cook), "just").is_ok());
+        assert_eq!(
+            find_kept(&memory, None, "run just check")
+                .ok()
+                .map(|k| k.file),
+            Some(MemoryFile::All)
+        );
+        assert!(err(None, "no such").contains("no kept fact"));
+        assert!(err(Some(MemoryFile::Sous), "just").contains("in sous.md"));
+        assert!(err(None, "  ").contains("say which fact"));
+        // A date or a source is no part of a fact.
+        assert!(err(None, "2026-12-02").contains("no kept fact"));
+    }
+
+    #[test]
+    fn a_worker_forgets_nothing() {
+        let (_tmp, home, memory) = remembering();
+        let cook = Caller::Worker(Box::new(task(&home, "kitchen-i7", Role::Cook)));
+        let err = forget_in(&memory, &cook, None, "prices").err();
+        assert!(err.is_some_and(|e| e.to_string().contains("kitchen-i7 cannot forget")),);
+        assert!(
+            memory
+                .read(MemoryFile::Cook)
+                .unwrap_or_default()
+                .contains("prices are cents")
         );
     }
 
@@ -898,7 +1142,7 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(list(&memory, Some(MemoryFile::All), false).contains(fact));
         let narrow = Look {
-            width: Some(40),
+            width: Some(48),
             ..Look::plain(NOW, "/nowhere")
         };
         let cut = listing(

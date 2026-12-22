@@ -44,8 +44,12 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// Attached ones are read whatever their number.
 const OPEN_LIMIT: usize = 50;
 
-/// The most attached pull requests, and branches looked up, in one query.
+/// The most attached pull requests, and branches looked up, in one query;
+/// more take another ([`Wants::batches`]).
 const NAMED_LIMIT: usize = 100;
+
+/// How long a pull request asked about by number stays in the query.
+const ASKED_FOR_SECS: u64 = 24 * 3600;
 
 /// How old a copy its reader takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,14 +58,19 @@ pub enum Freshness {
     Tick,
     /// The owner asked to read it now.
     Asked,
+    /// `kitchn ci`'s: a tick old at most, so that whoever follows checks
+    /// asks GitHub no more often than the heartbeat, and nothing while it
+    /// runs.
+    Follower,
 }
 
 impl Freshness {
     /// The age, in seconds, at which GitHub is asked again.
-    const fn max_age(self) -> u64 {
+    pub const fn max_age(self) -> u64 {
         match self {
             Self::Tick => TICK_SECS - TICK_SLACK_SECS,
             Self::Asked => ASKED_SECS,
+            Self::Follower => TICK_SECS,
         }
     }
 
@@ -71,7 +80,7 @@ impl Freshness {
     const fn heeds_failures(self) -> bool {
         match self {
             Self::Tick => false,
-            Self::Asked => true,
+            Self::Asked | Self::Follower => true,
         }
     }
 }
@@ -135,15 +144,46 @@ impl Status {
 struct Failed {
     at: u64,
     why: String,
+    /// Whether the account was paused: its budget knows until when, so this
+    /// holds no later read back.
+    #[serde(default)]
+    paused: bool,
 }
 
-/// The file: the last answer, and the last failure since.
+/// The file: the last answer, the last failure since, and what the next
+/// query takes along.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Stored {
     status: Option<Status>,
+    /// Pull requests asked about by number, and when.
+    asked: BTreeMap<u64, u64>,
     /// The last read, when it failed.
     failed: Option<Failed>,
+}
+
+impl Stored {
+    /// Has the next queries take pull request `number` along, and drops
+    /// those nobody asked about for a day. Whether anything changed: a
+    /// follower asks every few seconds, and an hour's precision is enough.
+    fn ask_for(&mut self, number: u64, now: u64) -> bool {
+        let missing = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.pulls.get(&number) == Some(&None));
+        let since = |at: u64| now.checked_sub(at);
+        let noted = self
+            .asked
+            .get(&number)
+            .is_some_and(|at| since(*at).is_some_and(|age| age < 3600));
+        if missing || noted {
+            return false;
+        }
+        self.asked
+            .retain(|_, at| since(*at).is_some_and(|age| age < ASKED_FOR_SECS));
+        self.asked.insert(number, now);
+        true
+    }
 }
 
 /// What a reader gets: the copy, and why it is not as fresh as asked for.
@@ -188,15 +228,43 @@ impl Wants {
         }
         wants
     }
+
+    /// What each query names: [`NAMED_LIMIT`] of each at most, in as many
+    /// queries as that takes, so that none is left out. Always one, for the
+    /// default branch and the open pull requests.
+    fn batches(&self) -> Vec<(Vec<u64>, Vec<&str>)> {
+        let numbers: Vec<u64> = self.numbers.iter().copied().collect();
+        let branches: Vec<&str> = self.branches.iter().map(String::as_str).collect();
+        let mut numbers = numbers.chunks(NAMED_LIMIT);
+        let mut branches = branches.chunks(NAMED_LIMIT);
+        let mut batches = Vec::new();
+        loop {
+            let batch = (numbers.next(), branches.next());
+            if batch == (None, None) && !batches.is_empty() {
+                return batches;
+            }
+            let (n, b) = batch;
+            batches.push((
+                n.unwrap_or_default().to_vec(),
+                b.unwrap_or_default().to_vec(),
+            ));
+        }
+    }
 }
 
 /// Reads `host`'s repository: the house's copy when it is fresh enough,
-/// else GitHub's answer, kept for the next reader.
+/// else GitHub's answer, kept for the next reader. The reads of the next
+/// day take pull request `asking` along, whatever its state.
 ///
 /// # Errors
 /// When `host` is not GitHub, or the house cannot be read or written.
 /// GitHub not answering is no error: [`Reading::trouble`] says so.
-pub fn read(home: &Home, host: &CodeHost, fresh: Freshness) -> Result<Reading> {
+pub fn read(
+    home: &Home,
+    host: &CodeHost,
+    fresh: Freshness,
+    asking: Option<u64>,
+) -> Result<Reading> {
     let CodeHost::GitHub { slug, gh } = host else {
         bail!("{} is not on GitHub", host.repo());
     };
@@ -206,16 +274,14 @@ pub fn read(home: &Home, host: &CodeHost, fresh: Freshness) -> Result<Reading> {
         &file,
         fresh,
         now,
+        asking,
         || {
             let (open, _) = home.open_tasks()?;
             Ok(Wants::of(&open, slug, |root, branch| {
                 crate::heartbeat::pushed_head(root, branch).is_some()
             }))
         },
-        |wants| {
-            github_budget::check_status(gh)?;
-            ask(host, gh, slug, wants, now)
-        },
+        |wants| ask(slug, wants, now, |fields| send(host, gh, fields)),
     )
 }
 
@@ -225,20 +291,28 @@ fn read_with(
     file: &Path,
     fresh: Freshness,
     now: u64,
+    asking: Option<u64>,
     wants: impl FnOnce() -> Result<Wants>,
     fetch: impl FnOnce(&Wants) -> Result<Status>,
 ) -> Result<Reading> {
     let _lock = lock(file)?;
     let mut stored = load(file)?;
+    if let Some(n) = asking
+        && stored.ask_for(n, now)
+    {
+        replace(file, &stored)?;
+    }
     let recent = |age: Option<u64>| age.is_some_and(|age| age < fresh.max_age());
     if recent(stored.status.as_ref().and_then(|s| s.age(now))) {
+        // A read that failed since is said: an answer clears it.
         return Ok(Reading {
             status: stored.status,
-            trouble: None,
+            trouble: stored.failed.map(|f| f.why),
         });
     }
     if let Some(f) = stored.failed.as_ref()
         && fresh.heeds_failures()
+        && !f.paused
         && recent(now.checked_sub(f.at))
     {
         return Ok(Reading {
@@ -246,24 +320,29 @@ fn read_with(
             status: stored.status,
         });
     }
-    let trouble = match fetch(&wants()?) {
+    let mut wants = wants()?;
+    wants.numbers.extend(stored.asked.keys());
+    let trouble = match fetch(&wants) {
         Ok(status) => {
+            // No use asking again for what does not exist.
+            stored
+                .asked
+                .retain(|n, _| status.pulls.get(n) != Some(&None));
             stored.status = Some(status);
             stored.failed = None;
             None
         }
-        // The account's budget says until when, for every repository.
-        Err(e) if e.is::<Paused>() => {
-            return Ok(Reading {
-                status: stored.status,
-                trouble: Some(e.to_string()),
-            });
-        }
         Err(e) => {
-            let why = format!("GitHub did not answer: {e:#}");
+            let paused = e.is::<Paused>();
+            let why = if paused {
+                e.to_string()
+            } else {
+                format!("GitHub did not answer: {e:#}")
+            };
             stored.failed = Some(Failed {
                 at: now,
                 why: why.clone(),
+                paused,
             });
             Some(why)
         }
@@ -329,31 +408,41 @@ pub(crate) fn replace(file: &Path, content: &impl Serialize) -> Result<()> {
     fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))
 }
 
-/// Asks GitHub, in one query.
-fn ask(host: &CodeHost, gh: &Path, slug: &str, wants: &Wants, now: u64) -> Result<Status> {
+/// Asks GitHub, in one query unless the tasks name more than it takes.
+/// `send` runs one with its fields and gives the answer. When any fails the
+/// whole read does: a status half old would be dated as new.
+fn ask(
+    slug: &str,
+    wants: &Wants,
+    now: u64,
+    mut send: impl FnMut(&[String]) -> Result<String>,
+) -> Result<Status> {
     let (owner, name) = slug.split_once('/').context("odd repository name")?;
-    // The newest, should there ever be more.
-    let numbers: Vec<u64> = wants
-        .numbers
-        .iter()
-        .rev()
-        .take(NAMED_LIMIT)
-        .copied()
-        .collect();
-    let branches: Vec<&str> = wants
-        .branches
-        .iter()
-        .take(NAMED_LIMIT)
-        .map(String::as_str)
-        .collect();
-    let mut fields = vec![format!("o={owner}"), format!("n={name}")];
-    fields.extend(
-        branches
-            .iter()
-            .enumerate()
-            .map(|(i, b)| format!("b{i}={b}")),
-    );
-    fields.push(format!("query={}", query(&numbers, branches.len())));
+    let mut status = Status::default();
+    for (i, (numbers, branches)) in wants.batches().into_iter().enumerate() {
+        let mut fields = vec![format!("o={owner}"), format!("n={name}")];
+        fields.extend(
+            branches
+                .iter()
+                .enumerate()
+                .map(|(i, b)| format!("b{i}={b}")),
+        );
+        let lead = i == 0;
+        fields.push(format!("query={}", query(&numbers, branches.len(), lead)));
+        let more = parse(&send(&fields)?, &branches, now)?;
+        if lead {
+            status = more;
+        } else {
+            status.pulls.extend(more.pulls);
+            status.by_branch.extend(more.by_branch);
+        }
+    }
+    Ok(status)
+}
+
+/// Sends one query through `gh`, keeping the account's budget.
+fn send(host: &CodeHost, gh: &Path, fields: &[String]) -> Result<String> {
+    github_budget::check_status(gh)?;
     let mut args = vec![
         "api",
         "-i",
@@ -361,7 +450,7 @@ fn ask(host: &CodeHost, gh: &Path, slug: &str, wants: &Wants, now: u64) -> Resul
         crate::code_host::GITHUB_HOST,
         "graphql",
     ];
-    for f in &fields {
+    for f in fields {
         args.extend(["-f", f.as_str()]);
     }
     let out = host.gh_output(&args, LIMIT)?;
@@ -376,24 +465,28 @@ fn ask(host: &CodeHost, gh: &Path, slug: &str, wants: &Wants, now: u64) -> Resul
     if answer.body.trim().is_empty() {
         bail!("{}", stderr.trim());
     }
-    parse(answer.body, &branches, now)
+    Ok(answer.body.to_owned())
 }
 
-/// The query for the default branch, the open pull requests, those named
+/// The query for the default branch and the open pull requests (in the
+/// `lead` one of several), the pull requests named
 /// in `numbers`, and the pull request of each of `branches` branches
 /// (`$b0`, `$b1`…).
-fn query(numbers: &[u64], branches: usize) -> String {
+fn query(numbers: &[u64], branches: usize, lead: bool) -> String {
     let mut q = String::from("query KitchnStatus($o:String!,$n:String!");
     // Writing to a String does not fail.
     for i in 0..branches {
         let _ = write!(q, ",$b{i}:String!");
     }
-    let _ = write!(
-        q,
-        "){{repository(owner:$o,name:$n){{
+    q.push_str("){repository(owner:$o,name:$n){");
+    if lead {
+        let _ = write!(
+            q,
+            "
   defaultBranchRef{{name target{{oid ... on Commit{{statusCheckRollup{{...Rollup}}}}}}}}
   pullRequests(states:OPEN,first:{OPEN_LIMIT},orderBy:{{field:UPDATED_AT,direction:DESC}}){{nodes{{...Pull}}}}"
-    );
+        );
+    }
     for n in numbers {
         let _ = write!(q, "\n  p{n}:pullRequest(number:{n}){{...Pull}}");
     }
@@ -672,7 +765,7 @@ impl Tick {
                 continue;
             }
             let host = crate::ci::host_for(home, meta);
-            let status = match read(home, &host, Freshness::Tick) {
+            let status = match read(home, &host, Freshness::Tick, None) {
                 Ok(Reading {
                     status,
                     trouble: None,
@@ -849,14 +942,14 @@ mod tests {
 
     #[test]
     fn the_query_names_each_pull_request_and_passes_branches_as_variables() {
-        let q = query(&[12, 7], 2);
+        let q = query(&[12, 7], 2, true);
         assert!(q.starts_with(
             "query KitchnStatus($o:String!,$n:String!,$b0:String!,$b1:String!){repository("
         ));
         assert!(q.contains("p12:pullRequest(number:12)") && q.contains("p7:pullRequest(number:7)"));
         assert!(q.contains("b1:pullRequests(headRefName:$b1,"));
         assert_eq!(q.matches('{').count(), q.matches('}').count());
-        assert!(!query(&[], 0).contains("$b0"));
+        assert!(!query(&[], 0, true).contains("$b0"));
     }
 
     fn at(read_at: u64) -> Status {
@@ -878,6 +971,7 @@ mod tests {
             file,
             fresh,
             now,
+            None,
             || Ok(Wants::default()),
             |_| {
                 asked.set(asked.get() + 1);
@@ -926,6 +1020,96 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_copy_says_that_a_later_read_failed() {
+        let tmp = ok(tempfile::tempdir());
+        let file = tmp.path().join("shop.json");
+        reading(&file, Freshness::Tick, 1000, Ok(()));
+        reading(&file, Freshness::Asked, 1060, Err("no network"));
+        let (got, asks) = reading(&file, Freshness::Tick, 1061, Ok(()));
+        assert_eq!((got.status, asks), (Some(at(1000)), 0));
+        let why = "GitHub did not answer: no network";
+        assert_eq!(got.trouble.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn a_paused_read_is_carried_too_and_holds_no_later_one_back() {
+        let tmp = ok(tempfile::tempdir());
+        let file = tmp.path().join("shop.json");
+        let stored = Stored {
+            status: Some(at(1000)),
+            asked: BTreeMap::new(),
+            failed: Some(Failed {
+                at: 1270,
+                why: "paused".into(),
+                paused: true,
+            }),
+        };
+        ok(replace(&file, &stored));
+        let (got, asks) = reading(&file, Freshness::Follower, 1271, Ok(()));
+        assert_eq!((got.trouble.as_deref(), asks), (Some("paused"), 0));
+        let (got, asks) = reading(&file, Freshness::Follower, 1300, Ok(()));
+        assert_eq!((got.trouble, asks), (None, 1));
+    }
+
+    #[test]
+    fn every_attached_pull_request_is_asked_about_however_many() {
+        let wants = Wants {
+            numbers: (1..=250).collect(),
+            branches: (0..101).map(|i| format!("ana/{i}")).collect(),
+        };
+        let mut sent = Vec::new();
+        let answer_to = |fields: &[String]| {
+            let q = fields.last().cloned().unwrap_or_default();
+            let mut repo = serde_json::Map::new();
+            if q.contains("defaultBranchRef") {
+                repo.insert(
+                    "defaultBranchRef".into(),
+                    serde_json::json!({"name": "main", "target": {"oid": "d00d", "statusCheckRollup": null}}),
+                );
+                // Open and attached: the same one twice.
+                repo.insert(
+                    "pullRequests".into(),
+                    serde_json::json!({"nodes": [pull(250, &serde_json::Value::Null)]}),
+                );
+            }
+            for n in (1..=250).filter(|n| q.contains(&format!("p{n}:pullRequest("))) {
+                repo.insert(format!("p{n}"), pull(n, &serde_json::Value::Null));
+            }
+            for i in (0..100).filter(|i| q.contains(&format!("b{i}:pullRequests("))) {
+                repo.insert(format!("b{i}"), serde_json::json!({"nodes": []}));
+            }
+            answer(&repo.into())
+        };
+        let s = ok(ask("acme/shop", &wants, 5, |fields| {
+            sent.push(fields.len());
+            Ok(answer_to(fields))
+        }));
+        // The names, the branches and the query of each.
+        assert_eq!(sent, [103, 4, 3]);
+        assert!((1..=250).all(|n| s.pull(n).is_some()));
+        assert_eq!((s.pulls.len(), s.by_branch.len()), (250, 101));
+        assert_eq!((s.read_at, s.default_branch.is_some()), (5, true));
+
+        // One of them failing fails the read.
+        let mut left = 1;
+        let half = ask("acme/shop", &wants, 5, |fields| {
+            if left == 0 {
+                bail!("no network");
+            }
+            left -= 1;
+            Ok(answer_to(fields))
+        });
+        assert!(half.is_err());
+        // Nothing attached still reads the repository, once.
+        assert_eq!(Wants::default().batches(), [(vec![], vec![])]);
+        let hundred = Wants {
+            numbers: (1..=100).collect(),
+            ..Wants::default()
+        };
+        assert_eq!(hundred.batches().len(), 1);
+    }
+
+    #[test]
     fn a_copy_that_does_not_read_is_asked_for_again() {
         let tmp = ok(tempfile::tempdir());
         let file = tmp.path().join("shop.json");
@@ -933,6 +1117,41 @@ mod tests {
         let (got, asks) = reading(&file, Freshness::Tick, 1000, Ok(()));
         assert_eq!((got.status, asks), (Some(at(1000)), 1));
         assert_eq!(ok(load(&file)).status, Some(at(1000)));
+    }
+
+    #[test]
+    fn a_pull_request_asked_about_is_in_the_next_queries_for_a_day() {
+        let tmp = ok(tempfile::tempdir());
+        let file = tmp.path().join("shop.json");
+        let read = |now: u64, asking: Option<u64>, exists: bool| {
+            let mut named = None;
+            ok(read_with(
+                &file,
+                Freshness::Follower,
+                now,
+                asking,
+                || Ok(Wants::default()),
+                |wants| {
+                    named = Some(wants.numbers.iter().copied().collect::<Vec<_>>());
+                    let mut status = at(now);
+                    if !exists {
+                        status.pulls = wants.numbers.iter().map(|n| (*n, None)).collect();
+                    }
+                    Ok(status)
+                },
+            ));
+            named
+        };
+        assert_eq!(read(1000, None, true), Some(vec![]));
+        // Asking does not make GitHub answer sooner.
+        assert_eq!(read(1100, Some(7), true), None);
+        assert_eq!(read(1299, Some(7), true), None);
+        assert_eq!(read(1300, None, true), Some(vec![7]));
+        assert_eq!(read(1100 + 86_399, None, true), Some(vec![7]));
+        // Asked about 8 later, 7 is a day old and dropped.
+        assert_eq!(read(1100 + 90_000, Some(8), false), Some(vec![8]));
+        // #8 does not exist: it is not asked for again.
+        assert_eq!(read(1100 + 90_300, Some(8), true), Some(vec![]));
     }
 
     #[test]

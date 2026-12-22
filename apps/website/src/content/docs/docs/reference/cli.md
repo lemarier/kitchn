@@ -751,6 +751,25 @@ Which open issue to cook next, and why the others wait.
 kitchn next [-C <dir>] [--json]
 ```
 
+### `kitchn ci`
+
+A pull request's checks, or the default branch's, from the copy kitchn reads
+from GitHub every five minutes and shares with the board and every agent. It
+never asks GitHub more often than that, whoever runs it. GitHub only.
+
+```sh
+kitchn ci [<pr>] [--wait] [--timeout <minutes>] [-C <dir>]
+```
+
+It prints how many checks passed, run and failed, the failed ones with their
+link, and how old the copy is. When GitHub refuses calls for their rate, it
+says for how long kitchn makes none.
+
+| Option | Does |
+| --- | --- |
+| `--wait` | Wait until the pull request's checks end. Exits 0 when they pass or it is merged, 1 when one fails or it is closed. |
+| `--timeout <minutes>` | Give up waiting after this long (default 60), with exit code 124. |
+
 ### `kitchn wait`
 
 Wait until the tasks stop working. Without task ids, it waits on every open

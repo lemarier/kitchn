@@ -22,6 +22,7 @@ mod change_head;
 mod changes;
 mod check_runs;
 mod ci;
+mod ci_command;
 mod code_host;
 mod codex_session;
 mod context;
@@ -834,6 +835,24 @@ enum Command {
         limit: Option<u64>,
         /// Only these tasks (default: every open task).
         ids: Vec<String>,
+    },
+    /// The checks of the default branch, or of one pull request, from the copy
+    /// kitchn reads from GitHub every five minutes and shares: failed ones with
+    /// their link. Never asks GitHub more often than that. With --wait, exits 0
+    /// once they pass (or it is merged), 1 when one fails (or it is closed), 124
+    /// on timeout.
+    Ci {
+        /// The pull request (default: the default branch).
+        pr: Option<u64>,
+        /// Wait until its checks end.
+        #[arg(long, requires = "pr")]
+        wait: bool,
+        /// Give up waiting after this many minutes.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// A folder of the repository.
+        #[arg(short = 'C', long = "dir", default_value = ".")]
+        dir: std::path::PathBuf,
     },
     /// Wait until a process the task launched exits, instead of a sleep
     /// loop: prints its exit code (known for a kitchn job) and the last lines
@@ -1671,7 +1690,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Verdict { dir, number } => verdict::run(&dir, number),
         cmd @ Command::Research { .. } => run_research(cmd),
         cmd @ Command::Plan { .. } => run_plan(cmd),
-        cmd @ (Command::Wait { .. } | Command::WaitProc { .. }) => run_waits(cmd),
+        cmd @ (Command::Wait { .. } | Command::WaitProc { .. } | Command::Ci { .. }) => {
+            run_waits(cmd)
+        }
         Command::Deliver { id, pending } => match id {
             Some(id) if !pending => ops::deliver(&id),
             Some(_) | None => ops::deliver_pending(),
@@ -1754,10 +1775,21 @@ fn run_inspect(cmd: Command) -> Result<()> {
     })
 }
 
-/// `kitchn wait` and `kitchn wait-proc`.
+/// `kitchn wait`, `kitchn wait-proc` and `kitchn ci`.
 fn run_waits(cmd: Command) -> Result<()> {
     match cmd {
         Command::Wait { limit, ids } => ops::wait(limit, &ids),
+        Command::Ci {
+            pr,
+            wait,
+            timeout,
+            dir,
+        } => ci_command::run(&ci_command::Args {
+            dir: &dir,
+            pr,
+            wait,
+            timeout_minutes: timeout,
+        }),
         Command::WaitProc {
             pid,
             timeout,

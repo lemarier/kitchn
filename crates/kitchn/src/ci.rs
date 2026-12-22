@@ -315,7 +315,8 @@ fn fetch(home: &Home, meta: &TaskMeta, pr: u64) -> anyhow::Result<PrInfo> {
     if !crate::github_status::on_github(&meta.repo) {
         return host.change(pr, &now_utc());
     }
-    let read = crate::github_status::read(home, &host, crate::github_status::Freshness::Asked)?;
+    let read =
+        crate::github_status::read(home, &host, crate::github_status::Freshness::Asked, None)?;
     if let Some(why) = read.trouble {
         anyhow::bail!(why);
     }

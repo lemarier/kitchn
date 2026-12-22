@@ -58,7 +58,11 @@ fn five_minutes_pass(kr: &Path) {
         let mut stored: Value = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
         let at = stored["status"]["readAt"].as_u64().unwrap_or_default();
         stored["status"]["readAt"] = json!(at.saturating_sub(300));
-        fs::write(&path, stored.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+        // Whole at once: a `kitchn ci --wait` may be reading it.
+        let tmp = path.with_extension("test");
+        fs::write(&tmp, stored.to_string())
+            .and_then(|()| fs::rename(&tmp, &path))
+            .unwrap_or_else(|e| unreachable!("{e}"));
     }
 }
 
@@ -186,6 +190,108 @@ fn a_tick_asks_github_once_for_every_pull_request() {
     }
 }
 
+#[test]
+fn kitchn_ci_answers_from_the_heartbeats_read_and_waits_on_the_next() {
+    let k = Kitchen::on_github();
+    k.start();
+    let with = |ends: &[Option<&str>]| {
+        let mut p = pr(11, &"a".repeat(40), "ana/price", "main", "");
+        let checks = ends.iter().enumerate().map(|(i, end)| {
+            json!({"name": format!("check-{i}"), "status": if end.is_some() { "COMPLETED" } else { "IN_PROGRESS" },
+                "conclusion": end, "detailsUrl": format!("https://github.com/acme/shop/runs/{i}")})
+        });
+        p["statusCheckRollup"] = checks.collect();
+        serve(&k, &[p]);
+    };
+    let main = json!({"name": "main", "oid": "d".repeat(40), "checks": [
+        {"name": "test", "status": "COMPLETED", "conclusion": "FAILURE",
+         "detailsUrl": "https://github.com/acme/shop/runs/9"}]});
+    fs::write(k.fakes().join("default-branch.json"), main.to_string())
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    with(&[Some("SUCCESS"), None]);
+    let (id, _, wt) = k.cook("Show prices in euros");
+    k.kitchn(&["attach", &id, "11"]).ok("kitchn attach");
+    k.settle();
+
+    // The heartbeat's read answers everyone after it.
+    let before = k.gh_calls().len();
+    k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    let run = k.kitchn(&["ci"]).ok("kitchn ci");
+    assert!(
+        run.stdout
+            .contains("acme/shop main at ddddddd: 0 passed, 0 running, 1 failed (read "),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("failed: test https://github.com/acme/shop/runs/9"),
+        "{}",
+        run.stdout
+    );
+    let run = k
+        .kitchn_in(&wt, Some(&id), &["ci", "11"])
+        .ok("kitchn ci 11");
+    assert!(
+        run.stdout
+            .contains("acme/shop #11 at aaaaaaa: 1 passed, 1 running, 0 failed"),
+        "{}",
+        run.stdout
+    );
+    let run = k.kitchn(&["ci", "99"]);
+    assert_ne!(run.code, Some(0));
+    assert!(
+        run.stderr.contains("#99 is not in the last read"),
+        "{}",
+        run.stderr
+    );
+    // Out of time at once: what is known, and the timeout's code.
+    let run = k.kitchn(&["ci", "11", "--wait", "--timeout", "0"]);
+    assert_eq!(run.code, Some(124), "{}", run.stderr);
+    let one = |n| BTreeMap::from([("graphql status".to_owned(), n)]);
+    assert_eq!(tally(&k, before), one(1));
+
+    // Two waits, still waiting when the checks end; the next read, by
+    // whichever comes first, lets both go. Their timeout only bounds a bug.
+    let waits: Vec<_> = (0..2)
+        .map(|_| {
+            k.cmd()
+                .args(["ci", "--wait", "11", "--timeout", "5"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        })
+        .collect();
+    with(&[Some("SUCCESS"), Some("SUCCESS")]);
+    five_minutes_pass(&k.kr_home());
+    for wait in waits {
+        let out = wait
+            .wait_with_output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("2 passed, 0 running, 0 failed"), "{text}");
+    }
+    assert_eq!(tally(&k, before), one(2));
+    // That read asked for #99 too: there is none.
+    let run = k.kitchn(&["ci", "99"]);
+    assert!(
+        run.stderr.contains("has no pull request #99"),
+        "{}",
+        run.stderr
+    );
+
+    with(&[Some("SUCCESS"), Some("FAILURE")]);
+    five_minutes_pass(&k.kr_home());
+    let run = k.kitchn(&["ci", "--wait", "11"]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("failed: check-1 https://"),
+        "{}",
+        run.stdout
+    );
+}
+
 /// Changes the budget of gh's active account (the fake names none).
 fn budget(k: &Kitchen, change: impl FnOnce(&mut Value)) {
     let path = k.kr_home().join("github/budget/_active.json");
@@ -216,6 +322,9 @@ fn a_refusal_stops_every_process_until_github_takes_calls_again() {
     assert!(run.stderr.contains(said), "{}", run.stderr);
     // Neither the next tick nor another command asks again.
     k.kitchn(&["heartbeat", "--confirm"]).ok("heartbeat");
+    let run = k.kitchn(&["ci"]);
+    assert_ne!(run.code, Some(0));
+    assert!(run.stderr.contains(said), "{}", run.stderr);
     let run = k.kitchn(&["next"]);
     assert_eq!(run.code, Some(2));
     assert!(

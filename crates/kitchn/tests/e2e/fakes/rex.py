@@ -14,7 +14,8 @@ identify itself: every two seconds it writes `boards/<project>/<pane id>.json`
 under `KR_HOME` with its pane, its launch's `KR_BOARD_NONCE`, its pid and
 the kitchn binary it stands for, as that file was when it started.
 When a word of the command is listed in `quits` (next to it), the
-stand-in writes that once and exits, as a board that fails at once.
+stand-in writes that once and exits, as a board that fails at once. A
+stand-in also ends once the test process is gone.
 
 `fake-restore <block>` (the tests' own call) stops a pane's process and
 leaves it a login shell, as Rex restores a pane after a restart.
@@ -222,7 +223,13 @@ project = words[words.index("board") + 1] if "board" in words[:-1] else None
 s = os.stat(words[0])
 modified = [s.st_mtime_ns // 10**9, s.st_mtime_ns % 10**9]
 build = {"exe": words[0], "file": {"inode": s.st_ino, "size": s.st_size, "modified": modified}}
-while True:
+def harness_runs():
+    try:
+        os.kill(int(os.environ["E2E_HARNESS_PID"]), 0)
+    except ProcessLookupError:
+        return False
+    return True
+while harness_runs():
     if home and block and nonce and project:
         # Owner-only, as kitchn writes its home.
         for d in (os.path.join(home, "boards"), os.path.join(home, "boards", project)):
@@ -481,11 +488,12 @@ def main():
     argv = sys.argv[1:]
     code, out, err = 0, "", ""
     if argv[:1] == ["do"]:
-        # `rex do <script> --all`: the watcher runs until its pane closes.
+        # `rex do <script> --all`: the watcher runs until it is stopped, or
+        # until the test process that started it is gone.
         log(argv, 0)
         if argv[1:2] and argv[1].endswith(".lua"):
-            while True:
-                time.sleep(3600)
+            while harness_runs():
+                time.sleep(1)
         return 0
     with open(os.path.join(HERE, "state.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -506,6 +514,16 @@ def main():
     if err:
         sys.stderr.write(err + "\n")
     return code
+
+
+def harness_runs():
+    """Whether the test process (`E2E_HARNESS_PID`) runs: a killed one stops
+    nothing it started."""
+    try:
+        os.kill(int(os.environ["E2E_HARNESS_PID"]), 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def log(argv, code, err=""):

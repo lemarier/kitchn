@@ -36,7 +36,11 @@ need no seam of their own: `REX_BIN` points at the fake `rex`, and
 `PATH`.
 
 Dropping a `Kitchen` makes the fake Rex refuse new panes (a kitchn still running
-in the background then opens nothing) and stops every pane's process group.
+in the background then opens nothing), stops every pane's process group, then
+kills whatever still runs with the kitchen's path in its command line or
+environment, the watcher included, and fails the test if something survives.
+A test process that is killed drops nothing: the fake watcher and the boards'
+stand-ins end by themselves once that process is gone.
 
 ## The fakes
 
@@ -65,7 +69,7 @@ print nothing and do nothing (`Kitchen::unanswer`), so kitchn cannot tell
 whether a pane opened; a pane whose command has a word in `norun` (default
 `board`, a TUI that needs a terminal) runs a stand-in that, for a board, writes
 the record kitchn's board writes. The watcher (`kitchn watch`) runs in no
-pane; dropping a `Kitchen` stops it too.
+pane.
 
 **`claude` and `codex`** are one script (`agent.py`). It logs each run (agent,
 mode, task, working folder, arguments, brief and the subagent cap in its

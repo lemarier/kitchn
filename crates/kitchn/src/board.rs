@@ -3072,9 +3072,10 @@ mod tests {
         let args = answer_args("eu-sous", 33, "--help");
         let parsed = crate::Cli::try_parse_from(std::iter::once("kitchn".to_owned()).chain(args));
         let Ok(crate::Cli {
-            command: crate::Command::Answer {
-                question, id, text, ..
-            },
+            command:
+                crate::Command::Answer(crate::AnswerFlags {
+                    question, id, text, ..
+                }),
             ..
         }) = parsed
         else {

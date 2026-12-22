@@ -22,12 +22,14 @@ fn set(k: &Kitchen, extra: &Value) {
     fs::write(&config, settings.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
 }
 
-/// The cook's run of its agent.
+/// The cook's run of its agent, once it is logged: the agent starts in its
+/// pane after `kitchn` returns.
 fn cook_run(k: &Kitchen, id: &str) -> Value {
-    k.agent_runs()
-        .into_iter()
-        .find(|r| r["task"] == id && r["mode"] == "interactive")
-        .unwrap_or_else(|| unreachable!("no agent run for {id}: {:?}", k.agent_runs()))
+    wait_for(&format!("{id}'s agent"), || {
+        k.agent_runs()
+            .into_iter()
+            .find(|r| r["task"] == id && r["mode"] == "interactive")
+    })
 }
 
 #[test]

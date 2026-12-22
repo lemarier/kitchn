@@ -138,6 +138,7 @@ main > section + section::before {
 
 .top-inner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
@@ -193,6 +194,27 @@ main > section + section::before {
 
 .top nav .nav-install:hover {
   background: color-mix(in srgb, var(--ink) 85%, var(--bg));
+}
+
+/* The narrowest phones: a tighter nav stays beside the brand. With larger
+   text it wraps below. */
+@media (max-width: 24rem) {
+  .top-inner {
+    gap: 0.5rem;
+  }
+
+  .top nav {
+    gap: 0;
+    font-size: 0.9rem;
+  }
+
+  .top nav a {
+    padding-inline: 0.35rem;
+  }
+
+  .top nav .nav-install {
+    padding-inline: 0.6rem;
+  }
 }
 
 .bottom {
@@ -485,19 +507,28 @@ section h2 {
   }
 }
 
-/* The rail runs on into the next column's gap; the last role ends it. */
+/* The rail runs on into the gap only where another column follows: past the
+   row's last column it would widen the page. */
 .role-line > li::before {
   content: "";
   position: absolute;
   top: 0.35rem;
   left: 0;
-  right: -2rem;
+  right: 0;
   height: 1px;
   background: var(--line);
 }
 
-.role-line > li:last-child::before {
-  right: 0;
+@media (min-width: 52rem) {
+  .role-line > li:nth-child(odd):not(:last-child)::before {
+    right: -2rem;
+  }
+}
+
+@media (min-width: 68rem) {
+  .role-line > li:not(:last-child)::before {
+    right: -2rem;
+  }
 }
 
 .role-line > li::after {

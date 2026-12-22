@@ -15,7 +15,9 @@
 //!
 //! - with an `origin` remote, branch tips origin lists now (`git ls-remote`);
 //!   a tracking ref left from an earlier fetch proves nothing. A remote that
-//!   does not answer keeps the task;
+//!   does not answer keeps the task. A squash merge leaves the commits on no
+//!   branch, so a pull request that merged or closed at a head with exactly
+//!   HEAD's files proves them too (`changes_of`, asked before the lock);
 //! - without one (a cook started in a repository with no remote), another
 //!   branch, a remote-tracking branch or a tag, never the worktree's own
 //!   branch, so the task stays until merged.
@@ -60,6 +62,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, RexCli, Role, TaskId, TaskMeta, TaskState, observe, stage};
 
+use crate::change_head::ChangeState;
+use crate::change_work::Files;
+use crate::code_host::CodeHost;
 use crate::launch::{kitchn_exe, spawn_detached};
 use crate::repo::{self, Repo};
 use crate::util::{now_utc, say};
@@ -80,6 +85,24 @@ pub enum Keep {
     Unreachable,
     /// Commits that are not on a branch of `origin`.
     Unpushed(u64),
+    /// Commits that are not on origin, and its pull request ended without
+    /// them.
+    PastChange {
+        /// How many.
+        ahead: u64,
+        /// The pull request.
+        number: u64,
+        /// Merged or closed.
+        state: ChangeState,
+    },
+    /// Commits that are not on origin, and its pull request, which may hold
+    /// them, could not be read.
+    ChangeUnread {
+        /// How many.
+        ahead: u64,
+        /// Why it was not read.
+        why: String,
+    },
     /// No `origin`: commits on no other branch, remote-tracking branch or tag.
     Unshared(u64),
     /// Git or the file system could not answer; nothing is proven.
@@ -112,6 +135,18 @@ impl fmt::Display for Keep {
             Self::Dirty => f.write_str("worktree has uncommitted or untracked changes"),
             Self::Unreachable => f.write_str("cannot reach origin to prove commits are pushed"),
             Self::Unpushed(n) => write!(f, "{n} commit(s) not on origin"),
+            Self::PastChange {
+                ahead,
+                number,
+                state,
+            } => write!(
+                f,
+                "{ahead} commit(s) not on origin, and PR #{number} is {state} without this work"
+            ),
+            Self::ChangeUnread { ahead, why } => write!(
+                f,
+                "{ahead} commit(s) not on origin, and its PR could not be read: {why}"
+            ),
             Self::Unshared(n) => write!(f, "{n} commit(s) on no other branch (no origin remote)"),
             Self::Unknown(why) => write!(f, "could not prove the work is safe: {why}"),
             Self::Unreadable(why) => {
@@ -134,6 +169,44 @@ impl fmt::Display for Keep {
 /// A ref that contains a worktree's HEAD, with the commit it pointed at.
 pub type Proof = Vec<(String, String)>;
 
+/// A pull request that ended holding a worktree's work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landed {
+    /// Its number.
+    number: u64,
+    /// The commit it ended at.
+    change_head: String,
+    /// The worktree's HEAD it was compared with: exactly the same files.
+    head: String,
+}
+
+/// What a task's pull request says of its worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChangeProof {
+    /// It ended holding the work.
+    Holds(Landed),
+    /// It ended without it.
+    Past {
+        /// Its number.
+        number: u64,
+        /// Merged or closed.
+        state: ChangeState,
+    },
+    /// It could not be read.
+    Unread(String),
+}
+
+/// What proves a worktree's HEAD safe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Evidence {
+    /// Branches origin listed.
+    Origin,
+    /// Local refs.
+    Local,
+    /// A pull request that ended with its files.
+    Change(Landed),
+}
+
 /// A worktree to remove: the checkout judged in it and the refs that
 /// contain its HEAD.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,9 +217,10 @@ pub struct Removal {
     pub head: String,
     /// The checkout judged: git dir, branch, HEAD.
     checkout: Checkout,
-    /// Whether the proof is origin's branches (else local refs).
-    origin: bool,
-    /// The refs (name, commit) that contained HEAD, sorted.
+    /// What kind of proof it is.
+    evidence: Evidence,
+    /// The refs (name, commit) that contained HEAD, sorted; for a pull
+    /// request, its number and head.
     pub proof: Proof,
 }
 
@@ -243,6 +317,8 @@ pub struct Inventory {
     pub open: Vec<TaskMeta>,
     /// Why the others could not.
     pub unreadable: Vec<String>,
+    /// What the tasks' pull requests say, read before the run.
+    changes: BTreeMap<TaskId, ChangeProof>,
     /// Worktree identities, resolved once.
     places: Places,
 }
@@ -314,6 +390,7 @@ impl Inventory {
                 .cloned()
                 .collect(),
             unreadable: self.unreadable.clone(),
+            changes: self.changes.clone(),
             places: self.places.clone(),
         }
     }
@@ -450,7 +527,7 @@ pub fn judge(meta: &TaskMeta, state: &TaskState, inventory: &Inventory) -> Plan 
     if let Some(why) = inventory.unreadable.first() {
         return Plan::Keep(Keep::Unreadable(why.clone()));
     }
-    match prove(wt) {
+    match prove(wt, inventory.changes.get(&meta.id)) {
         Ok(removal) => match not_its_checkout(meta, &removal.checkout) {
             Some(keep) => Plan::Keep(keep),
             None => Plan::Release {
@@ -808,20 +885,39 @@ fn proof_refs(wt: &Path, own: Option<&str>) -> std::result::Result<(bool, Proof)
 }
 
 /// The worktree's HEAD and the refs that contain it when nothing in it would
-/// be lost, else why it stays.
-fn prove(wt: &Path) -> std::result::Result<Removal, Keep> {
+/// be lost, else why it stays. `change` is what its pull request says, used
+/// only for commits origin's branches do not have.
+fn prove(wt: &Path, change: Option<&ChangeProof>) -> std::result::Result<Removal, Keep> {
     clean(wt)?;
     let checkout = checkout_of(wt)?;
     unlocked(&checkout)?;
     let head = checkout.head.clone();
     let (with_origin, refs) = proof_refs(wt, checkout.branch.as_deref())?;
     let ahead = count_not(wt, &head, &refs)?;
+    if ahead > 0 && !with_origin {
+        return Err(Keep::Unshared(ahead));
+    }
     if ahead > 0 {
-        return Err(if with_origin {
-            Keep::Unpushed(ahead)
-        } else {
-            Keep::Unshared(ahead)
-        });
+        return match change {
+            Some(ChangeProof::Holds(landed)) if landed.head == head => Ok(Removal {
+                worktree: wt.to_path_buf(),
+                head,
+                checkout,
+                proof: vec![(format!("PR #{}", landed.number), landed.change_head.clone())],
+                evidence: Evidence::Change(landed.clone()),
+            }),
+            // Read for another HEAD: it says nothing of this one.
+            Some(ChangeProof::Holds(_)) | None => Err(Keep::Unpushed(ahead)),
+            Some(ChangeProof::Past { number, state }) => Err(Keep::PastChange {
+                ahead,
+                number: *number,
+                state: *state,
+            }),
+            Some(ChangeProof::Unread(why)) => Err(Keep::ChangeUnread {
+                ahead,
+                why: why.clone(),
+            }),
+        };
     }
     let proof = containing(wt, &head, refs)?;
     if proof.is_empty() {
@@ -831,9 +927,84 @@ fn prove(wt: &Path) -> std::result::Result<Removal, Keep> {
         worktree: wt.to_path_buf(),
         head,
         checkout,
-        origin: with_origin,
+        evidence: if with_origin {
+            Evidence::Origin
+        } else {
+            Evidence::Local
+        },
         proof,
     })
+}
+
+/// The cook whose pull request holds the work in `meta`'s worktree: itself,
+/// or for an inspection its subject when it left it the worktree.
+fn cook_of(home: &Home, meta: &TaskMeta) -> Option<TaskMeta> {
+    match meta.role {
+        Role::Cook => Some(meta.clone()),
+        Role::Inspector => home
+            .load(meta.subject.as_ref()?)
+            .ok()
+            .filter(|c| c.role == Role::Cook && c.worktree == meta.worktree),
+        Role::Commis | Role::Gardener | Role::Expediter | Role::Drafter => None,
+    }
+}
+
+/// What the pull request of the cook in `wt` says of its HEAD, when it has
+/// one that ended.
+fn change_proof(host: &CodeHost, cook: &TaskMeta, wt: &Path) -> Option<ChangeProof> {
+    let number = crate::change_work::number_of(host, cook)?;
+    let head = match head_of(wt) {
+        Ok(head) => head,
+        Err(keep) => return Some(ChangeProof::Unread(keep.to_string())),
+    };
+    match crate::change_work::standing(host, number, wt, &head) {
+        Err(e) => Some(ChangeProof::Unread(crate::change_work::reason(&format!(
+            "{e:#}"
+        )))),
+        Ok(s) => match (s.state, s.files) {
+            (ChangeState::Open, _) => None,
+            (ChangeState::Merged | ChangeState::Closed, Files::Same) => {
+                Some(ChangeProof::Holds(Landed {
+                    number,
+                    change_head: s.head,
+                    head,
+                }))
+            }
+            (state @ (ChangeState::Merged | ChangeState::Closed), Files::Differ) => {
+                Some(ChangeProof::Past { number, state })
+            }
+        },
+    }
+}
+
+/// What the pull requests of the tasks to judge say, for those whose commits
+/// origin's branches lack. Read with no lock held, since a code host can be
+/// slow: a pull request that ended keeps its head, and the worktree's own
+/// HEAD is compared again under the lock.
+fn changes_of(
+    home: &Home,
+    ids: &[String],
+    host_of: &dyn Fn(&TaskMeta) -> CodeHost,
+) -> Result<BTreeMap<TaskId, ChangeProof>> {
+    let (tasks, _) = select(home, ids)?;
+    let mut changes = BTreeMap::new();
+    for meta in tasks {
+        let Some(wt) = meta.worktree.as_deref() else {
+            continue;
+        };
+        if meta.extra_str("protected_at").is_some()
+            || !matches!(present(wt), Ok(true))
+            || !matches!(prove(wt, None), Err(Keep::Unpushed(_)))
+        {
+            continue;
+        }
+        if let Some(cook) = cook_of(home, &meta)
+            && let Some(proof) = change_proof(&host_of(&cook), &cook, wt)
+        {
+            changes.insert(meta.id.clone(), proof);
+        }
+    }
+    Ok(changes)
 }
 
 /// Whether Git has the checkout locked: a `locked` file in its git dir.
@@ -869,7 +1040,8 @@ fn clean(wt: &Path) -> std::result::Result<(), Keep> {
 /// Why a removal judged earlier no longer holds, from local reads only: the
 /// worktree is clean, holds the same checkout (git dir, branch, HEAD) and,
 /// for a local proof, the same refs still name the same commits. Origin's
-/// branches are read by [`prove`] just before.
+/// branches are read by [`prove`] just before, and an ended pull request
+/// keeps its head.
 fn still_holds(r: &Removal) -> Option<Keep> {
     let wt = &r.worktree;
     if let Err(keep) = clean(wt) {
@@ -883,8 +1055,9 @@ fn still_holds(r: &Removal) -> Option<Keep> {
     if let Err(keep) = unlocked(&r.checkout) {
         return Some(keep);
     }
-    if r.origin {
-        return None;
+    match r.evidence {
+        Evidence::Origin | Evidence::Change(_) => return None,
+        Evidence::Local => {}
     }
     let mut args = vec!["for-each-ref", REF_FORMAT];
     args.extend(r.proof.iter().map(|(name, _)| name.as_str()));
@@ -1273,15 +1446,21 @@ fn release(
         |what: &str, e: &dyn fmt::Display| Ok(Outcome::Kept(Keep::Unknown(format!("{what}: {e}"))));
     let id = &planned.id;
     let removal = match plan {
-        Plan::Release { remove: Some(r) } => match prove(&r.worktree) {
-            Ok(now) if now == *r => Some(now),
-            Ok(_) => {
-                return Ok(Outcome::Kept(Keep::Changed(
-                    "its HEAD or the refs that contain it",
-                )));
+        Plan::Release { remove: Some(r) } => {
+            let change = match &r.evidence {
+                Evidence::Change(landed) => Some(ChangeProof::Holds(landed.clone())),
+                Evidence::Origin | Evidence::Local => None,
+            };
+            match prove(&r.worktree, change.as_ref()) {
+                Ok(now) if now == *r => Some(now),
+                Ok(_) => {
+                    return Ok(Outcome::Kept(Keep::Changed(
+                        "its HEAD or the refs that contain it",
+                    )));
+                }
+                Err(keep) => return Ok(Outcome::Kept(keep)),
             }
-            Err(keep) => return Ok(Outcome::Kept(keep)),
-        },
+        }
         Plan::Release { remove: None } | Plan::ReleaseShared { .. } | Plan::Keep(_) => None,
     };
     if let Some(r) = &removal
@@ -1479,7 +1658,8 @@ fn select(home: &Home, ids: &[String]) -> Result<(Vec<TaskMeta>, Inventory)> {
 pub fn run(confirm: bool, ids: &[String]) -> Result<()> {
     let cow = std::env::var_os("KR_NO_COW").is_none_or(|v| v.is_empty()) && on_path("git-cow");
     let home = Home::from_env()?;
-    let washed = run_in(&home, &RexCli::from_env(), confirm, ids, cow)?;
+    let host_of = |m: &TaskMeta| crate::ci::host_for(&home, m);
+    let washed = run_in(&home, &RexCli::from_env(), confirm, ids, cow, &host_of)?;
     let trash = home.root().join("trash");
     print!(
         "{}",
@@ -1693,7 +1873,7 @@ fn render(
     text
 }
 
-/// [`run`] with its home and Rex given: what it decided, or did, for each
+/// [`run`] with its home, Rex and each task's code host given: what it decided, or did, for each
 /// task.
 fn run_in(
     home: &Home,
@@ -1701,14 +1881,17 @@ fn run_in(
     confirm: bool,
     ids: &[String],
     cow: bool,
+    host_of: &dyn Fn(&TaskMeta) -> CodeHost,
 ) -> Result<Vec<Washed>> {
     // A Rex that does not answer makes every pane look gone, and every
     // worker failed: nothing could be told apart.
     if !rex.answers()? {
         bail!("Rex does not answer; dishwash cannot tell a running worker from a gone one");
     }
+    let changes = changes_of(home, ids, host_of)?;
     let _lock = if confirm { Some(home.lock()?) } else { None };
-    let (tasks, inventory) = select(home, ids)?;
+    let (tasks, mut inventory) = select(home, ids)?;
+    inventory.changes = changes;
     if tasks.is_empty() && !inventory.unreadable.is_empty() {
         bail!(
             "no task to judge, and records that cannot be read:\n{}",
@@ -2356,7 +2539,7 @@ mod tests {
         };
         assert_eq!(r.worktree, wt);
         assert_eq!(r.head, head(&wt));
-        assert!(r.origin);
+        assert_eq!(r.evidence, Evidence::Origin);
         assert_eq!(r.checkout.branch.as_deref(), Some("refs/heads/cook"));
         assert_eq!(r.proof, vec![pair("refs/heads/cook", &head(&wt))]);
         assert_removes(&judge(&m, &TaskState::Failed, &none()), &wt);
@@ -2858,10 +3041,147 @@ mod tests {
         all
     }
 
+    /// No code host: a test that needs one gives its own.
+    fn no_host(_: &TaskMeta) -> CodeHost {
+        CodeHost::Local { name: "app".into() }
+    }
+
     fn run_out(k: &Kitchen, rex: &RexCli, confirm: bool, list: &[&str]) -> Result<String> {
         let ids: Vec<String> = list.iter().map(|s| (*s).to_owned()).collect();
-        let washed = run_in(&k.home, rex, confirm, &ids, false)?;
+        let washed = run_in(&k.home, rex, confirm, &ids, false, &no_host)?;
         Ok(washed.iter().map(|w| w.ledger() + "\n").collect())
+    }
+
+    /// [`kitchen`] with a GitHub origin whose #12 ended in `state`: the cook
+    /// made two commits, the sous-chef folded them into one, pushed as #12's
+    /// head, and origin squash-merged it and deleted the branch.
+    fn squashed(state: ChangeState) -> (Kitchen, CodeHost) {
+        let k = kitchen();
+        let bare = k.dir.join("origin.git");
+        let url = bare.display().to_string();
+        sh(&k.dir, &["init", "-q", "--bare", &url]);
+        sh(&k.root, &["remote", "add", "origin", &url]);
+        commit(&k.wt, "b.txt");
+        commit(&k.wt, "c.txt");
+        let tree = format!("{}^{{tree}}", head(&k.wt));
+        let fold = sh(&k.root, &["commit-tree", &tree, "-p", "main", "-m", "fold"]);
+        let fold = fold.trim().to_owned();
+        let squash = sh(
+            &k.root,
+            &["commit-tree", &tree, "-p", "main", "-m", "(#12)"],
+        );
+        sh(
+            &k.root,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{fold}:refs/pull/12/head"),
+                &format!("{}:refs/heads/main", squash.trim()),
+            ],
+        );
+        let host = crate::change_work::fake::github(&k.dir, state, &fold, "");
+        (k, host)
+    }
+
+    fn wash(k: &Kitchen, host: &CodeHost, ids: &[&str]) -> String {
+        let rex = fake_rex(&k.dir, 0, 0);
+        let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+        let host_of = |_: &TaskMeta| host.clone();
+        run_in(&k.home, &rex, true, &ids, false, &host_of)
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+            .iter()
+            .map(|w| w.ledger() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn a_squash_merged_or_closed_pull_request_with_the_same_files_releases_the_cook() {
+        for state in [ChangeState::Merged, ChangeState::Closed] {
+            let (k, host) = squashed(state);
+            let own = head(&k.wt);
+            assert_eq!(
+                wash(&k, &no_host(&k.load("r-c1")), &["r-c1"]),
+                "keep    r-c1: 2 commit(s) not on origin\n"
+            );
+            assert_eq!(wash(&k, &host, &["r-c1"]), "released r-c1\n");
+            assert!(!k.wt.exists());
+            assert_eq!(pinned(&k), Some(own), "its own commits stay pinned");
+        }
+    }
+
+    #[test]
+    fn a_pull_request_merged_at_an_older_head_keeps_the_cook() {
+        let (k, host) = squashed(ChangeState::Merged);
+        commit(&k.wt, "d.txt");
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "keep    r-c1: 3 commit(s) not on origin, and PR #12 is merged without this work\n"
+        );
+        assert!(k.wt.is_dir());
+        assert_eq!(pinned(&k), None);
+    }
+
+    #[test]
+    fn a_dirty_worktree_stays_whatever_its_pull_request_says() {
+        let (k, host) = squashed(ChangeState::Merged);
+        fs::write(k.wt.join("new.txt"), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "keep    r-c1: worktree has uncommitted or untracked changes\n"
+        );
+        assert!(k.wt.join("new.txt").is_file());
+    }
+
+    #[test]
+    fn an_open_or_unread_pull_request_proves_nothing() {
+        let (k, host) = squashed(ChangeState::Open);
+        assert_eq!(
+            wash(&k, &host, &["r-c1"]),
+            "keep    r-c1: 2 commit(s) not on origin\n"
+        );
+        let mut cook = k.load("r-c1");
+        cook.pr = Some(13);
+        k.home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let kept = wash(&k, &host, &["r-c1"]);
+        assert!(
+            kept.starts_with(
+                "keep    r-c1: 2 commit(s) not on origin, and its PR could not be read: "
+            ),
+            "{kept}"
+        );
+        assert!(k.wt.is_dir());
+    }
+
+    #[test]
+    fn a_commit_made_after_the_pull_request_was_read_keeps_the_worktree() {
+        let (k, host) = squashed(ChangeState::Merged);
+        let changes = changes_of(&k.home, &["r-c1".into()], &|_| host.clone())
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(matches!(
+            changes.values().next(),
+            Some(ChangeProof::Holds(_))
+        ));
+        commit(&k.wt, "late.txt");
+        assert_eq!(
+            prove(&k.wt, changes.values().next()),
+            Err(Keep::Unpushed(3))
+        );
+    }
+
+    #[test]
+    fn an_inspection_left_with_the_worktree_goes_by_its_cooks_pull_request() {
+        let (k, host) = squashed(ChangeState::Merged);
+        let mut insp = k.inspection();
+        insp.subject = Some(task_id("r-c1"));
+        k.home.save(&insp).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(wash(&k, &host, &["r-c1"]), "released r-c1\n");
+        assert!(k.wt.is_dir(), "its inspection still uses it");
+        assert_eq!(
+            wash(&k, &host, &["r-c1-inspect-1"]),
+            "released r-c1-inspect-1\n"
+        );
+        assert!(!k.wt.exists());
     }
 
     #[test]
@@ -3518,7 +3838,7 @@ mod tests {
         fs::write(bad.join("meta.json"), "{").unwrap_or_else(|e| unreachable!("{e}"));
         let rex = fake_rex(tmp.path(), 0, 0);
         for confirm in [false, true] {
-            let r = run_in(&home, &rex, confirm, &[], false);
+            let r = run_in(&home, &rex, confirm, &[], false, &no_host);
             assert!(
                 r.as_ref()
                     .is_err_and(|e| e.to_string().contains("cannot be read")),
@@ -3527,7 +3847,7 @@ mod tests {
         }
         // An empty house is not an error.
         let empty = Home::new(tmp.path().join("empty"));
-        assert!(run_in(&empty, &rex, false, &[], false).is_ok_and(|w| w.is_empty()));
+        assert!(run_in(&empty, &rex, false, &[], false, &no_host).is_ok_and(|w| w.is_empty()));
     }
 
     #[test]
@@ -4173,7 +4493,7 @@ mod tests {
                 branch: None,
                 head: "abc".into(),
             },
-            origin: true,
+            evidence: Evidence::Origin,
             proof: Vec::new(),
         }
     }

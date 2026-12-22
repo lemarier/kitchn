@@ -814,6 +814,15 @@ fn a_second_read_starts_since_a_head_reviewed_outside_the_desk() {
     ])
     .ok("kitchn expedite --since");
     settled(&k, 604);
+    // An order cannot reach it: refused, not reported as sent.
+    let id = format!("shop-pr604-{}", second.get(..7).unwrap_or_default());
+    let told = k.kitchn(&["tell", &id, "Look at the tests."]);
+    assert_ne!(told.code, Some(0));
+    assert!(
+        told.stderr.contains("nothing was sent") && told.stderr.contains("604 --again --note"),
+        "{}",
+        told.stderr
+    );
     let brief = briefs(&k, 604).pop().unwrap_or_default();
     for want in [
         "## What this read is asked".to_owned(),
@@ -825,7 +834,6 @@ fn a_second_read_starts_since_a_head_reviewed_outside_the_desk() {
     ] {
         assert!(brief.contains(&want), "missing {want:?} in {brief}");
     }
-    let id = format!("shop-pr604-{}", second.get(..7).unwrap_or_default());
     let task = k.task(&id);
     assert_eq!(task["since"], first.as_str());
     assert!(task["previous"].is_null(), "{task}");

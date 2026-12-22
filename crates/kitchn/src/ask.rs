@@ -328,6 +328,31 @@ pub fn run_tell(task: &str, text: &str) -> Result<()> {
     tell_in(&Home::from_env()?, &RexCli::from_env(), task, text)
 }
 
+/// Why `meta` takes no order, and what to run instead: a headless run reads
+/// its brief once and nothing typed into its tab. None for a worker that
+/// takes orders.
+fn takes_no_order(meta: &TaskMeta) -> Option<String> {
+    use kitchn_core::Role;
+    let instead = match meta.role {
+        Role::Cook | Role::Gardener | Role::Drafter => return None,
+        Role::Expediter => format!(
+            "once it ends, run kitchn expedite -C {} {} --again --note \"<order>\"",
+            meta.root.display(),
+            meta.pr
+                .map_or_else(|| "<number>".to_owned(), |n| n.to_string())
+        ),
+        Role::Commis => "ask again with kitchn research, the order in the question".to_owned(),
+        Role::Inspector => {
+            "tell the worker it inspects, or inspect that one again once this ends".to_owned()
+        }
+    };
+    Some(format!(
+        "{} is a headless {} run: nothing typed into its tab reaches it, so nothing was sent; {instead}",
+        meta.id,
+        meta.role.as_str()
+    ))
+}
+
 /// [`run_tell`] in `home`. Under the house lock, so a dishwash pass never
 /// closes a pane between this order and its own last look at the worker; an
 /// earlier `kitchn done` no longer stands once the worker has new work.
@@ -338,6 +363,9 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
     }
     let lock = home.lock()?;
     let meta = home.load(&TaskId::new(task)?)?;
+    if let Some(why) = takes_no_order(&meta) {
+        bail!(why);
+    }
     let block = meta
         .block
         .clone()
@@ -1713,6 +1741,42 @@ mod tests {
             crate::test_rex::calls(tmp.path())
                 .contains("send -s block:1 -b block:1 Order from the sous-chef: one more thing")
         );
+    }
+
+    #[test]
+    fn an_order_to_a_headless_run_is_refused_and_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        for (role, instead) in [
+            (
+                "expediter",
+                "run kitchn expedite -C /r 7 --again --note \"<order>\"",
+            ),
+            ("commis", "ask again with kitchn research"),
+            ("inspector", "tell the worker it inspects"),
+        ] {
+            let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+                "id": "r-h1", "role": role, "repo": "acme/app", "root": "/r",
+                "agent": "codex", "block": "block:1", "pr": 7,
+                "done": {"at": "2026-12-18T00:00:00Z", "why": "finished"}
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+            let why = tell_in(&home, &rex, "r-h1", "look at the tests")
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                why.starts_with(&format!("r-h1 is a headless {role} run"))
+                    && why.contains("nothing was sent")
+                    && why.contains(instead),
+                "{why}"
+            );
+            let kept = home.load(&meta.id);
+            assert!(kept.is_ok_and(|m| m.done.is_some() && m.extra_str(kitchn_core::ORDER_AT).is_none()));
+        }
+        assert!(!crate::test_rex::calls(tmp.path()).contains("send "));
     }
 
     #[test]

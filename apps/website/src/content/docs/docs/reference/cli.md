@@ -661,7 +661,10 @@ kitchn answer [options] <task> <text>
 
 ### `kitchn tell`
 
-Give a worker an order: typed into its tab, recorded in its feed.
+Give a worker an order: typed into its tab, recorded in its feed. A headless
+run (an expediter, commis or inspector) reads its brief once and nothing
+after it, so an order to one is refused, with what to run instead: for a
+review, `kitchn expedite <number> --again --note "<order>"`.
 
 ```sh
 kitchn tell [--quick] <task> <text>

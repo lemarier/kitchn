@@ -741,25 +741,9 @@ pub fn plan_answer(
     Ok((plan, dialog))
 }
 
-/// What typing an answer into a dialog came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Delivered {
-    /// Everything was typed.
-    All,
-    /// The option was chosen; its order was not typed because the dialog
-    /// did not close: `next` is the question that took its place, if one
-    /// did.
-    OrderHeld {
-        /// The order, not typed.
-        order: String,
-        /// The dialog on the screen instead.
-        next: Option<Dialog>,
-    },
-}
-
 /// Types `plan` into the pane: the option's number (Codex confirms it
 /// with Enter), then for free text the text and Enter. Returns the order
-/// still to type once the dialog has closed ([`type_order`]).
+/// still to type once the dialog has closed ([`closed`]).
 ///
 /// # Errors
 /// When Rex refuses a key.
@@ -782,35 +766,10 @@ pub fn deliver(rex: &RexCli, agent: Agent, block: &BlockId, plan: &Plan) -> Resu
     }
 }
 
-/// Types `order` as one line headed `heading`, once `asked` has closed;
-/// never into another dialog.
-///
-/// # Errors
-/// When the screen cannot be read or Rex refuses a key.
-pub fn type_order(
-    rex: &RexCli,
-    block: &BlockId,
-    asked: &Dialog,
-    order: &str,
-    heading: &str,
-) -> Result<Delivered> {
-    let held = |next| Delivered::OrderHeld {
-        order: order.to_owned(),
-        next,
-    };
-    match closed(rex, block, asked)? {
-        Closing::Closed => {
-            rex.send_line(block, &format!("{heading}: {order}"))?;
-            Ok(Delivered::All)
-        }
-        Closing::Replaced(next) => Ok(held(Some(next))),
-        Closing::Open => Ok(held(None)),
-    }
-}
-
 /// What became of a dialog after its option was chosen.
-enum Closing {
-    /// Gone: the prompt is free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closing {
+    /// Gone: an order may follow it.
     Closed,
     /// Another dialog took its place.
     Replaced(Dialog),
@@ -820,7 +779,10 @@ enum Closing {
 
 /// Looks at the pane until `asked` has closed, at most [`CLOSE_LOOKS`]
 /// times.
-fn closed(rex: &impl Rex, block: &BlockId, asked: &Dialog) -> Result<Closing> {
+///
+/// # Errors
+/// When the screen cannot be read.
+pub fn closed(rex: &impl Rex, block: &BlockId, asked: &Dialog) -> Result<Closing> {
     let key = asked.key();
     for _ in 0..CLOSE_LOOKS {
         std::thread::sleep(SETTLE);

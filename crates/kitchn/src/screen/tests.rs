@@ -20,6 +20,7 @@ const RESUME: &str = include_str!("../../tests/fixtures/screens/claude-resume.tx
 /// Captured from Codex 0.177: idle, its placeholder in the prompt.
 const CODEX: &str = include_str!("../../tests/fixtures/screens/codex-prompt.txt");
 /// Captured: Codex's update menu.
+const CODEX_UPDATE_WIDE: &str = include_str!("../../tests/fixtures/screens/codex-update-wide.txt");
 const CODEX_UPDATE: &str = include_str!("../../tests/fixtures/screens/codex-update.txt");
 const PERMISSION: &str = include_str!("../../tests/fixtures/dialogs/claude-permission.txt");
 const QUESTION: &str = include_str!("../../tests/fixtures/dialogs/claude-question.txt");
@@ -37,8 +38,43 @@ fn block() -> BlockId {
 
 #[test]
 fn an_empty_prompt_is_free_idle_or_mid_turn() {
-    for (name, screen) in [("idle", PROMPT), ("mid-turn", QUEUED), ("codex", CODEX)] {
-        assert_eq!(classify(screen), Showing::Prompt, "{name}");
+    assert_eq!(classify(PROMPT), Showing::Prompt);
+    // Both as Rex gives them with their styles: the placeholder is dim, the
+    // same text typed is not.
+    let queued = "Press up to edit queued messages";
+    let codex = "Ask Codex to do anything";
+    for (screen, text, before, typed) in [
+        (
+            QUEUED,
+            queued,
+            "\u{1b}[0m\u{1b}[38;2;169;171;174m❯\u{a0}\u{1b}[0m\u{1b}[2m",
+            "\u{1b}[0m\u{1b}[38;2;169;171;174m❯\u{a0}\u{1b}[0m",
+        ),
+        (
+            CODEX,
+            codex,
+            "\u{1b}[1m\u{1b}[48;2;48;44;57m›\u{1b}[0m \u{1b}[2m\u{1b}[48;2;48;44;57m",
+            "\u{1b}[1m\u{1b}[48;2;48;44;57m›\u{1b}[0m\u{1b}[48;2;48;44;57m ",
+        ),
+    ] {
+        for (before, shown) in [
+            (before, Showing::Prompt),
+            (typed, Showing::Draft(text.to_owned())),
+        ] {
+            let tmp = ok(tempfile::tempdir());
+            let vt = tmp.path().join("vt");
+            ok(std::fs::write(&vt, format!("{before}{text}\u{1b}[0m\r\n")));
+            ok(std::fs::write(tmp.path().join("screen"), screen));
+            let styled = crate::test_rex::script(
+                tmp.path(),
+                &format!(
+                    "  capture*vt) cat '{}'; exit 0 ;;\n  capture*) cat '{}'; exit 0 ;;",
+                    vt.display(),
+                    tmp.path().join("screen").display()
+                ),
+            );
+            assert_eq!(ok(showing(&styled, &block())), Some(shown), "{before:?}");
+        }
     }
 }
 
@@ -68,7 +104,8 @@ fn each_dialog_is_told_apart() {
         (CODEX_APPROVAL, Kind::Permission),
         (QUESTION, Kind::Question),
         (TRUST, Kind::Other),
-        (CODEX_UPDATE, Kind::Question),
+        (CODEX_UPDATE, Kind::Update),
+        (CODEX_UPDATE_WIDE, Kind::Update),
     ] {
         assert_eq!(classify(screen), Showing::Dialog(kind), "{screen}");
     }
@@ -169,6 +206,131 @@ fn sent(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+fn house(dir: &Path) -> Home {
+    Home::new(dir.join("home"))
+}
+
+/// The test's hold on `block:1`.
+fn held(dir: &Path) -> PaneLock {
+    ok(PaneLock::take(&house(dir), &block())).unwrap_or_else(|| unreachable!("held"))
+}
+
+#[test]
+fn a_line_is_typed_only_into_an_empty_prompt() {
+    for (screen, busy) in [
+        (PROMPT, None),
+        (ANNOUNCEMENT, Some(Busy::Dialog)),
+        (DRAFT, Some(Busy::Draft)),
+        (CODEX_UPDATE, Some(Busy::Dialog)),
+        (CODEX_UPDATE_WIDE, Some(Busy::Dialog)),
+        ("$ ", Some(Busy::NoPrompt)),
+    ] {
+        let tmp = ok(tempfile::tempdir());
+        let rex = rex(tmp.path(), screen, "");
+        let typed = ok(type_line(&house(tmp.path()), &rex, &block(), "rebase it"));
+        match busy {
+            None => {
+                assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+                assert_eq!(sent(tmp.path()), ["rebase it", "enter"]);
+            }
+            Some(busy) => {
+                assert_eq!(typed, Typed::Busy(busy));
+                assert!(sent(tmp.path()).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_closed_pane_takes_nothing_and_a_refusal_is_an_error() {
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    let closed = crate::test_rex::script(tmp.path(), "  capture*) exit 3 ;;\n  *) exit 0 ;;");
+    assert_eq!(
+        ok(type_line(&home, &closed, &block(), "go")),
+        Typed::Busy(Busy::Closed)
+    );
+    assert!(sent(tmp.path()).is_empty());
+    let down = crate::test_rex::script(tmp.path(), "  capture*) exit 1 ;;\n  *) exit 0 ;;");
+    assert!(type_line(&home, &down, &block(), "go").is_err());
+}
+
+#[test]
+fn text_in_the_prompt_is_never_cleared_not_even_kitchns_own() {
+    let line = "Order from the sous-chef: rebase it";
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    // A refused Enter leaves the line there.
+    let refusing = rex(tmp.path(), PROMPT, "  *' enter') exit 1 ;;");
+    assert!(type_line(&home, &refusing, &block(), line).is_err());
+    assert_eq!(sent(tmp.path()), [line, "enter"]);
+    for left in [line, "Order from the sous-chef: rebase"] {
+        let left = PROMPT.replace("❯\u{a0}", &format!("❯\u{a0}{left}"));
+        let tmp = ok(tempfile::tempdir());
+        let rex = rex(tmp.path(), &left, "");
+        assert_eq!(
+            ok(type_line(&home, &rex, &block(), line)),
+            Typed::Busy(Busy::Draft)
+        );
+        assert!(sent(tmp.path()).is_empty());
+    }
+}
+
+#[test]
+fn two_writers_never_mix_their_lines() {
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    // A text on its own in the prompt covers it until its Enter.
+    let d = tmp.path().display().to_string();
+    let draft = PROMPT.replace("❯\u{a0}", "❯\u{a0}typed");
+    ok(std::fs::write(tmp.path().join("draft"), draft));
+    ok(std::fs::write(tmp.path().join("prompt"), PROMPT));
+    let rex = rex(
+        tmp.path(),
+        PROMPT,
+        &format!(
+            "  *' enter') cp '{d}/prompt' '{d}/screen'; exit 0 ;;\n  'send -s'*) cp '{d}/draft' '{d}/screen'; exit 0 ;;"
+        ),
+    );
+    std::thread::scope(|s| {
+        for text in ["one", "two"] {
+            let (home, rex) = (&home, &rex);
+            s.spawn(move || {
+                for _ in 0..3 {
+                    let typed = ok(type_line(home, rex, &block(), text));
+                    assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+                }
+            });
+        }
+    });
+    let sent = sent(tmp.path());
+    assert_eq!(sent.len(), 12, "{sent:?}");
+    assert!(
+        sent.chunks(2)
+            .all(|c| matches!(c, [text, enter] if text != "enter" && enter == "enter")),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_pane_another_kitchn_types_into_is_busy_and_another_pane_is_not() {
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    let rex = rex(tmp.path(), PROMPT, "");
+    let other = ok(PaneLock::take(&home, &block()));
+    assert!(other.is_some());
+    assert_eq!(
+        ok(type_line(&home, &rex, &block(), "go")),
+        Typed::Busy(Busy::Writer)
+    );
+    assert!(sent(tmp.path()).is_empty());
+    let next = ok(BlockId::new("block:2"));
+    assert!(ok(PaneLock::take(&home, &next)).is_some());
+    drop(other);
+    let typed = ok(type_line(&home, &rex, &block(), "go"));
+    assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+}
+
 #[test]
 fn settling_answers_the_resume_question_with_the_full_session() {
     let tmp = ok(tempfile::tempdir());
@@ -186,7 +348,12 @@ fn settling_answers_the_resume_question_with_the_full_session() {
         ),
     );
     assert_eq!(
-        ok(settle(&rex, &block(), Duration::from_secs(30))),
+        ok(settle(
+            &held(tmp.path()),
+            &rex,
+            &block(),
+            Duration::from_secs(30)
+        )),
         Look::Free
     );
     assert_eq!(sent(tmp.path()), ["down", "enter"]);
@@ -211,7 +378,12 @@ fn settling_waits_out_a_prompt_drawn_before_the_resume_question() {
         ),
     );
     assert_eq!(
-        ok(settle(&rex, &block(), Duration::from_secs(30))),
+        ok(settle(
+            &held(tmp.path()),
+            &rex,
+            &block(),
+            Duration::from_secs(30)
+        )),
         Look::Free
     );
     assert_eq!(sent(tmp.path()), ["down", "enter"]);
@@ -223,7 +395,7 @@ fn settling_presses_nothing_in_any_other_dialog() {
         let tmp = ok(tempfile::tempdir());
         let rex = rex(tmp.path(), screen, "");
         assert_eq!(
-            ok(settle(&rex, &block(), Duration::ZERO)),
+            ok(settle(&held(tmp.path()), &rex, &block(), Duration::ZERO)),
             Look::Busy(Busy::Dialog)
         );
         assert!(sent(tmp.path()).is_empty());

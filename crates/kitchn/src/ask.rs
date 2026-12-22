@@ -5,6 +5,9 @@
 use anyhow::{Context, Result, bail};
 use kitchn_core::{BlockId, Home, Pick, RexCli, TaskId, TaskMeta, answer, ask};
 
+use crate::orders::{Given, Line, Turn, Weight};
+use crate::pane_lock::PaneLock;
+use crate::screen::Typed;
 use crate::util::now_utc;
 
 /// The owner's name, from the settings.
@@ -324,8 +327,39 @@ fn answer_said(
 
 /// `kitchn tell TASK TEXT`: an order typed into a worker's tab as "Order
 /// from the sous-chef: …", and recorded in its feed.
+///
+/// # Errors
+/// When the order is empty, the task has no open tab or Rex refuses.
 pub fn run_tell(task: &str, text: &str) -> Result<()> {
-    tell_in(&Home::from_env()?, &RexCli::from_env(), task, text)
+    let home = Home::from_env()?;
+    let rex = RexCli::from_env();
+    let id = TaskId::new(task)?;
+    // A dialog about to close, or a prompt being redrawn, is waited for
+    // here, without the house lock.
+    if let Some(block) = &home.load(&id)?.block {
+        crate::orders::await_prompt(&rex, block)?;
+    }
+    let given = tell_in(&home, &rex, task, text)?;
+    println!("{}", told_line(&home, &id, &given));
+    Ok(())
+}
+
+/// What `kitchn tell` prints: "told" only once the agent started a turn.
+fn told_line(home: &Home, id: &TaskId, given: &Given) -> String {
+    match given {
+        Given::Queued(busy) => {
+            format!("queued: {busy}; {id} gets it once its prompt is empty")
+        }
+        Given::Typed { since } => match crate::orders::turn_after(home, id, since) {
+            Turn::Started => format!("told {id}"),
+            Turn::NotStarted => format!(
+                "typed into {id}'s tab, but no turn started: look at it (kitchn peek {id}) before telling it again"
+            ),
+            Turn::Unrecorded => format!(
+                "typed into {id}'s tab; its agent has recorded no turn yet, so kitchn cannot say it took it (kitchn peek {id})"
+            ),
+        },
+    }
 }
 
 /// Why `meta` takes no order, and what to run instead: a headless run reads
@@ -356,7 +390,7 @@ fn takes_no_order(meta: &TaskMeta) -> Option<String> {
 /// [`run_tell`] in `home`. Under the house lock, so a dishwash pass never
 /// closes a pane between this order and its own last look at the worker; an
 /// earlier `kitchn done` no longer stands once the worker has new work.
-fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
+fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<Given> {
     let text = unsigned(&one_line(text)).to_owned();
     if text.is_empty() {
         bail!("an empty order says nothing");
@@ -373,24 +407,14 @@ fn tell_in(home: &Home, rex: &RexCli, task: &str, text: &str) -> Result<()> {
     if !rex.pane_exists(&block)? {
         bail!("{task}'s tab is closed: kitchn reopen {task}, then tell it again");
     }
-    rex.send_line(&block, &format!("Order from the sous-chef: {text}"))?;
-    // Stamped, so tidy leaves the pane to the order and the state reads
-    // working while it lands.
-    let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
-        m.done = None;
-        m.extra.insert(
-            kitchn_core::ORDER_AT.into(),
-            kitchn_core::now_utc_precise().into(),
-        );
-    })?;
-    crate::activity::note(
-        home,
-        &meta,
-        kitchn_core::ActivityKind::Event,
-        &format!("order: {text}"),
-    );
-    println!("told {task}");
-    Ok(())
+    let line = Line::new(Weight::Order, format!("Order from the sous-chef: {text}"));
+    let given = crate::orders::give(home, rex, &lock, &meta, line)?;
+    let said = match &given {
+        Given::Typed { .. } => format!("order: {text}"),
+        Given::Queued(busy) => format!("order queued ({busy}): {text}"),
+    };
+    crate::activity::note(home, &meta, kitchn_core::ActivityKind::Event, &said);
+    Ok(given)
 }
 
 /// Who `--by` names.
@@ -566,6 +590,52 @@ fn sous_echo(home: &Home, rex: &RexCli, name: &str, block: BlockId) -> Result<Ec
     }
 }
 
+/// Gives the sous-chef `name` its copy of an answer as `echo` says, or
+/// through its outbox when its pane cannot take it; how it went.
+fn give_echo(
+    home: &Home,
+    rex: &RexCli,
+    name: &str,
+    (task, answered): (&TaskId, &[u32]),
+    line: &str,
+    echo: Option<Echo>,
+) -> Result<Option<Echo>> {
+    match echo {
+        None => return Ok(None),
+        Some(Echo::Typed(block)) => {
+            match crate::screen::type_line(home, rex, &block, line)
+                .with_context(|| undelivered(&numbered(answered), "the sous-chef's tab"))?
+            {
+                Typed::Entered { .. } => return Ok(Some(Echo::Typed(block))),
+                Typed::Busy(_) => {}
+            }
+        }
+        Some(Echo::Queued) => {}
+    }
+    // Handed to the outbox, it is delivered once: the answer counts as
+    // delivered, so answering again cannot queue it twice, and a retry after
+    // a stop here replaces the line under its key.
+    queue_echo(home, name, task, answered, line)?;
+    Ok(Some(Echo::Queued))
+}
+
+/// Keeps an answer for the sous-chef `name` in its outbox.
+fn queue_echo(home: &Home, name: &str, task: &TaskId, answered: &[u32], line: &str) -> Result<()> {
+    crate::outbox::queue(
+        home,
+        &crate::sous::Sous::new(home, name),
+        &crate::outbox::Key::answer(task, answered)?,
+        &crate::outbox::Sender::Kitchn(crate::outbox::Source::Board),
+        line,
+    )
+    .with_context(|| {
+        format!(
+            "{} was not queued for the sous-chef; answer again",
+            numbered(answered)
+        )
+    })
+}
+
 /// [`run_answer`] in `home`, for `caller` (`KR_TASK`). A question whose
 /// answer was delivered is refused first, with its answer, and nothing is
 /// typed. Otherwise the answer is claimed (marked as being delivered),
@@ -615,23 +685,7 @@ fn answer_in(
         let qs = numbered(&answered);
         say_recorded(home, &task, &answered);
         let line = format!("Answer from {who} ({qs}): {text}");
-        match &echo {
-            Some(Echo::Typed(block)) => rex
-                .send_line(block, &line)
-                .with_context(|| undelivered(&qs, "the sous-chef's tab"))?,
-            // Handed to the outbox, it is delivered once: the answer counts
-            // as delivered, so answering again cannot queue it twice, and a
-            // retry after a stop here replaces the line under its key.
-            Some(Echo::Queued) => crate::outbox::queue(
-                home,
-                &crate::sous::Sous::new(home, &sous.name),
-                &crate::outbox::Key::answer(&task, &answered)?,
-                &crate::outbox::Sender::Kitchn(crate::outbox::Source::Board),
-                &line,
-            )
-            .with_context(|| format!("{qs} was not queued for the sous-chef; answer again"))?,
-            None => {}
-        }
+        let echo = give_echo(home, rex, &sous.name, (&task, &answered), &line, echo)?;
         kitchn_core::answer_delivered(home, &held, &task, &answered)?;
         say_sous_answered(&qs, &text, matches!(echo, Some(Echo::Queued)));
         return Ok(());
@@ -643,8 +697,19 @@ fn answer_in(
     }
     let in_dialog = dialog_question(home, &meta, only, caller, by)?;
     let only = in_dialog.or(only);
+    if in_dialog.is_none() {
+        crate::orders::await_prompt(rex, &block)?;
+    }
     let held = home.lock()?;
     let pick = pick_under_lock(home, &held, &meta, only, caller, by)?;
+    // The dialog stays as read until its keys are pressed.
+    let pane = in_dialog
+        .map(|_| {
+            PaneLock::take(home, &block)?.with_context(|| {
+                format!("another kitchn is typing into {id}'s tab: answer again in a moment")
+            })
+        })
+        .transpose()?;
     // Read, and refused, before anything is recorded.
     let plan = in_dialog
         .map(|q| crate::dialog::plan_answer(rex, &meta, q, &text))
@@ -661,14 +726,18 @@ fn answer_in(
     let qs = numbered(&answered);
     say_recorded(home, &task, &answered);
     let heading = format!("Answer from {who} ({qs})");
-    let order = match &plan {
-        Some((plan, _)) => crate::dialog::deliver(rex, meta.agent, &block, plan),
-        None => rex
-            .send_line(&block, &format!("{heading}: {text}"))
-            .map(|()| None)
-            .map_err(anyhow::Error::from),
+    let mut given = None;
+    let order = if let Some((plan, _)) = &plan {
+        crate::dialog::deliver(rex, meta.agent, &block, plan)
+    } else {
+        let line = Line::new(Weight::News, format!("{heading}: {text}"));
+        crate::orders::give(home, rex, &held, &meta, line).map(|g| {
+            given = Some(g);
+            None
+        })
     }
     .with_context(|| undelivered(&qs, &format!("{id}'s tab")))?;
+    drop(pane);
     kitchn_core::answer_delivered(home, &held, &task, &answered)?;
     drop(held);
     // The order follows its option once the dialog has closed: waited for
@@ -676,7 +745,8 @@ fn answer_in(
     if let (Some(order), Some((_, asked))) = (order, &plan) {
         order_after(home, rex, &block, &task, asked, &order, &heading);
     }
-    say_answered(home, &meta, (&who, by), &qs, &text);
+    let landing = given.and_then(|g| landing(home, &task, &g));
+    say_answered(home, &meta, (&who, by), &qs, &text, landing.as_deref());
     Ok(())
 }
 
@@ -703,9 +773,29 @@ fn dialog_question(
     Ok(in_dialog.map(|(n, _)| n))
 }
 
+/// What an answer's reader must know when its agent has not taken it yet.
+fn landing(home: &Home, id: &TaskId, given: &Given) -> Option<String> {
+    match given {
+        Given::Queued(busy) => Some(format!("queued: {busy}; typed once its prompt is empty")),
+        Given::Typed { since } => match crate::orders::turn_after(home, id, since) {
+            Turn::Started | Turn::Unrecorded => None,
+            Turn::NotStarted => Some(format!(
+                "typed, but no turn started: look at it (kitchn peek {id})"
+            )),
+        },
+    }
+}
+
 /// A worker's answered questions in its feed, told to its sous-chef when
 /// the owner answered, and said.
-fn say_answered(home: &Home, meta: &TaskMeta, (who, by): (&str, AnswerBy), qs: &str, text: &str) {
+fn say_answered(
+    home: &Home,
+    meta: &TaskMeta,
+    (who, by): (&str, AnswerBy),
+    qs: &str,
+    text: &str,
+    landing: Option<&str>,
+) {
     crate::activity::note(
         home,
         meta,
@@ -722,6 +812,9 @@ fn say_answered(home: &Home, meta: &TaskMeta, (who, by): (&str, AnswerBy), qs: &
         "{}",
         answer_said(&crate::human::Look::stdout(), &whom, qs, text, told)
     );
+    if let Some(landing) = landing {
+        println!("  {landing}");
+    }
 }
 
 /// Types `order` once `asked`, the dialog just answered, has closed. When
@@ -738,24 +831,38 @@ fn order_after(
     heading: &str,
 ) {
     let later = format!("send it with kitchn tell {task} once its dialog is answered");
-    match crate::dialog::type_order(rex, block, asked, order, heading) {
-        Ok(crate::dialog::Delivered::All) => {}
-        Ok(crate::dialog::Delivered::OrderHeld { next: None, .. }) => {
+    match crate::dialog::closed(rex, block, asked) {
+        Ok(crate::dialog::Closing::Closed) => {
+            let line = Line::new(Weight::News, format!("{heading}: {order}"));
+            let given = home.lock().map_err(anyhow::Error::from).and_then(|held| {
+                let meta = home.load(task)?;
+                crate::orders::give(home, rex, &held, &meta, line)
+            });
+            match given {
+                Ok(given) => {
+                    if let Some(landing) = landing(home, task, &given) {
+                        eprintln!("kitchn: the order after the answer: {landing}");
+                    }
+                }
+                Err(e) => eprintln!("kitchn: the order was not typed ({e:#}); {later}"),
+            }
+        }
+        Ok(crate::dialog::Closing::Open) => {
             eprintln!("kitchn: the order was not typed: the dialog did not close; {later}");
         }
-        Ok(crate::dialog::Delivered::OrderHeld {
-            next: Some(next), ..
-        }) => match crate::dialog::file_next(home, rex, task, &next) {
-            Ok(Some(n)) => eprintln!(
-                "kitchn: the order was not typed: the dialog asked another question, filed as Q{n}; {later}"
-            ),
-            Ok(None) => eprintln!(
-                "kitchn: the order was not typed: the dialog asked another question; {later}"
-            ),
-            Err(e) => eprintln!(
-                "kitchn: the order was not typed: the dialog asked another question, which could not be filed ({e:#}); {later}"
-            ),
-        },
+        Ok(crate::dialog::Closing::Replaced(next)) => {
+            match crate::dialog::file_next(home, rex, task, &next) {
+                Ok(Some(n)) => eprintln!(
+                    "kitchn: the order was not typed: the dialog asked another question, filed as Q{n}; {later}"
+                ),
+                Ok(None) => eprintln!(
+                    "kitchn: the order was not typed: the dialog asked another question; {later}"
+                ),
+                Err(e) => eprintln!(
+                    "kitchn: the order was not typed: the dialog asked another question, which could not be filed ({e:#}); {later}"
+                ),
+            }
+        }
         Err(e) => eprintln!("kitchn: the order was not typed ({e:#}); {later}"),
     }
 }
@@ -1735,7 +1842,8 @@ mod tests {
         let home = Home::new(tmp.path().join("home"));
         let meta = marked_cook(&home);
         let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
-        tell_in(&home, &rex, "r-c1", "one more thing").unwrap_or_else(|e| unreachable!("{e}"));
+        let given = tell_in(&home, &rex, "r-c1", "one more thing");
+        assert!(matches!(given, Ok(Given::Typed { .. })), "{given:?}");
         assert!(home.load(&meta.id).is_ok_and(|m| m.done.is_none()));
         assert!(
             crate::test_rex::calls(tmp.path())
@@ -2091,7 +2199,7 @@ mod tests {
     const PERMISSION: &str = include_str!("../tests/fixtures/dialogs/claude-permission.txt");
     const CODEX_DIALOG: &str = include_str!("../tests/fixtures/dialogs/codex-approval.txt");
     /// Claude's prompt once its dialog has closed.
-    const PROMPT_FREE: &str = "⏺ Done.\n\n❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)";
+    const PROMPT_FREE: &str = crate::test_rex::PROMPT;
 
     /// Every key the fake `rex` was asked to type or press.
     fn keys(dir: &std::path::Path) -> Vec<String> {

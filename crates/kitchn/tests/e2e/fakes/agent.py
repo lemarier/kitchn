@@ -299,6 +299,9 @@ def main():
     )
     if mode == "interactive":
         draw_prompt()
+        # Its brief is its first prompt: a turn, as both agents run it.
+        if brief and os.environ.get("KR_TASK"):
+            hook("prompt", {"hook_event_name": "UserPromptSubmit"})
     result = []
     for action in rule["do"] if rule else []:
         code = step(action, cwd, result, brief)

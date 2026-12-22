@@ -57,8 +57,10 @@ mod new;
 mod next;
 mod notify;
 mod ops;
+mod orders;
 mod outbox;
 mod palette;
+mod pane_lock;
 mod pause;
 mod peek;
 mod pipe;
@@ -675,7 +677,9 @@ enum Command {
         /// The process, from kitchn procs.
         pid: u32,
     },
-    /// Give a worker an order: typed into its tab, recorded in its feed.
+    /// Give a worker an order: typed into its tab once its prompt is empty,
+    /// recorded in its feed. Says "told" once a turn started, "queued" when
+    /// a dialog or unsent text is in the way: do not tell it again then.
     Tell {
         /// The task.
         task: String,

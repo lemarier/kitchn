@@ -338,6 +338,19 @@ impl RexCli {
         Ok(())
     }
 
+    /// A pane's screen with its style codes (VT), or `None` when the pane is
+    /// gone.
+    ///
+    /// # Errors
+    /// [`Error::Rex`] when Rex refuses.
+    pub fn screen_vt(&self, block: &BlockId) -> Result<Option<String>> {
+        let b = block.as_str();
+        self.on_pane(
+            "capture",
+            &["capture", "-s", b, "-b", b, "--trim", "--format=vt"],
+        )
+    }
+
     /// Presses the down arrow in a pane: a dialog's next option.
     ///
     /// # Errors
@@ -345,17 +358,6 @@ impl RexCli {
     pub fn press_down(&self, block: &BlockId) -> Result<()> {
         let b = block.as_str();
         self.must("send-key", &["send-key", "-s", b, "-b", b, "down"])?;
-        Ok(())
-    }
-
-    /// Clears the pane's input line (Ctrl-U), such as text typed whose
-    /// Enter Rex refused.
-    ///
-    /// # Errors
-    /// [`Error::Rex`] when the pane is gone or Rex refuses.
-    pub fn clear_input(&self, block: &BlockId) -> Result<()> {
-        let b = block.as_str();
-        self.must("send-key", &["send-key", "-s", b, "-b", b, "ctrl+u"])?;
         Ok(())
     }
 

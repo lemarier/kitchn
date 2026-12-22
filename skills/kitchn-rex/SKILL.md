@@ -95,6 +95,9 @@ second opinion on any result.
 the user approves, then `kitchn wait` in the background. On `10`, read the blocked
 tab with `kitchn peek <task>` and tell the user what it asks; answer only with
 their approval, through `kitchn answer <task> "…"` (orders: `kitchn tell`).
+"queued" means a dialog or unsent text covers the worker's prompt: kitchn
+types the order once it is gone, so never tell it twice. "no turn started"
+means the agent may not have taken it: `kitchn peek` before anything else.
 A question kitchn read from a worker's own dialog is answered with an option's
 number or name, then any order text: kitchn selects it in the pane and types
 the rest once the dialog closes. A permission prompt read that way is the

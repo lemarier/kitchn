@@ -52,7 +52,9 @@ login shell as Rex restores one after a restart; a line typed into it runs
 as its program, unless a word of it is in `quits` (`Kitchen::quits`). A pane runs its command as a
 real detached process: its output is the pane's screen (`panes/<n>/screen`),
 and what kitchn types into it is appended to `panes/<n>/input`
-(each key's name to `keys`). A pane's
+(each key's name to `keys`). Enter in a pane whose screen ends in an agent's
+prompt runs its prompt hook, as the turn a real agent starts
+(`Kitchen::no_turns` stops that). A pane's
 program status comes from the OSC 7501 records on its screen, as in Rex. A
 missing pane exits 3, like Rex. `process` gives a pane's child while its
 command runs, else its last exit code. Calls starting with a line of `refuse`

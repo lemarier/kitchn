@@ -7,7 +7,8 @@
 //! place and ends in a line naming its keys ("enter to confirm · esc to
 //! cancel", "esc to close"). A screen that is neither is [`Showing::Unknown`]
 //! and counts as busy: a line that waits can still be typed later, one typed
-//! into a dialog is gone, or has answered it.
+//! into a dialog is gone, or has answered it. The look and the keys that
+//! follow it are under the pane's own lock ([`crate::pane_lock`]).
 //!
 //! The box shows while the agent works too: a line entered then is queued by
 //! the agent itself, which runs its prompt hook at once.
@@ -15,9 +16,11 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use kitchn_core::{BlockId, Rex, RexCli};
+use anyhow::Result;
+use kitchn_core::{BlockId, Home, Rex, RexCli, TaskId};
 
 use crate::dialog::{FOOTERS, Prompt, SELECTED};
+use crate::pane_lock::PaneLock;
 
 /// How many of the pane's last lines are read.
 const LINES: usize = 80;
@@ -37,6 +40,9 @@ const RULE: usize = 10;
 /// How long a pane is given to redraw before it is read again.
 const SETTLE: Duration = Duration::from_millis(250);
 
+/// How long a line waits for a prompt before it is queued.
+pub const PROMPT_WAIT: Duration = Duration::from_secs(3);
+
 /// The most keys pressed to answer one resume question.
 const RESUME_KEYS: u32 = 8;
 
@@ -53,7 +59,7 @@ const REDRAW_LOOKS: u32 = 8;
 /// The marks agents draw at the start of their prompt.
 const PROMPT_MARKS: [char; 2] = ['❯', '›'];
 
-/// Text agents show in an empty prompt.
+/// Text agents show in an empty prompt, drawn dim; typed text is not.
 const PLACEHOLDERS: [&str; 2] = [
     "Press up to edit queued messages",
     "Ask Codex to do anything",
@@ -96,6 +102,8 @@ pub enum Kind {
         /// Whether "Resume full session" is the option selected.
         full_selected: bool,
     },
+    /// Codex offers to update itself.
+    Update,
     /// A question with numbered options.
     Question,
     /// A permission prompt.
@@ -117,6 +125,10 @@ pub enum Busy {
     NoPrompt,
     /// The pane is closed.
     Closed,
+    /// Another kitchn types into it, or waits for it to start.
+    Writer,
+    /// The agent has not started its turn on the line before this one.
+    Untaken,
 }
 
 impl fmt::Display for Busy {
@@ -126,6 +138,8 @@ impl fmt::Display for Busy {
             Self::Draft => "the pane's prompt holds unsent text",
             Self::NoPrompt => "the pane shows no empty prompt",
             Self::Closed => "the pane is closed",
+            Self::Writer => "another kitchn is using the pane",
+            Self::Untaken => "the agent has not taken the line before it yet",
         })
     }
 }
@@ -140,12 +154,13 @@ pub enum Look {
     Busy(Busy),
 }
 
-/// Reads `screen`, a pane's last lines.
+/// Reads `screen`, a pane's last lines, as plain text: a placeholder reads
+/// as a draft here, and [`showing`] tells the two apart by their style.
 #[must_use]
 pub fn classify(screen: &str) -> Showing {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     if let Some(typed) = prompt_text(&lines) {
-        return if typed.is_empty() || PLACEHOLDERS.contains(&typed.as_str()) {
+        return if typed.is_empty() {
             Showing::Prompt
         } else {
             Showing::Draft(typed)
@@ -219,6 +234,9 @@ fn dialog(lines: &[&str]) -> Option<Kind> {
     if let Some(full_selected) = resume_question(lines.get(start..keys)?) {
         return Some(Kind::Resume { full_selected });
     }
+    if update_offer(lines.get(start..keys)?) {
+        return Some(Kind::Update);
+    }
     if let Some(d) = crate::dialog::parse(&lines.get(start..)?.join("\n")) {
         return Some(match d.prompt {
             Prompt::Question => Kind::Question,
@@ -232,6 +250,20 @@ fn dialog(lines: &[&str]) -> Option<Kind> {
             Kind::Other
         },
     )
+}
+
+/// Whether `lines`, those above a dialog's keys, are Codex's offer to update
+/// itself.
+fn update_offer(lines: &[&str]) -> bool {
+    let has = |text: &str| {
+        lines.iter().any(|l| {
+            l.trim_start_matches(|c: char| {
+                c.is_whitespace() || c.is_ascii_digit() || c == '.' || SELECTED.contains(&c)
+            })
+            .starts_with(text)
+        })
+    };
+    has("Update available") && has("Update now") && has("Skip until next version")
 }
 
 /// Claude's resume question in `lines`, those above a dialog's keys:
@@ -267,8 +299,52 @@ fn resume_question(lines: &[&str]) -> Option<bool> {
 ///
 /// # Errors
 /// When Rex cannot read it.
-pub fn showing(rex: &impl Rex, block: &BlockId) -> kitchn_core::Result<Option<Showing>> {
-    Ok(rex.screen_tail(block, LINES)?.map(|s| classify(&s)))
+pub fn showing(rex: &RexCli, block: &BlockId) -> kitchn_core::Result<Option<Showing>> {
+    let Some(screen) = rex.screen_tail(block, LINES)? else {
+        return Ok(None);
+    };
+    let shown = classify(&screen);
+    if let Showing::Draft(text) = &shown
+        && PLACEHOLDERS.contains(&text.as_str())
+        && rex.screen_vt(block)?.is_some_and(|vt| is_dim(&vt, text))
+    {
+        return Ok(Some(Showing::Prompt));
+    }
+    Ok(Some(shown))
+}
+
+/// Whether `text`, where it stands last in `vt`, a screen with its style
+/// codes, is drawn dim.
+fn is_dim(vt: &str, text: &str) -> bool {
+    let Some((before, _)) = vt.lines().rev().find_map(|l| l.rsplit_once(text)) else {
+        return false;
+    };
+    let mut dim = false;
+    for code in before.split("\u{1b}[").skip(1) {
+        let Some((styles, _)) = code.split_once('m') else {
+            continue;
+        };
+        // Not a style: another sequence ends before its letter `m`.
+        if !styles.chars().all(|c| c.is_ascii_digit() || c == ';') {
+            continue;
+        }
+        let mut styles = styles.split(';');
+        while let Some(style) = styles.next() {
+            match style {
+                "" | "0" | "22" => dim = false,
+                "2" => dim = true,
+                // A color: its own numbers follow (`2;r;g;b` or `5;n`).
+                "38" | "48" | "58" => {
+                    let numbers = if styles.next() == Some("2") { 3 } else { 1 };
+                    for _ in 0..numbers {
+                        styles.next();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    dim
 }
 
 /// Whether a line can be typed into `block`, looking again for up to
@@ -276,7 +352,7 @@ pub fn showing(rex: &impl Rex, block: &BlockId) -> kitchn_core::Result<Option<Sh
 ///
 /// # Errors
 /// When Rex cannot read it.
-pub fn free(rex: &impl Rex, block: &BlockId, patience: Duration) -> kitchn_core::Result<Look> {
+pub fn free(rex: &RexCli, block: &BlockId, patience: Duration) -> kitchn_core::Result<Look> {
     let until = Instant::now() + patience;
     loop {
         let busy = match showing(rex, block)? {
@@ -293,13 +369,88 @@ pub fn free(rex: &impl Rex, block: &BlockId, patience: Duration) -> kitchn_core:
     }
 }
 
+/// What typing a line came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum Typed {
+    /// Typed and entered.
+    Entered {
+        /// Once the text stood in the prompt, just before its Enter (UTC,
+        /// to the millisecond): a turn that started earlier is not on it.
+        at: String,
+    },
+    /// Not typed, and why.
+    Busy(Busy),
+}
+
+/// Types `text` and Enter into `block` when its prompt is empty, else
+/// nothing. Text already in the prompt is never cleared, whoever left it.
+///
+/// # Errors
+/// When Rex cannot read the pane or refuses a key: a refused Enter leaves
+/// the text in the prompt.
+pub fn type_line(home: &Home, rex: &RexCli, block: &BlockId, text: &str) -> Result<Typed> {
+    enter(home, rex, block, text, None)
+}
+
+/// [`type_line`] for a message `task`'s agent marks read by its next turn:
+/// not typed while the turn on the line before it is still to start.
+///
+/// # Errors
+/// As [`type_line`].
+pub fn type_message(
+    home: &Home,
+    rex: &RexCli,
+    block: &BlockId,
+    text: &str,
+    task: &TaskId,
+) -> Result<Typed> {
+    enter(home, rex, block, text, Some(task))
+}
+
+fn enter(
+    home: &Home,
+    rex: &RexCli,
+    block: &BlockId,
+    text: &str,
+    receipt: Option<&TaskId>,
+) -> Result<Typed> {
+    let Some(pane) = PaneLock::take(home, block)? else {
+        return Ok(Typed::Busy(Busy::Writer));
+    };
+    if let Some(task) = receipt
+        && !pane.last_line_taken(home, task)?
+    {
+        return Ok(Typed::Busy(Busy::Untaken));
+    }
+    match showing(rex, block)? {
+        Some(Showing::Prompt) => {}
+        Some(Showing::Draft(_)) => return Ok(Typed::Busy(Busy::Draft)),
+        Some(Showing::Dialog(_)) => return Ok(Typed::Busy(Busy::Dialog)),
+        Some(Showing::Unknown) => return Ok(Typed::Busy(Busy::NoPrompt)),
+        None => return Ok(Typed::Busy(Busy::Closed)),
+    }
+    rex.send_text(block, text)?;
+    let at = kitchn_core::now_utc_millis();
+    rex.press_enter(block)?;
+    pane.entered(&at);
+    Ok(Typed::Entered { at })
+}
+
 /// Waits up to `patience` for `block`, just started or resumed, to show an
 /// empty prompt, and to keep it for [`STEADY`]. Claude's question about how to resume is answered on the
-/// way: the full session, since a summary drops what the agent knew.
+/// way: the full session, since a summary drops what the agent knew. The
+/// caller holds the pane, so no line is typed at a prompt drawn before that
+/// question.
 ///
 /// # Errors
 /// When Rex cannot read the pane or refuses a key.
-pub fn settle(rex: &RexCli, block: &BlockId, patience: Duration) -> kitchn_core::Result<Look> {
+pub fn settle(
+    _pane: &PaneLock,
+    rex: &RexCli,
+    block: &BlockId,
+    patience: Duration,
+) -> kitchn_core::Result<Look> {
     let until = Instant::now() + patience;
     let mut keys = 0;
     let mut empty_since: Option<Instant> = None;
@@ -339,7 +490,7 @@ pub fn settle(rex: &RexCli, block: &BlockId, patience: Duration) -> kitchn_core:
 /// Waits, at most [`REDRAW_LOOKS`] looks, for `block` to show something
 /// other than `was`: a key pressed on a screen not yet redrawn would act on
 /// the next one.
-fn redrawn(rex: &impl Rex, block: &BlockId, was: &Showing) -> kitchn_core::Result<()> {
+fn redrawn(rex: &RexCli, block: &BlockId, was: &Showing) -> kitchn_core::Result<()> {
     for _ in 0..REDRAW_LOOKS {
         std::thread::sleep(SETTLE);
         if showing(rex, block)?.as_ref() != Some(was) {

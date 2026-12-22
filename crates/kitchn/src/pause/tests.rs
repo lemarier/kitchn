@@ -8,6 +8,8 @@ struct FakePane {
     open: bool,
     said: RefCell<Vec<String>>,
     closed: Cell<bool>,
+    /// Its prompt is covered.
+    covered: Cell<bool>,
 }
 
 impl FakePane {
@@ -16,6 +18,7 @@ impl FakePane {
             open,
             said: RefCell::new(Vec::new()),
             closed: Cell::new(false),
+            covered: Cell::new(false),
         }
     }
 }
@@ -24,9 +27,14 @@ impl Pane for FakePane {
     fn open(&self) -> Result<bool> {
         Ok(self.open && !self.closed.get())
     }
-    fn say(&self, text: &str) -> Result<()> {
+    fn say(&self, text: &str) -> Result<Typed> {
+        if self.covered.get() {
+            return Ok(Typed::Busy(Busy::Dialog));
+        }
         self.said.borrow_mut().push(text.to_owned());
-        Ok(())
+        Ok(Typed::Entered {
+            at: kitchn_core::now_utc_millis(),
+        })
     }
     fn close(&self) -> Result<()> {
         self.closed.set(true);
@@ -136,6 +144,36 @@ fn a_cook_mid_turn_is_told_to_checkpoint_and_paused_once_that_turn_ends() {
 }
 
 #[test]
+fn a_covered_prompt_keeps_the_pause_pending_until_it_can_be_told() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let id = cook(&home, "acme-i7", "2026-12-21T09:00:00Z").id;
+    let pane = FakePane::new(true);
+    pane.covered.set(true);
+    let turn = |facts: &Facts| {
+        let meta = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        step(&home, &meta, facts, &pane, "load", true, &mut |_| Ok(0))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    };
+    let asked = || {
+        let meta = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        Asked::of(&meta).unwrap_or_else(|| unreachable!("pending"))
+    };
+    assert_eq!(turn(&mid_turn()), Step::Covered(Busy::Dialog));
+    let first = asked();
+    assert!(first.covered);
+    assert_eq!(turn(&mid_turn()), Step::Waiting);
+    assert_eq!(asked(), first, "bounded from the first try");
+    assert!(pane.said.borrow().is_empty());
+    // The card closes: told, once.
+    pane.covered.set(false);
+    assert_eq!(turn(&mid_turn()), Step::Asked);
+    assert!(!asked().covered);
+    assert_eq!(turn(&mid_turn()), Step::Waiting);
+    assert_eq!(pane.said.borrow().as_slice(), [CHECKPOINT]);
+}
+
+#[test]
 fn a_checkpoint_never_reached_gives_the_pause_up() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
     let home = Home::new(tmp.path());
@@ -145,7 +183,8 @@ fn a_checkpoint_never_reached_gives_the_pause_up() {
         serde_json::json!(Asked {
             at: "2020-01-01T00:00:00.000Z".into(),
             why: "load".into(),
-            auto: true
+            auto: true,
+            covered: false
         }),
     );
     home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));

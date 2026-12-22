@@ -61,7 +61,7 @@ fn replies(k: &Kitchen, shop: &std::path::Path, mill: &std::path::Path, id: &str
     let reply: Value = serde_json::from_str(&replied.stdout)
         .unwrap_or_else(|e| unreachable!("{e}: {}", replied.stdout));
     assert_eq!(reply["replyTo"], id);
-    assert_eq!(reply["state"], "delivered");
+    assert_eq!(reply["state"], "read", "mill's agent started a turn on it");
     let reply_id = reply["id"].as_str().unwrap_or_default().to_owned();
     let input = wait_for("the reply in mill's pane", || {
         let input = typed_into(k, "mill");
@@ -132,11 +132,7 @@ fn a_sous_chef_tells_another_which_reads_and_replies() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["id"], id);
     assert_eq!(sent[0]["direction"], "sent");
-    assert_eq!(sent[0]["state"], "delivered");
-
-    // Its agent starts a turn: the hook marks it read.
-    k.kitchn_in(&shop, Some("shop-sous"), &["hook", "prompt"])
-        .ok("kitchn hook prompt");
+    // Its agent started a turn on it: the hook marked it read.
     let received = messages(&k, &shop);
     assert_eq!(received[0]["direction"], "received");
     assert_eq!(received[0]["state"], "read");
@@ -173,7 +169,7 @@ fn a_sous_chef_tells_another_which_reads_and_replies() {
     let v: Value =
         serde_json::from_str(&json.stdout).unwrap_or_else(|e| unreachable!("{e}: {}", json.stdout));
     assert_eq!(v["project"], "shop");
-    assert_eq!(v["state"], "delivered");
+    assert_eq!(v["state"], "read");
     assert_eq!(v["id"].as_str().map(str::len), Some(6));
 }
 

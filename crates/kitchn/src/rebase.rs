@@ -16,6 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, Role, TaskId, TaskMeta};
 
+use crate::orders::{Given, Line, Weight};
 use crate::repo::{probe, run, run_within};
 
 /// Where a branch stands against its target, once [`sync_cook`] is done.
@@ -541,19 +542,23 @@ pub(crate) fn follow(
     Ok(Ok(()))
 }
 
-/// Types `text` into the cook `id`'s tab, if it is open. News, not an
+/// Types `text` into the cook `id`'s tab, if it is open, once its prompt is
+/// empty. News, not an
 /// order: the cook's state is left as it is.
 ///
 /// # Errors
 /// When its record cannot be read or Rex refuses the line.
 pub(crate) fn tell(home: &Home, rex: &kitchn_core::RexCli, id: &TaskId, text: &str) -> Result<()> {
     // Tidy closes no pane between the look and the line.
-    let _lock = home.lock()?;
-    let Some(block) = home.load(id)?.block else {
+    let lock = home.lock()?;
+    let meta = home.load(id)?;
+    let Some(block) = &meta.block else {
         return Ok(());
     };
-    if rex.pane_exists(&block)? {
-        rex.send_line(&block, text)?;
+    if rex.pane_exists(block)? {
+        match crate::orders::give(home, rex, &lock, &meta, Line::new(Weight::News, text))? {
+            Given::Typed { .. } | Given::Queued(_) => {}
+        }
     }
     Ok(())
 }

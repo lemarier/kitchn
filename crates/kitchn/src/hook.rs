@@ -7,7 +7,9 @@
 //! life, so kitchn knows how many helpers a task has at work. stop saves the
 //! end of each turn and its last message in `tasks/<id>/turn.json`, so
 //! kitchn knows a worker is idle and what it said last without reading its
-//! screen.
+//! screen. A cook's recorded turn end also starts `kitchn ready`
+//! ([`crate::ready::after_turn`]), which tells its sous-chef when the branch
+//! is ready to land.
 //!
 //! stop is also the ask guard: when a turn ends by asking something in the
 //! terminal and no `kitchn ask` put a question on the board during it, the
@@ -797,7 +799,8 @@ pub fn run_hook(phase: Phase) {
             .or_else(|| last_message_in(&tail_of(input.transcript_path.as_deref()?)))
             .unwrap_or_default();
         let turn = Turn::ended(&message);
-        let reason = Asker::of(&home, &id).and_then(|asker| {
+        let asker = Asker::of(&home, &id);
+        let reason = asker.and_then(|asker| {
             ask_guard(
                 &turn,
                 input.stop_hook_active,
@@ -827,6 +830,9 @@ pub fn run_hook(phase: Phase) {
         );
         if let Ok(json) = serde_json::to_string(&turn) {
             let _ = kitchn_core::private::write(home.task_dir(&id).join("turn.json"), json);
+        }
+        if asker == Some(Asker::Worker(Role::Cook)) {
+            crate::ready::after_turn(&home, &id);
         }
         return;
     }

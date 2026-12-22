@@ -488,6 +488,12 @@ pub fn drop_other_news(sous: &Sous<'_>, current: Version, _held: &Held<'_>) -> R
     Ok(())
 }
 
+/// Whether `key` was typed into `sous`'s tab.
+#[must_use]
+pub fn was_delivered(sous: &Sous<'_>, key: &Key) -> bool {
+    sous.dir().join(DELIVERED).join(key.to_string()).exists()
+}
+
 /// Keeps `text` from `from` under `key` in `sous`'s outbox without
 /// delivering it.
 ///

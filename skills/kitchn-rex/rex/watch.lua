@@ -165,7 +165,9 @@ local function check(tasks, quiet)
     if t.role == "inspector" and t.state == "done" and before ~= "done" then
       kitchn_detached({ "deliver", t.id })
     end
-    -- A cook that finished may be ready to land: its sous-chef hears at once.
+    -- A cook that finished may be ready to land: its sous-chef hears at
+    -- once. Its stop hook asks too; kitchn tells once per head, and logs
+    -- each result to watch.log itself.
     if t.role == "cook" and t.state == "done" and before ~= "done" then
       kitchn_detached({ "ready", t.id })
     end

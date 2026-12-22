@@ -275,8 +275,9 @@ fn choose_base(
     for d in repo.issue_deps(issue, body) {
         match repo.issue_branch(home, rex, d) {
             Some(b) => stacked.push(StackInfo {
-                issue: d,
+                issue: Some(d),
                 branch: b,
+                ..StackInfo::default()
             }),
             None => waiting.push(format!("#{d}")),
         }
@@ -306,9 +307,9 @@ fn choose_base(
                 format!("origin/{}", one.branch)
             } else {
                 bail!(
-                    "branch {} for #{} not found locally or on origin",
+                    "branch {} not found locally or on origin (this cook is {})",
                     one.branch,
-                    one.issue
+                    one.label()
                 );
             };
             Ok((base, Some(one.clone())))
@@ -316,7 +317,10 @@ fn choose_base(
         many => {
             let list: Vec<String> = many
                 .iter()
-                .map(|s| format!("#{}:{}", s.issue, s.branch))
+                .map(|s| {
+                    let issue = s.issue.map_or_else(String::new, |n| format!("#{n}:"));
+                    format!("{issue}{}", s.branch)
+                })
                 .collect();
             bail!(
                 "#{issue} depends on several unmerged branches ({}): pass --base with the one to build on",
@@ -431,7 +435,7 @@ fn after_start(repo: &Repo, args: &CookArgs<'_>, agent: Agent, stack: Option<&St
         spawn_detached(Path::new(&kitchn_exe()), &["next", "-C", &root, "--json"]);
     }
     spawn_detached(Path::new(&kitchn_exe()), &["souschef", "-C", &root]);
-    let stacked = stack.map_or_else(String::new, |s| format!(", stacked on #{}", s.issue));
+    let stacked = stack.map_or_else(String::new, |s| format!(", {}", s.label()));
     let tab = args.order.tab();
     say(&format!(
         "{tab} started with {agent}{stacked}: tab \"{tab}\" in {}",
@@ -446,6 +450,8 @@ struct Plan<'a> {
     agent: Agent,
     branch_stem: String,
     base: String,
+    /// Whether `--base` named it.
+    base_given: bool,
     stack: Option<StackInfo>,
 }
 
@@ -492,9 +498,12 @@ fn reserve(home: &Home, rex: &impl Rex, plan: &Plan<'_>) -> Result<TaskMeta> {
     extra.insert("protected_at".into(), now_utc().into());
     if let Some(s) = &plan.stack {
         extra.insert(
-            "stack_on".into(),
-            serde_json::json!({ "issue": s.issue, "branch": s.branch }),
+            crate::stack::STACK_ON.into(),
+            serde_json::to_value(s).context("recording the stack")?,
         );
+    }
+    if plan.base_given {
+        extra.insert(crate::stack::BASE_GIVEN.into(), true.into());
     }
     let meta = TaskMeta {
         id,
@@ -547,6 +556,10 @@ fn start(
     disk_check(home);
     cook_worktree(repo, wt, branch, &plan.base)?;
     crate::identity::give_worktree(home, wt);
+    if plan.stack.is_some() {
+        let tip = run("git", &["rev-parse", "HEAD"], Some(wt))?;
+        home.update(&meta.id, |m| crate::stack::put_on(m, tip.trim()))?;
+    }
     exclude_add(wt, &format!("/{COOK_REPORT}"))?;
     let brief = render_brief(
         home,
@@ -599,12 +612,20 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
     let (base, stack) = args
         .order
         .base(&repo, &home, &rex, &issue.body, args.base.clone())?;
+    let base_given = args.base.is_some();
+    let (base, stack) = if base_given || stack.is_some() {
+        (base, stack)
+    } else {
+        let text = format!("{}\n{}", issue.title, issue.body);
+        crate::stack::at_start(&home, &repo, &text, base)?
+    };
     let plan = Plan {
         repo: &repo,
         order: &args.order,
         agent,
         branch_stem: format!("{}{}", config.branch_prefix, slugify(&issue.title, 32)),
         base,
+        base_given,
         stack,
     };
     let reserved = reserve(&home, &rex, &plan)?;
@@ -635,11 +656,14 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         &meta,
         kitchn_core::ActivityKind::Event,
         &format!(
-            "started with {agent}{} on {}",
+            "started with {agent}{} on {}{}",
             model
                 .as_deref()
                 .map_or_else(String::new, |m| format!(" ({m})")),
-            meta.branch.as_deref().unwrap_or("?")
+            meta.branch.as_deref().unwrap_or("?"),
+            plan.stack
+                .as_ref()
+                .map_or_else(String::new, |s| format!(", {}", s.label()))
         ),
     );
     let wt = meta.worktree.as_deref().unwrap_or(&repo.root);
@@ -666,6 +690,18 @@ fn started(look: &crate::human::Look, meta: &TaskMeta, wt: &Path) -> String {
             "branch",
             meta.extra_str("base")
                 .map_or_else(|| branch.clone(), |b| format!("{branch} from {b}")),
+        ));
+    }
+    if let Some(stack) = crate::stack::of(meta) {
+        let label = stack.label();
+        let on = label.strip_prefix("stacked ").unwrap_or(&label);
+        facts.push((
+            "stacked",
+            if stack.files.is_empty() {
+                on.to_owned()
+            } else {
+                format!("{on}: both change {}", stack.files.join(", "))
+            },
         ));
     }
     facts.push(("worktree", look.path(wt)));
@@ -985,6 +1021,7 @@ mod tests {
             agent: Agent::Claude,
             branch_stem: "d/fix-login".into(),
             base: "main".into(),
+            base_given: false,
             stack: None,
         };
         save(&home, "fix-login", true, false);

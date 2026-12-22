@@ -2,8 +2,10 @@
 
 A stack is a chain of branches on the default branch, one PR per branch, each PR
 based on the branch below it, so a reviewer sees one layer at a time. Stack only
-when a change builds on another unmerged change; independent work starts from
-the default branch.
+when a change builds on another unmerged change, or changes the same files as an
+open PR (whichever merges second would conflict); independent work starts from
+the default branch. A stack is a line: a branch has one PR on top of it at most,
+so new work goes on the top of the stack.
 
 ## For a cook on a stacked branch
 
@@ -18,7 +20,7 @@ than local stack state:
 
 1. Push the lower branch first if it is not on the remote yet.
 2. Open the upper PR with `--base <lower branch>`.
-3. Link them: `gh stack link <lower-branch> <upper-branch>`, or
+3. Link them, every PR from the lowest up: `gh stack link <lower> <upper>`, or
    `gh stack link <stack-number> <new-branch>` to add to an existing stack.
 4. Read the stack back with `gh stack view --json`.
 
@@ -48,6 +50,16 @@ When a lower layer gets a new head, the layers above must be rebased onto it
 (`gh stack rebase --upstack` in a local stack, or a rebase onto the new lower
 head) and pushed with a lease. A review verdict for an upper layer still holds
 when its own patch is unchanged (`git patch-id` matches); otherwise review again.
+
+When a lower PR merges, restack the one above it. In its worktree, with no local
+stack yet:
+
+1. `gh stack checkout <upper PR>` takes the stack from GitHub.
+2. `gh stack rebase` moves the branch onto what the lower PR merged into, without
+   the merged commits, squashed or not.
+3. `gh stack push` force-pushes it, with a lease. Get the owner's yes first,
+   always for a PR they reviewed. `gh stack sync` does both steps at once, so
+   run it only with that yes.
 
 Merging is the owner's, with `gh stack merge <target> --yes`; `gh pr merge`
 cannot merge a stack.

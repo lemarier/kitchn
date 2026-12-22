@@ -8,9 +8,10 @@
 
 {% if stack %}## Stack
 
-This issue builds on #{{ stack.issue }}, which is not merged yet. Your branch starts from
-{{ stack.branch }}, so its commits are already below yours. It will ship as a stacked pull
-request (gh stack) on top of that branch. Change only what this issue needs. If
+This cook is {% if stack.pr or stack.issue %}stacked on #{% if stack.pr %}{{ stack.pr }}{% else %}{{ stack.issue }}{% endif %}{% else %}stacked on {{ stack.branch }}{% endif %}, which is not merged yet. Your branch starts from
+{{ stack.branch }}, so its commits are already below yours.{% if stack.files %} Both change {% for f in stack.files %}`{{ f }}`{% if not loop.last %}, {% endif %}{% endfor %}.{% endif %}
+{% if host == "github" %}It ships as a stacked pull
+request (gh stack) on top of that branch. {% endif %}Change only what this task needs. If
 the lower layer needs a change, stop and say so; do not fix it on your branch.
 
 {% endif %}{% if adopted %}## Pull request

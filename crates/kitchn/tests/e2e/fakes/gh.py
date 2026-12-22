@@ -225,6 +225,8 @@ def pull_node(p):
         "state": p.get("state", "OPEN"), "isDraft": p.get("isDraft", False),
         "headRefOid": p["headRefOid"], "headRefName": p.get("headRefName", ""),
         "isCrossRepository": p.get("isCrossRepository", False),
+        "baseRefName": p.get("baseRefName", "main"),
+        "files": {"nodes": [{"path": f} for f in p.get("files", [])[:100]]},
         "reviewDecision": p.get("reviewDecision"), "mergeable": p.get("mergeable", "UNKNOWN"),
         "additions": p.get("additions", 0), "deletions": p.get("deletions", 0),
         "changedFiles": p.get("changedFiles", 0),
@@ -254,8 +256,8 @@ def status(argv):
             errors.append({"type": "NOT_FOUND", "path": ["repository", f"p{number}"],
                            "message": f"Could not resolve to a PullRequest with the number of {number}."})
     for alias in re.findall(r"\b(b\d+):pullRequests\(", query):
-        of = [p["number"] for p in pulls if p.get("headRefName") == fields[alias]]
-        repo[alias] = {"nodes": [{"number": n} for n in of[-1:]]}
+        of = [p for p in pulls if p.get("headRefName") == fields[alias]]
+        repo[alias] = {"nodes": [pull_node(p) for p in of[-1:]]}
     answer = {"data": {"repository": repo}}
     if errors:
         answer["errors"] = errors

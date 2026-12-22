@@ -1719,6 +1719,33 @@ fn settle_landed(home: &Home, rex: &kitchn_core::RexCli, cook: &TaskMeta, l: &La
     }
 }
 
+/// Refuses a cook stacked on unmerged work, unless `onto` says where it
+/// lands: its base is another pull request's branch.
+fn refuse_stacked(cooks: &[TaskMeta], onto: Option<&str>) -> Result<()> {
+    let stacked = cooks
+        .iter()
+        .find_map(|c| crate::stack::of(c).map(|s| (c, s)));
+    match (stacked, onto) {
+        (Some((cook, stack)), None) => bail!(
+            "{} is {}: landing would put it on that unmerged branch. Open its own pull request on top (gh stack), or say where with --onto <branch>",
+            cook.id,
+            stack.label()
+        ),
+        (Some(_), Some(_)) | (None, _) => Ok(()),
+    }
+}
+
+/// `cooks` read again, the landing lock held: a landing just before it
+/// changed them, or a rebase stacked one since.
+fn read_again(home: &Home, cooks: &[TaskMeta], onto: Option<&str>) -> Result<Vec<TaskMeta>> {
+    let cooks = cooks
+        .iter()
+        .map(|c| Ok(home.load(&c.id)?))
+        .collect::<Result<Vec<_>>>()?;
+    refuse_stacked(&cooks, onto)?;
+    Ok(cooks)
+}
+
 /// `kitchn land`.
 ///
 /// # Errors
@@ -1775,12 +1802,9 @@ pub fn run(args: &LandArgs) -> Result<()> {
     if args.commits {
         return run_commits(&home, first, args.onto.as_deref(), &policy, &env);
     }
+    refuse_stacked(&cooks, args.onto.as_deref())?;
     let _landing = landing_lock(&home, &project)?;
-    // Read again under the lock: a landing just before it changed them.
-    let cooks = cooks
-        .iter()
-        .map(|c| Ok(home.load(&c.id)?))
-        .collect::<Result<Vec<_>>>()?;
+    let cooks = read_again(&home, &cooks, args.onto.as_deref())?;
     let how = crate::headless::Watch {
         show: alone,
         until: Some(policy.until),
@@ -1862,6 +1886,38 @@ mod tests {
         assert!(!dir.exists(), "gone when dropped");
         // In no repository, there is nothing to hold.
         assert!(crate::repo::hold_worktrees(k.home.root()).is_err());
+    }
+
+    #[test]
+    fn a_stacked_cook_lands_only_where_it_is_told() {
+        let cook = |extra: serde_json::Value| -> TaskMeta {
+            let mut m = serde_json::json!({
+                "id": "acme-1", "role": "cook", "repo": "acme/app", "root": "/r",
+                "agent": "claude", "branch": "cook", "base": "origin/lower"
+            });
+            if let (Some(m), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+                m.extend(e.clone());
+            }
+            serde_json::from_value(m).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let plain = cook(serde_json::json!({}));
+        let stacked = cook(serde_json::json!({"stack_on": {"pr": 7, "branch": "lower"}}));
+        assert!(refuse_stacked(std::slice::from_ref(&plain), None).is_ok());
+        assert!(refuse_stacked(std::slice::from_ref(&stacked), Some("main")).is_ok());
+        let why = refuse_stacked(&[plain, stacked], None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(why.starts_with("acme-1 is stacked on #7: "), "{why}");
+
+        // Stacked by a rebase after it was chosen: seen under the lock.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let was = cook(serde_json::json!({}));
+        let since = cook(serde_json::json!({"stack_on": {"pr": 7, "branch": "lower"}}));
+        home.save(&since).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(read_again(&home, std::slice::from_ref(&was), None).is_err());
+        assert!(read_again(&home, std::slice::from_ref(&was), Some("main")).is_ok());
     }
 
     /// Lands one cook: a batch of one, its pass run at most once.

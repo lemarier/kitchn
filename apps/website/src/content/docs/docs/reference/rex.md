@@ -7,7 +7,8 @@ kitchn runs its agents in [Rex](https://www.superlogical.com/rex), the terminal
 multiplexer from Superlogical. kitchn is not a Rex product. It uses Rex as an
 ordinary client: it runs the `rex` command, and it runs one Lua script inside
 Rex for events and timers. Without Rex, kitchn has nowhere to open a
-sous-chef, a cook or the board.
+sous-chef, a cook or the board. The landing page says
+[why kitchn is built on Rex](/#why-rex).
 
 ## How kitchn finds `rex`
 
@@ -96,6 +97,30 @@ open a second one.
 
 `kitchn souschef off` closes the tab and stops reopening. `kitchn souschef on`
 turns it back on. See [the sous-chef](/docs/guides/sous-chef/).
+
+## After a Rex restart
+
+The Rex server holds the sessions, so closing the Rex app stops nothing. When
+the server itself restarts, Rex
+[restores the tabs and panes](https://www.superlogical.com/rex/docs/features/session-restore),
+and starts a program again only when the program said how and a trust rule in
+`init.lua` accepts it.
+
+kitchn reports how to resume each Claude Code or Codex it starts: the same
+session, with kitchn's settings. `kitchn setup --rex-resume` shows the trust
+rules for them and adds them to `init.lua`. Without the rules, an agent's pane
+comes back as a shell, and kitchn reopens its sous-chef and board as above.
+
+## Other machines
+
+Rex can connect to servers on other machines, over SSH or Tailscale:
+`rex hosts` lists them, and `rex -S <host>` runs a command on one. Rex's
+[remote access guide](https://www.superlogical.com/rex/docs/linux/remote-access)
+says how to set one up.
+
+kitchn does not use this to place work. Its worktrees, records and agents are
+on the Mac it runs on, and it has no setting for another host. A Rex app
+elsewhere, such as an iPhone, can connect to that Mac and show the board.
 
 ## The watcher
 

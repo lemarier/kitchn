@@ -11,10 +11,10 @@ import openaiWhite from "../assets/marks/openai-white.svg";
 import rexIcon from "../assets/rex-icon.webp";
 // The landing page, kept small while kitchn is in development: the
 // headline and a recorded real cook at full width, the roles, the phone,
-// and how to install. Scenes are recorded terminal panes (scenes/*.json)
+// why it runs on Rex, and how to install. Scenes are recorded terminal panes (scenes/*.json)
 // played in kitchn's own frames; the docs carry the rest.
 import { agentPrompt, build, install, rexDownload } from "../data/install";
-import { builtins, features, roles, type ToolMark, tools } from "../data/kitchen";
+import { builtins, features, roles, type ToolMark, tools, whyRex } from "../data/kitchen";
 import Site from "../layouts/Site.astro";
 import Scene from "./Scene.astro";
 import SuperlogicalMark from "./SuperlogicalMark.astro";
@@ -216,6 +216,31 @@ const moments = [
     <div class="phone-display">
       <Scene class="phone-scene" name="phone-board" width={400} />
     </div>
+  </section>
+
+  <section id="why-rex" class="why-rex wrap" aria-labelledby="why-rex-title">
+    <div class="why-rex-head">
+      <p class="eyebrow">What kitchn cooks on</p>
+      <h2 id="why-rex-title">Why Rex?</h2>
+      <p>
+        Agents need more than a window to print in. tmux gives scripts panes to drive. Rex adds an app for
+        your phone, a status agents can report, and tabs that come back after a restart.
+      </p>
+    </div>
+    <ul class="rex-points">
+      {
+        whyRex.map((p) => (
+          <li>
+            <h3>
+              <a href={p.href}>{p.title}</a>
+            </h3>
+            <p>{p.rex}</p>
+            <p class="rex-so">{p.kitchn}</p>
+          </li>
+        ))
+      }
+    </ul>
+    <a class="text-link" href="/docs/reference/rex/">See how kitchn uses Rex</a>
   </section>
 
   <section id="install" class="install wrap" aria-labelledby="install-title">

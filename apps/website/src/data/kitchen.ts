@@ -175,6 +175,72 @@ export const builtins: Builtin[] = [
   },
 ];
 
+/** What Rex gives kitchn, and what kitchn does with it. Rex's part is from
+ *  its own site and docs (superlogical.com/rex), named in each comment with
+ *  the kitchn code that uses it. */
+export type RexPoint = {
+  title: string;
+  /** What Rex does. */
+  rex: string;
+  /** What that lets kitchn do, in kitchn's own code today. */
+  kitchn: string;
+  href: string;
+};
+
+export const whyRex: RexPoint[] = [
+  // Rex: docs/what-is-rex; iOS release notes 0.1.2-preview.2196 (120 Hz).
+  // kitchn: board/rail.rs, the layout under 60 columns.
+  {
+    title: "A real iPhone app",
+    rex: "Rex is native on iPhone and iPad. With Smooth Scrolling on, terminal history scrolls at 120 Hz on ProMotion screens.",
+    kitchn:
+      "So kitchn can put its whole board on your phone: follow the cooks, tap an answer, send it.",
+    href: "/docs/guides/board/#on-a-phone",
+  },
+  // Rex: the Protocol and Fast points on superlogical.com/rex.
+  // kitchn: launch.rs, a tab per task.
+  {
+    title: "Fast while everything streams",
+    rex: "Rex's protocol is designed for low latency and high throughput, so your keys stay responsive while other panes print.",
+    kitchn:
+      "So kitchn can run several cooks at once, each in its own tab, while you talk to the sous-chef.",
+    href: "/docs/concepts/roles/",
+  },
+  // Rex: docs/automate/cli, lua-events. kitchn: rex.rs, watch.lua.
+  {
+    title: "Built for agents to drive",
+    rex: "The rex command opens tabs, splits panes, types into them and reads their screens. Lua scripts react to what happens.",
+    kitchn:
+      "So kitchn can open a tab per task, type your answer into it, and hand finished work to its next role.",
+    href: "/docs/reference/rex/#the-watcher",
+  },
+  // Rex: docs/build/program-status. kitchn: state.rs, board_status.rs.
+  {
+    title: "Agents say how they are doing",
+    rex: "A program can tell Rex that it is working, waiting on you, done or failed, and Rex shows it on the tab.",
+    kitchn:
+      "So kitchn can move a task on the board when its agent's status changes, and flag the board's tab when you are needed.",
+    href: "/docs/guides/board/#the-status-badge",
+  },
+  // Rex: docs/features/session-restore. kitchn: resume.rs, sous.rs.
+  {
+    title: "Sessions that come back",
+    rex: "Closing the app stops nothing. When the server restarts, Rex restores every tab and pane, and restarts the programs you trust it to.",
+    kitchn:
+      "So kitchn can bring its agents back in the same conversation, once you add its trust rules.",
+    href: "/docs/reference/rex/#after-a-rex-restart",
+  },
+  // Rex: docs/linux/remote-access, `rex hosts --help`. kitchn never names a
+  // server (rex.rs), so this promises nothing beyond the board on a phone.
+  {
+    title: "Your other machines, too",
+    rex: "A Rex app connects to servers on macOS, Linux, FreeBSD and Windows, over SSH or Tailscale. One flag points the rex command at any of them.",
+    kitchn:
+      "That is how your phone reaches the board on your Mac. kitchn itself runs its cooks on that Mac.",
+    href: "/docs/reference/rex/#other-machines",
+  },
+];
+
 /** A tool's mark, drawn by Landing.astro from its owner's own file. */
 export type ToolMark = "rex" | "claude" | "openai" | "github" | "gitlab" | "azure";
 

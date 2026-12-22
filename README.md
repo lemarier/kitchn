@@ -14,6 +14,13 @@ GitLab, Azure DevOps and plain git repositories.
   <img alt="The kitchn board: tasks that need you and tasks in progress on the left; on the right, a question asking whether to push a branch and open its pull request, with the commits a yes would send." src="https://raw.githubusercontent.com/lemarier/kitchn/main/apps/website/src/assets/scenes/board-wide-board-light.png">
 </picture>
 
+## Why Rex
+
+Rex has a native iPhone app, a command line and Lua events that agents can
+drive, and sessions that come back after a restart. So kitchn can give every
+task its own tab, react when an agent needs you, and put the board on your
+phone. [Why Rex, point by point](https://getkitchn.com/#why-rex).
+
 ## Install
 
 You need macOS (Apple Silicon or Intel) with Rex, git, and

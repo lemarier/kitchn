@@ -264,6 +264,33 @@ pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     out
 }
 
+/// Question `only` (or the one open question) of the sous-chef `name`,
+/// while it is open.
+fn open_question(home: &Home, name: &str, only: Option<u32>) -> Option<kitchn_core::Question> {
+    let sous = crate::sous::task_id(name).ok()?;
+    let mut open: Vec<kitchn_core::Question> = kitchn_core::questions(home, &sous)
+        .into_iter()
+        .filter(kitchn_core::Question::is_open)
+        .collect();
+    match only {
+        Some(n) => open.into_iter().find(|q| q.n == n),
+        None if open.len() == 1 => open.pop(),
+        None => None,
+    }
+}
+
+/// Refuses to post on the answer to question `n` unless the owner gave it
+/// themselves: what goes out is their own words, so it is never relayed.
+fn owner_only(home: &Home, n: u32, by: AnswerBy) -> Result<()> {
+    match by {
+        AnswerBy::Owner => Ok(()),
+        AnswerBy::OwnerInChat | AnswerBy::SousChef => bail!(
+            "a post is never relayed: {} answers Q{n} on the board or in their own terminal; nothing posted",
+            crate::ask::owner(home)
+        ),
+    }
+}
+
 /// Whether question `only` (or the one open question) of the sous-chef
 /// `name` is the desk's (a post or a second-read offer), with the review
 /// it is about.

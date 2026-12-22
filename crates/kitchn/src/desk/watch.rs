@@ -105,16 +105,7 @@ pub fn offer(home: &Home, meta: &TaskMeta, head: &str) -> Result<u32> {
 /// sous-chef `name`, with the review it is about.
 #[must_use]
 pub fn answered(home: &Home, name: &str, only: Option<u32>) -> Option<(u32, TaskId)> {
-    let sous = crate::sous::task_id(name).ok()?;
-    let open: Vec<kitchn_core::Question> = kitchn_core::questions(home, &sous)
-        .into_iter()
-        .filter(kitchn_core::Question::is_open)
-        .collect();
-    let q = match only {
-        Some(n) => open.iter().find(|q| q.n == n)?,
-        None if open.len() == 1 => open.first()?,
-        None => return None,
-    };
+    let q = super::open_question(home, name, only)?;
     if q.action != Some(AskAction::Decision) {
         return None;
     }

@@ -2377,7 +2377,9 @@ mod tests {
     #[test]
     fn a_running_watcher_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, exe) = watch_fixture(tmp.path(), &std::process::id().to_string());
+        let (home, exe) = watch_fixture(tmp.path(), "999999999");
+        let _watcher =
+            crate::watch::test_kitchn::live_watcher(&home, &crate::build::Build::current());
         assert!(ensure_watcher(&home, &open_sous(), &exe).is_ok());
         assert!(crate::watch::test_kitchn::starts(tmp.path(), 0).is_empty());
     }

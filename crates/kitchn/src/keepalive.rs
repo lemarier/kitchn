@@ -523,7 +523,7 @@ pub fn ensure_all(closed: Option<&str>) -> Result<()> {
 /// a running one whose binary was replaced. `Ok(false)` when none has:
 /// there is nothing yet for it to serve.
 fn house_watcher(home: &Home, rex: &RexCli, exe: &str) -> Result<bool> {
-    if crate::watch::watcher_pid(home).is_some() {
+    if crate::watch::held(home)? {
         crate::watch::start_with(home, exe)?;
         return Ok(true);
     }
@@ -852,7 +852,9 @@ mod tests {
     #[test]
     fn a_sweep_leaves_a_running_watcher_alone() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
-        let (home, rex) = house_with_open_sous(tmp.path(), &std::process::id().to_string());
+        let (home, rex) = house_with_open_sous(tmp.path(), "999999999");
+        let _watcher =
+            crate::watch::test_kitchn::live_watcher(&home, &crate::build::Build::current());
         let exe = crate::watch::test_kitchn::stand_in(tmp.path());
         assert!(matches!(house_watcher(&home, &rex, &exe), Ok(true)));
         assert_eq!(crate::test_rex::calls(tmp.path()), "");

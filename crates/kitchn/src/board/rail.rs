@@ -80,11 +80,11 @@ fn view(app: &App, frame: &mut Frame, body: Rect, now: &str) {
         View::Questions => match &app.snap {
             Some(s) => {
                 let shown = app.inbox.shown(&s.questions, &s.answered);
-                let others = if app.inbox.history {
-                    s.questions.len()
+                let others = crate::board_questions::Others::of(if app.inbox.history {
+                    &s.questions
                 } else {
-                    s.answered.len()
-                };
+                    &s.answered
+                });
                 app.inbox.draw(frame, body, shown, others, now);
             }
             None => quiet_text(frame, body, "reading questions…"),

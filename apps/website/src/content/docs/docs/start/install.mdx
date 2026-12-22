@@ -118,9 +118,15 @@ section picks which agent and model work each station.
 
 kitchn says where the repository is hosted (GitHub, GitLab, Azure DevOps or
 git only), starts its watcher, and opens the sous-chef in a Rex tab with the
-board above it. If Claude Code or Codex has not trusted the repository yet, it
-tells you to open that agent there once and accept the trust prompt. Run it in a folder that
-holds several checkouts to start a
+board above it.
+
+Running `kitchn new` in a folder tells kitchn that you trust it. The first time
+Claude Code or Codex asks whether to trust that folder, kitchn accepts for you
+and says so; the agent saves the answer in its own settings, and it covers every
+kitchn worktree of the repository. kitchn never accepts it for a folder you did
+not run `kitchn new` in from your own terminal (a sous-chef or a cook running it
+does not count), or when the prompt names another folder: that one waits
+for you in its tab. Run it in a folder that holds several checkouts to start a
 [workspace](/docs/guides/code-hosts/#workspaces). Run `kitchn new` again any
 time to reopen what was closed.
 

@@ -1540,6 +1540,7 @@ fn fresh_cook(
         &format!("started again with {agent}"),
     );
     println!("{}\t{}", meta.id, pane.block);
+    crate::trust::accept_for_task(home, rex, &meta);
     Ok(())
 }
 

@@ -62,9 +62,38 @@ pub struct Answer {
     pub by: String,
     /// When (ISO UTC).
     pub at: String,
+    /// Why it is not typed into the asker's tab yet
+    /// ([`crate::ask::waiting_line`]); none once it is.
+    pub waits: Option<String>,
+}
+
+/// The list not shown, as the one shown counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Others {
+    /// Its questions.
+    pub count: usize,
+    /// Its answers not typed yet.
+    pub waiting: usize,
+}
+
+impl Others {
+    /// Counts `questions`.
+    #[must_use]
+    pub fn of(questions: &[QuestionRow]) -> Self {
+        Self {
+            count: questions.len(),
+            waiting: questions.iter().filter(|q| q.waits().is_some()).count(),
+        }
+    }
 }
 
 impl QuestionRow {
+    /// Why its answer is not typed yet, when it waits.
+    #[must_use]
+    pub fn waits(&self) -> Option<&str> {
+        self.answer.as_ref()?.waits.as_deref()
+    }
+
     /// The board's row for a stored question, asked by `who`.
     #[must_use]
     pub fn new(q: &kitchn_core::Question, who: String) -> Self {
@@ -103,6 +132,7 @@ impl QuestionRow {
                 text,
                 by: q.answered_by.clone().unwrap_or_default(),
                 at: q.answered_at.clone().unwrap_or_default(),
+                waits: None,
             }),
         }
     }
@@ -805,7 +835,7 @@ impl Inbox {
         frame: &mut Frame,
         area: Rect,
         questions: &[QuestionRow],
-        others: usize,
+        others: Others,
         now: &str,
     ) {
         self.hits.borrow_mut().clear();
@@ -836,7 +866,7 @@ impl Inbox {
         frame: &mut Frame,
         area: Rect,
         questions: &[QuestionRow],
-        others: usize,
+        others: Others,
         now: &str,
     ) {
         if questions.is_empty() {
@@ -858,6 +888,11 @@ impl Inbox {
                     Span::raw("   ")
                 };
                 lines.push(Line::from(vec![key, Span::from(row).dim()]));
+            }
+            if others.waiting > 0 {
+                let said = format!("{} {}", others.waiting, crate::ask::WAITING);
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::from(said).fg(crate::palette::ASK)));
             }
             frame.render_widget(Paragraph::new(lines), look::inset(area, 1));
             return;
@@ -1049,7 +1084,7 @@ impl Inbox {
         frame: &mut Frame,
         area: Rect,
         questions: &[QuestionRow],
-        others: usize,
+        others: Others,
         now: &str,
     ) {
         let room = usize::from(area.width);
@@ -1079,7 +1114,9 @@ impl Inbox {
             }
             let h = u16::try_from(each).unwrap_or(1).min(area.bottom() - y);
             hits.push((Rect::new(area.x, y, area.width, h), Click::Question(i)));
-            let glyph = if q.answer.is_some() {
+            let glyph = if q.waits().is_some() {
+                Span::from("… ").fg(crate::palette::ASK).bold()
+            } else if q.answer.is_some() {
                 Span::from("✓ ").fg(crate::palette::GOOD).bold()
             } else {
                 Span::from("? ").fg(crate::palette::ASK).bold()
@@ -1087,6 +1124,7 @@ impl Inbox {
             let who = Span::from(format!("Q{} {}", q.n, q.who));
             let drafted = if self.draft(q).is_empty() { "" } else { "✎ " };
             let to = match (&q.answer, q.to_owner) {
+                (Some(a), _) if a.waits.is_some() => format!("waiting {:>3}", ago(&a.at, now)),
                 (Some(a), _) => format!("{} {:>3}", a.by, ago(&a.at, now)),
                 (None, true) => format!("{drafted}→ you {:>3}", ago(&q.asked_at, now)),
                 (None, false) => format!("{drafted}→ sous {:>3}", ago(&q.asked_at, now)),
@@ -1136,7 +1174,14 @@ impl Inbox {
                 Span::from("  ⌃a").fg(crate::palette::ACCENT).bold(),
                 Span::from(" shows").dim(),
             ],
-            vec![Span::from(others.to_string()).dim()],
+            if others.waiting == 0 {
+                vec![Span::from(others.count.to_string()).dim()]
+            } else {
+                vec![
+                    Span::from(format!("{} waiting", others.waiting)).fg(crate::palette::ASK),
+                    Span::from(format!(" · {}", others.count)).dim(),
+                ]
+            },
             room,
         ));
         frame.render_widget(Paragraph::new(lines), area);
@@ -1155,6 +1200,11 @@ impl Inbox {
                 crate::palette::GOOD,
             ));
             answer.extend(render(&given.text, false));
+            if let Some(waits) = &given.waits {
+                answer.push(Line::from(
+                    Span::from(waits.clone()).fg(crate::palette::ASK),
+                ));
+            }
         } else {
             answer.push(section("your answer", crate::palette::ACCENT));
             answer.extend(self.picker_lines(q, options));
@@ -1628,7 +1678,7 @@ mod tests {
     fn drawn(inbox: &Inbox, qs: &[QuestionRow], width: u16, height: u16) -> Vec<String> {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        term.draw(|f| inbox.draw(f, f.area(), qs, 0, "2026-12-17T10:05:00Z"))
+        term.draw(|f| inbox.draw(f, f.area(), qs, Others::default(), "2026-12-17T10:05:00Z"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let buf = term.backend().buffer();
         (0..buf.area.height)
@@ -1764,6 +1814,7 @@ mod tests {
             text: "yes, after the switch-over".into(),
             by: "owner".into(),
             at: "2026-12-17T10:06:00Z".into(),
+            waits: None,
         });
         inbox.settle(&[done]);
         assert_eq!(
@@ -2015,6 +2066,45 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_not_typed_yet_says_so_and_why() {
+        let draw = |inbox: &Inbox, shown: &[QuestionRow], others: Others| {
+            let backend = ratatui::backend::TestBackend::new(110, 24);
+            let mut term = ratatui::Terminal::new(backend).unwrap_or_else(|e| unreachable!("{e}"));
+            term.draw(|f| inbox.draw(f, f.area(), shown, others, "2026-12-17T10:07:00Z"))
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            term.backend().to_string()
+        };
+        let answered = |waits: Option<&str>| {
+            let mut done = q(2, "Which name?");
+            done.answer = Some(Answer {
+                text: "Reviewer".into(),
+                by: "owner".into(),
+                at: "2026-12-17T10:05:00Z".into(),
+                waits: waits.map(str::to_owned),
+            });
+            done
+        };
+        let why = "waiting to deliver: the pane shows a dialog";
+        let history = Inbox {
+            history: true,
+            ..Inbox::default()
+        };
+        let shown = draw(&history, &[answered(Some(why))], Others::default());
+        assert!(shown.contains(why), "{shown}");
+        assert!(shown.contains("waiting  2m"), "{shown}");
+        let typed = draw(&history, &[answered(None)], Others::default());
+        assert!(!typed.contains("waiting"), "{typed}");
+        assert!(typed.contains("owner  2m"), "{typed}");
+        // Seen from the open questions, and with none open.
+        let others = Others::of(&[answered(Some(why)), answered(None)]);
+        assert_eq!((others.count, others.waiting), (2, 1));
+        let open = draw(&Inbox::default(), &[q(1, "Push? (yes / no)")], others);
+        assert!(open.contains("1 waiting · 2"), "{open}");
+        let none = draw(&Inbox::default(), &[], others);
+        assert!(none.contains("1 waiting to deliver"), "{none}");
+    }
+
+    #[test]
     fn the_answered_list_is_read_only_and_toggles_back() {
         let open = [q(1, "Push? (yes / not yet)")];
         let mut done = q(2, "Which name?");
@@ -2022,6 +2112,7 @@ mod tests {
             text: "Reviewer".into(),
             by: "owner".into(),
             at: "2026-12-17T10:05:00Z".into(),
+            waits: None,
         });
         let answered = [done];
         let mut inbox = Inbox::default();
@@ -2063,7 +2154,7 @@ mod tests {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let mut picks_at = Vec::new();
-        term.draw(|f| inbox.draw(f, f.area(), &qs, 0, "2026-12-17T10:05:00Z"))
+        term.draw(|f| inbox.draw(f, f.area(), &qs, Others::default(), "2026-12-17T10:05:00Z"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         // The picker is in the detail, right of the list.
         for row in 0..30 {
@@ -2279,7 +2370,7 @@ mod tests {
     ) -> (Vec<String>, ratatui::buffer::Buffer) {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        term.draw(|f| inbox.draw(f, f.area(), qs, 0, "2026-12-17T10:05:00Z"))
+        term.draw(|f| inbox.draw(f, f.area(), qs, Others::default(), "2026-12-17T10:05:00Z"))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let buf = term.backend().buffer().clone();
         let card = inbox.card.get();

@@ -84,7 +84,9 @@ fn an_order_and_an_answer_told_into_a_dialog_wait_until_it_closes() {
         .kitchn_as("shop-sous", &["answer", &id, "yes"])
         .ok("kitchn answer");
     assert!(
-        answered.stdout.contains("queued: the pane shows a dialog"),
+        answered
+            .stdout
+            .contains("waiting to deliver: the pane shows a dialog"),
         "{}",
         answered.stdout
     );
@@ -240,4 +242,44 @@ fn an_order_told_while_a_cook_reopens_waits_for_its_resume_question() {
         sweep(&k);
         assert_eq!(typed(&k, &block).matches("rebase it").count(), 1);
     });
+}
+
+/// Claude at work: no prompt box on the screen.
+const AT_WORK: &str = "⏺ Reading the plan\n  1. the page\n  2. the count\n  3. the sizes\n  \
+     4. the tests\n  5. the docs\n  6. the notes\n  7. the review\n\n✻ Brewing… (12s · esc to interrupt)";
+
+#[test]
+fn an_answer_given_during_a_turn_is_typed_as_the_turn_ends() {
+    let k = Kitchen::new();
+    k.agents(&json!([{"when": "", "do": [
+        {"screen": AT_WORK},
+        {"await": "turn-over"},
+        {"stop": "The question is on the board."}
+    ]}]));
+    k.start();
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    shows(&k, &block, "Brewing");
+    k.kitchn_as(
+        "shop-sous",
+        &[
+            "ask",
+            "Post the review?",
+            "--option",
+            "post",
+            "--option",
+            "edit",
+        ],
+    )
+    .ok("kitchn ask");
+    k.kitchn(&["answer", "--by", "owner", "--q", "1", "shop-sous", "post"])
+        .ok("kitchn answer");
+    assert_eq!(typed(&k, &block), "", "typed into a turn with no prompt");
+
+    // No sweep runs here: the turn's end alone delivers it.
+    k.let_go("turn-over");
+    wait_for("the answer typed once the turn ended", || {
+        typed(&k, &block).contains("(Q1): post\n").then_some(())
+    });
+    k.settle();
+    assert_eq!(typed(&k, &block).matches("(Q1): post").count(), 1);
 }

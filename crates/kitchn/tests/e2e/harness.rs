@@ -563,6 +563,13 @@ impl Kitchen {
         ))
     }
 
+    /// Runs `kitchn args` from the pane `block` with `KR_TASK` unset.
+    pub fn kitchn_from_block(&self, block: &str, args: &[&str]) -> Run {
+        Run::from(&output_within(
+            self.cmd().env("REX_BLOCK", block).args(args),
+        ))
+    }
+
     /// The record of project `name`'s sous-chef.
     pub fn sous_of(&self, name: &str) -> Value {
         read_json(&self.kr_home().join("sous").join(name).join("meta.json"))

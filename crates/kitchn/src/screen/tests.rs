@@ -13,6 +13,11 @@ const HELP: &str = include_str!("../../tests/fixtures/screens/claude-help-card.t
 /// Captured: the folder-trust prompt, its options unnumbered.
 const TRUST: &str = include_str!("../../tests/fixtures/screens/claude-trust.txt");
 /// Written in the help card's layout: an announcement.
+const TRUST_WORKTREE: &str = include_str!("../../tests/fixtures/screens/claude-trust-worktree.txt");
+const CODEX_TRUST: &str =
+    include_str!("../../../kitchn-core/tests/fixtures/screens/codex-trust.txt");
+const CODEX_TRUST_WORKTREE: &str =
+    include_str!("../../tests/fixtures/screens/codex-trust-worktree.txt");
 const ANNOUNCEMENT: &str = include_str!("../../tests/fixtures/screens/claude-announcement.txt");
 /// Written in the trust prompt's layout, with the text of Claude Code's own
 /// resume question.
@@ -103,7 +108,10 @@ fn each_dialog_is_told_apart() {
         (PERMISSION, Kind::Permission),
         (CODEX_APPROVAL, Kind::Permission),
         (QUESTION, Kind::Question),
-        (TRUST, Kind::Other),
+        (TRUST, Kind::Trust),
+        (TRUST_WORKTREE, Kind::Trust),
+        (CODEX_TRUST, Kind::Trust),
+        (CODEX_TRUST_WORKTREE, Kind::Trust),
         (CODEX_UPDATE, Kind::Update),
         (CODEX_UPDATE_WIDE, Kind::Update),
     ] {
@@ -151,7 +159,7 @@ fn an_answered_dialog_above_the_current_one_is_not_read() {
         .replace("Resume full session as", "2. Resume full session as");
     let no_keys = RESUME.replace("enter to confirm · esc to cancel", "");
     for older in [RESUME, &numbered, &no_keys, PERMISSION] {
-        for (current, kind) in [(TRUST, Kind::Other), (ANNOUNCEMENT, Kind::Card)] {
+        for (current, kind) in [(TRUST, Kind::Trust), (ANNOUNCEMENT, Kind::Card)] {
             assert_eq!(
                 classify(&format!("{older}\n{current}")),
                 Showing::Dialog(kind),
@@ -400,4 +408,64 @@ fn settling_presses_nothing_in_any_other_dialog() {
         );
         assert!(sent(tmp.path()).is_empty());
     }
+}
+
+#[test]
+fn a_trust_question_names_the_folder_its_yes_trusts() {
+    for (screen, folder, yes_selected) in [
+        (TRUST, "/tmp/acme", false),
+        // Wrapped, and never the worktree it was opened from.
+        (
+            TRUST_WORKTREE,
+            "/work/clients of mine/acme/storefront",
+            false,
+        ),
+        (CODEX_TRUST, "/work/repo", true),
+        (
+            CODEX_TRUST_WORKTREE,
+            "/work/clients of mine/acme/storefront",
+            true,
+        ),
+    ] {
+        let asked = trust_asked(screen).unwrap_or_else(|| unreachable!("{screen}"));
+        let readings = asked.readings();
+        assert!(readings.iter().any(|r| r == folder), "{asked:?}");
+        assert_eq!(asked.yes_selected, yes_selected, "{screen}");
+        assert!(
+            !readings.iter().any(|r| r.contains("worktrees")),
+            "{readings:?}"
+        );
+    }
+    let yes = TRUST
+        .replace(" ❯ No, exit", "   No, exit")
+        .replace("   Yes, I trust", " ❯ Yes, I trust");
+    assert!(trust_asked(&yes).is_some_and(|a| a.yes_selected));
+}
+
+#[test]
+fn only_the_trust_question_at_the_bottom_is_read() {
+    for screen in [
+        PROMPT,
+        RESUME,
+        PERMISSION,
+        CODEX_APPROVAL,
+        ANNOUNCEMENT,
+        &format!("{TRUST}\n{PROMPT}"),
+        &format!("{TRUST}\n{PERMISSION}"),
+        &format!("⏺ It asked: Trust this folder?\n  Yes, I trust this folder\n{PROMPT}"),
+    ] {
+        assert_eq!(trust_asked(screen), None, "{screen}");
+    }
+}
+
+#[test]
+fn a_path_s_spaces_are_kept_and_only_its_line_breaks_are_read_both_ways() {
+    let readings = |path: &str| {
+        trust_asked(&TRUST.replace("/tmp/acme", path)).map_or_else(Vec::new, |a| a.readings())
+    };
+    assert_eq!(readings("/tmp/a b"), ["/tmp/a b"]);
+    assert_eq!(readings("/tmp/ab"), ["/tmp/ab"]);
+    assert_eq!(readings("│ /tmp/a  b"), ["/tmp/a  b"]);
+    assert_eq!(readings("│ /tmp/a\n │ b"), ["/tmp/ab", "/tmp/a b"]);
+    assert!(readings(&["/x"; 8].join("\n ")).is_empty(), "too many");
 }

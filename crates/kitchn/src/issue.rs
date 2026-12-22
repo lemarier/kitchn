@@ -577,11 +577,12 @@ pub fn run_draft(dir: &Path, words: &[String]) -> Result<()> {
             return Err(e);
         }
     };
-    home.update(&id, |m| {
+    let (meta, ()) = home.update(&id, |m| {
         m.window = Some(pane.window.clone());
         m.block = Some(pane.block.clone());
     })?;
     println!("{id}\t{}\t{}", pane.block, repo.root.display());
+    crate::trust::accept_for_task(&home, &rex, &meta);
     say(&format!(
         "Drafting an issue in tab \"{tab}\" ({})",
         repo.name

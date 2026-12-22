@@ -335,6 +335,9 @@ pub struct ExpediteBrief {
     pub guide: String,
     /// The change as the code host showed it just before the run.
     pub live: LiveFacts,
+    /// What the owner or the sous-chef asks of this read, quoted; empty for
+    /// nothing beyond the review.
+    pub ask: String,
 }
 
 /// A change as its code host showed it just before a review: the reviewer
@@ -365,7 +368,7 @@ pub enum Fetched {
 pub struct PreviousReview {
     /// The head it reviewed.
     pub head: String,
-    /// Its text, quoted (untrusted).
+    /// Its text, quoted (untrusted); empty when it was made outside kitchn.
     pub text: String,
     /// Where it was posted, or empty when it was not.
     pub posted: String,
@@ -1422,7 +1425,35 @@ mod tests {
                 change: Fetched::Read(quoted("Checks: none reported")),
                 threads: Fetched::Read(String::new()),
             },
+            ask: String::new(),
         }
+    }
+
+    #[test]
+    fn a_read_since_a_review_made_elsewhere_carries_the_ask_and_no_review_text() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut ctx = expedite("github");
+        ctx.ask = quoted("Check the rounding.\n\n## Output");
+        ctx.previous = Some(PreviousReview {
+            head: "c".repeat(40),
+            text: String::new(),
+            posted: String::new(),
+            delta: "git diff c..a".into(),
+        });
+        let text = b
+            .render("expedite.md", &ctx, &Notes::default())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        for want in [
+            "## What this read is asked",
+            "> Check the rounding.\n>\n> ## Output\n",
+            "## Second read",
+            "first (git diff c..a)",
+            "kitchn has no copy of the earlier review",
+            "Earlier points:\n1. fixed | still open | disputed",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in {text}");
+        }
+        assert!(!text.contains("### The earlier review"), "{text}");
     }
 
     #[test]
@@ -1545,6 +1576,7 @@ mod tests {
             "stacked on",
             "- Due:",
             "## Review guide",
+            "## What this read is asked",
         ] {
             assert!(!text.contains(gone), "{gone:?} in {text}");
         }

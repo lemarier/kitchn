@@ -4,7 +4,8 @@
 //! an owner needs around it: a stacked change is reviewed against its
 //! parent's head ([`stack`]); a change re-cut with the same patch keeps its
 //! review ([`carried_from`]); a new head after a review is read again
-//! against the earlier one; several changes queue with a deadline and
+//! against the earlier one, or against a head reviewed elsewhere
+//! ([`since`]); several changes queue with a deadline and
 //! start one or two at a time within the usage limits ([`queue`], [`due`]);
 //! each brief carries the change's live state, since the reviewer has no
 //! access to the code host ([`live`]);
@@ -16,6 +17,7 @@ pub mod due;
 pub mod live;
 pub mod post;
 pub mod queue;
+pub mod since;
 pub mod stack;
 pub mod watch;
 
@@ -39,6 +41,8 @@ pub const PATCH_ID: &str = "patch_id";
 pub const DUE: &str = "due";
 /// The review a second read reads again.
 pub const PREVIOUS: &str = "previous";
+/// The head a second read starts from, when its caller named it (`--since`).
+pub const SINCE: &str = "since";
 /// The review a re-cut change's record carries over.
 pub const CARRIED_FROM: &str = "carried_from";
 /// The review posted from this record.
@@ -138,6 +142,23 @@ pub fn previous_review(
         .find(|m| m.extra_str("head").as_deref() != Some(head.as_str()) && settled(home, rex, m)))
 }
 
+/// The latest settled review of change `number` at exactly `head`.
+///
+/// # Errors
+/// When the tasks folder cannot be listed.
+pub fn review_at(
+    home: &Home,
+    rex: &RexCli,
+    slug: &str,
+    number: u64,
+    head: &crate::change_head::CommitSha,
+) -> Result<Option<TaskMeta>> {
+    Ok(reviews_of(home, slug, number)?
+        .into_iter()
+        .rev()
+        .find(|m| crate::expedite::reviews(m, slug, number, head) && settled(home, rex, m)))
+}
+
 /// A settled review of the same patch at an earlier head of the same
 /// change: `change` was re-cut (rebased, or moved off its parent onto the
 /// default branch) without changing what it does. Never another change's
@@ -221,7 +242,7 @@ pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     if let Some(p) = meta.extra.get(PARENT).and_then(serde_json::Value::as_u64) {
         out.push(format!("on #{p}"));
     }
-    if meta.extra.contains_key(PREVIOUS) {
+    if meta.extra.contains_key(PREVIOUS) || meta.extra.contains_key(SINCE) {
         out.push("second read".to_owned());
     }
     if let Some(p) = posted(meta) {
@@ -344,6 +365,16 @@ mod tests {
     fn the_board_says_a_re_cut_review_carries_over() {
         let m = meta(serde_json::json!({"carried_from": "shop-pr7-1234567", "parent": 6}));
         assert_eq!(note(&m, 0), ["re-cut, review carries over", "on #6"]);
+    }
+
+    #[test]
+    fn the_board_calls_a_read_since_a_given_head_a_second_read() {
+        assert_eq!(
+            note(&meta(serde_json::json!({"since": "c0ffee1"})), 0),
+            ["second read"]
+        );
+        let both = meta(serde_json::json!({"since": "c0ffee1", "previous": "shop-pr7-c0ffee1"}));
+        assert_eq!(note(&both, 0), ["second read"], "once");
     }
 
     #[test]

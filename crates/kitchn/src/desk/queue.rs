@@ -378,8 +378,8 @@ fn start(home: &Home, rex: &RexCli, entry: &Entry) -> Result<Started> {
     let opts = StartOpts {
         agent: entry.agent,
         model: entry.model.clone(),
-        again: false,
         due: entry.due,
+        ..StartOpts::default()
     };
     crate::expedite::start(home, rex, &repo, entry.number, &opts)
 }

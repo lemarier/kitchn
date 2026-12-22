@@ -11,9 +11,10 @@ use kitchn_core::{
     install_standards, output_path, quoted, role_card, standards_for, state_of,
 };
 
-use crate::change_head::{ChangeHead, ChangeState, CommitSha};
+use crate::change_head::{ChangeHead, ChangeState, CommitPrefix, CommitSha};
 use crate::code_host::{CodeHost, Threads};
 use crate::desk;
+use crate::desk::since::Since;
 use crate::desk::stack::Lineage;
 use crate::launch::{Headless, repo_place};
 use crate::repo::Repo;
@@ -37,6 +38,10 @@ pub struct ExpediteArgs<'a> {
     pub post: bool,
     /// When the owner needs the reviews (`--by`).
     pub by: Option<String>,
+    /// The head an earlier review was at (`--since`).
+    pub since: Option<CommitPrefix>,
+    /// What the read is asked (`--note`).
+    pub note: Option<String>,
 }
 
 /// How one review starts.
@@ -50,6 +55,10 @@ pub struct StartOpts {
     pub again: bool,
     /// When the owner needs it, in seconds since 1970.
     pub due: Option<u64>,
+    /// Read again from this head, whoever reviewed it.
+    pub since: Option<CommitPrefix>,
+    /// What the owner or the sous-chef asks of the read.
+    pub note: Option<String>,
 }
 
 /// What starting a review did.
@@ -404,6 +413,8 @@ struct Extras {
     previous: Option<kitchn_core::PreviousReview>,
     /// How the reviewer loads the project's review guide; empty for none.
     guide: String,
+    /// What the read is asked, quoted; empty for nothing.
+    ask: String,
 }
 
 fn render_brief(
@@ -441,6 +452,7 @@ fn render_brief(
             previous: extras.previous,
             guide: extras.guide,
             live,
+            ask: extras.ask,
         },
         &memory,
     )?)
@@ -478,8 +490,8 @@ fn record(
 }
 
 /// Keeps what the desk needs on a review's record: its stack, its patch,
-/// its deadline and the review it reads again.
-fn mark(meta: &mut TaskMeta, prepared: &Prepared, due: Option<u64>, previous: Option<&TaskId>) {
+/// its deadline and what it reads again.
+fn mark(meta: &mut TaskMeta, prepared: &Prepared, due: Option<u64>, earlier: Option<&Earlier>) {
     if let Lineage::Stacked(p) = &prepared.lineage {
         meta.extra.insert(desk::PARENT.into(), p.number.into());
         meta.extra
@@ -491,27 +503,81 @@ fn mark(meta: &mut TaskMeta, prepared: &Prepared, due: Option<u64>, previous: Op
     if let Some(due) = due {
         meta.extra.insert(desk::DUE.into(), due.into());
     }
-    if let Some(prev) = previous {
-        meta.extra
-            .insert(desk::PREVIOUS.into(), prev.as_str().into());
+    if let Some(earlier) = earlier {
+        if let Some(prev) = &earlier.review {
+            meta.extra
+                .insert(desk::PREVIOUS.into(), prev.id.as_str().into());
+        }
+        if let Some(since) = &earlier.since {
+            meta.extra
+                .insert(desk::SINCE.into(), since.head.as_str().into());
+        }
     }
 }
 
-/// The earlier review `previous` as a second read's brief carries it.
+/// What a second read starts from: the desk's own review of an earlier
+/// head, the head its caller named, or both when the desk reviewed that one.
+#[derive(Debug)]
+struct Earlier {
+    review: Option<TaskMeta>,
+    since: Option<Since>,
+}
+
+/// What this read of `change` starts from; none for a first read.
+///
+/// # Errors
+/// When `--since` names no earlier head of the change, or the records
+/// cannot be read.
+fn earlier_read(
+    home: &Home,
+    rex: &RexCli,
+    repo: &Repo,
+    change: &ChangeHead,
+    base: &str,
+    given: Option<&CommitPrefix>,
+) -> Result<Option<Earlier>> {
+    let Some(given) = given else {
+        let review = desk::previous_review(home, rex, &repo.slug, change.number, &change.head)?;
+        return Ok(review.map(|m| Earlier {
+            review: Some(m),
+            since: None,
+        }));
+    };
+    let since = desk::since::resolve(repo, change, base, given)?;
+    let review = desk::review_at(home, rex, &repo.slug, change.number, &since.head)?;
+    // The desk's own review of it is proof enough.
+    if review.is_none() {
+        desk::since::prove(repo, change, &since.head)?;
+    }
+    Ok(Some(Earlier {
+        review,
+        since: Some(since),
+    }))
+}
+
+/// The earlier read as a second read's brief carries it: without a text
+/// when the desk has no review of that head.
 fn second_read(
     home: &Home,
     repo: &Repo,
     change: &ChangeHead,
     base: &str,
-    previous: &TaskMeta,
+    earlier: &Earlier,
 ) -> Result<kitchn_core::PreviousReview> {
-    let head = previous.extra_str("head").unwrap_or_default();
-    let text = desk::review_text(home, previous)?;
+    let review = earlier.review.as_ref();
+    let field = |k| review.and_then(|m| m.extra_str(k)).unwrap_or_default();
+    let (head, old_base) = match &earlier.since {
+        Some(s) => (s.head.to_string(), s.base.clone()),
+        None => (field("head"), field("base")),
+    };
+    let text = review
+        .map(|m| desk::review_text(home, m))
+        .transpose()?
+        .unwrap_or_default();
     let rewritten = repo
         .git(&["merge-base", "--is-ancestor", &head, change.head.as_str()])
         .is_err();
     let delta = if rewritten {
-        let old_base = previous.extra_str("base").unwrap_or_default();
         format!(
             "the branch was rewritten since: git range-diff {old_base}..{head} {base}..{}",
             change.head
@@ -522,7 +588,8 @@ fn second_read(
     Ok(kitchn_core::PreviousReview {
         head,
         text: quoted(&text),
-        posted: desk::posted(previous)
+        posted: review
+            .and_then(desk::posted)
             .map(|p| format!("review {} {}", p.id, p.url).trim_end().to_owned())
             .unwrap_or_default(),
         delta,
@@ -581,6 +648,30 @@ fn unopened(home: &Home, earlier: Option<&TaskMeta>, meta: &mut TaskMeta) -> Res
     }
 }
 
+/// Refuses `--since` and `--note` where they would be lost or are not the
+/// caller's to give: both are about one review started now, and a note is
+/// an order to the reviewer, so a worker cannot leave one. Checked before a
+/// full house queues the command, which then runs outside its caller's pane.
+///
+/// # Errors
+/// When there is not exactly one number, the note is blank, or a worker
+/// gives one.
+pub fn check_ask(numbers: &[u64], since: Option<&CommitPrefix>, note: Option<&str>) -> Result<()> {
+    if since.is_none() && note.is_none() {
+        return Ok(());
+    }
+    if numbers.len() != 1 {
+        bail!("--since and --note are about one review: pass one pull request");
+    }
+    let Some(note) = note else {
+        return Ok(());
+    };
+    if note.trim().is_empty() {
+        bail!("an empty --note asks nothing");
+    }
+    crate::caller::require_lead(&Home::from_env()?, "kitchn expedite --note")
+}
+
 /// `kitchn expedite`: no number shows the queue; `--post` asks the owner
 /// to post a settled review; several numbers or `--by` queue them; one
 /// starts its review now.
@@ -599,6 +690,8 @@ pub fn run(args: &ExpediteArgs<'_>) -> Result<()> {
         model: args.model.clone(),
         again: args.again,
         due,
+        since: args.since.clone(),
+        note: args.note.clone(),
     };
     match args.numbers.as_slice() {
         [] => desk::queue::show(&home),
@@ -697,12 +790,16 @@ pub fn start(
     if let Lineage::Unknown(why) = &prepared.lineage {
         eprintln!("kitchn: {why}: #{number} is reviewed against its target branch");
     }
+    // Asked to read since a head, or for something: a carried review is no answer.
     if !opts.again
+        && opts.since.is_none()
+        && opts.note.is_none()
         && let Some(id) = carry_over(home, rex, repo, &change, &prepared, agent, opts.due)?
     {
         return Ok(id);
     }
-    let previous = desk::previous_review(home, rex, &repo.slug, number, &change.head)?;
+    let given = opts.since.as_ref();
+    let previous = earlier_read(home, rex, repo, &change, &prepared.base, given)?;
     let wt = review_worktree(home, repo, &change, &id)?;
     let extras = Extras {
         parent: match &prepared.lineage {
@@ -714,6 +811,9 @@ pub fn start(
             .map(|d| desk::due::said(d, crate::util::now_secs()))
             .unwrap_or_default(),
         guide,
+        ask: quoted(&kitchn_core::redact(
+            opts.note.as_deref().unwrap_or_default(),
+        )),
         previous: previous
             .as_ref()
             .map(|p| second_read(home, repo, &change, &prepared.base, p))
@@ -732,12 +832,7 @@ pub fn start(
     // Placed before the record is replaced, so a refusal here leaves none.
     let place = repo_place(rex, &repo.project)?;
     let mut meta = record(&id, repo, &change, &prepared.base, wt.clone(), agent);
-    mark(
-        &mut meta,
-        &prepared,
-        opts.due,
-        previous.as_ref().map(|p| &p.id),
-    );
+    mark(&mut meta, &prepared, opts.due, previous.as_ref());
     crate::launch::save_new_in_worktree(home, &meta)?;
     let out = output_path(home, &meta);
     let opened = Headless {
@@ -794,6 +889,24 @@ mod tests {
         );
         assert!(same_repo("acme/app", Some("acme/app")).is_ok());
         assert!(same_repo("acme/app", None).is_ok());
+    }
+
+    #[test]
+    fn since_and_note_are_about_one_review_and_a_note_says_something() {
+        let since: CommitPrefix = "abcdef0".parse().unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(check_ask(&[], None, None).is_ok(), "the queue's listing");
+        assert!(check_ask(&[1, 2], None, None).is_ok());
+        assert!(check_ask(&[1], Some(&since), None).is_ok());
+        for numbers in [&[][..], &[1, 2][..]] {
+            for (s, n) in [(Some(&since), None), (None, Some("look again"))] {
+                let refused = check_ask(numbers, s, n).map_err(|e| e.to_string());
+                assert!(
+                    refused.is_err_and(|e| e.contains("pass one pull request")),
+                    "{numbers:?}"
+                );
+            }
+        }
+        assert!(check_ask(&[1], None, Some(" \n")).is_err());
     }
 
     fn sha() -> CommitSha {

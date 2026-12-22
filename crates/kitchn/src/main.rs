@@ -263,6 +263,15 @@ enum Command {
         /// "2026-12-23 16:30 CET". Shown on the board and in each brief.
         #[arg(long)]
         by: Option<String>,
+        /// Read again from this commit, the head an earlier review was at,
+        /// also when that review was not made here: what changed since comes
+        /// first. One pull request at a time.
+        #[arg(long, value_name = "SHA", conflicts_with_all = ["by", "post"])]
+        since: Option<change_head::CommitPrefix>,
+        /// What this read is asked: an earlier ask to check, or an order for
+        /// the reviewer (from the owner or the sous-chef only).
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["by", "post"])]
+        note: Option<String>,
         /// The pull or merge requests' numbers.
         numbers: Vec<u64>,
         /// Start now even when the house is full (the owner and sous-chef
@@ -1572,6 +1581,15 @@ fn run_launcher(cmd: Command) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Command::Expedite {
+        numbers,
+        since,
+        note,
+        ..
+    } = &cli.command
+    {
+        expedite::check_ask(numbers, since.as_ref(), note.as_deref())?;
+    }
     let Some((kind, now, subject)) = admission(&cli.command) else {
         return dispatch(cli);
     };
@@ -1888,6 +1906,8 @@ fn run_expedite(cmd: Command) -> Result<()> {
         repo,
         post,
         by,
+        since,
+        note,
         numbers,
         ..
     } = cmd
@@ -1903,6 +1923,8 @@ fn run_expedite(cmd: Command) -> Result<()> {
         again,
         post,
         by,
+        since,
+        note,
     })
 }
 

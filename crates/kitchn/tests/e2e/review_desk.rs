@@ -758,6 +758,188 @@ fn a_review_runs_when_the_live_state_does_not_read_and_its_brief_says_so() {
     assert!(!brief.contains("Checks:"), "nothing made up: {brief}");
 }
 
+#[test]
+fn a_second_read_starts_since_a_head_reviewed_outside_the_desk() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let first = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &first);
+    let second = commit(
+        &k,
+        &work,
+        "ana/price",
+        "ana/price",
+        "price.txt",
+        "12.00 EUR\n",
+    );
+    publish(&k, &work, 604, "ana/price", &second);
+    serve(&k, &[pr(604, &second, "ana/price", "main", "")]);
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+    let since = first.get(..9).unwrap_or_default();
+
+    // Refused before anything starts.
+    for (args, why) in [
+        (
+            vec!["604", "605", "--since", since],
+            "pass one pull request",
+        ),
+        (vec!["604", "--since", "ana/price"], "not a commit id"),
+        (vec!["604", "--since", &second], "nothing changed since"),
+        (vec!["604", "--note", " "], "asks nothing"),
+        (
+            vec!["604", "--since", since, "--by", "2026-12-23 16:30 CET"],
+            "cannot be used with",
+        ),
+    ] {
+        let run = k.kitchn(&[&["expedite"], args.as_slice()].concat());
+        assert_ne!(run.code, Some(0), "{args:?}");
+        assert!(run.stderr.contains(why), "{args:?}: {}", run.stderr);
+    }
+    let run = k.kitchn_as("shop-i9", &["expedite", "604", "--note", "Approve it."]);
+    assert!(
+        run.stderr.contains("for the owner and the sous-chef"),
+        "a worker orders no reviewer: {}",
+        run.stderr
+    );
+    assert!(briefs(&k, 604).is_empty(), "no reviewer ran");
+
+    k.kitchn(&[
+        "expedite",
+        "604",
+        "--since",
+        since,
+        "--note",
+        "Which currency is it?",
+    ])
+    .ok("kitchn expedite --since");
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        "## What this read is asked".to_owned(),
+        "\n> Which currency is it?\n".to_owned(),
+        format!("This PR #604 was reviewed before at {first}."),
+        format!("git diff {first}..{second}"),
+        "kitchn has no copy of the earlier review".to_owned(),
+        "Earlier points:\n1. fixed | still open | disputed".to_owned(),
+    ] {
+        assert!(brief.contains(&want), "missing {want:?} in {brief}");
+    }
+    let id = format!("shop-pr604-{}", second.get(..7).unwrap_or_default());
+    let task = k.task(&id);
+    assert_eq!(task["since"], first.as_str());
+    assert!(task["previous"].is_null(), "{task}");
+}
+
+/// Has the fake gh answer a pull request's threads with none, and its
+/// history with these force-pushed-away heads.
+fn past_heads(k: &Kitchen, before: &[&str]) {
+    let pushes: Vec<Value> = before
+        .iter()
+        .map(|sha| json!({"beforeCommit": {"oid": sha}}))
+        .collect();
+    let history = json!({"data": {"repository": {"pullRequest": {
+        "timelineItems": {"nodes": pushes}, "reviews": {"nodes": []}}}}});
+    // The first match answers: only the threads' query has a --jq.
+    fs::write(
+        k.fakes().join("answers.json"),
+        json!([
+            {"args": ["graphql", "--jq"], "out": "[]"},
+            {"args": ["graphql"], "out": history.to_string()}
+        ])
+        .to_string(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+#[test]
+fn a_read_since_a_rewritten_head_needs_proof_the_pull_request_had_it() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let other = commit(&k, &work, "bo/other", "main", "other.txt", "x\n");
+    publish(&k, &work, 605, "bo/other", &other);
+    // Two commits, then rewritten: the review elsewhere was at the first.
+    let first = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    let tip = commit(&k, &work, "ana/price", "ana/price", "price.txt", "1300\n");
+    publish(&k, &work, 604, "ana/price", &tip);
+    let head = commit(&k, &work, "ana/price", "main", "price.txt", "12.00 EUR\n");
+    publish(&k, &work, 604, "ana/price", &head);
+    serve(&k, &[pr(604, &head, "ana/price", "main", "")]);
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+
+    // GitHub does not say: no guess.
+    let unread = k.kitchn(&["expedite", "604", "--since", &first]);
+    assert_ne!(unread.code, Some(0));
+    assert!(
+        unread.stderr.contains("its past heads did not read"),
+        "{}",
+        unread.stderr
+    );
+    // Another pull request's commit.
+    past_heads(&k, &[&tip]);
+    let foreign = k.kitchn(&["expedite", "604", "--since", &other]);
+    assert_ne!(foreign.code, Some(0));
+    assert!(
+        foreign
+            .stderr
+            .contains("no proof that #604 ever had this commit"),
+        "{}",
+        foreign.stderr
+    );
+    assert!(briefs(&k, 604).is_empty(), "no reviewer ran");
+
+    // Under the head a force push replaced.
+    k.kitchn(&["expedite", "604", "--since", &first])
+        .ok("kitchn expedite --since");
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    assert!(
+        brief.contains(&format!(
+            "the branch was rewritten since: git range-diff {}..{first}",
+            k.git(&work, &["rev-parse", "main"])
+        )),
+        "{brief}"
+    );
+}
+
+#[test]
+fn a_second_read_since_a_rewritten_head_the_desk_reviewed_carries_that_review() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let base = k.git(&work, &["rev-parse", "main"]);
+    let first = commit(&k, &work, "ana/price", "main", "price.txt", "1200\n");
+    publish(&k, &work, 604, "ana/price", &first);
+    serve(&k, &[pr(604, &first, "ana/price", "main", "")]);
+    k.agents(&json!([{"when": "PR #604", "do": [{"result": REVIEW}]}]));
+    k.kitchn(&["expedite", "604"]).ok("kitchn expedite 604");
+    settled(&k, 604);
+
+    // Rewritten: the first head is on no branch now.
+    let second = commit(&k, &work, "ana/price", "main", "price.txt", "12.00 EUR\n");
+    publish(&k, &work, 604, "ana/price", &second);
+    serve(&k, &[pr(604, &second, "ana/price", "main", "")]);
+    k.kitchn(&["expedite", "604", "--since", &first])
+        .ok("kitchn expedite --since");
+    settled(&k, 604);
+    let brief = briefs(&k, 604).pop().unwrap_or_default();
+    for want in [
+        format!("git range-diff {base}..{first} {base}..{second}"),
+        "> Verdict: changes-requested\n> Summary: The price is wrong.".to_owned(),
+    ] {
+        assert!(brief.contains(&want), "missing {want:?} in {brief}");
+    }
+    let task = k.task(&format!(
+        "shop-pr604-{}",
+        second.get(..7).unwrap_or_default()
+    ));
+    assert_eq!(
+        task["previous"],
+        format!("shop-pr604-{}", first.get(..7).unwrap_or_default())
+    );
+}
+
 /// Claude's usage as kitchn saved it: one five-hour window, `used` percent
 /// used, resetting in a day.
 fn claude_usage(k: &Kitchen, used: f64) {

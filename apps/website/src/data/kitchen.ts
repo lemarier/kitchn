@@ -175,14 +175,17 @@ export const builtins: Builtin[] = [
   },
 ];
 
-/** The tools kitchn works with, each linked to its official page. A mark
- *  shows only where its owner's terms allow it; the others go by name. */
+/** A tool's mark, drawn by Landing.astro from its owner's own file. */
+export type ToolMark = "rex" | "claude" | "openai" | "github" | "gitlab" | "azure";
+
+/** The tools kitchn works with, each linked to its official page and shown
+ *  with its owner's mark, unmodified. */
 export type Tool = {
   name: string;
   href: string;
   /** What kitchn does with it, checked against the module in the comment. */
   text: string;
-  mark?: "rex" | "github";
+  mark?: ToolMark;
 };
 
 export const tools: Tool[] = [
@@ -193,18 +196,21 @@ export const tools: Tool[] = [
     text: "Required. kitchn runs inside it, and each cook gets its own tab.",
     mark: "rex",
   },
-  // config.rs: the stations' default agents; each can be Codex. Anthropic's
-  // terms ask for written permission to show its marks.
+  // config.rs: the stations' default agents; each can be Codex. The Claude
+  // Spark, from Anthropic's press kit (anthropic.com/press-kit).
   {
     name: "Claude Code",
     href: "https://claude.com/claude-code",
     text: "The default agent for the sous-chef and the cooks.",
+    mark: "claude",
   },
-  // setup.rs: optional. OpenAI's terms ask for permission too.
+  // setup.rs: optional. The OpenAI Blossom, from openai.com/brand: Codex's
+  // own logo is the Blossom with its name.
   {
     name: "Codex",
     href: "https://openai.com/codex/",
     text: "Optional. Inspects Claude's work and reviews pull requests, or cooks if you choose.",
+    mark: "openai",
   },
   // code_host.rs. The Invertocat, unmodified, from brand.github.com, which
   // allows it to say that a project integrates with GitHub.
@@ -214,18 +220,21 @@ export const tools: Tool[] = [
     text: "Issues, pull requests and checks, through gh.",
     mark: "github",
   },
-  // code_host.rs. GitLab allows its name, not its logos, and asks for the
-  // symbol and the statement under the list.
+  // code_host.rs. The one-colour logomark, from about.gitlab.com's press kit.
+  // GitLab asks for the symbol and the statement under the list.
   {
     name: "GitLab™",
     href: "https://docs.gitlab.com/cli/",
     text: "Issues, merge requests and pipelines, through glab.",
+    mark: "gitlab",
   },
-  // azure.rs. Microsoft's logos need a license.
+  // azure.rs. From Microsoft's Azure icon set, which has it in colour only
+  // (learn.microsoft.com/azure/architecture/icons).
   {
     name: "Azure DevOps",
     href: "https://learn.microsoft.com/en-us/azure/devops/cli/",
     text: "Work items, pull requests and their build checks, through az.",
+    mark: "azure",
   },
   // repo.rs. It has no mark.
   {

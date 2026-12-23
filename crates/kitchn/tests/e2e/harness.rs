@@ -526,8 +526,9 @@ impl Kitchen {
     /// agent (the fake Rex gives its panes none). It ends with the guard.
     pub fn on_terminal_in(&self, block: &str) -> OnTerminal {
         // The parent ends when its input closes, and its terminal with it,
-        // which hangs up the child.
-        let program = "import os, pty, sys\n\
+        // which hangs up the child. The alarm ends it if that never comes.
+        let program = "import os, pty, signal, sys\n\
+             signal.alarm(600)\n\
              pid, tty = pty.fork()\n\
              if pid == 0:\n    \
                  os.execvp(sys.executable, [sys.executable, '-c', 'print(\"up\", flush=True); input()'])\n\
@@ -580,15 +581,15 @@ impl Kitchen {
     pub fn board_shows(&self, project: &str, text: &str) {
         let script = self.fakes().join("board.py");
         let env = self.cmd();
-        let board = Command::new(which("python3"))
-            .arg(script)
-            .args([env!("CARGO_BIN_EXE_kitchn"), project, text])
-            .env_clear()
-            .envs(env.get_envs().filter_map(|(k, v)| Some((k, v?))))
-            .current_dir(&self.repo)
-            .stdin(Stdio::null())
-            .output();
-        let out = board.unwrap_or_else(|e| unreachable!("starting the board: {e}"));
+        let out = output_within(
+            Command::new(which("python3"))
+                .arg(script)
+                .args([env!("CARGO_BIN_EXE_kitchn"), project, text])
+                .env_clear()
+                .envs(env.get_envs().filter_map(|(k, v)| Some((k, v?))))
+                .current_dir(&self.repo)
+                .stdin(Stdio::null()),
+        );
         assert!(
             out.status.success(),
             "the board does not show {text:?}: {}{}",

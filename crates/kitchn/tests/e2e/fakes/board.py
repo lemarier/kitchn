@@ -48,6 +48,9 @@ try:
     os.kill(pid, signal.SIGKILL)
 except ProcessLookupError:
     pass
+# First: macOS can hold a killed process in its exit until its terminal,
+# with output nobody read, is closed.
+os.close(tty)
 os.waitpid(pid, 0)
 if want not in shown:
     print(shown[-4000:])

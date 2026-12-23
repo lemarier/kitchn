@@ -849,6 +849,8 @@ fn launched_by(p: &Proc, mine: &[Proc], log: &str, now: u64) -> Option<RunStart>
 /// One alert to send.
 #[derive(Debug)]
 struct Alert {
+    /// The process it is about.
+    of: Proc,
     key: String,
     /// For the sous-chef.
     text: String,
@@ -894,6 +896,7 @@ fn alerts(
                 )
             });
             Alert {
+                of: p.clone(),
                 key: proc_key(p, now),
                 text: format!(
                     "kitchn watchdog: {} ({id}) has `{cmd}` (pid {pid}) running for {}{launch}. Choose: kitchn stop {id} {pid}; or kitchn tell {id} \"<order>\"; or leave it. kitchn peek {id} shows the cook's screen.",
@@ -980,6 +983,12 @@ fn sweep(
     } else {
         None
     };
+    // kitchn's own waits last as long as what they wait on, which is
+    // watched itself.
+    let waits = crate::own_waits::all(home)?;
+    if confirm {
+        crate::own_waits::prune(&waits, &machine.procs, machine.at);
+    }
     for m in watched {
         let Some(wt) = m.worktree.as_deref() else {
             continue;
@@ -993,7 +1002,8 @@ fn sweep(
             .unwrap_or_default();
         let mine = owned(&machine.procs, &machine.cwds, wt);
         let log = crate::hook::task_log(home, &m.id);
-        let due = alerts(m, &alerted, &mine, &log, machine.at, limit);
+        let mut due = alerts(m, &alerted, &mine, &log, machine.at, limit);
+        due.retain(|a| !waits.iter().any(|(_, w)| w.is(&a.of, machine.at)));
         if !confirm {
             for a in &due {
                 println!("would alert: {}", a.text);
@@ -1453,6 +1463,34 @@ mod tests {
             complete: true,
         };
         assert!(sweep_once(&home, "t1", &later, true).is_empty());
+    }
+
+    #[test]
+    fn kitchns_own_wait_is_left_alone_and_what_only_looks_like_it_is_not() {
+        let (_t, home, _) = setup(&[]);
+        let m = machine(&[
+            proc(300, 200, 2_401, "/bin/zsh -c kitchn wait-proc 42"),
+            proc(301, 300, 2_400, "/u/bin/kitchn wait-proc 42"),
+            proc(310, 200, 2_401, "/bin/zsh -c ./kitchn wait-proc 42"),
+            proc(311, 310, 2_400, "./kitchn wait-proc 42"),
+            proc(320, 200, 2_401, "/bin/zsh -c cargo test"),
+            proc(321, 320, 2_400, "cargo test"),
+        ]);
+        let wait = |start| crate::own_waits::OwnWait { pid: 301, start };
+        let _own = crate::own_waits::register(&home, wait(NOW - 2_400))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let pids = |sent: Vec<String>| {
+            [301, 311, 321].map(|pid| sent.iter().any(|t| t.contains(&format!("(pid {pid})"))))
+        };
+        assert_eq!(pids(sweep_once(&home, "t1", &m, true)), [false, true, true]);
+        // The pid now another process's: that one is reported.
+        let _old = crate::own_waits::register(&home, wait(NOW - 9_000))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            pids(sweep_once(&home, "t1", &m, true)),
+            [true, false, false],
+            "the others were reported before"
+        );
     }
 
     #[test]

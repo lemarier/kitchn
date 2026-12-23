@@ -1039,6 +1039,7 @@ fn list(
             let none = match lane {
                 Lane::NeedsYou => "  nothing waits on you",
                 Lane::Working => "  nothing cooking",
+                Lane::Waiting => "  nothing waits",
                 Lane::Settled => "  nothing settled",
                 Lane::Parked => "  nothing parked",
                 Lane::Paused => "  nothing paused",

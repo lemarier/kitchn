@@ -6,17 +6,17 @@
   ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
   ↑ #35   Paginate the audit log endpoin…   25m │ commits) and open its pull request?
                                                 │
- WORKING                                      6 │ ── what a yes sends
+ WORKING                                      5 │ ── what a yes sends
   ? #44   export invoices as csv            12m │ cook #35 · dana/paginate-the-audit-log-endpoint
-  ● Rename the export settings page to "…   38m │ 3 commits on a branch never pushed  ·  3 files +246 −37
-  ● #37   Fix the flaky login-redirect t…    2m │   9c1e2a4 test(audit): cover cursor edges
-  ● #41   Add a rate limiter to the API …    1m │   51ab0f3 feat(audit): paginate with a cursor
-  ● #42   move billing webhooks onto the…    6m │   e07d6c2 refactor(audit): split the query
-  ● PR #118 review                           3m │      +84  −31 src/audit/query.rs
-               ╭ Answer Q3? ────────────────────────────────────────────────────────────────────────────╮
- SETTLED  f sho│ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its  │
+  ● #37   Fix the flaky login-redirect t…    2m │ 3 commits on a branch never pushed  ·  3 files +246 −37
+  ● #41   Add a rate limiter to the API …    1m │   9c1e2a4 test(audit): cover cursor edges
+  ● #42   move billing webhooks onto the…    6m │   51ab0f3 feat(audit): paginate with a cursor
+  ● PR #118 review                           3m │   e07d6c2 refactor(audit): split the query
+                                                │      +84  −31 src/audit/query.rs
+ WAITING       ╭ Answer Q3? ────────────────────────────────────────────────────────────────────────────╮
+  ○ Rename the │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3 commits) and open its  │
                │ pull request?                                                                          │
-               │                                                                                        │
+ SETTLED  f sho│                                                                                        │
                │ Answer Q3 with: not yet                                                                │
                │                                                                                        │
                │ Enter send · Esc back                                                                  │

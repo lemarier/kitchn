@@ -4,7 +4,7 @@ TO REVIEW
   <proposal>  cook.md  from shop-show-the-cart-total (cook)  <age>  Carts need a session cookie.
 
 ALL.MD  57 / 4096 B
-  <date>  owner  Run the cart tests before pushing.
+  <fact>  <date>  owner  Run the cart tests before pushing.
 
 empty: cook.md · inspector.md · expediter.md · commis.md · gardener.md · sous.md
 

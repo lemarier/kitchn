@@ -5,7 +5,8 @@ description: The fields of ~/.kitchn-rex/config.json, their defaults, and per-pr
 
 kitchn's settings live in `~/.kitchn-rex/config.json`. `kitchn setup` writes
 them; `kitchn config` shows them, and `kitchn config edit` opens them in
-`$VISUAL`, `$EDITOR`, VS Code or the system's editor. Without the file, kitchn
+`$VISUAL`, `$EDITOR`, VS Code or the system's editor. `kitchn config set`
+changes one. Without the file, kitchn
 takes your first name and branch prefix from git's `user.name`, and so does a
 file that leaves `owner` or `branchPrefix` out. Any other missing key keeps
 its default. A key kitchn does not know is ignored, and dropped the next time
@@ -24,8 +25,25 @@ JSON, or whose values it cannot use safely (see [Checks](#checks)).
 | `kitchn setup <project>` | Sets one project's GitHub account, branch prefix and agent. |
 | `kitchn config` | Prints the file, its path and who works each station. If there is no file yet, it first writes one from git's defaults. |
 | `kitchn config edit` | Opens the file in `$VISUAL`, `$EDITOR`, VS Code (`code --wait`) or the system's text editor, then checks it and says `saved` or why it is not valid. |
+| `kitchn config get <key>` | Prints one setting as stored: a project's own value, else the global one. Nothing on standard output when it is not set. |
+| `kitchn config set <key> <value>` | Sets one setting, under the same [checks](#checks) as setup. A key or value the settings do not have is refused, and nothing is written. |
 
-Setup does not change the other fields. Set them with `kitchn config edit`.
+Setup does not change the other fields. Set them with `kitchn config set` or
+`kitchn config edit`.
+
+A key is the field's path in the file: `minFreeGb`, `stations.cook.model`, or
+`<project>.<field>` for one of a [project's own](#projects). Write
+`projects.<project>.<field>` when a project has a global field's name. A value
+is text, a number, `true` or `false`, or JSON for a list; `null` unsets an
+optional field. You can set any of them; a sous-chef sets only its own
+project's, and other workers none. A project's new `ghUser` drops its `commit`,
+which kitchn then infers again.
+
+```sh
+kitchn config set acme-web.reviewGuide team-review
+kitchn config set stations.cook.model opus
+kitchn config set denyNames '["Acme Corp"]'
+```
 
 ```json
 {

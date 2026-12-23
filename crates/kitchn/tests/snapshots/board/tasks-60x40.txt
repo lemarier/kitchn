@@ -8,13 +8,15 @@
   ✗ #39   dark mode for the settings page                2h
   ↑ #35   Paginate the audit log endpoint, cursor-ba…   25m
 
- WORKING                                                  6
+ WORKING                                                  5
   ? #44   export invoices as csv                        12m
-  ● Rename the export settings page to "Exports"; ke…   38m
   ● #37   Fix the flaky login-redirect test: it race…    2m
   ● #41   Add a rate limiter to the API gateway (100…    1m
   ● #42   move billing webhooks onto the job queue       6m
   ● PR #118 review                                       3m
+
+ WAITING                                                  1
+  ○ Rename the export settings page to "Exports"; ke…   38m
 
  SETTLED  f shows                                         2
 ────────────────────────────────────────────────────────────
@@ -26,15 +28,13 @@
 
  ── what a yes sends
  cook #35 · dana/paginate-the-audit-log-endpoint
+ ↓ more below: ⇧↓ scrolls · what a yes sends:
+ cook #35 · dana/paginate-the-audit-log-endpoint
  3 commits on a branch never pushed  ·  3 files +246 −37
-   9c1e2a4 test(audit): cover cursor edges
- ↓ more below: ⇧↓ scrolls
 
  ── your answer
  ❯ 1. push and open the PR  recommended
    2. not yet
    3. type your own answer
-
-
 
  ⏎ answer   1-3 choose   ⇧↓↑ scroll   n new cook   ↑↓ move

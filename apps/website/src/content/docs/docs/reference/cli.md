@@ -38,11 +38,14 @@ kitchn setup [--yes | --check | --rex-resume] [<project>]
 
 ### `kitchn config`
 
-Show the settings, or open them in your editor (`$VISUAL`, `$EDITOR`, VS Code
-or the system's editor). See [Settings](/docs/reference/settings/).
+Show the settings, open them in your editor (`$VISUAL`, `$EDITOR`, VS Code or
+the system's editor), or get or set one by its key, such as `minFreeGb` or
+`<project>.reviewGuide`. See [Settings](/docs/reference/settings/).
 
 ```sh
 kitchn config [edit]
+kitchn config get <key>
+kitchn config set <key> <value>
 ```
 
 ## Start a project
@@ -73,6 +76,16 @@ commits are by. `kitchn new` and the board's Setup infer it: the logged-in
 email (else its `<id>+<login>@users.noreply.github.com` address) and its name.
 When several accounts can push, the board asks which.
 
+When git signs commits here and the signing key says whose it is (a gpg key's
+user IDs, or the addresses git's `gpg.ssh.allowedSignersFile` gives an SSH
+key), the email is one the key has: the account's primary one, another
+verified one, its noreply address, then git's `user.email`. kitchn says so
+when it is not the usual one. When the key has none of them, or kitchn
+cannot read the key, it saves the account but no name and email, and says how
+to set them. `gh` lists the
+account's emails only with the `user:email` scope
+(`gh auth refresh -s user:email`).
+
 Signing is part of the identity. Your signing setup is kept when GitHub would
 verify it for the project's email: a gpg key with a user ID carrying that
 email, or an SSH key that is one of the account's signing keys. Otherwise the
@@ -94,7 +107,7 @@ kitchn identity worktree-config [-C <dir>] [--confirm]
 | Command | Does |
 | --- | --- |
 | `show` | The account, the commit name and email, how worktrees get them, and whether workers may use `gh`. |
-| `infer` | Fills in what the identity lacks; asks on the board when several accounts can push. |
+| `infer` | Fills in what the identity lacks; asks on the board when several accounts can push. Fails when no email fits the signing key or the key cannot be read. |
 | `set` | Sets it. An account alone takes its name and email from GitHub. `--sign` is `off`, or `openpgp:<key id>`, `ssh:<.pub file or key::<public key>>` or `x509:<key>`. |
 | `check` | Lists commits unique to the branch that do not match the identity, and fails if any: an author or committer who is someone else, a commit that is not signed when the identity signs, one whose signature is bad, expired or by a revoked key, or one signed with a key that doesn't match the email or isn't the configured gpg key. Without a task: the checked-out branch against the default base. |
 | `worktree-config` | Shows, then with `--confirm` does: sets `extensions.worktreeConfig` in this repository so each kitchn worktree keeps the identity in its own `config.worktree`. Until then, kitchn's tabs get it through `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_CONFIG_*` (signing). |
@@ -616,13 +629,14 @@ own project.
 
 ### `kitchn memory`
 
-The project's memory: list it, or accept or reject a proposed fact. Accepting
-and rejecting are for the sous-chef or you.
+The project's memory: list it, forget a fact, or accept or reject a proposed
+one. Forgetting, accepting and rejecting are for the sous-chef or you.
 
 ```sh
 kitchn memory list [--role <role>] [--proposals]
 kitchn memory accept [--edit <text>] <id>
 kitchn memory reject [--why <text>] <id>
+kitchn memory forget [--role <role>] <id|text>
 ```
 
 | Subcommand | Does |
@@ -630,6 +644,7 @@ kitchn memory reject [--why <text>] <id>
 | `list` | Every file's entries and the pending proposals. `--role` shows one file; `--proposals` only the proposals. |
 | `accept <id>` | Keep a proposed fact; `--edit` keeps your wording instead. |
 | `reject <id>` | Drop a proposed fact; `--why` is noted in the proposer's feed. |
+| `forget <id\|text>` | Remove a kept fact, named by the id `list` shows or by some of its text, and show it. Text that several facts have is refused, with their ids; `--role` looks in one file. |
 
 Each takes `-C <dir>` from your terminal.
 
@@ -723,7 +738,9 @@ kitchn ping [--task <task>] [--next <text>] <text>
 
 ### `kitchn status`
 
-Open tasks and their state.
+Open tasks and their state, grouped as [the board](/docs/guides/board/#tasks)
+groups them. A finished cook says what comes next where kitchn knows it: ready
+to land, ready for its pull request, or in review.
 
 ```sh
 kitchn status [--json] [<task>...]

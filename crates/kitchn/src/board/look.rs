@@ -35,6 +35,7 @@ impl Lane {
         match self {
             Self::NeedsYou => "NEEDS YOU",
             Self::Working => "WORKING",
+            Self::Waiting => "WAITING",
             Self::Settled => "SETTLED",
             Self::Parked => "PARKED",
             Self::Paused => "PAUSED",
@@ -46,7 +47,7 @@ impl Lane {
             Self::NeedsYou => ASK,
             Self::Working => BUSY,
             Self::Settled => GOOD,
-            Self::Parked | Self::Paused => crate::palette::WARN,
+            Self::Waiting | Self::Parked | Self::Paused => crate::palette::WARN,
         }
     }
 }
@@ -136,6 +137,24 @@ fn aside_or_unread(r: &TaskRow) -> Option<(&'static str, ratatui::style::Color, 
     }
 }
 
+/// A finished task whose branch was found ready to go on, whatever its last
+/// inspection said; the owner's part, if any, comes with a sound one.
+fn ready_place(r: &TaskRow, lane: Lane) -> Option<(&'static str, Color, String)> {
+    let ready = r.ready?;
+    match lane {
+        Lane::Waiting => Some(("↑", GOOD, ready.to_string())),
+        // Sound, and it lands: no pull request is asked for.
+        Lane::NeedsYou
+            if ready == crate::ready::ReadyFor::Landing
+                && r.step == Some(Stage::Ready)
+                && r.waiting != Some(Waiting::Unreadable) =>
+        {
+            Some(("↑", GOOD, format!("sound: {ready}")))
+        }
+        Lane::NeedsYou | Lane::Working | Lane::Settled | Lane::Parked | Lane::Paused => None,
+    }
+}
+
 /// Where `r` stands: its lane from [`crate::lane::lane`], the one rule
 /// `status` groups by too, then its glyph and what it waits on.
 pub(crate) fn place(r: &TaskRow) -> Place {
@@ -148,6 +167,9 @@ pub(crate) fn place(r: &TaskRow) -> Place {
         why,
     };
     if let Some((glyph, color, why)) = aside_or_unread(r) {
+        return it(glyph, color, why);
+    }
+    if let Some((glyph, color, why)) = ready_place(r, lane) {
         return it(glyph, color, why);
     }
     match (&r.state, r.step, r.waiting) {
@@ -209,12 +231,14 @@ pub(crate) fn place(r: &TaskRow) -> Place {
             it("◎", GOOD, r.stage.clone())
         }
         (TaskState::Done, Some(Stage::ToInspect), _) => {
-            it("●", BUSY, "done: inspection next".into())
+            it("○", crate::palette::WARN, "done: inspection next".into())
         }
         (TaskState::Done, Some(Stage::Inspecting), _) => {
             it("●", BUSY, "done: being inspected".into())
         }
-        (TaskState::Done, Some(Stage::Revise), _) => it("●", BUSY, "revise: fix round next".into()),
+        (TaskState::Done, Some(Stage::Revise), _) => {
+            it("○", crate::palette::WARN, "revise: fix round next".into())
+        }
         (
             TaskState::Done,
             Some(Stage::Cooking | Stage::Fixing | Stage::Question | Stage::Failed | Stage::Done)
@@ -518,6 +542,7 @@ mod tests {
             branch: None,
             pr: None,
             waiting,
+            ready: None,
             settled: false,
             aside: None,
             cause: None,
@@ -574,7 +599,48 @@ mod tests {
         );
         // Not settled, the same cook waits on its fix round.
         merged.settled = false;
-        assert_eq!(place(&merged).lane, Lane::Working);
+        assert_eq!(place(&merged).lane, Lane::Waiting);
+    }
+
+    #[test]
+    fn a_finished_cook_says_what_it_is_ready_for() {
+        use crate::ready::ReadyFor;
+        let said = |step, waiting, ready| {
+            let mut r = row(TaskState::Done, Some(step), waiting);
+            r.ready = ready;
+            let at = place(&r);
+            (at.lane, at.why)
+        };
+        let push = Some(Waiting::Push(2));
+        let land = Some(ReadyFor::Landing);
+        // Its findings fixed since the inspection, or never inspected.
+        for step in [Stage::Revise, Stage::ToInspect] {
+            assert_eq!(
+                said(step, push, land),
+                (Lane::Waiting, "ready to land".into())
+            );
+            assert_eq!(
+                said(step, push, Some(ReadyFor::PullRequest)),
+                (Lane::Waiting, "ready for its pull request".into())
+            );
+        }
+        assert_eq!(
+            said(Stage::Revise, push, None),
+            (Lane::Waiting, "revise: fix round next".into())
+        );
+        assert_eq!(
+            said(Stage::Ready, push, land),
+            (Lane::NeedsYou, "sound: ready to land".into())
+        );
+        // Being inspected, or unreadable: that comes first.
+        assert_eq!(
+            said(Stage::Inspecting, push, land),
+            (Lane::Working, "done: being inspected".into())
+        );
+        assert_eq!(
+            said(Stage::Ready, Some(Waiting::Unreadable), land).1,
+            "branch unreadable: look at its worktree"
+        );
     }
 
     #[test]
@@ -607,7 +673,7 @@ mod tests {
         );
         assert_eq!(
             lane(TaskState::Done, Some(Stage::ToInspect), Some(Waiting::Pr)),
-            Lane::Working
+            Lane::Waiting
         );
         assert_eq!(
             lane(TaskState::Done, Some(Stage::InReview), None),

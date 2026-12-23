@@ -278,6 +278,7 @@ fn read_rows(home: &Home, rex: &RexCli, tasks: &[TaskMeta], open: &[TaskMeta]) -
             Ok(Row {
                 output: output_path(home, meta),
                 meta: meta.clone(),
+                ready: lane.still_ready(crate::ready::shown(meta, &state)),
                 state,
                 heard,
                 lane,
@@ -358,6 +359,8 @@ struct Row {
     output: std::path::PathBuf,
     /// Its lane, by [`crate::lane::of_task`].
     lane: Lane,
+    /// What a finished cook's branch was found ready for.
+    ready: Option<crate::ready::ReadyFor>,
 }
 
 /// A group's heading and count in plain `status`. The group is the task's
@@ -368,6 +371,7 @@ const fn heading(lane: Lane) -> &'static str {
     match lane {
         Lane::NeedsYou => "STUCK",
         Lane::Working => "WORKING",
+        Lane::Waiting => "WAITING",
         Lane::Settled => "SETTLED",
         Lane::Parked => "PARKED",
         Lane::Paused => "PAUSED",
@@ -378,9 +382,25 @@ fn count(lane: Lane, n: usize) -> String {
     match lane {
         Lane::NeedsYou => format!("{n} stuck"),
         Lane::Working => format!("{n} working"),
+        Lane::Waiting => format!("{n} waiting"),
         Lane::Settled => format!("{n} settled"),
         Lane::Parked => format!("{n} parked"),
         Lane::Paused => format!("{n} paused"),
+    }
+}
+
+/// Where a task stands: what its finished branch is ready for, its pull
+/// request in review, else its state.
+fn stands(r: &Row) -> String {
+    let in_review = r.lane == Lane::Settled
+        && r.state == TaskState::Done
+        && r.meta.role == kitchn_core::Role::Cook
+        && r.meta.pr.is_some()
+        && !crate::lane::record_settles(&r.meta);
+    match r.ready {
+        Some(ready) => ready.to_string(),
+        None if in_review => "in review".into(),
+        None => r.state.to_string(),
     }
 }
 
@@ -391,6 +411,7 @@ fn task_cells(look: &Look, r: &Row, paths: bool) -> Vec<Cell> {
         Lane::NeedsYou if r.state == TaskState::Failed => Tone::Failed,
         Lane::NeedsYou => Tone::Owner,
         Lane::Working => Tone::Work,
+        Lane::Waiting => Tone::Warn,
         Lane::Settled => Tone::Done,
         Lane::Parked | Lane::Paused => Tone::Dim,
     };
@@ -399,7 +420,7 @@ fn task_cells(look: &Look, r: &Row, paths: bool) -> Vec<Cell> {
         Cell::new(r.meta.id.as_str()),
         Cell::new(human::named(&r.meta)),
         Cell::new(r.meta.agent.to_string()),
-        Cell::new(r.state.to_string()).tone(tone),
+        Cell::new(stands(r)).tone(tone),
         Cell::new(r.heard.as_deref().map(|h| look.ago(h)).unwrap_or_default()).right(),
     ];
     if paths {
@@ -661,6 +682,7 @@ mod tests {
             lane: crate::lane::lane(&state, false, None, None),
             state,
             heard: Some(heard.into()),
+            ready: None,
         }
     }
 
@@ -746,6 +768,45 @@ mod tests {
         };
         let text = render(&look, &rows, &[], all);
         assert!(text.contains("PARKED\n  shop-i8"), "{text}");
+    }
+
+    #[test]
+    fn a_finished_cook_waiting_to_land_says_so_and_is_not_working() {
+        let look = Look::plain(NOW, "/h");
+        let mut land = row("shop-i4", Some(4), TaskState::Done, NOW);
+        land.lane = Lane::Waiting;
+        land.ready = Some(crate::ready::ReadyFor::Landing);
+        let mut pull = row("shop-i5", Some(5), TaskState::Done, NOW);
+        pull.lane = Lane::Waiting;
+        pull.ready = Some(crate::ready::ReadyFor::PullRequest);
+        let mut next = row("shop-i6", Some(6), TaskState::Done, NOW);
+        next.lane = Lane::Waiting;
+        let text = render(&look, &[land, pull, next], &[], List::default());
+        assert!(text.starts_with("3 waiting\n\nWAITING\n"), "{text}");
+        for (id, said) in [
+            ("shop-i4", "ready to land"),
+            ("shop-i5", "ready for its pull request"),
+            ("shop-i6", "done"),
+        ] {
+            assert!(
+                text.lines().any(|l| l.contains(id) && l.contains(said)),
+                "{id}: {text}"
+            );
+        }
+        assert!(!text.contains("working"), "{text}");
+    }
+
+    #[test]
+    fn a_pull_request_in_review_says_so_until_its_record_settles() {
+        let mut r = row("shop-i4", Some(4), TaskState::Done, NOW);
+        assert_eq!(stands(&r), "done");
+        r.meta.pr = Some(12);
+        assert_eq!(stands(&r), "in review");
+        r.meta.done = Some(kitchn_core::MarkedDone {
+            at: NOW.into(),
+            why: "merged".into(),
+        });
+        assert_eq!(stands(&r), "done");
     }
 
     #[test]

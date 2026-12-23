@@ -199,14 +199,20 @@ fn each_commands_plain_output_reads_as_its_snapshot() {
     )
     .ok("kitchn remember (cook)");
     let list = k.kitchn(&["memory", "list"]).ok("kitchn memory list");
-    let proposal = list
-        .stdout
-        .lines()
-        .find(|l| l.contains("Carts need a session cookie."))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_default()
-        .to_owned();
-    snapshot("memory", &stable(&k, &list.stdout, Some(&proposal)));
+    let id_of = |text: &str| {
+        list.stdout
+            .lines()
+            .find(|l| l.contains(text))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let proposal = id_of("Carts need a session cookie.");
+    // A fact's id hashes its date too.
+    let fact = id_of("Run the cart tests before pushing.");
+    assert_eq!(fact.len(), 6, "{}", list.stdout);
+    let shown = list.stdout.replace(&fact, "<fact>");
+    snapshot("memory", &stable(&k, &shown, Some(&proposal)));
 
     snapshot(
         "done",

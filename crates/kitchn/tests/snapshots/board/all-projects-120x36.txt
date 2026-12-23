@@ -7,18 +7,18 @@
   ✗ acme #39   dark mode for the setting…    2h │ now?
   ↑ acme #35   Paginate the audit log en…   25m │
                                                 │ ── your answer
- WORKING                                      7 │ ❯ 1. type your answer
+ WORKING                                      6 │ ❯ 1. type your answer
   ? acme #44   export invoices as csv       12m │
-  ● acme Rename the export settings page…   38m │
   ● acme #37   Fix the flaky login-redir…    2m │
   ● acme #41   Add a rate limiter to the…    1m │
   ● acme #42   move billing webhooks ont…    6m │
   ◌ demo #7    onboarding checklist copy        │
   ● acme PR #118 review                      3m │
                                                 │
+ WAITING                                      1 │
+  ○ acme Rename the export settings page…   38m │
+                                                │
  SETTLED  f shows                             3 │
-                                                │
-                                                │
                                                 │
                                                 │
                                                 │

@@ -5,6 +5,7 @@
 use kitchn_core::{Home, Rex, Role, TaskMeta, TaskState, output_path, state_of};
 
 use crate::board_detail::Stage;
+use crate::ready::ReadyFor;
 
 /// Where a task stands for the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,8 +13,11 @@ pub enum Lane {
     /// Nothing moves until the owner acts: failed, held by a prompt, or a
     /// sound cook whose push or pull request waits on a yes.
     NeedsYou,
-    /// An agent or kitchn's loop has it.
+    /// An agent has it.
     Working,
+    /// Finished, and nobody works on it: its next step (landing, its pull
+    /// request, an inspection, a fix round) is its sous-chef's to start.
+    Waiting,
     /// Ended, or with people outside kitchn (a pull request in review).
     Settled,
     /// Kept aside by the owner (`kitchn park`): worktree and branch kept,
@@ -25,10 +29,21 @@ pub enum Lane {
 }
 
 impl Lane {
+    /// `ready` where it is still to come: a branch found ready says nothing
+    /// once it is being inspected, or its pull request is in review.
+    #[must_use]
+    pub const fn still_ready(self, ready: Option<ReadyFor>) -> Option<ReadyFor> {
+        match self {
+            Self::NeedsYou | Self::Waiting => ready,
+            Self::Working | Self::Settled | Self::Parked | Self::Paused => None,
+        }
+    }
+
     /// Every lane, in the order lists show them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::NeedsYou,
         Self::Working,
+        Self::Waiting,
         Self::Paused,
         Self::Settled,
         Self::Parked,
@@ -39,7 +54,7 @@ impl Lane {
     pub const fn hidden(self) -> bool {
         match self {
             Self::Settled | Self::Parked => true,
-            Self::NeedsYou | Self::Working | Self::Paused => false,
+            Self::NeedsYou | Self::Working | Self::Waiting | Self::Paused => false,
         }
     }
 }
@@ -134,8 +149,9 @@ pub fn record_settles(meta: &TaskMeta) -> bool {
 /// read (a failed run marked done is not stuck; new work clears the mark).
 /// `step` and `waiting` are a cook's stage and what its work waits on,
 /// read only for a finished cook the record does not settle. A cook's
-/// question goes to its sous-chef and a finished cook not yet through
-/// inspection is kitchn's to move on: both are Working.
+/// question goes to its sous-chef, so its work goes on: Working. A finished
+/// cook works only while it is being inspected; one not inspected, or asked
+/// to revise, is Waiting for its sous-chef.
 #[must_use]
 pub fn lane(
     state: &TaskState,
@@ -151,7 +167,8 @@ pub fn lane(
         TaskState::Blocked(kind) if kind != "question" => Lane::NeedsYou,
         TaskState::Blocked(_) | TaskState::Working | TaskState::Starting => Lane::Working,
         TaskState::Done => match (step, waiting) {
-            (Some(Stage::ToInspect | Stage::Inspecting | Stage::Revise), _) => Lane::Working,
+            (Some(Stage::Inspecting), _) => Lane::Working,
+            (Some(Stage::ToInspect | Stage::Revise), _) => Lane::Waiting,
             (Some(Stage::Ready), Some(Waiting::Push(_) | Waiting::Pr))
             | (Some(Stage::InReview), Some(Waiting::Push(_)))
             | (_, Some(Waiting::Unreadable)) => Lane::NeedsYou,
@@ -354,9 +371,13 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_cook_waits_on_inspection_or_the_owner_until_settled() {
-        assert_eq!(done_lane(false, Stage::ToInspect, None), Lane::Working);
-        assert_eq!(done_lane(false, Stage::Revise, None), Lane::Working);
+    fn a_finished_cook_waits_on_its_sous_chef_or_the_owner_until_settled() {
+        for waiting in [None, Some(Waiting::Push(2)), Some(Waiting::Unreadable)] {
+            assert_eq!(done_lane(false, Stage::ToInspect, waiting), Lane::Waiting);
+            assert_eq!(done_lane(false, Stage::Revise, waiting), Lane::Waiting);
+            assert_eq!(done_lane(false, Stage::Inspecting, waiting), Lane::Working);
+        }
+        assert!(!Lane::Waiting.hidden());
         assert_eq!(
             done_lane(false, Stage::Ready, Some(Waiting::Push(2))),
             Lane::NeedsYou
@@ -386,6 +407,16 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_mark_counts_only_until_its_next_step_is_taken() {
+        let pull = Some(ReadyFor::PullRequest);
+        for lane in Lane::ALL {
+            let counts = matches!(lane, Lane::Waiting | Lane::NeedsYou);
+            assert_eq!(lane.still_ready(pull), pull.filter(|_| counts), "{lane:?}");
+            assert_eq!(lane.still_ready(None), None);
+        }
+    }
+
+    #[test]
     fn an_unreadable_branch_is_never_settled() {
         for step in [Stage::Ready, Stage::InReview, Stage::Cooking] {
             assert_eq!(
@@ -401,7 +432,7 @@ mod tests {
         // Still inspected or fixed first; a settled record still wins.
         assert_eq!(
             done_lane(false, Stage::Revise, Some(Waiting::Unreadable)),
-            Lane::Working
+            Lane::Waiting
         );
         assert_eq!(
             done_lane(true, Stage::InReview, Some(Waiting::Unreadable)),
@@ -630,7 +661,7 @@ mod tests {
         let expected = [
             ("acme-closed", Lane::Settled),
             ("acme-failed", Lane::NeedsYou),
-            ("acme-fresh", Lane::Working),
+            ("acme-fresh", Lane::Waiting),
             ("acme-lost", Lane::NeedsYou),
             ("acme-marked", Lane::Settled),
             ("acme-merged", Lane::Settled),

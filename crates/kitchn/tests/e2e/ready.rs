@@ -201,7 +201,15 @@ fn work_that_goes_to_a_pull_request_is_never_sent_to_land() {
             && !line.contains("kitchn land"),
         "{line}"
     );
-    assert!(k.task(&id)["ready_head"].is_null(), "it does not land");
+    let marked = k.task(&id);
+    assert_eq!(marked["ready_head"], json!(head));
+    assert_eq!(marked["ready_for"], "pullRequest", "it does not land");
+    let status = k.kitchn(&["status"]).ok("kitchn status");
+    assert!(
+        !status.stdout.contains("ready to land"),
+        "{}",
+        status.stdout
+    );
 
     // Pushed: the watcher's check has nothing to tell.
     pull(&head);
@@ -210,6 +218,7 @@ fn work_that_goes_to_a_pull_request_is_never_sent_to_land() {
         results(&k, &id, 2)[1],
         format!("pull request #12 holds {short}: nobody told")
     );
+    assert!(k.task(&id)["ready_head"].is_null(), "nothing left to do");
 }
 
 #[test]

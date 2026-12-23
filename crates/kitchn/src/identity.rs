@@ -3,7 +3,8 @@
 //!
 //! `kitchn new` and the board's Setup infer it: the logged-in gh account that
 //! can push to the repository, that account's primary verified email (else
-//! its noreply address), its name and how its commits are signed
+//! its noreply address), or the one of its addresses the key git signs with
+//! is known by, its name and how its commits are signed
 //! ([`crate::signing`]). Several accounts that can push make a question on
 //! the board. Worktrees kitchn creates commit as the identity:
 //! through their own `config.worktree` once the repository allows it
@@ -21,6 +22,7 @@ use kitchn_core::{CommitIdentity, Config, Home, ProjectConfig, Signing, TaskMeta
 use serde::Deserialize;
 
 use crate::account::GhAccount;
+use crate::signing::KeyOwner;
 
 /// What inference reads from the outside: gh's accounts, GitHub's API as one
 /// of them, and git's settings. [`System`] asks the real tools; tests fake it.
@@ -36,6 +38,9 @@ pub trait Sources {
     fn gpg_list(&self, query: &str) -> Option<String>;
     /// A public key file (`.pub` only, see [`crate::signing::read_pub`]).
     fn read_public_key(&self, path: &Path) -> Option<String>;
+    /// The text of git's allowed-signers file (`gpg.ssh.allowedSignersFile`),
+    /// if it names one.
+    fn allowed_signers(&self) -> Option<String>;
 }
 
 /// The real gh and git, for the checkout at `root`.
@@ -121,6 +126,19 @@ impl Sources for System {
     fn read_public_key(&self, path: &Path) -> Option<String> {
         crate::signing::read_pub(path)
     }
+
+    fn allowed_signers(&self) -> Option<String> {
+        let path = git_get(
+            &self.root,
+            &[
+                "config",
+                "--type=path",
+                "--get",
+                "gpg.ssh.allowedSignersFile",
+            ],
+        )?;
+        std::fs::read_to_string(self.root.join(path)).ok()
+    }
 }
 
 /// Which logged-in accounts can push to the repository.
@@ -196,13 +214,13 @@ struct Address {
     verified: bool,
 }
 
-/// The primary verified address in `gh api user/emails` output.
-fn primary_email(json: &str) -> Option<String> {
-    serde_json::from_str::<Vec<Address>>(json)
-        .ok()?
-        .into_iter()
-        .find(|e| e.primary && e.verified)
-        .map(|e| e.email)
+/// The primary verified address in `gh api user/emails` output, if any, and
+/// every verified one; `None` when it does not read.
+fn primary_and_verified(json: &str) -> Option<(Option<String>, Vec<String>)> {
+    let mut all: Vec<Address> = serde_json::from_str(json).ok()?;
+    all.retain(|e| e.verified);
+    let primary = all.iter().find(|e| e.primary).map(|e| e.email.clone());
+    Some((primary, all.into_iter().map(|e| e.email).collect()))
 }
 
 /// GitHub's private address for an account.
@@ -210,21 +228,146 @@ fn noreply(id: u64, login: &str) -> String {
     format!("{id}+{login}@users.noreply.github.com")
 }
 
-/// Who `login`'s commits are by: its name (else git's, else the login) and
-/// its primary verified email (else its noreply address, when the token
-/// cannot read emails). `None` when GitHub does not answer for it.
-pub fn commit_for(src: &impl Sources, login: &str) -> Option<CommitIdentity> {
+/// An account as GitHub tells it: its name, and the addresses its commits
+/// may carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Person {
+    /// Its name, else git's, else the login.
+    name: String,
+    /// Its primary verified address, else its noreply one.
+    usual: String,
+    /// Every address it may use, the usual one first.
+    emails: Vec<String>,
+    /// Whether GitHub gave its verified addresses (gh's token may lack the
+    /// scope).
+    emails_read: bool,
+}
+
+/// `login`'s [`Person`]; `None` when GitHub does not answer for it.
+fn person(src: &impl Sources, login: &str) -> Option<Person> {
     let user: User = serde_json::from_str(&src.api(login, "user")?).ok()?;
-    let email = src
+    let read = src
         .api(login, "user/emails")
-        .and_then(|j| primary_email(&j))
-        .unwrap_or_else(|| noreply(user.id, &user.login));
+        .and_then(|j| primary_and_verified(&j));
+    let emails_read = read.is_some();
+    let (primary, verified) = read.unwrap_or_default();
+    let private = noreply(user.id, &user.login);
+    let usual = primary.unwrap_or_else(|| private.clone());
+    let mut emails = vec![usual.clone()];
+    // The form GitHub gave accounts before their id was in it.
+    let old_private = format!("{}@users.noreply.github.com", user.login);
+    for email in verified.into_iter().chain([private, old_private]) {
+        if !emails.contains(&email) {
+            emails.push(email);
+        }
+    }
     let name = user
         .name
         .filter(|n| !n.trim().is_empty())
         .or_else(|| src.git_config("user.name"))
         .unwrap_or_else(|| user.login.clone());
-    CommitIdentity::new(&name, &email).ok()
+    Some(Person {
+        name,
+        usual,
+        emails,
+        emails_read,
+    })
+}
+
+/// Who `login`'s commits are by, whatever git signs with: its name and its
+/// usual address. `None` when GitHub does not answer for it.
+pub fn commit_for(src: &impl Sources, login: &str) -> Option<CommitIdentity> {
+    let who = person(src, login)?;
+    CommitIdentity::new(&who.name, &who.usual).ok()
+}
+
+/// Who an account's commits are by, given the key git signs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Author {
+    /// This identity, and why its address is not the account's usual one,
+    /// when it is not.
+    Found(CommitIdentity, Option<String>),
+    /// The signing key is known by none of the account's addresses, nor by
+    /// git's own, or whose it is cannot be read: why, and what to do.
+    KeyMismatch(String),
+    /// GitHub did not answer for the account.
+    Unanswered,
+}
+
+impl Author {
+    /// `login`'s identity and what to say of its address, else where that
+    /// leaves the project.
+    fn settled(self, login: &str) -> Result<(CommitIdentity, Option<String>), Settled> {
+        match self {
+            Self::Found(commit, why) => Ok((commit, why)),
+            Self::KeyMismatch(why) => Err(Settled::Refused(format!("GitHub {login}, but {why}"))),
+            Self::Unanswered => Err(Settled::Unknown(format!(
+                "GitHub {login}, but GitHub did not say who its commits are by: kitchn identity set --name <name> --email <email>"
+            ))),
+        }
+    }
+}
+
+/// Who `login`'s commits are by: its name, and the first of its addresses
+/// (its usual one, its other verified ones, its noreply ones, then git's
+/// `user.email`) that the key git signs with is known by. An SSH key no
+/// address is given for leaves the usual one; a key that cannot be read
+/// leaves none.
+pub fn author_for(src: &impl Sources, login: &str) -> Author {
+    let Some(who) = person(src, login) else {
+        return Author::Unanswered;
+    };
+    let identity = |email: &str, why| {
+        CommitIdentity::new(&who.name, email)
+            .map_or(Author::Unanswered, |id| Author::Found(id, why))
+    };
+    let set = format!(
+        "kitchn identity set --account {login} --email <address>, or with another key --sign <openpgp:<key id>|ssh:<.pub file>|off>"
+    );
+    let key = match crate::signing::key_owner(src) {
+        KeyOwner::Unsaid => return identity(&who.usual, None),
+        KeyOwner::Known(key) if key.has(&who.usual) => return identity(&who.usual, None),
+        KeyOwner::Known(key) => key,
+        KeyOwner::Unreadable(why) => {
+            return Author::KeyMismatch(format!(
+                "{why}, so kitchn cannot tell which address its commits need. Make the key readable here (gpg --list-keys, or its .pub file) and run kitchn identity infer again, or set it: {set}"
+            ));
+        }
+    };
+    if let Some(email) = who.emails.iter().find(|e| key.has(e)) {
+        return identity(
+            email,
+            Some(format!("not {}, which the {} lacks", who.usual, key.key)),
+        );
+    }
+    let own = src.git_config("user.email").filter(|e| key.has(e));
+    if let Some(email) = own {
+        let unlisted = if who.emails_read {
+            format!("{login} has not verified it on GitHub")
+        } else {
+            format!("kitchn could not read {login}'s addresses to check it is one")
+        };
+        return identity(
+            &email,
+            Some(format!(
+                "git's user.email, not {}, which the {} lacks; {unlisted}",
+                who.usual, key.key
+            )),
+        );
+    }
+    let hint = if who.emails_read {
+        String::new()
+    } else {
+        format!(
+            " kitchn could not read {login}'s addresses: gh auth refresh -s user:email, then kitchn identity infer, may find one."
+        )
+    };
+    Author::KeyMismatch(format!(
+        "the {} git signs with is for {}, which is not an address of GitHub {login} ({}): its commits would show Unverified.{hint} Else set it: {set}",
+        key.key,
+        key.emails.join(", "),
+        who.emails.join(", "),
+    ))
 }
 
 /// Changes `project`'s stored overrides with `f` and saves the settings.
@@ -250,6 +393,9 @@ pub enum Settled {
     Asked(Vec<String>),
     /// Nothing to go on; the reason.
     Unknown(String),
+    /// No address fits the key git signs with, so no commit identity was
+    /// saved: why, and what to do.
+    Refused(String),
 }
 
 impl Settled {
@@ -257,7 +403,7 @@ impl Settled {
     #[must_use]
     pub fn line(&self) -> String {
         match self {
-            Self::Kept(s) | Self::Saved(s) | Self::Unknown(s) => s.clone(),
+            Self::Kept(s) | Self::Saved(s) | Self::Unknown(s) | Self::Refused(s) => s.clone(),
             Self::Asked(logins) => format!(
                 "{} can all push: which one is on the board's Questions tab",
                 logins.join(", ")
@@ -328,15 +474,22 @@ pub fn settle(
     };
     let kept = own.commit.filter(|_| !inferred);
     let fresh = kept.is_none();
-    let Some(commit) = kept.or_else(|| commit_for(src, &login)) else {
-        if inferred {
-            update_project(home, project, |p| p.gh_user = Some(login.clone()))?;
+    let author = kept.map_or_else(|| author_for(src, &login), |c| Author::Found(c, None));
+    let found = author.settled(&login);
+    let (commit, why) = match found {
+        Ok(found) => found,
+        Err(left) => {
+            // Its account is known all the same.
+            if inferred {
+                update_project(home, project, |p| p.gh_user = Some(login.clone()))?;
+            }
+            return Ok(left);
         }
-        return Ok(Settled::Unknown(format!(
-            "GitHub {login}, but GitHub did not say who its commits are by: kitchn identity set --name <name> --email <email>"
-        )));
     };
     let mut line = said(&login, &commit);
+    if let Some(why) = why {
+        line = format!("{line} ({why})");
+    }
     let (commit, signed) = if commit.signing.is_some() {
         (commit, false)
     } else {
@@ -926,13 +1079,40 @@ pub fn run_infer(dir: &Path) -> Result<()> {
     let home = Home::from_env()?;
     let repo = crate::repo::Repo::resolve(dir)?;
     match settle_repo(&home, &repo)? {
-        Some(s) => println!("{}: {}", repo.project, s.line()),
+        Some(Settled::Refused(why)) => bail!("{}: no commit identity saved: {why}", repo.project),
+        Some(
+            s @ (Settled::Kept(_) | Settled::Saved(_) | Settled::Asked(_) | Settled::Unknown(_)),
+        ) => println!("{}: {}", repo.project, s.line()),
         None => println!(
             "{}: not on GitHub, or gh is missing; kitchn identity set --name <name> --email <email>",
             repo.project
         ),
     }
     Ok(())
+}
+
+/// Who `login`'s commits are by, for `kitchn identity set --account`: with
+/// `chosen`, whatever git signs with ([`commit_for`]), else by an address
+/// the signing key has ([`author_for`]).
+fn account_author(
+    src: Option<&impl Sources>,
+    login: &str,
+    chosen: bool,
+) -> Result<(CommitIdentity, Option<String>)> {
+    let author = match src {
+        Some(src) if chosen => {
+            commit_for(src, login).map_or(Author::Unanswered, |c| Author::Found(c, None))
+        }
+        Some(src) => author_for(src, login),
+        None => Author::Unanswered,
+    };
+    match author {
+        Author::Found(commit, why) => Ok((commit, why)),
+        Author::KeyMismatch(why) => bail!("nothing set: {why}"),
+        Author::Unanswered => {
+            bail!("GitHub did not say who {login}'s commits are by: give both --name and --email")
+        }
+    }
 }
 
 /// `kitchn identity set`.
@@ -966,16 +1146,15 @@ pub fn run_set(
         .cloned()
         .unwrap_or_default();
     let src = System::new(&repo.root);
+    let mut email_note = None;
     // Another account never keeps the previous account's name and email.
     let base = match account {
         Some(login) if name.is_none() || email.is_none() => {
-            let found = src.as_ref().and_then(|s| commit_for(s, login));
-            if found.is_none() {
-                bail!(
-                    "GitHub did not say who {login}'s commits are by: give both --name and --email"
-                );
-            }
-            found
+            // An address or a key given here is the owner's choice.
+            let chosen = email.is_some() || sign.is_some();
+            let (commit, why) = account_author(src.as_ref(), login, chosen)?;
+            email_note = why;
+            Some(commit)
         }
         Some(_) | None => stored.commit.clone(),
     };
@@ -1029,6 +1208,9 @@ pub fn run_set(
         repo.project,
         said(&login, &commit)
     );
+    if let Some(note) = email_note {
+        println!("  its address: {note}");
+    }
     if let Some(note) = note {
         println!("  {note}");
     }
@@ -1118,6 +1300,7 @@ pub(crate) mod fake {
         pub git: BTreeMap<String, String>,
         pub gpg: BTreeMap<String, String>,
         pub pubkeys: BTreeMap<PathBuf, String>,
+        pub allowed: Option<String>,
     }
 
     impl Fake {
@@ -1170,6 +1353,9 @@ pub(crate) mod fake {
         }
         fn read_public_key(&self, path: &Path) -> Option<String> {
             self.pubkeys.get(path).cloned()
+        }
+        fn allowed_signers(&self) -> Option<String> {
+            self.allowed.clone()
         }
     }
 }
@@ -1346,6 +1532,155 @@ mod tests {
         let s = settle(&home, "shop", "acme/shop", &Fake::default(), no_ask)
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(matches!(s, Settled::Kept(_)), "{s:?}");
+    }
+
+    /// `acme-work`, who can push, whose git signs with a gpg key that has
+    /// the addresses `on_key`; GitHub lists `verified`, the first its
+    /// primary (`None`: gh may not read them).
+    fn signing_with(on_key: &[&str], verified: Option<&[&str]>) -> Fake {
+        let uids: Vec<String> = on_key
+            .iter()
+            .map(|e| format!("uid:u::::1700000000::H::Acme Dev <{e}>::::\n"))
+            .collect();
+        let uids = uids.concat();
+        let src = Fake::default()
+            .account("acme-work", true)
+            .answers(
+                "acme-work",
+                "user",
+                r#"{"id":42,"login":"acme-work","name":"Acme Dev"}"#,
+            )
+            .git("commit.gpgsign", "true")
+            .git("user.signingkey", "AAAABBBBCCCCDDDD")
+            .gpg(
+                "AAAABBBBCCCCDDDD",
+                &format!("pub:u:255:22:AAAABBBBCCCCDDDD:1700000000:::u:::scESC:\nfpr:::::::::0123456789ABCDEF0123AAAABBBBCCCCDDDD:\n{uids}"),
+            );
+        let Some(verified) = verified else {
+            return src;
+        };
+        let json: Vec<String> = verified
+            .iter()
+            .enumerate()
+            .map(|(n, e)| format!(r#"{{"email":"{e}","primary":{},"verified":true}}"#, n == 0))
+            .collect();
+        src.answers("acme-work", "user/emails", &format!("[{}]", json.join(",")))
+    }
+
+    fn author(src: &Fake) -> (String, String) {
+        match author_for(src, "acme-work") {
+            Author::Found(id, why) => (id.email, why.unwrap_or_default()),
+            Author::KeyMismatch(why) => ("refused".into(), why),
+            Author::Unanswered => ("unanswered".into(), String::new()),
+        }
+    }
+
+    #[test]
+    fn the_address_is_one_the_signing_key_has() {
+        // The usual one, when the key has it: nothing to say.
+        let src = signing_with(&["dev@acme.test"], Some(&["dev@acme.test", "me@home.test"]));
+        assert_eq!(author(&src), ("dev@acme.test".into(), String::new()));
+        // Else another verified one.
+        let src = signing_with(&["me@home.test"], Some(&["dev@acme.test", "Me@home.test"]));
+        assert_eq!(
+            author(&src),
+            (
+                "Me@home.test".into(),
+                "not dev@acme.test, which the GPG key AAAABBBBCCCCDDDD lacks".into()
+            )
+        );
+        // The private address, in the form GitHub first gave.
+        let src = signing_with(
+            &["acme-work@users.noreply.github.com"],
+            Some(&["dev@acme.test"]),
+        );
+        assert_eq!(author(&src).0, "acme-work@users.noreply.github.com");
+    }
+
+    #[test]
+    fn addresses_gh_may_not_read_leave_gits_own_which_the_key_has() {
+        // The reported case: kitchn took the noreply address.
+        let src = signing_with(&["dev@acme.test"], None).git("user.email", "dev@acme.test");
+        let (email, why) = author(&src);
+        assert_eq!(email, "dev@acme.test");
+        assert!(
+            why.contains("not 42+acme-work@users.noreply.github.com")
+                && why.contains("could not read acme-work's addresses"),
+            "{why}"
+        );
+        // git's own address is not on the key either.
+        let src = signing_with(&["dev@acme.test"], None).git("user.email", "x@acme.test");
+        let (refused, why) = author(&src);
+        assert_eq!(refused, "refused");
+        assert!(why.contains("gh auth refresh -s user:email"), "{why}");
+    }
+
+    #[test]
+    fn a_signing_key_that_cannot_be_listed_saves_no_commit_identity() {
+        let (_tmp, home) = house();
+        let mut src = signing_with(&["dev@acme.test"], Some(&["dev@acme.test"]));
+        src.gpg.clear();
+        let s = settle(&home, "shop", "acme/shop", &src, no_ask)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            matches!(&s, Settled::Refused(why)
+                if why.contains("gpg lists no usable key for AAAABBBBCCCCDDDD")
+                    && why.contains("kitchn identity set --account acme-work")),
+            "{s:?}"
+        );
+        let c = Config::read(&home).unwrap_or_else(|e| unreachable!("{e}"));
+        let p = c.projects.get("shop").cloned().unwrap_or_default();
+        assert_eq!(p.gh_user.as_deref(), Some("acme-work"));
+        assert_eq!(p.commit, None);
+    }
+
+    #[test]
+    fn a_key_with_none_of_the_accounts_addresses_saves_no_commit_identity() {
+        let (_tmp, home) = house();
+        let src = signing_with(&["me@home.test"], Some(&["dev@acme.test"]));
+        let s = settle(&home, "shop", "acme/shop", &src, no_ask)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let Settled::Refused(why) = &s else {
+            unreachable!("{s:?}")
+        };
+        assert!(
+            why.contains("the GPG key AAAABBBBCCCCDDDD git signs with is for me@home.test")
+                && why.contains("dev@acme.test")
+                && why.contains("kitchn identity set --account acme-work"),
+            "{why}"
+        );
+        let stored = |home: &Home| {
+            let c = Config::read(home).unwrap_or_else(|e| unreachable!("{e}"));
+            c.projects.get("shop").cloned().unwrap_or_default()
+        };
+        assert_eq!(stored(&home).gh_user.as_deref(), Some("acme-work"));
+        assert_eq!(stored(&home).commit, None);
+        // Once the key has the address, the same command settles it.
+        let src = signing_with(&["me@home.test", "dev@acme.test"], Some(&["dev@acme.test"]));
+        let s = settle(&home, "shop", "acme/shop", &src, no_ask)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(s, Settled::Saved(_)), "{s:?}");
+        let commit = stored(&home).commit;
+        assert_eq!(
+            commit.as_ref().map(|c| c.email.as_str()),
+            Some("dev@acme.test")
+        );
+        assert!(commit.is_some_and(|c| matches!(c.signing, Some(Signing::Key { .. }))));
+    }
+
+    #[test]
+    fn an_address_or_key_the_owner_gives_is_not_second_guessed() {
+        let src = signing_with(&["me@home.test"], Some(&["dev@acme.test"]));
+        let set = |src: Option<&Fake>, chosen| {
+            account_author(src, "acme-work", chosen)
+                .map(|(c, _)| c.email)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(set(Some(&src), true), Ok("dev@acme.test".into()));
+        assert!(set(Some(&src), false).is_err_and(|e| e.starts_with("nothing set: the GPG key")));
+        for src in [None, Some(&Fake::default())] {
+            assert!(set(src, false).is_err_and(|e| e.contains("give both --name and --email")));
+        }
     }
 
     #[test]
@@ -1623,13 +1958,14 @@ mod tests {
     #[test]
     fn settle_asks_how_to_sign_when_the_gpg_key_lacks_the_email() {
         let (_tmp, home) = house();
+        // The owner set the name and email, but not how to sign.
+        update_project(&home, "shop", |p| {
+            p.gh_user = Some("acme-work".into());
+            p.commit = Some(id());
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
         let src = Fake::default()
             .account("acme-work", true)
-            .answers(
-                "acme-work",
-                "user",
-                r#"{"id":42,"login":"acme-work","name":"Acme Dev"}"#,
-            )
             .git("commit.gpgsign", "true")
             .git("user.signingkey", "ABCD");
         let mut asked = None;
@@ -1642,7 +1978,7 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         let (why, n) = asked.unwrap_or_else(|| unreachable!("not asked"));
         assert!(
-            why.contains("(ABCD) has no user ID with 42+acme-work@users.noreply.github.com"),
+            why.contains("(ABCD) has no user ID with dev@acme.test"),
             "{why}"
         );
         assert_eq!(
@@ -1654,13 +1990,13 @@ mod tests {
                 .ends_with("how to sign is on the board's Questions tab"),
             "{s:?}"
         );
-        // Name and email are saved; signing stays git's until the owner picks.
+        // Name and email are kept; signing stays git's until the owner picks.
         let c = Config::read(&home).unwrap_or_else(|e| unreachable!("{e}"));
         let commit = c
             .for_project("shop")
             .commit
             .unwrap_or_else(|| unreachable!());
-        assert_eq!(commit.signing, None);
+        assert_eq!(commit, id());
     }
 
     #[test]

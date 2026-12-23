@@ -6,6 +6,8 @@
 //! - Quiet past the settings' `quietMinutes` (no ping, no new message, no
 //!   question): it is asked for a status in its tab, on the sous-chef's behalf.
 //! - Still quiet as long again after that: its sous-chef is told, and decides.
+//! - Stacked on a pull request that merged: its sous-chef is told to restack
+//!   it ([`crate::stack::watch`]).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -548,6 +550,7 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
     // Read again: PRs found above count for the CI watch.
     let (open, _) = home.open_tasks()?;
     crate::ci::watch(&home, &open, confirm, &tick);
+    crate::stack::watch(&home, &open, confirm, &tick);
     let (open, _) = home.open_tasks()?;
     check_idle(&home, &rex, &open, confirm, &tick);
     crate::desk::watch::heartbeat(&home, &rex, confirm, &tick);

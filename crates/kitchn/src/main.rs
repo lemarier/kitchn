@@ -95,6 +95,7 @@ mod skill;
 mod slow;
 mod sous;
 mod ssh_config;
+mod stack;
 mod stats;
 mod status;
 mod sync;

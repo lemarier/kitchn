@@ -311,6 +311,7 @@ def pull_node(p):
         "headRefOid": p["headRefOid"], "headRefName": p.get("headRefName", ""),
         "isCrossRepository": p.get("isCrossRepository", False),
         "baseRefName": p.get("baseRefName", "main"),
+        "updatedAt": p.get("updatedAt", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
         "files": {"nodes": [{"path": f} for f in p.get("files", [])[:100]]},
         "reviewDecision": p.get("reviewDecision"), "mergeable": p.get("mergeable", "UNKNOWN"),
         "additions": p.get("additions", 0), "deletions": p.get("deletions", 0),

@@ -18,6 +18,7 @@ use kitchn_core::{Home, Rex, Role, TaskId, TaskMeta};
 
 use crate::orders::{Given, Line, Weight};
 use crate::repo::{probe, run, run_within};
+use crate::stack::Stacking;
 
 /// Where a branch stands against its target, once [`sync_cook`] is done.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,8 +639,12 @@ fn may_rebase(home: &Home, meta: &TaskMeta, kr_task: Option<&str>) -> Result<()>
     }
 }
 
-/// `kitchn rebase [TASK]`: the task defaults to the caller's own.
-pub fn run_rebase(task: Option<&str>) -> Result<()> {
+/// `kitchn rebase [TASK] [--stack]`: the task defaults to the caller's own.
+///
+/// # Errors
+/// When the caller may not, the branch does not rebase, or the stacking
+/// asked for cannot be done.
+pub fn run_rebase(task: Option<&str>, stacking: Stacking) -> Result<()> {
     let home = Home::from_env()?;
     let kr_task = std::env::var("KR_TASK").ok();
     let task = task
@@ -653,7 +658,9 @@ pub fn run_rebase(task: Option<&str>) -> Result<()> {
     // Its base moves only when its branch may: `sync_cook` decides again.
     if may_rewrite(&home, &rex, &meta, kr_task.as_deref().unwrap_or_default())? {
         let default = crate::repo::Repo::default_base_of(&meta.root);
-        crate::stack::before_rebase(&home, &meta, &default)?;
+        crate::stack::before_rebase(&home, &meta, &default, stacking)?;
+    } else if stacking == Stacking::Asked {
+        bail!("{id} is not stacked: it is at work. Have it run kitchn rebase --stack itself");
     }
     let (meta, base, outcome) = sync_cook(
         &home,

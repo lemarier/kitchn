@@ -184,19 +184,28 @@ rest wait.
 
 ### Stacked cooks
 
-Two pull requests that change the same file conflict: whichever merges second
-has to be fixed and checked again. So on GitHub kitchn compares each cook's
-files with those of the open pull requests, and puts a cook that shares one on
-top of that pull request's branch. It looks three times:
+Two pull requests that change the same file can conflict: whichever merges
+second may have to be fixed and checked again. So on GitHub kitchn compares each
+cook's files with those of your other cooks' open pull requests. It looks three
+times:
 
-- when the cook starts, at the file paths its issue or task names;
-- when the cook runs `kitchn rebase` before it reports, at what it changed.
-  Only a branch that was never pushed moves;
-- when the cook is done, before the sous-chef is told to open its pull request.
-  A cook that has to move is sent to `kitchn rebase` first.
+- when the cook starts, at the file paths its issue or task names. A cook that
+  shares one starts on top of that pull request's branch;
+- when the cook runs `kitchn rebase` before it reports, at what it changed. The
+  cook reads "your branch overlaps #N; consider stacking";
+- when the cook is done, the sous-chef reads the same beside the ready notice.
 
-A branch has one base. When a cook shares files with a second pull request, the
-sous-chef is told, and decides which goes first or asks you.
+The last two are advice: nothing moves, and no pull request on the default
+branch waits for it. `kitchn rebase <task> --stack` takes the advice. It moves
+only a branch that was never pushed.
+
+Some overlaps don't count, at the start either:
+
+- lockfiles (`Cargo.lock`, `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`,
+  `Gemfile.lock`, `go.sum`) and the notes in `changes/`;
+- pull requests nobody updated for 14 days;
+- pull requests that no kitchn cook of this project made, one you adopted from
+  someone else included.
 
 The cook's brief and its detail on the board say "stacked on #N". When its work
 is ready, the sous-chef is told how to open its pull request on top of the

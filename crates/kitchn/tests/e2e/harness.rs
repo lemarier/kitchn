@@ -289,6 +289,30 @@ impl Pane {
         fs::read_to_string(self.dir.join("input")).unwrap_or_default()
     }
 
+    /// What a pane run on a terminal ([`Kitchen::real_boards`]) drew, its
+    /// escapes and blanks left out: a program draws only the cells that
+    /// changed, so a blank is often a cursor move.
+    pub fn drawn(&self) -> String {
+        let raw = fs::read(self.dir.join("screen")).unwrap_or_default();
+        let escapes = regex::Regex::new(
+            r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[()][0-9A-Za-z]|[=>])",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let text = String::from_utf8_lossy(&raw);
+        escapes.replace_all(&text, "").split_whitespace().collect()
+    }
+
+    /// Types `keys` into a pane run on a terminal.
+    pub fn type_keys(&self, keys: &str) {
+        use std::io::Write as _;
+        let typed = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("tty-in"))
+            .and_then(|mut f| f.write_all(keys.as_bytes()));
+        typed.unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
     /// The command it runs, as Rex was given it.
     pub fn command(&self) -> Vec<String> {
         read_json(&self.dir.join("command.json"))["command"]
@@ -658,6 +682,58 @@ impl Kitchen {
         Run::from(&output_within(self.cmd().env("KR_TASK", task).args(args)))
     }
 
+    /// Runs `kitchn args` as a process a worker left running outside its
+    /// pane would: under no pane, `REX_BLOCK` unset, `KR_TASK` set to `task`.
+    pub fn kitchn_detached(&self, task: &str, args: &[&str]) -> Run {
+        Run::from(&output_within(
+            self.cmd()
+                .env_remove("REX_BLOCK")
+                .env("KR_TASK", task)
+                .args(args),
+        ))
+    }
+
+    /// Runs `kitchn args` as a child of the process in the pane `block` (a
+    /// sous-chef's agent or a board, which `rex fake-serve` runs for), with
+    /// that pane's environment, `env` over it and `unset` removed: a caller
+    /// with a parent process started in that pane.
+    pub fn kitchn_under(
+        &self,
+        block: &str,
+        env: &[(&str, &str)],
+        unset: &[&str],
+        args: &[&str],
+    ) -> Run {
+        let pane = self
+            .pane(block)
+            .unwrap_or_else(|| unreachable!("no pane {block}"));
+        let runs = pane.dir.join("run");
+        fs::create_dir_all(&runs).unwrap_or_else(|e| unreachable!("{e}"));
+        let n = fs::read_dir(&runs).map_or(0, Iterator::count);
+        let request = runs.join(format!("{n:04}.json"));
+        let mut command = vec![env!("CARGO_BIN_EXE_kitchn")];
+        command.extend(args);
+        let env: serde_json::Map<String, Value> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), json!(v)))
+            .collect();
+        let body = json!({"argv": command, "cwd": self.repo, "env": env, "unset": unset});
+        let tmp = runs.join(format!("{n:04}.tmp"));
+        write(&tmp, &body.to_string());
+        fs::rename(&tmp, &request).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = runs.join(format!("{n:04}.out.json"));
+        let done = wait_for("the pane's process to run kitchn", || {
+            fs::read_to_string(&out).ok()
+        });
+        let done: Value = serde_json::from_str(&done).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = |k: &str| done[k].as_str().unwrap_or_default().to_owned();
+        Run {
+            stdout: text("stdout"),
+            stderr: text("stderr"),
+            code: done["code"].as_i64().and_then(|c| i32::try_from(c).ok()),
+        }
+    }
+
     /// Runs `kitchn args` as `task` from the pane `block`.
     pub fn kitchn_from_pane(&self, task: &str, block: &str, args: &[&str]) -> Run {
         Run::from(&output_within(
@@ -737,9 +813,21 @@ impl Kitchen {
         write(&self.fakes().join("refuse"), &format!("{words}\n"));
     }
 
+    /// Runs every board that opens from now on for real, as its pane's
+    /// program on a terminal of its own, instead of a stand-in.
+    pub fn real_boards(&self) {
+        write(&self.fakes().join("tty"), "board\n");
+    }
+
     /// Makes agents take nothing typed into their panes: no turn starts.
     pub fn no_turns(&self) {
         write(&self.fakes().join("no-turns"), "");
+    }
+
+    /// Writes the file `name` an agent's `{file:<name>}` word reads. Write it
+    /// before the `await` that comes ahead of that word is let go.
+    pub fn hand(&self, name: &str, text: &str) {
+        write(&self.fakes().join(name), text);
     }
 
     /// Creates the file an agent's `await` step waits for.

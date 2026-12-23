@@ -1,5 +1,6 @@
 //! A cook's question reaches the sous-chef, shows on the status, and the
-//! answer is typed into the cook's pane and recorded; the keeps-closing
+//! answer is typed into the cook's pane and recorded, never taken as the
+//! owner's from a process only its `KR_TASK` or `REX_BLOCK` names; the keeps-closing
 //! notice is the owner's alone to answer; an answer is delivered once, to
 //! the question it names, and one with nothing open is refused, as is one
 //! without a number while several are open; an answer
@@ -45,6 +46,35 @@ fn a_cooks_question_is_answered_into_its_pane() {
     });
     // With its agent and state.
     assert!(status.contains("  claude  blocked:question"), "{status}");
+
+    // A process outside every pane whose KR_TASK or REX_BLOCK names the
+    // live board or the sous-chef does not answer as the owner.
+    let board = k.sous()["board_block"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        !board.is_empty() && k.pane(&board).is_some(),
+        "no live board"
+    );
+    let as_owner = ["answer", "--by", "owner", &id, "without"];
+    for (how, run) in [
+        ("KR_TASK board", k.kitchn_detached("shop-board", &as_owner)),
+        ("KR_TASK sous", k.kitchn_detached("shop-sous", &as_owner)),
+        ("board pane", k.kitchn_from_block(&board, &as_owner)),
+        (
+            "board pane and task",
+            k.kitchn_from_pane("shop-board", &board, &as_owner),
+        ),
+    ] {
+        assert_ne!(run.code, Some(0), "{how}: {}", run.stdout);
+        assert!(
+            run.stderr.contains("cannot tell who is calling"),
+            "{how}: {}",
+            run.stderr
+        );
+    }
+    assert!(k.questions(&id)[0]["answered_at"].is_null());
 
     // The sous-chef answers: typed into the cook's pane, and recorded.
     k.kitchn_as("shop-sous", &["answer", &id, "with tax"])
@@ -312,7 +342,8 @@ fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
     // With two open, an unnumbered relay names neither: refused, listing
     // both, recording and typing nothing.
     let before = sous.input();
-    let refused = k.kitchn_as("shop-sous", &["answer", "--relayed", "shop-sous", "yes"]);
+    let relay = |args: &[&str]| k.kitchn_under(&sous_block, &[], &[], args);
+    let refused = relay(&["answer", "--relayed", "shop-sous", "yes"]);
     assert_eq!(refused.code, Some(2), "relayed: {}", refused.stdout);
     for want in [
         "shop-sous has 2 open questions".to_owned(),
@@ -332,11 +363,7 @@ fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
     // and nothing at all is typed into the sous-chef's pane by either.
     let n = first.to_string();
     let before = sous.input();
-    k.kitchn_as(
-        "shop-sous",
-        &["answer", "--relayed", "--q", &n, "shop-sous", "yes"],
-    )
-    .ok("the numbered relay");
+    relay(&["answer", "--relayed", "--q", &n, "shop-sous", "yes"]).ok("the numbered relay");
     assert_eq!(
         sous.input(),
         before,
@@ -345,11 +372,7 @@ fn an_answer_relayed_from_the_sous_chefs_tab_leaves_the_board() {
     assert_eq!(open(), [*second]);
     assert!(board().contains("1 question needs you"), "{}", board());
     let before = sous.input();
-    k.kitchn_as(
-        "shop-sous",
-        &["answer", "--relayed", "shop-sous", "keep the name"],
-    )
-    .ok("the unnumbered relay");
+    relay(&["answer", "--relayed", "shop-sous", "keep the name"]).ok("the unnumbered relay");
     assert_eq!(
         sous.input(),
         before,

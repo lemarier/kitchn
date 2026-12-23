@@ -17,7 +17,8 @@ use sha2::{Digest as _, Sha256};
 use crate::human::{Cell, Look, Table, Tone};
 use crate::util::now_utc;
 
-/// Who runs a memory command, from `KR_TASK`.
+/// Who runs a memory command: where it runs ([`Caller::here`]), or the
+/// `KR_TASK` a caller gives ([`Caller::of`]).
 #[derive(Debug)]
 pub enum Caller {
     /// The owner's own terminal (no `KR_TASK`), or the board.
@@ -39,8 +40,35 @@ impl Caller {
     /// # Errors
     /// When kitchn cannot tell who calls: nobody is taken for the owner.
     pub fn here(home: &Home) -> Result<Self> {
-        let seat = crate::caller::my_seat(home, &RexCli::from_env())?;
-        Self::of(home, seat.task().as_deref())
+        Self::seated(home, &crate::caller::my_seat(home, &RexCli::from_env())?)
+    }
+
+    /// The caller with `seat`: the board is the owner's; a sous-chef is
+    /// named by its recorded project, whatever task id that project gives.
+    ///
+    /// # Errors
+    /// When a worker's seat names no task kitchn knows.
+    pub fn seated(home: &Home, seat: &crate::caller::Seat) -> Result<Self> {
+        use crate::caller::Seat;
+        match seat {
+            Seat::Owner | Seat::Board(_) => Ok(Self::Owner),
+            Seat::Sous(project) => Ok(Self::SousChef {
+                project: project.clone(),
+            }),
+            Seat::Worker(task) => Self::of(home, Some(task)),
+        }
+    }
+
+    /// Who proposes or keeps a fact: [`Self::here`]; when kitchn cannot place
+    /// the caller, the worker its `KR_TASK` names, whose fact is only a
+    /// proposal. Nobody unplaced writes a fact as the owner or a sous-chef.
+    ///
+    /// # Errors
+    /// When the caller cannot be placed and `KR_TASK` names no worker.
+    pub fn proposing(home: &Home) -> Result<Self> {
+        proposer(Self::here(home), || {
+            Self::of(home, std::env::var("KR_TASK").ok().as_deref())
+        })
     }
 
     /// The caller named by `kr_task` (the value of `KR_TASK`).
@@ -75,6 +103,19 @@ impl Caller {
                 format!("KR_TASK {task:?} is no task kitchn knows: run this from the owner's terminal or a worker's tab")
             })?;
         Ok(Self::Worker(Box::new(meta)))
+    }
+}
+
+/// [`Caller::proposing`] from where the caller runs (`here`) and, only when
+/// that cannot be told, what its `KR_TASK` names.
+fn proposer(here: Result<Caller>, named: impl FnOnce() -> Result<Caller>) -> Result<Caller> {
+    let why = match here {
+        Ok(caller) => return Ok(caller),
+        Err(why) => why,
+    };
+    match named() {
+        Ok(Caller::Worker(meta)) => Ok(Caller::Worker(meta)),
+        Ok(Caller::Owner | Caller::SousChef { .. }) | Err(_) => Err(why),
     }
 }
 
@@ -203,10 +244,10 @@ fn proposal_event(p: &Proposal) -> String {
     )
 }
 
-/// `kitchn remember`.
+/// `kitchn remember`: the caller is placed as [`Caller::proposing`] does.
 pub fn run_remember(text: &str, file: MemoryFile, dir: &Path) -> Result<()> {
     let home = Home::from_env()?;
-    let caller = Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
+    let caller = Caller::proposing(&home)?;
     let project = project(&home, &caller, dir)?;
     let memory = open(&home, &project)?;
     match remember_in(&memory, &caller, text, file, &now_utc())? {
@@ -335,10 +376,10 @@ fn pick(ids: &[ProposalId], typed: &str) -> Result<ProposalId> {
     }
 }
 
-/// `kitchn memory accept`.
+/// `kitchn memory accept`, for the caller [`Caller::here`] places.
 pub fn run_accept(id: &str, edit: Option<&str>, dir: &Path) -> Result<()> {
     let home = Home::from_env()?;
-    let caller = Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
+    let caller = Caller::here(&home)?;
     let by = decider(&caller)?;
     let memory = open(&home, &project(&home, &caller, dir)?)?;
     let id = resolve(&memory, id)?;
@@ -350,10 +391,10 @@ pub fn run_accept(id: &str, edit: Option<&str>, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `kitchn memory reject`.
+/// `kitchn memory reject`, for the caller [`Caller::here`] places.
 pub fn run_reject(id: &str, why: Option<&str>, dir: &Path) -> Result<()> {
     let home = Home::from_env()?;
-    let caller = Caller::of(&home, std::env::var("KR_TASK").ok().as_deref())?;
+    let caller = Caller::here(&home)?;
     let by = decider(&caller)?;
     let memory = open(&home, &project(&home, &caller, dir)?)?;
     let p = memory.reject(&resolve(&memory, id)?)?;
@@ -747,6 +788,106 @@ mod tests {
                 "{id}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_seat_decides_who_may_decide_whatever_kr_task_said() {
+        use crate::caller::Seat;
+        let (_tmp, home, _) = setup();
+        sous(&home, "kitchen");
+        task(&home, "kitchen-i7", Role::Cook);
+        let decides = |seat: Seat| {
+            Caller::seated(&home, &seat)
+                .and_then(|c| decider(&c))
+                .map_err(|e| e.to_string())
+        };
+        // The owner's own shell and the board decide as the owner.
+        assert_eq!(decides(Seat::Owner), Ok("owner"));
+        assert_eq!(decides(Seat::Board("kitchen".into())), Ok("owner"));
+        assert_eq!(decides(Seat::Sous("kitchen".into())), Ok("sous-chef"));
+        // A worker placed by its pane or parents, its KR_TASK cleared.
+        let worker = decides(Seat::Worker("kitchen-i7".into()));
+        assert!(
+            worker
+                .as_ref()
+                .is_err_and(|e| e.contains("kitchen-i7 cannot decide memory proposals")),
+            "{worker:?}"
+        );
+        // A seat naming no task kitchn knows decides nothing.
+        assert!(decides(Seat::Worker("kitchen-i9".into())).is_err());
+    }
+
+    #[test]
+    fn a_sous_chef_whose_project_name_needs_normalizing_still_decides() {
+        use crate::caller::Seat;
+        let (_tmp, home, _) = setup();
+        // Its tab runs as demo-app-sous; its seat carries the recorded name.
+        sous(&home, "Demo App");
+        task(&home, "kitchen-i7", Role::Cook);
+        let Ok(memory) = Memory::new(&home, "Demo App", 4096) else {
+            unreachable!("Demo App's memory")
+        };
+        let cook = Caller::Worker(Box::new(task(&home, "demo-i1", Role::Cook)));
+        let Ok(Remembered::Proposed(p)) =
+            remember_in(&memory, &cook, "a fact", MemoryFile::Cook, NOW)
+        else {
+            unreachable!("a proposal")
+        };
+        let Ok(caller) = Caller::seated(&home, &Seat::Sous("Demo App".into())) else {
+            unreachable!("the Demo App sous-chef")
+        };
+        assert!(matches!(&caller, Caller::SousChef { project } if project == "Demo App"));
+        assert_eq!(decider(&caller).ok(), Some("sous-chef"));
+        let accepted = memory.accept(&p.id, None, "sous-chef", NOW);
+        assert!(accepted.is_ok_and(|l| l.contains("accepted by sous-chef")));
+        assert!(matches!(
+            project(&home, &caller, Path::new("/nowhere")).as_deref(),
+            Ok("Demo App")
+        ));
+    }
+
+    #[test]
+    fn a_caller_kitchn_cannot_place_only_proposes() {
+        let (_tmp, home, memory) = setup();
+        let unplaced = || Err(anyhow::anyhow!("cannot tell who is calling"));
+        let cook = || {
+            Ok(Caller::Worker(Box::new(task(
+                &home,
+                "kitchen-i7",
+                Role::Cook,
+            ))))
+        };
+        // Its KR_TASK names a worker: the fact waits as that worker's proposal.
+        let Ok(caller) = proposer(unplaced(), cook) else {
+            unreachable!("the worker its KR_TASK names")
+        };
+        assert!(matches!(&caller, Caller::Worker(m) if m.id.as_str() == "kitchen-i7"));
+        assert!(matches!(
+            remember_in(&memory, &caller, "a fact", MemoryFile::Cook, NOW),
+            Ok(Remembered::Proposed(_))
+        ));
+        assert!(decider(&caller).is_err());
+        assert_eq!(memory.read(MemoryFile::Cook).unwrap_or_default(), "");
+        // KR_TASK unset or naming a lead, or unknown: nothing is written.
+        for named in [
+            Ok(Caller::Owner),
+            Ok(Caller::SousChef {
+                project: "kitchen".into(),
+            }),
+            Err(anyhow::anyhow!("no task")),
+        ] {
+            let got = proposer(unplaced(), || named).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.contains("cannot tell who is calling")),
+                "{got:?}"
+            );
+        }
+        // A placed caller is never second-guessed by KR_TASK.
+        assert!(matches!(
+            proposer(Ok(Caller::Owner), cook),
+            Ok(Caller::Owner)
+        ));
     }
 
     #[test]

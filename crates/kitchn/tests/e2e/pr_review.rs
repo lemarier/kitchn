@@ -264,12 +264,13 @@ fn a_review_gets_one_round_and_its_replies_on_the_owner_s_yes() {
     }
     let relayed = "a post is never relayed";
     refused(&k, &cook.id, &POST, "");
-    refused(
-        &k,
-        "shop-sous",
-        &["answer", "--relayed", "--q", "1", "shop-sous", "post"],
-        relayed,
-    );
+    // Run by the sous-chef's own agent: its environment alone gives no seat.
+    let sous = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let args = ["answer", "--relayed", "--q", "1", "shop-sous", "post"];
+    let run = k.kitchn_under(&sous, &[], &[], &args);
+    assert_ne!(run.code, Some(0), "{args:?} was taken: {}", run.stdout);
+    assert!(run.stderr.contains(relayed), "{args:?}: {}", run.stderr);
+    assert!(k.gh_writes().is_empty(), "{args:?} wrote");
 
     let run = k.kitchn(&POST).ok("the owner answers post");
     assert!(

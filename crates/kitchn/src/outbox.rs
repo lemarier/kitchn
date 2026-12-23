@@ -851,7 +851,7 @@ fn deliver(
     }
     // Its prompt is empty, or the line waits: typed into a dialog it would
     // answer it, or be lost.
-    match crate::screen::free(rex, block, REDRAW)? {
+    match crate::screen::free_for(home, rex, block, &line.text, REDRAW)? {
         Look::Free => {}
         Look::Busy(busy) => return left_waiting(&path, line, busy),
     }

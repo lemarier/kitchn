@@ -320,6 +320,140 @@ fn two_writers_never_mix_their_lines() {
     );
 }
 
+/// A fake `rex` whose prompt shows the line typed until an Enter takes it;
+/// `eats` is how many Enters it drops after each typed text, as Codex drops
+/// the one that follows a burst of text at once.
+fn agent(dir: &Path, eats: u32) -> RexCli {
+    let d = dir.display().to_string();
+    let draft = PROMPT.replace("❯\u{a0}", "❯\u{a0}Answer from Dana (Q1): 5000 cents");
+    ok(std::fs::write(dir.join("draft"), draft));
+    ok(std::fs::write(dir.join("prompt"), PROMPT));
+    rex(
+        dir,
+        PROMPT,
+        &format!(
+            "  *' enter') n=$(cat '{d}/eats'); if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > '{d}/eats'; else cp '{d}/prompt' '{d}/screen'; fi; exit 0 ;;\n  'send -s'*) cp '{d}/draft' '{d}/screen'; echo {eats} > '{d}/eats'; exit 0 ;;"
+        ),
+    )
+}
+
+const ANSWER: &str = "Answer from Dana (Q1): 5000 cents";
+
+#[test]
+fn an_enter_dropped_after_the_text_is_pressed_again() {
+    for eats in [1, 3] {
+        let tmp = ok(tempfile::tempdir());
+        let rex = agent(tmp.path(), eats);
+        let typed = ok(type_line(&house(tmp.path()), &rex, &block(), ANSWER));
+        assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+        let mut keys = vec![ANSWER.to_owned()];
+        keys.extend((0..=eats).map(|_| "enter".to_owned()));
+        assert_eq!(sent(tmp.path()), keys);
+    }
+}
+
+#[test]
+fn a_line_taken_by_its_first_enter_gets_no_other() {
+    let tmp = ok(tempfile::tempdir());
+    let rex = agent(tmp.path(), 0);
+    let typed = ok(type_line(&house(tmp.path()), &rex, &block(), ANSWER));
+    assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+    assert_eq!(sent(tmp.path()), [ANSWER, "enter"]);
+}
+
+#[test]
+fn a_line_never_taken_is_an_error_not_a_delivery() {
+    let tmp = ok(tempfile::tempdir());
+    let home = house(tmp.path());
+    let rex = agent(tmp.path(), ENTERS);
+    let Err(e) = type_line(&home, &rex, &block(), ANSWER) else {
+        unreachable!("a line left in the prompt is not delivered");
+    };
+    assert_eq!(
+        e.downcast_ref::<NotSent>(),
+        Some(&NotSent::Held { enters: ENTERS }),
+        "{e:#}"
+    );
+    assert!(e.to_string().starts_with("typed, not sent"), "{e:#}");
+    let mut keys = vec![ANSWER.to_owned()];
+    keys.extend((0..ENTERS).map(|_| "enter".to_owned()));
+    assert_eq!(sent(tmp.path()), keys);
+    // The line stays in the prompt: the next one waits for it.
+    assert_eq!(
+        ok(type_line(&home, &rex, &block(), "next")),
+        Typed::Busy(Busy::Draft)
+    );
+}
+
+#[test]
+fn a_line_left_unsent_is_sent_or_counted_by_the_next_try_never_typed_twice() {
+    for by_hand in [true, false] {
+        let tmp = ok(tempfile::tempdir());
+        let home = house(tmp.path());
+        let rex = agent(tmp.path(), ENTERS);
+        assert!(type_line(&home, &rex, &block(), ANSWER).is_err());
+        let first = ok(crate::pane_lock::held(&home, &block()));
+        assert_eq!(first.as_ref().map(|h| h.text.as_str()), Some(ANSWER));
+        // Its own line is free for it; any other waits.
+        assert_eq!(
+            ok(free_for(&home, &rex, &block(), ANSWER, Duration::ZERO)),
+            Look::Free
+        );
+        assert_eq!(
+            ok(free_for(&home, &rex, &block(), "other", Duration::ZERO)),
+            Look::Busy(Busy::Draft)
+        );
+        if by_hand {
+            ok(std::fs::copy(
+                tmp.path().join("prompt"),
+                tmp.path().join("screen"),
+            ));
+        } else {
+            ok(std::fs::write(tmp.path().join("eats"), "0"));
+        }
+        let typed = ok(type_line(&home, &rex, &block(), ANSWER));
+        let at = first.map(|h| h.at).unwrap_or_default();
+        assert_eq!(typed, Typed::Entered { at });
+        let lines = sent(tmp.path());
+        assert_eq!(
+            lines.iter().filter(|k| *k == ANSWER).count(),
+            1,
+            "{lines:?}"
+        );
+        let enters = usize::try_from(ENTERS).unwrap_or(0) + usize::from(!by_hand);
+        assert_eq!(lines.len(), 1 + enters, "{lines:?}");
+        assert_eq!(ok(crate::pane_lock::held(&home, &block())), None);
+    }
+}
+
+#[test]
+fn a_pane_that_closes_after_its_enter_is_not_a_delivery() {
+    let tmp = ok(tempfile::tempdir());
+    let d = tmp.path().display().to_string();
+    let rex = crate::test_rex::script(
+        tmp.path(),
+        &format!(
+            "  capture*) [ -e '{d}/gone' ] && exit 3; cat '{d}/screen'; exit 0 ;;\n  *' enter') touch '{d}/gone'; exit 0 ;;\n  send*) exit 0 ;;"
+        ),
+    );
+    ok(std::fs::write(tmp.path().join("screen"), PROMPT));
+    let Err(e) = type_line(&house(tmp.path()), &rex, &block(), "go") else {
+        unreachable!("a line whose pane closed is not delivered");
+    };
+    assert_eq!(e.downcast_ref::<NotSent>(), Some(&NotSent::Closed), "{e:#}");
+}
+
+#[test]
+fn a_prompt_holds_its_line_however_it_wraps_it() {
+    let text = "Answer from Dana (Q1): 5000 cents";
+    assert!(holds(text, text));
+    assert!(holds("Answer from Da na (Q1): 5000 cents", text));
+    // The part a prompt has room for.
+    assert!(holds("(Q1): 5000 cents", text));
+    assert!(!holds("", text));
+    assert!(!holds("someone else's draft", text));
+}
+
 #[test]
 fn a_pane_another_kitchn_types_into_is_busy_and_another_pane_is_not() {
     let tmp = ok(tempfile::tempdir());

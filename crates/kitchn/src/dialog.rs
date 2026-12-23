@@ -38,6 +38,7 @@ use kitchn_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::hook::Asker;
+use crate::screen::{ENTERS, NotSent};
 use crate::util::now_utc;
 
 /// The record's field holding the dialog filed as a question.
@@ -743,12 +744,21 @@ pub fn plan_answer(
 }
 
 /// Types `plan` into the pane: the option's number (Codex confirms it
-/// with Enter), then for free text the text and Enter. Returns the order
-/// still to type once the dialog has closed ([`closed`]).
+/// with Enter), then for free text the text and Enter, pressed again while
+/// `asked` still shows the text ([`written`]). Returns the order still to
+/// type once the dialog has closed ([`closed`]).
 ///
 /// # Errors
-/// When Rex refuses a key.
-pub fn deliver(rex: &RexCli, agent: Agent, block: &BlockId, plan: &Plan) -> Result<Option<String>> {
+/// When Rex refuses a key, or cannot read the pane after free text;
+/// [`NotSent`] when the dialog still holds the text after the last Enter,
+/// or the pane closed first.
+pub fn deliver(
+    rex: &RexCli,
+    agent: Agent,
+    block: &BlockId,
+    plan: &Plan,
+    asked: &Dialog,
+) -> Result<Option<String>> {
     let n = match plan {
         Plan::Select { n, .. } | Plan::Write { n, .. } => *n,
     };
@@ -762,8 +772,41 @@ pub fn deliver(rex: &RexCli, agent: Agent, block: &BlockId, plan: &Plan) -> Resu
         Plan::Write { text, .. } => {
             std::thread::sleep(SETTLE);
             rex.send_line(block, text)?;
+            written(rex, block, asked, text)?;
             Ok(None)
         }
+    }
+}
+
+/// Looks at `block` after `text` and its Enter were typed into `asked`'s
+/// field, pressing Enter again while `asked`, its question with the field
+/// in place of an option's label, still shows the text, at most
+/// [`ENTERS`] in all: Codex takes text typed in one burst as a paste, and
+/// the Enter right after it as part of it. Taken once `asked` is gone, or
+/// no longer shows the text.
+///
+/// # Errors
+/// [`NotSent`] when `asked` still shows the text after the last Enter, or
+/// the pane closed first; when Rex cannot read the pane or refuses a key.
+fn written(rex: &RexCli, block: &BlockId, asked: &Dialog, text: &str) -> Result<()> {
+    let bare = |s: &str| s.split_whitespace().collect::<String>();
+    let typed = bare(text);
+    let mut enters = 1;
+    loop {
+        std::thread::sleep(SETTLE);
+        let Some(screen) = rex.screen_tail(block, SCREEN_LINES)? else {
+            return Err(NotSent::Closed.into());
+        };
+        let still = parse(&screen).is_some_and(|d| d.question == asked.question)
+            && bare(&screen).contains(&typed);
+        if !still {
+            return Ok(());
+        }
+        if enters >= ENTERS {
+            return Err(NotSent::Held { enters }.into());
+        }
+        rex.press_enter(block)?;
+        enters = enters.saturating_add(1);
     }
 }
 

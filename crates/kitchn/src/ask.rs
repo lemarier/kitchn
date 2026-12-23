@@ -925,8 +925,8 @@ fn answer_in(
     let heading = format!("Answer from {who} ({qs})");
     let mut given = None;
     let order = steps::timed(Step::Type, || {
-        if let Some((plan, _)) = &plan {
-            crate::dialog::deliver(rex, meta.agent, &block, plan)
+        if let Some((plan, asked)) = &plan {
+            crate::dialog::deliver(rex, meta.agent, &block, plan, asked)
         } else {
             let line = Line {
                 answers: answered.first().copied(),

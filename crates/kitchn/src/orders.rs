@@ -325,7 +325,11 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
         } else {
             NEXT_WAIT
         };
-        if let Look::Busy(busy) = crate::screen::free(rex, block, patience)? {
+        // A prompt left holding this very line is free for it: typing it
+        // again sends or counts it, never types it twice.
+        if let Look::Busy(busy) =
+            crate::screen::free_for(home, rex, block, &next.line.text, patience)?
+        {
             done.busy = Some(busy);
             left_waiting(home, &meta.id, &mut lines, busy)?;
             break;

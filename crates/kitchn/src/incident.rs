@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, CauseKind};
 use crate::lane::{PARKED, SUPERSEDED_BY};
-use crate::screen::{Look, Typed};
+use crate::screen::{Look, NotSent, Typed};
 use crate::util::now_utc;
 
 /// The record's field holding the task's latest incident.
@@ -990,6 +990,9 @@ fn hold(home: &Home, meta: &TaskMeta, state: &TaskState, on: Stuck, now: &str) -
 /// lost connection cut.
 const CONTINUED_RUN: &str = "continued_run";
 
+/// The line that asks an agent to go on after a lost connection.
+const CONTINUE: &str = "continue";
+
 /// Whether kitchn still owes `meta`'s `run` its one `continue`.
 fn continue_due(meta: &TaskMeta, run: &str) -> bool {
     meta.extra_str(CONTINUED_RUN).as_deref() != Some(run)
@@ -1014,7 +1017,7 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
         return Ok(false);
     }
     // Not at its prompt: still due, and the next look tries again.
-    match crate::screen::free(rex, &block, Duration::ZERO)? {
+    match crate::screen::free_for(home, rex, &block, CONTINUE, Duration::ZERO)? {
         Look::Free => {}
         Look::Busy(_) => return Ok(false),
     }
@@ -1026,13 +1029,27 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
             kitchn_core::now_utc_precise().into(),
         );
     })?;
-    match crate::screen::type_line(home, rex, &block, "continue")? {
-        Typed::Entered { .. } => {}
+    match crate::screen::type_line(home, rex, &block, CONTINUE) {
+        Ok(Typed::Entered { .. }) => {}
         // Taken over meanwhile, nothing typed: due again.
-        Typed::Busy(_) => {
+        Ok(Typed::Busy(_)) => {
             home.update_held(&held, &meta.id, |m| m.extra.remove(CONTINUED_RUN))?;
             return Ok(false);
         }
+        // Typed and not sent: due again, and the next look sends the line
+        // left in the prompt, or counts it once its draft is gone.
+        Err(e) if e.downcast_ref::<NotSent>().is_some() => {
+            home.update_held(&held, &meta.id, |m| m.extra.remove(CONTINUED_RUN))?;
+            drop(held);
+            crate::activity::note(
+                home,
+                &fresh,
+                kitchn_core::ActivityKind::Guard,
+                &format!("API connection lost mid-turn: kitchn typed continue, {e}"),
+            );
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
     }
     drop(held);
     crate::activity::note(

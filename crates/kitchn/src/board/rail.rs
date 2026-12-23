@@ -854,15 +854,16 @@ fn status_lines(app: &App, room: usize) -> Vec<Line<'static>> {
         let cursor = Span::styled("▏", quiet());
         return typed_rows(&prompt, &app.query, Some(&cursor), room, rows);
     }
-    if app.message.is_empty() {
+    let status = app.status_line();
+    if status.is_empty() {
         return vec![app.sending.line().map_or_else(Line::default, |sending| {
             Line::from(Span::styled(format!(" {sending}"), quiet()))
         })];
     }
     let failed = ["not ", "can't ", "no "]
         .iter()
-        .any(|p| app.message.starts_with(p));
-    let mut rows = look::wrapped(&app.message, room);
+        .any(|p| status.starts_with(p));
+    let mut rows = look::wrapped(&status, room);
     if rows.len() > STATUS_ROWS {
         rows.truncate(STATUS_ROWS);
         if let Some(last) = rows.last_mut() {

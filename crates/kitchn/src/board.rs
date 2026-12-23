@@ -1125,7 +1125,8 @@ struct App {
     /// How an answer is sent: `kitchn answer` ([`send_answer`]).
     answerer: sending::Answerer,
     /// The outcomes of answers sent since the last key, all on the status
-    /// line: an outcome that comes later joins them, a key clears them.
+    /// line before the message ([`App::status_line`]): an outcome that comes
+    /// later joins them, a key clears them.
     outcomes: Vec<std::result::Result<String, String>>,
 }
 
@@ -2549,14 +2550,22 @@ impl App {
             }
             self.outcomes.push(answer.outcome);
         }
+        let _ = refresh.send(());
+    }
+
+    /// The status line: the outcomes of answers sent since the last key,
+    /// failures first, then the message. The outcomes are kept apart from
+    /// the message, so another job that ends and says something meanwhile
+    /// never hides them.
+    fn status_line(&self) -> String {
         let failed = self.outcomes.iter().filter_map(|o| o.as_ref().err());
         let sent = self.outcomes.iter().filter_map(|o| o.as_ref().ok());
-        self.message = failed
+        failed
             .chain(sent)
+            .chain(std::iter::once(&self.message).filter(|m| !m.is_empty()))
             .map(String::as_str)
             .collect::<Vec<_>>()
-            .join(" · ");
-        let _ = refresh.send(());
+            .join(" · ")
     }
 }
 
@@ -3884,7 +3893,7 @@ mod tests {
         );
         let _ = go.send(());
         answered(&mut app);
-        assert_eq!(app.message, "sent: answered Q3");
+        assert_eq!(app.status_line(), "sent: answered Q3");
         assert_eq!(
             *calls
                 .lock()
@@ -3906,7 +3915,10 @@ mod tests {
         let (refresh, _) = mpsc::channel();
         app.receive_answers(&refresh);
         assert!(!app.sending.busy());
-        assert_eq!(app.message, "not sent: Q4 is closed · sent: answered Q3");
+        assert_eq!(
+            app.status_line(),
+            "not sent: Q4 is closed · sent: answered Q3"
+        );
         let text = screen(&app, 120, 36).join("\n");
         assert!(text.contains("not sent: Q4 is closed"), "{text}");
         assert!(text.contains("sent: answered Q3"), "{text}");
@@ -3921,22 +3933,51 @@ mod tests {
         app.sending
             .ended("acme-sous", 3, Ok("sent: answered Q3".into()));
         app.receive_answers(&refresh);
-        assert_eq!(app.message, "sent: answered Q3");
+        assert_eq!(app.status_line(), "sent: answered Q3");
         // No key between: Q4's failure joins, first.
         app.sending
             .ended("acme-sous", 4, Err("not sent: Q4 is closed".into()));
         app.receive_answers(&refresh);
-        assert_eq!(app.message, "not sent: Q4 is closed · sent: answered Q3");
+        assert_eq!(
+            app.status_line(),
+            "not sent: Q4 is closed · sent: answered Q3"
+        );
         let text = screen(&app, 120, 36).join("\n");
         assert!(text.contains("not sent: Q4 is closed"), "{text}");
         assert!(text.contains("sent: answered Q3"), "{text}");
         // A key clears them; the next outcome stands alone.
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.message, "");
+        assert_eq!(app.status_line(), "");
         app.sending
             .ended("acme-sous", 5, Ok("sent: answered Q5".into()));
         app.receive_answers(&refresh);
-        assert_eq!(app.message, "sent: answered Q5");
+        assert_eq!(app.status_line(), "sent: answered Q5");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn another_job_ending_keeps_the_answers_outcome_on_show() {
+        let (_house, mut app) = demo_board(false);
+        app.demo = None;
+        let (refresh, _) = mpsc::channel();
+        app.sending
+            .ended("acme-sous", 3, Err("not sent: Q3 is closed".into()));
+        app.receive_answers(&refresh);
+        // A job started before ends with no key between: it joins the line.
+        let (tx, rx) = mpsc::channel();
+        app.cook_rx = Some(rx);
+        let _ = tx.send("started a cook on #48".to_owned());
+        app.receive();
+        assert_eq!(app.message, "started a cook on #48");
+        assert_eq!(
+            app.status_line(),
+            "not sent: Q3 is closed · started a cook on #48"
+        );
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("not sent: Q3 is closed"), "{text}");
+        assert!(text.contains("started a cook on #48"), "{text}");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.status_line(), "");
         crate::util::freeze_clock(None);
     }
 
@@ -3948,7 +3989,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let _ = go.send(());
         answered(&mut app);
-        assert_eq!(app.message, "not sent: Q3 is closed");
+        assert_eq!(app.status_line(), "not sent: Q3 is closed");
         app.take(demo::house().snap);
         assert!(
             app.snap

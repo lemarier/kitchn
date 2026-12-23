@@ -552,6 +552,7 @@ pub fn run_heartbeat(confirm: bool) -> Result<()> {
     crate::ci::watch(&home, &open, confirm, &tick);
     crate::stack::watch(&home, &open, confirm, &tick);
     let (open, _) = home.open_tasks()?;
+    crate::review::watch::heartbeat(&home, &open, confirm, &tick);
     check_idle(&home, &rex, &open, confirm, &tick);
     crate::desk::watch::heartbeat(&home, &rex, confirm, &tick);
     crate::desk::queue::pump(&home, &rex, confirm);

@@ -16,8 +16,13 @@ use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
 use crate::util::{now_utc, say};
 use serde::Deserialize;
 
+use crate::review::round::Given;
+
 /// Rounds allowed before the owner must question the premise (`--again`).
 const MAX_ROUNDS: u32 = 2;
+/// Rounds on a pull request's reviews allowed before `--again`: each review
+/// gets one, and a bot that finds something new after every push ends here.
+const MAX_REVIEW_ROUNDS: u32 = 3;
 
 /// The cook's mark after `kitchn fix --again`: it no longer starts its own
 /// inspections; the sous-chef does.
@@ -34,16 +39,20 @@ pub struct FixArgs {
     #[arg(long)]
     pub agent: Option<Agent>,
     /// A task whose output holds findings (repeatable; default: the latest
-    /// inspection and the latest review of the branch's open pull request).
+    /// inspection and the latest review of the branch's open pull request,
+    /// unless --pr-threads gives a GitHub review's points).
     #[arg(long)]
     pub from: Vec<String>,
-    /// Add the open pull request's unresolved review threads.
+    /// What people and bots said on the open pull request. On GitHub: each
+    /// point no round took yet, one round per review; elsewhere the
+    /// unresolved threads.
     #[arg(long)]
     pub pr_threads: bool,
     /// A note from you.
     #[arg(long)]
     pub note: Option<String>,
-    /// Allow a third round or more.
+    /// Allow a third round or more (a fourth on reviews), and give a
+    /// review's undecided points another.
     #[arg(long)]
     pub again: bool,
     /// A mechanical order (rebase, squash, docs, report, tidy-up), given
@@ -62,6 +71,44 @@ pub fn round_starting(cook: &TaskMeta) -> bool {
 /// The cook's count of quick rounds, which [`MAX_ROUNDS`] leaves out.
 pub const QUICK_ROUNDS: &str = "quick_rounds";
 
+/// The cook's count of rounds on its pull request's reviews, which
+/// [`MAX_ROUNDS`] leaves out too: [`MAX_REVIEW_ROUNDS`] bounds them.
+const REVIEW_ROUNDS: &str = "review_rounds";
+
+/// What a round is about, and so what bounds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Findings, or a note.
+    Fix,
+    /// One mechanical order.
+    Quick,
+    /// What was said on the pull request.
+    Review,
+}
+
+impl Kind {
+    /// The kind `args` ask for on a repository that is `on_github` or not:
+    /// elsewhere kitchn cannot tell one review from the next.
+    const fn of(args: &FixArgs, on_github: bool) -> Self {
+        if args.quick {
+            Self::Quick
+        } else if args.pr_threads && args.from.is_empty() && on_github {
+            Self::Review
+        } else {
+            Self::Fix
+        }
+    }
+
+    /// The record's count of such rounds, when they are counted apart.
+    const fn counted_in(self) -> Option<&'static str> {
+        match self {
+            Self::Fix => None,
+            Self::Quick => Some(QUICK_ROUNDS),
+            Self::Review => Some(REVIEW_ROUNDS),
+        }
+    }
+}
+
 /// Whether the cook's inspections are the sous-chef's to start: it had a
 /// round past the limit (`kitchn fix --again`).
 pub fn inspects_by_hand(cook: &TaskMeta) -> bool {
@@ -71,6 +118,13 @@ pub fn inspects_by_hand(cook: &TaskMeta) -> bool {
 /// The open pull or merge request whose source is `branch`.
 fn open_pr(home: &Home, meta: &TaskMeta, branch: &str) -> Option<u64> {
     crate::ci::host_for(home, meta).change_for_branch(branch, false)
+}
+
+/// The pull request `--pr-threads` reads on GitHub when the cook has one:
+/// the one whose review the heartbeat follows.
+fn reviewed_pr(args: &FixArgs, meta: &TaskMeta) -> Option<u64> {
+    meta.pr
+        .filter(|_| args.pr_threads && crate::github_status::on_github(&meta.repo))
 }
 
 /// The latest inspection of the cook with a saved result.
@@ -201,6 +255,17 @@ fn has_output(home: &Home, m: &TaskMeta) -> bool {
     fs::read_to_string(output_path(home, m)).is_ok_and(|t| !t.trim().is_empty())
 }
 
+/// What a round works from.
+struct Gathered {
+    /// The tasks whose output holds findings.
+    sources: Vec<TaskMeta>,
+    /// The pull request's threads or points, as Markdown.
+    threads: String,
+    /// The points among them, where kitchn keeps them.
+    points: Vec<Given>,
+    note: String,
+}
+
 /// The findings for a round: the tasks to read, review threads, the note.
 fn gather(
     home: &Home,
@@ -209,10 +274,12 @@ fn gather(
     id: &TaskId,
     branch: &str,
     pr: Option<u64>,
-) -> Result<(Vec<TaskMeta>, String, String)> {
+) -> Result<Gathered> {
     let mut sources: Vec<TaskMeta> = Vec::new();
-    // A quick order is not about findings: it reads only what it names.
-    if args.from.is_empty() && !args.quick {
+    // A quick order is not about findings: it reads only what it names. Nor
+    // does a review's round go over an inspection made before the review.
+    let kind = Kind::of(args, crate::github_status::on_github(&meta.repo));
+    if args.from.is_empty() && kind == Kind::Fix {
         sources.extend(latest_inspection(home, id).filter(|m| has_output(home, m)));
         if let Some(p) = pr {
             sources.extend(latest_review(home, &meta.repo, p).filter(|m| has_output(home, m)));
@@ -226,11 +293,18 @@ fn gather(
             sources.push(m);
         }
     }
-    let threads = if args.pr_threads {
+    let (threads, points) = if args.pr_threads {
         let p = pr.with_context(|| format!("no open PR for {branch}"))?;
-        crate::ci::host_for(home, meta).review_threads(p)?
+        let host = crate::ci::host_for(home, meta);
+        // The record's own may be another, attached by hand.
+        let mut of_pr = meta.clone();
+        of_pr.pr = Some(p);
+        match crate::review::round::for_round(home, &of_pr, &host, args.again)? {
+            Some(handed) => (handed.brief, handed.points),
+            None => (host.review_threads(p)?, Vec::new()),
+        }
     } else {
-        String::new()
+        (String::new(), Vec::new())
     };
     let note = args.note.clone().unwrap_or_default();
     if sources.is_empty() && threads.trim().is_empty() && note.trim().is_empty() {
@@ -243,26 +317,30 @@ fn gather(
         bail!("a quick round reads no findings: drop --from and --pr-threads, or run kitchn fix");
     }
 
-    Ok((sources, threads, note))
+    Ok(Gathered {
+        sources,
+        threads,
+        points,
+        note,
+    })
 }
 
 /// A fix round: its number, whether it is past the limit (`--again`), its
-/// agent, and whether it is a quick one.
+/// agent, and what it is about.
 #[derive(Debug, Clone, Copy)]
 struct Round {
     n: u32,
     again: bool,
     agent: Agent,
-    quick: bool,
+    kind: Kind,
 }
 
 impl Round {
     /// The station it runs at: the quick one for a mechanical order.
     const fn post(self) -> kitchn_core::Post {
-        if self.quick {
-            kitchn_core::Post::Quick
-        } else {
-            kitchn_core::Post::Cook
+        match self.kind {
+            Kind::Quick => kitchn_core::Post::Quick,
+            Kind::Fix | Kind::Review => kitchn_core::Post::Cook,
         }
     }
 }
@@ -456,7 +534,7 @@ fn relaunch(
         n: round,
         again,
         agent,
-        quick,
+        kind,
     } = r;
     let (model, args) = launch_for(
         &crate::launch::project_config(home, &meta.root)?,
@@ -486,7 +564,10 @@ fn relaunch(
         }
         let name = crate::workspace::project_of_root(&meta.root);
         let issue = meta.issue.unwrap_or_default();
-        let what = if quick { "quick" } else { "fix" };
+        let what = match kind {
+            Kind::Quick => "quick",
+            Kind::Fix | Kind::Review => "fix",
+        };
         Interactive {
             title: format!("{what} #{issue} (round {round})"),
             cwd: wt,
@@ -525,9 +606,9 @@ fn relaunch(
             meta.extra
                 .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
         }
-        if quick {
-            let n = quick_rounds(meta).saturating_add(1);
-            meta.extra.insert(QUICK_ROUNDS.into(), n.into());
+        if let Some(key) = kind.counted_in() {
+            let n = rounds(meta, key).saturating_add(1);
+            meta.extra.insert(key.into(), n.into());
         }
         // A new round is not done until it says so again.
         meta.done = None;
@@ -570,6 +651,8 @@ struct Prepared {
     brief_path: std::path::PathBuf,
     /// What the round works from, for the feed.
     what: String,
+    /// The review points it is given.
+    points: Vec<Given>,
 }
 
 /// For a claimed round: its findings, the previous round's report kept,
@@ -584,8 +667,13 @@ fn prepare(
 ) -> Result<Prepared> {
     let id = &meta.id;
     let branch = meta.branch.clone().context("the cook has no branch")?;
-    let pr = open_pr(home, meta, &branch);
-    let (sources, threads, note) = gather(home, args, meta, id, &branch, pr)?;
+    let pr = reviewed_pr(args, meta).or_else(|| open_pr(home, meta, &branch));
+    let Gathered {
+        sources,
+        threads,
+        points,
+        note,
+    } = gather(home, args, meta, id, &branch, pr)?;
     // Keep the previous report; the new agent writes a fresh one.
     let meta = collect(home, meta)?;
     let tdir = home.task_dir(id);
@@ -612,6 +700,7 @@ fn prepare(
             findings: findings.clone(),
             pr,
             threads: threads.trim().to_owned(),
+            points: !points.is_empty(),
             note: note.trim().to_owned(),
             inspect_by_hand: args.again || inspects_by_hand(&meta),
             quick: args.quick,
@@ -627,23 +716,33 @@ fn prepare(
         brief,
         brief_path,
         what,
+        points,
     })
 }
 
-/// The quick rounds the cook had.
-fn quick_rounds(meta: &TaskMeta) -> u32 {
+/// The rounds the cook had of the kind counted in `key`.
+fn rounds(meta: &TaskMeta, key: &str) -> u32 {
     meta.extra
-        .get(QUICK_ROUNDS)
+        .get(key)
         .and_then(serde_json::Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0)
 }
 
-/// Why round `round` of `meta` needs `--again`, if it does: a fix round
-/// past [`MAX_ROUNDS`], quick rounds left out of the count. A quick round
-/// never does.
-fn past_limit(meta: &TaskMeta, round: u32, quick: bool) -> bool {
-    !quick && round.saturating_sub(quick_rounds(meta)) > MAX_ROUNDS
+/// Why round `round` of `meta` needs `--again`, if it does: a fix round past
+/// [`MAX_ROUNDS`], the rounds counted apart left out, or one on a review past
+/// [`MAX_REVIEW_ROUNDS`]. A quick round never does.
+fn past_limit(meta: &TaskMeta, round: u32, kind: Kind) -> Option<String> {
+    let reviews = rounds(meta, REVIEW_ROUNDS);
+    match kind {
+        Kind::Quick => None,
+        Kind::Review => (reviews >= MAX_REVIEW_ROUNDS)
+            .then(|| format!("{MAX_REVIEW_ROUNDS} rounds on its pull request's reviews")),
+        Kind::Fix => {
+            let apart = rounds(meta, QUICK_ROUNDS).saturating_add(reviews);
+            (round.saturating_sub(apart) > MAX_ROUNDS).then(|| format!("{MAX_ROUNDS} fix rounds"))
+        }
+    }
 }
 
 /// `kitchn tell TASK TEXT`: typed into the worker's tab, or with `quick`
@@ -671,6 +770,20 @@ fn round_agent(config: &kitchn_core::Config, args: &FixArgs, cook: Agent) -> Age
         .then(|| config.station(kitchn_core::Post::Quick).0)
         .flatten();
     args.agent.or(station).unwrap_or(cook)
+}
+
+/// Marks the review points round `round` was started with; the round runs
+/// all the same when they cannot be.
+fn mark_handed(home: &Home, meta: &TaskMeta, points: &[Given], round: u32) {
+    if points.is_empty() {
+        return;
+    }
+    if let Err(e) = crate::review::round::handed(home, meta, points, round) {
+        crate::human::warn(&format!(
+            "the review's points are not marked as given to round {round}: {}",
+            crate::human::short(&e)
+        ));
+    }
 }
 
 /// `kitchn fix`.
@@ -706,9 +819,10 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
         .and_then(|r| r.parse::<u32>().ok())
         .unwrap_or(0)
         .saturating_add(1);
-    if past_limit(&meta, round, args.quick) && !args.again {
+    let kind = Kind::of(args, crate::github_status::on_github(&meta.repo));
+    if let Some(had) = past_limit(&meta, round, kind).filter(|_| !args.again) {
         bail!(
-            "{id} already had {MAX_ROUNDS} fix rounds; question the premise with the owner before another (--again)"
+            "{id} already had {had}; question the premise with the owner before another (--again)"
         );
     }
     let agent = round_agent(
@@ -727,6 +841,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
         brief,
         brief_path,
         what,
+        points,
     } = match prepared {
         Ok(p) => p,
         Err(e) => {
@@ -747,19 +862,19 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             n: round,
             again: args.again,
             agent,
-            quick: args.quick,
+            kind,
         },
         brief,
     )?;
+    mark_handed(&home, &meta, &points, round);
     let issue = meta.issue.unwrap_or_default();
     spawn_detached(
         Path::new(&kitchn_exe()),
         &["next", "-C", &meta.root.display().to_string(), "--json"],
     );
-    let (kind, said) = if args.quick {
-        ("quick round", "Quick round")
-    } else {
-        ("fix round", "Fix round")
+    let (kind, said) = match kind {
+        Kind::Quick => ("quick round", "Quick round"),
+        Kind::Fix | Kind::Review => ("fix round", "Fix round"),
     };
     crate::activity::note(
         &home,
@@ -808,7 +923,7 @@ mod tests {
             n: 1,
             again: false,
             agent,
-            quick: true,
+            kind: Kind::Quick,
         };
         let r = quick(Agent::Claude);
         assert_eq!(
@@ -823,7 +938,7 @@ mod tests {
             (Some(kitchn_core::CODEX_QUICK_MODEL.to_owned()), Vec::new())
         );
         let fix = Round {
-            quick: false,
+            kind: Kind::Fix,
             ..quick(Agent::Claude)
         };
         assert_eq!(
@@ -882,20 +997,51 @@ mod tests {
         let tmp = ok(tempfile::tempdir());
         let home = Home::new(tmp.path());
         let mut cook = finished_cook(&home, Some("2"));
-        assert!(past_limit(&cook, 3, false));
+        assert!(past_limit(&cook, 3, Kind::Fix).is_some());
         assert!(
-            !past_limit(&cook, 3, true),
+            past_limit(&cook, 3, Kind::Quick).is_none(),
             "a quick round never needs --again"
         );
         cook.extra.insert(QUICK_ROUNDS.into(), 1.into());
         assert!(
-            !past_limit(&cook, 3, false),
+            past_limit(&cook, 3, Kind::Fix).is_none(),
             "two fix rounds and a quick one"
         );
-        assert!(past_limit(&cook, 4, false));
+        assert!(past_limit(&cook, 4, Kind::Fix).is_some());
         // An unreadable count counts no quick round.
         cook.extra.insert(QUICK_ROUNDS.into(), "x".into());
-        assert!(past_limit(&cook, 3, false));
+        assert!(past_limit(&cook, 3, Kind::Fix).is_some());
+    }
+
+    #[test]
+    fn rounds_on_reviews_are_counted_and_bounded_apart() {
+        let tmp = ok(tempfile::tempdir());
+        let home = Home::new(tmp.path());
+        let mut cook = finished_cook(&home, Some("5"));
+        cook.extra.insert(REVIEW_ROUNDS.into(), 2.into());
+        assert_eq!(past_limit(&cook, 6, Kind::Review), None);
+        cook.extra.insert(REVIEW_ROUNDS.into(), 3.into());
+        assert!(past_limit(&cook, 6, Kind::Review).is_some_and(|w| w.contains("reviews")));
+        // Three of its four rounds were on reviews: one fix round is left.
+        assert_eq!(past_limit(&cook, 5, Kind::Fix), None);
+        assert!(past_limit(&cook, 6, Kind::Fix).is_some());
+        let args = |quick: bool, from: &[&str]| FixArgs {
+            id: "shop-i7".into(),
+            agent: None,
+            from: from.iter().map(|f| (*f).to_owned()).collect(),
+            pr_threads: !quick,
+            note: None,
+            again: false,
+            quick,
+        };
+        assert_eq!(Kind::of(&args(false, &[]), true), Kind::Review);
+        assert_eq!(Kind::of(&args(false, &[]), false), Kind::Fix, "GitLab");
+        assert_eq!(Kind::of(&args(false, &["x-inspect-1"]), true), Kind::Fix);
+        assert_eq!(Kind::of(&args(true, &[]), true), Kind::Quick);
+        cook.pr = Some(12);
+        cook.repo = "acme/shop".into();
+        assert_eq!(reviewed_pr(&args(false, &[]), &cook), Some(12));
+        assert_eq!(reviewed_pr(&args(true, &[]), &cook), None);
     }
 
     #[test]
@@ -919,7 +1065,7 @@ mod tests {
             again: false,
             quick: true,
         };
-        let (sources, _, note) = ok(gather(
+        let Gathered { sources, note, .. } = ok(gather(
             &home,
             &args(Some("squash it")),
             &cook,
@@ -948,7 +1094,7 @@ mod tests {
             quick: false,
             ..args(None)
         };
-        let (sources, _, _) = ok(gather(&home, &fix, &cook, &cook.id, "b", None));
+        let Gathered { sources, .. } = ok(gather(&home, &fix, &cook, &cook.id, "b", None));
         assert_eq!(sources.len(), 1, "a fix round takes the latest inspection");
     }
 

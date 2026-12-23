@@ -88,6 +88,7 @@ mod remote_host;
 mod repo;
 mod research;
 mod resume;
+mod review;
 mod run_notice;
 mod screen;
 mod setup;
@@ -396,6 +397,16 @@ enum Command {
         /// only; without it, a full house queues it).
         #[arg(long)]
         now: bool,
+    },
+    /// The points of the review on a cook's pull request, from people and
+    /// bots: list them, record what became of each, ask to post the replies.
+    /// GitHub only.
+    Review {
+        /// The cook (default: the caller's own task).
+        #[arg(long, global = true)]
+        task: Option<String>,
+        #[command(subcommand)]
+        action: review::command::ReviewAction,
     },
     /// Put a cook's branch on its target's current head when that rebases
     /// cleanly (run by the cook before it reports; kitchn inspect does it
@@ -1795,6 +1806,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             Some(ConfigAction::Set { key, value }) => config_key::run_set(&key, &value),
         },
         Command::Fix { args, .. } => fix::run_fix(&args),
+        Command::Review { task, action } => review::command::run(task.as_deref(), action),
         Command::Rebase { task } => rebase::run_rebase(task.as_deref()),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),

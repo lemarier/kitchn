@@ -2,6 +2,7 @@
 //! from `/proc/<pid>/environ` where the system has it (Linux), else from
 //! `ps -E` (macOS). Another user's process gives nothing.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -22,6 +23,82 @@ pub fn of(pid: u32) -> Option<Vec<String>> {
     let args = ps(&["-ww", "-o", "command=", "-p", &pid])?;
     let all = ps(&["-E", "-ww", "-o", "command=", "-p", &pid])?;
     ps_env(&args, &all)
+}
+
+/// The processes started in the Rex panes `blocks` (their `REX_BLOCK`) that
+/// have a terminal, as pairs of pane and process; `None` when the system
+/// does not show the environment of this process, so of no other.
+///
+/// What a pane runs has its terminal. A daemon first started from one
+/// (gpg-agent, a Rex server) keeps its `REX_BLOCK` for good and has none. A
+/// program whose environment macOS hides, its own such as `/bin/zsh`, is not
+/// found; the agents and kitchn are.
+#[must_use]
+pub fn started_in(blocks: &BTreeSet<String>) -> Option<Vec<(String, u32)>> {
+    let all = everyones()?;
+    let me = std::process::id();
+    // The proof that environments show at all: this process has a PATH.
+    all.iter()
+        .find(|p| p.pid == me)?
+        .words
+        .iter()
+        .find(|e| e.starts_with("PATH="))?;
+    Some(panes_of(&all, blocks))
+}
+
+/// A process: whether it has a terminal, and the words of its environment.
+#[derive(Debug, PartialEq)]
+struct Started {
+    pid: u32,
+    terminal: bool,
+    words: Vec<String>,
+}
+
+/// The pairs of pane and process in `all` for the panes `blocks`.
+fn panes_of(all: &[Started], blocks: &BTreeSet<String>) -> Vec<(String, u32)> {
+    all.iter()
+        .filter(|p| p.terminal)
+        .flat_map(|p| {
+            p.words
+                .iter()
+                .filter_map(|e| e.strip_prefix("REX_BLOCK="))
+                .filter(|b| blocks.contains(*b))
+                .map(|b| (b.to_owned(), p.pid))
+        })
+        .collect()
+}
+
+/// Every process; on macOS with the words of its command line among those
+/// of its environment, so more may be found in a pane than runs there,
+/// never less.
+fn everyones() -> Option<Vec<Started>> {
+    if !Path::new("/proc/self/environ").exists() {
+        return Some(ps_all(&ps(&["-E", "-ww", "-axo", "pid=,tty=,command="])?));
+    }
+    let mut all = ps_all(&ps(&["-axo", "pid=,tty="])?);
+    for p in &mut all {
+        // Another user's, or gone since: none of ours.
+        p.words = std::fs::read(format!("/proc/{}/environ", p.pid))
+            .map(|env| proc_environ(&env))
+            .unwrap_or_default();
+    }
+    Some(all)
+}
+
+/// Each line of `ps -o pid=,tty=,command=`; without a terminal, `tty` is
+/// question marks.
+fn ps_all(lines: &str) -> Vec<Started> {
+    lines
+        .lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            Some(Started {
+                pid: words.next()?.parse().ok()?,
+                terminal: !words.next()?.starts_with('?'),
+                words: words.map(str::to_owned).collect(),
+            })
+        })
+        .collect()
 }
 
 /// The value of `name` in `env` when it is set exactly once: twice is
@@ -140,5 +217,30 @@ mod tests {
         // PATH is set for every test run, and this is the owner's process.
         let mine = of(std::process::id()).unwrap_or_default();
         assert!(sole(&mine, "PATH").is_some(), "{mine:?}");
+    }
+
+    #[test]
+    fn the_processes_of_a_pane_are_found_by_its_rex_block() {
+        let all = ps_all(
+            "    7 ttys001  /bin/claude --x HOME=/h REX_BLOCK=block:1 PATH=/bin\n  \
+             12 pts/4 node a.js REX_BLOCK=block:1\n   \
+             13 ttys002 kitchn board REX_BLOCK=block:12\n   \
+             14 ??       gpg-agent --daemon REX_BLOCK=block:1\n   \
+             15 ?        gpg-agent --daemon REX_BLOCK=block:2\n   \
+             16 ttys003\nnot a line\n",
+        );
+        assert_eq!(all.len(), 6);
+        let blocks = |b: &[&str]| b.iter().map(|b| (*b).to_owned()).collect();
+        assert_eq!(
+            panes_of(&all, &blocks(&["block:1", "block:2"])),
+            [("block:1".to_owned(), 7), ("block:1".to_owned(), 12)]
+        );
+        assert!(panes_of(&all, &blocks(&[])).is_empty());
+    }
+
+    #[test]
+    fn this_machine_shows_what_its_processes_were_started_with() {
+        let blocks = BTreeSet::from(["block:nowhere".to_owned()]);
+        assert_eq!(started_in(&blocks), Some(Vec::new()));
     }
 }

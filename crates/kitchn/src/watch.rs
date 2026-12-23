@@ -412,11 +412,11 @@ pub fn run_unread(block: &str) -> Result<()> {
 /// failure.
 pub fn unread_everywhere(rex: &RexCli, block: &kitchn_core::BlockId) -> Result<usize> {
     const UNREAD: &str = "client.tab.unread";
-    let clients = rex.app_clients().context("listing the Rex apps")?;
+    let clients = rex.app_clients(block).context("listing the Rex apps")?;
     let mut marked = 0;
     let mut first_error = None;
     for client in &clients {
-        let done = match rex.offers(client, UNREAD) {
+        let done = match rex.offers(block, client, UNREAD) {
             Ok(false) => continue,
             Ok(true) => rex.mark_unread(client, block),
             Err(e) => Err(e),

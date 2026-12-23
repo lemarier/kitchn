@@ -215,7 +215,7 @@ pub fn decide(on: bool, panes: Panes, cap: Cap) -> Keep {
 /// confirmed absence is gone: a Rex failure is an error, never a reopen.
 pub fn present(rex: &RexCli, block: Option<&BlockId>) -> Result<bool> {
     match block {
-        Some(b) => Ok(rex.pane_confirmed(b)?),
+        Some(b) => Ok(rex.pane_exists(b)?),
         None => Ok(false),
     }
 }
@@ -1001,6 +1001,55 @@ mod tests {
             matches!(found.as_slice(), [(_, Ok((_, Keep::Open)))]),
             "{found:?}"
         );
+    }
+
+    /// Records, as opening it does, that the pane `id` is on `server`.
+    fn on_server(home: &Home, id: &str, server: &str) {
+        let dir = home.root().join("pane-servers");
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join(id), server).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_house_on_two_servers_asks_each_agent_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        // Alive on the other server (1), closed there (2), alive on this
+        // one (3), closed here (4), on a server that is stopped (5), and
+        // recorded nowhere, so perhaps alive on another (6).
+        for (project, block) in [("eu", "block:1"), ("us", "block:3")] {
+            crate::test_rex::agent_said(&home, project, block);
+        }
+        for (id, server) in [
+            ("1", "unix:///other"),
+            ("2", "unix:///other"),
+            ("3", "unix:///mine"),
+            ("4", "unix:///mine"),
+            ("5", "unix:///stopped"),
+        ] {
+            on_server(&home, id, server);
+        }
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            &format!(
+                "  '-S unix:///other '*block:1*process) echo '{CLAUDE}'; exit 0 ;;\n  \
+                 '-S unix:///stopped '*) exit 4 ;;\n  \
+                 'block call'*block:3*process) echo '{CLAUDE}'; exit 0 ;;\n  *) exit 3 ;;"
+            ),
+        )
+        .in_house(&home, Some("unix:///mine"));
+        for (project, id, open) in [
+            ("eu", "block:1", true),
+            ("eu", "block:2", false),
+            ("us", "block:3", true),
+            ("us", "block:4", false),
+            ("us", "block:5", true),
+            ("us", "block:6", true),
+        ] {
+            let block = BlockId::new(id).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(agent_open(&rex, &home, Some(&block), project), open, "{id}");
+        }
+        assert!(!agent_open(&rex, &home, None, "eu"), "no pane recorded");
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! Pausing, resuming, priorities and `--now` are the owner's and the
 //! sous-chef's alone ([`require_lead`]).
 
+use std::collections::BTreeSet;
 use std::fs;
 
 use anyhow::{Context, Result, bail};
@@ -69,7 +70,8 @@ pub fn decide(
     }
 }
 
-/// The process a pane started, when Rex says.
+/// The process a pane started, when Rex says; see [`identify`] for a
+/// task's pane of which it knows nothing.
 fn pane_pid(rex: &RexCli, block: Option<&BlockId>) -> Option<u32> {
     let p = rex.pane_process(block?).ok()??;
     p.child.map(|c| c.pid)
@@ -98,20 +100,47 @@ fn sous_places(home: &Home, rex: &RexCli) -> Vec<Place> {
 }
 
 /// The panes, tabs and pane programs of the tasks not released, by id. One
-/// marked done counts too: its agent may still run there.
-fn task_places(rex: &RexCli, open: &[TaskMeta]) -> Vec<(String, Place)> {
-    open.iter()
+/// marked done counts too: its agent may still run there. Then the panes
+/// this server does not have and kitchn has no record of.
+fn task_places(rex: &RexCli, open: &[TaskMeta]) -> (Vec<(String, Place)>, BTreeSet<String>) {
+    let mut unrecorded = BTreeSet::new();
+    let places = open
+        .iter()
         .map(|m| {
-            (
-                m.id.to_string(),
-                Place {
-                    block: m.block.as_ref().map(|b| b.as_str().to_owned()),
-                    window: m.window.clone(),
-                    pid: pane_pid(rex, m.block.as_ref()),
-                },
-            )
+            let block = m.block.as_ref().map(|b| b.as_str().to_owned());
+            let runs = m.block.as_ref().map(|b| rex.pane_process(b));
+            if let Some(Err(kitchn_core::Error::PaneUnrecorded { .. })) = &runs {
+                unrecorded.extend(block.clone());
+            }
+            let pid = runs
+                .and_then(|r| r.ok().flatten())
+                .and_then(|p| p.child.map(|c| c.pid));
+            let window = m.window.clone();
+            (m.id.to_string(), Place { block, window, pid })
         })
-        .collect()
+        .collect();
+    (places, unrecorded)
+}
+
+/// `tasks` with every process `started` in their panes, given as pairs of
+/// pane and process.
+fn with_started(tasks: &mut Vec<(String, Place)>, started: &[(String, u32)]) {
+    let more: Vec<(String, Place)> = started
+        .iter()
+        .flat_map(|(block, pid)| {
+            tasks
+                .iter()
+                .filter(move |(_, p)| p.block.as_ref() == Some(block))
+                .map(|(id, p)| {
+                    let place = Place {
+                        pid: Some(*pid),
+                        ..p.clone()
+                    };
+                    (id.clone(), place)
+                })
+        })
+        .collect();
+    tasks.extend(more);
 }
 
 /// Who runs this process, from its parent processes, `REX_BLOCK` (its tab
@@ -119,8 +148,9 @@ fn task_places(rex: &RexCli, open: &[TaskMeta]) -> Vec<(String, Place)> {
 ///
 /// # Errors
 /// When the tasks or this process's parents cannot be read, or the caller
-/// looks like no worker while a task's record is unreadable: it may be that
-/// task's.
+/// looks like no worker while a task's record is unreadable, or the system
+/// does not show what runs in a task's pane on a server kitchn does not know
+/// of: it may be that task's.
 pub fn identify(home: &Home) -> Result<Caller> {
     let rex = RexCli::from_env();
     let var = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
@@ -132,16 +162,28 @@ pub fn identify(home: &Home) -> Result<Caller> {
         pid: None,
     };
     let (open, unreadable) = home.open_tasks()?;
+    let (mut tasks, unrecorded) = task_places(&rex, &open);
+    let started = if unrecorded.is_empty() {
+        Some(Vec::new())
+    } else {
+        crate::proc_env::started_in(&unrecorded)
+    };
+    with_started(&mut tasks, started.as_deref().unwrap_or_default());
     let caller = decide(
         var("KR_TASK").as_deref(),
         &crate::procs::my_ancestors()?,
         &here,
-        &task_places(&rex, &open),
+        &tasks,
         &sous_places(home, &rex),
     );
     match caller {
         Caller::Worker(_) => {}
-        Caller::Owner | Caller::Sous => all_read(&unreadable)?,
+        Caller::Owner | Caller::Sous => {
+            all_read(&unreadable)?;
+            if started.is_none() {
+                return Err(unseen(&unrecorded));
+            }
+        }
     }
     Ok(caller)
 }
@@ -227,7 +269,9 @@ pub fn seat(
 /// # Errors
 /// When a task's or a sous-chef's record cannot be read, or Rex does not say
 /// what a pane runs: a caller with its environment cleared is known by that
-/// alone.
+/// alone. A pane from before kitchn kept their servers, which may be on one
+/// it does not know of, is no error while the system says what was started
+/// in it.
 fn seats(home: &Home, rex: &RexCli) -> Result<Vec<(Seat, Place)>> {
     let (open, unreadable) = home.open_tasks()?;
     all_read(&unreadable)?;
@@ -262,13 +306,20 @@ fn seats(home: &Home, rex: &RexCli) -> Result<Vec<(Seat, Place)>> {
         }
     }
     let mut seats = Vec::with_capacity(panes.len());
+    let mut unrecorded = Vec::new();
     for (seat, block, window) in panes {
-        let runs = rex.pane_process(&block).with_context(|| {
-            format!(
-                "cannot tell who is calling: Rex does not say what runs in {}; nothing changed",
-                block.as_str()
-            )
-        })?;
+        let runs = match rex.pane_process(&block) {
+            Err(kitchn_core::Error::PaneUnrecorded { .. }) => {
+                unrecorded.push((seat, block.as_str().to_owned(), window));
+                continue;
+            }
+            runs => runs.with_context(|| {
+                format!(
+                    "cannot tell who is calling: Rex does not say what runs in {}; nothing changed",
+                    block.as_str()
+                )
+            })?,
+        };
         // Gone: nothing runs in it.
         if let Some(p) = runs {
             seats.push((
@@ -281,7 +332,51 @@ fn seats(home: &Home, rex: &RexCli) -> Result<Vec<(Seat, Place)>> {
             ));
         }
     }
+    if !unrecorded.is_empty() {
+        let blocks = unrecorded.iter().map(|(_, b, _)| b.clone()).collect();
+        let started = crate::proc_env::started_in(&blocks).ok_or_else(|| unseen(&blocks))?;
+        seats.extend(unrecorded_seats(unrecorded, &started));
+    }
     Ok(seats)
+}
+
+/// Why nobody is taken for the owner while the processes started in
+/// `blocks` cannot be told: the caller may be one.
+fn unseen(blocks: &BTreeSet<String>) -> anyhow::Error {
+    let some = blocks.first().map_or("a pane", String::as_str);
+    anyhow::anyhow!(
+        "cannot tell who is calling: kitchn has no record of the Rex server {some} is on, \
+         and the system does not show which processes were started in it; nothing changed"
+    )
+}
+
+/// The seats of panes no Rex server kitchn knows of has: each by its pane
+/// and tab, and by every process `started` in it, given as pairs of pane and
+/// process.
+fn unrecorded_seats(
+    panes: Vec<(Seat, String, Option<String>)>,
+    started: &[(String, u32)],
+) -> Vec<(Seat, Place)> {
+    panes
+        .into_iter()
+        .flat_map(|(seat, block, window)| {
+            let pids = started
+                .iter()
+                .filter(|(b, _)| *b == block)
+                .map(|(_, pid)| Some(*pid));
+            std::iter::once(None)
+                .chain(pids)
+                .map(|pid| {
+                    let place = Place {
+                        block: Some(block.clone()),
+                        window: window.clone(),
+                        pid,
+                    };
+                    (seat.clone(), place)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Which seat this process has ([`seat`]).
@@ -375,6 +470,41 @@ mod tests {
             with_pid(place("block:s1", "window:s"), 100),
             place("block:b1", "window:s"),
         ]
+    }
+
+    #[test]
+    fn a_pane_on_no_known_server_still_gives_its_seat_and_never_the_owner_s() {
+        let seats = unrecorded_seats(
+            vec![
+                (Seat::Worker("a".into()), "block:1".into(), None),
+                (Seat::Worker("b".into()), "block:2".into(), None),
+            ],
+            &[("block:1".into(), 70), ("block:1".into(), 71)],
+        );
+        let who = |ancestors: &[u32], block: Option<&str>| {
+            let here = Place {
+                block: block.map(Into::into),
+                ..Place::default()
+            };
+            seat(None, ancestors, &here, &seats)
+        };
+        // Its environment cleared, a worker is known by its parents.
+        assert_eq!(who(&[90, 71, 1], None), Seat::Worker("a".into()));
+        assert_eq!(who(&[90, 1], Some("block:2")), Seat::Worker("b".into()));
+        assert_eq!(who(&[90, 1], Some("block:mine")), Seat::Owner);
+        assert_eq!(who(&[90, 1], None), Seat::Owner);
+    }
+
+    #[test]
+    fn a_worker_of_a_pane_on_no_known_server_is_known_by_what_started_there() {
+        let mut tasks = vec![("a".to_owned(), place("block:1", "window:1"))];
+        with_started(
+            &mut tasks,
+            &[("block:1".into(), 70), ("block:2".into(), 71)],
+        );
+        let who = |ancestors: &[u32]| decide(None, ancestors, &Place::default(), &tasks, &[]);
+        assert_eq!(who(&[90, 70, 1]), Caller::Worker("a".into()));
+        assert_eq!(who(&[90, 71, 1]), Caller::Owner);
     }
 
     /// No parent process of a pane's.

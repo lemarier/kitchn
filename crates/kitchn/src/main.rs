@@ -2268,6 +2268,7 @@ fn main() -> ExitCode {
         }
         secure_home(&cli.command);
         if let Ok(home) = kitchn_core::Home::from_env() {
+            record_older_panes(&home);
             github_budget::keep_in(home);
         }
         let verbose = cli.verbose;
@@ -2315,6 +2316,40 @@ fn secure_home(command: &Command) {
             home.root().display()
         );
     }
+}
+
+/// Records the panes this house had before kitchn kept their servers, and
+/// logs what it did. Not done now, those panes read as unknown until it is,
+/// so the command goes on.
+fn record_older_panes(home: &kitchn_core::Home) {
+    if !home.root().is_dir() {
+        return;
+    }
+    let running = |blocks: &std::collections::BTreeSet<String>| {
+        Some(
+            proc_env::started_in(blocks)?
+                .into_iter()
+                .map(|(block, _)| block)
+                .collect(),
+        )
+    };
+    let (level, text) = match kitchn_core::RexCli::from_env().record_older_panes(home, running) {
+        Ok(Some(done)) if done.open + done.closed > 0 => (
+            watch::EventLevel::Info,
+            format!(
+                "recorded the Rex server of older panes: {} open, {} closed, {} not known",
+                done.open, done.closed, done.unknown
+            ),
+        ),
+        Ok(_) => return,
+        Err(e) => (
+            watch::EventLevel::Warn,
+            format!("the Rex server of older panes is not recorded yet: {e}"),
+        ),
+    };
+    // The log is where a later look finds it; without one, the calls about
+    // those panes say why themselves.
+    let _ = watch::append_event(home, level, &text);
 }
 
 #[cfg(test)]

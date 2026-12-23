@@ -56,7 +56,7 @@ fn the_fake_watcher_ends_once_its_test_process_is_gone() {
     let k = Kitchen::new();
     // Bounded: a fake that keeps running fails here.
     let out = output_within(
-        Command::new(k.fakes().join("rex"))
+        k.rex()
             .args(["do", "watch.lua", "--all"])
             .env("E2E_HARNESS_PID", ended_process()),
     );
@@ -67,7 +67,7 @@ fn the_fake_watcher_ends_once_its_test_process_is_gone() {
 fn a_boards_stand_in_ends_once_its_test_process_is_gone() {
     let k = Kitchen::new();
     let env = format!("E2E_HARNESS_PID={}", ended_process());
-    let out = output_within(Command::new(k.fakes().join("rex")).args([
+    let out = output_within(k.rex().args([
         "window",
         "new",
         "-s",

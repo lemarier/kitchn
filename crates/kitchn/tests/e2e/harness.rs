@@ -490,6 +490,72 @@ impl Kitchen {
         c
     }
 
+    /// The fake `rex`, run by the test itself: on its default server,
+    /// whichever the terminal running the tests is on.
+    pub fn rex(&self) -> Command {
+        let mut c = Command::new(self.fakes().join("rex"));
+        c.env_remove("REX_SERVER");
+        c
+    }
+
+    /// [`Kitchen::cmd`] from a terminal outside Rex whose `REX_SERVER` names
+    /// `server`.
+    pub fn cmd_on(&self, server: &str) -> Command {
+        let mut c = self.cmd();
+        c.env("REX_SERVER", server).env_remove("REX_BLOCK");
+        c
+    }
+
+    /// Runs `kitchn args` as [`Kitchen::cmd_on`].
+    pub fn kitchn_on(&self, server: &str, args: &[&str]) -> Run {
+        Run::from(&output_within(self.cmd_on(server).args(args)))
+    }
+
+    /// The Rex server the pane `block` is on; `None` for the default one of
+    /// the owner's terminal, or a pane that is gone.
+    pub fn server_of(&self, block: &str) -> Option<String> {
+        self.rex_state()["blocks"]
+            .as_array()?
+            .iter()
+            .find(|b| b["block_id"] == block)?["server"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// Starts a process on a terminal in the pane `block`, as Rex runs an
+    /// agent (the fake Rex gives its panes none). It ends with the guard.
+    pub fn on_terminal_in(&self, block: &str) -> OnTerminal {
+        // The parent ends when its input closes, and its terminal with it,
+        // which hangs up the child.
+        let program = "import os, pty, sys\n\
+             pid, tty = pty.fork()\n\
+             if pid == 0:\n    \
+                 os.execvp(sys.executable, [sys.executable, '-c', 'print(\"up\", flush=True); input()'])\n\
+             os.read(tty, 9)\n\
+             print('up', flush=True)\n\
+             sys.stdin.read()\n";
+        let mut child = Command::new("python3")
+            .args(["-c", program])
+            .env_clear()
+            .envs(self.base_env())
+            .env("REX_BLOCK", block)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| unreachable!("python3: {e}"));
+        let up = child
+            .stdout
+            .as_mut()
+            .is_some_and(|out| std::io::Read::read_exact(out, &mut [0; 2]).is_ok());
+        assert!(up, "no process on a terminal");
+        OnTerminal(child)
+    }
+
+    /// Stops the Rex server `server`: it answers nothing from now on.
+    pub fn stop_server(&self, server: &str) {
+        write(&self.fakes().join("stopped"), &format!("{server}\n"));
+    }
+
     /// Runs `kitchn args` as the owner.
     pub fn kitchn(&self, args: &[&str]) -> Run {
         Run::from(&output_within(self.cmd().args(args)))
@@ -691,6 +757,17 @@ impl Kitchen {
         write(&self.fakes().join("unanswered"), &format!("{words}\n"));
     }
 
+    /// Makes the fake Rex do calls starting with `words` but lose their
+    /// answer, and list no panes meanwhile: an open kitchn cannot confirm.
+    pub fn lose_answer(&self, words: &str) {
+        write(&self.fakes().join("lost"), &format!("{words}\nblock ls\n"));
+    }
+
+    /// Ends [`Kitchen::lose_answer`].
+    pub fn answer_again(&self) {
+        write(&self.fakes().join("lost"), "");
+    }
+
     /// Closes a pane as its owner would in Rex: through the fake, so its
     /// process stops and kitchn finds it gone.
     /// Rex stops a pane's processes as it closes it; the fake Rex only
@@ -704,9 +781,11 @@ impl Kitchen {
             .find(|b| b["block_id"].as_str() == Some(block))
             .and_then(|b| b["pid"].as_i64())
             .filter(|p| *p > 0);
-        let out = output_within(
-            Command::new(self.fakes().join("rex")).args(["block", "close", "-s", block, block]),
-        );
+        let mut rex = self.rex();
+        if let Some(server) = self.server_of(block) {
+            rex.args(["-S", &server]);
+        }
+        let out = output_within(rex.args(["block", "close", "-s", block, block]));
         assert!(out.status.success(), "closing {block}");
         if let Some(group) = group {
             wait_for(&format!("{block}'s processes to end"), || {
@@ -723,8 +802,11 @@ impl Kitchen {
     /// Leaves a pane as Rex restores it after a restart: its process
     /// stopped, a bare login shell in its place.
     pub fn restore_as_shell(&self, block: &str) {
-        let out =
-            output_within(Command::new(self.fakes().join("rex")).args(["fake-restore", block]));
+        let mut rex = self.rex();
+        if let Some(server) = self.server_of(block) {
+            rex.args(["-S", &server]);
+        }
+        let out = output_within(rex.args(["fake-restore", block]));
         assert!(out.status.success(), "restoring {block}");
     }
 
@@ -1022,6 +1104,16 @@ impl Kitchen {
         let wt = PathBuf::from(parts.next().unwrap_or_default());
         self.settle();
         (id, block, wt)
+    }
+}
+
+/// The process [`Kitchen::on_terminal_in`] started.
+pub struct OnTerminal(std::process::Child);
+
+impl Drop for OnTerminal {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
     }
 }
 

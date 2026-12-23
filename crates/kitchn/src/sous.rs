@@ -104,6 +104,12 @@ pub struct SousMeta {
     /// live pane adopts that pane instead of opening another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starting: Option<String>,
+    /// The Rex server that start opens its pane on, written with it: the
+    /// pane is looked for there, whichever server a later run speaks to.
+    /// Text as saved, checked when used: a record that does not read would
+    /// pass for a sous-chef never started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_on: Option<String>,
     /// When it last started fresh because its session could not be
     /// resumed; cleared when it next resumes. The board shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1043,7 +1049,8 @@ enum Pending {
 /// it waits [`START_GRACE_SECS`], then (or at once for the owner) adopts the
 /// one pane labelled as this sous-chef in the project's session. Several
 /// such panes, or a session Rex cannot list, are an error rather than a
-/// second sous-chef.
+/// second sous-chef. The pane is looked for on the server the start opened
+/// it on, and that server is recorded for it.
 fn pending_start(rex: &RexCli, meta: &SousMeta, trigger: Trigger, now: u64) -> Result<Pending> {
     let Some(since) = meta.starting.as_deref().filter(|_| meta.block.is_none()) else {
         return Ok(Pending::None);
@@ -1055,6 +1062,17 @@ fn pending_start(rex: &RexCli, meta: &SousMeta, trigger: Trigger, now: u64) -> R
     if young && auto {
         return Ok(Pending::Wait);
     }
+    let rex = &match &meta.starting_on {
+        // Its pane may run on a server that cannot be told: no second one.
+        Some(server) => rex.speaking_to(kitchn_core::RexServer::new(server).with_context(|| {
+            format!(
+                "cannot tell where the {0} sous-chef was starting, so no other is started: \
+                 correct starting_on in sous/{0}/meta.json, or remove it if that start left no pane",
+                meta.name
+            )
+        })?),
+        None => rex.clone(),
+    };
     let session = match repo_place(rex, &meta.name)? {
         Place::Tab { session } => session,
         // No session for the project: no pane of it can be open.
@@ -1065,7 +1083,10 @@ fn pending_start(rex: &RexCli, meta: &SousMeta, trigger: Trigger, now: u64) -> R
         .titled_panes(&session, &label)?
         .with_context(|| format!("rex could not list the panes of session {session}"))?;
     match <[Pane; 1]>::try_from(panes) {
-        Ok([pane]) => Ok(Pending::Adopt(pane)),
+        Ok([pane]) => {
+            rex.record(&pane.block)?;
+            Ok(Pending::Adopt(pane))
+        }
         Err(panes) if panes.is_empty() => Ok(Pending::None),
         Err(panes) => bail!(
             "{} panes are labelled \"{label}\": close the extra ones, then kitchn souschef",
@@ -1143,6 +1164,7 @@ impl Start<'_> {
             block: None,
             board_block: None,
             starting: Some(now_utc()),
+            starting_on: self.rex.server_address()?.map(|s| s.as_str().to_owned()),
             fresh_start: (ensured == Ensured::FreshNoSession).then(now_utc),
             ..meta
         };
@@ -1173,6 +1195,7 @@ impl Start<'_> {
             ensure_watcher(home, &meta, &kitchn_exe())?;
         }
         meta.starting = None;
+        meta.starting_on = None;
         sous.save(&meta)?;
         say(&format!("Started the {name} sous-chef"));
         Ok(ensured)
@@ -1229,6 +1252,7 @@ fn keep_open(
     trigger: Trigger,
 ) -> Result<Ensured> {
     if meta.starting.take().is_some() {
+        meta.starting_on = None;
         // A start that stopped after Rex opened its pane: that pane is it.
         sous.save(meta)?;
         keepalive::note(
@@ -2310,6 +2334,34 @@ mod tests {
         // The owner does not wait: the pane is looked for at once.
         let adopted = pending(&rex, &unfinished(30), Trigger::Owner).ok();
         assert!(matches!(adopted, Some(Pending::Adopt(p)) if p.block.as_str() == "block:0"));
+    }
+
+    #[test]
+    fn a_start_on_a_server_that_does_not_read_is_never_taken_for_none() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        // This server has no session for the project: without the check, a
+        // second sous-chef would start.
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            "  *'session ls'*) echo '{\"sessions\":[]}'; exit 0 ;;",
+        );
+        let on = |server: &str| SousMeta {
+            starting_on: Some(server.into()),
+            ..unfinished(START_GRACE_SECS)
+        };
+        for trigger in [Trigger::Owner, Trigger::Auto(Cause::Sweep)] {
+            let said = pending(&rex, &on("-bad"), trigger).map_err(|e| format!("{e:#}"));
+            assert!(
+                said.as_ref()
+                    .is_err_and(|e| e.contains("no other is started")
+                        && e.contains("starting_on")
+                        && e.contains("-bad")),
+                "{said:?}"
+            );
+        }
+        assert_eq!(crate::test_rex::calls(tmp.path()), "", "no server is asked");
+        let good = pending(&rex, &on("unix:///s"), Trigger::Owner);
+        assert_eq!(good.ok(), Some(Pending::None));
     }
 
     #[test]

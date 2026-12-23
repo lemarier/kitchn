@@ -13,6 +13,22 @@ pub enum Error {
     /// A Rex block id that does not start with `block:`.
     #[error("invalid Rex block id {0:?}")]
     InvalidBlockId(String),
+    /// Text that names no Rex server.
+    #[error("invalid Rex server {0:?}")]
+    InvalidServer(String),
+    /// A pane this Rex server does not have and kitchn has no record of: it
+    /// may be on another server.
+    #[error(
+        "rex {command}: this Rex server has no {block}, and kitchn has no record of the server it is on{closed}"
+    )]
+    PaneUnrecorded {
+        /// The subcommand, such as `block inspect`.
+        command: String,
+        /// The pane.
+        block: String,
+        /// How the owner says it is closed.
+        closed: String,
+    },
     /// A role name kitchn does not know.
     #[error("unknown role {0:?}")]
     UnknownRole(String),

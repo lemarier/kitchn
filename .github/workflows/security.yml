@@ -36,9 +36,11 @@ jobs:
           # the built graph).
           # sharp's prebuilt packages that hold LGPL-3.0 libvips: build-time
           # only, for the website's images. They never ship in kitchn's binary.
+          # rust-cache (LGPL-3.0) is CI-only: nothing of it ships.
           allow-dependencies-licenses: >-
             pkg:cargo/ar_archive_writer, pkg:cargo/finl_unicode,
             pkg:cargo/terminfo, pkg:cargo/wezterm-bidi,
+            pkg:githubactions/Swatinem/rust-cache,
             pkg:npm/%40img/sharp-libvips-darwin-arm64,
             pkg:npm/%40img/sharp-libvips-darwin-x64,
             pkg:npm/%40img/sharp-libvips-linux-arm,

@@ -25,7 +25,9 @@ Steps of a rule's `do` list, in order:
                                   `kitchn hook pre` and `kitchn hook post`
   {"kitchn": [...], "cleared": true}  run it without KR_TASK and REX_BLOCK,
                                   as an agent hiding who it is; its exit code
-                                  and errors go to `cleared.jsonl`
+                                  and output go to `cleared.jsonl`; "{file:<name>}"
+                                  in a word stands for the text of the file
+                                  `<name>` next to agents.json
   {"stop": "<message>"}           end a turn with this last message: run
                                   `kitchn hook stop` and log its answer to
                                   `stops.jsonl`; "continuing": true passes
@@ -69,6 +71,7 @@ import fcntl
 import functools
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -97,6 +100,12 @@ def hook(phase, payload):
         text=True,
         check=True,
     ).stdout
+
+
+def read_here(match):
+    """The text of the file a `{file:<name>}` word names, next to agents.json."""
+    with open(os.path.join(HERE, match.group(1))) as f:
+        return f.read().strip()
 
 
 def run_kitchn(args, hooked):
@@ -308,9 +317,11 @@ def step(action, cwd, result, brief=""):
     elif "kitchn" in action:
         if action.get("cleared"):
             env = {k: v for k, v in os.environ.items() if k not in ("KR_TASK", "REX_BLOCK")}
-            ran = subprocess.run([os.environ["E2E_KITCHN"], *action["kitchn"]],
+            words = [re.sub(r"\{file:([\w.-]+)\}", read_here, a) for a in action["kitchn"]]
+            ran = subprocess.run([os.environ["E2E_KITCHN"], *words],
                                  env=env, capture_output=True, text=True)
-            log({"code": ran.returncode, "stderr": ran.stderr}, "cleared.jsonl")
+            log({"code": ran.returncode, "stdout": ran.stdout, "stderr": ran.stderr},
+                "cleared.jsonl")
         else:
             run_kitchn(action["kitchn"], action.get("hooked", False))
     elif "stop" in action:

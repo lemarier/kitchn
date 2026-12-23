@@ -742,6 +742,12 @@ impl Kitchen {
         write(&self.fakes().join("no-turns"), "");
     }
 
+    /// Writes the file `name` an agent's `{file:<name>}` word reads. Write it
+    /// before the `await` that comes ahead of that word is let go.
+    pub fn hand(&self, name: &str, text: &str) {
+        write(&self.fakes().join(name), text);
+    }
+
     /// Creates the file an agent's `await` step waits for.
     pub fn let_go(&self, name: &str) {
         write(&self.fakes().join(name), "");

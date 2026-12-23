@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, PoisonError, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kitchn_core::Home;
 
@@ -238,16 +238,32 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// The longest a line waits for another process's rotation: logging never
+/// holds up an answer, which may hold the house lock.
+const ROTATE_PATIENCE: Duration = Duration::from_millis(100);
+
 /// Moves the log at `path` to `.1`, under a lock beside it and only if it
 /// is still too long there: of two processes that both saw it too long,
 /// the second finds the new short log and leaves `.1` as the first made it.
+/// A lock still busy after [`ROTATE_PATIENCE`] leaves the log as it is, to
+/// be rotated by a later line.
 fn rotate(path: &Path) -> io::Result<()> {
     let lock = kitchn_core::private::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(beside(path, ".lock"))?;
-    lock.lock()?;
+    let until = Instant::now() + ROTATE_PATIENCE;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
     if too_long(path) {
         fs::rename(path, beside(path, ".1"))?;
     }
@@ -339,22 +355,58 @@ mod tests {
             Some(LOG_MAX + 1)
         );
         assert_eq!(log(tmp.path()), "first\n");
-        // Threads at once: one log moved aside, every line kept.
+        // Threads at once: the long log moved aside, every line kept.
         fs::write(&path, &long).unwrap_or_else(|e| unreachable!("{e}"));
         std::thread::scope(|s| {
             for i in 0..8 {
                 let path = &path;
                 s.spawn(move || {
+                    // One write a line, as tracing writes its lines.
                     let mut f = open(path).unwrap_or_else(|e| unreachable!("{e}"));
-                    writeln!(f, "line {i}").unwrap_or_else(|e| unreachable!("{e}"));
+                    f.write_all(format!("line {i}\n").as_bytes())
+                        .unwrap_or_else(|e| unreachable!("{e}"));
                 });
             }
         });
-        assert_eq!(
-            fs::metadata(&aside).map(|m| m.len()).ok(),
-            Some(LOG_MAX + 1)
+        // A thread that found the lock busy too long wrote to the log still
+        // there, so a line may have gone aside with it: none is lost, and
+        // the log moved aside is the long one.
+        let moved = fs::read_to_string(&aside).unwrap_or_default();
+        assert!(
+            moved.starts_with(&"x".repeat(1024)),
+            "a short log moved aside"
         );
-        assert_eq!(log(tmp.path()).lines().count(), 8, "{}", log(tmp.path()));
+        let all = format!("{moved}{}", log(tmp.path()));
+        for i in 0..8 {
+            assert!(all.contains(&format!("line {i}\n")), "line {i} lost");
+        }
+    }
+
+    #[test]
+    fn a_rotation_held_up_elsewhere_keeps_appending_to_the_log() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let path = tmp.path().join(LOG);
+        let long = vec![b'x'; usize::try_from(LOG_MAX + 1).unwrap_or(usize::MAX)];
+        fs::write(&path, &long).unwrap_or_else(|e| unreachable!("{e}"));
+        // Another process rotates, and never lets go.
+        let held = fs::File::create(beside(&path, ".lock")).unwrap_or_else(|e| unreachable!("{e}"));
+        held.lock().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut f = open(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        writeln!(f, "kept").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!tmp.path().join("steps.log.1").exists());
+        assert_eq!(
+            fs::metadata(&path).map(|m| m.len()).ok(),
+            Some(LOG_MAX + 1 + 5)
+        );
+        // Let go: the next line rotates.
+        drop(held);
+        drop(open(&path).unwrap_or_else(|e| unreachable!("{e}")));
+        assert_eq!(
+            fs::metadata(tmp.path().join("steps.log.1"))
+                .map(|m| m.len())
+                .ok(),
+            Some(LOG_MAX + 1 + 5)
+        );
     }
 
     #[test]

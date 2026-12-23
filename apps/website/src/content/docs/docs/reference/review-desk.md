@@ -156,6 +156,36 @@ the board:
 - a merge or a close settles the reviews, and withdraws their open
   questions.
 
+## Reviews of your own pull requests
+
+On GitHub, kitchn also follows what people and review bots say on the pull
+request of each open cook. GitLab and Azure DevOps are not supported yet:
+there `kitchn fix --pr-threads` only shows the unresolved threads.
+
+- **Noticing.** The heartbeat's one status read per repository counts each
+  pull request's reviews and comments. Only when they change is the review
+  read, in one query. A read GitHub refuses is made at a later tick. An edited
+  comment changes no count, so it is seen at the next read.
+- **Points.** Each unresolved thread, review text and page comment is a
+  numbered point; an outdated thread is marked so. A bot's summary or
+  walkthrough is left out. New words in a thread open its point again.
+- **One round per review.** The sous-chef is told once and runs
+  `kitchn fix <task> --pr-threads`: a fresh agent fixes each point in new
+  commits on top, rejects it with a reason, or asks you. A fourth round needs
+  `--again`.
+- **The board** shows "review: 6 points, 4 fixed, 1 rejected, 1 asks you" on
+  the task.
+- **Replies.** Once every point is decided and the fixes are pushed,
+  `kitchn review reply` puts all the replies on the board as one question.
+  Only your own **post** sends them, never a relayed one, and it resolves the
+  threads. The review is read again first: if someone wrote since, in
+  one of the threads or a new one, or a fix is no longer on the pull request,
+  nothing is sent, and `kitchn review reply` asks again once all is settled. A reply whose answer from GitHub was lost is
+  looked for before it is ever sent again.
+
+The latest 100 threads, reviews and page comments are read, with what opened
+each thread and its latest 50 comments.
+
 ## Untrusted text
 
 Pull request text, its live state, the earlier review, threads and replies

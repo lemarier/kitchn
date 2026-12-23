@@ -326,7 +326,8 @@ time. A task left out makes the command exit 1, though the others landed.
 ### `kitchn fix`
 
 A fresh agent fixes a cook's branch from inspections, a review, pull request
-threads or your note. At most two rounds without `--again`.
+threads or your note. At most two rounds without `--again`, and three on
+the pull request's reviews.
 
 ```sh
 kitchn fix [options] <task>
@@ -336,10 +337,33 @@ kitchn fix [options] <task>
 | --- | --- |
 | `--agent <claude\|codex>` | Default: the cook's. |
 | `--from <task>` | A task whose output holds findings. Repeatable. |
-| `--pr-threads` | Add the open pull request's unresolved review threads. |
+| `--pr-threads` | What people and bots said on the open pull request. On GitHub: each point no round took yet, one round per review ([`kitchn review`](#kitchn-review)); without `--from`, no inspection is read. Elsewhere it adds the unresolved threads. |
 | `--note <text>` | A note from you. |
-| `--again` | Allow a third round or more. |
+| `--again` | Allow a third round or more (a fourth on reviews), and give a review's undecided points another. |
 | `--quick` | A mechanical order (rebase, squash, docs, report, tidy-up), given with `--note`: a fresh agent at the `quick` station (its agent when set, else the cook's) does only that, reads no findings (`--from` and `--pr-threads` are refused), starts no inspection, and counts as no fix round. |
+
+### `kitchn review`
+
+The points people and review bots made on a cook's pull request, and what
+became of each. GitHub only; GitLab and Azure DevOps are not supported yet.
+[Reviews of your own pull requests](/docs/reference/review-desk/#reviews-of-your-own-pull-requests)
+says how they are noticed and answered.
+
+```sh
+kitchn review <command> [--task <cook>]
+```
+
+| Command | Does |
+| --- | --- |
+| `list` | Each point: its number, place, author and state. |
+| `fixed <n> --commit <sha> [--note <text>]` | A commit of the branch settles it. The reply is "Fixed in <commit>." and the note. |
+| `reject <n> --why <text>` | It is not to be changed. The reply is the reason. |
+| `asks <n>` | It waits for your decision, asked with `kitchn ask`. |
+| `skip <n>` | It asks for nothing: no reply. |
+| `reply` | Asks you, on the board, to post every reply and resolve the threads. You and the sous-chef only. |
+
+`--task` defaults to the caller's own task. The cook, its sous-chef and you
+may decide; another worker may not.
 
 ### `kitchn reopen`
 

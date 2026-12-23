@@ -324,6 +324,7 @@ mod tests {
 
     fn pull(state: &str, passed: usize, running: usize, failed: &[&str]) -> Pull {
         Pull {
+            activity: crate::github_status::Activity::default(),
             change: crate::code_host::Change {
                 number: 11,
                 title: "Prices in euros".into(),

@@ -295,6 +295,15 @@ fn detail(home: &Home, m: &TaskMeta) -> String {
         Role::Drafter => m.extra_str("title"),
     };
     let base = d.unwrap_or_default();
+    let base = match m.role {
+        Role::Cook => [Some(base), crate::review::note(home, m)]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
+        Role::Expediter | Role::Inspector | Role::Gardener | Role::Commis | Role::Drafter => base,
+    };
     match (&m.branch, m.role) {
         (Some(b), Role::Cook) if base.is_empty() => b.clone(),
         (Some(b), Role::Cook) => format!("{base} · {b}"),
@@ -3084,6 +3093,28 @@ mod tests {
             read: StateRead::Read,
             paused: None,
         }
+    }
+
+    #[test]
+    fn a_cooks_detail_counts_its_review_and_stays_as_it_was_without_one() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "shop-i7", "role": "cook", "repo": "acme/shop", "root": "/r",
+            "agent": "claude", "pr": 12}))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let before = detail(&home, &meta);
+        assert!(!before.contains("review:"), "{before}");
+        let dir = home.task_dir(&meta.id);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let point = serde_json::json!({"n": 1, "id": "T1", "latest": "C1", "url": "",
+            "place": {"kind": "review"}, "said": [], "resolved": false,
+            "decision": {"kind": "asks"}});
+        let record = serde_json::json!({"pr": 12, "points": [point]});
+        std::fs::write(dir.join("review.json"), record.to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let after = detail(&home, &meta);
+        assert!(after.contains("review: 1 point, 1 asks you"), "{after}");
     }
 
     #[test]

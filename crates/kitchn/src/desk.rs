@@ -10,7 +10,9 @@
 //! each brief carries the change's live state, since the reviewer has no
 //! access to the code host ([`live`]);
 //! a settled review is posted as the owner's own only on their yes
-//! ([`post`]); and the heartbeat watches reviewed changes ([`watch`]).
+//! ([`post`]), and so are the replies to a review of the owner's own pull
+//! request ([`crate::review::reply`]); and the heartbeat watches reviewed
+//! changes ([`watch`]).
 
 pub mod draft;
 pub mod due;
@@ -264,12 +266,45 @@ pub fn note(meta: &TaskMeta, now: u64) -> Vec<String> {
     out
 }
 
+/// Question `only` (or the one open question) of the sous-chef `name`,
+/// while it is open.
+pub(crate) fn open_question(
+    home: &Home,
+    name: &str,
+    only: Option<u32>,
+) -> Option<kitchn_core::Question> {
+    let sous = crate::sous::task_id(name).ok()?;
+    let mut open: Vec<kitchn_core::Question> = kitchn_core::questions(home, &sous)
+        .into_iter()
+        .filter(kitchn_core::Question::is_open)
+        .collect();
+    match only {
+        Some(n) => open.into_iter().find(|q| q.n == n),
+        None if open.len() == 1 => open.pop(),
+        None => None,
+    }
+}
+
+/// Refuses to post on the answer to question `n` unless the owner gave it
+/// themselves: what goes out is their own words, so it is never relayed.
+pub(crate) fn owner_only(home: &Home, n: u32, by: AnswerBy) -> Result<()> {
+    match by {
+        AnswerBy::Owner => Ok(()),
+        AnswerBy::OwnerInChat | AnswerBy::SousChef => bail!(
+            "a post is never relayed: {} answers Q{n} on the board or in their own terminal; nothing posted",
+            crate::ask::owner(home)
+        ),
+    }
+}
+
 /// Whether question `only` (or the one open question) of the sous-chef
-/// `name` is the desk's (a post or a second-read offer), with the review
-/// it is about.
+/// `name` is the desk's (a post, a second-read offer or replies), with the
+/// task it is about.
 #[must_use]
 pub fn answered(home: &Home, name: &str, only: Option<u32>) -> Option<(u32, kitchn_core::TaskId)> {
-    post::answered(home, name, only).or_else(|| watch::answered(home, name, only))
+    post::answered(home, name, only)
+        .or_else(|| watch::answered(home, name, only))
+        .or_else(|| crate::review::reply::answered(home, name, only))
 }
 
 /// The numbers of the sous-chef `name`'s open desk questions.
@@ -303,6 +338,8 @@ pub fn answer(
         post::answer(home, name, n, text, by)
     } else if watch::answered(home, name, Some(n)).is_some() {
         watch::answer(home, rex, name, n, text, by.recorded())
+    } else if crate::review::reply::answered(home, name, Some(n)).is_some() {
+        crate::review::reply::answer(home, name, n, text, by)
     } else {
         bail!("Q{n} is not a review desk question")
     }
@@ -313,7 +350,7 @@ pub fn answer(
 ///
 /// # Errors
 /// When it is none of them.
-fn pick<'a>(text: &str, options: &'a [String]) -> Result<&'a str> {
+pub(crate) fn pick<'a>(text: &str, options: &'a [String]) -> Result<&'a str> {
     let said = text.trim().trim_end_matches('.').to_lowercase();
     let found = match said.parse::<usize>() {
         Ok(k) => k.checked_sub(1).and_then(|i| options.get(i)),

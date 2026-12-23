@@ -235,16 +235,7 @@ fn ask(home: &Home, slug: &str, meta: &TaskMeta, uncertain: Option<&str>) -> Res
 /// the post action, about a review whose record names it.
 #[must_use]
 pub fn answered(home: &Home, name: &str, only: Option<u32>) -> Option<(u32, TaskId)> {
-    let sous = crate::sous::task_id(name).ok()?;
-    let open: Vec<kitchn_core::Question> = kitchn_core::questions(home, &sous)
-        .into_iter()
-        .filter(kitchn_core::Question::is_open)
-        .collect();
-    let q = match only {
-        Some(n) => open.iter().find(|q| q.n == n)?,
-        None if open.len() == 1 => open.first()?,
-        None => return None,
-    };
+    let q = super::open_question(home, name, only)?;
     if q.action != Some(AskAction::Post) {
         return None;
     }
@@ -328,13 +319,7 @@ pub fn answer(home: &Home, name: &str, n: u32, text: &str, by: AnswerBy) -> Resu
     let (q, meta, request) = checked(home, name, n)?;
     let picked = super::pick(text, &q.options)?;
     if picked == POST {
-        match by {
-            AnswerBy::Owner => {}
-            AnswerBy::OwnerInChat | AnswerBy::SousChef => bail!(
-                "a post is never relayed: {} answers Q{n} on the board or in their own terminal; nothing posted",
-                crate::ask::owner(home)
-            ),
-        }
+        super::owner_only(home, n, by)?;
     }
     let by = by.recorded();
     match picked {

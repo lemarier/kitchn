@@ -435,14 +435,14 @@ fn ci_words(c: &Change) -> String {
 
 /// `text` without control characters but newlines and tabs: nothing in it
 /// can move the cursor or end the quote.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
         .collect()
 }
 
 /// At most `max` characters of `text`, marked when cut.
-fn clip_chars(text: &str, max: usize) -> String {
+pub(crate) fn clip_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{} …(cut)", text.get(..at).unwrap_or(text)),
         None => text.to_owned(),
@@ -450,7 +450,7 @@ fn clip_chars(text: &str, max: usize) -> String {
 }
 
 /// One line of a fact the pull request gave: its newlines folded.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -538,7 +538,7 @@ fn content(a: &Adopted, slug: &str, pull: &Pull, threads: &[Thread]) -> String {
 /// heading inside the quote (`#…`, or a setext underline of `=` or `-`) is
 /// escaped with a backslash, so the pull request's text never makes the
 /// brief's structure.
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     text.lines()
         .map(|l| {
             let bare = l.trim();
@@ -855,6 +855,14 @@ fn prepare(home: &Home, plan: &Plan<'_>, meta: &TaskMeta) -> Result<()> {
             m.released_at = Some(now_utc());
         })?;
         return Err(e.context(format!("PR #{} was not adopted", plan.adopted.number)));
+    }
+    // Unread, its threads come as news of the heartbeat's: said twice.
+    if let Err(e) = crate::review::round::adopted(home, meta, &plan.repo.host) {
+        crate::human::warn(&format!(
+            "PR #{}'s review points were not kept ({}): the heartbeat reads them",
+            plan.adopted.number,
+            crate::human::short(&e)
+        ));
     }
     home.update(&meta.id, |m| m.extra.remove(ADOPTING))?;
     let a = &plan.adopted;

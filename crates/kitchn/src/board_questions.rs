@@ -174,6 +174,9 @@ pub enum Action {
     Send { task: String, n: u32, text: String },
     /// Bring the asker's tab to the front.
     Focus,
+    /// Enter on a question to post with nothing picked: say to pick
+    /// first. Nothing is sent.
+    PickFirst(String),
     /// Leave the board.
     Quit,
 }
@@ -678,14 +681,15 @@ impl Inbox {
     }
 
     /// The row of `q`'s picker the cursor is on: the one picked on this
-    /// very question, else its draft, else its first option. A question to
-    /// post starts on none, so Enter alone never posts.
+    /// very question, else its draft, else its recommended option (★),
+    /// else its first. A question to post starts on none, so Enter alone
+    /// never posts.
     fn at(&self, q: &QuestionRow) -> Option<usize> {
         match &self.picked {
             Some(((task, n), i)) if *task == q.task && *n == q.n => Some(*i),
             Some(_) | None if !self.draft(q).is_empty() => Some(q.options.len()),
             Some(_) | None if q.action == Some(kitchn_core::AskAction::Post) => None,
-            Some(_) | None => Some(0),
+            Some(_) | None => Some(recommended(q)),
         }
     }
 
@@ -772,9 +776,10 @@ impl Inbox {
                 self.choose(&q, at.map_or(0, |at| at.saturating_add(1).min(typed)));
             }
             KeyCode::Enter => {
-                // Nothing picked yet: nothing to confirm.
+                // Nothing picked yet: nothing to confirm, and the board
+                // says what to do.
                 let Some(at) = at else {
-                    return Action::None;
+                    return Action::PickFirst(pick_first(&options));
                 };
                 let text = options.get(at).map_or_else(
                     || self.draft(&q).trim().to_owned(),
@@ -1297,6 +1302,26 @@ const MORE: &str = "more ▾";
 const WHY_ROWS: usize = 2;
 
 /// Whether a card `room` columns wide is on a phone.
+/// Where a question's picker starts: its recommended option (★), else
+/// its first.
+fn recommended(q: &QuestionRow) -> usize {
+    q.options
+        .iter()
+        .position(|o| o.starts_with("★ "))
+        .unwrap_or(0)
+}
+
+/// What Enter with nothing picked says: "pick post, edit or don't post
+/// first".
+fn pick_first(options: &[String]) -> String {
+    let names: Vec<&str> = options.iter().map(|o| o.trim_start_matches("★ ")).collect();
+    match names.split_last() {
+        None => "pick an answer first".to_owned(),
+        Some((only, [])) => format!("pick {only} first"),
+        Some((last, rest)) => format!("pick {} or {last} first", rest.join(", ")),
+    }
+}
+
 fn phone(room: usize) -> bool {
     room < usize::from(look::PHONE)
 }
@@ -2171,7 +2196,10 @@ mod tests {
         let qs = [post_question(14)];
         let mut inbox = Inbox::default();
         for _ in 0..4 {
-            assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+            assert_eq!(
+                press(&mut inbox, &qs, KeyCode::Enter),
+                Action::PickFirst("pick post, edit or don't post first".into())
+            );
             let rows = drawn(&inbox, &qs, 120, 30);
             assert!(inbox.confirming().is_none(), "Enter opened the box");
             assert!(!rows.iter().any(|r| r.contains('❯')), "{rows:#?}");
@@ -2196,15 +2224,49 @@ mod tests {
         let mut inbox = Inbox::default();
         press(&mut inbox, &[q33()], KeyCode::Char('1'));
         let qs = [post_question(14)];
-        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        let hint = Action::PickFirst("pick post, edit or don't post first".into());
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), hint);
         assert!(inbox.confirming().is_none());
         // Nor after the question before it was sent.
         let mut inbox = Inbox::default();
         assert!(matches!(confirm(&mut inbox, &[q33()]), Action::Send { .. }));
         for _ in 0..2 {
-            assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+            assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), hint);
         }
         assert!(inbox.confirming().is_none());
+    }
+
+    #[test]
+    fn an_ordinary_question_starts_on_its_recommended_option() {
+        let mut first = q(7, "Ship it?");
+        first.options = vec!["★ yes".into(), "no".into()];
+        first.parsed = false;
+        let mut second = q(8, "Which branch?");
+        second.options = vec!["main".into(), "★ next".into(), "none".into()];
+        second.parsed = false;
+        for (question, text) in [(first, "yes"), (second, "next")] {
+            let qs = [question];
+            let mut inbox = Inbox::default();
+            assert!(inbox.can_send(&qs[0]), "Enter has an answer at once");
+            assert_eq!(
+                confirm(&mut inbox, &qs),
+                Action::Send {
+                    task: "eu-sous".into(),
+                    n: qs[0].n,
+                    text: text.into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_pick_first_hint_names_the_options() {
+        assert_eq!(pick_first(&[]), "pick an answer first");
+        assert_eq!(pick_first(&["★ post".into()]), "pick post first");
+        assert_eq!(
+            pick_first(&["post".into(), "don't post".into()]),
+            "pick post or don't post first"
+        );
     }
 
     #[test]

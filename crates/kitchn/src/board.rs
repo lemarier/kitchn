@@ -2511,6 +2511,7 @@ impl App {
             InboxAction::None => {}
             InboxAction::Quit => return Step::Quit,
             InboxAction::Focus => self.bring_up("no terminal for this question"),
+            InboxAction::PickFirst(hint) => self.message = hint,
             InboxAction::Send { task, n, text } => {
                 // Off the list now; back only if the answer was not taken.
                 if let Some(snap) = self.snap.as_mut() {
@@ -3774,6 +3775,40 @@ mod tests {
             as_enter(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::SHIFT)).code,
             KeyCode::Char('m')
         );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn enter_on_a_post_question_with_nothing_picked_says_what_to_pick() {
+        let (_house, mut app) = demo_board(false);
+        let mut post = to_owner(14, None);
+        post.options = vec!["post".into(), "edit".into(), "don't post".into()];
+        post.action = Some(kitchn_core::AskAction::Post);
+        app.take(Snapshot {
+            questions: vec![post],
+            ..Snapshot::default()
+        });
+        app.view = View::Questions;
+        app.demo = None;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        app.answerer = std::sync::Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("sent".into())
+        });
+        for form in returns() {
+            let (refresh, _) = mpsc::channel();
+            app.key(form, &refresh);
+            assert_eq!(app.message, "pick post, edit or don't post first");
+            assert!(app.inbox.confirming().is_none());
+            assert!(!app.sending.busy());
+        }
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(
+            text.contains("pick post, edit or don't post first"),
+            "{text}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         crate::util::freeze_clock(None);
     }
 

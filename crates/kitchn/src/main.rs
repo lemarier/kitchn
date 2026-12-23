@@ -101,6 +101,7 @@ mod ssh_config;
 mod stack;
 mod stats;
 mod status;
+mod steps;
 mod sync;
 #[cfg(test)]
 #[path = "../../kitchn-core/src/test_exe.rs"]
@@ -2269,6 +2270,7 @@ fn main() -> ExitCode {
         }
         secure_home(&cli.command);
         if let Ok(home) = kitchn_core::Home::from_env() {
+            steps::init(&home);
             // What only passes text on, or becomes an agent, asks about no
             // pane and waits for none.
             if !matches!(cli.command, Command::Redact | Command::TabExec { .. }) {

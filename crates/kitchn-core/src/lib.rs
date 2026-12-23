@@ -60,7 +60,7 @@ pub use question::{
 pub use redact::{REDACTED, redact};
 pub use rex::{
     AgentProcess, Launch, Pane, PaneExit, PaneProcess, PaneProcessInfo, Place, ProgramStatus,
-    Recorded, Rex, RexCli, SplitDirection, StatusRecord,
+    Recorded, Rex, RexCli, SplitDirection, Standing, StatusRecord,
 };
 pub use runs::{
     Ended as RunEnded, Failed as RunFailed, Findings, Ledger as RunLedger, RunEntry, RunId,

@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{BlockId, Home, RexCli, TaskId, TaskMeta};
+use kitchn_core::{BlockId, Home, RexCli, Standing, TaskId, TaskMeta};
 
 /// Who runs a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,10 +305,28 @@ fn seats(home: &Home, rex: &RexCli) -> Result<Vec<(Seat, Place)>> {
             panes.push((Seat::Board(m.name), b, m.window));
         }
     }
+    // Only a pane that is still there can hold the caller: Rex is asked
+    // what runs in those alone, not in every pane a task ever recorded. Its
+    // list is one server's: a pane on another is asked about there.
+    let live = if panes.is_empty() {
+        BTreeSet::new()
+    } else {
+        rex.live_blocks()
+            .context("cannot tell who is calling: Rex does not list its panes; nothing changed")?
+    };
     let mut seats = Vec::with_capacity(panes.len());
     let mut unrecorded = Vec::new();
     for (seat, block, window) in panes {
+        match rex.standing(&block, &live).map_err(|e| unknown(&e))? {
+            Standing::Ask => {}
+            Standing::Gone => continue,
+            Standing::Unrecorded => {
+                unrecorded.push((seat, block.as_str().to_owned(), window));
+                continue;
+            }
+        }
         let runs = match rex.pane_process(&block) {
+            // Closed since it was listed, with no record to say so.
             Err(kitchn_core::Error::PaneUnrecorded { .. }) => {
                 unrecorded.push((seat, block.as_str().to_owned(), window));
                 continue;
@@ -711,6 +729,125 @@ mod tests {
         // A project folder with no record is no sous-chef's.
         fs::create_dir_all(tmp.path().join("sous/acme")).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(said(), "");
+    }
+
+    /// A house of `n` finished cooks, `acme-i0` to `acme-i<n-1>`, each in
+    /// pane `block:<i>`.
+    fn cooks(home: &Home, n: usize) {
+        for i in 0..n {
+            let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+                "id": format!("acme-i{i}"), "role": "cook", "repo": "acme/app",
+                "root": "/r", "agent": "claude", "block": format!("block:{i}"),
+                "done": {"at": "2026-12-18T00:00:00Z", "why": "finished"}
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+    }
+
+    /// A `rex` with one session holding `block:3` and the owner's pane,
+    /// where `block:3` runs pid 300.
+    const ONE_LIVE: &str = concat!(
+        r#"  'session ls --json') echo '{"sessions":[{"session_id":"session:1"}]}'; exit 0 ;;"#,
+        "\n",
+        r#"  'block ls -s session:1 --json --short=false') echo '{"blocks":[{"block_id":"block:3"},{"block_id":"block:mine"}]}'; exit 0 ;;"#,
+        "\n",
+        r#"  'block call -s block:3 -b block:3 process') echo '{"child":{"pid":300,"name":"zsh"}}'; exit 0 ;;"#,
+    );
+
+    #[test]
+    fn only_the_panes_still_there_are_asked_what_they_run() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cooks(&home, 200);
+        let rex = crate::test_rex::script(tmp.path(), ONE_LIVE);
+        let found = seats(&home, &rex).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(
+            found,
+            vec![(
+                Seat::Worker("acme-i3".into()),
+                Place {
+                    block: Some("block:3".into()),
+                    window: None,
+                    pid: Some(300),
+                }
+            )]
+        );
+        // Two listings and one question, however many panes were recorded.
+        let calls = crate::test_rex::calls(tmp.path());
+        assert_eq!(calls.lines().count(), 3, "{calls}");
+        assert_eq!(calls.matches("process").count(), 1, "{calls}");
+        // The worker in block:3 is known by its parents, whatever it forges.
+        let forged = Place {
+            block: Some("block:mine".into()),
+            ..Place::default()
+        };
+        assert_eq!(
+            seat(Some("acme-board"), &[310, 300, 1], &forged, &found),
+            Seat::Worker("acme-i3".into())
+        );
+    }
+
+    #[test]
+    fn a_worker_on_another_server_keeps_its_seat_though_this_one_does_not_list_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cooks(&home, 5);
+        let records = tmp.path().join("pane-servers");
+        std::fs::create_dir_all(&records).unwrap_or_else(|e| unreachable!("{e}"));
+        // block:0 has no record.
+        for (id, record) in [
+            ("1", "unix:///other"),
+            ("2", "unix:///mine"),
+            ("3", "unix:///mine"),
+            ("4", "absent\nunix:///mine"),
+        ] {
+            std::fs::write(records.join(id), record).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let other = r#"  '-S unix:///other block call -s block:1 -b block:1 process') echo '{"child":{"pid":100,"name":"claude"}}'; exit 0 ;;"#;
+        let rex = crate::test_rex::script(tmp.path(), &format!("{ONE_LIVE}\n{other}"))
+            .in_house(&home, Some("unix:///mine"));
+        let found = seats(&home, &rex).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let mut held: Vec<(Option<String>, Option<u32>)> =
+            found.iter().map(|(s, p)| (s.task(), p.pid)).collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [
+                (Some("acme-i0".into()), None),
+                (Some("acme-i1".into()), Some(100)),
+                (Some("acme-i3".into()), Some(300)),
+            ]
+        );
+        // The worker on the other server, its environment cleared.
+        assert_eq!(
+            seat(None, &[110, 100, 1], &Place::default(), &found),
+            Seat::Worker("acme-i1".into())
+        );
+        // Two listings, and one question for each pane that may be open.
+        let calls = crate::test_rex::calls(tmp.path());
+        assert_eq!(calls.lines().count(), 4, "{calls}");
+    }
+
+    #[test]
+    fn panes_rex_cannot_list_leave_no_seat_to_take() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        cooks(&home, 2);
+        // Sessions listed, but one session's panes are not.
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            r#"  'session ls --json') echo '{"sessions":[{"session_id":"session:1"}]}'; exit 0 ;;"#,
+        );
+        let said = seats(&home, &rex)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(
+            said.contains("cannot tell who is calling: Rex does not list its panes"),
+            "{said}"
+        );
+        assert!(!crate::test_rex::calls(tmp.path()).contains("process"));
     }
 
     #[test]

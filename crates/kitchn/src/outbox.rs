@@ -450,7 +450,10 @@ pub fn tell_sous(
     from.check(key)?;
     let dir = own_folder(home, sous)?;
     queue_in(&dir, key, from, text, None)?;
-    let Some(lock) = SousLock::take(&dir, LOCK_PATIENCE)? else {
+    let Some(lock) = crate::steps::timed(crate::steps::Step::SousLock, || {
+        SousLock::take(&dir, LOCK_PATIENCE)
+    })?
+    else {
         return Ok(Told::Queued);
     };
     let held = Held::by(&lock);
@@ -552,7 +555,10 @@ pub fn queue_busy(
 /// As [`tell_sous`].
 pub fn drain(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<usize> {
     let dir = own_folder(home, sous)?;
-    let Some(lock) = SousLock::take(&dir, LOCK_PATIENCE)? else {
+    let Some(lock) = crate::steps::timed(crate::steps::Step::SousLock, || {
+        SousLock::take(&dir, LOCK_PATIENCE)
+    })?
+    else {
         return Ok(0);
     };
     drain_held(home, rex, sous, &Held::by(&lock))

@@ -2956,12 +2956,17 @@ fn failure<'a>(stderr: &'a str, otherwise: &'a str) -> &'a str {
 /// when it printed its success line (a warning it gave is said too);
 /// `Err` when it did not, and the question is then not delivered.
 fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, String> {
+    use crate::steps::{self, Step};
+    let question = steps::question(task, Some(n));
+    steps::note(Step::BoardKey, 0, &question);
+    let began = std::time::Instant::now();
     let exe = std::env::current_exe().map_or_else(|_| "kitchn".into(), |p| p.display().to_string());
-    match Command::new(exe)
+    let ran = Command::new(exe)
         .args(answer_args(task, n, text))
         .env(crate::ask::ON_BOARD, "1")
-        .output()
-    {
+        .output();
+    steps::note(Step::BoardSent, steps::millis(began), &question);
+    match ran {
         Ok(out) => answer_outcome(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),

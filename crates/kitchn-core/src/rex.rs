@@ -204,6 +204,19 @@ pub struct RexCli {
     address: Arc<OnceLock<Option<RexServer>>>,
 }
 
+/// What is known of a pane from the list of a server's panes
+/// ([`RexCli::standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Listed, or on another server: Rex says the rest.
+    Ask,
+    /// Not there any more.
+    Gone,
+    /// Not listed, and kitchn has no record of its server: it may be alive
+    /// on another.
+    Unrecorded,
+}
+
 /// What [`RexCli::record_older_panes`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Recorded {
@@ -592,7 +605,7 @@ impl RexCli {
                 until: Some(Instant::now() + budget),
                 ..self.clone()
             };
-            let here = rex.all_block_ids()?;
+            let here = rex.live_blocks()?;
             let own = rex.server_of("")?;
             let mut all_answered = true;
             let mut lists: Vec<(RexServer, BTreeSet<String>)> = Vec::new();
@@ -600,7 +613,7 @@ impl RexCli {
                 if own.as_ref() == Some(&server) {
                     continue;
                 }
-                match rex.speaking_to(server.clone()).all_block_ids() {
+                match rex.speaking_to(server.clone()).live_blocks() {
                     Ok(listed) => lists.push((server, listed)),
                     Err(_) => all_answered = false,
                 }
@@ -638,26 +651,6 @@ impl RexCli {
             panes.set_converted()?;
         }
         Ok(Some(done))
-    }
-
-    /// The panes of every session on this client's server; an error unless
-    /// Rex lists those of each, so a pane that is not among them is not
-    /// there. A session closed since it was listed is an error too.
-    fn all_block_ids(&self) -> Result<BTreeSet<String>> {
-        let text = self.must("session ls", &["session", "ls", "--json"])?;
-        let sessions: Sessions = serde_json::from_str(&text).map_err(|e| Error::Rex {
-            command: "session ls".into(),
-            message: e.to_string(),
-        })?;
-        let mut all = BTreeSet::new();
-        for session in sessions.sessions {
-            let id = session.session_id;
-            all.extend(self.block_ids(&id)?.ok_or_else(|| Error::Rex {
-                command: "block ls".into(),
-                message: format!("does not list the panes of {id}"),
-            })?);
-        }
-        Ok(all)
     }
 
     /// Like [`RexCli::run`], but a failure is an error naming the command.
@@ -819,6 +812,62 @@ impl RexCli {
     pub fn focus(&self, block: &BlockId) -> Result<bool> {
         let b = block.as_str();
         Ok(self.run_on(b, &["focus", "-s", b, b])?.is_some())
+    }
+
+    /// Every pane on this client's server, in every session: one call for the sessions and
+    /// one per session, where asking about each pane kitchn ever recorded
+    /// would take one call per pane.
+    ///
+    /// # Errors
+    /// When `rex` fails, or a session's panes cannot be listed: a pane left
+    /// out could be the one a caller runs in. A session closed since it was
+    /// listed is an error too.
+    pub fn live_blocks(&self) -> Result<BTreeSet<String>> {
+        let text = self.must("session ls", &["session", "ls", "--json"])?;
+        let sessions: Sessions = serde_json::from_str(&text).map_err(|e| Error::Rex {
+            command: "session ls".into(),
+            message: e.to_string(),
+        })?;
+        let mut live = BTreeSet::new();
+        for s in sessions.sessions {
+            let text = self.must(
+                "block ls",
+                &[
+                    "block",
+                    "ls",
+                    "-s",
+                    &s.session_id,
+                    "--json",
+                    "--short=false",
+                ],
+            )?;
+            let listed: Listed<BlockRow> = serde_json::from_str(&text).map_err(|e| Error::Rex {
+                command: "block ls".into(),
+                message: e.to_string(),
+            })?;
+            live.extend(listed.blocks.into_iter().map(|b| b.block_id));
+        }
+        Ok(live)
+    }
+
+    /// What `live`, this client's [`RexCli::live_blocks`], tells of the pane
+    /// `block` with what is recorded of it, without asking Rex about it.
+    ///
+    /// # Errors
+    /// When its record cannot be read.
+    pub fn standing(&self, block: &BlockId, live: &BTreeSet<String>) -> Result<Standing> {
+        let b = block.as_str();
+        if live.contains(b) {
+            return Ok(Standing::Ask);
+        }
+        let Some(panes) = &self.panes else {
+            return Ok(Standing::Gone);
+        };
+        Ok(match panes.of(b)? {
+            Some(PaneRecord::On(on)) if self.address() != Some(&on) => Standing::Ask,
+            Some(PaneRecord::On(_) | PaneRecord::Closed | PaneRecord::Absent(_)) => Standing::Gone,
+            None => Standing::Unrecorded,
+        })
     }
 
     /// The id of the session with this label, if one exists.

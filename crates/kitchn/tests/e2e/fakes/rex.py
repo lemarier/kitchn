@@ -20,6 +20,12 @@ stand-in also ends once the test process is gone.
 `fake-restore <block>` (the tests' own call) stops a pane's process and
 leaves it a login shell, as Rex restores a pane after a restart.
 
+`fake-serve` (the tests' own too) runs inside a sous-chef's agent and a
+board's stand-in, as their child: each request the test writes to the
+pane's `run/<n>.json` (`argv`, `cwd`, `env` over the pane's, `unset`) runs
+as its child in turn, so the command has a parent process started in that
+pane, and what it did goes to `run/<n>.out.json`.
+
 Enter in a pane whose screen ends in an agent's prompt starts a turn, as
 in a real agent: `kitchn hook prompt` runs with the pane's environment. A
 file `no-turns` (next to this one) stops that: an agent that takes nothing.
@@ -232,10 +238,14 @@ def program_words(words):
 
 
 STANDIN = """
-import json, os, sys, time
+import json, os, subprocess, sys, time
 words, quit = sys.argv[2:], sys.argv[1] == "quit"
 home, block, nonce = (os.environ.get(k) for k in ("KR_HOME", "REX_BLOCK", "KR_BOARD_NONCE"))
 project = words[words.index("board") + 1] if "board" in words[:-1] else None
+if project and not quit:
+    # Runs what the test asks a board to run (`fake-serve`).
+    subprocess.Popen([os.environ["FAKE_REX_SERVE"], "fake-serve"], cwd=os.path.dirname(os.environ["FAKE_REX_SERVE"]),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 s = os.stat(words[0])
 modified = [s.st_mtime_ns // 10**9, s.st_mtime_ns % 10**9]
 build = {"exe": words[0], "file": {"inode": s.st_ino, "size": s.st_size, "modified": modified}}
@@ -273,7 +283,7 @@ def standin(words, env, cwd, quit=False):
     return subprocess.Popen(
         [sys.executable, "-c", STANDIN, "quit" if quit else "stay", *words],
         cwd=cwd if cwd and os.path.isdir(cwd) else None,
-        env=env,
+        env={**env, "FAKE_REX_SERVE": os.path.abspath(sys.argv[0])},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -504,9 +514,40 @@ def run(state, argv):
     raise Exit(2, err=f"fake rex: unsupported call: {' '.join(argv)}")
 
 
+def serve():
+    """`fake-serve`: runs the pane's requests as this process's children,
+    until the test process is gone."""
+    runs = os.path.join(os.environ["FAKE_REX_PANE"], "run")
+    os.makedirs(runs, exist_ok=True)
+    while harness_runs() and os.path.isdir(HERE):
+        for name in sorted(os.listdir(runs)):
+            if not name.endswith(".json") or name.endswith(".out.json"):
+                continue
+            path = os.path.join(runs, name)
+            out = path[: -len(".json")] + ".out.json"
+            if os.path.exists(out):
+                continue
+            with open(path) as f:
+                req = json.load(f)
+            env = dict(os.environ)
+            env.update(req.get("env", {}))
+            for k in req.get("unset", []):
+                env.pop(k, None)
+            ran = subprocess.run(req["argv"], cwd=req.get("cwd"), env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            with open(out + ".tmp", "w") as f:
+                json.dump({"code": ran.returncode, "stdout": ran.stdout,
+                           "stderr": ran.stderr}, f)
+            os.replace(out + ".tmp", out)
+        time.sleep(0.05)
+    return 0
+
+
 def main():
     global SERVER
     argv = sys.argv[1:]
+    if argv == ["fake-serve"]:
+        return serve()
     if argv[:1] == ["-S"]:
         SERVER, argv = argv[1], argv[2:]
     code, out, err = 0, "", ""

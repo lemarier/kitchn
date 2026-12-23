@@ -263,7 +263,7 @@ impl MemoryTab {
         };
         let home = Home::from_env();
         let caller = match &home {
-            Ok(h) => crate::memory::Caller::of(h, std::env::var("KR_TASK").ok().as_deref()),
+            Ok(h) => crate::memory::Caller::here(h),
             Err(e) => Err(anyhow::anyhow!("{e}")),
         };
         match authority(caller, project) {

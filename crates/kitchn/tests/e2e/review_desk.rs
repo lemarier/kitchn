@@ -396,7 +396,7 @@ fn neither_the_sous_chef_the_watcher_nor_an_unknown_caller_posts() {
             let mut all = vec!["answer", "--q", "1"];
             all.extend(args);
             all.extend(["shop-sous", text]);
-            let run = k.kitchn_from_pane(task, &pane, &all);
+            let run = k.kitchn_under(&pane, &[("KR_TASK", task)], &[], &all);
             refused(
                 &k,
                 &format!("{task} {args:?} {text}"),
@@ -429,7 +429,7 @@ fn the_owner_posts_on_the_board_and_the_sous_chef_hears_of_it() {
     let (sous_pane, board_pane) = sous_panes(&k);
 
     let run = k
-        .kitchn_from_pane("shop-board", &board_pane, &POST)
+        .kitchn_under(&board_pane, &[], &[], &POST)
         .ok("the owner's answer on the board");
     // The board reads this line as "sent".
     assert!(
@@ -470,9 +470,10 @@ fn a_relayed_no_closes_a_post_question_and_the_owner_s_no_reaches_the_sous_chef(
     let input = || k.pane(&sous_pane).map(|p| p.input()).unwrap_or_default();
 
     k.kitchn(&["expedite", "--post", "604"]).ok("ask to post");
-    k.kitchn_from_pane(
-        "shop-sous",
+    k.kitchn_under(
         &sous_pane,
+        &[],
+        &[],
         &["answer", "--relayed", "--q", "1", "shop-sous", "don't post"],
     )
     .ok("a relayed no");

@@ -230,37 +230,72 @@ impl Seat {
     }
 }
 
-/// Which seat a caller has, from its parent processes first, then its pane
-/// and tab, then its `KR_TASK`. `seats` are the panes kitchn started, each
+/// A sous-chef's or a board's seat that only the caller's environment
+/// claims: its `KR_TASK`, its `REX_BLOCK` or the tab that pane is in. Any
+/// process can set those, so only a parent process started in that pane
+/// gives the seat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unconfirmed(pub Seat);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let whose = match &self.0 {
+            Seat::Board(p) => format!("{p}'s board"),
+            Seat::Sous(p) => format!("{p}'s sous-chef"),
+            Seat::Worker(t) => t.clone(),
+            Seat::Owner => "the owner".to_owned(),
+        };
+        write!(
+            f,
+            "cannot tell who is calling: only its environment (KR_TASK or REX_BLOCK) \
+             says this process is {whose}'s, and no process started in their panes is \
+             its parent; nothing changed"
+        )
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+/// Which seat a caller has. A parent process started in a pane kitchn
+/// started gives that pane's seat. Without one, its pane and tab, then its
+/// `KR_TASK`, can name a worker's seat, which grants nothing, but never a
+/// sous-chef's or a board's. `seats` are the panes kitchn started, each
 /// with the seat it gives.
-#[must_use]
+///
+/// # Errors
+/// When the pane, tab or `KR_TASK` alone names a sous-chef's or a board's
+/// seat ([`Unconfirmed`]): a worker's process detached from its pane would
+/// otherwise pass for one by setting them.
 pub fn seat(
     kr_task: Option<&str>,
     ancestors: &[u32],
     here: &Place,
     seats: &[(Seat, Place)],
-) -> Seat {
+) -> std::result::Result<Seat, Unconfirmed> {
     let find = |on: &dyn Fn(&Place) -> bool| seats.iter().find(|(_, p)| on(p));
     // Process 1 is everyone's ancestor.
     let under = |p: &Place| p.pid.is_some_and(|pid| pid > 1 && ancestors.contains(&pid));
+    if let Some((seat, _)) = find(&under) {
+        return Ok(seat.clone());
+    }
     let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
-    if let Some((seat, _)) = find(&under).or_else(|| find(&|p| same(&p.block, &here.block))) {
-        return seat.clone();
-    }
     // A pane split in a tab kitchn opened is an agent's, never the owner's.
-    if let Some((seat, _)) = find(&|p| same(&p.window, &here.window)) {
-        return match seat {
-            Seat::Board(p) | Seat::Sous(p) => Seat::Sous(p.clone()),
-            Seat::Worker(_) | Seat::Owner => seat.clone(),
-        };
-    }
-    match kr_task.filter(|t| !t.is_empty()) {
-        None => Seat::Owner,
-        Some(t) => match (t.strip_suffix("-sous"), t.strip_suffix("-board")) {
-            (Some(p), _) => Seat::Sous(p.to_owned()),
-            (None, Some(p)) => Seat::Board(p.to_owned()),
-            (None, None) => Seat::Worker(t.to_owned()),
-        },
+    let claimed = find(&|p| same(&p.block, &here.block))
+        .or_else(|| find(&|p| same(&p.window, &here.window)))
+        .map(|(seat, _)| seat.clone())
+        .or_else(|| {
+            kr_task.filter(|t| !t.is_empty()).map(|t| {
+                match (t.strip_suffix("-sous"), t.strip_suffix("-board")) {
+                    (Some(p), _) => Seat::Sous(p.to_owned()),
+                    (None, Some(p)) => Seat::Board(p.to_owned()),
+                    (None, None) => Seat::Worker(t.to_owned()),
+                }
+            })
+        });
+    match claimed {
+        None => Ok(Seat::Owner),
+        Some(worker @ Seat::Worker(_)) => Ok(worker),
+        Some(lead @ (Seat::Board(_) | Seat::Sous(_) | Seat::Owner)) => Err(Unconfirmed(lead)),
     }
 }
 
@@ -427,7 +462,7 @@ pub fn my_seat(home: &Home, rex: &RexCli) -> Result<Seat> {
         &crate::procs::my_ancestors()?,
         &here,
         &seats(home, rex)?,
-    ))
+    )?)
 }
 
 /// Refuses a worker: `what` is the owner's and the sous-chef's.
@@ -511,13 +546,16 @@ mod tests {
                 block: block.map(Into::into),
                 ..Place::default()
             };
-            seat(None, ancestors, &here, &seats)
+            seat(None, ancestors, &here, &seats).ok()
         };
         // Its environment cleared, a worker is known by its parents.
-        assert_eq!(who(&[90, 71, 1], None), Seat::Worker("a".into()));
-        assert_eq!(who(&[90, 1], Some("block:2")), Seat::Worker("b".into()));
-        assert_eq!(who(&[90, 1], Some("block:mine")), Seat::Owner);
-        assert_eq!(who(&[90, 1], None), Seat::Owner);
+        assert_eq!(who(&[90, 71, 1], None), Some(Seat::Worker("a".into())));
+        assert_eq!(
+            who(&[90, 1], Some("block:2")),
+            Some(Seat::Worker("b".into()))
+        );
+        assert_eq!(who(&[90, 1], Some("block:mine")), Some(Seat::Owner));
+        assert_eq!(who(&[90, 1], None), Some(Seat::Owner));
     }
 
     #[test]
@@ -672,36 +710,79 @@ mod tests {
     fn a_seat_is_known_by_parents_then_pane_then_kr_task() {
         let at = |task, parents: &[u32], here: &Place| seat(task, parents, here, &seated());
         let nowhere = Place::default();
-        let worker = Seat::Worker("acme-i7".into());
-        let sous = Seat::Sous("acme".into());
-        let board = Seat::Board("acme".into());
+        let worker = Ok(Seat::Worker("acme-i7".into()));
         // The environment cleared, or forged as the board's: parents decide.
         assert_eq!(at(None, &[650, 700, 1], &nowhere), worker);
         let forged = place("block:b1", "window:s");
         assert_eq!(at(Some("acme-board"), &[700, 1], &forged), worker);
-        assert_eq!(at(Some("acme-board"), &[120, 100, 1], &forged), sous);
-        assert_eq!(at(None, &[210, 200, 1], &nowhere), board);
-        // No parent known: the pane, whatever KR_TASK says.
-        assert_eq!(at(None, LOOSE, &place("block:c7", "window:t7")), worker);
-        assert_eq!(at(Some("acme-sous"), LOOSE, &forged), board);
         assert_eq!(
-            at(Some("acme-board"), LOOSE, &place("block:s1", "window:s")),
-            sous
+            at(Some("acme-board"), &[120, 100, 1], &forged),
+            Ok(Seat::Sous("acme".into()))
         );
-        // A pane split beside a worker or beside the board.
+        assert_eq!(
+            at(None, &[210, 200, 1], &nowhere),
+            Ok(Seat::Board("acme".into()))
+        );
+        // No parent known: a worker's pane or tab, whatever KR_TASK says.
+        assert_eq!(at(None, LOOSE, &place("block:c7", "window:t7")), worker);
+        assert_eq!(
+            at(Some("acme-board"), LOOSE, &place("block:c7", "x")),
+            worker
+        );
         assert_eq!(at(None, LOOSE, &place("block:n", "window:t7")), worker);
-        assert_eq!(at(None, LOOSE, &place("block:n", "window:s")), sous);
         // Neither: KR_TASK, and without one the owner's terminal.
         assert_eq!(
             at(Some("acme-i8"), LOOSE, &nowhere),
-            Seat::Worker("acme-i8".into())
+            Ok(Seat::Worker("acme-i8".into()))
         );
-        assert_eq!(at(Some("acme-sous"), LOOSE, &nowhere), sous);
-        assert_eq!(at(None, LOOSE, &nowhere), Seat::Owner);
-        assert_eq!(at(Some(""), LOOSE, &nowhere), Seat::Owner);
+        assert_eq!(at(None, LOOSE, &nowhere), Ok(Seat::Owner));
+        assert_eq!(at(Some(""), LOOSE, &nowhere), Ok(Seat::Owner));
         assert_eq!(
             at(None, LOOSE, &place("block:mine", "window:mine")),
-            Seat::Owner
+            Ok(Seat::Owner)
+        );
+    }
+
+    #[test]
+    fn only_a_parent_process_gives_a_sous_chef_s_or_board_s_seat() {
+        let board = Seat::Board("acme".into());
+        let sous = Seat::Sous("acme".into());
+        let nowhere = Place::default();
+        // A worker's process detached from its pane, REX_BLOCK forged as a
+        // live board's or sous-chef's pane, or as a pane in their tab.
+        for (task, here, claimed) in [
+            (None, place("block:b1", "window:s"), &board),
+            (Some("acme-board"), place("block:b1", "window:s"), &board),
+            (Some("acme-sous"), place("block:b1", "window:s"), &board),
+            (None, place("block:s1", "window:s"), &sous),
+            (None, place("block:n", "window:s"), &sous),
+            // REX_BLOCK cleared, KR_TASK forged.
+            (Some("acme-board"), nowhere.clone(), &board),
+            (Some("acme-sous"), nowhere.clone(), &sous),
+            (
+                Some("other-board"),
+                nowhere.clone(),
+                &Seat::Board("other".into()),
+            ),
+        ] {
+            let said = seat(task, LOOSE, &here, &seated());
+            assert_eq!(said, Err(Unconfirmed(claimed.clone())), "{task:?} {here:?}");
+            let text = said.map_err(|e| e.to_string());
+            assert!(
+                text.as_ref()
+                    .is_err_and(|e| e.starts_with("cannot tell who is calling")),
+                "{text:?}"
+            );
+        }
+        // A parent process started in the board's pane gives its seat.
+        assert_eq!(
+            seat(Some("acme-board"), &[210, 200, 1], &nowhere, &seated()),
+            Ok(board)
+        );
+        // A pane whose process Rex names as process 1 proves nothing.
+        assert_eq!(
+            seat(None, &[5, 1], &place("block:c9", "window:t9"), &seated()),
+            Ok(Seat::Worker("acme-i9".into()))
         );
     }
 
@@ -784,7 +865,7 @@ mod tests {
         };
         assert_eq!(
             seat(Some("acme-board"), &[310, 300, 1], &forged, &found),
-            Seat::Worker("acme-i3".into())
+            Ok(Seat::Worker("acme-i3".into()))
         );
     }
 
@@ -822,7 +903,7 @@ mod tests {
         // The worker on the other server, its environment cleared.
         assert_eq!(
             seat(None, &[110, 100, 1], &Place::default(), &found),
-            Seat::Worker("acme-i1".into())
+            Ok(Seat::Worker("acme-i1".into()))
         );
         // Two listings, and one question for each pane that may be open.
         let calls = crate::test_rex::calls(tmp.path());

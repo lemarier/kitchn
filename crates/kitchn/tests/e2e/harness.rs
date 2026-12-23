@@ -658,6 +658,58 @@ impl Kitchen {
         Run::from(&output_within(self.cmd().env("KR_TASK", task).args(args)))
     }
 
+    /// Runs `kitchn args` as a process a worker left running outside its
+    /// pane would: under no pane, `REX_BLOCK` unset, `KR_TASK` set to `task`.
+    pub fn kitchn_detached(&self, task: &str, args: &[&str]) -> Run {
+        Run::from(&output_within(
+            self.cmd()
+                .env_remove("REX_BLOCK")
+                .env("KR_TASK", task)
+                .args(args),
+        ))
+    }
+
+    /// Runs `kitchn args` as a child of the process in the pane `block` (a
+    /// sous-chef's agent or a board, which `rex fake-serve` runs for), with
+    /// that pane's environment, `env` over it and `unset` removed: a caller
+    /// with a parent process started in that pane.
+    pub fn kitchn_under(
+        &self,
+        block: &str,
+        env: &[(&str, &str)],
+        unset: &[&str],
+        args: &[&str],
+    ) -> Run {
+        let pane = self
+            .pane(block)
+            .unwrap_or_else(|| unreachable!("no pane {block}"));
+        let runs = pane.dir.join("run");
+        fs::create_dir_all(&runs).unwrap_or_else(|e| unreachable!("{e}"));
+        let n = fs::read_dir(&runs).map_or(0, Iterator::count);
+        let request = runs.join(format!("{n:04}.json"));
+        let mut command = vec![env!("CARGO_BIN_EXE_kitchn")];
+        command.extend(args);
+        let env: serde_json::Map<String, Value> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), json!(v)))
+            .collect();
+        let body = json!({"argv": command, "cwd": self.repo, "env": env, "unset": unset});
+        let tmp = runs.join(format!("{n:04}.tmp"));
+        write(&tmp, &body.to_string());
+        fs::rename(&tmp, &request).unwrap_or_else(|e| unreachable!("{e}"));
+        let out = runs.join(format!("{n:04}.out.json"));
+        let done = wait_for("the pane's process to run kitchn", || {
+            fs::read_to_string(&out).ok()
+        });
+        let done: Value = serde_json::from_str(&done).unwrap_or_else(|e| unreachable!("{e}"));
+        let text = |k: &str| done[k].as_str().unwrap_or_default().to_owned();
+        Run {
+            stdout: text("stdout"),
+            stderr: text("stderr"),
+            code: done["code"].as_i64().and_then(|c| i32::try_from(c).ok()),
+        }
+    }
+
     /// Runs `kitchn args` as `task` from the pane `block`.
     pub fn kitchn_from_pane(&self, task: &str, block: &str, args: &[&str]) -> Run {
         Run::from(&output_within(

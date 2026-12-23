@@ -448,6 +448,12 @@ def main():
             capture_output=True,
             text=True,
         )
+    # A sous-chef runs what the test asks it to (`rex fake-serve`), as its
+    # child: the pane's process keeps this pid through the exec below.
+    if os.environ.get("KR_TASK", "").endswith("-sous"):
+        subprocess.Popen([os.path.join(HERE, "rex"), "fake-serve"], cwd=HERE,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
     # Idle until its pane closes, as a process named like the agent.
     os.execv(shutil.which("sleep"), [NAME, "86400"])
 

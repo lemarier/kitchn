@@ -33,10 +33,16 @@ function draw(term: Terminal, screen: string): void {
 
 /**
  * Mounts `rec` in `host`, scaled to fill its width, and plays it in a loop
- * (only its last frame when the reader prefers reduced motion). Returns
- * false when no WebGL context is available: the poster stays.
+ * (only its last frame when the reader prefers reduced motion). The loop
+ * lasts the scene's `seconds`, so every pane of a scene starts again
+ * together. Returns false when no WebGL context is available: the poster
+ * stays.
  */
-export function play(host: HTMLElement, rec: Recording, fontSize = 14): boolean {
+export function play(
+  host: HTMLElement,
+  rec: Recording,
+  { seconds = 0, fontSize = 14 }: { seconds?: number; fontSize?: number } = {},
+): boolean {
   const term = new Terminal({
     cols: rec.cols,
     rows: rec.rows,
@@ -112,7 +118,7 @@ export function play(host: HTMLElement, rec: Recording, fontSize = 14): boolean 
     draw(term, frame[1]);
     told(frame[0]);
     const next = frames[index + 1];
-    const wait = next ? next[0] - frame[0] : HOLD_SECONDS;
+    const wait = next ? next[0] - frame[0] : Math.max(seconds, last[0]) - frame[0] + HOLD_SECONDS;
     timer = window.setTimeout(() => start(next ? index + 1 : 0), wait * 1000);
   };
   still.addEventListener("change", () => start(0));

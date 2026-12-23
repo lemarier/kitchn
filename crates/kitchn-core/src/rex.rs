@@ -455,6 +455,41 @@ impl RexCli {
         Ok(self.run(&["focus", "-s", b, b])?.is_some())
     }
 
+    /// Every pane Rex has, in every session: one call for the sessions and
+    /// one per session, where asking about each pane kitchn ever recorded
+    /// would take one call per pane.
+    ///
+    /// # Errors
+    /// When `rex` fails, or a session's panes cannot be listed: a pane left
+    /// out could be the one a caller runs in.
+    pub fn live_blocks(&self) -> Result<BTreeSet<String>> {
+        let text = self.must("session ls", &["session", "ls", "--json"])?;
+        let sessions: Sessions = serde_json::from_str(&text).map_err(|e| Error::Rex {
+            command: "session ls".into(),
+            message: e.to_string(),
+        })?;
+        let mut live = BTreeSet::new();
+        for s in sessions.sessions {
+            let text = self.must(
+                "block ls",
+                &[
+                    "block",
+                    "ls",
+                    "-s",
+                    &s.session_id,
+                    "--json",
+                    "--short=false",
+                ],
+            )?;
+            let listed: Listed<BlockRow> = serde_json::from_str(&text).map_err(|e| Error::Rex {
+                command: "block ls".into(),
+                message: e.to_string(),
+            })?;
+            live.extend(listed.blocks.into_iter().map(|b| b.block_id));
+        }
+        Ok(live)
+    }
+
     /// The id of the session with this label, if one exists.
     ///
     /// # Errors
@@ -760,6 +795,18 @@ struct Opened<'a> {
 #[derive(Deserialize)]
 struct Listed<T> {
     blocks: Vec<T>,
+}
+
+/// `rex session ls --json`.
+#[derive(Deserialize)]
+struct Sessions {
+    sessions: Vec<SessionRow>,
+}
+
+/// One session in `rex session ls --json`.
+#[derive(Deserialize)]
+struct SessionRow {
+    session_id: String,
 }
 
 /// One pane in `rex block ls --json`.

@@ -161,8 +161,6 @@ pub struct Pending {
     pub ask: String,
     /// The answer Enter sends.
     pub text: String,
-    /// Whether it is the typed answer (its draft goes once it is sent).
-    typed: bool,
 }
 
 /// What a key asks the board to do.
@@ -592,9 +590,15 @@ impl Inbox {
         self.confirm = None;
     }
 
-    /// Lists question `n` of `task` again, after its answer was not sent.
+    /// Lists question `n` of `task` again, after its answer was not sent,
+    /// its draft as it was.
     pub fn unsent(&mut self, task: &str, n: u32) {
         self.sent.remove(&(task.to_owned(), n));
+    }
+
+    /// Forgets the draft of question `n` of `task`, once its answer is sent.
+    pub fn answered(&mut self, task: &str, n: u32) {
+        self.drafts.remove(&(task.to_owned(), n));
     }
 
     /// Keeps the selection on the list after it changed.
@@ -792,7 +796,6 @@ impl Inbox {
                         task: q.task,
                         n: q.n,
                         text,
-                        typed: at >= typed,
                     });
                 }
             }
@@ -835,9 +838,8 @@ impl Inbox {
                 let Some(p) = self.confirm.take() else {
                     return Action::None;
                 };
-                if p.typed {
-                    self.drafts.remove(&(p.task.clone(), p.n));
-                }
+                // The draft stays until the answer is sent: one not sent
+                // comes back with its text.
                 self.sent.insert((p.task.clone(), p.n));
                 self.picked = None;
                 Action::Send {
@@ -1769,7 +1771,6 @@ mod tests {
                 n: 33,
                 ask: "Make the announcements part of kitchn, for every user?".into(),
                 text: "yes, after the switch-over".into(),
-                typed: false,
             })
         );
         // On a small screen the box still says exactly what Enter sends.
@@ -2432,6 +2433,33 @@ mod tests {
             press(&mut Inbox::default(), &[], KeyCode::Esc),
             Action::Quit
         );
+    }
+
+    #[test]
+    fn a_typed_answer_stays_until_it_is_sent() {
+        let qs = [q(1, "Which name?")];
+        let mut inbox = Inbox::default();
+        for c in "acme".chars() {
+            press(&mut inbox, &qs, KeyCode::Char(c));
+        }
+        assert_eq!(press(&mut inbox, &qs, KeyCode::Enter), Action::None);
+        drawn(&inbox, &qs, 120, 36);
+        assert_eq!(
+            press(&mut inbox, &qs, KeyCode::Enter),
+            Action::Send {
+                task: qs[0].task.clone(),
+                n: 1,
+                text: "acme".into()
+            }
+        );
+        // Not sent: the question comes back with its text.
+        inbox.unsent(&qs[0].task, 1);
+        assert_eq!(inbox.draft(&qs[0]), "acme");
+        // Another question's answer leaves it; its own sent answer clears it.
+        inbox.answered(&qs[0].task, 2);
+        assert_eq!(inbox.draft(&qs[0]), "acme");
+        inbox.answered(&qs[0].task, 1);
+        assert_eq!(inbox.draft(&qs[0]), "");
     }
 
     #[test]

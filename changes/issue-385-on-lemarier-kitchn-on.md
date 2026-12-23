@@ -5,3 +5,4 @@
 - A board question starts on its recommended option, so Enter answers it;
   on a review to post, Enter with nothing picked says to pick post, edit or
   don't post first.
+- An answer typed on the board and not sent comes back with its text.

@@ -2545,8 +2545,9 @@ impl App {
             return;
         }
         for answer in ended {
-            if answer.outcome.is_err() {
-                self.inbox.unsent(&answer.task, answer.n);
+            match &answer.outcome {
+                Ok(_) => self.inbox.answered(&answer.task, answer.n),
+                Err(_) => self.inbox.unsent(&answer.task, answer.n),
             }
             self.outcomes.push(answer.outcome);
         }

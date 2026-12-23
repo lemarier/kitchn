@@ -121,6 +121,7 @@ mod warm;
 mod watch;
 mod workspace;
 
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -2270,6 +2271,11 @@ fn main() -> ExitCode {
         secure_home(&cli.command);
         if let Ok(home) = kitchn_core::Home::from_env() {
             steps::init(&home);
+            // What only passes text on, or becomes an agent, asks about no
+            // pane and waits for none.
+            if !matches!(cli.command, Command::Redact | Command::TabExec { .. }) {
+                record_older_panes(&home);
+            }
             github_budget::keep_in(home);
         }
         let verbose = cli.verbose;
@@ -2317,6 +2323,40 @@ fn secure_home(command: &Command) {
             home.root().display()
         );
     }
+}
+
+/// The longest Rex's answers about older panes may hold up a command.
+const OLDER_PANES_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Records the panes this house had before kitchn kept their servers, and
+/// logs what it did. Not done now, those panes read as unknown until it is,
+/// so the command goes on.
+fn record_older_panes(home: &kitchn_core::Home) {
+    if !home.root().is_dir() {
+        return;
+    }
+    let running = |older: &BTreeSet<String>, listed: &BTreeSet<String>| {
+        let scan = proc_env::started_in(older, listed).filter(|scan| scan.complete)?;
+        Some(scan.started.into_iter().map(|(block, _)| block).collect())
+    };
+    let rex = kitchn_core::RexCli::from_env();
+    let (level, text) = match rex.record_older_panes(home, OLDER_PANES_BUDGET, running) {
+        Ok(Some(done)) if done.open + done.closed > 0 => (
+            watch::EventLevel::Info,
+            format!(
+                "recorded the Rex server of older panes: {} open, {} closed, {} not known",
+                done.open, done.closed, done.unknown
+            ),
+        ),
+        Ok(_) => return,
+        Err(e) => (
+            watch::EventLevel::Warn,
+            format!("the Rex server of older panes is not recorded yet: {e}"),
+        ),
+    };
+    // The log is where a later look finds it; without one, the calls about
+    // those panes say why themselves.
+    let _ = watch::append_event(home, level, &text);
 }
 
 #[cfg(test)]

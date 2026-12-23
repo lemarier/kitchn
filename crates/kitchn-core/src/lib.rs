@@ -13,6 +13,7 @@ mod error;
 mod home;
 mod identity;
 mod memory;
+mod pane_server;
 pub mod private;
 mod question;
 mod redact;
@@ -49,6 +50,7 @@ pub use memory::{
     MemoryFile, Proposal, ProposalId, RunStart as ContextRunStart, RunState as ContextRunState,
     entry_line, line_diff, valid_project,
 };
+pub use pane_server::RexServer;
 pub use question::{
     AskAction, Asking, IncidentRef, Pick, Question, answer, answer_open as answer_open_questions,
     ask, ask_held, claim as claim_answer, delivered as answer_delivered, not_answered,
@@ -57,8 +59,8 @@ pub use question::{
 };
 pub use redact::{REDACTED, redact};
 pub use rex::{
-    AgentProcess, Launch, Pane, PaneExit, PaneProcess, PaneProcessInfo, Place, ProgramStatus, Rex,
-    RexCli, SplitDirection, StatusRecord,
+    AgentProcess, Launch, Pane, PaneExit, PaneProcess, PaneProcessInfo, Place, ProgramStatus,
+    Recorded, Rex, RexCli, SplitDirection, Standing, StatusRecord,
 };
 pub use runs::{
     Ended as RunEnded, Failed as RunFailed, Findings, Ledger as RunLedger, RunEntry, RunId,

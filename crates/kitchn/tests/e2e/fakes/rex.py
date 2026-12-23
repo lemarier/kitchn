@@ -25,10 +25,18 @@ in a real agent: `kitchn hook prompt` runs with the pane's environment. A
 file `no-turns` (next to this one) stops that: an agent that takes nothing.
 Keys are appended to `panes/<n>/keys` by name.
 
+As Rex, it speaks for one server a call: `-S <server>`, else `REX_SERVER`,
+else its default one. Sessions and panes belong to the server they opened
+on, and any other server says "not found" of them. A pane gets the
+environment of its server (`pane-env.json`), which is not told its own
+address, plus its `--env`. A server listed in `stopped` answers nothing
+(exit 4).
+
 Calls whose words start with a line of `refuse` (next to it) exit 1, as a
 Rex that refuses them would. Calls whose words start with a line of
 `unanswered` exit 0 and print nothing, doing nothing: a Rex whose answer
-was lost, so kitchn cannot tell whether a pane opened. Anything it does not
+was lost, so kitchn cannot tell whether a pane opened. Those of `lost` do
+what they say but print nothing. Anything it does not
 know exits 2 and says so.
 """
 
@@ -47,6 +55,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(HERE, "state.json")
 CALLS = os.path.join(HERE, "calls.jsonl")
 PANES = os.path.join(HERE, "panes")
+DEFAULT_SERVER = "unix:///default/rex.sock"
+SERVER = os.environ.get("REX_SERVER") or DEFAULT_SERVER
 OSC = re.compile(r"\x1b\]7501;([^\x1b\x07]*)(?:\x1b\\|\x07)")
 ESCAPES = re.compile(r"\x1b\][^\x1b\x07]*(?:\x1b\\|\x07)|\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -70,6 +80,11 @@ def save(state):
     with open(tmp, "w") as f:
         json.dump(state, f, indent=1)
     os.replace(tmp, STATE)
+
+
+def here(row):
+    """Whether a session or pane is on the server this call speaks to."""
+    return row.get("server", DEFAULT_SERVER) == SERVER
 
 
 def fresh(state, kind):
@@ -116,20 +131,20 @@ def options(args, name):
 def session_of(state, target):
     if target is None:
         raise Exit(2, err="fake rex: no -s target")
-    for s in state["sessions"]:
+    for s in filter(here, state["sessions"]):
         if target in (s["session_id"], s["label"]):
             return s["session_id"]
-    for w in state["windows"]:
+    for w in filter(here, state["windows"]):
         if w["window_id"] == target:
             return w["session_id"]
-    for b in state["blocks"]:
+    for b in filter(here, state["blocks"]):
         if b["block_id"] == target:
             return b["session_id"]
     raise Exit(3, err=f"session target not found: {target}")
 
 
 def block(state, target):
-    for b in state["blocks"]:
+    for b in filter(here, state["blocks"]):
         if b["block_id"] == target:
             return b
     raise Exit(3, err=f"block target not found: {target}")
@@ -194,6 +209,7 @@ def launch(state, session, window, label, args):
     state["blocks"].append(
         {
             "block_id": block_id,
+            "server": SERVER,
             "session_id": session,
             "window_id": window,
             "label": label,
@@ -381,16 +397,20 @@ def run(state, argv):
         raise Exit(1, err="fake rex: refused")
     if listed("unanswered", argv):
         raise Exit(0)
+    if listed("stopped", [SERVER]):
+        raise Exit(4, err=f"no Rex server is running at {SERVER}")
+    if argv == ["whoami", "--json"]:
+        return {"endpoint": SERVER}
     cmd, args = argv[:1], argv[1:]
     s, args = option(args, "-s")
     if cmd == ["session"] and args[:1] in (["list"], ["ls"]):
-        return {"sessions": [dict(x) for x in state["sessions"]]}
+        return {"sessions": [dict(x) for x in filter(here, state["sessions"])]}
     if cmd == ["new"]:
         title, args = option(args[1:], "--window")
-        session = {"session_id": fresh(state, "session"), "label": argv[1]}
+        session = {"session_id": fresh(state, "session"), "label": argv[1], "server": SERVER}
         state["sessions"].append(session)
         window = {"window_id": fresh(state, "window"), "label": title or argv[1]}
-        window["session_id"] = session["session_id"]
+        window.update(session_id=session["session_id"], server=SERVER)
         state["windows"].append(window)
         b = launch(state, session["session_id"], window["window_id"], "", args)
         return {
@@ -400,7 +420,7 @@ def run(state, argv):
     if cmd == ["window"] and args[:1] == ["new"]:
         session = session_of(state, s)
         window = {"window_id": fresh(state, "window"), "label": args[1]}
-        window["session_id"] = session
+        window.update(session_id=session, server=SERVER)
         state["windows"].append(window)
         b = launch(state, session, window["window_id"], "", args[2:])
         return {"window_id": window["window_id"], "block_ids": [b]}
@@ -485,7 +505,10 @@ def run(state, argv):
 
 
 def main():
+    global SERVER
     argv = sys.argv[1:]
+    if argv[:1] == ["-S"]:
+        SERVER, argv = argv[1], argv[2:]
     code, out, err = 0, "", ""
     if argv[:1] == ["do"]:
         # `rex do <script> --all`: the watcher runs until it is stopped, or
@@ -501,7 +524,8 @@ def main():
         try:
             result = run(state, argv)
             save(state)
-            if result is not None:
+            # `lost`: done, but its answer never comes.
+            if result is not None and not listed("lost", argv):
                 out = json.dumps(result) + "\n"
         except Exit as e:
             if e.code == 0:

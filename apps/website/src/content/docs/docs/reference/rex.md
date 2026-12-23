@@ -19,11 +19,32 @@ kitchn runs the `rex` program on every call. It picks the program in this order:
 3. The copy inside Rex.app, under
    `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/`.
 
-kitchn does not read `REX_SERVER` itself. The `rex` it runs inherits kitchn's
-environment, so whatever server selection `rex` takes from it applies to
-kitchn's calls too. A call with no answer from Rex is an error. kitchn treats
-a pane as gone only when Rex says so (exit code 3, "block target not found"),
-never when Rex is down or refuses.
+The `rex` it runs speaks to the server `REX_SERVER` names, else to Rex's
+default one. A pane inherits the environment its server was started with,
+whose `REX_SERVER` may name another server, so kitchn sets `REX_SERVER` in
+each pane it opens to the server that pane is on. It also records that server
+in `pane-servers/` in its home, and asks it about the pane whichever server
+the caller speaks to: one house can have panes on several servers. The
+[watcher](#the-watcher) hears the events of the server it was started on, and
+finds changes on the others at its regular sweep.
+
+A call with no answer from Rex is an error. kitchn treats a pane as gone only
+when it closed the pane itself, or when the pane's own server says so (exit
+code 3, "block target not found"). While that server is down or refuses, or
+when kitchn has no record of a pane that its own server does not have, the
+pane may still run an agent: kitchn starts nothing in its place and says why.
+If the pane is closed for good, the message gives the command that records
+it.
+
+Panes from before kitchn recorded servers are recorded by the first command
+you run after the update, and `watch.log` says how many. A pane is recorded on
+the server that lists it. One that no server lists counts as closed if every
+server kitchn knows of answered and no process with a terminal was started in
+it; if it was only kept open on a server kitchn did not know of, a command run
+on that server finds it again. Any other stays unknown and is looked for again
+by the next command, which waits at most three seconds for Rex. You can still
+answer questions meanwhile, unless the system does not show kitchn which
+processes were started in that pane: it then takes nobody for the owner.
 
 ## What kitchn creates
 
@@ -63,6 +84,7 @@ Every agent and board pane starts with these variables, set with `rex --env`:
 | --- | --- |
 | `KR_TASK` | The task's id. The sous-chef's is `<project>-sous`. kitchn commands use it to know who is calling. |
 | `KR_HOME` | kitchn's home. |
+| `REX_SERVER` | The server the pane is on, so what runs in it asks that one. |
 | `KR_PATH` | kitchn's `PATH`, put in front of the pane's own. Rex starts tabs from its login environment, whose `PATH` can find other installs. |
 | `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` | From `buildJobs` and `testThreads`, so several agents do not take every core. |
 | `KR_GH_DIR` and git credential settings | Only when the project has its own `ghUser`. |

@@ -404,7 +404,7 @@ pub fn current_list(current: &Path, collected: &Path, id: &TaskId) -> Result<Vec
 fn pane_runs(rex: &RexCli, meta: &TaskMeta) -> Result<bool> {
     match &meta.block {
         Some(block) => rex
-            .pane_confirmed(block)
+            .pane_exists(block)
             .with_context(|| format!("cannot tell whether {}'s pane runs", meta.id)),
         None => Ok(false),
     }

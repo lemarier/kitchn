@@ -2770,9 +2770,11 @@ fn in_terminal(app: App) -> Result<()> {
 fn focus(block: &str) -> String {
     // The full path: a board pane's PATH may not hold `rex`.
     let cli = RexCli::from_env();
-    let rex = cli.bin();
+    let Ok(pane) = kitchn_core::BlockId::new(block) else {
+        return "it has no tab".into();
+    };
     let json = |args: &[&str]| -> Option<serde_json::Value> {
-        let out = Command::new(rex).args(args).output().ok()?;
+        let out = cli.command_for(block).ok()?.args(args).output().ok()?;
         out.status
             .success()
             .then(|| serde_json::from_slice(&out.stdout).ok())
@@ -2782,9 +2784,9 @@ fn focus(block: &str) -> String {
         return "its tab is gone".into();
     };
     // Focus the pane within its tab, then bring that tab up in the app.
-    let _ = Command::new(rex)
-        .args(["focus", "-s", block, block])
-        .output();
+    let _ = cli
+        .command_for(block)
+        .map(|mut rex| rex.args(["focus", "-s", block, block]).output());
     let session = info
         .get("session_id")
         .and_then(|v| v.as_str())
@@ -2796,12 +2798,12 @@ fn focus(block: &str) -> String {
     // Every app connected (a Mac and a phone) shows the tab: kitchn cannot
     // tell which one the owner is looking at, and stopping at the first
     // left the other where it was.
-    let apps = cli.app_clients().unwrap_or_default();
+    let apps = cli.app_clients(&pane).unwrap_or_default();
     let shown = apps
         .iter()
         .filter(|app| {
-            Command::new(rex)
-                .args([
+            cli.command_for(block).is_ok_and(|mut rex| {
+                rex.args([
                     "-C",
                     app,
                     "do",
@@ -2811,6 +2813,7 @@ fn focus(block: &str) -> String {
                 ])
                 .output()
                 .is_ok_and(|o| o.status.success())
+            })
         })
         .count();
     if shown > 0 {

@@ -36,6 +36,7 @@ mod jobs;
 pub(crate) mod look;
 mod rail;
 mod reader;
+mod sending;
 #[cfg(test)]
 mod snapshots;
 mod system;
@@ -1119,6 +1120,14 @@ struct App {
     /// Bounds the Rex and git children of the board's reads; closed, with
     /// them killed, when the board closes.
     scope: kitchn_core::child::Scope,
+    /// The answers under way, sent off the UI thread.
+    sending: sending::Sending,
+    /// How an answer is sent: `kitchn answer` ([`send_answer`]).
+    answerer: sending::Answerer,
+    /// The outcomes of answers sent since the last key, all on the status
+    /// line before the message ([`App::status_line`]): an outcome that comes
+    /// later joins them, a key clears them.
+    outcomes: Vec<std::result::Result<String, String>>,
 }
 
 /// A page over whichever view was showing.
@@ -1271,6 +1280,9 @@ impl App {
             brief: None,
             demo: None,
             scope: kitchn_core::child::Scope::new(reader::CHILD_LIMIT),
+            sending: sending::Sending::default(),
+            answerer: std::sync::Arc::new(send_answer),
+            outcomes: Vec::new(),
         }
     }
 
@@ -1527,7 +1539,13 @@ impl App {
     /// A key; what the event loop does next. The confirm box takes every
     /// key while it is open.
     fn key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
+        let key = as_enter(key);
         self.message.clear();
+        // The status line shows the open input, not the outcomes: keys
+        // typed into it keep them for the first key once it is closed.
+        if !self.typing() {
+            self.outcomes.clear();
+        }
         let confirming = self.inbox.confirming().is_some();
         if !confirming && self.tab_key(key.code) {
             return Step::Continue;
@@ -2498,6 +2516,7 @@ impl App {
             InboxAction::None => {}
             InboxAction::Quit => return Step::Quit,
             InboxAction::Focus => self.bring_up("no terminal for this question"),
+            InboxAction::PickFirst(hint) => self.message = hint,
             InboxAction::Send { task, n, text } => {
                 // Off the list now; back only if the answer was not taken.
                 if let Some(snap) = self.snap.as_mut() {
@@ -2510,17 +2529,76 @@ impl App {
                     self.message = format!("demo: would answer Q{n} with: {text}");
                     return Step::Continue;
                 }
-                self.message = match send_answer(&task, n, &text) {
-                    Ok(said) => said,
-                    Err(said) => {
-                        self.inbox.unsent(&task, n);
-                        said
-                    }
-                };
+                // Off the UI thread: the board keeps answering keys, and
+                // the outcome replaces "sending Qn…" when it comes.
+                if !self.sending.start(&self.answerer, &task, n, &text) {
+                    self.message = format!("Q{n} is already being sent");
+                }
                 let _ = refresh.send(());
             }
         }
         Step::Continue
+    }
+
+    /// Takes the outcomes of answers sent: with those still shown since
+    /// the last key, all on the status line in one line, failures first.
+    /// A question whose answer was not sent goes back on the list.
+    fn receive_answers(&mut self, refresh: &mpsc::Sender<()>) {
+        let ended = self.sending.receive();
+        if ended.is_empty() {
+            return;
+        }
+        for answer in ended {
+            match &answer.outcome {
+                Ok(_) => self.inbox.answered(&answer.task, answer.n),
+                Err(_) => self.inbox.unsent(&answer.task, answer.n),
+            }
+            self.outcomes.push(answer.outcome);
+        }
+        let _ = refresh.send(());
+    }
+
+    /// Whether a line is being typed on the status line (a new cook, a
+    /// to-do, a search), which it shows instead of the outcomes.
+    fn typing(&self) -> bool {
+        self.new_cook.is_some() || self.todo.draft().is_some() || self.searching
+    }
+
+    /// The status line: the outcomes of answers sent since the last key,
+    /// failures first, then the message. The outcomes are kept apart from
+    /// the message, so another job that ends and says something meanwhile
+    /// never hides them.
+    fn status_line(&self) -> String {
+        let failed = self.outcomes.iter().filter_map(|o| o.as_ref().err());
+        let sent = self.outcomes.iter().filter_map(|o| o.as_ref().ok());
+        failed
+            .chain(sent)
+            .chain(std::iter::once(&self.message).filter(|m| !m.is_empty()))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// The forms a terminal's Return can take, read as Enter: CR and LF as
+/// characters (a keyboard that types them), and Ctrl-M and Ctrl-J (CR and
+/// LF as crossterm reports them in raw mode). A phone's keyboard may send
+/// any of them.
+fn as_enter(key: KeyEvent) -> KeyEvent {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let enter = match key.code {
+        KeyCode::Char('\r' | '\n') => true,
+        KeyCode::Char('m' | 'j') => ctrl,
+        _ => false,
+    };
+    if enter {
+        KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::NONE,
+            ..key
+        }
+    } else {
+        key
     }
 }
 
@@ -2552,13 +2630,14 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
             app.take(snap);
         }
         app.receive();
+        app.receive_answers(&refresh_tx);
         if app.demo.is_none() {
             app.report_status(terminal.backend_mut())?;
         }
         terminal.draw(|f| rail::draw(&app, f))?;
         // Poll faster while something loads, so it shows the moment it is read.
         let waited = app.setup_rx.is_some() || (app.view == View::Issues && app.issues.loading());
-        let tick = if waited || app.panel.busy() || app.todo.busy() {
+        let tick = if waited || app.panel.busy() || app.todo.busy() || app.sending.busy() {
             50
         } else {
             250
@@ -3668,6 +3747,287 @@ mod tests {
             app.items()
                 .iter()
                 .all(|i| !matches!(i, Item::Question(q) if q.n == 3))
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    /// The forms a phone's Return may take; each one is Enter.
+    fn returns() -> [KeyEvent; 4] {
+        [
+            KeyEvent::new(KeyCode::Char('\r'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ]
+    }
+
+    #[test]
+    fn every_form_of_return_opens_and_sends_like_enter() {
+        for form in returns() {
+            let (_house, mut app) = demo_board(false);
+            let (refresh, _) = mpsc::channel();
+            app.key(form, &refresh);
+            assert!(app.inbox.confirming().is_some(), "{form:?} opened no box");
+            screen(&app, 120, 36);
+            app.key(form, &refresh);
+            assert!(
+                app.message.starts_with("demo: would answer Q3 with: "),
+                "{form:?}: {}",
+                app.message
+            );
+        }
+        // Ctrl-J is Enter, not the j that moves down a list.
+        let (_house, mut app) = demo_board(false);
+        press(&mut app, KeyCode::Tab);
+        let (refresh, _) = mpsc::channel();
+        let before = app.selected;
+        app.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            &refresh,
+        );
+        assert_eq!(app.selected, before);
+        // A plain m or j is still the letter.
+        assert_eq!(
+            as_enter(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)).code,
+            KeyCode::Char('j')
+        );
+        assert_eq!(
+            as_enter(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::SHIFT)).code,
+            KeyCode::Char('m')
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn enter_on_a_post_question_with_nothing_picked_says_what_to_pick() {
+        let (_house, mut app) = demo_board(false);
+        let mut post = to_owner(14, None);
+        post.options = vec!["post".into(), "edit".into(), "don't post".into()];
+        post.action = Some(kitchn_core::AskAction::Post);
+        app.take(Snapshot {
+            questions: vec![post],
+            ..Snapshot::default()
+        });
+        app.view = View::Questions;
+        app.demo = None;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        app.answerer = std::sync::Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("sent".into())
+        });
+        for form in returns() {
+            let (refresh, _) = mpsc::channel();
+            app.key(form, &refresh);
+            assert_eq!(app.message, "pick post, edit or don't post first");
+            assert!(app.inbox.confirming().is_none());
+            assert!(!app.sending.busy());
+        }
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(
+            text.contains("pick post, edit or don't post first"),
+            "{text}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        crate::util::freeze_clock(None);
+    }
+
+    /// A live board, what releases its answer, and what it answered.
+    type SlowBoard = (
+        Rc<demo::Demo>,
+        App,
+        mpsc::Sender<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    );
+
+    /// A live (not demo) board whose answers wait for `go` before they say
+    /// `said`; the questions each call answered.
+    fn slow_board(said: std::result::Result<String, String>) -> SlowBoard {
+        let (house, mut app) = demo_board(false);
+        app.demo = None;
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&calls);
+        app.answerer = std::sync::Arc::new(move |_, n, _| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(n);
+            let _ = wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            said.clone()
+        });
+        (house, app, go, calls)
+    }
+
+    /// Takes the answers' outcomes until one comes, for at most ten seconds:
+    /// the bound is never what the test waits for.
+    fn answered(app: &mut App) {
+        let (refresh, _) = mpsc::channel();
+        for _ in 0..1000 {
+            app.receive_answers(&refresh);
+            if !app.sending.busy() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_slow_answer_leaves_the_board_responsive_and_is_sent_once() {
+        let (_house, mut app, go, calls) = slow_board(Ok("sent: answered Q3".into()));
+        press(&mut app, KeyCode::Enter);
+        screen(&app, 120, 36);
+        let started = Instant::now();
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the key waited on the answer"
+        );
+        assert!(app.sending.busy());
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("sending Q3…"), "{text}");
+        // Keys still act while it is under way, and the line stays.
+        press(&mut app, KeyCode::Tab);
+        assert_ne!(app.view, View::Tasks);
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("sending Q3…"), "{text}");
+        // A read from before the answer lists Q3 again: it stays off, and
+        // nothing sends it a second time.
+        app.take(demo::house().snap);
+        assert!(
+            app.snap
+                .as_ref()
+                .is_some_and(|s| s.questions.iter().all(|q| q.n != 3))
+        );
+        let _ = go.send(());
+        answered(&mut app);
+        assert_eq!(app.status_line(), "sent: answered Q3");
+        assert_eq!(
+            *calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [3]
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn answers_that_end_in_one_poll_are_all_said_failures_first() {
+        let (_house, mut app) = demo_board(false);
+        app.demo = None;
+        // Both ended before the board read either outcome.
+        app.sending
+            .ended("acme-sous", 3, Ok("sent: answered Q3".into()));
+        app.sending
+            .ended("acme-sous", 4, Err("not sent: Q4 is closed".into()));
+        let (refresh, _) = mpsc::channel();
+        app.receive_answers(&refresh);
+        assert!(!app.sending.busy());
+        assert_eq!(
+            app.status_line(),
+            "not sent: Q4 is closed · sent: answered Q3"
+        );
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("not sent: Q4 is closed"), "{text}");
+        assert!(text.contains("sent: answered Q3"), "{text}");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn outcomes_in_separate_polls_stay_together_until_a_key() {
+        let (_house, mut app) = demo_board(false);
+        app.demo = None;
+        let (refresh, _) = mpsc::channel();
+        app.sending
+            .ended("acme-sous", 3, Ok("sent: answered Q3".into()));
+        app.receive_answers(&refresh);
+        assert_eq!(app.status_line(), "sent: answered Q3");
+        // No key between: Q4's failure joins, first.
+        app.sending
+            .ended("acme-sous", 4, Err("not sent: Q4 is closed".into()));
+        app.receive_answers(&refresh);
+        assert_eq!(
+            app.status_line(),
+            "not sent: Q4 is closed · sent: answered Q3"
+        );
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("not sent: Q4 is closed"), "{text}");
+        assert!(text.contains("sent: answered Q3"), "{text}");
+        // A key clears them; the next outcome stands alone.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.status_line(), "");
+        app.sending
+            .ended("acme-sous", 5, Ok("sent: answered Q5".into()));
+        app.receive_answers(&refresh);
+        assert_eq!(app.status_line(), "sent: answered Q5");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn another_job_ending_keeps_the_answers_outcome_on_show() {
+        let (_house, mut app) = demo_board(false);
+        app.demo = None;
+        let (refresh, _) = mpsc::channel();
+        app.sending
+            .ended("acme-sous", 3, Err("not sent: Q3 is closed".into()));
+        app.receive_answers(&refresh);
+        // A job started before ends with no key between: it joins the line.
+        let (tx, rx) = mpsc::channel();
+        app.cook_rx = Some(rx);
+        let _ = tx.send("started a cook on #48".to_owned());
+        app.receive();
+        assert_eq!(app.message, "started a cook on #48");
+        assert_eq!(
+            app.status_line(),
+            "not sent: Q3 is closed · started a cook on #48"
+        );
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("not sent: Q3 is closed"), "{text}");
+        assert!(text.contains("started a cook on #48"), "{text}");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.status_line(), "");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn keys_typed_into_a_search_keep_the_answers_outcome() {
+        let (_house, mut app) = demo_board(false);
+        app.demo = None;
+        let (refresh, _) = mpsc::channel();
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.searching);
+        app.sending
+            .ended("acme-sous", 3, Err("not sent: Q3 is closed".into()));
+        app.receive_answers(&refresh);
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.searching);
+        assert_eq!(app.status_line(), "not sent: Q3 is closed");
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("not sent: Q3 is closed"), "{text}");
+        // The first key outside an input clears it.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.status_line(), "");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn an_answer_not_sent_puts_its_question_back() {
+        let (_house, mut app, go, _calls) = slow_board(Err("not sent: Q3 is closed".into()));
+        press(&mut app, KeyCode::Enter);
+        screen(&app, 120, 36);
+        press(&mut app, KeyCode::Enter);
+        let _ = go.send(());
+        answered(&mut app);
+        assert_eq!(app.status_line(), "not sent: Q3 is closed");
+        app.take(demo::house().snap);
+        assert!(
+            app.snap
+                .as_ref()
+                .is_some_and(|s| s.questions.iter().any(|q| q.n == 3))
         );
         crate::util::freeze_clock(None);
     }

@@ -386,8 +386,8 @@ impl Kept {
     #[must_use]
     pub fn id(&self) -> String {
         let hash = Sha256::digest(format!("{}\0{}", self.file, self.line));
-        let digits = format!("{hash:x}");
-        digits.chars().take(6).collect()
+        let [a, b, c, ..] = hash.0;
+        format!("{a:02x}{b:02x}{c:02x}")
     }
 
     /// `3fa2c1 in cook.md: <fact>`.

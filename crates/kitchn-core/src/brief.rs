@@ -1,6 +1,6 @@
 //! Worker briefs, rendered from the Tera templates in `templates/`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tera::{Context, Tera};
 
 use crate::error::{Error, Result};
@@ -123,13 +123,32 @@ impl Notes {
     }
 }
 
-/// A stack below a cook's branch.
-#[derive(Debug, Clone, Serialize)]
+/// The unmerged work below a cook's branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackInfo {
-    /// The unmerged issue it builds on.
-    pub issue: u64,
-    /// That issue's branch.
+    /// The unmerged issue it builds on, when it depends on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    /// That work's open pull request, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// The branch below.
     pub branch: String,
+    /// The files both change, when that is why it is stacked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+impl StackInfo {
+    /// `stacked on #12`: its pull request, else the issue it builds on, else
+    /// the branch.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self.pr.or(self.issue) {
+            Some(n) => format!("stacked on #{n}"),
+            None => format!("stacked on {}", self.branch),
+        }
+    }
 }
 
 /// What a cook's brief says.
@@ -785,8 +804,9 @@ mod tests {
                 b.render(
                     "cook.md",
                     &cook(Some(StackInfo {
-                        issue: 3,
+                        issue: Some(3),
                         branch: "david/lower".into(),
+                        ..StackInfo::default()
                     })),
                     &Notes::default(),
                 )
@@ -794,9 +814,37 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(
             text.contains("## Stack")
-                && text.contains("builds on #3")
+                && text.contains("stacked on #3")
                 && text.contains("david/lower")
         );
+        assert!(!text.contains("Both change"), "no overlap to name: {text}");
+    }
+
+    #[test]
+    fn a_cook_stacked_for_its_files_reads_which_and_on_what() {
+        let stack = StackInfo {
+            pr: Some(375),
+            branch: "david/lower".into(),
+            files: vec!["src/a.rs".into(), "src/b.rs".into()],
+            ..StackInfo::default()
+        };
+        assert_eq!(stack.label(), "stacked on #375");
+        let mut brief = cook(Some(stack));
+        let render = |b: &CookBrief| {
+            Briefs::new()
+                .and_then(|r| r.render("cook.md", b, &Notes::default()))
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let text = render(&brief);
+        for want in [
+            "This cook is stacked on #375, which is not merged yet.",
+            "Both change `src/a.rs`, `src/b.rs`.",
+            "ships as a stacked pull\nrequest (gh stack)",
+        ] {
+            assert!(text.contains(want), "{want:?} in {text}");
+        }
+        brief.host = "gitlab".into();
+        assert!(!render(&brief).contains("gh stack"));
     }
 
     fn adopted(foreign: bool, can_push: bool, parent: Option<u64>) -> CookBrief {

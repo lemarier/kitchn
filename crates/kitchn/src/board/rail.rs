@@ -1485,7 +1485,16 @@ fn report_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'st
     lines
 }
 
-/// The branch, its size, what it waits on, its commits and checkpoint.
+/// What a cook is stacked on, and a rebase its stack still asks for.
+fn stack_lines(meta: &kitchn_core::TaskMeta, room: usize) -> Vec<Line<'static>> {
+    crate::stack::marks(meta)
+        .into_iter()
+        .map(|mark| row("", vec![Span::from(mark).fg(ACCENT)], Vec::new(), room))
+        .collect()
+}
+
+/// The branch, its size, what it is stacked on, what it waits on, its
+/// commits and checkpoint.
 fn branch_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(b) = &r.branch {
@@ -1500,6 +1509,7 @@ fn branch_lines(r: &TaskRow, read: Option<&Detail>, room: usize) -> Vec<Line<'st
             .unwrap_or_default();
         lines.push(row("branch", vec![Span::from(b.clone())], size, room));
     }
+    lines.extend(read.map(|d| stack_lines(&d.meta, room)).unwrap_or_default());
     match r.waiting {
         Some(Waiting::Push(n)) => lines.push(row(
             "",
@@ -1708,4 +1718,36 @@ fn empty(app: &App, snap: &Snapshot, frame: &mut Frame, body: Rect) {
         lines
     };
     frame.render_widget(Paragraph::new(lines), look::inset(body, 2));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_branch_rows_say_what_a_cook_is_stacked_on() {
+        let mut meta = super::super::demo::house()
+            .detail("acme-i37")
+            .unwrap_or_else(|| unreachable!("the demo has acme-i37"))
+            .meta;
+        let shown = |m: &kitchn_core::TaskMeta| -> Vec<String> {
+            stack_lines(m, 80)
+                .iter()
+                .map(|l| l.to_string().trim().to_owned())
+                .collect()
+        };
+        assert!(shown(&meta).is_empty());
+        meta.extra.extend([
+            (
+                crate::stack::STACK_ON.to_owned(),
+                serde_json::json!({"pr": 7, "branch": "dana/lower"}),
+            ),
+            ("base".to_owned(), "origin/dana/lower".into()),
+            (crate::stack::OWN_FROM.to_owned(), "abc".into()),
+        ]);
+        assert_eq!(
+            shown(&meta),
+            ["stacked on #7", "to rebase onto origin/dana/lower"]
+        );
+    }
 }

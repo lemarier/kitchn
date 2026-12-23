@@ -294,3 +294,42 @@ fn a_branch_that_is_not_ready_is_logged_with_the_reason() {
         "{log}"
     );
 }
+
+#[test]
+fn a_cook_that_skipped_its_rebase_is_compared_before_a_pull_request_is_suggested() {
+    let k = signing(Kitchen::on_github());
+    let main = k.git(&k.repo, &["rev-parse", "HEAD"]);
+    k.gh_pulls(&json!([{
+        "number": 7, "title": "Trolley", "body": "", "state": "OPEN",
+        "url": "https://github.com/acme/shop/pull/7", "headRefOid": main,
+        "headRefName": "trolley", "baseRefName": "main",
+        "files": ["basket.txt"], "changedFiles": 1
+    }]));
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    let head = reported(&k, &wt);
+    let short: String = head.chars().take(8).collect();
+    let found = results(&k, &id, 1);
+    assert!(
+        found[0].starts_with(&format!(
+            "to rebase first at {short} (it changes basket.txt"
+        )) && found[0].ends_with("sous-chef told"),
+        "{found:?}"
+    );
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    assert!(
+        input.contains("stacked on #7. Have it run kitchn rebase"),
+        "{input}"
+    );
+    assert!(
+        !input.contains("Open or update its pull request"),
+        "{input}"
+    );
+    assert!(k.task(&id)["ready_head"].is_null());
+}

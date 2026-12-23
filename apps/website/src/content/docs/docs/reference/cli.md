@@ -186,9 +186,13 @@ kitchn cook [options] [<what>]
 | `--repo <repo>` | In a workspace: the repository to work in. Otherwise write `"<repo>: <task>"`. |
 | `--agent <claude\|codex>` | The agent. Default: the cook station in your settings. |
 | `--model <model>` | The agent's model. Default: the cook station's. |
-| `--base <ref>` | Start the branch from this instead of the default branch or a stack. |
+| `--base <ref>` | Start the branch from this instead of the default branch or a stack. kitchn then never moves it onto a stack. |
 | `--from <file>` | The task, written out instead of on the command line. |
 | `--now` | Start even when the house is full. Only the owner and the sous-chef can use it. Without it, a full house queues the command (see [Load](/docs/reference/settings/#load)). |
+
+On GitHub, a cook whose issue or task names a file that an open pull request
+changes starts from that pull request's branch, and is **stacked on** it: see
+[Stacked cooks](/docs/guides/sous-chef/#stacked-cooks).
 
 `kitchn inspect`, `expedite` (one request started now; the review desk
 paces its own queue), `fix`, `recover` and `adopt --start` take `--now`
@@ -220,6 +224,10 @@ clean rebase. The cook runs it before it reports.
 ```sh
 kitchn rebase [<task>]
 ```
+
+On GitHub it first compares the files the branch changes with the open pull
+requests'. When one changes the same files, the branch goes onto that pull
+request's instead ([Stacked cooks](/docs/guides/sous-chef/#stacked-cooks)).
 
 It prints the head, then what happened. It rebases only when the checkout is
 on the branch with nothing uncommitted, the branch is not published, and git

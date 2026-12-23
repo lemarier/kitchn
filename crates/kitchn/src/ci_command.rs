@@ -347,6 +347,7 @@ mod tests {
             fork: false,
             base: "main".into(),
             files: Vec::new(),
+            updated_at: None,
         }
     }
 

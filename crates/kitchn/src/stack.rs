@@ -1,13 +1,19 @@
 //! Stacking a cook on an open pull request that changes the same files:
-//! whichever of the two merged second would conflict, so the cook builds on
-//! the other's branch and its own pull request is opened on top of it.
+//! whichever of the two merged second may conflict, so the cook can build on
+//! the other's branch, its own pull request opened on top of it.
 //!
-//! The files a cook touches are compared with the open pull requests':
-//! when it starts, from the paths its issue or task names ([`at_start`]),
-//! and when it runs `kitchn rebase` before its report, from what it changed
-//! ([`before_rebase`]). `kitchn ready` compares once more before it suggests
-//! a pull request ([`check`]). The pull requests come from the read every command
-//! shares ([`crate::github_status`]).
+//! That is advice: it never refuses or delays a pull request on the default
+//! branch. Only a cook that starts is put on the other's branch without
+//! being asked to, from the paths its issue or task names ([`at_start`]);
+//! `--base` keeps it off. Later, `kitchn rebase` ([`before_rebase`]) and
+//! `kitchn ready` ([`check`]) compare what it changed and say what it
+//! overlaps, and `kitchn rebase --stack` moves it.
+//!
+//! What counts is the same each time: the files two branches rarely change
+//! for the same reason do not ([`Common`]), nor does a pull request that is
+//! not a cook's of this project, or that nobody touched for a while
+//! ([`Counted`]). The pull requests come from the read every command shares
+//! ([`crate::github_status`]).
 //!
 //! Once the pull request below merges, the cook's own commits go onto what
 //! it merged into, without those below them ([`watch`]): `kitchn rebase`
@@ -22,13 +28,15 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use kitchn_core::{ActivityKind, Config, Home, Role, StackInfo, TaskMeta};
+use kitchn_core::{ActivityKind, Config, Home, Role, StackInfo, TaskId, TaskMeta};
 
+use crate::adopt::Adopted;
 use crate::change_head::ChangeState;
 use crate::code_host::CodeHost;
 use crate::github_status::{self, Freshness, Pull, Status, Tick};
 use crate::outbox::{Key, Source};
 use crate::repo::{Repo, run};
+use crate::util::now_secs;
 
 /// The record's field holding what the cook is stacked on ([`StackInfo`]).
 pub const STACK_ON: &str = "stack_on";
@@ -48,6 +56,111 @@ pub const STACK_TIP: &str = "stack_tip";
 
 /// The most shared files a brief or a line names.
 const NAMED_FILES: usize = 5;
+
+/// How long after its last change an open pull request still counts.
+const FRESH_SECS: u64 = 14 * 24 * 3600;
+
+/// A file many unrelated branches change, by a tool or as a matter of
+/// course: sharing it is no overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Common {
+    CargoLock,
+    PnpmLock,
+    NpmLock,
+    YarnLock,
+    GemfileLock,
+    GoSum,
+    /// A note in the repository's `changes/`, not the README on them.
+    ChangeNote,
+}
+
+impl Common {
+    const ALL: [Self; 7] = [
+        Self::CargoLock,
+        Self::PnpmLock,
+        Self::NpmLock,
+        Self::YarnLock,
+        Self::GemfileLock,
+        Self::GoSum,
+        Self::ChangeNote,
+    ];
+
+    /// Whether `path`, from the repository's root, is this file.
+    fn is(self, path: &str) -> bool {
+        let name = match self {
+            Self::CargoLock => "Cargo.lock",
+            Self::PnpmLock => "pnpm-lock.yaml",
+            Self::NpmLock => "package-lock.json",
+            Self::YarnLock => "yarn.lock",
+            Self::GemfileLock => "Gemfile.lock",
+            Self::GoSum => "go.sum",
+            Self::ChangeNote => {
+                return path
+                    .strip_prefix("changes/")
+                    .and_then(|note| note.strip_suffix(".md"))
+                    .is_some_and(|note| !note.contains('/') && note != "README");
+            }
+        };
+        path.rsplit('/').next() == Some(name)
+    }
+}
+
+/// The files of `files` that are in `touched` too and count as overlap.
+fn shared(mut files: Vec<String>, touched: &BTreeSet<String>) -> Vec<String> {
+    files.retain(|f| touched.contains(f) && !Common::ALL.iter().any(|c| c.is(f)));
+    files
+}
+
+/// Which open pull requests a cook is compared with: those of this
+/// project's own cooks, changed lately.
+struct Counted {
+    /// Those cooks' pull requests, by the number on their records. A branch
+    /// name proves nothing: anyone can open another from it.
+    numbers: BTreeSet<u64>,
+    /// The earliest last change that counts, in seconds since 1970.
+    since: u64,
+}
+
+impl Counted {
+    /// Those of `cooks` in repository `slug` at `now`. A pull request
+    /// someone else opened stays theirs when a cook adopts it; an adoption
+    /// that does not read is said and left out, as it holds no cook back.
+    fn of(cooks: &[TaskMeta], slug: &str, now: u64) -> Self {
+        let mut counted = Self {
+            numbers: BTreeSet::new(),
+            since: now.saturating_sub(FRESH_SECS),
+        };
+        for m in cooks
+            .iter()
+            .filter(|m| m.role == Role::Cook && m.repo == slug)
+        {
+            match Adopted::of(m) {
+                Ok(adopted) if adopted.as_ref().is_some_and(Adopted::foreign) => {}
+                Ok(_) => counted.numbers.extend(m.pr),
+                Err(e) => crate::human::warn(&format!("{} is not compared: {e:#}", m.id)),
+            }
+        }
+        counted
+    }
+
+    /// [`Self::of`] every task on record, released ones too: a cook's pull
+    /// request often outlives its tab. A record that does not read is said.
+    fn read(home: &Home, slug: &str) -> Result<Self> {
+        let mut cooks = Vec::new();
+        for id in home.task_ids()? {
+            match home.load(&id) {
+                Ok(m) => cooks.push(m),
+                Err(e) => crate::human::warn(&format!("{id} is not compared: {e}")),
+            }
+        }
+        Ok(Self::of(&cooks, slug, now_secs()))
+    }
+
+    fn has(&self, pull: &Pull) -> bool {
+        self.numbers.contains(&pull.change.number)
+            && pull.updated_at.is_some_and(|at| at >= self.since)
+    }
+}
 
 /// What `meta`'s cook is stacked on, if anything. An older or damaged field
 /// reads as none.
@@ -134,33 +247,60 @@ fn plain_name(branch: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_./+@#".contains(&b))
 }
 
-/// The open pull requests a cook can build on: from the repository's own
-/// branches, going into `trunk` directly or through another of them. By
-/// branch.
-struct Open<'a>(BTreeMap<&'a str, &'a Pull>);
+/// The open pull requests from the repository's own branches, by branch.
+struct Open<'a> {
+    all: BTreeMap<&'a str, &'a Pull>,
+    /// The branches of those a cook can build on.
+    counted: BTreeSet<&'a str>,
+}
 
 impl<'a> Open<'a> {
-    fn of(status: &'a Status, trunk: &str) -> Self {
-        let all: BTreeMap<&str, &Pull> = status
+    /// The open ones of `status`, not from a fork.
+    fn each(status: &'a Status) -> impl Iterator<Item = &'a Pull> {
+        status
             .pulls
             .values()
             .flatten()
-            .filter(|p| p.change.is_open() && !p.fork && plain_name(&p.branch))
-            .map(|p| (p.branch.as_str(), p))
-            .collect();
-        let every = Self(all);
-        let kept = every
-            .0
-            .iter()
-            .filter(|(_, p)| {
-                every
-                    .down(p)
+            .filter(|p| p.change.is_open() && !p.fork)
+    }
+
+    /// Every one, none to build on.
+    fn all(status: &'a Status) -> Self {
+        Self {
+            all: Self::each(status).map(|p| (p.branch.as_str(), p)).collect(),
+            counted: BTreeSet::new(),
+        }
+    }
+
+    /// Those of `status`; to build on, the ones `counted` has that go into
+    /// `trunk`, directly or through others.
+    fn of(status: &'a Status, trunk: &str, counted: &Counted) -> Self {
+        let mut open = Self::all(status);
+        // A branch can have several open, into different bases: a cook's
+        // goes before anyone else's.
+        open.all.extend(
+            Self::each(status)
+                .filter(|p| counted.has(p))
+                .map(|p| (p.branch.as_str(), p)),
+        );
+        open.all.retain(|branch, _| plain_name(branch));
+        open.counted = open
+            .all
+            .values()
+            .filter(|p| counted.has(p))
+            .filter(|p| {
+                open.down(p)
                     .last()
                     .is_some_and(|lowest| lowest.base == trunk)
             })
-            .map(|(b, p)| (*b, *p))
+            .map(|p| p.branch.as_str())
             .collect();
-        Self(kept)
+        open
+    }
+
+    /// Those a cook can build on.
+    fn counted(&self) -> impl Iterator<Item = &'a Pull> {
+        self.counted.iter().filter_map(|b| self.all.get(b).copied())
     }
 
     /// `pull`, then what it is stacked on, down to the lowest. A loop ends
@@ -168,7 +308,7 @@ impl<'a> Open<'a> {
     fn down(&self, pull: &'a Pull) -> Vec<&'a Pull> {
         let mut chain = vec![pull];
         let mut at = pull;
-        while let Some(below) = self.0.get(at.base.as_str())
+        while let Some(below) = self.all.get(at.base.as_str())
             && chain.iter().all(|p| p.branch != below.branch)
         {
             chain.push(below);
@@ -177,15 +317,14 @@ impl<'a> Open<'a> {
         chain
     }
 
-    /// The top of the stack `pull` is in. GitHub's stacks are a line, so
+    /// The top of the stack `pull` is in, of those that count. GitHub's stacks are a line, so
     /// work that needs `pull` goes on top of all of it; where several are on
     /// one, the lowest number is followed.
     fn top(&self, pull: &'a Pull, own: &str) -> &'a Pull {
         let mut seen = BTreeSet::from([pull.branch.as_str()]);
         let mut at = pull;
         while let Some(above) = self
-            .0
-            .values()
+            .counted()
             .filter(|p| p.base == at.branch && p.branch != own)
             .min_by_key(|p| p.change.number)
             && seen.insert(above.branch.as_str())
@@ -206,14 +345,9 @@ fn overlap<'a>(
     touched: &BTreeSet<String>,
 ) -> Option<StackInfo> {
     let (pull, shared) = open
-        .0
-        .values()
+        .counted()
         .filter(|p| p.branch != own)
-        .map(|p| {
-            let mut shared = files(p);
-            shared.retain(|f| touched.contains(f));
-            (*p, shared)
-        })
+        .map(|p| (p, shared(files(p), touched)))
         .filter(|(_, shared)| !shared.is_empty())
         .max_by_key(|(p, shared)| (shared.len(), std::cmp::Reverse(p.change.number)))?;
     let top = open.top(pull, own);
@@ -252,11 +386,10 @@ fn files_of(host: &CodeHost, pull: &Pull) -> Vec<String> {
     }
 }
 
-/// Every open pull request's files, by branch.
+/// The files of every pull request a cook can build on, by branch.
 fn files_by_branch<'a>(host: &CodeHost, open: &Open<'a>) -> BTreeMap<&'a str, Vec<String>> {
-    open.0
-        .iter()
-        .map(|(b, p)| (*b, files_of(host, p)))
+    open.counted()
+        .map(|p| (p.branch.as_str(), files_of(host, p)))
         .collect()
 }
 
@@ -285,10 +418,10 @@ fn asked(home: &Home, host: &CodeHost) -> std::result::Result<Status, String> {
 /// What a new cook starts from, given the `base` it would have: an open pull
 /// request's branch when `text`, its issue or task, names a file that one
 /// changes, else `base`. What cannot be compared is said, and `base` kept:
-/// an overlap missed here is found again before the cook reports.
+/// an overlap missed here is said before the cook reports.
 ///
 /// # Errors
-/// When git cannot list the files of `base`.
+/// When git cannot list the files of `base`, or the house its tasks.
 pub fn at_start(
     home: &Home,
     repo: &Repo,
@@ -320,7 +453,8 @@ pub fn at_start(
             return Ok((base, None));
         }
     };
-    let open = Open::of(&status, trunk_of(&base));
+    let counted = Counted::read(home, &repo.host.repo())?;
+    let open = Open::of(&status, trunk_of(&base), &counted);
     let files = files_by_branch(&repo.host, &open);
     let tracked = repo
         .git(&["ls-tree", "-r", "-z", "--name-only", &base])
@@ -436,24 +570,36 @@ pub struct Overlap {
 
 impl fmt::Display for Overlap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#{} also changes {}", self.number, named(&self.files))
+        write!(f, "#{} ({})", self.number, named(&self.files))
     }
 }
 
+/// The advice for the cook `id`, whose branch overlaps `others`. `movable`:
+/// `kitchn rebase --stack` can put it on one.
+fn advice(id: &TaskId, others: &[Overlap], movable: bool) -> String {
+    let others: Vec<String> = others.iter().map(ToString::to_string).collect();
+    let how = if movable {
+        format!(" (kitchn rebase {id} --stack)")
+    } else {
+        String::new()
+    };
+    format!("overlaps {}; consider stacking{how}", others.join(", "))
+}
+
 /// What a cook that touched `touched` on branch `own`, stacked on `on`, goes
-/// on next, if its branch is `movable` and that is another; and the open
-/// pull requests it overlaps that it is neither under nor on top of then.
+/// on next, if it `moves` and that is another; and the open pull requests it
+/// overlaps that it is neither under nor on top of then.
 fn compare<'a>(
     open: &Open<'a>,
     own: &str,
     on: Option<&StackInfo>,
     files: impl Fn(&'a Pull) -> Vec<String>,
     touched: &BTreeSet<String>,
-    movable: bool,
+    moves: bool,
 ) -> (Option<StackInfo>, Vec<Overlap>) {
-    let below = |branch: &str| open.0.get(branch).copied();
+    let below = |branch: &str| open.all.get(branch).copied();
     let next = match on {
-        _ if !movable => None,
+        _ if !moves => None,
         None => overlap(open, own, &files, touched),
         Some(on) => below(&on.branch)
             .map(|p| open.top(p, own))
@@ -471,14 +617,12 @@ fn compare<'a>(
         .map(|p| open.down(p).iter().map(|p| p.branch.as_str()).collect())
         .unwrap_or_default();
     let others = open
-        .0
-        .values()
+        .counted()
         .filter(|p| !line.contains(p.branch.as_str()))
         // Its own pull request, and those on top of it.
         .filter(|p| open.down(p).iter().all(|b| b.branch != own))
         .filter_map(|p| {
-            let mut files = files(p);
-            files.retain(|f| touched.contains(f));
+            let mut files = shared(files(p), touched);
             files.truncate(NAMED_FILES);
             (!files.is_empty()).then_some(Overlap {
                 number: p.change.number,
@@ -487,6 +631,15 @@ fn compare<'a>(
         })
         .collect();
     (next, others)
+}
+
+/// Whether `kitchn rebase` may put a cook on a pull request it overlaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stacking {
+    /// It only says so.
+    Advised,
+    /// `--stack`: it does.
+    Asked,
 }
 
 /// A cook whose changed files are compared with the open pull requests'.
@@ -527,44 +680,72 @@ impl Compared<'_> {
     }
 
     /// [`compare`] of what it changed, all of it read from git, with every
-    /// pull request of `open`.
+    /// pull request of `open`. One already stacked follows its stack; any
+    /// other moves only when `stacking` asks for it.
     fn look(
         &self,
         host: &CodeHost,
         open: &Open<'_>,
         meta: &TaskMeta,
+        stacking: Stacking,
     ) -> Result<(Option<StackInfo>, Vec<Overlap>)> {
         let touched = touched_since(self.wt, &self.start(meta)?)?;
         let files = files_by_branch(host, open);
         let of_pull = |p: &Pull| files.get(p.branch.as_str()).cloned().unwrap_or_default();
         let on = of(meta);
+        let moves = self.movable && (on.is_some() || stacking == Stacking::Asked);
         Ok(compare(
             open,
             self.own,
             on.as_ref(),
             of_pull,
             &touched,
-            self.movable,
+            moves,
         ))
     }
 }
 
 /// Before `kitchn rebase` puts `meta`'s branch on its base: compares what it
-/// changed with every open pull request, stacked or not, and moves its base
-/// to the one that changes the same files (or to the top of the stack it is
-/// on already, when that grew). Only a branch nobody has moves: a published
-/// one is not rewritten. An overlap its base does not cover is said, and its
-/// sous-chef told once. `default` is the repository's default base.
+/// changed with the open pull requests that count, and says which it
+/// overlaps. Its base moves to the top of the stack it is on already, when
+/// that grew, and to one it overlaps only when `stacking` asks for it. Only
+/// a branch nobody has moves: a published one is not rewritten. `default` is
+/// the repository's default base.
 ///
 /// # Errors
-/// When git or the record cannot be read or written.
-pub fn before_rebase(home: &Home, meta: &TaskMeta, default: &str) -> Result<()> {
+/// When git or the record cannot be read or written, or when the stacking
+/// asked for cannot be done.
+pub fn before_rebase(
+    home: &Home,
+    meta: &TaskMeta,
+    default: &str,
+    stacking: Stacking,
+) -> Result<()> {
+    let asked_to = stacking == Stacking::Asked;
     let Some(cook) = compared(meta, default) else {
+        if asked_to {
+            bail!(
+                "{} is not stacked: kitchn stacks a cook on GitHub, from {default}, whose base was not given with --base",
+                meta.id
+            );
+        }
         return Ok(());
     };
+    if asked_to && !cook.movable {
+        bail!(
+            "{} is not stacked: its branch is pushed, and kitchn never rewrites one that is",
+            meta.id
+        );
+    }
     let host = crate::ci::host_for(home, meta);
     let status = match asked(home, &host) {
         Ok(status) => status,
+        Err(why) if asked_to => {
+            bail!(
+                "{} is not stacked: the open pull requests' files are not compared with its own: {why}",
+                meta.id
+            );
+        }
         Err(why) => {
             crate::human::warn(&format!(
                 "the open pull requests' files are not compared with yours: {why}"
@@ -584,10 +765,12 @@ pub fn before_rebase(home: &Home, meta: &TaskMeta, default: &str) -> Result<()> 
         // Nobody has the branch: it moves here, with nobody to tell. Then
         // it is compared as any other.
         said(&format!("#{n} merged: your branch goes onto {}", to.base));
-        return before_rebase(home, &home.load(&meta.id)?, default);
+        return before_rebase(home, &home.load(&meta.id)?, default, stacking);
     }
-    let open = Open::of(&status, trunk_of(default));
-    let (next, others) = cook.look(&host, &open, meta)?;
+    let counted = Counted::read(home, &host.repo())?;
+    let open = Open::of(&status, trunk_of(default), &counted);
+    let (next, others) = cook.look(&host, &open, meta, stacking)?;
+    let stacked = next.is_some() || of(meta).is_some();
     if let Some(stack) = next {
         // The branch may be newer than this checkout's last fetch.
         fetch(cook.wt, &stack.branch)?;
@@ -604,20 +787,18 @@ pub fn before_rebase(home: &Home, meta: &TaskMeta, default: &str) -> Result<()> 
         };
         if record(home, meta, &to)? {
             said(&line);
+        } else if asked_to {
+            bail!(
+                "{} is not stacked: its record changed meanwhile. Run it again",
+                meta.id
+            );
         }
+    } else if asked_to && !stacked {
+        crate::human::warn("no cook's open pull request overlaps it: it is not stacked");
     }
-    for other in &others {
-        said(&format!(
-            "{other}, and your branch is not on it: ask the sous-chef which goes first"
-        ));
-        let key = Key::once(&format!("overlap\0{}\0{}", meta.id, other.number))?;
-        let text = format!(
-            "kitchn: {other}, as {} does, which is not stacked on it: whichever merges second will conflict. Decide which goes first, or ask the owner with kitchn ask.",
-            meta.id
-        );
-        if let Err(e) = crate::ready::tell(home, meta, &key, Source::Run, &text) {
-            crate::human::warn(&format!("the sous-chef is not told: {e:#}"));
-        }
+    if !others.is_empty() {
+        let line = advice(&meta.id, &others, cook.movable && !stacked);
+        said(&format!("your branch {line}. Nothing waits on that"));
     }
     Ok(())
 }
@@ -627,17 +808,22 @@ pub fn before_rebase(home: &Home, meta: &TaskMeta, default: &str) -> Result<()> 
 pub enum Checked {
     /// Nothing against its pull request.
     Clear,
-    /// It has to be rebased first, for this reason.
+    /// It has to be rebased first, for this reason: what it is on merged.
     Rebase(String),
-    /// It overlaps these, which it is not stacked on.
-    Beside(Vec<Overlap>),
+    /// Something to consider, which holds nothing back.
+    Advice {
+        /// What, in words.
+        what: String,
+        /// The pull requests it names.
+        pulls: BTreeSet<u64>,
+    },
     /// They could not be compared, for this reason.
     Unread(String),
 }
 
 /// Compares the finished cook `meta` with the open pull requests as
-/// [`before_rebase`] does, changing nothing: a cook that skipped its rebase,
-/// or that another pull request overlapped since, is not sent on.
+/// [`before_rebase`] does, changing nothing: its overlaps are said with its
+/// notice, and only a merge under its stack asks for a rebase first.
 #[must_use]
 pub fn check(home: &Home, host: &CodeHost, meta: &TaskMeta) -> Checked {
     let look = || -> Result<Checked> {
@@ -658,18 +844,29 @@ pub fn check(home: &Home, host: &CodeHost, meta: &TaskMeta) -> Checked {
                 "#{n}, which it is stacked on, merged"
             )));
         }
-        let open = Open::of(&status, trunk_of(&default));
-        Ok(match cook.look(host, &open, meta)? {
-            (Some(next), _) if on.is_some() => {
-                Checked::Rebase(format!("its stack grew: it goes on top, {}", next.label()))
+        let counted = Counted::read(home, &host.repo())?;
+        let open = Open::of(&status, trunk_of(&default), &counted);
+        let (grown, others) = cook.look(host, &open, meta, Stacking::Advised)?;
+        let mut said = Vec::new();
+        let mut pulls: BTreeSet<u64> = others.iter().map(|o| o.number).collect();
+        if let Some(pr) = grown.and_then(|g| g.pr) {
+            pulls.insert(pr);
+            said.push(format!(
+                "Its stack grew: consider going on top of #{pr} (kitchn rebase {})",
+                meta.id
+            ));
+        }
+        if !others.is_empty() {
+            let movable = cook.movable && on.is_none();
+            said.push(format!("It {}", advice(&meta.id, &others, movable)));
+        }
+        Ok(if said.is_empty() {
+            Checked::Clear
+        } else {
+            Checked::Advice {
+                what: said.join(". "),
+                pulls,
             }
-            (Some(next), _) => Checked::Rebase(format!(
-                "it changes {}, as an open pull request does, and goes on top, {}",
-                named(&next.files),
-                next.label()
-            )),
-            (None, others) if others.is_empty() => Checked::Clear,
-            (None, others) => Checked::Beside(others),
         })
     };
     look().unwrap_or_else(|e| Checked::Unread(crate::change_work::reason(&format!("{e:#}"))))
@@ -952,15 +1149,8 @@ pub fn below(status: Option<&Status>, stack: &StackInfo) -> Vec<u64> {
     let Some(status) = status else {
         return stack.pr.into_iter().collect();
     };
-    let open: BTreeMap<&str, &Pull> = status
-        .pulls
-        .values()
-        .flatten()
-        .filter(|p| p.change.is_open() && !p.fork)
-        .map(|p| (p.branch.as_str(), p))
-        .collect();
-    let open = Open(open);
-    match open.0.get(stack.branch.as_str()) {
+    let open = Open::all(status);
+    match open.all.get(stack.branch.as_str()) {
         Some(pull) => {
             let mut numbers: Vec<u64> = open.down(pull).iter().map(|p| p.change.number).collect();
             numbers.reverse();
@@ -978,13 +1168,36 @@ mod tests {
         r.unwrap_or_else(|e| unreachable!("{e:#}"))
     }
 
+    /// The clock of these tests, and when each pull request last changed.
+    const NOW: u64 = 1_800_000_000;
+
+    /// A cook of `acme/app` with `extra` fields.
+    fn cook(extra: serde_json::Value) -> TaskMeta {
+        let mut m = serde_json::json!({"id": "acme-1", "role": "cook", "repo": "acme/app",
+            "root": "/r", "agent": "claude"});
+        if let (Some(m), serde_json::Value::Object(e)) = (m.as_object_mut(), extra) {
+            m.extend(e);
+        }
+        ok(serde_json::from_value(m))
+    }
+
+    /// Every pull request of `status`, as cooks opened them all.
+    fn all_counted(status: &Status) -> Counted {
+        let cooks: Vec<TaskMeta> = status
+            .pulls
+            .keys()
+            .map(|n| cook(serde_json::json!({"pr": n})))
+            .collect();
+        Counted::of(&cooks, "acme/app", NOW)
+    }
+
     /// Pull request `number` from `branch` into `base`, changing `files`.
     fn pull(number: u64, branch: &str, base: &str, files: &[&str]) -> (u64, Option<Pull>) {
         let pull = serde_json::from_value(serde_json::json!({
             "change": {"number": number, "title": "t", "url": "", "state": "OPEN", "review": "",
                 "mergeable": "UNKNOWN", "size": [1, 1, files.len()], "passed": 0, "running": 0,
                 "failed": [], "reviews": [], "head": "a"},
-            "branch": branch, "fork": false, "base": base, "files": files
+            "branch": branch, "fork": false, "base": base, "files": files, "updatedAt": NOW
         }));
         (number, Some(ok(pull)))
     }
@@ -998,8 +1211,17 @@ mod tests {
 
     /// What a cook touching `touched` stacks on: number, branch, files.
     fn chosen(status: &Status, touched: &[&str]) -> Option<(u64, String, Vec<String>)> {
+        chosen_of(status, &all_counted(status), touched)
+    }
+
+    /// [`chosen`] of the pull requests `counted` has.
+    fn chosen_of(
+        status: &Status,
+        counted: &Counted,
+        touched: &[&str],
+    ) -> Option<(u64, String, Vec<String>)> {
         let touched = touched.iter().map(|f| (*f).to_owned()).collect();
-        let open = Open::of(status, "main");
+        let open = Open::of(status, "main", counted);
         let s = overlap(&open, "me", |p| p.files.clone(), &touched)?;
         Some((s.pr?, s.branch, s.files))
     }
@@ -1053,6 +1275,154 @@ mod tests {
     }
 
     #[test]
+    fn lockfiles_and_change_notes_are_no_overlap() {
+        let common = [
+            "Cargo.lock",
+            "fuzz/Cargo.lock",
+            "pnpm-lock.yaml",
+            "package-lock.json",
+            "yarn.lock",
+            "Gemfile.lock",
+            "go.sum",
+            "changes/feature.md",
+        ];
+        let s = status([pull(5, "five", "main", &common)]);
+        assert_eq!(chosen(&s, &common), None);
+        // Others that look like them do count, and alone are named.
+        let real = [
+            "Cargo.toml",
+            "MyCargo.lock",
+            "changes/README.md",
+            "changes/a/b.md",
+            "changes/notes.py",
+        ];
+        let mut both = common.to_vec();
+        both.extend(real);
+        let s = status([pull(5, "five", "main", &both)]);
+        let files = real.iter().map(|f| (*f).to_owned()).collect();
+        assert_eq!(chosen(&s, &both), Some((5, "five".to_owned(), files)));
+    }
+
+    #[test]
+    fn only_a_fresh_pull_request_of_this_projects_cooks_counts() {
+        let s = status([pull(5, "five", "main", &["a"])]);
+        let at = |cooks: &[TaskMeta], now: u64| {
+            chosen_of(&s, &Counted::of(cooks, "acme/app", now), &["a"]).map(|c| c.0)
+        };
+        let released = "2026-12-01T00:00:00Z";
+        let by_number = [cook(serde_json::json!({"pr": 5, "released_at": released}))];
+        assert_eq!(at(&by_number, NOW), Some(5));
+        // Fourteen days, to the second.
+        assert_eq!(at(&by_number, NOW + 14 * 86_400), Some(5));
+        assert_eq!(at(&by_number, NOW + 14 * 86_400 + 1), None);
+
+        let adopted = |ownership: serde_json::Value| {
+            cook(serde_json::json!({"pr": 5, "adopted": {
+                "number": 5, "title": "t", "url": "u", "author": "eve", "ownership": ownership,
+                "push": {"kind": "origin", "branch": "five"}, "baseBranch": "main", "head": "a"}}))
+        };
+        for (why, other) in [
+            ("nobody's", vec![]),
+            (
+                "another number, from the same branch",
+                vec![cook(serde_json::json!({"pr": 4, "branch": "five"}))],
+            ),
+            (
+                "a branch alone",
+                vec![cook(serde_json::json!({"branch": "five"}))],
+            ),
+            (
+                "another project's",
+                vec![cook(serde_json::json!({"pr": 5, "repo": "acme/other"}))],
+            ),
+            (
+                "a review's",
+                vec![cook(serde_json::json!({"pr": 5, "role": "expediter"}))],
+            ),
+            (
+                "an adoption that does not read",
+                vec![cook(serde_json::json!({"pr": 5, "adopted": "odd"}))],
+            ),
+        ] {
+            assert_eq!(at(&other, NOW), None, "{why}");
+        }
+        let foreign = ok(serde_json::to_value(crate::adopt::Ownership::Foreign {
+            why: "eve's".into(),
+        }));
+        let own = ok(serde_json::to_value(crate::adopt::Ownership::Own));
+        assert!(ok(Adopted::of(&adopted(foreign.clone()))).is_some());
+        assert_eq!(at(&[adopted(foreign)], NOW), None);
+        assert_eq!(at(&[adopted(own)], NOW), Some(5));
+
+        // GitHub did not say when it changed.
+        let (n, p) = pull(5, "five", "main", &["a"]);
+        let undated = status([(
+            n,
+            p.map(|p| Pull {
+                updated_at: None,
+                ..p
+            }),
+        )]);
+        assert_eq!(chosen(&undated, &["a"]), None);
+    }
+
+    #[test]
+    fn a_cooks_pull_request_is_kept_beside_another_from_its_branch() {
+        let cooks = [cook(serde_json::json!({"pr": 6}))];
+        let counted = Counted::of(&cooks, "acme/app", NOW);
+        // Whichever number comes first, and whatever the other goes into.
+        for other in [5, 7] {
+            for base in ["main", "release"] {
+                let s = status([
+                    pull(other, "topic", base, &["b"]),
+                    pull(6, "topic", "main", &["a"]),
+                ]);
+                let of = |file: &str| chosen_of(&s, &counted, &[file]).map(|c| c.0);
+                assert_eq!(of("a"), Some(6), "beside #{other} into {base}");
+                assert_eq!(of("b"), None, "#{other} is no cook's");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stack_is_followed_only_through_what_counts() {
+        let s = status([
+            pull(5, "five", "main", &["a"]),
+            pull(6, "six", "five", &["b"]),
+            pull(7, "seven", "six", &["c"]),
+        ]);
+        let of = |numbers: &[u64], touched: &str| {
+            let cooks: Vec<TaskMeta> = numbers
+                .iter()
+                .map(|n| cook(serde_json::json!({"pr": n})))
+                .collect();
+            chosen_of(&s, &Counted::of(&cooks, "acme/app", NOW), &[touched]).map(|c| c.0)
+        };
+        assert_eq!(of(&[5, 6, 7], "a"), Some(7));
+        assert_eq!(of(&[5, 6], "a"), Some(6), "#7 is someone else's");
+        assert_eq!(of(&[5, 7], "a"), Some(5), "#6 is someone else's");
+        assert_eq!(of(&[7], "c"), Some(7), "what it is on need not count");
+        assert_eq!(of(&[7], "a"), None);
+    }
+
+    #[test]
+    fn the_advice_names_the_command_only_when_it_works() {
+        let of = |number, file: &str| Overlap {
+            number,
+            files: vec![file.into()],
+        };
+        let id = cook(serde_json::json!({})).id;
+        assert_eq!(
+            advice(&id, &[of(7, "a.rs")], true),
+            "overlaps #7 (a.rs); consider stacking (kitchn rebase acme-1 --stack)"
+        );
+        assert_eq!(
+            advice(&id, &[of(7, "a.rs"), of(8, "b.rs")], false),
+            "overlaps #7 (a.rs), #8 (b.rs); consider stacking"
+        );
+    }
+
+    #[test]
     fn a_stack_is_built_on_at_its_top() {
         let s = status([
             pull(5, "five", "main", &["a"]),
@@ -1082,7 +1452,7 @@ mod tests {
             pull(9, "me", "six", &["a", "c"]),
             pull(10, "ten", "me", &["a"]),
         ]);
-        let open = Open::of(&s, "main");
+        let open = Open::of(&s, "main", &all_counted(&s));
         let seen = |on: Option<&str>, touched: &[&str], movable: bool| {
             let on = on.map(|b| StackInfo {
                 branch: b.into(),
@@ -1096,7 +1466,7 @@ mod tests {
                 others.iter().map(ToString::to_string).collect::<Vec<_>>(),
             )
         };
-        let c = || vec!["#8 also changes c".to_owned()];
+        let c = || vec!["#8 (c)".to_owned()];
         // Those under it, its own and the one on it are its stack.
         assert_eq!(seen(Some("six"), &["a", "c"], true), (None, c()));
         assert_eq!(seen(Some("six"), &["a"], true), (None, vec![]));
@@ -1104,7 +1474,7 @@ mod tests {
         // Two at once: on the one, and the other told.
         assert_eq!(seen(None, &["a", "c"], true), (Some(6), c()));
         // It cannot move: all are told.
-        let all = vec!["#5 also changes a".to_owned(), "#8 also changes c".into()];
+        let all = vec!["#5 (a)".to_owned(), "#8 (c)".into()];
         let mut told = seen(None, &["a", "c"], false).1;
         told.sort();
         assert_eq!(told, all);

@@ -414,6 +414,10 @@ enum Command {
     Rebase {
         /// The cook (default: the caller's own task).
         task: Option<String>,
+        /// Put it on top of another cook's open pull request that changes
+        /// the same files first (GitHub only, a branch never pushed).
+        #[arg(long)]
+        stack: bool,
     },
     /// Set kitchn up: your settings, a check of the tools it needs, the
     /// standards, kitchn's skill, and (asked first) the agents' links to the
@@ -1807,7 +1811,14 @@ fn dispatch(cli: Cli) -> Result<()> {
         },
         Command::Fix { args, .. } => fix::run_fix(&args),
         Command::Review { task, action } => review::command::run(task.as_deref(), action),
-        Command::Rebase { task } => rebase::run_rebase(task.as_deref()),
+        Command::Rebase { task, stack } => {
+            let stacking = if stack {
+                stack::Stacking::Asked
+            } else {
+                stack::Stacking::Advised
+            };
+            rebase::run_rebase(task.as_deref(), stacking)
+        }
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Update { check } => update::run(check),

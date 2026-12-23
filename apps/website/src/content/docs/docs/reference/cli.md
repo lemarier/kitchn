@@ -190,8 +190,8 @@ kitchn cook [options] [<what>]
 | `--from <file>` | The task, written out instead of on the command line. |
 | `--now` | Start even when the house is full. Only the owner and the sous-chef can use it. Without it, a full house queues the command (see [Load](/docs/reference/settings/#load)). |
 
-On GitHub, a cook whose issue or task names a file that an open pull request
-changes starts from that pull request's branch, and is **stacked on** it: see
+On GitHub, a cook whose issue or task names a file that another cook's open pull
+request changes starts from that pull request's branch, and is **stacked on** it: see
 [Stacked cooks](/docs/guides/sous-chef/#stacked-cooks).
 
 `kitchn inspect`, `expedite` (one request started now; the review desk
@@ -222,12 +222,14 @@ Put a cook's branch on its target's freshly fetched head, when that is a
 clean rebase. The cook runs it before it reports.
 
 ```sh
-kitchn rebase [<task>]
+kitchn rebase [--stack] [<task>]
 ```
 
-On GitHub it first compares the files the branch changes with the open pull
-requests'. When one changes the same files, the branch goes onto that pull
-request's instead ([Stacked cooks](/docs/guides/sous-chef/#stacked-cooks)).
+On GitHub it first compares the files the branch changes with those of other
+cooks' open pull requests, and says which it overlaps. That is advice. With
+`--stack` the branch goes onto that pull request's instead, or the command fails
+when it cannot: the branch is pushed, or its base was given with `--base`
+([Stacked cooks](/docs/guides/sous-chef/#stacked-cooks)).
 
 It prints the head, then what happened. It rebases only when the checkout is
 on the branch with nothing uncommitted, the branch is not published, and git

@@ -855,7 +855,9 @@ fn status_lines(app: &App, room: usize) -> Vec<Line<'static>> {
         return typed_rows(&prompt, &app.query, Some(&cursor), room, rows);
     }
     if app.message.is_empty() {
-        return vec![Line::default()];
+        return vec![app.sending.line().map_or_else(Line::default, |sending| {
+            Line::from(Span::styled(format!(" {sending}"), quiet()))
+        })];
     }
     let failed = ["not ", "can't ", "no "]
         .iter()

@@ -1527,6 +1527,7 @@ impl App {
     /// A key; what the event loop does next. The confirm box takes every
     /// key while it is open.
     fn key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
+        let key = as_enter(key);
         self.message.clear();
         let confirming = self.inbox.confirming().is_some();
         if !confirming && self.tab_key(key.code) {
@@ -2521,6 +2522,28 @@ impl App {
             }
         }
         Step::Continue
+    }
+}
+
+/// The forms a terminal's Return can take, read as Enter: CR and LF as
+/// characters (a keyboard that types them), and Ctrl-M and Ctrl-J (CR and
+/// LF as crossterm reports them in raw mode). A phone's keyboard may send
+/// any of them.
+fn as_enter(key: KeyEvent) -> KeyEvent {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let enter = match key.code {
+        KeyCode::Char('\r' | '\n') => true,
+        KeyCode::Char('m' | 'j') => ctrl,
+        _ => false,
+    };
+    if enter {
+        KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::NONE,
+            ..key
+        }
+    } else {
+        key
     }
 }
 
@@ -3668,6 +3691,53 @@ mod tests {
             app.items()
                 .iter()
                 .all(|i| !matches!(i, Item::Question(q) if q.n == 3))
+        );
+        crate::util::freeze_clock(None);
+    }
+
+    /// The forms a phone's Return may take; each one is Enter.
+    fn returns() -> [KeyEvent; 4] {
+        [
+            KeyEvent::new(KeyCode::Char('\r'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ]
+    }
+
+    #[test]
+    fn every_form_of_return_opens_and_sends_like_enter() {
+        for form in returns() {
+            let (_house, mut app) = demo_board(false);
+            let (refresh, _) = mpsc::channel();
+            app.key(form, &refresh);
+            assert!(app.inbox.confirming().is_some(), "{form:?} opened no box");
+            screen(&app, 120, 36);
+            app.key(form, &refresh);
+            assert!(
+                app.message.starts_with("demo: would answer Q3 with: "),
+                "{form:?}: {}",
+                app.message
+            );
+        }
+        // Ctrl-J is Enter, not the j that moves down a list.
+        let (_house, mut app) = demo_board(false);
+        press(&mut app, KeyCode::Tab);
+        let (refresh, _) = mpsc::channel();
+        let before = app.selected;
+        app.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            &refresh,
+        );
+        assert_eq!(app.selected, before);
+        // A plain m or j is still the letter.
+        assert_eq!(
+            as_enter(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)).code,
+            KeyCode::Char('j')
+        );
+        assert_eq!(
+            as_enter(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::SHIFT)).code,
+            KeyCode::Char('m')
         );
         crate::util::freeze_clock(None);
     }

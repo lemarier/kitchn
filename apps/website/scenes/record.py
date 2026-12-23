@@ -19,10 +19,12 @@ Usage (from the repository root, after `cargo build -p kitchn`):
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -83,13 +85,112 @@ class Driver(threading.Thread):
             self.error = e
 
 
+# Where a scene finds its programs: its own bin first, then the system's.
+SYSTEM_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# A plain prompt: the scene's, not the machine's.
+PROMPT = "\\[\\e[36m\\]❯\\[\\e[0m\\] "
+
+
+def scene_env(root: Path) -> dict[str, str]:
+    """What every program of a scene runs with, setup and agents alike:
+    a home of its own at `root`, so `~` reads as `~` and nothing of the
+    recorder's is read (their git identity, Codex memories, instructions,
+    hooks and sessions, temporary folder, login name). Built from nothing,
+    not from the recorder's environment."""
+    return {
+        "HOME": str(root),
+        "USER": "dana",
+        "LOGNAME": "dana",
+        "SHELL": os.environ.get("SHELL", "/bin/zsh"),
+        "PATH": f"{root / 'bin'}:{SYSTEM_PATH}",
+        "TMPDIR": f"{root / 'tmp'}/",
+        "CODEX_HOME": str(root / ".codex"),
+        "GIT_CONFIG_GLOBAL": str(root / ".gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "TERM": "xterm-256color",
+        "COLORTERM": "truecolor",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "PS1": PROMPT,
+        "BASH_SILENCE_DEPRECATION_WARNING": "1",
+        # No __pycache__ in the demo repository for a cook to clean up.
+        "PYTHONDONTWRITEBYTECODE": "1",
+        # kitchn's Claude status line passes the user's own through, which
+        # may show a cost; set, it prints nothing.
+        "KR_STATUSLINE": "1",
+        "KR_HOME": str(root / "kr-home"),
+    }
+
+
+def codex_config(root: Path) -> str:
+    """The scene's own Codex config: agents that work in their workspace
+    and ask only when they need more, Codex's reviewer deciding what they
+    ask (so no prompt waits for a person), at high effort, with no memories, and
+    the demo repository trusted under both spellings of the root (macOS
+    shows /tmp as /private/tmp). Written, never taken from the recorder's."""
+    repos = sorted({str(root / "acme-storefront"), str(root.resolve() / "acme-storefront")})
+    trusted = "".join(f'\n[projects."{r}"]\ntrust_level = "trusted"\n' for r in repos)
+    settings = (
+        'approval_policy = "on-request"\napprovals_reviewer = "guardian_subagent"\n'
+        'sandbox_mode = "workspace-write"\nmodel_reasoning_effort = "high"\n'
+    )
+    memories = "[memories]\ngenerate_memories = false\nuse_memories = false\n"
+    return f"{settings}\n[features]\nmemories = false\n\n{memories}{trusted}"
+
+
+def make_home(root: Path, programs: dict[str, str], codex_login: Path | None = None) -> None:
+    """Writes the scene's home at `root`: Dana's unsigned git identity, the
+    Codex config, a temporary folder, and `programs` (name to path) linked
+    into its bin. With `codex_login`, the scene's `.codex/auth.json` is a
+    link to it, the one thing taken from the recorder's Codex: one file, so
+    a token refresh reaches the real one, where a copy would fork it."""
+    (root / "tmp").mkdir(exist_ok=True)
+    (root / "bin").mkdir(exist_ok=True)
+    (root / ".codex").mkdir(exist_ok=True)
+    (root / ".gitconfig").write_text(
+        "[user]\n\tname = Dana\n\temail = dana@example.com\n"
+        "[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
+        encoding="utf-8",
+    )
+    (root / ".codex" / "config.toml").write_text(codex_config(root), encoding="utf-8")
+    for name, path in programs.items():
+        (root / "bin" / name).symlink_to(Path(path).resolve())
+    if codex_login is not None and codex_login.is_file():
+        (root / ".codex" / "auth.json").symlink_to(codex_login)
+
+
+def recorders_codex_login() -> Path:
+    """The recorder's Codex login file: in `$CODEX_HOME`, else `~/.codex`."""
+    home = os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+    return Path(home) / "auth.json"
+
+
+def login_unlinked(root: Path) -> bool:
+    """Whether Codex put a file of its own where the scene's login link
+    was: it may hold the only current refresh token, so it is not removed
+    with the root."""
+    auth = root / ".codex" / "auth.json"
+    return auth.exists() and not auth.is_symlink()
+
+
+def needs_codex_login(plan: dict, root: Path) -> bool:
+    """Whether the scene starts Codex with no login in its own home."""
+    stations = plan.get("config", {}).get("stations", {}).values()
+    uses = any(s.get("agent") == "codex" for s in stations)
+    return uses and not (root / ".codex" / "auth.json").exists()
+
+
 def start_server(root: Path) -> tuple[subprocess.Popen, str]:
+    rex_program = shutil.which("rex")
+    if rex_program is None:
+        sys.exit("no rex on PATH")
     sock = root / "rex.sock"
     server = f"unix://{sock}"
     log = open(root / "rex.log", "w")  # noqa: SIM115: closed with the process
     proc = subprocess.Popen(
         [
-            "rex", "server", "run",
+            rex_program, "server", "run",
             "--listen", server,
             "--state-dir", str(root / "rex-state"),
             "--restore=false",
@@ -98,7 +199,7 @@ def start_server(root: Path) -> tuple[subprocess.Popen, str]:
         stdout=log,
         stderr=subprocess.STDOUT,
         # Blocks kitchn opens inherit the server's environment.
-        env={**os.environ, "KR_STATUSLINE": "1"},
+        env={**scene_env(root), "REX_SERVER": server},
         stdin=subprocess.DEVNULL,
     )
     deadline = time.monotonic() + 15
@@ -117,27 +218,24 @@ def block_of(rex: Rex, session: str, label: str) -> str:
     sys.exit(f"no block labelled {label} in session {session}")
 
 
-def env_for(kitchn: str, root: Path, server: str) -> dict[str, str]:
-    path = f"{Path(kitchn).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+def env_for(root: Path, server: str) -> dict[str, str]:
+    """The environment of the scene's setup commands: the scene's own, on
+    its scratch Rex server."""
     return {
-        "PATH": path,
-        "KR_HOME": str(root / "kr-home"),
+        **scene_env(root),
         "REX_SERVER": server,
-        "TERM": "xterm-256color",
-        "COLORTERM": "truecolor",
-        "LANG": "en_US.UTF-8",
-        "LC_ALL": "en_US.UTF-8",
-        # A plain prompt: the scene's, not the machine's.
-        "PS1": "\\[\\e[36m\\]❯\\[\\e[0m\\] ",
-        "BASH_SILENCE_DEPRECATION_WARNING": "1",
-        "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        # kitchn's Claude status line passes the user's own through, which
-        # may show a cost; set, it prints nothing.
-        "KR_STATUSLINE": "1",
         # Setup scripts of this folder, such as review.sh.
         "SCENES": str(HERE),
     }
+
+
+def views_of(spec: dict) -> list[list[dict]]:
+    """The scene's views, each a row of panes: one per tab when the layout
+    is by tabs (`layout.tabs`), else the one row (`layout.row`)."""
+    layout = spec.get("layout", {})
+    if "tabs" in layout:
+        return [view.get("row", []) for view in layout["tabs"]]
+    return [layout.get("row", [])]
 
 
 def last_rows(capture: str, rows: int) -> str:
@@ -168,10 +266,33 @@ def problems(spec: dict) -> list[str]:
     panes = plan.get("panes", {})
     if not panes:
         found.append("record.panes names no pane")
-    laid = [p.get("pane") for p in spec.get("layout", {}).get("row", [])]
+    views = views_of(spec)
+    laid = [p.get("pane") for row in views for p in row]
     found += [f"layout names {p}, which is not recorded" for p in laid if p not in panes]
     found += [f"pane {p} is recorded but not laid out" for p in panes if p not in laid]
+    found += [f"pane {p} is laid out more than once" for p in dict.fromkeys(laid) if laid.count(p) > 1]
+    tabbed = "tabs" in spec.get("layout", {})
+    if tabbed:
+        if len(views) != len(spec.get("tabs", [])):
+            found.append("layout.tabs needs one row for each of the scene's tabs")
+        sizes = {
+            (sum(panes.get(p.get("pane"), {}).get("cols", 0) for p in row),
+             max((panes.get(p.get("pane"), {}).get("rows", 0) for p in row), default=0))
+            for row in views
+        }
+        if len(sizes) > 1:
+            found.append("each tab's panes add up to the same columns and rows, so the window keeps its size")
     seconds = plan.get("seconds", 0)
+    for s in plan.get("switches", []):
+        if not tabbed:
+            found.append("switches need a layout by tabs")
+            break
+        if not 0 <= s.get("tab", -1) < len(views):
+            found.append(f"a switch to tab {s.get('tab')}, which the layout has not")
+        if "when" in s and (not s["when"] or s.get("pane") not in panes):
+            found.append("a switch that waits for text names the text and a recorded pane")
+        if not ("when" in s or s.get("after", 0) > 0):
+            found.append("a switch waits for text, a number of seconds, or both")
     for t in spec.get("touches", []):
         size = panes.get(t.get("pane"), {})
         if not (
@@ -208,6 +329,8 @@ def problems(spec: dict) -> list[str]:
                 found.append(f"pane {name}: a step at {step.get('at')} is outside the recording")
             if not ("type" in step or "keys" in step):
                 found.append(f"pane {name}: a step at {step.get('at')} types nothing")
+            if "after" in step and not ("when" in step and step["after"] >= 0):
+                found.append(f"pane {name}: a step waits `after` seconds only once its `when` text shows")
     return found
 
 
@@ -245,6 +368,10 @@ def home_paths(screen: str, root: Path) -> str:
     resolved one first (macOS shows /tmp as /private/tmp)."""
     for prefix in sorted({str(root.resolve()), str(root)}, key=len, reverse=True):
         screen = screen.replace(prefix, "~")
+        # A path the screen cuts with an ellipsis inside the root:
+        # `/tmp/ks…` reads `~…`.
+        for end in range(len(prefix) - 1, prefix.index("/", 1), -1):
+            screen = screen.replace(prefix[:end] + "…", "~…")
     return screen
 
 
@@ -254,30 +381,103 @@ def leaks(screen: str, private: list[str]) -> list[str]:
     looked for across rows, where a long path wraps."""
     rows = ESCAPES.sub("", screen)
     text = rows + "\n" + rows.replace("\r\n", "").replace("\n", "")
-    found = [f"shows {w!r}" for w in private if w in text]
+    # An address is never repeated, not even in the refusal.
+    found = [f"shows {'your git email' if '@' in w else repr(w)}" for w in private if w in text]
     found += [f"shows a cost: {m.group(0)!r}" for m in COST.finditer(text)]
     found += [f"shows a token count: {m.group(0)!r}" for m in TOKENS.finditer(text)]
-    found += [f"shows an email address: {m.group(0)!r}" for m in EMAIL.finditer(text)]
+    found += ["shows an email address" for _ in EMAIL.finditer(text)]
     found += [f"shows a machine folder: {m.group(0)!r}" for m in MACHINE_PATH.finditer(text)]
     # A leak seen in a row and again in the joined rows is one leak.
     return list(dict.fromkeys(found))
+
+
+def masked(screen: str, private: list[str]) -> str:
+    """`screen` as plain rows with what `leaks` finds in a row hidden, so a
+    refused screen can be printed to see what showed it."""
+    text = ESCAPES.sub("", screen).replace("\r\n", "\n")
+    for w in private:
+        text = text.replace(w, "[hidden]")
+    for pattern in (COST, TOKENS, EMAIL, MACHINE_PATH):
+        text = pattern.sub("[hidden]", text)
+    return text
 
 
 def screen(rex: Rex, block: str, rows: int) -> str:
     return last_rows(rex.run("capture", "-b", block, "--format", "vt"), rows)
 
 
-def retime(frames: list[list], speed: float, max_gap: float) -> list[list]:
-    """`frames` played `speed` times faster, with no wait between two frames
-    longer than `max_gap` seconds: a recording of minutes of agent work
-    plays in a short loop. Times are rounded to hundredths."""
-    out: list[list] = []
-    clock = 0.0
-    for i, (at, screen) in enumerate(frames):
-        if i:
-            clock += min((at - frames[i - 1][0]) / speed, max_gap)
-        out.append([round(clock, 2), screen])
-    return out
+def pacer(times: list[float], speed: float, max_gap: float):
+    """The played second of each recorded one, on one clock for every pane
+    of a scene: `speed` times faster, with no wait between two of `times`
+    (every pane's frames and the tab switches) longer than `max_gap`
+    seconds, so minutes of agent work play in a short loop and what one
+    pane shows stays in step with the others. The first of `times` plays
+    at 0; times are rounded to hundredths."""
+    marks = sorted(set(times))
+    played: list[float] = []
+    for i, at in enumerate(marks):
+        played.append(played[-1] + min((at - marks[i - 1]) / speed, max_gap) if i else 0.0)
+
+    def at(second: float) -> float:
+        i = bisect.bisect_right(marks, second) - 1
+        if i < 0:
+            return 0.0
+        return round(played[i] + min((second - marks[i]) / speed, max_gap), 2)
+
+    return at
+
+
+def screen_unless_closed(rex: Rex, block: str, how: dict) -> str | None:
+    """The pane's screen, or None once the block kitchn opened for it is
+    gone: kitchn closes a finished cook's tab, and the pane then keeps the
+    last screen it showed. A block the recorder opened is never closed
+    under it, so its failure stops the recording."""
+    try:
+        return screen(rex, block, how["rows"])
+    except RexError:
+        if "attach" not in how:
+            raise
+        return None
+
+
+def retime(frames: list[list], played) -> list[list]:
+    """`frames` at the seconds `played` (a `pacer`) gives them."""
+    return [[played(at), screen] for at, screen in frames]
+
+
+def shown_spans(switches: list[list], tab: int, end: float) -> list[tuple[float, float]]:
+    """When `tab` is in front, as (from, to) played seconds, given the
+    scene's `switches` ([second, tab], the first at 0) and its `end`."""
+    spans = []
+    for i, (at, to) in enumerate(switches):
+        until = switches[i + 1][0] if i + 1 < len(switches) else end
+        if to == tab and until > at:
+            spans.append((at, until))
+    return spans
+
+
+def trim_hidden(frames: list[list], spans: list[tuple[float, float]]) -> list[list]:
+    """`frames` without those nobody sees: a pane's frames while its tab is
+    behind another are dropped, but for the last one before its tab comes
+    to the front (the screen it opens on) and the final frame (its
+    poster)."""
+    def seen(at: float) -> bool:
+        return any(start <= at < stop for start, stop in spans)
+
+    opens = set()
+    for start, _ in spans:
+        before = [i for i, (at, _) in enumerate(frames) if at <= start]
+        if before:
+            opens.add(before[-1])
+    last = len(frames) - 1
+    return [f for i, f in enumerate(frames) if seen(f[0]) or i in opens or i == last]
+
+
+def from_zero(frames: list[list]) -> list[list]:
+    """`frames` with the first shown from the scene's start: a pane drawn a
+    moment after the others opens on that screen, and every pane of the
+    scene loops on the same length."""
+    return [[0.0, frames[0][1]], *frames[1:]] if frames else []
 
 
 def thin(frames: list[list], min_gap: float) -> list[list]:
@@ -299,10 +499,11 @@ def sessions(rex: Rex) -> list[str]:
     return [s["label"] for s in json.loads(rex.run("ls", "--json"))["sessions"]]
 
 
-def find_block(rex: Rex, attach: dict) -> str | None:
+def find_block(rex: Rex, attach: dict, taken: frozenset[str] = frozenset()) -> str | None:
     """The block an `attach` names, in any session: the first whose label
     starts with `block` and whose window's label starts with `window`
-    (either may be left out)."""
+    (either may be left out), and that no other pane records (`taken`):
+    a window's other block, such as the agent beside its board."""
     for session in sessions(rex):
         blocks = json.loads(rex.run("block", "ls", "-s", session, "--json"))["blocks"]
         windows = json.loads(rex.run("window", "ls", "-s", session, "--json"))["windows"]
@@ -310,7 +511,11 @@ def find_block(rex: Rex, attach: dict) -> str | None:
             w["window_id"] for w in windows if str(w.get("label", "")).startswith(attach.get("window", ""))
         }
         for b in blocks:
-            if b.get("window_id") in in_window and str(b.get("label", "")).startswith(attach.get("block", "")):
+            if (
+                b.get("window_id") in in_window
+                and str(b.get("label", "")).startswith(attach.get("block", ""))
+                and b["block_id"] not in taken
+            ):
                 return b["block_id"]
     return None
 
@@ -364,21 +569,22 @@ def record(kitchn: str, name: str) -> Path:
         sys.exit(f"{root} exists: another recording runs, or one was stopped; remove it once none runs")
     root.mkdir(parents=True)
     # kitchn runs from the root: briefs and hooks name this copy, not the
-    # build in someone's checkout.
-    (root / "bin").mkdir()
+    # build in someone's checkout. The agents run from its bin too, as
+    # links: ~/bin/codex, never a path in the recorder's home. So does rex,
+    # which kitchn runs and the scene's PATH does not otherwise reach.
+    programs = {a: p for a in ("rex", "codex", "claude") if (p := shutil.which(a))}
+    make_home(root, programs, recorders_codex_login())
     shutil.copy2(kitchn, root / "bin" / "kitchn")
     kitchn = str(root / "bin" / "kitchn")
     repo = root / "acme-storefront"
+    if needs_codex_login(plan, root):
+        shutil.rmtree(root)
+        sys.exit(f"{name}: the scene's Codex has no login in {root}/.codex: nothing recorded")
     proc, server = start_server(root)
     rex = Rex(server)
     prompts = Prompts(rex, plan.get("prompts", []))
     try:
-        env = env_for(kitchn, root, server)
-        (root / "gitconfig").write_text(
-            "[user]\n\tname = Dana\n\temail = dana@example.com\n"
-            "[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
-            encoding="utf-8",
-        )
+        env = env_for(root, server)
         if "config" in plan:
             (root / "kr-home").mkdir()
             (root / "kr-home" / "config.json").write_text(json.dumps(plan["config"]), encoding="utf-8")
@@ -404,7 +610,7 @@ def record(kitchn: str, name: str) -> Path:
         for pane, how in panes.items():
             if "attach" in how:
                 deadline = time.monotonic() + 60
-                while (block := find_block(rex, how["attach"])) is None:
+                while (block := find_block(rex, how["attach"], frozenset(blocks.values()))) is None:
                     if time.monotonic() > deadline:
                         sys.exit(f"{name}: no block for pane {pane} ({how['attach']}) within 60s")
                     time.sleep(1)
@@ -437,6 +643,7 @@ def record(kitchn: str, name: str) -> Path:
                             last = home_paths(text_of(rex, blocks[pane]), root).rstrip()
                             raise RexError(f"pane {pane} never showed {step['when']!r}; it shows:\n{last}")
                         time.sleep(0.5)
+                    time.sleep(float(step.get("after", 0)))
                 else:
                     wait = step["at"] - (time.monotonic() - start)
                     if wait > 0:
@@ -447,13 +654,36 @@ def record(kitchn: str, name: str) -> Path:
                 if "keys" in step:
                     rex.call(blocks[pane], "write", {"data": step["keys"]})
 
+        switched: list[list] = []
+
+        def switch(switches: list[dict]) -> None:
+            """Notes when each of the scene's tab switches comes: once its
+            pane shows its `when` text, then `after` seconds more."""
+            for s in switches:
+                if "when" in s:
+                    while s["when"] not in text_of(rex, blocks[s["pane"]]):
+                        if time.monotonic() - start > seconds:
+                            raise RexError(f"pane {s['pane']} never showed {s['when']!r} to switch to tab {s['tab']}")
+                        time.sleep(0.5)
+                time.sleep(float(s.get("after", 0)))
+                switched.append([time.monotonic() - start, s["tab"]])
+
         drivers = [Driver(drive, pane, how.get("steps", [])) for pane, how in panes.items()]
+        drivers.append(Driver(switch, plan.get("switches", [])))
         for d in drivers:
             d.start()
 
+        closed: set[str] = set()
+
         def sample(at: float) -> None:
             for pane, block in blocks.items():
-                keep(frames[pane], at, home_paths(screen(rex, block, panes[pane]["rows"]), root))
+                if pane in closed:
+                    continue
+                shown = screen_unless_closed(rex, block, panes[pane])
+                if shown is None:
+                    closed.add(pane)
+                    continue
+                keep(frames[pane], at, home_paths(shown, root))
 
         while (now := time.monotonic() - start) <= seconds:
             sample(now)
@@ -463,7 +693,12 @@ def record(kitchn: str, name: str) -> Path:
             if d.is_alive():
                 sys.exit(f"{name}: a pane's steps ran past the {seconds}s recording")
             if d.error is not None:
-                sys.exit(f"{name}: a pane's steps failed: {d.error}: nothing written")
+                shown = "".join(
+                    f"\n--- {pane} ---\n" + ESCAPES.sub("", kept[-1][1]).replace("\r\n", "\n")
+                    for pane, kept in frames.items()
+                    if kept
+                )
+                sys.exit(f"{name}: a pane's steps failed: {d.error}: nothing written; last screens:{shown}")
         time.sleep(SETTLE)
         sample(seconds)
 
@@ -471,17 +706,28 @@ def record(kitchn: str, name: str) -> Path:
         for pane, kept in frames.items():
             for at, text in kept:
                 if found := leaks(text, private):
+                    print(f"--- {pane} at {at}s, hidden ---\n{masked(text, private)}", file=sys.stderr)
                     sys.exit(f"{name}: pane {pane} at {at}s " + "; ".join(found) + ": nothing written")
 
         pace = plan.get("pace")
         if pace:
-            frames = {
-                p: thin(retime(kept, float(pace["speed"]), float(pace["maxGap"])), float(pace.get("minGap", 0)))
-                for p, kept in frames.items()
-            }
+            played = pacer(
+                [at for kept in frames.values() for at, _ in kept] + [at for at, _ in switched],
+                float(pace["speed"]),
+                float(pace["maxGap"]),
+            )
+            frames = {p: thin(retime(kept, played), float(pace.get("minGap", 0))) for p, kept in frames.items()}
+            switched = [[played(at), tab] for at, tab in switched]
             seconds = max(kept[-1][0] for kept in frames.values() if kept)
 
+        frames = {p: from_zero(kept) for p, kept in frames.items()}
         out = {k: spec[k] for k in SHOWN if k in spec}
+        if "tabs" in spec.get("layout", {}):
+            switches = [[0.0, int(spec.get("activeTab", 0))], *switched]
+            out["switches"] = switches
+            for tab, row in enumerate(views_of(spec)):
+                for p in row:
+                    frames[p["pane"]] = trim_hidden(frames[p["pane"]], shown_spans(switches, tab, seconds))
         out["name"] = name
         out["seconds"] = seconds
         out["panes"] = {
@@ -502,6 +748,11 @@ def record(kitchn: str, name: str) -> Path:
         except subprocess.TimeoutExpired:
             proc.kill()
         stop_processes(root)
+        if login_unlinked(root):
+            sys.exit(
+                f"{name}: Codex replaced the login link in {root}/.codex with a file; "
+                f"{root} is kept: put that file back in place of your own auth.json, then remove {root}"
+            )
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -520,6 +771,9 @@ def main() -> None:
         sys.exit(f"no kitchn executable at {kitchn}")
     if shutil.which("rex") is None:
         sys.exit("rex is not on PATH")
+    # Stopped (kitchn job stop sends TERM), a recording still stops its
+    # server and agents and removes its root.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped: nothing written"))
     for name in sys.argv[2:]:
         if not (HERE / f"{name}.json").is_file():
             known = sorted(p.stem for p in HERE.glob("*.json"))

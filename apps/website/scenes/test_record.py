@@ -1,11 +1,36 @@
 """Tests for record.py's pure parts; recording itself needs rex and kitchn."""
 
 import json
+import os
+import tempfile
 import unittest
-
 from pathlib import Path
+from unittest import mock
 
-from record import HERE, Driver, RexError, home_paths, keep, last_rows, leaks, problems, retime, thin
+from record import (
+    HERE,
+    Driver,
+    RexError,
+    codex_config,
+    env_for,
+    from_zero,
+    home_paths,
+    keep,
+    last_rows,
+    leaks,
+    login_unlinked,
+    make_home,
+    masked,
+    needs_codex_login,
+    pacer,
+    problems,
+    retime,
+    scene_env,
+    screen_unless_closed,
+    shown_spans,
+    thin,
+    trim_hidden,
+)
 
 
 def scene(**changes):
@@ -94,6 +119,21 @@ class Problems(unittest.TestCase):
         board["steps"] = [{"when": "Trust this folder?", "keys": "\r"}]
         self.assertEqual(problems(spec), [])
 
+    def test_a_step_waits_after_its_text(self):
+        spec = scene()
+        spec["record"]["panes"]["board"]["steps"] = [{"when": "Q1", "after": 6, "keys": "]"}]
+        self.assertEqual(problems(spec), [])
+
+    def test_refuses_an_after_without_text_to_wait_for(self):
+        spec = scene()
+        spec["record"]["panes"]["board"]["steps"] = [{"at": 1, "after": 6, "keys": "]"}]
+        self.assertIn("pane board: a step waits `after` seconds only once its `when` text shows", problems(spec))
+
+    def test_refuses_a_negative_after(self):
+        spec = scene()
+        spec["record"]["panes"]["board"]["steps"] = [{"when": "Q1", "after": -1, "keys": "]"}]
+        self.assertEqual(len(problems(spec)), 1)
+
     def test_refuses_a_pane_with_a_command_and_an_attach(self):
         spec = scene()
         spec["record"]["panes"]["board"]["attach"] = {"block": "board"}
@@ -117,6 +157,119 @@ class Problems(unittest.TestCase):
         self.assertIn("each prompt needs its text and the keys that answer it", problems(spec))
 
 
+class SceneEnv(unittest.TestCase):
+    def test_the_scene_has_a_home_of_its_own(self):
+        env = scene_env(Path("/tmp/ks-test"))
+        self.assertEqual(env["HOME"], "/tmp/ks-test")
+        self.assertEqual(env["CODEX_HOME"], "/tmp/ks-test/.codex")
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/tmp/ks-test/.gitconfig")
+        self.assertEqual(env["TMPDIR"], "/tmp/ks-test/tmp/")
+        self.assertEqual((env["USER"], env["LOGNAME"]), ("dana", "dana"))
+        self.assertTrue(env["PATH"].startswith("/tmp/ks-test/bin:"))
+
+    def test_nothing_comes_from_the_recorders_environment(self):
+        with mock.patch.dict(os.environ, {"GIT_AUTHOR_EMAIL": "pat@corp.test", "REX_BLOCK": "b", "KR_TASK": "t"}):
+            env = scene_env(Path("/r"))
+        self.assertFalse({"GIT_AUTHOR_EMAIL", "REX_BLOCK", "KR_TASK"} & env.keys())
+        self.assertNotIn(str(Path.home()), "".join(env.values()))
+
+    def test_setup_runs_on_the_scratch_server(self):
+        env = env_for(Path("/r"), "unix:///r/rex.sock")
+        self.assertEqual(env["REX_SERVER"], "unix:///r/rex.sock")
+        self.assertEqual(env["HOME"], "/r")
+
+
+class MakeHome(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_writes_dana_git_and_codex_without_memories(self):
+        make_home(self.root, {})
+        git = (self.root / ".gitconfig").read_text(encoding="utf-8")
+        self.assertIn("email = dana@example.com", git)
+        self.assertIn("gpgsign = false", git)
+        codex = (self.root / ".codex" / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("[features]\nmemories = false", codex)
+        self.assertIn(f'[projects."{self.root / "acme-storefront"}"]\ntrust_level = "trusted"', codex)
+        self.assertTrue((self.root / "tmp").is_dir())
+
+    def test_links_programs_into_its_bin(self):
+        program = self.root / "elsewhere"
+        program.write_text("#!/bin/sh\n", encoding="utf-8")
+        make_home(self.root, {"codex": str(program)})
+        self.assertEqual((self.root / "bin" / "codex").resolve(), program.resolve())
+
+    def test_writes_no_codex_login(self):
+        make_home(self.root, {})
+        self.assertEqual(sorted(p.name for p in (self.root / ".codex").iterdir()), ["config.toml"])
+
+    def test_links_the_codex_login_and_nothing_else(self):
+        login = self.root / "real-auth.json"
+        login.write_text("{}", encoding="utf-8")
+        make_home(self.root, {}, login)
+        auth = self.root / ".codex" / "auth.json"
+        self.assertTrue(auth.is_symlink())
+        self.assertEqual(auth.readlink(), login)
+        self.assertEqual(sorted(p.name for p in (self.root / ".codex").iterdir()), ["auth.json", "config.toml"])
+        self.assertFalse(login_unlinked(self.root))
+
+    def test_a_missing_login_is_not_linked(self):
+        make_home(self.root, {}, self.root / "nowhere.json")
+        self.assertFalse((self.root / ".codex" / "auth.json").is_symlink())
+
+    def test_a_login_codex_replaced_with_a_file_is_kept(self):
+        make_home(self.root, {})
+        (self.root / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+        self.assertTrue(login_unlinked(self.root))
+
+    def test_agents_work_in_their_workspace_without_asking(self):
+        text = codex_config(Path("/tmp/ks-test"))
+        self.assertIn('approval_policy = "on-request"', text)
+        self.assertIn('sandbox_mode = "workspace-write"', text)
+        self.assertIn('approvals_reviewer = "guardian_subagent"', text)
+        self.assertIn("use_memories = false", text)
+        self.assertLess(text.index("sandbox_mode"), text.index("[features]"))
+
+    def test_trusts_both_spellings_of_the_root(self):
+        text = codex_config(Path("/tmp/ks-test"))
+        self.assertIn('[projects."/tmp/ks-test/acme-storefront"]', text)
+
+
+class NeedsCodexLogin(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        make_home(self.root, {})
+
+    def test_a_codex_scene_without_a_login_is_stopped(self):
+        plan = {"config": {"stations": {"cook": {"agent": "codex"}}}}
+        self.assertTrue(needs_codex_login(plan, self.root))
+
+    def test_a_login_lets_it_run(self):
+        (self.root / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+        plan = {"config": {"stations": {"cook": {"agent": "codex"}}}}
+        self.assertFalse(needs_codex_login(plan, self.root))
+
+    def test_a_scene_without_agents_needs_none(self):
+        self.assertFalse(needs_codex_login({}, self.root))
+
+
+class Masked(unittest.TestCase):
+    def test_hides_an_email_and_keeps_the_rest(self):
+        shown = masked("\x1b[1msigned in as pat@corp.test\x1b[0m\r\nready", [])
+        self.assertEqual(shown, "signed in as [hidden]\nready")
+
+    def test_hides_private_words_and_costs(self):
+        shown = masked("/Users/pat/x cost $3.20", ["/Users/pat", "pat"])
+        self.assertEqual(shown, "[hidden]/x cost [hidden]")
+
+    def test_a_clean_screen_is_unchanged(self):
+        self.assertEqual(masked("dana@example.com ok", []), "dana@example.com ok")
+
+
 class Leaks(unittest.TestCase):
     def test_a_demo_screen_is_clean(self):
         self.assertEqual(leaks("\x1b[1mkitchn acme\x1b[0m dana@example.com 13% left", ["/Users/someone"]), [])
@@ -131,23 +284,137 @@ class Leaks(unittest.TestCase):
     def test_finds_an_email_outside_example_com(self):
         self.assertEqual(
             leaks("signed in as owner@mail.test", []),
-            ["shows an email address: 'owner@mail.test'"],
+            ["shows an email address"],
         )
+
+    def test_never_repeats_the_recorders_git_email(self):
+        self.assertEqual(leaks("by pat@corp.test", ["pat@corp.test"]), ["shows your git email", "shows an email address"])
 
 
 class Retime(unittest.TestCase):
     def test_speeds_up_and_caps_gaps(self):
         frames = [[0.0, "a"], [2.0, "b"], [62.0, "c"], [64.0, "d"]]
+        played = pacer([at for at, _ in frames], 4, 1.5)
         self.assertEqual(
-            retime(frames, 4, 1.5),
+            retime(frames, played),
             [[0.0, "a"], [0.5, "b"], [2.0, "c"], [2.5, "d"]],
         )
 
     def test_no_frames(self):
-        self.assertEqual(retime([], 4, 1.5), [])
+        self.assertEqual(retime([], pacer([], 4, 1.5)), [])
 
     def test_keeps_the_first_frame_at_zero(self):
-        self.assertEqual(retime([[3.0, "a"]], 2, 1), [[0.0, "a"]])
+        self.assertEqual(retime([[3.0, "a"]], pacer([3.0], 2, 1)), [[0.0, "a"]])
+
+    def test_every_pane_keeps_one_clock(self):
+        # The board is idle for a minute while the cook works: on separate
+        # clocks the board's next frame would play at 1.5, long before the
+        # cook's frame of the same moment.
+        cook = [[0.0, "a"], [20.0, "b"], [40.0, "c"], [60.0, "d"]]
+        board = [[0.0, "x"], [60.0, "y"]]
+        played = pacer([at for kept in (cook, board) for at, _ in kept], 4, 1.5)
+        self.assertEqual(retime(cook, played)[-1][0], retime(board, played)[-1][0])
+        self.assertEqual(retime(board, played), [[0.0, "x"], [4.5, "y"]])
+
+    def test_a_moment_between_frames_keeps_its_place(self):
+        played = pacer([0.0, 10.0], 2, 3)
+        self.assertEqual([played(-1), played(4.0), played(10.0), played(30.0)], [0.0, 2.0, 3.0, 6.0])
+
+
+class ClosedRex:
+    """A rex whose blocks are all gone."""
+
+    def run(self, *args, check=True):
+        raise RexError(f"rex {' '.join(args)}: block not found")
+
+
+class ScreenUnlessClosed(unittest.TestCase):
+    def test_reads_a_live_pane(self):
+        class Live:
+            def run(self, *args, check=True):
+                return "a\r\nb\r\nc\n"
+
+        self.assertEqual(screen_unless_closed(Live(), "block:1", {"rows": 2, "attach": {}}), "b\r\nc")
+
+    def test_an_attached_pane_that_closed_is_none(self):
+        how = {"rows": 2, "attach": {"window": "cook:"}}
+        self.assertIsNone(screen_unless_closed(ClosedRex(), "block:1", how))
+
+    def test_a_pane_the_recorder_opened_still_fails(self):
+        with self.assertRaises(RexError):
+            screen_unless_closed(ClosedRex(), "block:1", {"rows": 2, "command": ["bash"]})
+
+
+class FromZero(unittest.TestCase):
+    def test_the_first_screen_shows_from_the_start(self):
+        self.assertEqual(from_zero([[2.5, "a"], [3.0, "b"]]), [[0.0, "a"], [3.0, "b"]])
+
+    def test_no_frames(self):
+        self.assertEqual(from_zero([]), [])
+
+
+class Tabs(unittest.TestCase):
+    def tabbed(self):
+        spec = scene(
+            tabs=["kitchen", "cook"],
+            layout={"tabs": [{"row": [{"pane": "board"}]}, {"row": [{"pane": "cook"}]}]},
+        )
+        spec["record"]["panes"]["cook"] = {"cols": 80, "rows": 24, "command": ["bash"]}
+        spec["record"]["switches"] = [{"when": "asked", "pane": "cook", "tab": 1}, {"after": 5, "tab": 0}]
+        return spec
+
+    def test_a_scene_by_tabs_is_sound(self):
+        self.assertEqual(problems(self.tabbed()), [])
+
+    def test_refuses_a_row_short_of_a_tab(self):
+        spec = self.tabbed()
+        spec["tabs"].append("another cook")
+        self.assertIn("layout.tabs needs one row for each of the scene's tabs", problems(spec))
+
+    def test_refuses_tabs_of_different_sizes(self):
+        spec = self.tabbed()
+        spec["record"]["panes"]["cook"]["cols"] = 90
+        self.assertIn(
+            "each tab's panes add up to the same columns and rows, so the window keeps its size",
+            problems(spec),
+        )
+
+    def test_refuses_a_pane_in_two_tabs(self):
+        spec = self.tabbed()
+        spec["layout"]["tabs"][1]["row"].append({"pane": "board"})
+        self.assertIn("pane board is laid out more than once", problems(spec))
+
+    def test_refuses_switches_without_tabs(self):
+        spec = scene()
+        spec["record"]["switches"] = [{"after": 1, "tab": 0}]
+        self.assertIn("switches need a layout by tabs", problems(spec))
+
+    def test_refuses_a_switch_to_a_missing_tab_or_pane(self):
+        spec = self.tabbed()
+        spec["record"]["switches"] = [{"after": 1, "tab": 2}, {"when": "x", "pane": "shell", "tab": 0}, {"tab": 1}]
+        self.assertEqual(
+            problems(spec),
+            [
+                "a switch to tab 2, which the layout has not",
+                "a switch that waits for text names the text and a recorded pane",
+                "a switch waits for text, a number of seconds, or both",
+            ],
+        )
+
+    def test_shown_spans_follow_the_switches(self):
+        switches = [[0.0, 0], [4.0, 1], [9.0, 0], [9.0, 1]]
+        self.assertEqual(shown_spans(switches, 0, 12.0), [(0.0, 4.0)])
+        self.assertEqual(shown_spans(switches, 1, 12.0), [(4.0, 9.0), (9.0, 12.0)])
+        self.assertEqual(shown_spans(switches, 2, 12.0), [])
+
+    def test_trim_keeps_what_is_seen_the_opening_screen_and_the_poster(self):
+        frames = [[0.0, "a"], [1.0, "b"], [2.0, "c"], [5.0, "d"], [7.0, "e"], [8.0, "f"], [9.0, "g"]]
+        kept = trim_hidden(frames, [(2.5, 6.0)])
+        self.assertEqual(kept, [[2.0, "c"], [5.0, "d"], [9.0, "g"]])
+
+    def test_trim_of_a_tab_never_shown_keeps_only_the_poster(self):
+        self.assertEqual(trim_hidden([[0.0, "a"], [1.0, "b"]], []), [[1.0, "b"]])
+        self.assertEqual(trim_hidden([], [(0.0, 1.0)]), [])
 
 
 class Thin(unittest.TestCase):
@@ -211,6 +478,18 @@ class HomePathsTest(unittest.TestCase):
         root = Path("/tmp/ks-test")
         shown = home_paths("cwd /tmp/ks-test/acme-storefront and /private/tmp/ks-test/kr-home", root)
         self.assertEqual(shown, "cwd ~/acme-storefront and ~/kr-home")
+
+    def test_a_root_cut_by_an_ellipsis_reads_as_home(self):
+        shown = home_paths("cat ~/kr-home/working.md /tmp/ks…  0s", Path("/tmp/ks-test"))
+        self.assertEqual(shown, "cat ~/kr-home/working.md ~…  0s")
+
+    def test_an_ellipsis_past_the_root_keeps_the_rest(self):
+        shown = home_paths("/tmp/ks-test/acme-sto…", Path("/tmp/ks-test"))
+        self.assertEqual(shown, "~/acme-sto…")
+
+    def test_another_folder_cut_short_is_left_to_the_guard(self):
+        shown = home_paths("/var/folders/x…", Path("/tmp/ks-test"))
+        self.assertEqual(shown, "/var/folders/x…")
 
     def test_a_screen_without_the_root_is_unchanged(self):
         self.assertEqual(home_paths("kitchn · acme", Path("/tmp/ks-test")), "kitchn · acme")

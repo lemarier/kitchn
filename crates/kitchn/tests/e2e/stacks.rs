@@ -1,5 +1,5 @@
-//! A cook whose files overlap an open pull request's is stacked on it: when
-//! it starts, or before it reports.
+//! A cook that names a file another cook's open pull request changes starts on
+//! top of it; one that overlaps it later is told, and moves only when asked.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use crate::review_desk::{commit, pr, publish, serve, workbench};
 const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
 
 /// A kitchen whose `main` has `prices.txt`, with pull request 7 (branch
-/// `ana/price`) changing its first line. Returns it, the other clone and the
+/// `ana/price`, a cook's) changing its first line. Returns it, the other clone and the
 /// pull request as GitHub shows it.
 fn with_open_pull() -> (Kitchen, PathBuf, Value) {
     let k = Kitchen::on_github();
@@ -27,7 +27,22 @@ fn with_open_pull() -> (Kitchen, PathBuf, Value) {
     pull["files"] = json!(["prices.txt"]);
     pull["changedFiles"] = json!(1);
     serve(&k, std::slice::from_ref(&pull));
+    cooked_before(&k, 7);
     (k, work, pull)
+}
+
+/// Records a cook, released since, whose pull request is `number`.
+pub fn cooked_before(k: &Kitchen, number: u64) {
+    let id = format!("shop-cook{number}");
+    let dir = k.kr_home().join("tasks").join(&id);
+    let meta = json!({
+        "id": id, "role": "cook", "repo": "acme/shop", "root": k.repo, "agent": "claude",
+        "pr": number, "created_at": "2026-12-01T09:00:00Z",
+        "released_at": "2026-12-02T09:00:00Z"
+    });
+    fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(dir.join("meta.json"), meta.to_string()))
+        .unwrap_or_else(|e| unreachable!("{e}"));
 }
 
 /// Commits `text` as `file` in the cook's worktree `wt`.
@@ -61,7 +76,7 @@ fn a_cook_naming_a_file_an_open_pull_request_changes_starts_on_its_branch() {
         brief.contains("This cook is stacked on #7, which is not merged yet."),
         "{brief}"
     );
-    assert!(brief.contains("Both change `prices.txt`."), "{brief}");
+    assert!(brief.contains("both change `prices.txt`."), "{brief}");
     // Its commits never land on the other's branch.
     let run = k.kitchn(&["land", &id]);
     assert_ne!(run.code, Some(0), "{}", run.stdout);
@@ -97,10 +112,77 @@ fn no_overlap_or_the_owners_base_starts_from_the_default_branch() {
     let task = k.task(&id);
     assert_eq!(task["base"], "origin/main", "the owner's choice stays");
     assert!(task["stack_on"].is_null());
+    let run = k.kitchn_in(&wt, Some(&id), &["rebase", "--stack"]);
+    assert_ne!(run.code, Some(0));
+    assert!(
+        run.stderr.contains("was not given with --base"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(k.task(&id)["base"], "origin/main");
+}
+
+/// Cooks a task that names and changes `file` while `pull` is open: it is
+/// neither stacked nor told of an overlap, even with `--stack`.
+fn assert_ignored(k: &Kitchen, pull: &Value, file: &str) {
+    serve(k, std::slice::from_ref(pull));
+    let (id, _, wt) = k.cook(&format!("Look again at {file}"));
+    assert_eq!(k.task(&id)["base"], "origin/main");
+    cooked(k, &wt, file, "mine\n");
+    let run = k
+        .kitchn_in(&wt, Some(&id), &["rebase", "--stack"])
+        .ok("kitchn rebase --stack");
+    assert!(!run.stderr.contains("overlaps #7"), "{}", run.stderr);
+    let none = "no cook's open pull request overlaps it";
+    assert!(run.stderr.contains(none), "{}", run.stderr);
+    assert!(k.task(&id)["stack_on"].is_null());
 }
 
 #[test]
-fn a_cook_that_changed_the_same_file_is_stacked_when_it_rebases() {
+fn a_shared_lockfile_is_no_overlap() {
+    let (k, _, mut pull) = with_open_pull();
+    pull["files"] = json!(["Cargo.lock"]);
+    assert_ignored(&k, &pull, "Cargo.lock");
+}
+
+#[test]
+fn a_stale_pull_request_is_ignored() {
+    let (k, _, mut pull) = with_open_pull();
+    pull["updatedAt"] = json!("2020-01-01T00:00:00Z");
+    assert_ignored(&k, &pull, "prices.txt");
+}
+
+#[test]
+fn a_pull_request_no_cook_made_is_ignored() {
+    let (k, _, pull) = with_open_pull();
+    fs::remove_dir_all(k.kr_home().join("tasks/shop-cook7"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_ignored(&k, &pull, "prices.txt");
+}
+
+#[test]
+fn a_pushed_cook_is_told_of_an_overlap_and_never_moved() {
+    let (k, _, _) = with_open_pull();
+    let (id, _, wt) = k.cook("Round the amounts");
+    cooked(&k, &wt, "prices.txt", &LINES.replace("eight", "EIGHT"));
+    k.git(&wt, &["push", "-q", "origin", "HEAD"]);
+    let head = k.git(&wt, &["rev-parse", "HEAD"]);
+    let run = k.kitchn_in(&wt, Some(&id), &["rebase"]).ok("kitchn rebase");
+    let want = "your branch overlaps #7 (prices.txt); consider stacking. Nothing waits";
+    assert!(run.stderr.contains(want), "{}", run.stderr);
+    let run = k.kitchn_in(&wt, Some(&id), &["rebase", "--stack"]);
+    assert_ne!(run.code, Some(0));
+    assert!(
+        run.stderr.contains("its branch is pushed"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(k.git(&wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(k.task(&id)["base"], "origin/main");
+}
+
+#[test]
+fn a_cook_that_changed_the_same_file_is_told_and_stacked_only_when_asked() {
     let (k, work, _) = with_open_pull();
     // Main moved past where the pull request started: that commit is not
     // the cook's.
@@ -112,6 +194,18 @@ fn a_cook_that_changed_the_same_file_is_stacked_when_it_rebases() {
     cooked(&k, &wt, "prices.txt", &LINES.replace("eight", "EIGHT"));
 
     let run = k.kitchn_in(&wt, Some(&id), &["rebase"]).ok("kitchn rebase");
+    let want = format!(
+        "your branch overlaps #7 (prices.txt); consider stacking (kitchn rebase {id} --stack)"
+    );
+    assert!(run.stderr.contains(&want), "{}", run.stderr);
+    let task = k.task(&id);
+    assert_eq!(task["base"], "origin/main");
+    assert!(task["stack_on"].is_null() && task["own_from"].is_null());
+    assert_eq!(subjects(&k, &wt, "origin/main"), ["feat: cooked"]);
+
+    let run = k
+        .kitchn_in(&wt, Some(&id), &["rebase", "--stack"])
+        .ok("kitchn rebase --stack");
     assert!(
         run.stderr
             .contains("stacked on #7 now: both change prices.txt"),
@@ -138,7 +232,7 @@ fn a_conflict_with_the_lower_branch_is_the_cooks_to_resolve_once() {
     let from = k.git(&wt, &["rev-parse", "HEAD"]);
     cooked(&k, &wt, "prices.txt", &LINES.replace("one", "Uno"));
     let before = k.git(&wt, &["rev-parse", "HEAD"]);
-    let run = k.kitchn_in(&wt, Some(&id), &["rebase"]);
+    let run = k.kitchn_in(&wt, Some(&id), &["rebase", "--stack"]);
     assert_ne!(run.code, Some(0));
     let order = format!("git rebase --onto origin/ana/price {from}");
     assert!(run.stderr.contains(&order), "{}", run.stderr);
@@ -294,24 +388,23 @@ fn a_rewritten_lower_branch_leaves_its_old_commits_behind() {
 }
 
 #[test]
-fn a_stacked_cook_that_overlaps_another_pull_request_asks_which_goes_first() {
+fn a_stacked_cook_that_overlaps_another_pull_request_is_told_and_stays() {
     let (k, work, pull) = with_open_pull();
     k.sous_ready("shop");
     let (id, _, wt) = k.cook("Round what prices.txt lists");
     let head = commit(&k, &work, "ana/tax", "main", "tax.txt", "tax\n");
     publish(&k, &work, 8, "ana/tax", &head);
+    cooked_before(&k, 8);
     let mut other = pr(8, &head, "ana/tax", "main", "");
     other["files"] = json!(["tax.txt"]);
     other["changedFiles"] = json!(1);
     serve(&k, &[pull, other]);
     let _gone = fs::remove_dir_all(k.kr_home().join("github/status"));
     cooked(&k, &wt, "tax.txt", "mine\n");
-    for _ in 0..2 {
-        let run = k.kitchn_in(&wt, Some(&id), &["rebase"]).ok("kitchn rebase");
-        let want = "#8 also changes tax.txt, and your branch is not on it: ask the sous-chef";
-        assert!(run.stderr.contains(want), "{}", run.stderr);
-    }
-    assert_eq!(told(&k, "#8 also changes tax.txt").len(), 1);
+    let run = k.kitchn_in(&wt, Some(&id), &["rebase"]).ok("kitchn rebase");
+    let want = "your branch overlaps #8 (tax.txt); consider stacking. Nothing waits on that";
+    assert!(run.stderr.contains(want), "{}", run.stderr);
+    assert_eq!(told(&k, "overlaps #8"), Vec::<String>::new());
     assert_eq!(k.task(&id)["stack_on"]["pr"], 7);
 }
 

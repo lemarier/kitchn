@@ -15,7 +15,8 @@
 //! kitchn moves no ref here and never lands or pushes on its own; that stays
 //! the sous-chef's, with the owner's approval.
 
-use std::fmt;
+use std::collections::BTreeSet;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -394,7 +395,7 @@ pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
         Way::Rebase(why) => (
             "done but to rebase first",
             format!(
-                "Open no pull request yet: {why}. Have it run kitchn rebase {} (kitchn tell), or run that yourself.",
+                "{why}: have it run kitchn rebase {} (kitchn tell), or run that yourself, then open its pull request.",
                 meta.id
             ),
         ),
@@ -417,12 +418,18 @@ pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
     ))
 }
 
-/// The key a ready head is told under: once per task and head.
+/// The key a ready head is told under: once per task, head and the `pulls`
+/// its advice names, so that a new overlap is told.
 ///
 /// # Errors
 /// Never in practice: the key is hex digits.
-pub fn key(task: &TaskId, head: &str) -> Result<Key> {
-    Key::once(&format!("ready\0{task}\0{head}"))
+pub fn key(task: &TaskId, head: &str, pulls: &BTreeSet<u64>) -> Result<Key> {
+    let mut of = format!("ready\0{task}\0{head}");
+    for n in pulls {
+        // Writing to a String does not fail.
+        let _ = write!(of, "\0{n}");
+    }
+    Key::once(&of)
 }
 
 /// What the board shows `meta` ready for in `state`: only when finished, not
@@ -557,25 +564,21 @@ pub(crate) fn tell(
 }
 
 /// `way` as the look at the other open pull requests leaves it, and what the
-/// line adds.
-fn compared(way: Way, checked: crate::stack::Checked) -> (Way, Option<String>) {
+/// line adds, with the pull requests that names.
+fn compared(way: Way, checked: crate::stack::Checked) -> (Way, Option<String>, BTreeSet<u64>) {
     use crate::stack::Checked;
     match checked {
-        Checked::Clear => (way, None),
-        Checked::Rebase(why) => (Way::Rebase(why), None),
-        Checked::Beside(others) => {
-            let others: Vec<String> = others.iter().map(ToString::to_string).collect();
-            let note = format!(
-                " It is not stacked on every pull request that changes its files ({}): decide which goes first, or ask the owner.",
-                others.join("; ")
-            );
-            (way, Some(note))
+        Checked::Clear => (way, None, BTreeSet::new()),
+        Checked::Rebase(why) => (Way::Rebase(why), None, BTreeSet::new()),
+        Checked::Advice { what, pulls } => {
+            let note = format!(" {what}. Nothing waits on that.");
+            (way, Some(note), pulls)
         }
         Checked::Unread(why) => {
             let note = format!(
-                " Its files could not be compared with the open pull requests' ({why}): do that before you open one."
+                " Its files could not be compared with the open pull requests' ({why}); nothing waits on that."
             );
-            (way, Some(note))
+            (way, Some(note), BTreeSet::new())
         }
     }
 }
@@ -632,8 +635,8 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     };
     // Asked with the lock let go: the code host may be slow.
     let host = crate::ci::host_for(home, &meta);
-    let (way, note) = match way(home, &host, &meta, &ready) {
-        Way::Held(n) => (Way::Held(n), None),
+    let (way, note, pulls) = match way(home, &host, &meta, &ready) {
+        Way::Held(n) => (Way::Held(n), None, BTreeSet::new()),
         way => compared(way, crate::stack::check(home, &host, &meta)),
     };
     match &way {
@@ -646,7 +649,9 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
     // The rebase may leave the head as it is: its line is not the last one.
     let key = match &way {
         Way::Rebase(_) => Key::once(&format!("ready-rebase\0{id}\0{}", ready.head))?,
-        Way::Land | Way::Unknown(_) | Way::Change(_) | Way::Held(_) => key(id, &ready.head)?,
+        Way::Land | Way::Unknown(_) | Way::Change(_) | Way::Held(_) => {
+            key(id, &ready.head, &pulls)?
+        }
     };
     let notice = match line(&meta, &ready, &way) {
         Some(text) => {
@@ -1173,8 +1178,16 @@ mod tests {
             "{unknown}"
         );
         let id = meta.id.clone();
-        assert_eq!(key(&id, &ready.head).ok(), key(&id, &ready.head).ok());
-        assert_ne!(key(&id, &ready.head).ok(), key(&id, "other").ok());
+        let of = |head: &str, pulls: &[u64]| {
+            key(&id, head, &pulls.iter().copied().collect())
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert_eq!(of(&ready.head, &[]), of(&ready.head, &[]));
+        assert_ne!(of(&ready.head, &[]), of("other", &[]));
+        // A new overlap is another notice, whatever order they are found in.
+        assert_ne!(of(&ready.head, &[]), of(&ready.head, &[7]));
+        assert_ne!(of(&ready.head, &[7]), of(&ready.head, &[7, 8]));
+        assert_eq!(of(&ready.head, &[8, 7]), of(&ready.head, &[7, 8]));
     }
 
     #[test]

@@ -824,7 +824,7 @@ mod tests {
                 && text.contains("stacked on #3")
                 && text.contains("david/lower")
         );
-        assert!(!text.contains("Both change"), "no overlap to name: {text}");
+        assert!(!text.contains("both change"), "no overlap to name: {text}");
     }
 
     #[test]
@@ -845,7 +845,7 @@ mod tests {
         let text = render(&brief);
         for want in [
             "This cook is stacked on #375, which is not merged yet.",
-            "Both change `src/a.rs`, `src/b.rs`.",
+            "It overlaps that pull request: both change `src/a.rs`, `src/b.rs`.",
             "ships as a stacked pull\nrequest (gh stack)",
         ] {
             assert!(text.contains(want), "{want:?} in {text}");

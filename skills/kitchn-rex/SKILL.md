@@ -110,13 +110,15 @@ in the worktree, then ask before pushing the branch and opening the PR.
 Cooks stack by themselves: when an issue depends on an open issue whose work is
 on an unmerged branch (GitHub "blocked by", or a "Depends on: #N" line),
 `kitchn cook` starts from that branch and records `stack_on` in the task's meta.
-On GitHub it also stacks a cook on an open PR that changes the same files: at
-the start from the paths the issue or task names, and at the cook's own
-`kitchn rebase` from what it changed. It builds on the top of that PR's stack.
-`--base origin/main` keeps a cook off a stack; GitLab and Azure DevOps are not
-stacked by files. When it also shares files with a PR it is not stacked on,
-kitchn tells you: decide which goes first, or `kitchn ask`. A ready line that
-says to rebase first means no PR yet: have the cook run `kitchn rebase`.
+On GitHub it also starts a cook on another cook's open PR that changes a file
+the issue or task names, on the top of that PR's stack. `--base origin/main`
+keeps a cook off a stack; GitLab and Azure DevOps are not stacked by files.
+Later overlaps are advice: a ready line that says "overlaps #N; consider
+stacking" holds nothing back, so open the PR on the default branch, or have the
+cook run `kitchn rebase --stack` first if its work should go on top. Lockfiles,
+`changes/` notes, PRs idle for 14 days and PRs no cook of the project made don't
+count. A ready line that says to rebase first means the PR below merged: have
+the cook run `kitchn rebase`, then open its PR.
 Such a branch ships as a stacked PR. Push the lower branch first if it isn't on
 origin yet, open this PR with `--base <stack_on.branch>`, then link them with
 `gh stack link <each PR below, lowest first> <branch>` (API-driven, works across

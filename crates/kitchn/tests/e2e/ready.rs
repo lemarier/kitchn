@@ -8,6 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::harness::{Kitchen, wait_for};
+use crate::stacks::cooked_before;
 
 const TASK: &str = "Add a basket to the shop";
 
@@ -296,7 +297,7 @@ fn a_branch_that_is_not_ready_is_logged_with_the_reason() {
 }
 
 #[test]
-fn a_cook_that_skipped_its_rebase_is_compared_before_a_pull_request_is_suggested() {
+fn an_overlap_is_advice_beside_the_ready_notice_and_holds_nothing_back() {
     let k = signing(Kitchen::on_github());
     let main = k.git(&k.repo, &["rev-parse", "HEAD"]);
     k.gh_pulls(&json!([{
@@ -305,6 +306,7 @@ fn a_cook_that_skipped_its_rebase_is_compared_before_a_pull_request_is_suggested
         "headRefName": "trolley", "baseRefName": "main",
         "files": ["basket.txt"], "changedFiles": 1
     }]));
+    cooked_before(&k, 7);
     k.agents(&json!([{"when": TASK, "do": [
         {"status": "working"},
         {"commit": "basket.txt"},
@@ -316,20 +318,53 @@ fn a_cook_that_skipped_its_rebase_is_compared_before_a_pull_request_is_suggested
     let short: String = head.chars().take(8).collect();
     let found = results(&k, &id, 1);
     assert!(
-        found[0].starts_with(&format!(
-            "to rebase first at {short} (it changes basket.txt"
-        )) && found[0].ends_with("sous-chef told"),
+        found[0].contains(&format!(" at {short}")) && found[0].ends_with("sous-chef told"),
         "{found:?}"
     );
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
-    assert!(
-        input.contains("stacked on #7. Have it run kitchn rebase"),
-        "{input}"
+    let want = format!(
+        "It overlaps #7 (basket.txt); consider stacking (kitchn rebase {id} --stack). Nothing waits on that."
     );
-    assert!(
-        !input.contains("Open or update its pull request"),
-        "{input}"
-    );
-    assert!(k.task(&id)["ready_head"].is_null());
+    assert!(input.contains(&want), "{input}");
+    assert!(input.contains(&format!("{id} is ready ")), "{input}");
+    assert!(!input.contains("rebase first"), "{input}");
+    assert_eq!(k.task(&id)["ready_head"], json!(head));
+}
+
+#[test]
+fn an_overlap_that_appears_after_the_notice_is_told_once() {
+    let k = signing(Kitchen::on_github());
+    let main = k.git(&k.repo, &["rev-parse", "HEAD"]);
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    reported(&k, &wt);
+    let found = results(&k, &id, 1);
+    assert!(found[0].ends_with("sous-chef told"), "{found:?}");
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let lines = |text: &str| {
+        let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+        input.lines().filter(|l| l.contains(text)).count()
+    };
+    let ready = format!("{id} is ready ");
+    assert_eq!((lines(&ready), lines("overlaps #7")), (1, 0));
+
+    cooked_before(&k, 7);
+    k.gh_pulls(&json!([{
+        "number": 7, "title": "Trolley", "body": "", "state": "OPEN",
+        "url": "https://github.com/acme/shop/pull/7", "headRefOid": main,
+        "headRefName": "trolley", "baseRefName": "main",
+        "files": ["basket.txt"], "changedFiles": 1
+    }]));
+    // The copy every command shares is read again.
+    let _gone = fs::remove_dir_all(k.kr_home().join("github/status"));
+    for _ in 0..2 {
+        k.watcher_kitchn(None, &["ready", &id]).ok("kitchn ready");
+    }
+    assert_eq!((lines(&ready), lines("overlaps #7")), (2, 1));
 }

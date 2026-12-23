@@ -2,9 +2,10 @@
 
 A stack is a chain of branches on the default branch, one PR per branch, each PR
 based on the branch below it, so a reviewer sees one layer at a time. Stack only
-when a change builds on another unmerged change, or changes the same files as an
-open PR (whichever merges second would conflict); independent work starts from
-the default branch. A stack is a line: a branch has one PR on top of it at most,
+when a change builds on another unmerged change; consider it when it changes the
+same files as another cook's open PR (whichever merges second may conflict).
+Shared files never hold back a PR on the default branch, and independent work
+starts from there. A stack is a line: a branch has one PR on top of it at most,
 so new work goes on the top of the stack.
 
 ## For a cook on a stacked branch

@@ -18,7 +18,10 @@ Limitations: <what is unverified or left out>
 1. When you believe the work is done and committed, run
    `{{ kitchn }} rebase {{ task_id }}`: it puts your branch on its target's
    current head when that rebases cleanly, and says what to do on a conflict.
-   Then run `{{ kitchn }} land {{ task_id }} --commits`: every check landing
+{% if host is defined and host == "github" %}   When it says your branch "overlaps #N; consider stacking", that is advice:
+   add `--stack` only if your work should go on top of that pull request.
+   Nothing waits on it.
+{% endif %}   Then run `{{ kitchn }} land {{ task_id }} --commits`: every check landing
    makes itself, with no agent and no push. Fix what it names and run it
    again until it passes: nothing it can find may wait for the landing.
    Then answer the self-check and write the report with `Outcome: draft` and

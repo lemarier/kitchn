@@ -120,6 +120,9 @@ pub struct Pull {
     /// how many there are.
     #[serde(default)]
     pub files: Vec<String>,
+    /// When it last changed, in seconds since 1970, when GitHub said.
+    #[serde(default)]
+    pub updated_at: Option<u64>,
     /// What was said on it.
     #[serde(default)]
     pub activity: Activity,
@@ -558,7 +561,7 @@ fragment Files on PullRequest{{files(first:{FILES_LIMIT}){{nodes{{path}}}}}}"
     q.push_str(
         "
 fragment Pull on PullRequest{number title url state isDraft headRefOid headRefName isCrossRepository
-  baseRefName ...Files reviewDecision mergeable additions deletions changedFiles
+  baseRefName updatedAt ...Files reviewDecision mergeable additions deletions changedFiles
   latestReviews(first:20){nodes{author{login} state}} statusCheckRollup{...Rollup}
   reviews(last:1,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){totalCount nodes{id}}
   comments(last:1){totalCount nodes{id}}}
@@ -659,6 +662,7 @@ struct PullNode {
     head_ref_name: String,
     is_cross_repository: bool,
     base_ref_name: String,
+    updated_at: String,
     files: Option<Nodes<FileNode>>,
     review_decision: Option<String>,
     mergeable: String,
@@ -708,6 +712,7 @@ impl PullNode {
             branch: self.head_ref_name,
             fork: self.is_cross_repository,
             base: self.base_ref_name,
+            updated_at: crate::util::unix_from_utc(&self.updated_at),
             files: self
                 .files
                 .into_iter()
@@ -936,6 +941,7 @@ mod tests {
             "number": number, "title": "Prices in euros", "url": format!("https://x/pull/{number}"),
             "state": "OPEN", "isDraft": false, "headRefOid": "abc", "headRefName": "ana/price",
             "isCrossRepository": false, "baseRefName": "main",
+            "updatedAt": "2026-12-20T09:00:00Z",
             "files": {"nodes": [{"path": "src/price.rs"}, {"path": "docs/price.md"}]},
             "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
             "additions": 3, "deletions": 1, "changedFiles": 2,
@@ -981,6 +987,7 @@ mod tests {
         assert_eq!((p.change.passed, p.change.running), (1, 1));
         assert_eq!((p.branch.as_str(), p.fork), ("ana/price", false));
         assert_eq!(p.base, "main");
+        assert_eq!(p.updated_at, Some(1_797_757_200));
         assert_eq!(p.files, ["src/price.rs", "docs/price.md"]);
         assert_eq!(p.change.review, "APPROVED");
         assert_eq!(p.change.size, (3, 1, 2));

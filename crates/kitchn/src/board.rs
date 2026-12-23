@@ -1541,7 +1541,11 @@ impl App {
     fn key(&mut self, key: KeyEvent, refresh: &mpsc::Sender<()>) -> Step {
         let key = as_enter(key);
         self.message.clear();
-        self.outcomes.clear();
+        // The status line shows the open input, not the outcomes: keys
+        // typed into it keep them for the first key once it is closed.
+        if !self.typing() {
+            self.outcomes.clear();
+        }
         let confirming = self.inbox.confirming().is_some();
         if !confirming && self.tab_key(key.code) {
             return Step::Continue;
@@ -2552,6 +2556,12 @@ impl App {
             self.outcomes.push(answer.outcome);
         }
         let _ = refresh.send(());
+    }
+
+    /// Whether a line is being typed on the status line (a new cook, a
+    /// to-do, a search), which it shows instead of the outcomes.
+    fn typing(&self) -> bool {
+        self.new_cook.is_some() || self.todo.draft().is_some() || self.searching
     }
 
     /// The status line: the outcomes of answers sent since the last key,
@@ -3977,6 +3987,28 @@ mod tests {
         let text = screen(&app, 120, 36).join("\n");
         assert!(text.contains("not sent: Q3 is closed"), "{text}");
         assert!(text.contains("started a cook on #48"), "{text}");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.status_line(), "");
+        crate::util::freeze_clock(None);
+    }
+
+    #[test]
+    fn keys_typed_into_a_search_keep_the_answers_outcome() {
+        let (_house, mut app) = demo_board(false);
+        app.demo = None;
+        let (refresh, _) = mpsc::channel();
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.searching);
+        app.sending
+            .ended("acme-sous", 3, Err("not sent: Q3 is closed".into()));
+        app.receive_answers(&refresh);
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.searching);
+        assert_eq!(app.status_line(), "not sent: Q3 is closed");
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(text.contains("not sent: Q3 is closed"), "{text}");
+        // The first key outside an input clears it.
         press(&mut app, KeyCode::Down);
         assert_eq!(app.status_line(), "");
         crate::util::freeze_clock(None);

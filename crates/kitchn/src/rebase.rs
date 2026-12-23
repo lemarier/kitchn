@@ -172,9 +172,26 @@ fn fetch(wt: &Path, base: &str) -> Option<anyhow::Error> {
     .err()
 }
 
+/// Whether `head` has commit `sha` in its history.
+pub(crate) fn holds(wt: &Path, head: &str, sha: &str) -> bool {
+    probe("git", &["merge-base", "--is-ancestor", sha, head], Some(wt)).is_some()
+}
+
+/// `from`, the commit a branch at `head` was recorded to start after, when
+/// a rebase onto `target` has to be told it. Not when `head` lost it (moved
+/// by hand), nor when `target` has it: git finds a start at least as late.
+pub(crate) fn starts_after<'a>(
+    wt: &Path,
+    head: &str,
+    target: &str,
+    from: Option<&'a str>,
+) -> Option<&'a str> {
+    from.filter(|from| holds(wt, head, from) && !holds(wt, target, from))
+}
+
 /// Whether `branch` is on a remote: pushed, so rewriting it would need a
 /// force push.
-fn published(wt: &Path, branch: &str) -> bool {
+pub(crate) fn published(wt: &Path, branch: &str) -> bool {
     probe(
         "git",
         &[
@@ -215,13 +232,15 @@ pub struct Outcome {
 }
 
 /// Puts `branch`, checked out in `wt`, on `base`'s current head when that
-/// is a clean rebase and `rewrite` allows it; see the module's rules. `base`
+/// is a clean rebase and `rewrite` allows it; see the module's rules. With
+/// `from`, only the commits after it are the branch's own and go there. `base`
 /// was fetched just before (`fetch_failed` says how that went). An error is
 /// a git failure that says nothing about the branch (a missing commit, say).
 fn settle(
     wt: &Path,
     branch: &str,
     base: &str,
+    from: Option<&str>,
     rewrite: bool,
     fetch_failed: Option<&str>,
 ) -> Result<Outcome> {
@@ -233,13 +252,7 @@ fn settle(
             fetch_failed: fetch_failed.map(str::to_owned),
         })
     };
-    if probe(
-        "git",
-        &["merge-base", "--is-ancestor", &target, &head],
-        Some(wt),
-    )
-    .is_some()
-    {
+    if holds(wt, &head, &target) {
         return done(Ok(Synced::Current { target }));
     }
     if published(wt, branch) {
@@ -259,13 +272,15 @@ fn settle(
     if let Some(why) = not_clean(wt, branch)? {
         return done(Err(why));
     }
-    done(
-        replay(wt, &head, &target, Duration::MAX, &[])?.map(|to| Synced::Rebased {
-            target,
-            from: head,
-            to,
-        }),
-    )
+    let replayed = match starts_after(wt, &head, &target, from) {
+        Some(from) => replay_after(wt, &head, from, &target)?,
+        None => replay(wt, &head, &target, Duration::MAX, &[])?,
+    };
+    done(replayed.map(|to| Synced::Rebased {
+        target,
+        from: head,
+        to,
+    }))
 }
 
 /// Why `wt` cannot have `branch` moved under it: it is on another branch,
@@ -300,7 +315,23 @@ pub(crate) fn replay(
     limit: Duration,
     env: &[(String, String)],
 ) -> Result<std::result::Result<String, NotSynced>> {
-    replay_with(wt, head, target, limit, env, &["git", "rebase"])
+    replay_with(wt, head, (target, target), limit, env, &["git", "rebase"])
+}
+
+/// [`replay`] of only the commits after `from`, which `head` holds: what is
+/// below them (another branch's work, already in `target` in other commits)
+/// stays behind.
+///
+/// # Errors
+/// As [`replay`]'s.
+fn replay_after(
+    wt: &Path,
+    head: &str,
+    from: &str,
+    target: &str,
+) -> Result<std::result::Result<String, NotSynced>> {
+    let start = ["git", "rebase", "--onto", target];
+    replay_with(wt, head, (from, target), Duration::MAX, &[], &start)
 }
 
 /// [`replay`] that also folds each `fixup!`, `squash!` and `amend!` commit
@@ -328,20 +359,21 @@ pub(crate) fn fold(
         "--empty=drop",
         "--no-update-refs",
     ];
-    replay_with(wt, head, target, limit, env, &start)
+    replay_with(wt, head, (target, target), limit, env, &start)
 }
 
-/// [`replay`], the rebase started with `start`.
+/// [`replay`] of the commits after `from` onto `target`, the rebase started
+/// with `start`.
 fn replay_with(
     wt: &Path,
     head: &str,
-    target: &str,
+    (from, target): (&str, &str),
     limit: Duration,
     env: &[(String, String)],
     start: &[&str],
 ) -> Result<std::result::Result<String, NotSynced>> {
     let mut was_signed = false;
-    for c in commits(wt, &format!("{target}..{head}"))? {
+    for c in commits(wt, &format!("{from}..{head}"))? {
         was_signed |= signed(wt, &c)?;
     }
     let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -351,7 +383,7 @@ fn replay_with(
     if was_signed {
         args.push("--gpg-sign");
     }
-    args.push(target);
+    args.push(from);
     if let Err(e) = run_within("env", &args, Some(wt), limit) {
         let files: Vec<String> =
             probe("git", &["diff", "--name-only", "--diff-filter=U"], Some(wt))
@@ -401,9 +433,11 @@ fn abort(wt: &Path, head: &str) -> Result<()> {
 #[must_use]
 pub fn order(meta: &TaskMeta, base: &str, why: &NotSynced) -> String {
     let branch = meta.branch.as_deref().unwrap_or("your branch");
+    let onto = crate::stack::own_from(meta)
+        .map_or_else(|| base.to_owned(), |from| format!("--onto {base} {from}"));
     match why {
         NotSynced::Conflict { target, .. } => format!(
-            "{branch} does not rebase cleanly onto {base} ({}): {why}. Rebase it yourself (git rebase {base}), resolve the conflicts keeping both sides' intent, run the checks, then kitchn rebase {} and inspect again.",
+            "{branch} does not rebase cleanly onto {base} ({}): {why}. Rebase it yourself (git rebase {onto}), resolve the conflicts keeping both sides' intent, run the checks, then kitchn rebase {} and inspect again.",
             short(target),
             meta.id
         ),
@@ -504,7 +538,27 @@ pub fn sync_cook(
         bail!("{id} changed worktree, branch or base meanwhile: run it again");
     }
     let rewrite = may && may_rewrite(home, rex, &meta, requester)?;
-    let outcome = settle(wt, branch, &base, rewrite, fetch_failed.as_deref())?;
+    let from = crate::stack::own_from(&meta);
+    let outcome = settle(
+        wt,
+        branch,
+        &base,
+        from.as_deref(),
+        rewrite,
+        fetch_failed.as_deref(),
+    )?;
+    let on = match &outcome.synced {
+        Ok(Synced::Current { target } | Synced::Rebased { target, .. }) => Some(target),
+        Ok(Synced::Published { .. }) | Err(_) => None,
+    };
+    let stacked = from.is_some() || crate::stack::of(&meta).is_some();
+    let meta = match on.filter(|_| stacked) {
+        Some(on) => {
+            home.update_held(&lock, id, |m| crate::stack::put_on(m, on))?
+                .0
+        }
+        None => meta.clone(),
+    };
     drop(lock);
     Ok((meta, base, outcome))
 }
@@ -593,8 +647,14 @@ pub fn run_rebase(task: Option<&str>) -> Result<()> {
         .filter(|t| !t.is_empty())
         .context("name the cook: kitchn rebase <task>")?;
     let id = TaskId::new(task)?;
-    may_rebase(&home, &home.load(&id)?, kr_task.as_deref())?;
+    let meta = home.load(&id)?;
+    may_rebase(&home, &meta, kr_task.as_deref())?;
     let rex = kitchn_core::RexCli::from_env();
+    // Its base moves only when its branch may: `sync_cook` decides again.
+    if may_rewrite(&home, &rex, &meta, kr_task.as_deref().unwrap_or_default())? {
+        let default = crate::repo::Repo::default_base_of(&meta.root);
+        crate::stack::before_rebase(&home, &meta, &default)?;
+    }
     let (meta, base, outcome) = sync_cook(
         &home,
         &rex,
@@ -703,7 +763,7 @@ mod tests {
     /// Fetch, then settle, as [`sync_cook`] does without its record.
     fn sync(wt: &Path, branch: &str, base: &str, rewrite: bool) -> Result<Outcome> {
         let failed = fetch(wt, base).map(|e| format!("{e:#}"));
-        settle(wt, branch, base, rewrite, failed.as_deref())
+        settle(wt, branch, base, None, rewrite, failed.as_deref())
     }
 
     #[test]
@@ -714,6 +774,38 @@ mod tests {
         let out = ok(sync(&wt, "feat", "main", true));
         assert_eq!(out.synced, Ok(Synced::Current { target: main }));
         assert!(out.fetch_failed.is_none(), "a local base is not fetched");
+    }
+
+    #[test]
+    fn only_the_branchs_own_commits_move_when_told_where_they_start() {
+        let tmp = ok(tempfile::tempdir().map_err(Into::into));
+        let (r, wt) = repo(tmp.path());
+        // `feat` is the work below: main takes it squashed, then changes it.
+        let below = g(&wt, &["rev-parse", "HEAD"]);
+        write(&wt, "c.txt", "own\n");
+        g(&wt, &["add", "."]);
+        g(&wt, &["commit", "-q", "-m", "feat: c"]);
+        write(&r, "b.txt", "mine, squashed\n");
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "feat: b (#7)"]);
+        let head = g(&wt, &["rev-parse", "HEAD"]);
+        let whole = ok(settle(&wt, "feat", "main", None, true, None));
+        assert!(
+            matches!(&whole.synced, Err(NotSynced::Conflict { files, .. }) if files == &["b.txt"]),
+            "{:?}",
+            whole.synced
+        );
+        assert_eq!(g(&wt, &["rev-parse", "HEAD"]), head);
+        let own = ok(settle(&wt, "feat", "main", Some(&below), true, None));
+        assert!(matches!(own.synced, Ok(Synced::Rebased { .. })));
+        assert_eq!(g(&wt, &["log", "--format=%s", "main..HEAD"]), "feat: c");
+        // A commit the branch no longer holds, even one git dropped, says
+        // nothing of where its own start.
+        g(&r, &["commit", "-q", "--allow-empty", "-m", "on"]);
+        let gone = "1".repeat(40);
+        let moved = ok(settle(&wt, "feat", "main", Some(&gone), true, None));
+        assert!(matches!(moved.synced, Ok(Synced::Rebased { .. })));
+        assert_eq!(g(&wt, &["log", "--format=%s", "main..HEAD"]), "feat: c");
     }
 
     #[test]

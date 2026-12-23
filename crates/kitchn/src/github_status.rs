@@ -49,6 +49,11 @@ const OPEN_LIMIT: usize = 50;
 /// more take another ([`Wants::batches`]).
 const NAMED_LIMIT: usize = 100;
 
+/// The most changed files read of each pull request. They make the query
+/// cost GitHub 2 points instead of 1, and take no longer (measured on fifty
+/// open pull requests).
+const FILES_LIMIT: usize = 100;
+
 /// How long a pull request asked about by number stays in the query.
 const ASKED_FOR_SECS: u64 = 24 * 3600;
 
@@ -108,6 +113,13 @@ pub struct Pull {
     pub branch: String,
     /// Whether that branch is in a fork.
     pub fork: bool,
+    /// The branch it goes into.
+    #[serde(default)]
+    pub base: String,
+    /// The files it changes, the first [`FILES_LIMIT`]: `change.size` says
+    /// how many there are.
+    #[serde(default)]
+    pub files: Vec<String>,
     /// What was said on it.
     #[serde(default)]
     pub activity: Activity,
@@ -228,7 +240,8 @@ pub struct Reading {
 struct Wants {
     /// Pull requests, whatever their state.
     numbers: BTreeSet<u64>,
-    /// Branches whose pull request nobody attached yet.
+    /// Branches whose pull request nobody attached yet, or that a cook is
+    /// stacked on.
     branches: BTreeSet<String>,
 }
 
@@ -244,6 +257,19 @@ impl Wants {
                 Role::Expediter => m.extra.contains_key(crate::desk::CHANGE_ENDED),
                 Role::Commis | Role::Gardener | Role::Inspector | Role::Drafter => continue,
             };
+            // Merged or closed, the one below asks for a restack.
+            // It is found by its branch until its number is known, whether or
+            // not this checkout has the branch.
+            if let Some(below) = crate::stack::of(m).filter(|_| !ended) {
+                match below.pr {
+                    Some(n) => {
+                        wants.numbers.insert(n);
+                    }
+                    None => {
+                        wants.branches.insert(below.branch);
+                    }
+                }
+            }
             match (m.pr, m.branch.as_deref()) {
                 (Some(n), _) if !ended => {
                     wants.numbers.insert(n);
@@ -521,13 +547,18 @@ fn query(numbers: &[u64], branches: usize, lead: bool) -> String {
     for i in 0..branches {
         let _ = write!(
             q,
-            "\n  b{i}:pullRequests(headRefName:$b{i},first:1,orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{number}}}}"
+            "\n  b{i}:pullRequests(headRefName:$b{i},first:1,orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{...Pull}}}}"
         );
     }
+    let _ = write!(
+        q,
+        "}}}}
+fragment Files on PullRequest{{files(first:{FILES_LIMIT}){{nodes{{path}}}}}}"
+    );
     q.push_str(
-        "}}
+        "
 fragment Pull on PullRequest{number title url state isDraft headRefOid headRefName isCrossRepository
-  reviewDecision mergeable additions deletions changedFiles
+  baseRefName ...Files reviewDecision mergeable additions deletions changedFiles
   latestReviews(first:20){nodes{author{login} state}} statusCheckRollup{...Rollup}
   reviews(last:1,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){totalCount nodes{id}}
   comments(last:1){totalCount nodes{id}}}
@@ -627,6 +658,8 @@ struct PullNode {
     head_ref_oid: String,
     head_ref_name: String,
     is_cross_repository: bool,
+    base_ref_name: String,
+    files: Option<Nodes<FileNode>>,
     review_decision: Option<String>,
     mergeable: String,
     additions: u64,
@@ -658,6 +691,11 @@ impl Tail {
     }
 }
 
+#[derive(Deserialize)]
+struct FileNode {
+    path: String,
+}
+
 impl PullNode {
     fn pull(self, read_at: &str) -> Pull {
         let checks = self
@@ -669,6 +707,13 @@ impl PullNode {
         Pull {
             branch: self.head_ref_name,
             fork: self.is_cross_repository,
+            base: self.base_ref_name,
+            files: self
+                .files
+                .into_iter()
+                .flat_map(|f| f.nodes)
+                .map(|f| f.path)
+                .collect(),
             activity: Activity {
                 reviews: reviews.total_count,
                 last_review: reviews.last(),
@@ -701,11 +746,6 @@ impl PullNode {
             },
         }
     }
-}
-
-#[derive(Deserialize)]
-struct Num {
-    number: u64,
 }
 
 #[derive(Deserialize)]
@@ -797,11 +837,15 @@ fn parse(text: &str, branches: &[&str], now: u64) -> Result<Status> {
             }
         } else if let Some(i) = key.strip_prefix('b').and_then(|i| i.parse::<usize>().ok()) {
             let branch = branches.get(i).context("a branch nobody asked about")?;
-            let found: Nodes<Num> =
+            let found: Nodes<PullNode> =
                 serde_json::from_value(value).context("reading a branch's pull request")?;
+            let latest = found.nodes.into_iter().next();
             status
                 .by_branch
-                .insert((*branch).to_owned(), found.nodes.first().map(|n| n.number));
+                .insert((*branch).to_owned(), latest.as_ref().map(|p| p.number));
+            if let Some(p) = latest {
+                status.pulls.insert(p.number, Some(p.pull(&at)));
+            }
         } else if key.starts_with('p') && !value.is_null() {
             let p: PullNode = serde_json::from_value(value).context("reading a pull request")?;
             status.pulls.insert(p.number, Some(p.pull(&at)));
@@ -891,7 +935,9 @@ mod tests {
         serde_json::json!({
             "number": number, "title": "Prices in euros", "url": format!("https://x/pull/{number}"),
             "state": "OPEN", "isDraft": false, "headRefOid": "abc", "headRefName": "ana/price",
-            "isCrossRepository": false, "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
+            "isCrossRepository": false, "baseRefName": "main",
+            "files": {"nodes": [{"path": "src/price.rs"}, {"path": "docs/price.md"}]},
+            "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
             "additions": 3, "deletions": 1, "changedFiles": 2,
             "latestReviews": {"nodes": [{"author": {"login": "dana"}, "state": "APPROVED"}]},
             "statusCheckRollup": rollup,
@@ -910,12 +956,15 @@ mod tests {
         merged["state"] = "MERGED".into();
         let mut draft = pull(13, &serde_json::Value::Null);
         draft["isDraft"] = true.into();
+        // The latest of its branch, whatever its state.
+        let mut ended = pull(14, &serde_json::Value::Null);
+        ended["state"] = "CLOSED".into();
         let text = answer(&serde_json::json!({
             "defaultBranchRef": {"name": "main", "target": {"oid": "d00d",
                 "statusCheckRollup": rollup("FAILURE", 2, &[check("fmt", Some("SUCCESS")), check("test", Some("FAILURE"))])}},
             "pullRequests": {"nodes": [pull(11, &rollup("PENDING", 2, &[check("fmt", Some("SUCCESS")), check("e2e", None)])), draft]},
             "p12": merged,
-            "b0": {"nodes": [{"number": 11}]},
+            "b0": {"nodes": [ended]},
             "b1": {"nodes": []},
         }));
         let s = ok(parse(&text, &["ana/price", "ana/none"], 1_797_948_000));
@@ -931,6 +980,8 @@ mod tests {
         let p = s.pull(11).unwrap_or_else(|| unreachable!("#11"));
         assert_eq!((p.change.passed, p.change.running), (1, 1));
         assert_eq!((p.branch.as_str(), p.fork), ("ana/price", false));
+        assert_eq!(p.base, "main");
+        assert_eq!(p.files, ["src/price.rs", "docs/price.md"]);
         assert_eq!(p.change.review, "APPROVED");
         assert_eq!(p.change.size, (3, 1, 2));
         assert_eq!(
@@ -953,7 +1004,8 @@ mod tests {
         let state = |n| s.pull(n).map(|p| p.change.state.clone());
         assert_eq!(state(12).as_deref(), Some("MERGED"));
         assert_eq!(state(13).as_deref(), Some("draft"));
-        assert_eq!(s.by_branch.get("ana/price"), Some(&Some(11)));
+        assert_eq!(s.by_branch.get("ana/price"), Some(&Some(14)));
+        assert_eq!(state(14).as_deref(), Some("CLOSED"));
         assert_eq!(s.by_branch.get("ana/none"), Some(&None));
     }
 
@@ -1268,6 +1320,21 @@ mod tests {
         let got = Wants::of(&tasks, "acme/shop", |_, b| b == "pushed");
         assert_eq!(got.numbers, BTreeSet::from([7, 11]));
         assert_eq!(got.branches, BTreeSet::from(["pushed".to_owned()]));
+
+        // What a cook is stacked on: by number, else by branch.
+        let on = |stack: serde_json::Value, state: &str| {
+            let more = serde_json::json!({"branch": "local", "stack_on": stack, "ci_state": state});
+            let got = Wants::of(&[task("s-i5", "cook", more)], "acme/shop", |_, _| false);
+            (got.numbers, got.branches)
+        };
+        let none = (BTreeSet::new(), BTreeSet::new());
+        let numbered = serde_json::json!({"pr": 5, "branch": "lower"});
+        assert_eq!(on(numbered.clone(), "green").0, BTreeSet::from([5]));
+        assert_eq!(on(numbered, "closed"), none);
+        assert_eq!(
+            on(serde_json::json!({"issue": 3, "branch": "lower"}), "").1,
+            BTreeSet::from(["lower".to_owned()])
+        );
     }
 
     #[test]

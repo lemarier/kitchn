@@ -345,6 +345,8 @@ mod tests {
             },
             branch: "ana/price".into(),
             fork: false,
+            base: "main".into(),
+            files: Vec::new(),
         }
     }
 

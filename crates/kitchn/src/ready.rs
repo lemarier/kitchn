@@ -227,6 +227,8 @@ pub enum Way {
     Change(Pull),
     /// Its pull request already holds this work: nothing to do.
     Held(u64),
+    /// Onto another base first, for this reason.
+    Rebase(String),
     /// Whether its target takes only pull requests could not be read.
     Unknown(String),
 }
@@ -236,6 +238,16 @@ pub enum Way {
 pub enum Pull {
     /// It has none yet.
     New,
+    /// It has none yet, and goes on top of another branch's.
+    Stacked {
+        /// The branch it goes into.
+        base: String,
+        /// The pull requests under it, lowest first; empty when that branch
+        /// has none.
+        below: Vec<u64>,
+        /// The cook's own branch.
+        branch: String,
+    },
     /// It has this one, without this work.
     At {
         /// Its number.
@@ -254,9 +266,28 @@ pub enum Pull {
 
 impl fmt::Display for Pull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::Stacked {
+            base,
+            below,
+            branch,
+        } = self
+        {
+            let numbers: Vec<String> = below.iter().map(u64::to_string).collect();
+            return match below.last() {
+                Some(top) => write!(
+                    f,
+                    "It is stacked on #{top}: push {branch}, open its pull request with --base {base}, then gh stack link {} {branch}",
+                    numbers.join(" ")
+                ),
+                None => write!(
+                    f,
+                    "It is stacked on {base}, which has no open pull request kitchn knows: open that one first, then this one with --base {base}, and gh stack link {base} {branch}"
+                ),
+            };
+        }
         f.write_str("Open or update its pull request")?;
         match self {
-            Self::New => Ok(()),
+            Self::New | Self::Stacked { .. } => Ok(()),
             Self::At { number, state } => {
                 write!(f, " (#{number} is {state}, without this work)")
             }
@@ -307,6 +338,14 @@ pub fn way(home: &Home, host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way 
         .target
         .strip_prefix("origin/")
         .unwrap_or(&ready.target);
+    // On top of an unmerged branch: landing would push onto it.
+    if let (CodeHost::GitHub { .. }, Some(stack)) = (host, crate::stack::of(meta)) {
+        return Way::Change(Pull::Stacked {
+            below: crate::stack::below(copy.as_ref(), &stack),
+            base: stack.branch,
+            branch: meta.branch.clone().unwrap_or_default(),
+        });
+    }
     match crate::change_work::only_by_change(host, base) {
         Ok(true) => Way::Change(Pull::New),
         Ok(false) => Way::Land,
@@ -326,6 +365,13 @@ pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
         Way::Change(pull) => (
             "ready for its pull request",
             format!("{pull}; kitchn pushes nothing on its own."),
+        ),
+        Way::Rebase(why) => (
+            "done but to rebase first",
+            format!(
+                "Open no pull request yet: {why}. Have it run kitchn rebase {} (kitchn tell), or run that yourself.",
+                meta.id
+            ),
         ),
         Way::Unknown(why) => (
             "ready to land",
@@ -413,9 +459,9 @@ enum Outcome {
     },
 }
 
-/// What became of a ready head's notice.
+/// What became of a notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Notice {
+pub(crate) enum Notice {
     /// Typed into the sous-chef's tab.
     Told,
     /// Typed there before.
@@ -441,6 +487,7 @@ impl fmt::Display for Outcome {
                     }
                     Way::Change(_) => format!("ready for its pull request at {short}"),
                     Way::Held(n) => format!("pull request #{n} holds {short}"),
+                    Way::Rebase(why) => format!("to rebase first at {short} ({why})"),
                 };
                 let what = match notice {
                     Notice::Told => "sous-chef told",
@@ -458,13 +505,19 @@ impl fmt::Display for Outcome {
 /// Tells the sous-chef of `meta`'s project `text` under `key`. The line is
 /// kept in its outbox first: two triggers at once type it once, and a
 /// sous-chef that is closed or starting gets it later.
-fn tell(home: &Home, meta: &TaskMeta, key: &Key, text: &str) -> Result<Notice> {
+pub(crate) fn tell(
+    home: &Home,
+    meta: &TaskMeta,
+    key: &Key,
+    from: Source,
+    text: &str,
+) -> Result<Notice> {
     let name = crate::sous::project_name(home, &meta.root)?;
     let sous = crate::sous::Sous::new(home, &name);
     if crate::outbox::was_delivered(&sous, key) {
         return Ok(Notice::Already);
     }
-    if !crate::sous::queue(&meta.root, key, &Sender::Kitchn(Source::Run), text)? {
+    if !crate::sous::queue(&meta.root, key, &Sender::Kitchn(from), text)? {
         return Ok(Notice::Off);
     }
     crate::sous::deliver_queued(&meta.root).context("the notice waits in the outbox")?;
@@ -473,6 +526,30 @@ fn tell(home: &Home, meta: &TaskMeta, key: &Key, text: &str) -> Result<Notice> {
     } else {
         Notice::Told
     })
+}
+
+/// `way` as the look at the other open pull requests leaves it, and what the
+/// line adds.
+fn compared(way: Way, checked: crate::stack::Checked) -> (Way, Option<String>) {
+    use crate::stack::Checked;
+    match checked {
+        Checked::Clear => (way, None),
+        Checked::Rebase(why) => (Way::Rebase(why), None),
+        Checked::Beside(others) => {
+            let others: Vec<String> = others.iter().map(ToString::to_string).collect();
+            let note = format!(
+                " It is not stacked on every pull request that changes its files ({}): decide which goes first, or ask the owner.",
+                others.join("; ")
+            );
+            (way, Some(note))
+        }
+        Checked::Unread(why) => {
+            let note = format!(
+                " Its files could not be compared with the open pull requests' ({why}): do that before you open one."
+            );
+            (way, Some(note))
+        }
+    }
 }
 
 /// Decides whether `id` is ready and marks its record with the head found
@@ -523,13 +600,25 @@ fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
         Err(why) => return Ok(Outcome::Skipped(why)),
     };
     // Asked with the lock let go: the code host may be slow.
-    let way = way(home, &crate::ci::host_for(home, &meta), &meta, &ready);
+    let host = crate::ci::host_for(home, &meta);
+    let (way, note) = match way(home, &host, &meta, &ready) {
+        Way::Held(n) => (Way::Held(n), None),
+        way => compared(way, crate::stack::check(home, &host, &meta)),
+    };
     match &way {
         Way::Land | Way::Unknown(_) => {}
-        Way::Change(_) | Way::Held(_) => unmark(home, id, &ready.head)?,
+        Way::Change(_) | Way::Held(_) | Way::Rebase(_) => unmark(home, id, &ready.head)?,
     }
+    // The rebase may leave the head as it is: its line is not the last one.
+    let key = match &way {
+        Way::Rebase(_) => Key::once(&format!("ready-rebase\0{id}\0{}", ready.head))?,
+        Way::Land | Way::Unknown(_) | Way::Change(_) | Way::Held(_) => key(id, &ready.head)?,
+    };
     let notice = match line(&meta, &ready, &way) {
-        Some(text) => tell(home, &meta, &key(id, &ready.head)?, &text)?,
+        Some(text) => {
+            let text = text + &note.unwrap_or_default();
+            tell(home, &meta, &key, Source::Run, &text)?
+        }
         None => Notice::Needless,
     };
     Ok(Outcome::Ready {
@@ -930,6 +1019,26 @@ mod tests {
         let head = git_in(&dir, &["rev-parse", "dana/feature"]);
         let saved = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(saved.extra_str(READY_HEAD), Some(head));
+    }
+
+    #[test]
+    fn a_stacked_branch_goes_on_top_of_every_pull_request_below() {
+        let on = |below: &[u64]| {
+            Pull::Stacked {
+                base: "dana/lower".into(),
+                below: below.to_vec(),
+                branch: "dana/upper".into(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            on(&[5, 7]),
+            "It is stacked on #7: push dana/upper, open its pull request with --base dana/lower, then gh stack link 5 7 dana/upper"
+        );
+        assert_eq!(
+            on(&[]),
+            "It is stacked on dana/lower, which has no open pull request kitchn knows: open that one first, then this one with --base dana/lower, and gh stack link dana/lower dana/upper"
+        );
     }
 
     #[test]

@@ -40,6 +40,7 @@ mod run_ends;
 mod safety;
 mod secrets;
 mod ssh_alias;
+mod stacks;
 mod subagents;
 mod sync;
 mod trust;

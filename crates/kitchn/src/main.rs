@@ -101,6 +101,7 @@ mod ssh_config;
 mod stack;
 mod stats;
 mod status;
+mod steps;
 mod sync;
 #[cfg(test)]
 #[path = "../../kitchn-core/src/test_exe.rs"]
@@ -2268,6 +2269,7 @@ fn main() -> ExitCode {
         }
         secure_home(&cli.command);
         if let Ok(home) = kitchn_core::Home::from_env() {
+            steps::init(&home);
             github_budget::keep_in(home);
         }
         let verbose = cli.verbose;

@@ -9,6 +9,7 @@ use crate::message::Waits;
 use crate::orders::{Given, Line, Turn, Weight};
 use crate::pane_lock::PaneLock;
 use crate::screen::{Busy, Typed};
+use crate::steps::{self, Step};
 use crate::util::now_utc;
 
 /// The owner's name, from the settings.
@@ -559,12 +560,20 @@ fn pick_under_lock(
 /// When kitchn cannot tell who answers, may not take the answer from them,
 /// or cannot record or deliver it.
 pub fn run_answer(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
+    steps::answering(id, only);
+    let answered = answer_steps(id, only, text, by);
+    steps::exit(answered.is_ok());
+    answered
+}
+
+/// [`run_answer`] after its start is noted.
+fn answer_steps(id: &str, only: Option<u32>, text: &str, by: AnswerBy) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let caller = match by {
         AnswerBy::SousChef => std::env::var("KR_TASK").ok(),
         AnswerBy::Owner | AnswerBy::OwnerInChat => {
-            let seat = crate::caller::my_seat(&home, &rex)?;
+            let seat = steps::timed(Step::Seat, || crate::caller::my_seat(&home, &rex))?;
             let on_board = std::env::var_os(ON_BOARD).is_some();
             note_given(
                 &home,
@@ -700,7 +709,9 @@ impl Echo {
 /// identified (yet) gets it through the outbox, which types it once it is.
 fn sous_echo(home: &Home, rex: &RexCli, name: &str, block: BlockId) -> Result<Echo> {
     use crate::board_keep::Running;
-    match crate::board_keep::agent(rex, home, name, Some(&block)) {
+    match steps::timed(Step::Pane, || {
+        crate::board_keep::agent(rex, home, name, Some(&block))
+    }) {
         Running::Ours => Ok(Echo::Typed(block)),
         Running::Unidentified | Running::Unknown => Ok(Echo::Queued(None)),
         Running::Missing => {
@@ -725,8 +736,10 @@ fn give_echo(
     let busy = match echo {
         None => return Ok(None),
         Some(Echo::Typed(block)) => {
-            match crate::screen::type_line(home, rex, &block, line)
-                .with_context(|| undelivered(&numbered(answered), "the sous-chef's tab"))?
+            match steps::timed(Step::Type, || {
+                crate::screen::type_line(home, rex, &block, line)
+            })
+            .with_context(|| undelivered(&numbered(answered), "the sous-chef's tab"))?
             {
                 Typed::Entered { .. } => return Ok(Some(Echo::Typed(block))),
                 Typed::Busy(busy) => Some(busy),
@@ -737,7 +750,9 @@ fn give_echo(
     // Handed to the outbox, it is delivered once: the answer counts as
     // delivered, so answering again cannot queue it twice, and a retry after
     // a stop here replaces the line under its key.
-    queue_echo(home, name, (task, answered), line, busy)?;
+    steps::timed(Step::Type, || {
+        queue_echo(home, name, (task, answered), line, busy)
+    })?;
     Ok(Some(Echo::Queued(busy)))
 }
 
@@ -765,6 +780,59 @@ fn queue_echo(
     })
 }
 
+/// An answer to `asked.task`'s questions, as [`answer_in`] took it.
+struct Asked<'a> {
+    task: &'a TaskId,
+    only: Option<u32>,
+    text: &'a str,
+    by: AnswerBy,
+    caller: Option<&'a str>,
+}
+
+/// [`answer_in`] for a question of the sous-chef `sous`, answered by
+/// `who`: kitchn's own questions are acted on; any other is claimed, its
+/// copy typed into the sous-chef's tab or queued, and marked delivered, in
+/// one hold of the house lock.
+fn answer_sous(
+    home: &Home,
+    rex: &RexCli,
+    sous: &crate::sous::SousMeta,
+    asked: &Asked<'_>,
+    who: &str,
+) -> Result<()> {
+    let Asked {
+        task,
+        only,
+        text,
+        by,
+        caller,
+    } = *asked;
+    if answer_kitchn_asked(home, rex, sous, only, text, by, caller)? {
+        return Ok(());
+    }
+    let echo = if echo_to_sous(task.as_str(), by, caller) {
+        let block = sous.block.clone().context("the sous-chef has no tab")?;
+        Some(sous_echo(home, rex, &sous.name, block)?)
+    } else {
+        None
+    };
+    let held = steps::timed(Step::HouseLock, || home.lock())?;
+    let pick = crate::keepalive::pick_others(home, &sous.name, only);
+    let answered = steps::timed(Step::Record, || {
+        kitchn_core::claim_answer(home, &held, task, pick, text, by.recorded(), &now_utc())
+    })?;
+    steps::resolved(task.as_str(), &answered);
+    let qs = numbered(&answered);
+    say_recorded(home, task, &answered);
+    let line = format!("Answer from {who} ({qs}): {text}");
+    let echo = give_echo(home, rex, &sous.name, (task, &answered), &line, echo)?;
+    steps::timed(Step::Record, || {
+        kitchn_core::answer_delivered(home, &held, task, &answered)
+    })?;
+    say_sous_answered(&qs, text, echo.and_then(Echo::waits).as_deref());
+    Ok(())
+}
+
 /// [`run_answer`] in `home`, for `caller` (`KR_TASK`). A question whose
 /// answer was delivered is refused first, with its answer, and nothing is
 /// typed. Otherwise the answer is claimed (marked as being delivered),
@@ -785,58 +853,53 @@ fn answer_in(
         bail!("the answer is empty");
     }
     let task = TaskId::new(id)?;
-    match by {
-        // Who may relay comes before anything about the question.
-        AnswerBy::OwnerInChat => relay_from(home, &task, caller)?,
-        AnswerBy::Owner => not_a_worker(home, caller)?,
-        AnswerBy::SousChef => {}
-    }
-    if let Some(n) = only {
-        kitchn_core::not_answered(home, &task, n)?;
-    }
+    steps::timed(Step::Check, || {
+        match by {
+            // Who may relay comes before anything about the question.
+            AnswerBy::OwnerInChat => relay_from(home, &task, caller)?,
+            AnswerBy::Owner => not_a_worker(home, caller)?,
+            AnswerBy::SousChef => {}
+        }
+        if let Some(n) = only {
+            kitchn_core::not_answered(home, &task, n)?;
+        }
+        anyhow::Ok(())
+    })?;
     let who = match by {
         AnswerBy::Owner => owner(home),
         AnswerBy::OwnerInChat => format!("{} (in the sous-chef's tab)", owner(home)),
         AnswerBy::SousChef => "the sous-chef".to_owned(),
     };
     if let Some(sous) = crate::sous::of_task(home, id) {
-        if answer_kitchn_asked(home, rex, &sous, only, &text, by, caller)? {
-            return Ok(());
-        }
-        let echo = if echo_to_sous(id, by, caller) {
-            let block = sous.block.clone().context("the sous-chef has no tab")?;
-            Some(sous_echo(home, rex, &sous.name, block)?)
-        } else {
-            None
+        let asked = Asked {
+            task: &task,
+            only,
+            text: &text,
+            by,
+            caller,
         };
-        let held = home.lock()?;
-        let pick = crate::keepalive::pick_others(home, &sous.name, only);
-        let answered =
-            kitchn_core::claim_answer(home, &held, &task, pick, &text, by.recorded(), &now_utc())?;
-        let qs = numbered(&answered);
-        say_recorded(home, &task, &answered);
-        let line = format!("Answer from {who} ({qs}): {text}");
-        let echo = give_echo(home, rex, &sous.name, (&task, &answered), &line, echo)?;
-        kitchn_core::answer_delivered(home, &held, &task, &answered)?;
-        say_sous_answered(&qs, &text, echo.and_then(Echo::waits).as_deref());
-        return Ok(());
+        return answer_sous(home, rex, &sous, &asked, &who);
     }
     let mut meta = home.load(&task)?;
     let block = meta.block.clone().context("the task has no tab")?;
-    if !rex.pane_exists(&block)? {
+    if !steps::timed(Step::Pane, || rex.pane_exists(&block))? {
         bail!("{id}'s tab is closed: kitchn reopen {id}, then answer again");
     }
-    let in_dialog = dialog_question(home, &meta, only, caller, by)?;
+    let in_dialog = steps::timed(Step::Pane, || {
+        dialog_question(home, &meta, only, caller, by)
+    })?;
     let only = in_dialog.or(only);
     if in_dialog.is_none() {
-        crate::orders::await_prompt(rex, &block)?;
+        steps::timed(Step::Prompt, || crate::orders::await_prompt(rex, &block))?;
     }
-    let held = home.lock()?;
-    let pick = pick_under_lock(home, &held, &meta, only, caller, by)?;
+    let held = steps::timed(Step::HouseLock, || home.lock())?;
+    let pick = steps::timed(Step::Check, || {
+        pick_under_lock(home, &held, &meta, only, caller, by)
+    })?;
     // The dialog stays as read until its keys are pressed.
     let pane = in_dialog
         .map(|_| {
-            PaneLock::take(home, &block)?.with_context(|| {
+            steps::timed(Step::PaneLock, || PaneLock::take(home, &block))?.with_context(|| {
                 format!("another kitchn is typing into {id}'s tab: answer again in a moment")
             })
         })
@@ -845,34 +908,41 @@ fn answer_in(
     let plan = in_dialog
         .map(|q| crate::dialog::plan_answer(rex, &meta, q, &text))
         .transpose()?;
-    let answered = answer(
-        home,
-        &held,
-        &mut meta,
-        pick,
-        &text,
-        by.recorded(),
-        &now_utc(),
-    )?;
+    let answered = steps::timed(Step::Record, || {
+        answer(
+            home,
+            &held,
+            &mut meta,
+            pick,
+            &text,
+            by.recorded(),
+            &now_utc(),
+        )
+    })?;
+    steps::resolved(task.as_str(), &answered);
     let qs = numbered(&answered);
     say_recorded(home, &task, &answered);
     let heading = format!("Answer from {who} ({qs})");
     let mut given = None;
-    let order = if let Some((plan, _)) = &plan {
-        crate::dialog::deliver(rex, meta.agent, &block, plan)
-    } else {
-        let line = Line {
-            answers: answered.first().copied(),
-            ..Line::new(Weight::News, format!("{heading}: {text}"))
-        };
-        crate::orders::give(home, rex, &held, &meta, line).map(|g| {
-            given = Some(g);
-            None
-        })
-    }
+    let order = steps::timed(Step::Type, || {
+        if let Some((plan, _)) = &plan {
+            crate::dialog::deliver(rex, meta.agent, &block, plan)
+        } else {
+            let line = Line {
+                answers: answered.first().copied(),
+                ..Line::new(Weight::News, format!("{heading}: {text}"))
+            };
+            crate::orders::give(home, rex, &held, &meta, line).map(|g| {
+                given = Some(g);
+                None
+            })
+        }
+    })
     .with_context(|| undelivered(&qs, &format!("{id}'s tab")))?;
     drop(pane);
-    kitchn_core::answer_delivered(home, &held, &task, &answered)?;
+    steps::timed(Step::Record, || {
+        kitchn_core::answer_delivered(home, &held, &task, &answered)
+    })?;
     drop(held);
     // The order follows its option once the dialog has closed: waited for
     // without the house lock, and never typed into another dialog.
@@ -1018,42 +1088,60 @@ fn answer_kitchn_asked(
     let sous = sous_meta.name.as_str();
     // The keeps-closing notice: the owner's answer reopens it or turns it off.
     if let Some(n) = crate::keepalive::notice_answered(home, sous, only) {
+        resolved_sous(sous, n);
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, the keeps-closing notice"))?;
-        crate::keepalive::answer_notice(home, sous, &sous_meta.root, n, text, by.recorded())?;
+        steps::timed(Step::Act, || {
+            crate::keepalive::answer_notice(home, sous, &sous_meta.root, n, text, by.recorded())
+        })?;
         return Ok(true);
     }
     // The checkout's fast-forward: only the owner's answer runs it.
     if let Some(n) = crate::sync::answered(home, sous, only) {
+        resolved_sous(sous, n);
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, the checkout's fast-forward"))?;
-        let done = crate::sync::answer(home, sous, &sous_meta.root, n, text, by.recorded());
+        let done = steps::timed(Step::Act, || {
+            crate::sync::answer(home, sous, &sous_meta.root, n, text, by.recorded())
+        });
         return acted(home, rex, sous, n, by, done.map(|()| ACTED.to_owned()));
     }
     // A fresh conversation: the owner's answer refreshes it or keeps it.
     if let Some(n) = crate::refresh::answered(home, sous, only) {
+        resolved_sous(sous, n);
         owner_answers(home, sous, caller, by).with_context(|| {
             format!("only the owner answers Q{n}, the refresh of its conversation")
         })?;
-        crate::refresh::answer(home, rex, sous_meta, n, text, by.recorded(), caller)?;
+        steps::timed(Step::Act, || {
+            crate::refresh::answer(home, rex, sous_meta, n, text, by.recorded(), caller)
+        })?;
         return Ok(true);
     }
     if let Some((n, about)) = crate::incident::answered(home, sous, only) {
+        resolved_sous(sous, n);
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about {about} being stuck"))?;
-        let done = crate::incident::answer(home, rex, sous, n, text, by.recorded());
+        let done = steps::timed(Step::Act, || {
+            crate::incident::answer(home, rex, sous, n, text, by.recorded())
+        });
         return acted(home, rex, sous, n, by, done.map(|_| ACTED.to_owned()));
     }
     if let Some(n) = crate::disk::release_answered(home, sous, only) {
+        resolved_sous(sous, n);
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, which cooks to release"))?;
-        let done = crate::disk::answer_release(home, sous, n, text, by.recorded());
+        let done = steps::timed(Step::Act, || {
+            crate::disk::answer_release(home, sous, n, text, by.recorded())
+        });
         return acted(home, rex, sous, n, by, done.map(|()| ACTED.to_owned()));
     }
     if let Some((n, about)) = crate::desk::answered(home, sous, only) {
+        resolved_sous(sous, n);
         owner_answers(home, sous, caller, by)
             .with_context(|| format!("only the owner answers Q{n}, about the review {about}"))?;
-        let done = crate::desk::answer(home, rex, sous, n, text, by);
+        let done = steps::timed(Step::Act, || {
+            crate::desk::answer(home, rex, sous, n, text, by)
+        });
         if let Ok(said) = &done {
             say_sous_answered(&format!("Q{n}"), text, None);
             println!("{said}");
@@ -1096,6 +1184,13 @@ fn answer_kitchn_asked(
         }
     }
     Ok(false)
+}
+
+/// Names question `n` of the sous-chef `sous` in the answer's steps.
+fn resolved_sous(sous: &str, n: u32) {
+    if let Ok(task) = crate::sous::task_id(sous) {
+        steps::resolved(task.as_str(), &[n]);
+    }
 }
 
 /// Refuses `--by owner` from a worker, whatever the question.
@@ -1145,7 +1240,8 @@ fn acted(
     done: Result<String>,
 ) -> Result<bool> {
     match by {
-        AnswerBy::Owner => match tell_acted(home, rex, name, n, &done) {
+        AnswerBy::Owner => match steps::timed(Step::Type, || tell_acted(home, rex, name, n, &done))
+        {
             Ok(Some(waits)) => println!("  {waits}"),
             Ok(None) => {}
             Err(e) => eprintln!(

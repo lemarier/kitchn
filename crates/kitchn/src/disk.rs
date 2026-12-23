@@ -56,6 +56,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::note;
 use crate::dishwash::{Build, build_output, trim_build};
+use crate::steps::{self, Step};
 use crate::util::{now_secs, now_utc, unix_from_utc};
 use crate::watch::{EventLevel, append_event};
 
@@ -1025,7 +1026,7 @@ fn answer_release_with(
     dishwash: impl FnOnce(&[String]) -> Result<()>,
 ) -> Result<()> {
     let choice = text.parse::<Choice>()?;
-    let (open, _) = home.open_tasks()?;
+    let (open, _) = steps::timed(Step::Check, || home.open_tasks())?;
     let listed: Vec<TaskMeta> = open
         .into_iter()
         .filter(|m| {
@@ -1049,8 +1050,10 @@ fn answer_release_with(
     };
     let id = crate::sous::task_id(project)?;
     {
-        let held = home.lock()?;
-        kitchn_core::claim_answer(home, &held, &id, Pick::One(n), text, by, &now_utc())?;
+        let held = steps::timed(Step::HouseLock, || home.lock())?;
+        steps::timed(Step::Record, || {
+            kitchn_core::claim_answer(home, &held, &id, Pick::One(n), text, by, &now_utc())
+        })?;
     }
     let ids: Vec<String> = chosen.iter().map(|m| m.id.to_string()).collect();
     if !ids.is_empty() {
@@ -1072,8 +1075,10 @@ fn answer_release_with(
             });
         }
     }
-    let held = home.lock()?;
-    kitchn_core::answer_delivered(home, &held, &id, &[n])?;
+    let held = steps::timed(Step::HouseLock, || home.lock())?;
+    steps::timed(Step::Record, || {
+        kitchn_core::answer_delivered(home, &held, &id, &[n])
+    })?;
     drop(held);
     for m in &listed {
         let what = if ids.contains(&m.id.to_string()) {

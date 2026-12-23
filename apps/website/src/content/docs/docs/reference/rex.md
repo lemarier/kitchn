@@ -41,7 +41,7 @@ you run after the update, and `watch.log` says how many. A pane is recorded on
 the server that lists it. One that no server lists is recorded as closed if
 every server kitchn knows of answered and no process with a terminal was
 started in it. Any other stays unknown and is looked for again by the next
-command. You can still answer questions meanwhile, unless the system does not
+command, which waits at most three seconds for Rex. You can still answer questions meanwhile, unless the system does not
 show kitchn which processes were started in that pane: it then takes nobody
 for the owner.
 

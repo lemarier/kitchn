@@ -166,7 +166,7 @@ pub fn identify(home: &Home) -> Result<Caller> {
     let started = if unrecorded.is_empty() {
         Some(Vec::new())
     } else {
-        crate::proc_env::started_in(&unrecorded)
+        started_in(&unrecorded)
     };
     with_started(&mut tasks, started.as_deref().unwrap_or_default());
     let caller = decide(
@@ -334,10 +334,17 @@ fn seats(home: &Home, rex: &RexCli) -> Result<Vec<(Seat, Place)>> {
     }
     if !unrecorded.is_empty() {
         let blocks = unrecorded.iter().map(|(_, b, _)| b.clone()).collect();
-        let started = crate::proc_env::started_in(&blocks).ok_or_else(|| unseen(&blocks))?;
+        let started = started_in(&blocks).ok_or_else(|| unseen(&blocks))?;
         seats.extend(unrecorded_seats(unrecorded, &started));
     }
     Ok(seats)
+}
+
+/// The processes started in `blocks`, when the system shows any. The
+/// programs whose environment it hides are no agents: an owner's own shell
+/// is one on macOS, so they keep nobody from being the owner.
+fn started_in(blocks: &BTreeSet<String>) -> Option<Vec<(String, u32)>> {
+    crate::proc_env::started_in(blocks, &BTreeSet::new()).map(|scan| scan.started)
 }
 
 /// Why nobody is taken for the owner while the processes started in

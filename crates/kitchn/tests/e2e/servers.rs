@@ -186,6 +186,20 @@ fn record_of(k: &Kitchen, block: &str) -> Option<String> {
     std::fs::read_to_string(k.kr_home().join("pane-servers").join(id)).ok()
 }
 
+/// Shows kitchn the kitchen's processes alone where macOS lists them with
+/// their environment: an idle shell of whoever runs the tests hides its own,
+/// and would leave every pane unknown.
+fn see_own_processes(k: &Kitchen) {
+    let root = k.root();
+    k.fake_program(
+        "ps",
+        &format!(
+            "case \"$*\" in *tty=,command=*) /bin/ps \"$@\" | grep -F '{}'; exit;; esac\nexec /bin/ps \"$@\"",
+            root.display()
+        ),
+    );
+}
+
 /// A house as an older kitchn left it, with no record of its panes' servers.
 struct Older {
     /// The cook with a question to answer, open on the default server.
@@ -220,6 +234,7 @@ fn older_house(k: &Kitchen) -> Older {
     k.settle();
     std::fs::remove_dir_all(k.kr_home().join("pane-servers"))
         .unwrap_or_else(|e| unreachable!("{e}"));
+    see_own_processes(k);
     Older {
         open,
         open_pane,
@@ -238,6 +253,11 @@ fn a_house_from_before_the_records_converts_on_the_owners_first_answer() {
         elsewhere,
     } = older_house(&k);
     let alive = k.on_terminal_in(&elsewhere);
+
+    // What asks about no pane does not wait for the records.
+    k.kitchn(&["redact"]).ok("kitchn redact");
+    k.kitchn(&["tab-exec", "--", "true"]).ok("kitchn tab-exec");
+    assert!(!k.kr_home().join("pane-servers").exists());
 
     k.kitchn(&["answer", "--by", "owner", "--q", "1", &open, "5000"])
         .ok("the owner's first answer");
@@ -290,7 +310,7 @@ fn nobody_answers_as_the_owner_while_a_workers_processes_cannot_be_seen() {
     }
 
     // Seen again, the owner's answer goes through.
-    std::fs::remove_file(k.fakes().join("ps")).unwrap_or_else(|e| unreachable!("{e}"));
+    see_own_processes(&k);
     k.kitchn(&answer).ok("the owner's answer");
     assert_eq!(k.questions(&house.open)[0]["answer"], "5000");
     assert_eq!(record_of(&k, &house.closed_pane).as_deref(), Some("closed"));

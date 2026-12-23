@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -197,6 +197,8 @@ pub struct RexCli {
     /// Where each pane's server is kept; `None` for a client that knows of
     /// one server only.
     panes: Option<PaneServers>,
+    /// When its calls must have ended, if sooner than [`REX_LIMIT`] each.
+    until: Option<Instant>,
 }
 
 /// What [`RexCli::record_older_panes`] did.
@@ -295,6 +297,7 @@ impl RexCli {
             server: None,
             told: false,
             panes: None,
+            until: None,
         }
     }
 
@@ -403,7 +406,10 @@ impl RexCli {
     }
 
     fn output(&self, cmd: &mut Command) -> Result<std::process::Output> {
-        crate::child::output(cmd, REX_LIMIT).map_err(|source| Error::Spawn {
+        let limit = self.until.map_or(REX_LIMIT, |until| {
+            REX_LIMIT.min(until.saturating_duration_since(Instant::now()))
+        });
+        crate::child::output(cmd, limit).map_err(|source| Error::Spawn {
             program: self.bin.display().to_string(),
             source,
         })
@@ -466,25 +472,22 @@ impl RexCli {
             code => failed(format!(
                 "exit {code:?}: {}{}",
                 String::from_utf8_lossy(&out.stderr).trim(),
-                self.other_server(b)?
+                self.on_failure(b)?
             )),
         }
     }
 
-    /// What a failed call about the pane `b` adds when it is on another
-    /// server than this client's: which one, and how to go on once that
-    /// server is never coming back. Empty for this client's own.
-    fn other_server(&self, b: &str) -> Result<String> {
-        Ok(self
+    /// What a failed call about the pane `b` adds: its server, when that is
+    /// another than this client's, and how to go on once it is never coming
+    /// back.
+    fn on_failure(&self, b: &str) -> Result<String> {
+        let elsewhere = self
             .recorded(b)?
             .filter(|on| self.server.as_ref() != Some(on))
             .map_or_else(String::new, |on| {
-                format!(
-                    "; {b} is on the Rex server {}{}",
-                    on.as_str(),
-                    self.when_closed(b)
-                )
-            }))
+                format!("; {b} is on the Rex server {}", on.as_str())
+            });
+        Ok(elsewhere + &self.when_closed(b))
     }
 
     /// How the owner says a pane kitchn cannot ask about is closed.
@@ -519,9 +522,12 @@ impl RexCli {
     /// those of the panes recorded so far. One that none of them lists is
     /// recorded as closed when each of them answered and no process runs
     /// that was started in it: `running` gives those of the panes it is
-    /// asked about that have one, or `None` when it cannot tell. Any other
-    /// may be on a server kitchn does not know of: it is left, and looked
-    /// at again next time.
+    /// asked about that have one, or `None` when it cannot tell; it is also
+    /// given the panes the servers list. Any other may be on a server kitchn
+    /// does not know of: it is left, and looked at again next time.
+    ///
+    /// Rex's answers are waited for at most `budget` in all: one that is not
+    /// there by then is a server that does not answer.
     ///
     /// # Errors
     /// When this client's server does not answer, or the records cannot be
@@ -529,7 +535,8 @@ impl RexCli {
     pub fn record_older_panes(
         &self,
         home: &Home,
-        running: impl FnOnce(&BTreeSet<String>) -> Option<BTreeSet<String>>,
+        budget: Duration,
+        running: impl FnOnce(&BTreeSet<String>, &BTreeSet<String>) -> Option<BTreeSet<String>>,
     ) -> Result<Option<Recorded>> {
         let Some(panes) = self.panes.as_ref().filter(|p| !p.converted()) else {
             return Ok(None);
@@ -548,20 +555,25 @@ impl RexCli {
         if !older.is_empty() {
             // Listed after the records are read: a pane opened meanwhile is
             // recorded by its own open.
-            let here = self.all_block_ids()?;
-            let own = self.server_of("")?;
+            let rex = Self {
+                until: Some(Instant::now() + budget),
+                ..self.clone()
+            };
+            let here = rex.all_block_ids()?;
+            let own = rex.server_of("")?;
             let mut all_answered = true;
             let mut lists: Vec<(RexServer, BTreeSet<String>)> = Vec::new();
             for server in panes.servers()? {
                 if own.as_ref() == Some(&server) {
                     continue;
                 }
-                match self.speaking_to(server.clone()).all_block_ids() {
+                match rex.speaking_to(server.clone()).all_block_ids() {
                     Ok(listed) => lists.push((server, listed)),
                     Err(_) => all_answered = false,
                 }
             }
             lists.extend(own.map(|own| (own, here)));
+            let mut all_listed = BTreeSet::new();
             for (server, listed) in lists {
                 for block in older.intersection(&listed) {
                     if panes.note_first(block, &PaneRecord::On(server.clone()))? {
@@ -569,9 +581,10 @@ impl RexCli {
                     }
                 }
                 older.retain(|b| !listed.contains(b));
+                all_listed.extend(listed);
             }
             let alive = if all_answered && !older.is_empty() {
-                running(&older)
+                running(&older, &all_listed)
             } else {
                 None
             };
@@ -1896,7 +1909,7 @@ mod tests {
     /// [`RexCli::record_older_panes`], with `alive` the panes a process was
     /// started in.
     fn convert(rex: &RexCli, home: &Home, alive: Option<&[&str]>) -> Option<Recorded> {
-        rex.record_older_panes(home, |asked| {
+        rex.record_older_panes(home, REX_LIMIT, |asked, _| {
             let alive: BTreeSet<String> = alive?.iter().map(|b| (*b).to_owned()).collect();
             Some(asked.intersection(&alive).cloned().collect())
         })
@@ -1997,8 +2010,11 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
             let home = older_house(tmp.path());
             let rex = house_rex(tmp.path(), Some("unix:///a"), &arms);
-            let none = |_: &BTreeSet<String>| Some(BTreeSet::new());
-            assert!(rex.record_older_panes(&home, none).is_err(), "{bad}");
+            let none = |_: &BTreeSet<String>, _: &BTreeSet<String>| Some(BTreeSet::new());
+            assert!(
+                rex.record_older_panes(&home, REX_LIMIT, none).is_err(),
+                "{bad}"
+            );
             assert_eq!(recorded(tmp.path(), "1"), None, "{bad}");
 
             // The same of another server the house has panes on.
@@ -2020,12 +2036,64 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_hangs_holds_the_recording_no_longer_than_its_budget() {
+        let budget = Duration::from_secs(2);
+        let none = |_: &BTreeSet<String>, _: &BTreeSet<String>| Some(BTreeSet::new());
+        let hangs = "exec sleep 60;;";
+        let started = Instant::now();
+
+        // This client's server.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = older_house(tmp.path());
+        let rex = house_rex(tmp.path(), Some("unix:///a"), &format!("*) {hangs}"));
+        assert!(rex.record_older_panes(&home, budget, none).is_err());
+        assert_eq!(recorded(tmp.path(), "1"), None);
+
+        // Two others: the budget is for them all. What this one lists is
+        // recorded, and the rest is left.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = older_house(tmp.path());
+        for (block, on) in [("block:7", OTHER), ("block:8", "unix:///third")] {
+            let on = RexServer::new(on).unwrap_or_else(|e| unreachable!("{e}"));
+            PaneServers::new(&home)
+                .note(block, &on)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        }
+        let arms = format!("'-S '*) {hangs}\n{}", holding("block:2"));
+        let rex = house_rex(tmp.path(), Some("unix:///a"), &arms);
+        let done = rex
+            .record_older_panes(&home, budget, none)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(done.map(|d| (d.open, d.closed, d.unknown)), Some((1, 0, 1)));
+        assert_eq!(recorded(tmp.path(), "1"), None);
+        // Far from one call's own limit, on a slow machine too.
+        assert!(started.elapsed() < REX_LIMIT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_failure_says_how_to_go_on_whichever_server_the_pane_is_on() {
+        for mine in ["unix:///mine", OTHER] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            on_server(tmp.path(), OTHER);
+            let rex = house_rex(tmp.path(), Some(mine), "*) exit 4;;");
+            let said = rex.pane_exists(&block()).map_err(|e| e.to_string());
+            let said = said.err().unwrap_or_default();
+            assert!(said.contains("echo closed > '"), "{mine}: {said}");
+            assert_eq!(
+                said.contains("is on the Rex server"),
+                mine != OTHER,
+                "{mine}: {said}"
+            );
+        }
+    }
+
+    #[test]
     fn older_panes_are_looked_for_again_after_a_server_did_not_answer() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = older_house(tmp.path());
         let down = house_rex(tmp.path(), Some("unix:///a"), "*) exit 4;;");
-        let none = |_: &BTreeSet<String>| Some(BTreeSet::new());
-        assert!(down.record_older_panes(&home, none).is_err());
+        let none = |_: &BTreeSet<String>, _: &BTreeSet<String>| Some(BTreeSet::new());
+        assert!(down.record_older_panes(&home, REX_LIMIT, none).is_err());
         assert_eq!(recorded(tmp.path(), "1"), None, "no proof, not closed");
         let up = house_rex(tmp.path(), Some("unix:///a"), &holding("block:1"));
         assert_eq!(convert(&up, &home, Some(&[])).map(|d| d.open), Some(1));

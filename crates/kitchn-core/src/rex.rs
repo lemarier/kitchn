@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -199,6 +200,8 @@ pub struct RexCli {
     panes: Option<PaneServers>,
     /// When its calls must have ended, if sooner than [`REX_LIMIT`] each.
     until: Option<Instant>,
+    /// Its server's address, once asked for ([`RexCli::address`]).
+    address: Arc<OnceLock<Option<RexServer>>>,
 }
 
 /// What [`RexCli::record_older_panes`] did.
@@ -206,7 +209,8 @@ pub struct RexCli {
 pub struct Recorded {
     /// Panes recorded on the server that lists them.
     pub open: usize,
-    /// Panes recorded as closed.
+    /// Panes recorded as absent from every server asked: closed, for all
+    /// kitchn knows.
     pub closed: usize,
     /// Panes left without a record.
     pub unknown: usize,
@@ -298,6 +302,7 @@ impl RexCli {
             told: false,
             panes: None,
             until: None,
+            address: Arc::default(),
         }
     }
 
@@ -308,6 +313,7 @@ impl RexCli {
         Self {
             server: server.and_then(|s| RexServer::new(s).ok()),
             panes: Some(PaneServers::new(home)),
+            address: Arc::default(),
             ..self
         }
     }
@@ -319,6 +325,7 @@ impl RexCli {
         Self {
             told: self.told || self.server.as_ref() != Some(&server),
             server: Some(server),
+            address: Arc::default(),
             ..self.clone()
         }
     }
@@ -377,8 +384,16 @@ impl RexCli {
         let record = self.panes.as_ref().map(|p| p.of(target)).transpose()?;
         Ok(match record.flatten() {
             Some(PaneRecord::On(server)) => Some(server),
-            Some(PaneRecord::Closed) | None => None,
+            Some(PaneRecord::Closed | PaneRecord::Absent(_)) | None => None,
         })
+    }
+
+    /// The server this client speaks to, asked of Rex at most once when it
+    /// is its default one; `None` when Rex does not say.
+    fn address(&self) -> Option<&RexServer> {
+        self.address
+            .get_or_init(|| self.server_of("").ok().flatten())
+            .as_ref()
     }
 
     /// `rex`, speaking to this client's server.
@@ -442,12 +457,22 @@ impl RexCli {
     /// target not found") or as kitchn closed it. Any other failure, such as
     /// no server or a refused call, is an error, and so is a pane with no
     /// record that this process's server does not have: another may.
+    ///
+    /// A pane recorded as absent is gone for the servers that said so; any
+    /// other is asked, and recorded as having it or not.
     fn on_pane(&self, what: &str, block: &BlockId, args: &[&str]) -> Result<Option<String>> {
         let b = block.as_str();
         let record = self.panes.as_ref().map(|p| p.of(b)).transpose()?;
-        if record == Some(Some(PaneRecord::Closed)) {
-            return Ok(None);
-        }
+        let absent = match &record {
+            Some(Some(PaneRecord::Closed)) => return Ok(None),
+            Some(Some(PaneRecord::Absent(from)))
+                if self.address().is_some_and(|a| from.contains(a.as_str())) =>
+            {
+                return Ok(None);
+            }
+            Some(Some(PaneRecord::Absent(from))) => Some(from),
+            Some(Some(PaneRecord::On(_)) | None) | None => None,
+        };
         let out = self.output(self.command_for(b)?.args(args))?;
         let failed = |message| {
             Err(Error::Rex {
@@ -458,7 +483,7 @@ impl RexCli {
         match out.status.code() {
             Some(0) => {
                 // Found where this process looks: recorded from now on.
-                if record == Some(None) {
+                if record == Some(None) || absent.is_some() {
                     self.record(block)?;
                 }
                 Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
@@ -468,7 +493,15 @@ impl RexCli {
                 block: b.into(),
                 closed: self.when_closed(b),
             }),
-            Some(PANE_NOT_FOUND) => Ok(None),
+            Some(PANE_NOT_FOUND) => {
+                if let (Some(panes), Some(from), Some(here)) = (&self.panes, absent, self.address())
+                {
+                    let mut from = from.clone();
+                    from.insert(here.as_str().to_owned());
+                    panes.absent(b, from)?;
+                }
+                Ok(None)
+            }
             code => failed(format!(
                 "exit {code:?}: {}{}",
                 String::from_utf8_lossy(&out.stderr).trim(),
@@ -520,7 +553,7 @@ impl RexCli {
     ///
     /// One is recorded on the server that lists it, among this client's and
     /// those of the panes recorded so far. One that none of them lists is
-    /// recorded as closed when each of them answered and no process runs
+    /// recorded as absent from them when each of them answered and no process runs
     /// that was started in it: `running` gives those of the panes it is
     /// asked about that have one, or `None` when it cannot tell; it is also
     /// given the panes the servers list. Any other may be on a server kitchn
@@ -574,7 +607,9 @@ impl RexCli {
             }
             lists.extend(own.map(|own| (own, here)));
             let mut all_listed = BTreeSet::new();
+            let mut asked = BTreeSet::new();
             for (server, listed) in lists {
+                asked.insert(server.as_str().to_owned());
                 for block in older.intersection(&listed) {
                     if panes.note_first(block, &PaneRecord::On(server.clone()))? {
                         done.open += 1;
@@ -589,8 +624,9 @@ impl RexCli {
                 None
             };
             if let Some(alive) = alive {
+                let absent = PaneRecord::Absent(asked);
                 for block in older.difference(&alive) {
-                    if panes.note_first(block, &PaneRecord::Closed)? {
+                    if panes.note_first(block, &absent)? {
                         done.closed += 1;
                     }
                 }
@@ -1935,11 +1971,56 @@ mod tests {
             })
         );
         assert_eq!(recorded(tmp.path(), "2").as_deref(), Some("unix:///a"));
-        assert_eq!(recorded(tmp.path(), "1").as_deref(), Some("closed"));
+        assert_eq!(
+            recorded(tmp.path(), "1").as_deref(),
+            Some("absent\nunix:///a")
+        );
         assert!(matches!(rex.pane_exists(&block()), Ok(false)));
         let asked = calls(tmp.path());
         assert_eq!(convert(&rex, &home, None), None, "once");
         assert_eq!(calls(tmp.path()), asked);
+    }
+
+    #[test]
+    fn a_pane_kept_open_after_its_program_is_found_again_from_its_server() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = older_house(tmp.path());
+        // block:1 is on B, which kitchn does not know of, and its program
+        // has ended: nothing tells it from a closed one.
+        let a = house_rex(tmp.path(), Some("unix:///a"), &holding("block:2"));
+        assert_eq!(convert(&a, &home, Some(&[])).map(|d| d.closed), Some(1));
+        let before = calls(tmp.path());
+        assert!(matches!(a.pane_exists(&block()), Ok(false)));
+        assert_eq!(calls(tmp.path()), before, "A said so already");
+
+        // C does not have it either, and is asked once.
+        let c = house_rex(tmp.path(), Some("unix:///c"), "*) exit 3;;");
+        assert!(matches!(c.pane_exists(&block()), Ok(false)));
+        let once = calls(tmp.path());
+        assert_ne!(once, before);
+        assert!(matches!(c.pane_exists(&block()), Ok(false)));
+        assert_eq!(calls(tmp.path()), once);
+        // A client not told its server asks for its address, once.
+        let whoami = "'whoami --json') echo '{\"endpoint\":\"unix:///a\"}'; exit 0;;";
+        let default = house_rex(tmp.path(), None, whoami);
+        for _ in 0..2 {
+            assert!(matches!(default.pane_exists(&block()), Ok(false)));
+        }
+        assert_eq!(calls(tmp.path()), format!("{once}whoami --json\n"));
+        // One that does not answer says nothing.
+        let down = house_rex(tmp.path(), Some("unix:///d"), "*) exit 4;;");
+        assert!(down.pane_exists(&block()).is_err());
+
+        // B shows what it kept, and A knows it from then on.
+        let b = house_rex(
+            tmp.path(),
+            Some("unix:///b"),
+            "'capture '*) echo 'its last words'; exit 0;;",
+        );
+        let kept = Rex::screen_tail(&b, &block(), 5).ok().flatten();
+        assert_eq!(kept.as_deref(), Some("its last words"));
+        assert_eq!(recorded(tmp.path(), "1").as_deref(), Some("unix:///b"));
+        assert!(!matches!(a.pane_exists(&block()), Ok(false)));
     }
 
     #[test]

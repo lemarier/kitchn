@@ -180,6 +180,12 @@ fn a_start_recorded_on_no_server_opens_no_second_sous_chef() {
     assert_eq!(k.panes_labelled("sous-chef").len(), 1);
 }
 
+/// Fails unless kitchn recorded that the default server lacks `block`.
+fn assert_absent(k: &Kitchen, block: &str) {
+    let record = record_of(k, block).unwrap_or_default();
+    assert_eq!(record, "absent\nunix:///default/rex.sock");
+}
+
 /// What kitchn recorded of the pane `block`.
 fn record_of(k: &Kitchen, block: &str) -> Option<String> {
     let id = block.trim_start_matches("block:");
@@ -264,7 +270,7 @@ fn a_house_from_before_the_records_converts_on_the_owners_first_answer() {
     assert_eq!(k.questions(&open)[0]["answer"], "5000");
     let default = "unix:///default/rex.sock";
     assert_eq!(record_of(&k, &open_pane).as_deref(), Some(default));
-    assert_eq!(record_of(&k, &closed_pane).as_deref(), Some("closed"));
+    assert_absent(&k, &closed_pane);
     assert_eq!(
         record_of(&k, &elsewhere),
         None,
@@ -313,6 +319,6 @@ fn nobody_answers_as_the_owner_while_a_workers_processes_cannot_be_seen() {
     see_own_processes(&k);
     k.kitchn(&answer).ok("the owner's answer");
     assert_eq!(k.questions(&house.open)[0]["answer"], "5000");
-    assert_eq!(record_of(&k, &house.closed_pane).as_deref(), Some("closed"));
+    assert_absent(&k, &house.closed_pane);
     drop(alive);
 }

@@ -9,6 +9,8 @@
 //! with no record that this process's server does not have may be alive on
 //! another: it is not known, never gone.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -20,6 +22,10 @@ use crate::task::BlockId;
 /// What a record holds, instead of a server, once its pane is closed.
 const CLOSED: &str = "closed";
 
+/// The first line of the record of a pane found on no server; the servers
+/// that do not have it follow, one a line.
+const ABSENT: &str = "absent\n";
+
 /// What kitchn recorded of a pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PaneRecord {
@@ -27,6 +33,24 @@ pub(crate) enum PaneRecord {
     On(RexServer),
     /// It was closed there; its id never comes back.
     Closed,
+    /// None of these servers has it, and
+    /// nothing ran in it: gone for them. Another may still show what was on
+    /// its screen.
+    Absent(BTreeSet<String>),
+}
+
+impl PaneRecord {
+    /// The record as its file holds it.
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::On(server) => Cow::Borrowed(server.as_str()),
+            Self::Closed => Cow::Borrowed(CLOSED),
+            Self::Absent(from) => {
+                let names: Vec<&str> = from.iter().map(String::as_str).collect();
+                Cow::Owned(format!("{ABSENT}{}", names.join("\n")))
+            }
+        }
+    }
 }
 
 /// A Rex server, as `rex -S` and `REX_SERVER` take it: an address, or a
@@ -99,9 +123,14 @@ impl PaneServers {
         };
         match fs::read_to_string(&path) {
             Ok(text) if text.trim_end() == CLOSED => Ok(Some(PaneRecord::Closed)),
-            Ok(text) => RexServer::new(text.trim_end())
-                .map(|on| Some(PaneRecord::On(on)))
-                .map_err(|e| read(io::Error::new(io::ErrorKind::InvalidData, e))),
+            Ok(text) => match text.strip_prefix(ABSENT) {
+                Some(from) => Ok(Some(PaneRecord::Absent(
+                    from.lines().map(str::to_owned).collect(),
+                ))),
+                None => RexServer::new(text.trim_end())
+                    .map(|on| Some(PaneRecord::On(on)))
+                    .map_err(|e| read(io::Error::new(io::ErrorKind::InvalidData, e))),
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(read(e)),
         }
@@ -121,6 +150,14 @@ impl PaneServers {
     /// When the record cannot be written.
     pub(crate) fn close(&self, target: &str) -> Result<()> {
         self.write(target, CLOSED)
+    }
+
+    /// Records that no server of `from` has the pane `target`.
+    ///
+    /// # Errors
+    /// When the record cannot be written.
+    pub(crate) fn absent(&self, target: &str, from: BTreeSet<String>) -> Result<()> {
+        self.write(target, &PaneRecord::Absent(from).text())
     }
 
     fn write(&self, target: &str, text: &str) -> Result<()> {
@@ -145,13 +182,9 @@ impl PaneServers {
         let Some(path) = self.path(target) else {
             return Ok(false);
         };
-        let text = match what {
-            PaneRecord::On(server) => server.as_str(),
-            PaneRecord::Closed => CLOSED,
-        };
         let tmp = path.with_extension(format!("first-{}", std::process::id()));
         let linked = crate::private::create_dir_all(&self.dir)
-            .and_then(|()| crate::private::write(&tmp, text))
+            .and_then(|()| crate::private::write(&tmp, what.text().as_bytes()))
             .and_then(|()| {
                 let linked = fs::hard_link(&tmp, &path);
                 fs::remove_file(&tmp)?;
@@ -328,6 +361,22 @@ mod tests {
         found.sort();
         assert_eq!(found, ["block:1", "block:2", "block:3"]);
         assert_eq!(unread, 1, "counted, and no other pane kept back");
+    }
+
+    #[test]
+    fn an_absent_pane_is_kept_with_the_servers_that_do_not_have_it() {
+        let dir = scratch();
+        let all = servers(&dir);
+        for names in [&["unix:///b", "unix:///a%20b"][..], &["studio"], &[]] {
+            let from: BTreeSet<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            all.absent("block:1", from.clone())
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(
+                all.of("block:1").ok().flatten(),
+                Some(PaneRecord::Absent(from))
+            );
+        }
+        assert!(matches!(all.servers(), Ok(s) if s.is_empty()));
     }
 
     #[test]

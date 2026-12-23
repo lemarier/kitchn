@@ -267,3 +267,31 @@ fn a_worker_hiding_who_it_is_proposes_but_decides_nothing() {
         "an unplaced caller's fact is kept"
     );
 }
+
+#[test]
+fn the_board_in_its_own_pane_decides_memory() {
+    let k = Kitchen::new();
+    k.real_boards();
+    k.start();
+    let board = k.sous()["board_block"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let pane = k
+        .pane(&board)
+        .unwrap_or_else(|| unreachable!("no board pane"));
+    // The board is its pane's own program, not a child of it.
+    let command = pane.command();
+    assert!(command.iter().any(|w| w == "board"), "{command:?}");
+    wait_for("the board to draw", || {
+        (!pane.drawn().is_empty()).then_some(())
+    });
+    // Back past Setup to Memory.
+    pane.type_keys("[[");
+    // Its Memory tab decides: the keys it offers are an approver's.
+    wait_for("the board's Memory tab to offer edits", || {
+        let drawn = pane.drawn();
+        assert!(!drawn.contains("readonly"), "{drawn}");
+        drawn.contains("editfile").then_some(())
+    });
+}

@@ -289,6 +289,30 @@ impl Pane {
         fs::read_to_string(self.dir.join("input")).unwrap_or_default()
     }
 
+    /// What a pane run on a terminal ([`Kitchen::real_boards`]) drew, its
+    /// escapes and blanks left out: a program draws only the cells that
+    /// changed, so a blank is often a cursor move.
+    pub fn drawn(&self) -> String {
+        let raw = fs::read(self.dir.join("screen")).unwrap_or_default();
+        let escapes = regex::Regex::new(
+            r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[()][0-9A-Za-z]|[=>])",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let text = String::from_utf8_lossy(&raw);
+        escapes.replace_all(&text, "").split_whitespace().collect()
+    }
+
+    /// Types `keys` into a pane run on a terminal.
+    pub fn type_keys(&self, keys: &str) {
+        use std::io::Write as _;
+        let typed = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("tty-in"))
+            .and_then(|mut f| f.write_all(keys.as_bytes()));
+        typed.unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
     /// The command it runs, as Rex was given it.
     pub fn command(&self) -> Vec<String> {
         read_json(&self.dir.join("command.json"))["command"]
@@ -787,6 +811,12 @@ impl Kitchen {
     /// Makes the fake Rex refuse calls starting with `words` (exit 1).
     pub fn refuse(&self, words: &str) {
         write(&self.fakes().join("refuse"), &format!("{words}\n"));
+    }
+
+    /// Runs every board that opens from now on for real, as its pane's
+    /// program on a terminal of its own, instead of a stand-in.
+    pub fn real_boards(&self) {
+        write(&self.fakes().join("tty"), "board\n");
     }
 
     /// Makes agents take nothing typed into their panes: no turn starts.

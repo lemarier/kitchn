@@ -128,13 +128,20 @@ fn ancestors_in(ps: &str, pid: u32) -> Vec<u32> {
     out
 }
 
-/// This process's ancestors, nearest first.
+/// `pid`, then its ancestors in `ps -axo pid=,ppid=` output, nearest first.
+fn lineage_in(ps: &str, pid: u32) -> Vec<u32> {
+    std::iter::once(pid).chain(ancestors_in(ps, pid)).collect()
+}
+
+/// This process, then its ancestors, nearest first: the processes that can
+/// place it in a pane. The process itself counts, since a pane's program
+/// (a board, exec'd into its pane) is the process its pane started.
 ///
 /// # Errors
 /// When `ps` cannot be run.
-pub(crate) fn my_ancestors() -> Result<Vec<u32>> {
+pub(crate) fn my_lineage() -> Result<Vec<u32>> {
     let ps = run("ps", &["-axo", "pid=,ppid="], None)?;
-    Ok(ancestors_in(&ps, std::process::id()))
+    Ok(lineage_in(&ps, std::process::id()))
 }
 
 /// `lsof -d cwd -Fpn` output: each pid's working directory.
@@ -1131,6 +1138,16 @@ mod tests {
         assert_eq!(ancestors_in(ps, 80), [81]);
         assert_eq!(ancestors_in(ps, 999), Vec::<u32>::new());
         assert_eq!(ancestors_in("", 70), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_lineage_starts_with_the_process_itself() {
+        let ps = "  1     0\n 50     1\n 60    50\n 70    60\n 80    81\n 81    80\n";
+        assert_eq!(lineage_in(ps, 70), [70, 60, 50, 1]);
+        assert_eq!(lineage_in(ps, 80), [80, 81]);
+        // Unlisted, or no `ps` lines: only itself.
+        assert_eq!(lineage_in(ps, 999), [999]);
+        assert_eq!(lineage_in("", 70), [70]);
     }
 
     const PS: &str = "  100     1 17:49:39   0.0  20480 Ss   /bin/zsh

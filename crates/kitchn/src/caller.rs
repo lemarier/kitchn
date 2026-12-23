@@ -37,18 +37,18 @@ pub struct Place {
     pub pid: Option<u32>,
 }
 
-/// What the caller is, from where it runs: its parent processes, its pane
-/// and tab, its `KR_TASK`, the open tasks' panes (by id) and the
-/// sous-chefs' panes.
+/// What the caller is, from where it runs: its `lineage` (itself, then its
+/// parent processes), its pane and tab, its `KR_TASK`, the open tasks'
+/// panes (by id) and the sous-chefs' panes.
 #[must_use]
 pub fn decide(
     kr_task: Option<&str>,
-    ancestors: &[u32],
+    lineage: &[u32],
     here: &Place,
     tasks: &[(String, Place)],
     sous: &[Place],
 ) -> Caller {
-    let under = |p: &Place| p.pid.is_some_and(|pid| ancestors.contains(&pid));
+    let under = |p: &Place| p.pid.is_some_and(|pid| lineage.contains(&pid));
     if let Some((id, _)) = tasks.iter().find(|(_, p)| under(p)) {
         return Caller::Worker(id.clone());
     }
@@ -171,7 +171,7 @@ pub fn identify(home: &Home) -> Result<Caller> {
     with_started(&mut tasks, started.as_deref().unwrap_or_default());
     let caller = decide(
         var("KR_TASK").as_deref(),
-        &crate::procs::my_ancestors()?,
+        &crate::procs::my_lineage()?,
         &here,
         &tasks,
         &sous_places(home, &rex),
@@ -232,8 +232,8 @@ impl Seat {
 
 /// A sous-chef's or a board's seat that only the caller's environment
 /// claims: its `KR_TASK`, its `REX_BLOCK` or the tab that pane is in. Any
-/// process can set those, so only a parent process started in that pane
-/// gives the seat.
+/// process can set those, so only a process started in that pane gives the
+/// seat: the caller itself (a board is its pane's program) or a parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unconfirmed(pub Seat);
 
@@ -248,16 +248,17 @@ impl std::fmt::Display for Unconfirmed {
         write!(
             f,
             "cannot tell who is calling: only its environment (KR_TASK or REX_BLOCK) \
-             says this process is {whose}'s, and no process started in their panes is \
-             its parent; nothing changed"
+             says this process is {whose}'s, and neither it nor a parent of it was \
+             started in their panes; nothing changed"
         )
     }
 }
 
 impl std::error::Error for Unconfirmed {}
 
-/// Which seat a caller has. A parent process started in a pane kitchn
-/// started gives that pane's seat. Without one, its pane and tab, then its
+/// Which seat a caller has. A process started in a pane kitchn started gives
+/// that pane's seat when it is in `lineage` (the caller, then its parents,
+/// nearest first). Without one, its pane and tab, then its
 /// `KR_TASK`, can name a worker's seat, which grants nothing, but never a
 /// sous-chef's or a board's. `seats` are the panes kitchn started, each
 /// with the seat it gives.
@@ -268,13 +269,13 @@ impl std::error::Error for Unconfirmed {}
 /// otherwise pass for one by setting them.
 pub fn seat(
     kr_task: Option<&str>,
-    ancestors: &[u32],
+    lineage: &[u32],
     here: &Place,
     seats: &[(Seat, Place)],
 ) -> std::result::Result<Seat, Unconfirmed> {
     let find = |on: &dyn Fn(&Place) -> bool| seats.iter().find(|(_, p)| on(p));
     // Process 1 is everyone's ancestor.
-    let under = |p: &Place| p.pid.is_some_and(|pid| pid > 1 && ancestors.contains(&pid));
+    let under = |p: &Place| p.pid.is_some_and(|pid| pid > 1 && lineage.contains(&pid));
     if let Some((seat, _)) = find(&under) {
         return Ok(seat.clone());
     }
@@ -459,7 +460,7 @@ pub fn my_seat(home: &Home, rex: &RexCli) -> Result<Seat> {
     };
     Ok(seat(
         std::env::var("KR_TASK").ok().as_deref(),
-        &crate::procs::my_ancestors()?,
+        &crate::procs::my_lineage()?,
         &here,
         &seats(home, rex)?,
     )?)
@@ -774,11 +775,14 @@ mod tests {
                 "{text:?}"
             );
         }
-        // A parent process started in the board's pane gives its seat.
+        // A parent process started in the board's pane gives its seat, and
+        // so does the board itself, the program its pane started.
         assert_eq!(
             seat(Some("acme-board"), &[210, 200, 1], &nowhere, &seated()),
-            Ok(board)
+            Ok(board.clone())
         );
+        let forged = place("block:b1", "window:s");
+        assert_eq!(seat(None, &[200, 90, 1], &forged, &seated()), Ok(board));
         // A pane whose process Rex names as process 1 proves nothing.
         assert_eq!(
             seat(None, &[5, 1], &place("block:c9", "window:t9"), &seated()),

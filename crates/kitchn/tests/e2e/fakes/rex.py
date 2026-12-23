@@ -7,6 +7,10 @@ detached process whose output is the pane's screen (`panes/<n>/screen`).
 Text sent to a pane is appended to `panes/<n>/input`. A pane's program
 status is read from the OSC 7501 records on its screen, as Rex does.
 
+A pane whose command has a word listed in `tty` runs it on a terminal of
+its own (a pty a terminal process holds), as Rex does: the command is the
+pane's process, and the tests type into it through the pane's `tty-in`.
+
 A pane whose command has a word listed in `norun` (default: `board`, a
 TUI that needs a terminal) does not run its program: a stand-in process
 runs in its place. A board's stand-in does what kitchn's board does to
@@ -199,7 +203,9 @@ def launch(state, session, window, label, args):
     env.update(REX_BLOCK=block_id, REX_SESSION=session, FAKE_REX_PANE=pane_dir)
     with open(os.path.join(pane_dir, "command.json"), "w") as f:
         json.dump({"command": command, "cwd": cwd, "env": env}, f, indent=1)
-    if set(command) & norun():
+    if set(command) & ttys():
+        pid = in_terminal(command, env, cwd, pane_dir)
+    elif set(command) & norun():
         pid = standin(program_words(command), env, cwd, quit=bool(set(command) & quits()))
     else:
         with open(screen, "ab") as out:
@@ -289,6 +295,85 @@ def standin(words, env, cwd, quit=False):
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     ).pid
+
+
+TERMINAL = """
+import fcntl, os, pty, select, signal, struct, sys, termios
+pane, command = sys.argv[1], sys.argv[2:]
+pid, tty = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm-256color"
+    os.execvp(command[0], command)
+fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 220, 0, 0))
+os.kill(pid, signal.SIGWINCH)
+with open(os.path.join(pane, "pid.tmp"), "w") as f:
+    f.write(str(pid))
+os.replace(os.path.join(pane, "pid.tmp"), os.path.join(pane, "pid"))
+def harness_runs():
+    try:
+        os.kill(int(os.environ["E2E_HARNESS_PID"]), 0)
+    except ProcessLookupError:
+        return False
+    return True
+typed, sent = os.path.join(pane, "tty-in"), 0
+with open(os.path.join(pane, "screen"), "ab") as screen:
+    while harness_runs():
+        if select.select([tty], [], [], 0.05)[0]:
+            try:
+                got = os.read(tty, 65536)
+            except OSError:  # Its program ended.
+                break
+            if not got:
+                break
+            screen.write(got)
+            screen.flush()
+        try:
+            with open(typed, "rb") as f:
+                keys = f.read()
+        except FileNotFoundError:
+            keys = b""
+        if len(keys) > sent:
+            os.write(tty, keys[sent:])
+            sent = len(keys)
+try:
+    os.kill(pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+os.close(tty)
+os.waitpid(pid, 0)
+"""
+
+
+def in_terminal(command, env, cwd, pane_dir):
+    """Runs `command` as the program of a pane with a terminal, as Rex does:
+    a terminal process (`TERMINAL`) holds the pty, and the pane's process is
+    the command itself. Keys appended to the pane's `tty-in` are typed into
+    it; what it draws goes to `screen`."""
+    subprocess.Popen(
+        [sys.executable, "-c", TERMINAL, pane_dir, *command],
+        cwd=cwd if cwd and os.path.isdir(cwd) else None,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    path = os.path.join(pane_dir, "pid")
+    until = time.monotonic() + 30
+    while not os.path.exists(path) and time.monotonic() < until:
+        time.sleep(0.02)
+    with open(path) as f:
+        return int(f.read())
+
+
+def ttys():
+    """Words that make a pane's command run in a terminal (`tty`, next to
+    this file): none unless a test lists one."""
+    try:
+        with open(os.path.join(HERE, "tty")) as f:
+            return {l.strip() for l in f if l.strip()}
+    except FileNotFoundError:
+        return set()
 
 
 def norun():

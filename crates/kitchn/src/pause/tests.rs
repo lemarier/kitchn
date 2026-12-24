@@ -36,7 +36,7 @@ impl Pane for FakePane {
             at: kitchn_core::now_utc_millis(),
         })
     }
-    fn close(&self) -> Result<()> {
+    fn close(&self, _: &HouseLock, _: &TaskMeta) -> Result<()> {
         self.closed.set(true);
         Ok(())
     }
@@ -100,6 +100,72 @@ fn a_cook_idle_at_its_prompt_pauses_at_once() {
         kitchn_core::observe(&home, &after, &rex).ok(),
         Some(kitchn_core::TaskState::Blocked("paused".into()))
     );
+}
+
+/// Pauses a cook read before its record changed to `now`, with a Rex whose
+/// close of the cook's pane exits `cook_exit`: what came of it, the panes
+/// it asked to close, and the record after.
+fn paused_from_a_stale_read(
+    now: &serde_json::Value,
+    cook_exit: u8,
+) -> (Result<Step>, Vec<String>, TaskMeta) {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path().join("kr"));
+    let rex = crate::test_rex::script(
+        tmp.path(),
+        &format!(
+            "  'block inspect'*) exit 0 ;;\n  'block close'*block:1) exit {cook_exit} ;;\n  'block close'*) exit 0 ;;"
+        ),
+    );
+    let stale = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    home.update(&stale.id, |m| {
+        if let Some(block) = now["block"].as_str() {
+            m.block = BlockId::new(block).ok();
+        }
+        m.extra
+            .insert("jobs_block".into(), now["jobs_block"].clone());
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+    let pane = RexPane {
+        home: &home,
+        rex: &rex,
+        block,
+    };
+    let got = step(&home, &stale, &idle(), &pane, "load", false, &mut |_| Ok(0));
+    let closes = crate::test_rex::calls(tmp.path())
+        .lines()
+        .filter_map(|l| l.strip_prefix("block close -s "))
+        .filter_map(|l| l.split(' ').next().map(str::to_owned))
+        .collect();
+    let after = home.load(&stale.id).unwrap_or_else(|e| unreachable!("{e}"));
+    (got, closes, after)
+}
+
+#[test]
+fn a_pause_closes_the_jobs_pane_recorded_since_it_looked() {
+    let now = serde_json::json!({"jobs_block": "block:2"});
+    let (got, closes, after) = paused_from_a_stale_read(&now, 0);
+    assert_eq!(got.ok(), Some(Step::Paused));
+    assert_eq!(closes, ["block:1", "block:2"], "the cook's first");
+    assert!(Paused::of(&after).is_some());
+    assert_eq!(after.extra_str("jobs_block"), None);
+
+    // A close Rex refuses pauses nothing and keeps the view.
+    let (got, closes, after) = paused_from_a_stale_read(&now, 1);
+    assert!(got.is_err());
+    assert_eq!(closes, ["block:1"]);
+    assert!(Paused::of(&after).is_none());
+    assert_eq!(after.extra_str("jobs_block").as_deref(), Some("block:2"));
+}
+
+#[test]
+fn a_cook_moved_to_another_pane_meanwhile_is_not_paused() {
+    let now = serde_json::json!({"block": "block:9", "jobs_block": "block:2"});
+    let (got, closes, after) = paused_from_a_stale_read(&now, 0);
+    assert!(matches!(got, Ok(Step::Refused(_))));
+    assert!(closes.is_empty(), "{closes:?}");
+    assert!(Paused::of(&after).is_none());
 }
 
 #[test]

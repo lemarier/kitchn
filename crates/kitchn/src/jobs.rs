@@ -490,7 +490,7 @@ fn link_new(home: &Home, dir: &Path, tmp: &Path, mut job: Job) -> Result<Job> {
 
 /// The job's owner: `task`, else `KR_TASK`; a task or a sous-chef kitchn
 /// knows.
-fn owner(home: &Home, task: Option<&str>) -> Result<TaskId> {
+pub(crate) fn owner(home: &Home, task: Option<&str>) -> Result<TaskId> {
     let raw = match task {
         Some(t) => t.to_owned(),
         None => std::env::var("KR_TASK")
@@ -1137,7 +1137,7 @@ struct Note {
 }
 
 /// How `st` ended, in a few words; `None` while it runs.
-fn end_words(st: JobState) -> Option<String> {
+pub(crate) fn end_words(st: JobState) -> Option<String> {
     match st {
         JobState::Running => None,
         JobState::Ended(EndedBy::Exit) => Some("ended: exit 0".into()),
@@ -1749,7 +1749,8 @@ pub fn run_forget(id: JobId) -> Result<()> {
 /// each minute, telling once how each job ended, to the task or sous-chef
 /// that started it and, for a failure or a check, to its sous-chef, and a
 /// sous-chef once about a job of its project gone quiet; with `ended`, a
-/// job's own as it ends, for that job alone.
+/// job's own as it ends, for that job alone. The watcher's also closes a
+/// jobs pane its cook left behind ([`crate::jobs_pane`]).
 ///
 /// # Errors
 /// When the jobs cannot be listed or a record cannot be saved.
@@ -1769,10 +1770,19 @@ pub fn run_sweep(confirm: bool, ended: Option<&Path>) -> Result<()> {
         .map(|()| Reach::Told),
         To::Task(task) => type_into_task(&home, &rex, task, text, house),
     };
-    match ended {
-        Some(exit_file) => sweep_ended(&home, exit_file, ENDED_WAITS, confirm, &mut tell),
-        None => sweep_in(&home, confirm, &mut tell),
+    if let Some(exit_file) = ended {
+        return sweep_ended(&home, exit_file, ENDED_WAITS, confirm, &mut tell);
     }
+    let told = sweep_in(&home, confirm, &mut tell);
+    if !confirm {
+        return told;
+    }
+    // Whatever came of the ends: neither keeps the other from being done.
+    let cleaned = crate::jobs_pane::sweep(&home, &rex);
+    if let (Err(_), Err(e)) = (&told, &cleaned) {
+        eprintln!("kitchn: jobs panes: {e:#}");
+    }
+    told.and(cleaned)
 }
 
 #[cfg(test)]

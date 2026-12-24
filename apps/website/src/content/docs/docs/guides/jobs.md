@@ -66,9 +66,20 @@ cut at 200 characters.
 
 ## The log
 
-There is no `kitchn job log`. The log is the file you gave to `--log`. Read
-it with `tail -f post.log`, or open the job on the board. The board and the
-list show only its last line.
+The log is the file you gave to `--log`. The board and the list show only
+its last line.
+
+A cook's tab has a pane on its right that follows its running jobs: each
+job's output under its name, then how it ended. kitchn opens it with the cook
+and closes it with the cook. In any other terminal, follow a task's running
+jobs with:
+
+```sh
+kitchn job output --task acme-web-fix-the-login-redirect
+```
+
+Terminal escapes are removed, secrets are redacted and blank lines are left
+out. The file keeps everything.
 
 ## On the board
 

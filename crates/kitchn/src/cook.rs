@@ -675,6 +675,7 @@ pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
         println!("{}\t{}\t{}", meta.id, pane.block, wt.display());
     }
 
+    crate::jobs_pane::open(&home, &rex, &meta);
     crate::trust::accept_for_task(&home, &rex, &meta);
     after_start(&repo, args, agent, plan.stack.as_ref());
     Ok(())

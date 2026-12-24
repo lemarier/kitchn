@@ -50,7 +50,9 @@ mod incident;
 mod inspect;
 mod issue;
 mod job_log;
+mod job_output;
 mod jobs;
+mod jobs_pane;
 mod keepalive;
 mod land;
 mod land_checks;
@@ -912,6 +914,17 @@ enum JobAction {
         #[arg(long)]
         json: bool,
     },
+    /// Follow what a task's running jobs write to their logs, until the
+    /// task is over (the pane beside a cook runs it).
+    Output {
+        /// The task or sous-chef whose jobs to follow (default: `KR_TASK`).
+        #[arg(long)]
+        task: Option<String>,
+        /// Also show the jobs started since, over or not (seconds since
+        /// 1970): those a cook ran before its pane was up.
+        #[arg(long, hide = true)]
+        since: Option<u64>,
+    },
     /// Stop a running job kitchn started: TERM to its group, KILL after 10
     /// seconds (a preview without --confirm).
     Stop {
@@ -1040,6 +1053,7 @@ fn run_job(action: JobAction) -> Result<()> {
             watch,
         } => jobs::run_add(task.as_deref(), name.as_deref(), pid, &log, watch.watch()?),
         JobAction::List { json } => jobs::run_list(json),
+        JobAction::Output { task, since } => job_output::run(task.as_deref(), since),
         JobAction::Stop { id, confirm } => jobs::run_stop(id, confirm),
         JobAction::Forget { id } => jobs::run_forget(id),
         JobAction::Sweep { confirm, ended } => jobs::run_sweep(confirm, ended.as_deref()),

@@ -107,6 +107,106 @@ fn a_job_a_cook_starts_is_on_the_board_and_keeps_its_tab_until_stopped() {
     drop(reaper);
 }
 
+/// The block of cook `id`'s jobs pane, as its record names it.
+fn jobs_block(k: &Kitchen, id: &str) -> Option<String> {
+    k.task(id)["jobs_block"].as_str().map(str::to_owned)
+}
+
+#[test]
+fn a_cook_s_jobs_show_in_a_pane_beside_it_that_closes_with_it() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "do": [
+        {"commit": "catalogue.txt"},
+        {"kitchn": ["job", "start", "--name", "poster", "--log", "post.log", "--",
+                    "sh", "-c", "echo posting 1/2; echo posting 2/2"]},
+        {"report": "done"},
+        {"status": "idle"}
+    ]}]));
+    let (id, block, wt) = k.cook(TASK);
+    let beside = jobs_block(&k, &id).unwrap_or_else(|| unreachable!("no jobs pane"));
+    let split = k
+        .rex_calls()
+        .into_iter()
+        .find(|c| c.first().is_some_and(|w| w == "split") && c.contains(&format!("jobs: {id}")))
+        .unwrap_or_else(|| unreachable!("no split for the jobs pane"));
+    assert!(split.windows(2).any(|w| w == ["-b", block.as_str()]));
+    assert!(split.windows(2).any(|w| w == ["--split", "right"]));
+
+    // The job the cook ran at once shows, over or not when the pane first
+    // looked; so does one started now.
+    let pane = k
+        .pane(&beside)
+        .unwrap_or_else(|| unreachable!("no pane {beside}"));
+    wait_for("the cook's first job in the pane", || {
+        let shown = pane.drawn();
+        (shown.contains("·poster──posting1/2posting2/2") && shown.contains("·posterended:exit0"))
+            .then_some(())
+    });
+    let log = wt.join("second.log").display().to_string();
+    let words = ["job", "start", "--name", "second", "--log", &log, "--"];
+    k.kitchn_as(
+        &id,
+        &[&words[..], &["sh", "-c", "echo again; exit 3"]].concat(),
+    )
+    .ok("kitchn job start");
+    wait_for("the second job's output in the pane", || {
+        let shown = pane.drawn();
+        (shown.contains("·second──again") && shown.contains("·secondfailed:exit3")).then_some(())
+    });
+
+    // Closed by hand, the cook's pane leaves it; the watcher's sweep does not.
+    k.close_pane(&block);
+    assert!(k.pane(&beside).is_some());
+    k.kitchn(&["job", "sweep", "--confirm"])
+        .ok("kitchn job sweep");
+    assert!(k.pane(&beside).is_none());
+    assert_eq!(jobs_block(&k, &id), None);
+
+    // A reopened cook has one again, and tidy closes both.
+    k.kitchn(&["reopen", &id]).ok("kitchn reopen");
+    let again = jobs_block(&k, &id).unwrap_or_else(|| unreachable!("no jobs pane"));
+    assert!(k.pane(&again).is_some());
+    k.kitchn(&["done", &id, "posted"]).ok("kitchn done");
+    let line = tidy_line(&k, &id);
+    assert!(line.starts_with("close"), "{line}");
+    assert!(k.pane(&again).is_none());
+}
+
+#[test]
+fn a_jobs_pane_left_behind_closes_even_when_the_jobs_cannot_be_read() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "do": [{"report": "done"}, {"status": "idle"}]}]));
+    let (id, block, _wt) = k.cook(TASK);
+    let beside = jobs_block(&k, &id).unwrap_or_else(|| unreachable!("no jobs pane"));
+    k.close_pane(&block);
+    // A file where the jobs folder belongs: it cannot be listed.
+    std::fs::write(k.kr_home().join("jobs"), "").unwrap_or_else(|e| unreachable!("{e}"));
+    let sweep = k.kitchn(&["job", "sweep", "--confirm"]);
+    assert_ne!(sweep.code, Some(0), "the failure is still said");
+    assert!(sweep.stderr.contains("listing"), "{}", sweep.stderr);
+    assert!(k.pane(&beside).is_none());
+    assert_eq!(jobs_block(&k, &id), None);
+}
+
+#[test]
+fn a_cook_starts_without_its_jobs_pane_when_rex_refuses_it() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&json!([{"when": TASK, "do": [{"report": "done"}, {"status": "idle"}]}]));
+    k.refuse("split");
+    let (id, block, _wt) = k.cook(TASK);
+    assert!(k.pane(&block).is_some());
+    assert_eq!(jobs_block(&k, &id), None);
+    let peek = k.kitchn(&["peek", &id]).ok("kitchn peek");
+    assert!(
+        peek.stdout.contains("its jobs pane did not open"),
+        "{}",
+        peek.stdout
+    );
+}
+
 /// The task whose cook watches an import it did not start.
 const WATCH_TASK: &str = "Import the shop's catalogue";
 

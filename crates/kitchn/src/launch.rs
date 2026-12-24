@@ -124,6 +124,15 @@ pub fn sous_tab_env(home: &Home, task_id: &str, cwd: &Path) -> Vec<(String, Stri
     env_for_tab(home, Tab::SousChef, task_id, cwd)
 }
 
+/// Environment for a pane that only shows kitchn's records: no task of its
+/// own, so it is never taken for the worker it stands beside.
+pub fn view_env(home: &Home) -> Vec<(String, String)> {
+    vec![
+        ("KR_PATH".to_owned(), kr_path(None)),
+        ("KR_HOME".to_owned(), home.root().display().to_string()),
+    ]
+}
+
 /// The environment for `w`'s tab: the sous-chef's when it runs as the
 /// sous-chef, else a worker's.
 fn worker_env(home: &Home, w: &Worker, cwd: &Path) -> Vec<(String, String)> {

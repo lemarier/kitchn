@@ -700,6 +700,7 @@ fn relaunch(
         meta.done = None;
     })?;
     drop(lock);
+    crate::jobs_pane::open(home, rex, &meta);
     crate::trust::accept_for_task(home, rex, &meta);
     Ok(meta)
 }

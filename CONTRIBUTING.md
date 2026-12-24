@@ -25,7 +25,9 @@ dependency, retain the lockfile, and test the declared MSRV.
 
 Run `just fmt`, then `just check`. Checks include formatting, Clippy, Rust
 tests, `install.sh`, the change notes, builds, documentation, MSRV, and workflow
-syntax. Install tools explicitly; checks do not install them or perform
+syntax. When only documents change (`*.md`, `*.mdx`, none below `crates/` or
+named by a Rust file), `just check-docs` is enough. Install tools explicitly;
+checks do not install them or perform
 credentialed operations. Do not weaken a check to make a change pass.
 
 Use short conventional commit and PR titles and branches such as

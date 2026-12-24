@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::harness::{Kitchen, PROJECT, wait_for};
 
 /// What was typed into the sous-chef's pane.
-fn typed(k: &Kitchen) -> String {
+pub fn typed(k: &Kitchen) -> String {
     let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
     k.pane(&block).map(|p| p.input()).unwrap_or_default()
 }
@@ -35,7 +35,7 @@ fn watcher_runs(k: &Kitchen) {
 }
 
 /// Makes the sous-chef's last turn one of long ago.
-fn age_its_turn(k: &Kitchen) {
+pub fn age_its_turn(k: &Kitchen) {
     let dir = k.kr_home().join("tasks").join("shop-sous");
     let write = |file: &str, text: &str| {
         fs::write(dir.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));

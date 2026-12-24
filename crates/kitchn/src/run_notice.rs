@@ -229,10 +229,7 @@ mod tests {
         assert_ne!(a, unnoted);
         // A failure goes under its task's run-failed key, checked when typed.
         let fail = super::key(&run(Some("acme-research-cache#1"), "/t"), &m, &failed).ok();
-        assert_eq!(
-            fail.as_ref().map(ToString::to_string).as_deref(),
-            Some("run-failed.acme-research-cache@2643cdedd15d7f60")
-        );
+        assert_eq!(fail, Key::run_failed(&m.id, "acme-research-cache#1").ok(),);
         assert!(fail.is_some_and(|k| k.checked_when_typed()));
         // Queued twice (a notice retried), the outbox holds it once.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));

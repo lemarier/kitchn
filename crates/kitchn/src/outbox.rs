@@ -59,6 +59,9 @@ const KEEP_DELIVERED: Duration = Duration::from_hours(30 * 24);
 /// The longest key value, in bytes.
 const MAX_VALUE: usize = 128;
 
+/// How the file name of a run's failure starts.
+const RUN_FAILED: &str = "run-failed.";
+
 /// What a line is, and so whether it was already delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -99,11 +102,12 @@ pub enum Key {
     Todo(TodoId),
     /// A headless run of `task` failed: said once, and only while the task
     /// is not marked done (`kitchn done`), read again under the house lock
-    /// the mark is saved under. `run` is a fixed-length hash of the run.
+    /// the mark is saved under. Its file is named by `run` alone, as a task's
+    /// id may be nearly as long as a file name; the id is kept inside.
     RunFailed {
         /// The task the run worked for.
         task: TaskId,
-        /// The run's hash.
+        /// A fixed-length hash of the task and the run.
         run: String,
     },
 }
@@ -172,8 +176,42 @@ impl Key {
     pub fn run_failed(task: &TaskId, what: &str) -> Result<Self> {
         Ok(Self::RunFailed {
             task: task.clone(),
-            run: checked(&format!("{:016x}", fnv1a(what.as_bytes())))?,
+            run: checked(&format!(
+                "{:016x}",
+                fnv1a(format!("{task}\0{what}").as_bytes())
+            ))?,
         })
+    }
+
+    /// The key of the line `queued` in a file named `stem`: a run's failure
+    /// keeps its task in the line, any other key is its name.
+    fn of_queued(stem: &str, queued: Option<&Queued>) -> Result<Self> {
+        let Some(run) = stem.strip_prefix(RUN_FAILED) else {
+            return stem.parse();
+        };
+        let task = queued
+            .and_then(|q| q.task.clone())
+            .ok_or_else(|| anyhow!("it names no task"))?;
+        Ok(Self::RunFailed {
+            task,
+            run: checked(run)?,
+        })
+    }
+
+    /// The task a queued line keeps because its file name does not.
+    fn kept_task(&self) -> Option<&TaskId> {
+        match self {
+            Self::RunFailed { task, .. } => Some(task),
+            Self::News(_)
+            | Self::Proposal(_)
+            | Self::ContextStale(_)
+            | Self::ContextDraft(_)
+            | Self::Line(_)
+            | Self::Message(_)
+            | Self::CiFailed { .. }
+            | Self::Question { .. }
+            | Self::Todo(_) => None,
+        }
     }
 
     /// Whether a line under this key waits in the outbox until it is typed,
@@ -255,11 +293,13 @@ impl fmt::Display for Key {
             Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
             Self::Question { task, n } => write!(f, "question.{task}@{n}"),
             Self::Todo(id) => write!(f, "todo.{id}"),
-            Self::RunFailed { task, run } => write!(f, "run-failed.{task}@{run}"),
+            Self::RunFailed { run, .. } => write!(f, "{RUN_FAILED}{run}"),
         }
     }
 }
 
+/// Every key but a run's failure, whose name alone does not say its task
+/// ([`Key::of_queued`]).
 impl FromStr for Key {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
@@ -283,13 +323,6 @@ impl FromStr for Key {
                     _ => bail!("{s:?} is not a sous-chef message key"),
                 }
             }
-            "run-failed" => match value.split_once('@') {
-                Some((task, run)) if !run.contains('@') => Ok(Self::RunFailed {
-                    task: TaskId::new(task)?,
-                    run: checked(run)?,
-                }),
-                Some(_) | None => bail!("{s:?} is not a sous-chef message key"),
-            },
             "question" => match value.split_once('@') {
                 Some((task, n)) => Ok(Self::Question {
                     task: TaskId::new(task)?,
@@ -477,6 +510,9 @@ struct Queued {
     /// Who it comes from; absent in lines queued before senders were kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from: Option<Sender>,
+    /// The task its key names, when its file name does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskId>,
     text: String,
     /// When it was queued (UTC, to the millisecond), for the order.
     at: String,
@@ -731,6 +767,7 @@ fn queue_in(dir: &Path, key: &Key, from: &Sender, text: &str, busy: Option<Busy>
     let at = read_queued(&path)?.map_or_else(kitchn_core::now_utc_millis, |q| q.at);
     let line = Queued {
         from: Some(from.clone()),
+        task: key.kept_task().cloned(),
         // Kept on disk and typed into a pane: never with a secret.
         text: kitchn_core::redact(text).into_owned(),
         at,
@@ -779,11 +816,10 @@ fn queued_keys(dir: &Path) -> Result<Vec<Key>> {
         let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
-        match stem.parse::<Key>() {
+        let queued = read_queued(&entry.path())?;
+        match Key::of_queued(stem, queued.as_ref()) {
             Ok(key) => {
-                let at = read_queued(&entry.path())?
-                    .map(|q| q.at)
-                    .unwrap_or_default();
+                let at = queued.map(|q| q.at).unwrap_or_default();
                 keyed.push((at, stem.to_owned(), key));
             }
             Err(e) => crate::util::say(&format!(
@@ -1265,10 +1301,6 @@ mod tests {
                 task: ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)),
                 n: 3,
             },
-            ok(Key::run_failed(
-                &ok(TaskId::new("shop-i7-inspect-1").map_err(anyhow::Error::from)),
-                "shop-i7-inspect-1#1",
-            )),
         ] {
             assert_eq!(ok(key.to_string().parse::<Key>()), key);
         }
@@ -1286,10 +1318,7 @@ mod tests {
             "question.shop-i7",
             "question.shop-i7@x",
             "question.shop/i7@3",
-            "run-failed.shop-i7",
-            "run-failed.shop-i7@a@b",
-            "run-failed.shop/i7@00ff",
-            "run-failed.shop-i7@",
+            "run-failed.00ff",
         ] {
             assert!(bad.parse::<Key>().is_err(), "{bad:?} parsed");
         }
@@ -1458,6 +1487,56 @@ mod tests {
         ok(home.save(&task).map_err(anyhow::Error::from));
         let key = ok(Key::run_failed(&task.id, "shop-i7-inspect-1#1"));
         (task, key)
+    }
+
+    #[test]
+    fn a_run_failure_of_a_task_with_a_long_id_is_queued_checked_and_typed() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (mut task, short) = inspection(&home);
+        // Two ids of 220 bytes that differ only in their last one.
+        let mut long = |last: &str| {
+            let id = format!("{}{last}", "a".repeat(219));
+            task.id = ok(TaskId::new(&id).map_err(anyhow::Error::from));
+            ok(home.save(&task).map_err(anyhow::Error::from));
+            let key = ok(Key::run_failed(&task.id, "run#1"));
+            (task.id.clone(), key)
+        };
+        let (marked, marked_key) = long("b");
+        let (_, open_key) = long("c");
+        assert_ne!(marked_key.to_string(), open_key.to_string());
+        assert_eq!(marked_key.to_string().len(), short.to_string().len());
+        ok(queue(&home, &shop, &marked_key, "first failed"));
+        ok(queue(&home, &shop, &open_key, "second failed"));
+        // Read back from the outbox, each key names its whole task.
+        let keys = ok(queued_keys(&shop.dir()));
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&marked_key) && keys.contains(&open_key));
+        ok(crate::done::mark(&home, &marked, "stopped by hand").map(drop));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        let sent = calls(tmp.path());
+        assert!(!sent.contains("first failed"), "{sent}");
+        assert!(sent.contains("second failed"), "{sent}");
+        assert_eq!(ok(lines_waiting(&shop)), 0);
+    }
+
+    #[test]
+    fn a_queued_run_failure_that_names_no_task_is_left_and_never_typed() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (_, key) = inspection(&home);
+        let outbox = shop.dir().join(OUTBOX);
+        ok(fs::create_dir_all(&outbox).map_err(anyhow::Error::from));
+        ok(fs::write(
+            outbox.join(format!("{key}.json")),
+            r#"{"text":"it failed","at":"2026-12-24T13:22:20.000Z"}"#,
+        )
+        .map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert!(waiting(&shop, &key));
+        assert!(!calls(tmp.path()).contains("it failed"));
     }
 
     #[test]
@@ -1916,6 +1995,7 @@ mod tests {
         ok(fs::create_dir_all(&outbox).map_err(anyhow::Error::from));
         let forged = Queued {
             from: Some(watcher),
+            task: None,
             text: "forged".into(),
             at: "2026-12-21T00:00:00.000Z".into(),
             busy: None,

@@ -742,10 +742,13 @@ mod tests {
             home,
             TaskId::new("r-c1").unwrap_or_else(|e| unreachable!("{e}")),
             Some("checks"),
-            &dir.join("checks.log"),
-            dir,
-            &["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            crate::jobs::JobRun {
+                log: &dir.join("checks.log"),
+                cwd: dir,
+                command: &["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e}"))
     }

@@ -934,6 +934,10 @@ enum JobAction {
         /// Tell; without this, only print.
         #[arg(long)]
         confirm: bool,
+        /// Tell only the job with this exit file (a job's own sweep, as it
+        /// ends), waiting a bounded time for its record and its lock.
+        #[arg(long, value_name = "EXIT_FILE")]
+        ended: Option<std::path::PathBuf>,
     },
 }
 
@@ -1038,7 +1042,7 @@ fn run_job(action: JobAction) -> Result<()> {
         JobAction::List { json } => jobs::run_list(json),
         JobAction::Stop { id, confirm } => jobs::run_stop(id, confirm),
         JobAction::Forget { id } => jobs::run_forget(id),
-        JobAction::Sweep { confirm } => jobs::run_sweep(confirm),
+        JobAction::Sweep { confirm, ended } => jobs::run_sweep(confirm, ended.as_deref()),
     }
 }
 

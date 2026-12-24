@@ -714,6 +714,28 @@ pub const BEGIN: &str = "-- kitchn: resume rules (begin)";
 /// The last line of kitchn's block in `init.lua`.
 pub const END: &str = "-- kitchn: resume rules (end)";
 
+/// One argument a trust rule's command takes after the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleWord {
+    /// This exact text.
+    Is(String),
+    /// Any one of these texts.
+    OneOf(Vec<String>),
+}
+
+impl RuleWord {
+    /// It as an element of a rule's `command`, in Lua.
+    fn lua(&self) -> String {
+        match self {
+            Self::Is(word) => lua(word),
+            Self::OneOf(words) => {
+                let words: Vec<String> = words.iter().map(|w| lua(w)).collect();
+                format!("{{ {} }}", words.join(", "))
+            }
+        }
+    }
+}
+
 /// One agent a trust rule is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleFor {
@@ -722,15 +744,16 @@ pub struct RuleFor {
     /// Its program, the absolute path kitchn launches.
     pub bin: String,
     /// The arguments kitchn always starts it with, right after the session
-    /// in its resume command ([`crate::launch::agent_args`]): Claude's
-    /// `--settings` and Codex's hook overrides. The rule takes them word for
-    /// word, so no other settings or hooks can be resumed through it.
-    pub fixed: Vec<String>,
+    /// in its resume command ([`crate::launch::rule_args`]): Claude's
+    /// `--settings`, and Codex's hook overrides and subagent cap. The rule
+    /// takes only these, so no other settings or hooks can be resumed
+    /// through it.
+    pub fixed: Vec<RuleWord>,
 }
 
 /// The trust rules, as `init.lua` lines between [`BEGIN`] and [`END`], that
 /// let Rex resume exactly the agents kitchn starts: each of `agents` at its
-/// program, with its fixed arguments word for word and otherwise only
+/// program, with its fixed arguments as listed and otherwise only
 /// kitchn's flags, in `dirs` (kitchn's worktrees and the projects' roots),
 /// keeping [`KEPT_ENV`]. A fixed flag appearing again is dropped. A last
 /// line makes Rex's own Claude rule refuse a Claude started with
@@ -765,7 +788,7 @@ pub fn trust_rules(agents: &[RuleFor], dirs: &[PathBuf]) -> String {
             });
         let _ = writeln!(out, "rex.set(\"resume.trust.{name}\", {{");
         let pinned = fixed.iter().fold(String::new(), |mut acc, w| {
-            let _ = write!(acc, ", {}", lua(w));
+            let _ = write!(acc, ", {}", w.lua());
             acc
         });
         let _ = writeln!(
@@ -775,7 +798,9 @@ pub fn trust_rules(agents: &[RuleFor], dirs: &[PathBuf]) -> String {
         );
         let _ = writeln!(out, "  flags = {{");
         for (flag, kind) in flags_of(agent) {
-            let is_fixed = fixed.iter().any(|w| w == flag);
+            let is_fixed = fixed
+                .iter()
+                .any(|w| matches!(w, RuleWord::Is(w) if w == flag));
             let rule = match (kind, is_fixed) {
                 (Flag::KeepValue, false) => "{ \"keep\", values = 1 }",
                 (Flag::KeepBare, false) => "\"keep\"",
@@ -1116,12 +1141,12 @@ rex.set(\"resume.trust.kitchn-claude\", {{
         RuleFor {
             agent,
             bin: bin.into(),
-            fixed: strings(fixed),
+            fixed: strings(fixed).into_iter().map(RuleWord::Is).collect(),
         }
     }
 
     #[test]
-    fn kitchns_record_starts_with_its_rules_command_word_for_word() {
+    fn kitchns_record_starts_with_its_rules_command() {
         // What Rex matches: the record's command must start with the rule's
         // command, the fixed arguments included, for each way kitchn starts
         // an agent (a new Claude, a reopened one, a new and a resumed Codex).
@@ -1134,35 +1159,59 @@ rex.set(\"resume.trust.kitchn-claude\", {{
             (Agent::Codex, strings(&["--model", "m"])),
             (Agent::Codex, strings(&["resume", U])),
         ] {
-            let fixed = crate::launch::fixed_args(agent);
-            let args = crate::launch::agent_args(agent, 3, args);
-            let plan = Plan::of(agent, "/b/agent", &args, Some("tag"), 0)
-                .unwrap_or_else(|| unreachable!("{agent}: no plan"));
-            let command = plan.command(U);
-            let rule: Vec<String> = std::iter::once("/b/agent".to_owned())
-                .chain(resume_words(agent).iter().map(|w| (*w).to_owned()))
-                .chain([U.to_owned()])
-                .chain(fixed.iter().cloned())
-                .collect();
-            assert_eq!(command.get(..rule.len()), Some(&rule[..]), "{agent}");
-            // What follows is only flags the rule knows: Codex's subagent cap
-            // and no update check (each a `-c`, which a resume drops) and
-            // the model.
-            let rest = command.get(rule.len()..).unwrap_or_default();
-            let rest = match agent {
-                Agent::Claude => rest,
-                Agent::Codex => rest
-                    .strip_prefix(crate::launch::codex_cap_args(3).as_slice())
-                    .and_then(|r| {
-                        r.strip_prefix(&strings(&["-c", "check_for_update_on_startup=false"])[..])
-                    })
-                    .unwrap_or_else(|| unreachable!("no cap or update flag: {rest:?}")),
-            };
-            assert!(
-                rest.is_empty() || rest == ["--model", "m"],
-                "{agent}: {rest:?}"
+            for cap in [1, 3, kitchn_core::MAX_SUBAGENT_CAP] {
+                let rest = after_rule(agent, cap, args.clone())
+                    .unwrap_or_else(|| unreachable!("{agent}: cap {cap} is not in the rule"));
+                // What follows is only flags the rule knows: Codex's no
+                // update check (a `-c`, which a resume drops) and the model.
+                let rest = match agent {
+                    Agent::Claude => &rest[..],
+                    Agent::Codex => rest
+                        .strip_prefix(&strings(&["-c", "check_for_update_on_startup=false"])[..])
+                        .unwrap_or_else(|| unreachable!("no update flag: {rest:?}")),
+                };
+                assert!(
+                    rest.is_empty() || rest == ["--model", "m"],
+                    "{agent}: {rest:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_codex_with_a_cap_kitchn_never_sets_is_not_in_its_rule() {
+        for cap in [0, kitchn_core::MAX_SUBAGENT_CAP + 1] {
+            assert_eq!(
+                after_rule(Agent::Codex, cap, strings(&["resume", U])),
+                None,
+                "{cap}"
             );
         }
+    }
+
+    /// The arguments kitchn's record of an `agent` started with `cap` and
+    /// `args` has after its rule's command; `None` when the record does not
+    /// start with that command, so Rex does not trust it.
+    fn after_rule(agent: Agent, cap: u8, args: Vec<String>) -> Option<Vec<String>> {
+        let args = crate::launch::agent_args(agent, cap, args);
+        let plan = Plan::of(agent, "/b/agent", &args, Some("tag"), 0)
+            .unwrap_or_else(|| unreachable!("{agent}: no plan"));
+        let mut command = plan.command(U).into_iter();
+        let start = std::iter::once("/b/agent")
+            .chain(resume_words(agent).iter().copied())
+            .chain([U])
+            .map(|w| RuleWord::Is(w.to_owned()));
+        for word in start.chain(crate::launch::rule_args(agent)) {
+            let arg = command.next()?;
+            let taken = match word {
+                RuleWord::Is(w) => w == arg,
+                RuleWord::OneOf(words) => words.contains(&arg),
+            };
+            if !taken {
+                return None;
+            }
+        }
+        Some(command.collect())
     }
 
     fn env_lines(rule: &str) -> String {

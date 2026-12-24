@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{Agent, Home, Launch, Pane, Place, RexCli, RunId, RunRole, TaskId, TaskMeta};
 
-use crate::resume::Plan;
+use crate::resume::{Plan, RuleWord};
 
 /// The agent's program: `KR_CLAUDE_BIN` / `KR_CODEX_BIN`, else the first on
 /// `PATH`. Tabs start from Rex's login environment, whose `PATH` can find
@@ -425,7 +425,12 @@ pub fn subagent_env(cap: u8) -> (String, String) {
 /// Codex's flags that cap its subagents at `cap` at once.
 #[must_use]
 pub fn codex_cap_args(cap: u8) -> Vec<String> {
-    vec!["-c".to_owned(), format!("{CODEX_SUBAGENT_CAP}={cap}")]
+    vec!["-c".to_owned(), codex_cap_setting(cap)]
+}
+
+/// Codex's setting that caps its subagents at `cap` at once.
+fn codex_cap_setting(cap: u8) -> String {
+    format!("{CODEX_SUBAGENT_CAP}={cap}")
 }
 
 /// The environment that keeps Claude Code from updating itself: its notice
@@ -451,20 +456,45 @@ pub fn subagent_cap(home: &Home, cwd: &Path, role: RunRole) -> u8 {
 }
 
 /// The arguments kitchn starts every `agent` with: Claude's settings (quiet
-/// tab, hooks), or Codex's hooks. Rex's resume rules pin them word for word.
+/// tab, hooks), or Codex's hooks. Rex's resume rules pin them word for word
+/// ([`rule_args`]).
 #[must_use]
-pub fn fixed_args(agent: Agent) -> Vec<String> {
+fn fixed_args(agent: Agent) -> Vec<String> {
     match agent {
         Agent::Claude => vec!["--settings".to_owned(), claude_settings(&kitchn_exe())],
         Agent::Codex => codex_hook_args(&kitchn_exe()),
     }
 }
 
+/// The arguments Rex's resume rule for `agent` takes after the session: the
+/// fixed ones and, for Codex, its subagent cap, as any cap a station may
+/// have. The rule drops every other `-c` of a Codex, so a cap outside its
+/// command would not come back.
+#[must_use]
+pub fn rule_args(agent: Agent) -> Vec<RuleWord> {
+    let cap = match agent {
+        Agent::Claude => Vec::new(),
+        Agent::Codex => vec![
+            RuleWord::Is("-c".to_owned()),
+            RuleWord::OneOf(
+                (1..=kitchn_core::MAX_SUBAGENT_CAP)
+                    .map(codex_cap_setting)
+                    .collect(),
+            ),
+        ],
+    };
+    fixed_args(agent)
+        .into_iter()
+        .map(RuleWord::Is)
+        .chain(cap)
+        .collect()
+}
+
 /// `args` with kitchn's agent settings first ([`fixed_args`]), then, for
 /// Codex, its subagent cap (Claude's is in the environment,
-/// [`subagent_env`]) and no update check. The cap follows the fixed part,
-/// since it differs from one station to the next; the update flag does too,
-/// so the resume rules already in Rex still match.
+/// [`subagent_env`]) and no update check. The cap comes right after the fixed
+/// part, where the resume rule takes it ([`rule_args`]); the update flag
+/// comes last, so the resume rules already in Rex still match.
 #[must_use]
 pub fn agent_args(agent: Agent, cap: u8, args: Vec<String>) -> Vec<String> {
     let own = match agent {

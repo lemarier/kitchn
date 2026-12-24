@@ -1575,6 +1575,28 @@ pub fn tell_keyed(
     if open {
         return crate::outbox::tell_sous(home, rex, sous, key, from, text).map(typed);
     }
+    // Checked again when typed: it waits queued, never in the opening.
+    if key.checked_when_typed() {
+        crate::outbox::queue(home, sous, key, from, text)?;
+        return match ensure_by(dir, None, false, Trigger::Auto(Cause::PaneGone))? {
+            Ensured::Off => Ok(Delivery::Off),
+            Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(Delivery::Queued),
+            Ensured::Open | Ensured::BoardAdded | Ensured::BoardRestarted => {
+                crate::outbox::drain(home, rex, sous)?;
+                Ok(if crate::outbox::waiting(sous, key) {
+                    Delivery::Queued
+                } else {
+                    Delivery::Told
+                })
+            }
+            Ensured::Capped => {
+                bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
+            }
+            Ensured::Busy | Ensured::Waiting => {
+                bail!("another kitchn is starting the {name} sous-chef: try again in a moment")
+            }
+        };
+    }
     match ensure_by(dir, Some(text), false, Trigger::Auto(Cause::PaneGone))? {
         Ensured::Off => Ok(Delivery::Off),
         Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(Delivery::Told),

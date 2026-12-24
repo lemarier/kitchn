@@ -97,6 +97,15 @@ pub enum Key {
     /// A to-do the owner asks the sous-chef to do: said once, and only
     /// while the to-do is open.
     Todo(TodoId),
+    /// A headless run of `task` failed: said once, and only while the task
+    /// is not marked done (`kitchn done`), read again under the house lock
+    /// the mark is saved under. `run` is a fixed-length hash of the run.
+    RunFailed {
+        /// The task the run worked for.
+        task: TaskId,
+        /// The run's hash.
+        run: String,
+    },
 }
 
 impl Key {
@@ -153,6 +162,37 @@ impl Key {
     pub fn once(what: &str) -> Result<Self> {
         let digest = fnv1a(what.as_bytes());
         Ok(Self::Line(checked(&format!("once-{digest:016x}"))?))
+    }
+
+    /// The key of a failed run of `task`, `what` naming the run (its id,
+    /// else its exit file): told once however often it is retried.
+    ///
+    /// # Errors
+    /// Never in practice: the hash is hex digits.
+    pub fn run_failed(task: &TaskId, what: &str) -> Result<Self> {
+        Ok(Self::RunFailed {
+            task: task.clone(),
+            run: checked(&format!("{:016x}", fnv1a(what.as_bytes())))?,
+        })
+    }
+
+    /// Whether a line under this key waits in the outbox until it is typed,
+    /// never riding in a reopened sous-chef's opening message: its
+    /// condition is read again right before it is typed.
+    #[must_use]
+    pub const fn checked_when_typed(&self) -> bool {
+        match self {
+            Self::RunFailed { .. } => true,
+            Self::News(_)
+            | Self::Proposal(_)
+            | Self::ContextStale(_)
+            | Self::ContextDraft(_)
+            | Self::Line(_)
+            | Self::Message(_)
+            | Self::CiFailed { .. }
+            | Self::Question { .. }
+            | Self::Todo(_) => false,
+        }
     }
 
     /// A CI-failure key for `task`'s pull request `pr` at `head`.
@@ -215,6 +255,7 @@ impl fmt::Display for Key {
             Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
             Self::Question { task, n } => write!(f, "question.{task}@{n}"),
             Self::Todo(id) => write!(f, "todo.{id}"),
+            Self::RunFailed { task, run } => write!(f, "run-failed.{task}@{run}"),
         }
     }
 }
@@ -242,6 +283,13 @@ impl FromStr for Key {
                     _ => bail!("{s:?} is not a sous-chef message key"),
                 }
             }
+            "run-failed" => match value.split_once('@') {
+                Some((task, run)) if !run.contains('@') => Ok(Self::RunFailed {
+                    task: TaskId::new(task)?,
+                    run: checked(run)?,
+                }),
+                Some(_) | None => bail!("{s:?} is not a sous-chef message key"),
+            },
             "question" => match value.split_once('@') {
                 Some((task, n)) => Ok(Self::Question {
                     task: TaskId::new(task)?,
@@ -364,6 +412,7 @@ impl Sender {
                 | Key::ContextDraft(_)
                 | Key::Line(_)
                 | Key::CiFailed { .. }
+                | Key::RunFailed { .. }
                 | Key::Todo(_)
                 | Key::Question { .. },
             ) => Ok(()),
@@ -825,7 +874,9 @@ fn deliver(
     // A CI alert is typed under the house lock, which `kitchn attach` takes
     // too, after its pull request and head are read again under it.
     let _house = match key {
-        Key::CiFailed { .. } => {
+        // A run's failure likewise, under the lock `kitchn done` saves its
+        // mark under.
+        Key::CiFailed { .. } | Key::RunFailed { .. } => {
             let house = house_lock(home)?;
             if obsolete(home, sous, key)? {
                 remove_if_there(&path)?;
@@ -881,6 +932,7 @@ fn deliver(
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::CiFailed { .. }
+        | Key::RunFailed { .. }
         | Key::Todo(_)
         | Key::Question { .. } => None,
     };
@@ -895,6 +947,7 @@ fn deliver(
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::CiFailed { .. }
+        | Key::RunFailed { .. }
         | Key::Todo(_)
         | Key::Question { .. } => crate::screen::type_line(home, rex, block, &line.text),
     };
@@ -989,6 +1042,7 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::CiFailed { .. }
+        | Key::RunFailed { .. }
         | Key::Todo(_)
         | Key::Question { .. } => Ok(()),
     }
@@ -1023,6 +1077,15 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
             Err(kitchn_core::Error::NoTask(_)) => Ok(true),
             Err(e) => Err(anyhow::Error::new(e)
                 .context(format!("reading {task} for its CI alert: it stays queued"))),
+        },
+        // Marked done meanwhile, or gone: its run's end is not a failure to
+        // tell. A record that cannot be read keeps the line queued.
+        Key::RunFailed { task, .. } => match home.load(task) {
+            Ok(m) => Ok(m.done.is_some()),
+            Err(kitchn_core::Error::NoTask(_)) => Ok(true),
+            Err(e) => Err(anyhow::Error::new(e).context(format!(
+                "reading {task} for its run's failure: it stays queued"
+            ))),
         },
         // Answered meanwhile: nothing to say. A record that cannot be read
         // keeps the line queued.
@@ -1112,6 +1175,7 @@ mod tests {
             | Key::CiFailed { .. }
             | Key::Todo(_)
             | Key::Question { .. } => Sender::Kitchn(Source::Heartbeat),
+            Key::RunFailed { .. } => Sender::Kitchn(Source::Run),
         }
     }
 
@@ -1201,6 +1265,10 @@ mod tests {
                 task: ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)),
                 n: 3,
             },
+            ok(Key::run_failed(
+                &ok(TaskId::new("shop-i7-inspect-1").map_err(anyhow::Error::from)),
+                "shop-i7-inspect-1#1",
+            )),
         ] {
             assert_eq!(ok(key.to_string().parse::<Key>()), key);
         }
@@ -1218,6 +1286,10 @@ mod tests {
             "question.shop-i7",
             "question.shop-i7@x",
             "question.shop/i7@3",
+            "run-failed.shop-i7",
+            "run-failed.shop-i7@a@b",
+            "run-failed.shop/i7@00ff",
+            "run-failed.shop-i7@",
         ] {
             assert!(bad.parse::<Key>().is_err(), "{bad:?} parsed");
         }
@@ -1374,6 +1446,122 @@ mod tests {
             "{}",
             calls(tmp.path())
         );
+    }
+
+    /// An inspection `shop-i7-inspect-1` and the key of its run's failure.
+    fn inspection(home: &Home) -> (kitchn_core::TaskMeta, Key) {
+        let task: kitchn_core::TaskMeta = ok(serde_json::from_value(serde_json::json!({
+            "id": "shop-i7-inspect-1", "role": "inspector", "repo": "acme/shop",
+            "root": "/r", "agent": "codex"
+        }))
+        .map_err(anyhow::Error::from));
+        ok(home.save(&task).map_err(anyhow::Error::from));
+        let key = ok(Key::run_failed(&task.id, "shop-i7-inspect-1#1"));
+        (task, key)
+    }
+
+    #[test]
+    fn a_run_failure_queued_before_its_task_is_marked_done_is_never_typed() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, key) = inspection(&home);
+        ok(queue(&home, &shop, &key, "kitchn: inspection failed"));
+        ok(crate::done::mark(&home, &task.id, "stopped by hand").map(drop));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert!(!calls(tmp.path()).contains("inspection failed"));
+        assert!(!waiting(&shop, &key));
+        // Told again after the mark: dropped, not typed.
+        assert_eq!(
+            ok(tell_sous(
+                &home,
+                &rex,
+                &shop,
+                &key,
+                "kitchn: inspection failed"
+            )),
+            Told::Already
+        );
+        assert!(!calls(tmp.path()).contains("inspection failed"));
+    }
+
+    #[test]
+    fn a_run_failure_is_typed_while_its_task_is_not_marked_done() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (_, key) = inspection(&home);
+        assert_eq!(
+            ok(tell_sous(
+                &home,
+                &rex,
+                &shop,
+                &key,
+                "kitchn: inspection failed"
+            )),
+            Told::Delivered
+        );
+        assert!(calls(tmp.path()).contains("kitchn: inspection failed"));
+    }
+
+    #[test]
+    fn a_done_mark_saved_between_the_first_read_and_the_house_lock_drops_a_run_failure() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, key) = inspection(&home);
+        ok(queue(&home, &shop, &key, "kitchn: inspection failed"));
+        // The steps of `tell_sous`, with `kitchn done` between them.
+        let dir = ok(own_folder(&home, &shop));
+        let lock = ok(SousLock::take(&dir, LOCK_PATIENCE)).unwrap_or_else(|| unreachable!());
+        let held = Held::by(&lock);
+        let block = ok(ready(&home, &rex, &shop)).unwrap_or_else(|| unreachable!());
+        let (first_read, was_read) = std::sync::mpsc::channel();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (home, id) = (&home, &task.id);
+            scope.spawn(move || {
+                ok(was_read.recv().map_err(anyhow::Error::from));
+                let house = ok(home.lock().map_err(anyhow::Error::from));
+                ok(locked.send(()).map_err(anyhow::Error::from));
+                ok(home
+                    .update_held(&house, id, |m| {
+                        m.done = Some(kitchn_core::MarkedDone {
+                            at: "2026-12-24T13:22:20Z".into(),
+                            why: "stopped by hand".into(),
+                        });
+                    })
+                    .map_err(anyhow::Error::from));
+            });
+            // Not marked yet: the first read lets the line through.
+            assert_eq!(ok(settled(home, &shop, &dir, &key, &held)), None);
+            ok(first_read.send(()).map_err(anyhow::Error::from));
+            // `kitchn done` has the house lock: delivery waits for it.
+            ok(is_locked.recv().map_err(anyhow::Error::from));
+            assert_eq!(
+                ok(deliver(home, &rex, &shop, &dir, &block, &key, &held)),
+                Told::Already
+            );
+        });
+        assert!(!calls(tmp.path()).contains("inspection failed"));
+        assert!(!waiting(&shop, &key));
+    }
+
+    #[test]
+    fn a_run_failure_whose_task_cannot_be_read_stays_queued() {
+        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+        let (home, rex) = house(tmp.path(), "");
+        let shop = sous_chef(&home, "shop", Some("block:1"));
+        let (task, key) = inspection(&home);
+        ok(queue(&home, &shop, &key, "kitchn: inspection failed"));
+        let meta = home.task_dir(&task.id).join("meta.json");
+        ok(fs::write(&meta, "{ not json").map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
+        assert!(waiting(&shop, &key));
+        assert!(!calls(tmp.path()).contains("inspection failed"));
+        ok(home.save(&task).map_err(anyhow::Error::from));
+        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
+        assert!(calls(tmp.path()).contains("kitchn: inspection failed"));
     }
 
     #[test]

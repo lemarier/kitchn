@@ -187,8 +187,8 @@ enum Command {
         /// The pull or merge request's number.
         number: u64,
     },
-    /// Close finished panes: inspections with a saved result, and cooks that
-    /// finished, went quiet and asked nothing.
+    /// Close finished panes: inspections, reviews and researches with a saved
+    /// result, and cooks that finished, went quiet and asked nothing.
     Tidy {
         /// Close them; without this, only show what would close.
         #[arg(long)]

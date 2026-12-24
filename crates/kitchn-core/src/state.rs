@@ -642,6 +642,8 @@ pub fn observe_why(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Obser
     }
     let decided = match state {
         "blocked" => TaskState::Blocked(kind.unwrap_or_else(|| "unknown".into())),
+        // An error after the mark never undoes it; an order clears the mark.
+        "error" if meta.done.is_some() => TaskState::Done,
         "error" => TaskState::Failed,
         "idle" | "done" | "none" if finished => TaskState::Done,
         // An idle planner with a plan waits for the owner's decision.
@@ -1600,6 +1602,16 @@ mod tests {
             screen: "",
         };
         assert_eq!(observe(&home, &m, &gone).ok(), Some(TaskState::Done));
+        // Its agent's later error never undoes the mark: it stays beside it.
+        let seen = state_why(&home, &m, &agent("error")).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(seen.state, TaskState::Done);
+        assert_eq!(seen.to_string(), "rex status error, marked done");
+        let mut unmarked = m.clone();
+        unmarked.done = None;
+        assert_eq!(
+            observe(&home, &unmarked, &agent("error")).ok(),
+            Some(TaskState::Failed)
+        );
         // Told something new: working again, whatever the marker says.
         assert_eq!(
             observe(&home, &m, &agent("working")).ok(),

@@ -409,7 +409,7 @@ fn rex_resume(
         .map(|(agent, bin)| crate::resume::RuleFor {
             agent: *agent,
             bin: bin.clone(),
-            fixed: crate::launch::fixed_args(*agent),
+            fixed: crate::launch::rule_args(*agent),
         })
         .collect();
     let rules = crate::resume::trust_rules(&agents, &agent_dirs(home));
@@ -1125,6 +1125,41 @@ mod tests {
             r.is_ok() && out.ends_with("has them already; nothing changed\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn rex_resume_has_a_codex_keep_its_subagent_cap() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let init = tmp.path().join("init.lua");
+        let rex = checking_rex(tmp.path(), BOTH);
+        let (r, out) = resume_setup(&home, &rex, &init, "y\n");
+        assert!(r.is_ok(), "{r:?} {out}");
+        let written = fs::read_to_string(&init).unwrap_or_default();
+        // Rex resumes with the rule's command: a `-c` outside it is dropped.
+        let command = |bin: &str| {
+            written
+                .lines()
+                .find(|l| l.starts_with(&format!("  command = {{ \"{bin}\"")))
+                .unwrap_or_default()
+        };
+        let codex = command("/u/bin/codex");
+        for cap in ["1", "3", "16"] {
+            assert!(
+                codex.contains(&format!(
+                    "\"agents.max_concurrent_threads_per_session={cap}\""
+                )),
+                "{cap}: {codex}"
+            );
+        }
+        for no_cap in ["0", "17"] {
+            assert!(
+                !codex.contains(&format!("per_session={no_cap}\"")),
+                "{no_cap}: {codex}"
+            );
+        }
+        // Claude's cap is in its environment.
+        assert!(!command("/u/bin/claude").contains("max_concurrent"));
     }
 
     /// An answer that, as it is read, has `path` changed by someone else.

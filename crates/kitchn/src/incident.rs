@@ -1017,7 +1017,7 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
         return Ok(false);
     }
     // Not at its prompt: still due, and the next look tries again.
-    match crate::screen::free_for(home, rex, &block, CONTINUE, Duration::ZERO)? {
+    match crate::screen::free(rex, &block, Duration::ZERO)? {
         Look::Free => {}
         Look::Busy(_) => return Ok(false),
     }
@@ -1036,16 +1036,16 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
             home.update_held(&held, &meta.id, |m| m.extra.remove(CONTINUED_RUN))?;
             return Ok(false);
         }
-        // Typed and not sent: due again, and the next look sends the line
-        // left in the prompt, or counts it once its draft is gone.
+        // Typed, not seen sent: never typed again for this run, so the
+        // owner is asked once its patience runs out, as after a continue
+        // that did not help.
         Err(e) if e.downcast_ref::<NotSent>().is_some() => {
-            home.update_held(&held, &meta.id, |m| m.extra.remove(CONTINUED_RUN))?;
             drop(held);
             crate::activity::note(
                 home,
                 &fresh,
                 kitchn_core::ActivityKind::Guard,
-                &format!("API connection lost mid-turn: kitchn typed continue, {e}"),
+                &format!("API connection lost mid-turn: kitchn typed continue; {e:#}"),
             );
             return Ok(false);
         }

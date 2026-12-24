@@ -771,7 +771,8 @@ pub fn deliver(
         Plan::Select { then, .. } => Ok(then.clone()),
         Plan::Write { text, .. } => {
             std::thread::sleep(SETTLE);
-            rex.send_line(block, text)?;
+            rex.send_text(block, text)?;
+            rex.press_enter(block).context(NotSent::Unseen)?;
             written(rex, block, asked, text)?;
             Ok(None)
         }
@@ -779,25 +780,29 @@ pub fn deliver(
 }
 
 /// Looks at `block` after `text` and its Enter were typed into `asked`'s
-/// field, pressing Enter again while `asked`, its question with the field
-/// in place of an option's label, still shows the text, at most
+/// field, pressing Enter again while `asked` still shows the text, at most
 /// [`ENTERS`] in all: Codex takes text typed in one burst as a paste, and
-/// the Enter right after it as part of it. Taken once `asked` is gone, or
-/// no longer shows the text.
+/// the Enter right after it as part of it. `asked` still shows when its
+/// question and every option but the free-text one are unchanged; another
+/// dialog gets no Enter. Taken once `asked` is gone, or no longer shows the
+/// text.
 ///
 /// # Errors
-/// [`NotSent`] when `asked` still shows the text after the last Enter, or
-/// the pane closed first; when Rex cannot read the pane or refuses a key.
+/// [`NotSent`] when `asked` still shows the text after the last Enter, the
+/// pane closed first, or a key or a look failed: never typed again.
 fn written(rex: &RexCli, block: &BlockId, asked: &Dialog, text: &str) -> Result<()> {
     let bare = |s: &str| s.split_whitespace().collect::<String>();
     let typed = bare(text);
     let mut enters = 1;
     loop {
         std::thread::sleep(SETTLE);
-        let Some(screen) = rex.screen_tail(block, SCREEN_LINES)? else {
+        let Some(screen) = rex
+            .screen_tail(block, SCREEN_LINES)
+            .context(NotSent::Unseen)?
+        else {
             return Err(NotSent::Closed.into());
         };
-        let still = parse(&screen).is_some_and(|d| d.question == asked.question)
+        let still = parse(&screen).is_some_and(|d| same_but_field(asked, &d))
             && bare(&screen).contains(&typed);
         if !still {
             return Ok(());
@@ -805,9 +810,29 @@ fn written(rex: &RexCli, block: &BlockId, asked: &Dialog, text: &str) -> Result<
         if enters >= ENTERS {
             return Err(NotSent::Held { enters }.into());
         }
-        rex.press_enter(block)?;
+        rex.press_enter(block).context(NotSent::Unseen)?;
         enters = enters.saturating_add(1);
     }
+}
+
+/// Whether `now` is `asked` with only its free-text option changed: the
+/// same question, and the same options in the same places but that one.
+fn same_but_field(asked: &Dialog, now: &Dialog) -> bool {
+    let fixed = |d: &Dialog| -> Vec<(u32, String)> {
+        d.choices
+            .iter()
+            .filter(|c| {
+                !asked
+                    .choices
+                    .iter()
+                    .any(|a| a.n == c.n && a.kind == ChoiceKind::Free)
+            })
+            .map(|c| (c.n, c.label.clone()))
+            .collect()
+    };
+    now.question == asked.question
+        && now.choices.len() == asked.choices.len()
+        && fixed(now) == fixed(asked)
 }
 
 /// What became of a dialog after its option was chosen.

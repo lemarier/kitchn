@@ -325,11 +325,7 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
         } else {
             NEXT_WAIT
         };
-        // A prompt left holding this very line is free for it: typing it
-        // again sends or counts it, never types it twice.
-        if let Look::Busy(busy) =
-            crate::screen::free_for(home, rex, block, &next.line.text, patience)?
-        {
+        if let Look::Busy(busy) = crate::screen::free(rex, block, patience)? {
             done.busy = Some(busy);
             left_waiting(home, &meta.id, &mut lines, busy)?;
             break;
@@ -357,6 +353,21 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
                 left_waiting(home, &meta.id, &mut lines, busy)?;
                 done.busy = Some(busy);
                 break;
+            }
+            // Typed, not seen sent: never typed again, and not delivered.
+            Err(e) if e.downcast_ref::<crate::screen::NotSent>().is_some() => {
+                if let Some(id) = &next.line.message {
+                    crate::message::uncertain(home, id)?;
+                }
+                lines.remove(0);
+                save(home, &meta.id, &lines)?;
+                crate::activity::note(
+                    home,
+                    meta,
+                    ActivityKind::Guard,
+                    &format!("{e:#}, so not typed again: {}", next.line.text),
+                );
+                return Err(e);
             }
             Err(e) => {
                 mark(home, &meta.id, &mut lines, false)?;

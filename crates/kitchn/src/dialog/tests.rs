@@ -476,3 +476,27 @@ fn free_text_in_a_dialog_gets_enter_again_until_it_is_taken() {
     );
     assert_eq!(enters(tmp.path()), usize::try_from(ENTERS).unwrap_or(0));
 }
+
+#[test]
+fn another_dialog_with_the_same_question_gets_no_enter() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let d = tmp.path().display();
+    let next = CLAUDE.replace("1. red", "1. teal please");
+    for (name, screen) in [("screen", CLAUDE), ("next", next.as_str())] {
+        std::fs::write(tmp.path().join(name), screen).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    let rex = crate::test_rex::script(
+        tmp.path(),
+        &format!(
+            "  capture*) cat '{d}/screen'; exit 0 ;;\n  *' enter') cp '{d}/next' '{d}/screen'; exit 0 ;;\n  send*) exit 0 ;;"
+        ),
+    );
+    let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+    let plan = Plan::Write {
+        n: 4,
+        text: "teal please".into(),
+    };
+    let order = deliver(&rex, Agent::Claude, &block, &plan, &parsed(CLAUDE));
+    assert_eq!(order.ok(), Some(None));
+    assert_eq!(enters(tmp.path()), 1, "its options changed: another dialog");
+}

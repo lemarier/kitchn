@@ -1175,7 +1175,7 @@ fn a_turn_a_lost_connection_cut_gets_continue_once_then_the_owner() {
 }
 
 #[test]
-fn a_continue_left_unsent_is_due_again_and_sent_without_typing_it_twice() {
+fn a_continue_left_unsent_is_never_typed_again_for_its_run() {
     let (tmp, home) = house();
     let m = task(
         &home,
@@ -1201,16 +1201,15 @@ fn a_continue_left_unsent_is_due_again_and_sent_without_typing_it_twice() {
     let calls = || std::fs::read_to_string(tmp.path().join("calls")).unwrap_or_default();
     assert_eq!(resume_interrupted(&home, &rex, &m).ok(), Some(false));
     let unsent = load(&home, &m.id);
-    assert!(continue_due(&unsent, &run_of(&home, &unsent)), "due again");
-    // The next look sends the line left in the prompt.
+    assert!(!continue_due(&unsent, &run_of(&home, &unsent)), "not again");
+    // Even once its prompt is empty: the owner is asked instead.
+    write("screen", prompt);
     write("takes", "");
-    assert_eq!(resume_interrupted(&home, &rex, &unsent).ok(), Some(true));
+    assert_eq!(resume_interrupted(&home, &rex, &unsent).ok(), Some(false));
     assert_eq!(
         calls().matches("-b block:1 continue").count(),
         1,
         "{}",
         calls()
     );
-    let sent = load(&home, &m.id);
-    assert!(!continue_due(&sent, &run_of(&home, &sent)));
 }

@@ -13,19 +13,20 @@
 //! The box shows while the agent works too: a line entered then is queued by
 //! the agent itself, which runs its prompt hook at once.
 //!
-//! A line counts as entered once the prompt no longer holds it: Codex takes
+//! A line counts as entered once the agent is seen taking it: Codex takes
 //! text typed in one burst as a paste and the Enter right after it as a new
-//! line, so Enter is pressed again, a few times at most, while it stays.
+//! line, so Enter is pressed again, a few times at most, while it stays. A
+//! line typed and not seen taken is [`NotSent`], and never typed again.
 
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use kitchn_core::{BlockId, Home, Rex, RexCli, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::dialog::{FOOTERS, Prompt, SELECTED};
-use crate::pane_lock::{Held, PaneLock};
+use crate::pane_lock::PaneLock;
 
 /// How many of the pane's last lines are read.
 pub const LINES: usize = 80;
@@ -479,41 +480,6 @@ pub fn free(rex: &RexCli, block: &BlockId, patience: Duration) -> kitchn_core::R
     }
 }
 
-/// [`free`] for a caller about to type `text`: a prompt that holds `text`,
-/// left there unsent by kitchn ([`NotSent::Held`]), is free for it, since
-/// typing it again sends or counts that line.
-///
-/// # Errors
-/// When Rex cannot read it, or the pane's record of a held line cannot be
-/// read.
-pub fn free_for(
-    home: &Home,
-    rex: &RexCli,
-    block: &BlockId,
-    text: &str,
-    patience: Duration,
-) -> Result<Look> {
-    let ours = |draft: &str| -> Result<bool> {
-        Ok(crate::pane_lock::held(home, block)?
-            .is_some_and(|h| h.text == text && holds(draft, text)))
-    };
-    let until = Instant::now() + patience;
-    loop {
-        let busy = match showing(rex, block)? {
-            Some(Showing::Prompt) => return Ok(Look::Free),
-            Some(Showing::Draft(draft)) if ours(&draft)? => return Ok(Look::Free),
-            Some(Showing::Draft(_)) => Busy::Draft,
-            Some(Showing::Dialog(_)) => Busy::Dialog,
-            Some(Showing::Unknown) => Busy::NoPrompt,
-            None => return Ok(Look::Busy(Busy::Closed)),
-        };
-        if Instant::now() >= until {
-            return Ok(Look::Busy(busy));
-        }
-        std::thread::sleep(SETTLE);
-    }
-}
-
 /// What typing a line came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
@@ -530,9 +496,7 @@ pub enum Typed {
 
 /// Types `text` and Enter into `block` when its prompt is empty, else
 /// nothing, and sees the agent take it. Text already in the prompt is
-/// never cleared, whoever left it. The same text, left unsent by an earlier
-/// call ([`NotSent::Held`]), is not typed again: Enter is pressed while the
-/// prompt still holds it, and it counts as entered once its draft is gone.
+/// never cleared, whoever left it.
 ///
 /// # Errors
 /// When Rex cannot read the pane or refuses a key: a refused Enter leaves
@@ -567,9 +531,6 @@ fn enter(
     let Some(pane) = PaneLock::take(home, block)? else {
         return Ok(Typed::Busy(Busy::Writer));
     };
-    if let Some(held) = pane.held()?.filter(|h| h.text == text) {
-        return again(&pane, rex, block, held);
-    }
     if let Some(task) = receipt
         && !pane.last_line_taken(home, task)?
     {
@@ -584,94 +545,50 @@ fn enter(
     }
     rex.send_text(block, text)?;
     let at = kitchn_core::now_utc_millis();
-    send(
-        &pane,
-        rex,
-        block,
-        Held {
-            text: text.to_owned(),
-            at,
-        },
-    )
-}
-
-/// Settles `held`, the line `block`'s prompt was left holding, typed again:
-/// Enter once more while the prompt still holds it; entered, and not typed
-/// again, once its draft is gone, sent by hand or cleared.
-fn again(pane: &PaneLock, rex: &RexCli, block: &BlockId, held: Held) -> Result<Typed> {
-    match showing(rex, block)? {
-        Some(Showing::Prompt) => {
-            pane.release()?;
-            Ok(Typed::Entered { at: held.at })
-        }
-        Some(Showing::Draft(draft)) if holds(&draft, &held.text) => send(pane, rex, block, held),
-        Some(Showing::Draft(_)) => Ok(Typed::Busy(Busy::Draft)),
-        Some(Showing::Dialog(_)) => Ok(Typed::Busy(Busy::Dialog)),
-        Some(Showing::Unknown) => Ok(Typed::Busy(Busy::NoPrompt)),
-        None => Ok(Typed::Busy(Busy::Closed)),
-    }
-}
-
-/// Presses Enter on `line`, standing in `block`'s prompt, and sees it
-/// taken ([`submitted`]). A line still there after the last Enter is kept
-/// as held, so the next try with the same text sends or counts it.
-fn send(pane: &PaneLock, rex: &RexCli, block: &BlockId, line: Held) -> Result<Typed> {
-    rex.press_enter(block)?;
-    pane.entered(&line.at);
-    match submitted(rex, block, &line.text) {
-        Ok(()) => {
-            pane.release()?;
-            Ok(Typed::Entered { at: line.at })
-        }
-        Err(e) => {
-            if let Some(NotSent::Held { .. }) = e.downcast_ref::<NotSent>() {
-                pane.hold(&line)?;
-            }
-            Err(e)
-        }
-    }
+    rex.press_enter(block).context(NotSent::Unseen)?;
+    pane.entered(&at);
+    submitted(rex, block, text)?;
+    Ok(Typed::Entered { at })
 }
 
 /// Looks at `block` after `text` and its Enter were typed into its prompt,
 /// pressing Enter again while the prompt still holds `text`, at most
 /// [`ENTERS`] in all. Codex takes text typed in one burst as a paste, and an
 /// Enter that follows at once as a new line in it; a later Enter sends it.
-/// Taken once the prompt no longer holds the line: it is empty, or the agent
-/// shows something else.
+/// Taken once the prompt is empty, or the agent shows something other than
+/// a prompt.
 ///
 /// # Errors
-/// [`NotSent`] when the prompt still holds the line after the last Enter,
-/// or the pane closed before it was seen taken; when Rex cannot read the
-/// pane or refuses a key.
+/// [`NotSent`] for every other end: the line is typed, so it is never typed
+/// again, and it is not delivered unless it was seen taken.
 fn submitted(rex: &RexCli, block: &BlockId, text: &str) -> Result<()> {
     let mut enters = 1;
     loop {
         std::thread::sleep(SETTLE);
-        match showing(rex, block)? {
+        match showing(rex, block).context(NotSent::Unseen)? {
             Some(Showing::Draft(draft)) if holds(&draft, text) => {}
-            Some(Showing::Prompt | Showing::Draft(_) | Showing::Dialog(_) | Showing::Unknown) => {
-                return Ok(());
-            }
+            Some(Showing::Draft(_)) => return Err(NotSent::Changed.into()),
+            Some(Showing::Prompt | Showing::Dialog(_) | Showing::Unknown) => return Ok(()),
             None => return Err(NotSent::Closed.into()),
         }
         if enters >= ENTERS {
             return Err(NotSent::Held { enters }.into());
         }
-        rex.press_enter(block)?;
+        rex.press_enter(block).context(NotSent::Unseen)?;
         enters += 1;
     }
 }
 
-/// Whether `draft`, the text a prompt shows, is `text` or the part of it
-/// the prompt has room for. Whitespace is not compared: a prompt wraps a
-/// line where it likes, and Codex's dropped Enter adds a new line.
+/// Whether `draft`, the text a prompt shows, is `text`. Whitespace is not
+/// compared: a prompt wraps a line where it likes, and Codex's dropped
+/// Enter adds a new line.
 fn holds(draft: &str, text: &str) -> bool {
     let bare = |s: &str| s.split_whitespace().collect::<String>();
-    let draft = bare(draft);
-    !draft.is_empty() && bare(text).contains(&draft)
+    bare(draft) == bare(text)
 }
 
-/// A line kitchn typed into an agent's prompt that it did not see sent.
+/// A line kitchn typed into an agent's prompt and did not see sent. It is
+/// never typed again: it may have been sent, or still stand in the prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotSent {
     /// The prompt still holds the line after this many Enters.
@@ -679,8 +596,13 @@ pub enum NotSent {
         /// The Enters pressed.
         enters: u32,
     },
+    /// The prompt holds other text than the line: someone edited it, or the
+    /// prompt shows only part of a long line.
+    Changed,
     /// The pane closed before the line was seen taken.
     Closed,
+    /// A key or a look at the pane failed after the line was typed.
+    Unseen,
 }
 
 impl fmt::Display for NotSent {
@@ -690,7 +612,11 @@ impl fmt::Display for NotSent {
                 f,
                 "typed, not sent: the agent's prompt still holds the line after {enters} Enters"
             ),
+            Self::Changed => {
+                f.write_str("typed, not seen sent: the agent's prompt holds other text")
+            }
             Self::Closed => f.write_str("typed, not seen sent: the pane closed"),
+            Self::Unseen => f.write_str("typed, not seen sent"),
         }
     }
 }

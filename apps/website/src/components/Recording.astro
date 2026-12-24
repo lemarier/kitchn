@@ -1,0 +1,110 @@
+---
+// A terminal recording of the demo board. The player and the cast load only
+// when the figure nears the viewport; until then, and without JavaScript, the
+// caption says what the recording shows.
+import type { Recording } from "../data/recordings";
+
+interface Props {
+  recording: Recording;
+}
+
+const { recording } = Astro.props;
+const { src, title, alt, poster, cols, rows } = recording;
+const id = `recording-${src.replace(/[^a-z0-9]+/gi, "-")}`;
+---
+
+<figure class="recording" style={`--cols: ${cols}; --rows: ${rows}`}>
+  <div
+    class="recording-player"
+    data-src={src}
+    data-poster={`npt:${poster}`}
+    data-cols={cols}
+    data-rows={rows}
+    aria-describedby={id}
+  >
+    <div class="recording-poster">
+      <span>{title}</span>
+      <span class="recording-hint">Terminal recording · loads when shown</span>
+    </div>
+  </div>
+  <figcaption id={id}>
+    <strong>{title}.</strong>{" "}{alt}
+  </figcaption>
+</figure>
+
+<script>
+  // One observer for every recording on the page; each loads once.
+  const players = document.querySelectorAll<HTMLElement>(".recording-player[data-src]");
+
+  async function mount(el: HTMLElement): Promise<void> {
+    const { src, poster, cols, rows } = el.dataset;
+    if (src === undefined || poster === undefined) {
+      throw new Error("a recording without its cast or poster");
+    }
+    const [player] = await Promise.all([
+      import("asciinema-player"),
+      import("asciinema-player/dist/bundle/asciinema-player.css"),
+    ]);
+    el.replaceChildren();
+    player.create(src, el, {
+      cols: Number(cols),
+      rows: Number(rows),
+      poster,
+      preload: true,
+      fit: "width",
+      idleTimeLimit: 2,
+      terminalFontFamily: '"IBM Plex Mono", ui-monospace, Menlo, monospace',
+    });
+  }
+
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const el = entry.target;
+        observer.unobserve(el);
+        if (el instanceof HTMLElement) {
+          mount(el).catch((error: unknown) => {
+            console.error("could not load the recording", error);
+            el.querySelector(".recording-hint")?.replaceChildren("Could not load the recording.");
+          });
+        }
+      }
+    },
+    { rootMargin: "300px 0px" },
+  );
+  for (const el of players) observer.observe(el);
+</script>
+
+<style>
+  .recording {
+    margin: 1.5rem 0;
+    max-width: min(100%, calc(var(--cols) * 0.6rem + 1rem));
+  }
+  .recording-player {
+    border-radius: 0.5rem;
+    overflow: hidden;
+    background: #121314;
+  }
+  .recording-poster {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    aspect-ratio: calc(var(--cols) * 0.6) / calc(var(--rows) * 1.25);
+    color: #d8dee1;
+    font: 600 1rem/1.4 "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  }
+  .recording-hint {
+    color: #8593a0;
+    font-weight: 400;
+    font-size: 0.8rem;
+  }
+  figcaption {
+    margin-top: 0.6rem;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    opacity: 0.85;
+  }
+</style>

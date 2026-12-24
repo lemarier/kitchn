@@ -1,0 +1,339 @@
+---
+import { getImage, Image } from "astro:assets";
+import azureDevops from "../assets/marks/azure-devops.svg";
+import claudeSpark from "../assets/marks/claude-spark.svg";
+import githubBlack from "../assets/marks/github-black.svg";
+import githubWhite from "../assets/marks/github-white.svg";
+import gitlabBlack from "../assets/marks/gitlab-black.svg";
+import gitlabWhite from "../assets/marks/gitlab-white.svg";
+import openaiBlack from "../assets/marks/openai-black.svg";
+import openaiWhite from "../assets/marks/openai-white.svg";
+import rexIcon from "../assets/rex-icon.webp";
+// The landing page, kept small while kitchn is in development: the
+// headline and a recorded real cook at full width, the roles, the phone,
+// why it runs on Rex, and how to install. Scenes are recorded terminal panes (scenes/*.json)
+// played in kitchn's own frames; the docs carry the rest.
+import { agentPrompt, build, install, rexDownload } from "../data/install";
+import { builtins, features, roles, type ToolMark, tools, whyRex } from "../data/kitchen";
+import Site from "../layouts/Site.astro";
+import Scene from "./Scene.astro";
+import SuperlogicalMark from "./SuperlogicalMark.astro";
+
+// Drawn at 20 pixels; twice that for sharp screens.
+const rexMark = await getImage({ src: rexIcon, width: 40 });
+
+// Each tool's mark, as its owner publishes it. `size` is the width of the
+// whole file in pixels: some hold clear space around the mark, so they are
+// drawn larger for the marks themselves to come out the same size.
+const marks: Record<ToolMark, { src: string; dark?: string; size: number }> = {
+  rex: { src: rexMark.src, size: 20 },
+  claude: { src: claudeSpark.src, size: 18 },
+  openai: { src: openaiBlack.src, dark: openaiWhite.src, size: 36 },
+  github: { src: githubBlack.src, dark: githubWhite.src, size: 18 },
+  gitlab: { src: gitlabBlack.src, dark: gitlabWhite.src, size: 36 },
+  azure: { src: azureDevops.src, size: 20 },
+};
+
+// The phone scene's three moments, from the second each starts in the
+// recording (src/data/scenes/phone-board.json).
+const moments = [
+  {
+    from: 0,
+    title: "See what needs you",
+    text: "Tasks waiting on you come first, then what is cooking.",
+  },
+  {
+    from: 2.15,
+    title: "Choose what to cook next",
+    text: "Issues ready to cook, one key from a new cook.",
+  },
+  {
+    from: 4.24,
+    title: "Answer from where you are",
+    text: "Read the question, pick an answer, and send it.",
+  },
+];
+---
+
+<Site
+  title="kitchn: turn Rex into a full kitchen"
+  description="kitchn gives coding agents their own Rex tabs, a shared board, independent inspections, and a clear place for your decisions."
+>
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="hero-panel">
+    <div class="hero-copy">
+      <h1 id="hero-title">
+        Turn Rex into a full kitchen.
+        <span class="subline">Keep every agent in view.</span>
+      </h1>
+      <p class="lede">
+        Give each task its own cook, tab, and worktree. See the work move on one board, ask the other
+        agent to inspect it, and decide what ships.
+      </p>
+      <div class="actions">
+        <a class="button primary" href="#install">Install</a>
+        <a class="button" href="/docs/start/introduction/">Read the docs</a>
+      </div>
+      <a class="credit" href={rexDownload}>
+        <Image src={rexIcon} alt="" width={20} height={20} />
+        <span>Built on Rex by</span>
+        <SuperlogicalMark />
+      </a>
+    </div>
+    <Scene class="hero-window" name="cook" width={1216} eager />
+    <p class="hero-caption hero-window">
+      A real cook on a made-up shop, recorded and sped up: Codex works in its own tab while the board
+      follows the task.
+    </p>
+    <Scene class="hero-phone" name="phone-board" width={340} />
+    <p class="hero-caption hero-phone">The board at a phone's width, with made-up tasks.</p>
+    </div>
+  </section>
+
+  <section class="roles wrap" aria-labelledby="roles-title">
+    <div class="roles-head">
+      <p class="eyebrow">The brigade</p>
+      <h2 id="roles-title">A role for every part of the work.</h2>
+      <p>
+        You give the direction. kitchn gives each agent a place to work and a clear moment to hand it
+        back. A task moves down the line, and each role stops where the next one starts.
+      </p>
+    </div>
+    <ol class="role-line">
+      {
+        roles.map((r) => (
+          <li class:list={{ owner: r.slug === "chef-owner" }}>
+            <span class="role-verb">{r.verb}</span>
+            <h3>
+              <a href={`/docs/concepts/roles/#${r.slug}`}>{r.name}</a>
+            </h3>
+            <p>{r.job}</p>
+            <p class="role-limit">{r.limit}</p>
+            <span class="role-who">{r.who}</span>
+          </li>
+        ))
+      }
+    </ol>
+    <p class="roles-agents">
+      Each station runs Claude or Codex, as you choose. By default the inspector is the agent that
+      did not write the work.
+    </p>
+
+    <div class="features">
+      <div class="features-head">
+        <p class="eyebrow">Mise en place</p>
+        <h3 class="features-title">Everything in its place.</h3>
+        <p>
+          A kitchen does not start service hunting for a pan. kitchn comes with the rest of the work
+          built in: nothing to wire up, no plugin to find. These are the commands you reach for.
+        </p>
+      </div>
+      <div class="cells">
+      <ul class="feature-list">
+        {
+          features.map((f) => (
+            <li>
+              <a class="feature" href={f.href}>
+                <code>{f.command}</code>
+                <strong>{f.title}</strong>
+                <span>{f.text}</span>
+              </a>
+            </li>
+          ))
+        }
+      </ul>
+      </div>
+      <h4 class="builtins-title">And the small things it does without being asked</h4>
+      <ul class="builtin-list">
+        {
+          builtins.map((b) => (
+            <li>
+              <strong>{b.title}.</strong> {b.text}
+              {b.extra && (
+                <>
+                  {" "}Optional: <a href={b.extra.href}>{b.extra.name}</a> (<code>{b.extra.install}</code>){" "}
+                  {b.extra.does}
+                </>
+              )}
+            </li>
+          ))
+        }
+      </ul>
+      <h4 class="builtins-title">Works with</h4>
+      <ul class="builtin-list">
+        {
+          tools.map((t) => (
+            <li>
+              <a class="tool" href={t.href}>
+                {t.mark && (
+                  <picture>
+                    {marks[t.mark].dark && (
+                      <source srcset={marks[t.mark].dark} media="(prefers-color-scheme: dark)" />
+                    )}
+                    <img
+                      src={marks[t.mark].src}
+                      alt=""
+                      width={marks[t.mark].size}
+                      height={marks[t.mark].size}
+                      loading="lazy"
+                    />
+                  </picture>
+                )}
+                {t.name}
+              </a>
+              <span>{t.text}</span>
+            </li>
+          ))
+        }
+      </ul>
+      <p class="tool-marks">
+        Names and marks belong to their owners, and none of them endorses kitchn. GITLAB is a trademark of
+        GitLab Inc. in the United States and other countries and regions.
+      </p>
+    </div>
+  </section>
+
+  <section class="phone-section wrap" aria-labelledby="phone-title">
+    <div class="phone-copy">
+      <p class="eyebrow">Everywhere you are</p>
+      <h2 id="phone-title">The kitchen fits <em>in your pocket.</em></h2>
+      <p>
+        Open the board in Rex on your iPhone. See what needs you, check what is cooking, and answer a
+        question from the same place.
+      </p>
+      <ol class="moments">
+        {
+          moments.map((m) => (
+            <li data-from={m.from}>
+              <strong>{m.title}</strong>
+              <span>{m.text}</span>
+            </li>
+          ))
+        }
+      </ol>
+      <a class="text-link" href="/docs/guides/board/">Take a closer look at the board</a>
+    </div>
+    <div class="phone-display">
+      <Scene class="phone-scene" name="phone-board" width={400} />
+    </div>
+  </section>
+
+  <section id="why-rex" class="why-rex wrap" aria-labelledby="why-rex-title">
+    <div class="why-rex-head">
+      <p class="eyebrow">What kitchn cooks on</p>
+      <h2 id="why-rex-title">Why Rex?</h2>
+      <p>
+        Agents need more than a window to print in. tmux gives scripts panes to drive. Rex adds an app for
+        your phone, a status agents can report, and tabs that come back after a restart.
+      </p>
+    </div>
+    <ul class="rex-points">
+      {
+        whyRex.map((p) => (
+          <li>
+            <h3>
+              <a href={p.href}>{p.title}</a>
+            </h3>
+            <p>{p.rex}</p>
+            <p class="rex-so">{p.kitchn}</p>
+          </li>
+        ))
+      }
+    </ul>
+    <a class="text-link" href="/docs/reference/rex/">See how kitchn uses Rex</a>
+  </section>
+
+  <section id="install" class="install wrap" aria-labelledby="install-title">
+    <div class="install-head">
+      <p class="eyebrow">Get started</p>
+      <h2 id="install-title">Ready to cook?</h2>
+      <p class="in-development">
+        kitchn is in development and changes quickly. One command installs the latest release.
+      </p>
+    </div>
+    <div class="install-body">
+    <div class="agent-install">
+      <h3>Install with your agent</h3>
+      <p class="agent-lede">Paste this into Claude Code or Codex. It checks your Mac, asks before each step, and never uses sudo.</p>
+      <div class="command">
+        <pre id="agent-prompt"><code>{agentPrompt}</code></pre>
+        <button type="button" class="copy-button" data-copy="agent-prompt">Copy</button>
+      </div>
+    </div>
+    <h3 class="by-hand">Or by hand</h3>
+    <ol class="steps">
+      <li>
+        Get <a href={rexDownload}>Rex</a> for macOS. kitchn runs inside it; add its iPhone app to follow from
+        your phone.
+      </li>
+      <li>
+        Install kitchn:
+        <div class="command">
+          <pre id="install-command"><code>{install}</code></pre>
+          <button type="button" class="copy-button" data-copy="install-command">Copy</button>
+        </div>
+        <p class="or-build">
+          Or build it from source (you need rustup and <a href="https://just.systems">just</a>):
+        </p>
+        <div class="command">
+          <pre id="build-command"><code>{build.join("\n")}</code></pre>
+          <button type="button" class="copy-button" data-copy="build-command">Copy</button>
+        </div>
+      </li>
+      <li>
+        Run <code>kitchn setup</code> once, then <code>kitchn new</code> in a repository. The
+        sous-chef and the board open in Rex.
+      </li>
+    </ol>
+    <p class="note">
+      The <a href="/docs/start/install/">install guide</a> lists what kitchn needs and every step.
+    </p>
+    </div>
+  </section>
+</Site>
+
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-copy]")) {
+    const source = document.getElementById(button.dataset.copy ?? "");
+    button.addEventListener("click", async () => {
+      if (!source?.textContent) return;
+      try {
+        await navigator.clipboard.writeText(source.textContent);
+        button.textContent = "Copied";
+      } catch {
+        button.textContent = "Select it to copy";
+      }
+    });
+  }
+
+  // The phone section's moments follow its recording; choosing one moves
+  // the recording there. Without the live scene (a phone width, no WebGL)
+  // they stay a plain list.
+  const display = document.querySelector<HTMLElement>(".phone-display");
+  const moments = [...document.querySelectorAll<HTMLElement>(".moments > li")];
+  const pane = display?.querySelector<HTMLElement>("[data-pane]");
+  if (display && pane && moments.length) {
+    const from = moments.map((m) => Number(m.dataset.from));
+    pane.addEventListener("scene:time", (event) => {
+      const second = (event as CustomEvent<number>).detail;
+      const current = from.findLastIndex((f) => f <= second);
+      moments.forEach((m, i) => {
+        m.classList.toggle("is-now", i === current);
+        if (!m.hasAttribute("role")) {
+          m.setAttribute("role", "button");
+          m.tabIndex = 0;
+        }
+        m.setAttribute("aria-pressed", String(i === current));
+      });
+    });
+    moments.forEach((m, i) => {
+      const seek = () => pane.dispatchEvent(new CustomEvent("scene:seek", { detail: from[i] ?? 0 }));
+      m.addEventListener("click", seek);
+      m.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        seek();
+      });
+    });
+  }
+</script>

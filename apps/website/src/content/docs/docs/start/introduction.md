@@ -1,51 +1,68 @@
 ---
 title: Introduction
-description: What kitchn is, what it does today, and what it is being built to do.
+description: What kitchn is, how it works on Rex, and what it never does on its own.
 ---
 
-kitchn is a workflow layer for coding agents. It decides who picks up an
-issue, who works on it, who checks it and what is allowed to ship. The work
-itself runs on an orchestrator you already use; Orca is the first one.
+kitchn is in development and changes quickly. One command installs the latest
+release on macOS, or you can build it from source. See
+[Install](/docs/start/install/).
 
-kitchn borrows the kitchen brigade: each task goes to a station with one
-owner, an independent expediter checks the exact revision before anything
-leaves the pass, and trust is earned from recorded evidence rather than
-assumed.
+kitchn turns your coding agents into a brigade. Each task goes to one cook
+with its own worktree and branch, the other agent checks the result read only,
+and nothing leaves your machine until you say yes to that one action.
 
-## The pieces
+The agents (Claude Code, and Codex for second opinions) run in
+Rex terminal tabs beside you. kitchn works with GitHub, GitLab and Azure
+DevOps, and with plain git repositories that have no code host.
 
-- **House**: the organization kitchn works for. It owns the engineering rules,
-  repository allowlist, reviewers, credentials and posting limits. See
-  [Houses](/docs/concepts/houses/).
-- **Roles**: eight stations, each with a responsibility, the evidence it owes
-  and a boundary. See [The brigade](/docs/concepts/roles/).
-- **Pinned guidance**: a house's rules are imported as a verified snapshot and
-  pinned by revision, so every task knows exactly which rules it ran under.
-- **Backends**: orchestrators that launch and supervise workers. A workflow
-  names the capabilities it needs; a missing capability blocks the workflow.
+## How it works
 
-## What works today
+Each repository you start with `kitchn new` gets a **sous-chef**: an agent
+(Claude Code unless you choose Codex) in its own Rex tab, with a live
+**board** above it. You tell the sous-chef what you want, or press `n` on
+the board. It starts a **cook** per task: a fresh
+worktree on a new branch and an agent in its own tab, briefed with the issue
+or your words.
 
-kitchn is early. The CLI can:
+When a cook has a question, it asks the sous-chef with `kitchn ask`. What
+the sous-chef can't answer lands on the board's Questions view for you.
+Finished work is inspected by the other agent, read only, before anything is
+pushed; `kitchn land` then pushes a reviewed branch through fixed checks. The
+watcher keeps the board current, delivers inspections to their cooks, and closes tabs that
+are done.
 
-- register a house with a few prompts, or from a reviewed policy file,
-- import and pin house guidance from a verified bundle,
-- adopt a repository by recording its binding in your registry, without writing
-  anything into the repository,
-- diagnose what is still missing with `doctor`,
-- scaffold or adopt repositories from house templates without overwriting
-  local files,
-- run an issue, a pull request or an issue draft from inside your agent session
-  with the [`/kitchn` skill](/docs/guides/sessions/),
-- preview cleanup, project decomposition and schedule budgets before anything
-  acts.
+A folder of several checkouts starts as one **workspace**: one sous-chef and
+board, with cooks in whichever repository a task names. See
+[Code hosts and workspaces](/docs/guides/code-hosts/).
 
-Pickup, the merge gate, triage, the trust ledger and scheduled runs exist in
-the library but do not run unattended yet.
-[Project status](/docs/project/status/) lists what is done and what is next.
+## What stays true
 
-## What kitchn never does on its own
+- **Nothing happens because you installed it.** Installing kitchn starts no
+  agent. `kitchn new` starts the sous-chef, and it asks before every launch.
+- **Every outward action needs your yes.** Push, pull request, comment, label
+  or cleanup: the sous-chef names the exact action and asks. A yes covers that
+  one action, never the next. The sous-chef never merges: that stays with
+  you.
+- **Approvals cover one commit.** When a pull request's head moves, earlier
+  reviews no longer count.
+- **One writer per branch.** A cook never shares a branch with another.
+- **Cleanup only with proof.** Worktrees with unpushed work are kept; you
+  decide on them.
+- **Missing evidence counts as failure.** A cook that ended without a report
+  failed; a check nobody saw did not pass.
 
-Installing kitchn starts no workers or schedules and grants no authority.
-Posting, merging, publishing and cleanup each need their own explicit grant
-from the house. See [Authority](/docs/concepts/authority/).
+[Authority](/docs/concepts/authority/) explains how these are enforced.
+
+## Where things live
+
+kitchn keeps its state in `~/.kitchn-rex/`: your settings in `config.json`,
+each task's brief and result, the project's memory and context, and the
+cooks' worktrees. Nothing is written into your repository's main checkout;
+cooks work in their own worktrees and commit on their own branches.
+
+## Next
+
+- [Install](/docs/start/install/) kitchn and what it needs.
+- [Your first kitchen](/docs/start/quickstart/): set up, start kitchn in a
+  repository, cook, inspect and land.
+- [The brigade](/docs/concepts/roles/): who does what.

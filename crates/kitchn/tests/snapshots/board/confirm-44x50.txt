@@ -1,0 +1,50 @@
+ Tasks 8 · Issues 3 · Questions 2     More ›
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
+────────────────────────────────────────────
+ NEEDS YOU                                3
+ ▌? Q3  cook #35 is sound. Push dana…   24m
+  ✗ #39   dark mode for the settings…    2h
+  ↑ #35   Paginate the audit log end…   25m
+
+ WORKING                                  5
+  ? #44   export invoices as csv        12m
+  ● #37   Fix the flaky login-redire…    2m
+  ● #41   Add a rate limiter to the …    1m
+  ● #42   move billing webhooks onto…    6m
+  ● PR #118 review                       3m
+
+ WAITING                                  1
+  ○ Rename the export settings page …   38m
+
+ SETTLED  f shows                         2
+────────────────────────────────────────────
+ Q╭ Answer Q3? ──────────────────────────╮o
+  │ cook #35 is sound. Push              │
+ c│ dana/paginate-the-audit-log-endpoint │
+ d│ (3 commits) and open its pull        │
+ c│ request?                             │
+  │                                      │
+ ─│ Answer Q3 with: not yet              │
+ c│                                      │…
+ 3│ Enter send · Esc back                │
+ f╰──────────────────────────────────────╯
+   9c1e2a4 test(audit): cover cursor edges
+   51ab0f3 feat(audit): paginate with a cu…
+   e07d6c2 refactor(audit): split the query
+      +84  −31 src/audit/query.rs
+      +22   −6 src/audit/routes.rs
+     +140   −0 tests/audit_pages.rs
+
+ ── your answer
+   1. push and open the PR  recommended
+ ❯ 2. not yet
+   3. type your own answer
+
+
+
+
+
+
+
+ esc back   ⌃c quit   ⏎ send

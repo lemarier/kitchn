@@ -1,0 +1,14 @@
+❯ Now use AskUserQuestion once with two questions: 'Which base branch?' header
+  'Base' options main and release; 'Run the e2e tests?' header 'Tests' options
+  yes and no.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask  Base ✔   Tests ✔   Submit
+
+  Base:   acme-next
+  Tests:  yes
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

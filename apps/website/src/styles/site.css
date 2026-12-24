@@ -1,0 +1,1095 @@
+/* The landing page and the changelog. Light and dark follow the system,
+   with one saffron accent. Type: DM Sans, with Newsreader italics for the
+   softer lines. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #f8f7f3;
+  --surface: #fffefa;
+  --ink: #252521;
+  --soft: #686a63;
+  --line: #dcddd6;
+  --accent: #9a5800;
+  --accent-fill: #e9a23b;
+  --on-accent: #1d1b18;
+  --panel: #e4e7dd;
+  --panel-line: #ccd1c2;
+  --panel-ink: #737c6e;
+  --shadow: 0 26px 70px -35px rgb(50 54 44 / 0.51), 0 2px 10px rgb(50 54 44 / 0.1);
+  --font-body: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-soft: "Newsreader", Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --radius: 0.4rem;
+  /* The space above and below every line between sections. */
+  --section: clamp(4rem, 8vw, 6.5rem);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c201c;
+    --surface: #272c26;
+    --ink: #f3f0e7;
+    --soft: #afb5a9;
+    --line: #3d453c;
+    --accent: #f0b54a;
+    --accent-fill: #f0b54a;
+    --panel: #303a30;
+    --panel-line: #465345;
+    --panel-ink: #a5b29e;
+    --shadow: 0 26px 70px -35px rgb(0 0 0 / 0.8), 0 2px 10px rgb(0 0 0 / 0.44);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  /* Full-width section lines reach 100vw; never scroll sideways for them. */
+  overflow-x: clip;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 1rem / 1.55 var(--font-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+
+p {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 0.25em;
+}
+
+code,
+pre {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+/* Every section shares the hero window's width, so the page reads as one
+   column from the headline to the install steps. */
+.wrap {
+  width: min(100% - 2rem, 76rem);
+  margin-inline: auto;
+}
+
+.skip {
+  position: absolute;
+  left: 1rem;
+  top: -4rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--ink);
+  color: var(--bg);
+  z-index: 10;
+}
+
+.skip:focus {
+  top: 1rem;
+}
+
+/* The frame: a dashed line across the page under the header and above
+   each section. */
+
+.top {
+  border-bottom: 1px dashed var(--line);
+  margin-bottom: 0.5rem;
+}
+
+main {
+  position: relative;
+}
+
+main > section + section {
+  position: relative;
+}
+
+main > section + section::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 100vw;
+  translate: -50% 0;
+  border-top: 1px dashed var(--line);
+}
+
+/* Header and footer */
+
+.top-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-block: 1.25rem;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 1.15rem;
+  text-decoration: none;
+}
+
+.mark {
+  width: 1.6rem;
+  height: 1.6rem;
+}
+
+/* The mark is the same in both schemes: a saffron tile, the hat cut in dark. */
+.mark-tile {
+  fill: #e9a23b;
+}
+
+.mark-hat {
+  fill: #1d1b18;
+}
+
+.top nav {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.top nav a {
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 500;
+  padding: 0.4rem 0.7rem;
+  border-radius: 999px;
+}
+
+.top nav a:hover {
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+.top nav .nav-install {
+  background: var(--ink);
+  color: var(--bg);
+}
+
+.top nav .nav-install:hover {
+  background: color-mix(in srgb, var(--ink) 85%, var(--bg));
+}
+
+/* The narrowest phones: a tighter nav stays beside the brand. With larger
+   text it wraps below. */
+@media (max-width: 24rem) {
+  .top-inner {
+    gap: 0.5rem;
+  }
+
+  .top nav {
+    gap: 0;
+    font-size: 0.9rem;
+  }
+
+  .top nav a {
+    padding-inline: 0.35rem;
+  }
+
+  .top nav .nav-install {
+    padding-inline: 0.6rem;
+  }
+}
+
+.bottom {
+  border-top: 1px solid var(--line);
+  margin-top: var(--section);
+  color: var(--soft);
+  font-size: 0.95rem;
+}
+
+.bottom-inner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding-block: 2.5rem 3rem;
+}
+
+.bottom-inner p {
+  max-width: 34rem;
+}
+
+.bottom nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+}
+
+/* Buttons */
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-top: 1.9rem;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.9rem;
+  padding: 0.7rem 1.25rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.9rem;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.button:hover {
+  border-color: color-mix(in srgb, var(--ink) 30%, var(--line));
+}
+
+.button.primary {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: var(--on-accent);
+}
+
+.button.primary:hover {
+  background: color-mix(in srgb, var(--accent-fill) 88%, var(--ink));
+}
+
+/* Hero: the headline, then the recorded cook at full width */
+
+.hero {
+  padding-block: 0.5rem var(--section);
+  display: grid;
+  justify-items: center;
+}
+
+/* The range: one dark panel in both schemes, and the
+   saffron only as the flame, glowing up from under the recorded kitchen. */
+/* The subline (below) is the flame's colour on the panel. */
+.hero-panel {
+  --ink: #f6f1e4;
+  --soft: #c2c4b8;
+  --line: #3d453c;
+  position: relative;
+  display: grid;
+  justify-items: center;
+  width: min(100% - 1rem, 80rem);
+  padding: clamp(4rem, 8vw, 6.5rem) 1.25rem clamp(2.5rem, 5vw, 4rem);
+  overflow: hidden;
+  border-radius: 1.4rem;
+  background:
+    radial-gradient(ellipse 55% 38% at 50% 100%, rgb(240 181 74 / 0.55), rgb(240 181 74 / 0) 70%),
+    radial-gradient(ellipse 90% 55% at 50% 105%, rgb(227 128 40 / 0.35), rgb(227 128 40 / 0) 70%),
+    #1b1e1a;
+  color: var(--ink);
+  isolation: isolate;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+
+/* The recorded window keeps the page's own colours, not the panel's. */
+.hero-panel .scene {
+  --ink: #252521;
+}
+
+@media (prefers-color-scheme: dark) {
+  .hero-panel {
+    background-color: #262b25;
+  }
+
+  .hero-panel .scene {
+    --ink: #f3f0e7;
+  }
+}
+
+.hero-panel .button.primary {
+  background: #f0b54a;
+  border-color: #f0b54a;
+  color: #1d1b18;
+}
+
+.hero-panel .button.primary:hover {
+  background: #f6c76e;
+}
+
+.hero-panel .button:not(.primary) {
+  background: rgb(255 255 255 / 0.06);
+  border-color: rgb(255 255 255 / 0.2);
+  color: var(--ink);
+}
+
+.hero-panel .button:not(.primary):hover {
+  background: rgb(255 255 255 / 0.12);
+}
+
+.hero-panel .button:focus-visible {
+  outline: 2px solid #f0b54a;
+  outline-offset: 2px;
+}
+
+.hero-copy {
+  width: min(100% - 2.5rem, 57.5rem);
+  text-align: center;
+}
+
+.hero h1 {
+  font-size: clamp(2.6rem, 5.2vw, 4.9rem);
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  line-height: 1.02;
+}
+
+.subline {
+  display: block;
+  margin-top: 0.5rem;
+  color: #f0b54a;
+  font: italic 400 0.9em / 1.04 var(--font-soft);
+  letter-spacing: -0.03em;
+}
+
+.lede {
+  max-width: 40rem;
+  margin: 1.6rem auto 0;
+  color: var(--soft);
+  font-size: clamp(1rem, 1.4vw, 1.2rem);
+}
+
+.credit {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1.4rem;
+  color: var(--soft);
+  font-size: 0.8rem;
+  text-decoration: none;
+}
+
+.credit .wordmark {
+  height: 0.8rem;
+  width: auto;
+  /* The wordmark's baseline sits a touch above its box's bottom. */
+  translate: 0 0.08rem;
+}
+
+.credit:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.hero .hero-window {
+  position: relative;
+  width: min(100%, 72rem);
+  margin-top: clamp(3rem, 5vw, 4.5rem);
+}
+
+/* A phone gets the scene it can read: the board at a phone's width, in the
+   hero; the phone section's own panel would only repeat it. */
+.hero .hero-phone {
+  position: relative;
+  display: none;
+  width: min(100%, 21.25rem);
+  margin-top: 3rem;
+}
+
+@media (max-width: 40rem) {
+  .hero .hero-window,
+  .phone-section .phone-display {
+    display: none;
+  }
+
+  .hero .hero-phone {
+    display: block;
+  }
+}
+
+/* After the rules above: a caption takes its scene's display, not its size. */
+.hero .hero-caption {
+  width: min(100% - 2.5rem, 76rem);
+  margin-top: 1rem;
+  color: var(--soft);
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+/* Sections */
+
+section h2 {
+  font-size: clamp(2.2rem, 4.2vw, 3.9rem);
+  font-weight: 600;
+  letter-spacing: -0.055em;
+}
+
+.eyebrow {
+  color: var(--accent);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+/* Roles */
+
+.roles {
+  padding-block: var(--section);
+}
+
+.roles-head h2 {
+  margin-top: 1.1rem;
+}
+
+.roles-head > p:last-child {
+  max-width: 36rem;
+  margin-top: 1.5rem;
+  color: var(--soft);
+  font-size: 1.07rem;
+}
+
+/* The line a task moves down: one rail across the roles, a stop on it for
+   each, and every row (verb, name, job, limit, who) aligned across them. */
+.role-line {
+  --rail: 2.6rem;
+  list-style: none;
+  margin: 3.5rem 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2.5rem 2rem;
+}
+
+@media (min-width: 52rem) {
+  .role-line {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.role-line > li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--rail);
+}
+
+@media (min-width: 68rem) {
+  .role-line {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: repeat(5, auto);
+    row-gap: 0;
+  }
+
+  .role-line > li {
+    display: grid;
+    grid-row: span 5;
+    grid-template-rows: subgrid;
+  }
+}
+
+/* The rail runs on into the gap only where another column follows: past the
+   row's last column it would widen the page. */
+.role-line > li::before {
+  content: "";
+  position: absolute;
+  top: 0.35rem;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+}
+
+@media (min-width: 52rem) {
+  .role-line > li:nth-child(odd):not(:last-child)::before {
+    right: -2rem;
+  }
+}
+
+@media (min-width: 68rem) {
+  .role-line > li:not(:last-child)::before {
+    right: -2rem;
+  }
+}
+
+.role-line > li::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  border: 1px solid var(--soft);
+  background: var(--bg);
+}
+
+.role-line > li.owner::after {
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
+}
+
+.role-verb {
+  color: var(--soft);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.role-line h3 {
+  margin-top: 0.3rem;
+  font-size: 1.75rem;
+  letter-spacing: -0.04em;
+}
+
+.role-line h3 a {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.role-line h3 a:hover {
+  color: var(--accent);
+}
+
+.role-line > li > p {
+  margin-top: 0.6rem;
+  color: var(--soft);
+  font-size: 0.95rem;
+}
+
+.role-line > li > .role-limit {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px dashed var(--line);
+  color: var(--ink);
+  font-size: 0.88rem;
+}
+
+.role-who {
+  margin-top: 1rem;
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.roles-agents {
+  margin-top: 2.5rem;
+  color: var(--soft);
+  font-size: 0.9rem;
+}
+
+/* What comes with the line: quieter than the roles, a command over each. */
+.features {
+  margin-top: var(--section);
+  padding-top: var(--section);
+  border-top: 1px dashed var(--line);
+}
+
+.features-title {
+  margin-top: 1.1rem;
+  font-size: clamp(1.9rem, 3.4vw, 2.8rem);
+  letter-spacing: -0.05em;
+}
+
+.features-head > p:last-child {
+  max-width: 34rem;
+  margin-top: 1rem;
+  color: var(--soft);
+}
+
+/* The commands in bordered cells, the grid's corners marked. */
+.cells {
+  position: relative;
+  margin-top: 2rem;
+  border: 1px solid var(--line);
+}
+
+.cells::before,
+.cells::after,
+.feature-list::before,
+.feature-list::after {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--soft);
+  background: var(--bg);
+}
+
+.cells::before {
+  top: -4px;
+  left: -4px;
+}
+
+.cells::after {
+  right: -4px;
+  bottom: -4px;
+}
+
+.feature-list::before {
+  top: -4px;
+  right: -4px;
+}
+
+.feature-list::after {
+  bottom: -4px;
+  left: -4px;
+}
+
+.feature-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+  /* Cells draw their own right and bottom lines; the outer edge is .cells'. */
+  margin-right: -1px;
+  margin-bottom: -1px;
+}
+
+.feature-list > li {
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.feature {
+  display: grid;
+  align-content: start;
+  gap: 0.3rem;
+  height: 100%;
+  padding: 1.6rem 1.75rem 1.8rem;
+  color: var(--soft);
+  text-decoration: none;
+  font-size: 0.92rem;
+}
+
+.feature:hover {
+  background: var(--surface);
+}
+
+.feature:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.feature-list code {
+  justify-self: start;
+  color: var(--accent);
+  font-size: 0.78rem;
+}
+
+.feature-list strong {
+  color: var(--ink);
+  font-size: 1.02rem;
+  font-weight: 600;
+}
+
+.builtins-title {
+  margin-top: 3.5rem;
+  font-size: 1.15rem;
+  letter-spacing: -0.02em;
+}
+
+.builtin-list {
+  list-style: none;
+  margin: 1.25rem 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+  gap: 0 2rem;
+  color: var(--soft);
+  font-size: 0.9rem;
+}
+
+.builtin-list > li {
+  padding: 0.85rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.builtin-list strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tool {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: fit-content;
+  min-height: 1.5rem;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tool:hover {
+  color: var(--accent);
+}
+
+/* One frame for every mark, so the names line up. A file with clear space
+   around its mark runs over the frame. */
+.tool picture {
+  display: grid;
+  place-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.tool img {
+  max-width: none;
+}
+
+.tool-marks {
+  margin-top: 1rem;
+  color: var(--soft);
+  font-size: 0.78rem;
+}
+
+/* The phone, on its own panel */
+
+.phone-section {
+  display: grid;
+  gap: 2.8rem;
+  align-items: center;
+  padding-block: var(--section);
+}
+
+@media (min-width: 60rem) {
+  .phone-section {
+    grid-template-columns: 1fr 1fr;
+    gap: 6%;
+  }
+}
+
+.phone-copy {
+  max-width: 34rem;
+}
+
+.phone-copy h2 {
+  margin-top: 1.1rem;
+}
+
+.phone-copy h2 em {
+  color: var(--accent);
+  font: italic 400 0.98em / 1 var(--font-soft);
+  letter-spacing: -0.03em;
+}
+
+.phone-copy > p:not(.eyebrow) {
+  max-width: 28rem;
+  margin-top: 1.5rem;
+  color: var(--soft);
+  font-size: 1.07rem;
+}
+
+.text-link {
+  display: inline-block;
+  margin-top: 1.5rem;
+  color: var(--ink);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.text-link::after {
+  content: " \2197";
+  color: var(--accent);
+}
+
+.text-link:hover {
+  color: var(--accent);
+}
+
+.moments {
+  margin: 2.4rem 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  border-left: 1px solid var(--line);
+}
+
+.moments > li {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.75rem 0 0.75rem 1.25rem;
+  margin-left: -1px;
+  border-left: 2px solid transparent;
+  color: var(--soft);
+  transition:
+    color 0.3s,
+    border-color 0.3s;
+}
+
+.moments > li[role="button"] {
+  cursor: pointer;
+}
+
+.moments > li strong {
+  color: var(--ink);
+  font-weight: 600;
+  opacity: 0.55;
+  transition: opacity 0.3s;
+}
+
+.moments > li span {
+  font-size: 0.92rem;
+}
+
+.moments > li.is-now {
+  border-left-color: var(--accent-fill);
+  color: var(--ink);
+}
+
+.moments > li.is-now strong,
+.moments > li:hover strong {
+  opacity: 1;
+}
+
+.moments > li:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.phone-display {
+  display: grid;
+  place-items: center;
+  border-radius: 1.4rem;
+  background: var(--panel);
+  padding: 4rem 2rem;
+}
+
+.phone-display .phone-scene {
+  width: min(100%, 25rem);
+}
+
+/* Why Rex: a row per point, what Rex does beside what kitchn does with it. */
+
+.why-rex {
+  padding-block: var(--section);
+}
+
+.why-rex-head h2 {
+  margin-top: 1.1rem;
+}
+
+.why-rex-head > p:last-child {
+  max-width: 36rem;
+  margin-top: 1.5rem;
+  color: var(--soft);
+  font-size: 1.07rem;
+}
+
+.rex-points {
+  list-style: none;
+  margin: 3rem 0 0;
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.rex-points > li {
+  display: grid;
+  gap: 0.6rem 3rem;
+  padding-block: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+@media (min-width: 60rem) {
+  .rex-points > li {
+    grid-template-columns: minmax(0, 4fr) minmax(0, 5fr) minmax(0, 5fr);
+    align-items: baseline;
+  }
+}
+
+.rex-points h3 {
+  font-size: 1.3rem;
+  letter-spacing: -0.03em;
+}
+
+.rex-points h3 a {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.rex-points h3 a:hover {
+  color: var(--accent);
+}
+
+.rex-points > li > p {
+  color: var(--soft);
+  font-size: 0.95rem;
+}
+
+.rex-points .rex-so {
+  color: var(--ink);
+}
+
+/* Install */
+
+.install {
+  padding-block: var(--section) 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2rem 4rem;
+}
+
+@media (min-width: 60rem) {
+  .install {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    align-items: start;
+  }
+}
+
+/* Grid items may shrink below their content: the build command scrolls
+   inside its box instead of widening the page. */
+.install > * {
+  min-width: 0;
+}
+
+.install-head h2 {
+  margin-top: 1.1rem;
+}
+
+.in-development {
+  margin-top: 1.5rem;
+  padding: 0.8rem 1rem;
+  border-left: 3px solid var(--accent-fill);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.agent-install {
+  padding: 1.25rem 1.25rem 1.4rem;
+  border-radius: 0.9rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.agent-install h3,
+.by-hand {
+  font-size: 1.1rem;
+  letter-spacing: -0.02em;
+}
+
+.agent-lede {
+  margin: 0.35rem 0 0.9rem;
+  color: var(--soft);
+  font-size: 0.92rem;
+}
+
+.by-hand {
+  margin: 2rem 0 1rem;
+}
+
+.steps {
+  margin: 0;
+  padding-left: 1.4rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  max-width: 46rem;
+}
+
+.steps > li {
+  padding-left: 0.4rem;
+}
+
+.steps li::marker {
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.command {
+  display: flex;
+  align-items: stretch;
+  margin-top: 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.command pre {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+}
+
+.or-build {
+  margin: 1rem 0 0;
+}
+
+.copy-button {
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  padding: 0 1.1rem;
+  cursor: pointer;
+}
+
+.copy-button:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.note {
+  margin-top: 1.25rem;
+  color: var(--soft);
+  font-size: 0.95rem;
+}
+
+/* Changelog */
+
+.changelog {
+  max-width: 44rem;
+  padding-block: 2rem 0;
+}
+
+.changelog h1 {
+  font-size: clamp(2rem, 1.6rem + 1.6vw, 2.75rem);
+  margin-bottom: 1rem;
+}
+
+.changelog h2 {
+  margin-top: 2.5rem;
+  font-size: 1.5rem;
+}
+
+.changelog.wrap > p {
+  color: var(--soft);
+}
+
+.changelog.wrap > ul > li {
+  margin-block: 0.4rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .button,
+  .top nav a {
+    transition:
+      background-color 120ms,
+      border-color 120ms;
+  }
+}

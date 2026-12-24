@@ -1,0 +1,14 @@
+  'Base' options main and release; 'Run the e2e tests?' header 'Tests' options
+  yes and no.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask  Base ✔   Tests   Submit
+
+  Run the e2e tests?
+  ❯ 1. yes
+       Run the end-to-end tests.
+    2. no
+       Skip the end-to-end tests.
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

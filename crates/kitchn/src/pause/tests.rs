@@ -1,0 +1,436 @@
+use std::cell::{Cell, RefCell};
+
+use super::*;
+use crate::load::Sample;
+
+/// A pane that records what it is told.
+struct FakePane {
+    open: bool,
+    said: RefCell<Vec<String>>,
+    closed: Cell<bool>,
+    /// Its prompt is covered.
+    covered: Cell<bool>,
+}
+
+impl FakePane {
+    fn new(open: bool) -> Self {
+        Self {
+            open,
+            said: RefCell::new(Vec::new()),
+            closed: Cell::new(false),
+            covered: Cell::new(false),
+        }
+    }
+}
+
+impl Pane for FakePane {
+    fn open(&self) -> Result<bool> {
+        Ok(self.open && !self.closed.get())
+    }
+    fn say(&self, text: &str) -> Result<Typed> {
+        if self.covered.get() {
+            return Ok(Typed::Busy(Busy::Dialog));
+        }
+        self.said.borrow_mut().push(text.to_owned());
+        Ok(Typed::Entered {
+            at: kitchn_core::now_utc_millis(),
+        })
+    }
+    fn close(&self) -> Result<()> {
+        self.closed.set(true);
+        Ok(())
+    }
+}
+
+fn cook(home: &Home, id: &str, created: &str) -> TaskMeta {
+    let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+        "id": id, "role": "cook", "repo": "acme/app", "root": "/r", "agent": "claude",
+        "worktree": "/w/app", "block": "block:1", "created_at": created
+    }))
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    meta
+}
+
+fn idle() -> Facts {
+    Facts {
+        turn_at: Some("2026-12-21T10:00:05.000Z".into()),
+        prompt_at: Some("2026-12-21T09:58:00.000Z".into()),
+        last_run: Some("2026-12-21T10:00:01.000Z".into()),
+        session: Some("sess-1234".into()),
+        ..Facts::default()
+    }
+}
+
+fn mid_turn() -> Facts {
+    Facts {
+        prompt_at: Some("2026-12-21T10:01:00.000Z".into()),
+        ..idle()
+    }
+}
+
+#[test]
+fn a_cook_idle_at_its_prompt_pauses_at_once() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let pane = FakePane::new(true);
+    let mut stopped = Vec::new();
+    let got = step(&home, &meta, &idle(), &pane, "load", false, &mut |m| {
+        stopped.push(m.id.to_string());
+        Ok(3)
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(got, Step::Paused);
+    assert!(pane.closed.get());
+    assert!(
+        pane.said.borrow().is_empty(),
+        "nothing typed into an idle cook"
+    );
+    assert_eq!(stopped, ["acme-i1"]);
+    let after = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    let p = Paused::of(&after).unwrap_or_else(|| unreachable!("paused"));
+    assert_eq!(
+        (p.why.as_str(), p.session.as_deref(), p.auto),
+        ("load", Some("sess-1234"), false)
+    );
+    // Its state reads paused, not failed, now its pane is gone.
+    let rex = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
+    assert_eq!(
+        kitchn_core::observe(&home, &after, &rex).ok(),
+        Some(kitchn_core::TaskState::Blocked("paused".into()))
+    );
+}
+
+#[test]
+fn a_cook_mid_turn_is_told_to_checkpoint_and_paused_once_that_turn_ends() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let meta = cook(&home, "acme-i2", "2026-12-21T09:00:00Z");
+    let pane = FakePane::new(true);
+    let mut builds = |_: &TaskMeta| -> Result<usize> { Ok(0) };
+    let first = step(&home, &meta, &mid_turn(), &pane, "load", true, &mut builds)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(first, Step::Asked);
+    assert_eq!(pane.said.borrow().as_slice(), [CHECKPOINT]);
+    let meta = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    let asked = Asked::of(&meta).unwrap_or_else(|| unreachable!("asked"));
+    assert!(asked.auto);
+    // Still mid-turn: it waits, and the order is typed only once.
+    let again = step(&home, &meta, &mid_turn(), &pane, "load", true, &mut builds)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(again, Step::Waiting);
+    assert_eq!(pane.said.borrow().len(), 1);
+    // A turn that ended before the order does not count, even idle.
+    let stale = step(&home, &meta, &idle(), &pane, "load", true, &mut builds)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(stale, Step::Waiting);
+    assert!(!pane.closed.get());
+    // The turn that took the order ends: paused, as the watcher's.
+    let done = Facts {
+        turn_at: Some("2099-01-01T00:00:00.000Z".into()),
+        prompt_at: Some("2099-01-01T00:00:00.000Z".into()),
+        ..idle()
+    };
+    let paused = step(&home, &meta, &done, &pane, "ignored", false, &mut builds)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(paused, Step::Paused);
+    let after = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(!after.extra.contains_key(PAUSE_ASKED));
+    assert_eq!(
+        Paused::of(&after).map(|p| (p.why, p.auto)),
+        Some(("load".into(), true))
+    );
+}
+
+#[test]
+fn a_covered_prompt_keeps_the_pause_pending_until_it_can_be_told() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let id = cook(&home, "acme-i7", "2026-12-21T09:00:00Z").id;
+    let pane = FakePane::new(true);
+    pane.covered.set(true);
+    let turn = |facts: &Facts| {
+        let meta = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        step(&home, &meta, facts, &pane, "load", true, &mut |_| Ok(0))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    };
+    let asked = || {
+        let meta = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        Asked::of(&meta).unwrap_or_else(|| unreachable!("pending"))
+    };
+    assert_eq!(turn(&mid_turn()), Step::Covered(Busy::Dialog));
+    let first = asked();
+    assert!(first.covered);
+    assert_eq!(turn(&mid_turn()), Step::Waiting);
+    assert_eq!(asked(), first, "bounded from the first try");
+    assert!(pane.said.borrow().is_empty());
+    // The card closes: told, once.
+    pane.covered.set(false);
+    assert_eq!(turn(&mid_turn()), Step::Asked);
+    assert!(!asked().covered);
+    assert_eq!(turn(&mid_turn()), Step::Waiting);
+    assert_eq!(pane.said.borrow().as_slice(), [CHECKPOINT]);
+}
+
+#[test]
+fn a_checkpoint_never_reached_gives_the_pause_up() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let mut meta = cook(&home, "acme-i3", "2026-12-21T09:00:00Z");
+    meta.extra.insert(
+        PAUSE_ASKED.into(),
+        serde_json::json!(Asked {
+            at: "2020-01-01T00:00:00.000Z".into(),
+            why: "load".into(),
+            auto: true,
+            covered: false
+        }),
+    );
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    let pane = FakePane::new(true);
+    let got = step(&home, &meta, &mid_turn(), &pane, "load", true, &mut |_| {
+        Ok(0)
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(got, Step::GaveUp);
+    assert!(!pane.closed.get());
+    let after = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(!after.extra.contains_key(PAUSE_ASKED) && !after.extra.contains_key(PAUSED));
+}
+
+#[test]
+fn questions_pushes_high_priority_and_closed_tabs_are_never_paused() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let meta = cook(&home, "acme-i4", "2026-12-21T09:00:00Z");
+    let refused = |facts: &Facts, meta: &TaskMeta, auto: bool, open: bool| {
+        let pane = FakePane::new(open);
+        let got = step(&home, meta, facts, &pane, "load", auto, &mut |_| {
+            unreachable!("nothing is stopped")
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!pane.closed.get() && pane.said.borrow().is_empty());
+        got
+    };
+    let question = Facts {
+        open_question: true,
+        ..idle()
+    };
+    assert!(
+        matches!(refused(&question, &meta, false, true), Step::Refused(w) if w.contains("open question"))
+    );
+    let push = Facts {
+        push_waiting: true,
+        ..idle()
+    };
+    assert!(matches!(refused(&push, &meta, true, true), Step::Refused(w) if w.contains("push")));
+    assert!(
+        matches!(refused(&idle(), &meta, false, false), Step::Refused(w) if w.contains("closed"))
+    );
+    let mut high = meta.clone();
+    high.extra
+        .insert(crate::load::PRIORITY.into(), "high".into());
+    assert!(matches!(refused(&idle(), &high, true, true), Step::Refused(w) if w.contains("high")));
+    // By hand, the owner may pause a high one.
+    assert_eq!(refusal(&high, &idle(), false), None);
+    let mut inspector = meta.clone();
+    inspector.role = Role::Inspector;
+    assert!(refusal(&inspector, &idle(), false).is_some());
+    // A cook whose conversation is not recorded is not paused, Codex or not.
+    let mut codex = meta;
+    codex.agent = kitchn_core::Agent::Codex;
+    assert_eq!(refusal(&codex, &idle(), true), None);
+    let unknown = Facts {
+        session: None,
+        ..idle()
+    };
+    assert!(matches!(refusal(&codex, &unknown, true), Some(w) if w.contains("not recorded")));
+    assert!(refusal(&meta_claude(), &unknown, false).is_some());
+}
+
+fn meta_claude() -> TaskMeta {
+    serde_json::from_value(serde_json::json!({
+        "id": "acme-i9", "role": "cook", "repo": "acme/app", "root": "/r", "agent": "claude",
+        "worktree": "/w/app", "block": "block:1"
+    }))
+    .unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+#[test]
+fn a_codex_cook_resumes_only_by_its_recorded_session() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let mut meta = cook(&home, "acme-i6", "2026-12-21T09:00:00Z");
+    meta.agent = kitchn_core::Agent::Codex;
+    let paused = |session: Option<&str>| {
+        serde_json::json!(Paused {
+            at: "2026-12-21T10:00:00Z".into(),
+            why: "load".into(),
+            session: session.map(str::to_owned),
+            auto: true
+        })
+    };
+    meta.extra.insert(PAUSED.into(), paused(None));
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(resume_with(&home, &meta, |_, _| unreachable!("never --last")).is_err());
+    let id = "01a288c0-9a5f-7230-a261-ac4276efc766";
+    meta.extra.insert(PAUSED.into(), paused(Some(id)));
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut seen = None;
+    resume_with(&home, &meta, |session, _| {
+        seen = session.map(str::to_owned);
+        Ok(())
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(seen.as_deref(), Some(id));
+}
+
+#[test]
+fn resume_reopens_the_recorded_conversation_with_its_note() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let mut meta = cook(&home, "acme-i5", "2026-12-21T09:00:00Z");
+    assert!(resume_with(&home, &meta, |_, _| unreachable!("not paused")).is_err());
+    meta.extra.insert(
+        PAUSED.into(),
+        serde_json::json!(Paused {
+            at: "2026-12-21T10:00:00Z".into(),
+            why: "load".into(),
+            session: Some("sess-1234".into()),
+            auto: true
+        }),
+    );
+    home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+    // A reopen that fails leaves it paused.
+    assert!(resume_with(&home, &meta, |_, _| bail!("rex is down")).is_err());
+    assert!(Paused::of(&home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"))).is_some());
+    let mut seen = None;
+    resume_with(&home, &meta, |session, note| {
+        seen = Some((session.map(str::to_owned), note.to_owned()));
+        Ok(())
+    })
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    assert_eq!(
+        seen,
+        Some((
+            Some("sess-1234".into()),
+            "You were paused for load at 2026-12-21T10:00:00Z; continue where you left off.".into()
+        ))
+    );
+    let after = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+    assert!(Paused::of(&after).is_none());
+}
+
+fn paused_at(id: &str, at: &str) -> TaskMeta {
+    let mut m: TaskMeta = serde_json::from_value(serde_json::json!({
+        "id": id, "role": "cook", "repo": "acme/app", "root": "/r", "agent": "claude"
+    }))
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    m.extra.insert(
+        PAUSED.into(),
+        serde_json::json!(Paused {
+            at: at.into(),
+            why: "load".into(),
+            session: None,
+            auto: true
+        }),
+    );
+    m
+}
+
+#[test]
+fn pauses_take_low_then_newest_and_resumes_take_the_oldest_pause() {
+    let c = |id: &str, p: Priority, at: &str| Candidate {
+        id: TaskId::new(id).unwrap_or_else(|e| unreachable!("{e}")),
+        priority: p,
+        created_at: at.into(),
+    };
+    let cooks = [
+        c("a", Priority::Normal, "2026-12-01T00:00:00Z"),
+        c("b", Priority::Normal, "2026-12-05T00:00:00Z"),
+        c("h", Priority::High, "2026-12-09T00:00:00Z"),
+    ];
+    assert_eq!(next_to_pause(&cooks).map(TaskId::as_str), Some("b"));
+    let with_low = [
+        cooks[0].clone(),
+        c("l", Priority::Low, "2026-11-01T00:00:00Z"),
+    ];
+    assert_eq!(next_to_pause(&with_low).map(TaskId::as_str), Some("l"));
+    assert_eq!(next_to_pause(&[cooks[2].clone()]), None, "never high");
+    let open = [
+        paused_at("acme-i8", "2026-12-21T10:05:00Z"),
+        paused_at("acme-i7", "2026-12-21T10:01:00Z"),
+        {
+            let mut m = paused_at("acme-i9", "x");
+            m.extra.remove(PAUSED);
+            m
+        },
+    ];
+    let order: Vec<&str> = resume_queue(&open)
+        .iter()
+        .map(|(m, _)| m.id.as_str())
+        .collect();
+    assert_eq!(order, ["acme-i7", "acme-i8"]);
+    assert_eq!(
+        mark(&open, &open[0]).as_deref(),
+        Some("paused: load since 10:05 · #2 to resume")
+    );
+    assert_eq!(mark(&open, &open[2]), None);
+}
+
+fn history(loads: &[(u64, u32)]) -> History {
+    let mut h = History::default();
+    for (at, milli) in loads {
+        h.push(Sample {
+            at: *at,
+            load_milli: *milli,
+            cores: 10,
+            memory: crate::load::Pressure::Normal,
+            free_disk: None,
+        });
+    }
+    h
+}
+
+#[test]
+fn the_minute_pauses_under_long_load_and_resumes_when_calm_with_room() {
+    let config = Config::default(); // threshold 150, slowdown after 3m: pause after 6m
+    let now = 100_000;
+    let over: Vec<(u64, u32)> = (0..6).map(|i| (now - 300 + i * 60, 20_000)).collect();
+    let h = history(&over);
+    assert_eq!(plan(&h, &config, now, false, false, 0), Plan::Pause);
+    assert_eq!(
+        plan(&h, &config, now, false, true, 0),
+        Plan::Nothing,
+        "one in flight"
+    );
+    let short = history(&over[3..]);
+    assert_eq!(
+        plan(&short, &config, now, false, false, 0),
+        Plan::Nothing,
+        "slowing first"
+    );
+    let calm = history(&[(now, 5_000)]);
+    assert_eq!(plan(&calm, &config, now, true, false, 2), Plan::Resume);
+    assert_eq!(
+        plan(&calm, &config, now, false, false, 2),
+        Plan::Nothing,
+        "no slot"
+    );
+    assert_eq!(
+        plan(&calm, &config, now, true, false, 0),
+        Plan::Nothing,
+        "none paused"
+    );
+    let middling = history(&[(now, 13_000)]);
+    assert_eq!(
+        plan(&middling, &config, now, true, false, 2),
+        Plan::Nothing,
+        "not calm yet"
+    );
+    assert_eq!(
+        plan(&History::default(), &config, now, true, false, 2),
+        Plan::Nothing
+    );
+}

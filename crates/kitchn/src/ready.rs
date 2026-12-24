@@ -1,0 +1,1320 @@
+//! Ready to land: a finished cook whose branch fast-forwards its target,
+//! with every commit signed and committed by the project's identity. Two
+//! triggers run `kitchn ready <task>` when a cook finishes: its own stop
+//! hook, once the turn's end is recorded ([`after_turn`]), and the watcher,
+//! when Rex shows it idle. Either may come first, and either alone is
+//! enough; the sous-chef is told once per head whichever does. Every result
+//! goes to watch.log, with why when nobody was told. The board and
+//! `kitchn status` show what it is ready for ([`ReadyFor`]).
+//!
+//! How the branch goes on depends on the project: through `kitchn land`, or
+//! through a pull request when the task has one or its target takes nothing
+//! else ([`Way`]). A pull request that already holds the work needs nothing,
+//! so nobody is told.
+//!
+//! kitchn moves no ref here and never lands or pushes on its own; that stays
+//! the sous-chef's, with the owner's approval.
+
+use std::collections::BTreeSet;
+use std::fmt::{self, Write as _};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+use kitchn_core::{Cause, Home, Mark, Observation, RexCli, Role, TaskId, TaskMeta, TaskState};
+
+use crate::change_head::ChangeState;
+use crate::change_work::{Files, Standing};
+use crate::code_host::CodeHost;
+use crate::outbox::{Key, Sender, Source};
+use crate::watch::{EventLevel, append_event};
+
+/// The record's mark: the head found ready to land (full SHA).
+pub const READY_HEAD: &str = "ready_head";
+
+/// The record's mark: the commit its target was at then (full SHA).
+pub const READY_TARGET: &str = "ready_target";
+
+/// The record's mark: what the head found ready goes on through, a
+/// [`ReadyFor`]; landing when it is not there.
+pub const READY_FOR: &str = "ready_for";
+
+/// What a finished branch is ready for, as the board and `status` say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReadyFor {
+    /// `kitchn land`.
+    Landing,
+    /// Its pull request, opened or updated.
+    PullRequest,
+}
+
+impl fmt::Display for ReadyFor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Landing => "ready to land",
+            Self::PullRequest => "ready for its pull request",
+        })
+    }
+}
+
+/// The most commits a branch ready to land may add: a longer one is never
+/// called ready, since not all of it would be checked.
+const MAX_COMMITS: usize = 500;
+
+/// A branch ready to land.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ready {
+    /// The branch's head.
+    pub head: String,
+    /// The ref it fast-forwards.
+    pub target: String,
+    /// The commit that ref is at.
+    pub target_sha: String,
+    /// How many commits it adds.
+    pub commits: usize,
+    /// The identity that signed and committed them.
+    pub email: String,
+}
+
+/// Why a cook's branch is not ready to land.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotReady {
+    /// The task is no cook.
+    Role(Role),
+    /// The cook has not finished: its state, and what decided it.
+    Unfinished(Observation),
+    /// Its record lacks this.
+    Unrecorded(&'static str),
+    /// Neither `origin/<base>` nor `<base>` names a commit.
+    NoTarget(String),
+    /// Its branch names no commit.
+    NoBranch(String),
+    /// The target has commits the branch lacks.
+    Behind {
+        /// The target.
+        target: String,
+        /// How many.
+        by: String,
+    },
+    /// The worktree has no `user.email`.
+    NoIdentity,
+    /// The branch adds nothing to the target.
+    NoCommits,
+    /// The branch adds more than [`MAX_COMMITS`].
+    TooMany,
+    /// This commit is not signed and committed by the project's identity.
+    Foreign(String),
+    /// Git failed.
+    Git(String),
+}
+
+impl fmt::Display for NotReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Role(role) => write!(f, "it is a {role}, not a cook"),
+            Self::Unfinished(seen) => write!(f, "it is {} ({seen})", seen.state),
+            Self::Unrecorded(what) => write!(f, "its record has no {what}"),
+            Self::NoTarget(base) => write!(f, "its target {base} names no commit"),
+            Self::NoBranch(branch) => write!(f, "its branch {branch} names no commit"),
+            Self::Behind { target, by } => {
+                write!(f, "{target} has {by} commit(s) its branch lacks")
+            }
+            Self::NoIdentity => f.write_str("its worktree has no user.email"),
+            Self::NoCommits => f.write_str("its branch adds no commit"),
+            Self::TooMany => write!(f, "its branch adds more than {MAX_COMMITS} commits"),
+            Self::Foreign(sha) => write!(
+                f,
+                "commit {sha} is not signed and committed by the project's identity"
+            ),
+            Self::Git(why) => write!(f, "git failed: {why}"),
+        }
+    }
+}
+
+/// How many commits `log` lists when each is signed (`%G?` G, or U: good,
+/// of unknown validity) by a key whose identity names `email` (`%GS`:
+/// the allowed signer's principal, or a GPG key's user id) and committed
+/// as `email`; why not when one is not, or there are none or too many.
+/// `log` is `git log --format=%H%x09%G?%x09%ce%x09%GS`.
+fn commits_ok(log: &str, email: &str) -> Result<usize, NotReady> {
+    let mut n = 0_usize;
+    let email = email.to_ascii_lowercase();
+    for line in log.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.split('\t');
+        let sha = parts.next().unwrap_or_default();
+        let foreign = || NotReady::Foreign(sha.chars().take(8).collect());
+        let (Some(sig), Some(committer), Some(signer)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(foreign());
+        };
+        let signer = signer.to_ascii_lowercase();
+        let signer_is = signer == email || signer.contains(&format!("<{email}>"));
+        if !matches!(sig, "G" | "U") || !committer.eq_ignore_ascii_case(&email) || !signer_is {
+            return Err(foreign());
+        }
+        n = n.saturating_add(1);
+    }
+    match n {
+        0 => Err(NotReady::NoCommits),
+        n if n > MAX_COMMITS => Err(NotReady::TooMany),
+        n => Ok(n),
+    }
+}
+
+fn git(wt: &Path, args: &[&str]) -> Result<String, NotReady> {
+    crate::repo::run("git", args, Some(wt))
+        .map(|s| s.trim().to_owned())
+        .map_err(|e| NotReady::Git(format!("{e:#}")))
+}
+
+/// The commit `rev` names in `wt`, if any.
+fn commit_of(wt: &Path, rev: &str) -> Option<String> {
+    git(
+        wt,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .ok()
+    .filter(|h| !h.is_empty())
+}
+
+/// The ref `base` names locally, and its commit: `origin/<base>` when there
+/// is one, else `base` itself.
+fn target_ref(wt: &Path, base: &str) -> Option<(String, String)> {
+    let remote = (!base.starts_with("origin/")).then(|| format!("origin/{base}"));
+    remote
+        .into_iter()
+        .chain(std::iter::once(base.to_owned()))
+        .find_map(|r| commit_of(wt, &r).map(|sha| (r, sha)))
+}
+
+/// Whether `meta`'s branch is ready to land, read from git in its worktree.
+///
+/// # Errors
+/// Why it is not, or what could not be read.
+pub fn check(meta: &TaskMeta) -> Result<Ready, NotReady> {
+    let wt = meta
+        .worktree
+        .as_deref()
+        .ok_or(NotReady::Unrecorded("worktree"))?;
+    let branch = meta
+        .branch
+        .as_deref()
+        .ok_or(NotReady::Unrecorded("branch"))?;
+    let base = meta.extra_str("base").ok_or(NotReady::Unrecorded("base"))?;
+    let (target, target_sha) = target_ref(wt, &base).ok_or(NotReady::NoTarget(base))?;
+    let head = crate::pipeline::branch_head(wt, Some(branch))
+        .ok_or_else(|| NotReady::NoBranch(branch.to_owned()))?;
+    let by = git(
+        wt,
+        &["rev-list", "--count", &format!("{head}..{target_sha}")],
+    )?;
+    if by != "0" {
+        return Err(NotReady::Behind { target, by });
+    }
+    // Unset, git fails without a word.
+    let email = git(wt, &["config", "user.email"])
+        .ok()
+        .filter(|e| !e.is_empty())
+        .ok_or(NotReady::NoIdentity)?;
+    let log = git(
+        wt,
+        &[
+            "log",
+            // One past the limit, so a longer branch is seen as such.
+            &format!("--max-count={}", MAX_COMMITS.saturating_add(1)),
+            "--format=%H%x09%G?%x09%ce%x09%GS",
+            &format!("{target_sha}..{head}"),
+        ],
+    )?;
+    let commits = commits_ok(&log, &email)?;
+    Ok(Ready {
+        head,
+        target,
+        target_sha,
+        commits,
+        email,
+    })
+}
+
+/// How a ready branch goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Way {
+    /// Through `kitchn land`.
+    Land,
+    /// Through a pull request.
+    Change(Pull),
+    /// Its pull request already holds this work: nothing to do.
+    Held(u64),
+    /// Onto another base first, for this reason.
+    Rebase(String),
+    /// Whether its target takes only pull requests could not be read.
+    Unknown(String),
+}
+
+/// The pull request a ready branch goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pull {
+    /// It has none yet.
+    New,
+    /// It has none yet, and goes on top of another branch's.
+    Stacked {
+        /// The branch it goes into.
+        base: String,
+        /// The pull requests under it, lowest first; empty when that branch
+        /// has none.
+        below: Vec<u64>,
+        /// The cook's own branch.
+        branch: String,
+    },
+    /// It has this one, without this work.
+    At {
+        /// Its number.
+        number: u64,
+        /// Open, merged or closed.
+        state: ChangeState,
+    },
+    /// It has this one, which could not be read.
+    Unread {
+        /// Its number.
+        number: u64,
+        /// Why.
+        why: String,
+    },
+}
+
+impl fmt::Display for Pull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::Stacked {
+            base,
+            below,
+            branch,
+        } = self
+        {
+            let numbers: Vec<String> = below.iter().map(u64::to_string).collect();
+            return match below.last() {
+                Some(top) => write!(
+                    f,
+                    "It is stacked on #{top}: push {branch}, open its pull request with --base {base}, then gh stack link {} {branch}",
+                    numbers.join(" ")
+                ),
+                None => write!(
+                    f,
+                    "It is stacked on {base}, which has no open pull request kitchn knows: open that one first, then this one with --base {base}, and gh stack link {base} {branch}"
+                ),
+            };
+        }
+        f.write_str("Open or update its pull request")?;
+        match self {
+            Self::New | Self::Stacked { .. } => Ok(()),
+            Self::At { number, state } => {
+                write!(f, " (#{number} is {state}, without this work)")
+            }
+            Self::Unread { number, why } => {
+                write!(f, " (#{number}, which kitchn could not read: {why})")
+            }
+        }
+    }
+}
+
+/// How `meta`'s `ready` branch goes on, as `host` tells. The copy `home`
+/// shares is enough to see that a pull request holds the work.
+#[must_use]
+pub fn way(home: &Home, host: &CodeHost, meta: &TaskMeta, ready: &Ready) -> Way {
+    let copy = crate::change_work::shared(home, host);
+    if let Some(number) = crate::change_work::number_of(copy.as_ref(), host, meta) {
+        let standing = meta
+            .worktree
+            .as_deref()
+            .context("it has no worktree")
+            .and_then(|wt| {
+                let held = |s: &Standing| s.files == Files::Same;
+                crate::change_work::standing_from(
+                    copy.as_ref(),
+                    held,
+                    host,
+                    number,
+                    wt,
+                    &ready.head,
+                )
+            });
+        return match standing {
+            Ok(Standing {
+                files: Files::Same, ..
+            }) => Way::Held(number),
+            Ok(Standing {
+                files: Files::Differ,
+                state,
+                ..
+            }) => Way::Change(Pull::At { number, state }),
+            Err(e) => Way::Change(Pull::Unread {
+                number,
+                why: crate::change_work::reason(&format!("{e:#}")),
+            }),
+        };
+    }
+    let base = ready
+        .target
+        .strip_prefix("origin/")
+        .unwrap_or(&ready.target);
+    // On top of an unmerged branch: landing would push onto it.
+    if let (CodeHost::GitHub { .. }, Some(stack)) = (host, crate::stack::of(meta)) {
+        return Way::Change(Pull::Stacked {
+            below: crate::stack::below(copy.as_ref(), &stack),
+            base: stack.branch,
+            branch: meta.branch.clone().unwrap_or_default(),
+        });
+    }
+    match crate::change_work::only_by_change(host, base) {
+        Ok(true) => Way::Change(Pull::New),
+        Ok(false) => Way::Land,
+        Err(e) => Way::Unknown(crate::change_work::reason(&format!("{e:#}"))),
+    }
+}
+
+/// The line for the sous-chef; `None` when there is nothing to do.
+#[must_use]
+pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
+    let (what, next) = match way {
+        Way::Held(_) => return None,
+        Way::Land => (
+            "ready to land",
+            "Take it through kitchn land now; kitchn lands nothing on its own.".to_owned(),
+        ),
+        Way::Change(pull) => (
+            "ready for its pull request",
+            format!("{pull}; kitchn pushes nothing on its own."),
+        ),
+        Way::Rebase(why) => (
+            "done but to rebase first",
+            format!(
+                "{why}: have it run kitchn rebase {} (kitchn tell), or run that yourself, then open its pull request.",
+                meta.id
+            ),
+        ),
+        Way::Unknown(why) => (
+            "ready to land",
+            format!(
+                "Take it through kitchn land, or open its pull request if {} takes only those (kitchn could not tell: {why}).",
+                ready.target
+            ),
+        ),
+    };
+    let id = &meta.id;
+    let branch = meta.branch.as_deref().unwrap_or_default();
+    let short: String = ready.head.chars().take(8).collect();
+    let n = ready.commits;
+    let s = if n == 1 { "" } else { "s" };
+    Some(format!(
+        "kitchn: {id} is {what}: {branch} at {short} fast-forwards {}, {n} commit{s} signed by {}, its last order done. {next}",
+        ready.target, ready.email
+    ))
+}
+
+/// The key a ready head is told under: once per task, head and the `pulls`
+/// its advice names, so that a new overlap is told.
+///
+/// # Errors
+/// Never in practice: the key is hex digits.
+pub fn key(task: &TaskId, head: &str, pulls: &BTreeSet<u64>) -> Result<Key> {
+    let mut of = format!("ready\0{task}\0{head}");
+    for n in pulls {
+        // Writing to a String does not fail.
+        let _ = write!(of, "\0{n}");
+    }
+    Key::once(&of)
+}
+
+/// What the board shows `meta` ready for in `state`: only when finished, not
+/// settled, its branch and its target still where they were when it was
+/// found ready (`heads` reads them: branch head, target commit).
+#[must_use]
+pub fn shown_with(
+    meta: &TaskMeta,
+    state: &TaskState,
+    heads: impl FnOnce(&TaskMeta) -> Option<(String, String)>,
+) -> Option<ReadyFor> {
+    let (head, target) = (meta.extra_str(READY_HEAD)?, meta.extra_str(READY_TARGET)?);
+    let ready = *state == TaskState::Done
+        && !crate::lane::record_settles(meta)
+        && heads(meta).is_some_and(|(h, t)| h == head && t == target);
+    ready.then(|| {
+        meta.extra
+            .get(READY_FOR)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(ReadyFor::Landing)
+    })
+}
+
+/// [`shown_with`], read from git in the cook's worktree.
+#[must_use]
+pub fn shown(meta: &TaskMeta, state: &TaskState) -> Option<ReadyFor> {
+    shown_with(meta, state, |m| {
+        let wt = m.worktree.as_deref()?;
+        let head = crate::pipeline::branch_head(wt, m.branch.as_deref())?;
+        let (_, target) = target_ref(wt, &m.extra_str("base")?)?;
+        Some((head, target))
+    })
+}
+
+/// Whether a cook seen as `seen` has finished. `turn_over`: its stop hook
+/// recorded its last turn's end, and no turn started since. Rex may still
+/// say working then, as its own look at the agent can come after the hook.
+fn finished(seen: &Observation, turn_over: bool) -> bool {
+    let rex_lags = matches!(&seen.cause, Cause::RexStatus(s) if s == "working")
+        && matches!(seen.result, Mark::Final | Mark::MarkedDone);
+    seen.state == TaskState::Done || (turn_over && rex_lags)
+}
+
+/// Whether the last turn `id`'s agent started has a recorded end.
+fn turn_over(home: &Home, id: &TaskId) -> bool {
+    crate::hook::last_turn(home, id).is_some_and(|turn| {
+        crate::hook::last_prompt_at(home, id)
+            .is_none_or(|prompt| crate::hook::later_than(&turn.at, &prompt))
+    })
+}
+
+/// What one `kitchn ready` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// Not ready: nobody told.
+    Skipped(NotReady),
+    /// Ready, how it goes on, and what became of the notice.
+    Ready {
+        head: String,
+        way: Way,
+        notice: Notice,
+    },
+}
+
+/// What became of a notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// Typed into the sous-chef's tab.
+    Told,
+    /// Typed there before.
+    Already,
+    /// In its outbox, typed once it can take it.
+    Queued,
+    /// The sous-chef is off.
+    Off,
+    /// Nothing to tell: its pull request holds the work.
+    Needless,
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Skipped(why) => write!(f, "not ready to land: {why}"),
+            Self::Ready { head, way, notice } => {
+                let short: String = head.chars().take(8).collect();
+                let ready = match way {
+                    Way::Land => format!("ready to land at {short}"),
+                    Way::Unknown(why) => {
+                        format!("ready to land at {short} (branch rules unread: {why})")
+                    }
+                    Way::Change(_) => format!("ready for its pull request at {short}"),
+                    Way::Held(n) => format!("pull request #{n} holds {short}"),
+                    Way::Rebase(why) => format!("to rebase first at {short} ({why})"),
+                };
+                let what = match notice {
+                    Notice::Told => "sous-chef told",
+                    Notice::Already => "sous-chef told before",
+                    Notice::Queued => "notice waits in the sous-chef's outbox",
+                    Notice::Off => "nobody told: the sous-chef is off",
+                    Notice::Needless => "nobody told",
+                };
+                write!(f, "{ready}: {what}")
+            }
+        }
+    }
+}
+
+/// Tells the sous-chef of `meta`'s project `text` under `key`. The line is
+/// kept in its outbox first: two triggers at once type it once, and a
+/// sous-chef that is closed or starting gets it later.
+pub(crate) fn tell(
+    home: &Home,
+    meta: &TaskMeta,
+    key: &Key,
+    from: Source,
+    text: &str,
+) -> Result<Notice> {
+    let name = crate::sous::project_name(home, &meta.root)?;
+    let sous = crate::sous::Sous::new(home, &name);
+    if crate::outbox::was_delivered(&sous, key) {
+        return Ok(Notice::Already);
+    }
+    if !crate::sous::queue(&meta.root, key, &Sender::Kitchn(from), text)? {
+        return Ok(Notice::Off);
+    }
+    crate::sous::deliver_queued(&meta.root).context("the notice waits in the outbox")?;
+    Ok(if crate::outbox::waiting(&sous, key) {
+        Notice::Queued
+    } else {
+        Notice::Told
+    })
+}
+
+/// `way` as the look at the other open pull requests leaves it, and what the
+/// line adds, with the pull requests that names.
+fn compared(way: Way, checked: crate::stack::Checked) -> (Way, Option<String>, BTreeSet<u64>) {
+    use crate::stack::Checked;
+    match checked {
+        Checked::Clear => (way, None, BTreeSet::new()),
+        Checked::Rebase(why) => (Way::Rebase(why), None, BTreeSet::new()),
+        Checked::Advice { what, pulls } => {
+            let note = format!(" {what}. Nothing waits on that.");
+            (way, Some(note), pulls)
+        }
+        Checked::Unread(why) => {
+            let note = format!(
+                " Its files could not be compared with the open pull requests' ({why}); nothing waits on that."
+            );
+            (way, Some(note), BTreeSet::new())
+        }
+    }
+}
+
+/// Decides whether `id` is ready and marks its record with the head found
+/// (or clears the mark), all under the record's lock: two triggers can
+/// overlap, and an older `look` at the cook must not clear what a newer one
+/// marked. The record as saved, and the decision.
+fn mark(
+    home: &Home,
+    id: &TaskId,
+    look: impl FnOnce(&TaskMeta) -> Result<Observation>,
+) -> Result<(TaskMeta, Result<Ready, NotReady>)> {
+    let held = home.lock()?;
+    let meta = home.load(id)?;
+    let ready = if meta.role == Role::Cook {
+        // Read before Rex: a turn that starts meanwhile shows as working
+        // with its order newer than the report.
+        let over = turn_over(home, id);
+        let seen = look(&meta)?;
+        if finished(&seen, over) {
+            check(&meta)
+        } else {
+            Err(NotReady::Unfinished(seen))
+        }
+    } else {
+        Err(NotReady::Role(meta.role))
+    };
+    let (meta, ()) = home.update_held(&held, id, |m| {
+        if let Ok(r) = &ready {
+            // How another head went on says nothing of this one.
+            if m.extra_str(READY_HEAD).as_ref() != Some(&r.head) {
+                m.extra.remove(READY_FOR);
+            }
+            m.extra.insert(READY_HEAD.into(), r.head.clone().into());
+            m.extra
+                .insert(READY_TARGET.into(), r.target_sha.clone().into());
+        } else {
+            clear(m);
+        }
+    })?;
+    Ok((meta, ready))
+}
+
+/// Marks `id`'s record ([`mark`]) and, when it is ready, tells its
+/// sous-chef, with the record's lock let go.
+fn settle(home: &Home, id: &TaskId) -> Result<Outcome> {
+    let (meta, ready) = mark(home, id, |meta| {
+        Ok(kitchn_core::observe_why(home, meta, &RexCli::from_env())?)
+    })?;
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(why) => return Ok(Outcome::Skipped(why)),
+    };
+    // Asked with the lock let go: the code host may be slow.
+    let host = crate::ci::host_for(home, &meta);
+    let (way, note, pulls) = match way(home, &host, &meta, &ready) {
+        Way::Held(n) => (Way::Held(n), None, BTreeSet::new()),
+        way => compared(way, crate::stack::check(home, &host, &meta)),
+    };
+    match &way {
+        // Not read this time: what an earlier check of this head found stays.
+        Way::Unknown(_) => {}
+        Way::Land => goes_on(home, id, &ready.head, Some(ReadyFor::Landing))?,
+        Way::Change(_) => goes_on(home, id, &ready.head, Some(ReadyFor::PullRequest))?,
+        Way::Held(_) | Way::Rebase(_) => goes_on(home, id, &ready.head, None)?,
+    }
+    // The rebase may leave the head as it is: its line is not the last one.
+    let key = match &way {
+        Way::Rebase(_) => Key::once(&format!("ready-rebase\0{id}\0{}", ready.head))?,
+        Way::Land | Way::Unknown(_) | Way::Change(_) | Way::Held(_) => {
+            key(id, &ready.head, &pulls)?
+        }
+    };
+    let notice = match line(&meta, &ready, &way) {
+        Some(text) => {
+            let text = text + &note.unwrap_or_default();
+            tell(home, &meta, &key, Source::Run, &text)?
+        }
+        None => Notice::Needless,
+    };
+    Ok(Outcome::Ready {
+        head: ready.head,
+        way,
+        notice,
+    })
+}
+
+/// Marks what `head` is ready for; with `None`, its pull request holds the
+/// work already or it must be rebased first, the mark goes. A head marked
+/// since keeps its own.
+fn goes_on(home: &Home, id: &TaskId, head: &str, to: Option<ReadyFor>) -> Result<()> {
+    let to = to.map(serde_json::to_value).transpose()?;
+    home.update(id, |m| {
+        if m.extra_str(READY_HEAD).as_deref() == Some(head) {
+            match to {
+                Some(to) => {
+                    m.extra.insert(READY_FOR.into(), to);
+                }
+                None => clear(m),
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Clears the marks of a ready head.
+fn clear(m: &mut TaskMeta) {
+    for mark in [READY_HEAD, READY_TARGET, READY_FOR] {
+        m.extra.remove(mark);
+    }
+}
+
+/// `kitchn ready <task>`: when the cook has finished and its branch is
+/// ready to land, records the head and tells its sous-chef once; else
+/// clears the mark. What came of it is printed and kept in watch.log: its
+/// callers run it detached, where nobody reads its output.
+///
+/// # Errors
+/// When the task or its state cannot be read, the record not written or
+/// the sous-chef not reached.
+pub fn run(task: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    let outcome = TaskId::new(task)
+        .map_err(anyhow::Error::from)
+        .and_then(|id| settle(&home, &id));
+    let (level, text) = match &outcome {
+        Ok(o) => (EventLevel::Info, format!("kitchn ready {task}: {o}")),
+        Err(e) => (
+            EventLevel::Warn,
+            format!("kitchn ready {task} failed: {e:#}"),
+        ),
+    };
+    if let Err(e) = append_event(&home, level, &text) {
+        eprintln!("kitchn: watch.log: {e:#}");
+    }
+    println!("{task}: {}", outcome?);
+    Ok(())
+}
+
+/// Runs `kitchn ready` for cook `id`, whose turn's end was just recorded,
+/// without waiting for it: a stop hook must not hold its agent. It runs the
+/// kitchn installed now, so it works beside a watcher started by an older
+/// one.
+pub fn after_turn(home: &Home, id: &TaskId) {
+    use std::os::unix::process::CommandExt as _;
+    let started = Command::new(crate::launch::kitchn_exe())
+        .args(["ready", id.as_str()])
+        .current_dir(home.root())
+        .env("KR_HOME", home.root())
+        // It speaks for kitchn, not for the cook's pane.
+        .env_remove("KR_TASK")
+        .env_remove("KR_SESSION")
+        .env_remove("REX_BLOCK")
+        .env_remove("REX_SESSION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own group: ending the agent's does not end it.
+        .process_group(0)
+        .spawn();
+    if let Err(e) = started {
+        // A hook says nothing to its agent; the log is where this is read.
+        let _ = append_event(
+            home,
+            EventLevel::Warn,
+            &format!("kitchn ready {id} did not start: {e}"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        crate::repo::run("git", args, Some(dir))
+            .unwrap_or_else(|e| unreachable!("git {args:?}: {e}"))
+            .trim()
+            .to_owned()
+    }
+
+    fn cook(wt: &Path) -> TaskMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": "acme-1", "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude",
+            "worktree": wt, "branch": "dana/feature", "base": "main",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    /// A repository on `main` and a branch `dana/feature` with one commit,
+    /// committed by `committer`; commits are unsigned (no key in tests).
+    fn repo(dir: &Path, committer: &str) {
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.name", "Dana"]);
+        git_in(dir, &["config", "user.email", "dana@acme.test"]);
+        git_in(dir, &["config", "commit.gpgsign", "false"]);
+        git_in(dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git_in(dir, &["checkout", "-q", "-b", "dana/feature"]);
+        let id = format!("user.email={committer}");
+        git_in(
+            dir,
+            &["-c", &id, "commit", "-q", "--allow-empty", "-m", "feat: x"],
+        );
+    }
+
+    /// [`repo`] in `tmp`, its commit signed by dana's key: the checkout, the
+    /// allowed signers' file and dana's public key.
+    fn signed_repo(tmp: &Path) -> (PathBuf, PathBuf, String) {
+        let dir = tmp.join("repo");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let key = tmp.join("key");
+        crate::repo::run(
+            "ssh-keygen",
+            &[
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "test",
+                "-f",
+                &key.to_string_lossy(),
+            ],
+            None,
+        )
+        .unwrap_or_else(|e| unreachable!("ssh-keygen: {e}"));
+        let public = std::fs::read_to_string(key.with_extension("pub"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let signers = tmp.join("allowed_signers");
+        std::fs::write(&signers, format!("dana@acme.test {public}"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        repo(&dir, "dana@acme.test");
+        for (k, v) in [
+            ("gpg.format", "ssh".to_owned()),
+            ("user.signingkey", key.display().to_string()),
+            ("gpg.ssh.allowedSignersFile", signers.display().to_string()),
+        ] {
+            git_in(&dir, &["config", k, &v]);
+        }
+        git_in(
+            &dir,
+            &[
+                "commit",
+                "-q",
+                "-S",
+                "--amend",
+                "--allow-empty",
+                "-m",
+                "feat: x",
+            ],
+        );
+        (dir, signers, public)
+    }
+
+    #[test]
+    fn a_signed_fast_forward_by_the_project_identity_is_ready() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (dir, signers, public) = signed_repo(tmp.path());
+        let head = git_in(&dir, &["rev-parse", "dana/feature"]);
+        assert_eq!(
+            check(&cook(&dir)),
+            Ok(Ready {
+                head,
+                target: "main".into(),
+                target_sha: git_in(&dir, &["rev-parse", "main"]),
+                commits: 1,
+                email: "dana@acme.test".into(),
+            })
+        );
+        // Signed by another key, still committed as dana: not ready.
+        let other = tmp.path().join("other");
+        crate::repo::run(
+            "ssh-keygen",
+            &[
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "o",
+                "-f",
+                &other.to_string_lossy(),
+            ],
+            None,
+        )
+        .unwrap_or_else(|e| unreachable!("ssh-keygen: {e}"));
+        let other_pub = std::fs::read_to_string(other.with_extension("pub"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(
+            &signers,
+            format!("dana@acme.test {public}mallory@acme.test {other_pub}"),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let signing = format!("user.signingkey={}", other.display());
+        git_in(
+            &dir,
+            &[
+                "-c",
+                &signing,
+                "commit",
+                "-q",
+                "-S",
+                "--amend",
+                "--allow-empty",
+                "-m",
+                "feat: x",
+            ],
+        );
+        let foreign = git_in(&dir, &["rev-parse", "--short=8", "dana/feature"]);
+        assert_eq!(check(&cook(&dir)), Err(NotReady::Foreign(foreign)));
+    }
+
+    #[test]
+    fn signed_commits_by_the_project_identity_are_required() {
+        let email = "dana@acme.test";
+        let good =
+            "a\tG\tdana@acme.test\tdana@acme.test\nb\tU\tDANA@acme.test\tDana <dana@acme.test>\n";
+        assert_eq!(commits_ok(good, email), Ok(2));
+        for (log, why) in [
+            ("a\tN\tdana@acme.test\t\n", "unsigned"),
+            ("a\tB\tdana@acme.test\tdana@acme.test\n", "bad signature"),
+            (
+                "a\tG\tother@acme.test\tdana@acme.test\n",
+                "another committer",
+            ),
+            (
+                "a\tG\tdana@acme.test\tother@acme.test\n",
+                "signed by another key",
+            ),
+            (
+                "a\tG\tdana@acme.test\tmallory-dana@acme.test\n",
+                "a look-alike signer",
+            ),
+            ("a\tG\tdana@acme.test\n", "no signer column"),
+        ] {
+            assert_eq!(
+                commits_ok(log, email),
+                Err(NotReady::Foreign("a".into())),
+                "{why}"
+            );
+        }
+        assert_eq!(commits_ok("", email), Err(NotReady::NoCommits));
+        assert_eq!(
+            commits_ok("garbage", email),
+            Err(NotReady::Foreign("garbage".into()))
+        );
+        let line = "a\tG\tdana@acme.test\tdana@acme.test\n";
+        assert_eq!(
+            commits_ok(&line.repeat(MAX_COMMITS), email),
+            Ok(MAX_COMMITS)
+        );
+        assert_eq!(
+            commits_ok(&line.repeat(MAX_COMMITS + 1), email),
+            Err(NotReady::TooMany),
+            "past the limit, not every commit was looked at"
+        );
+    }
+
+    #[test]
+    fn an_unsigned_or_diverged_branch_is_not_ready_and_nothing_is_written() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = tmp.path();
+        repo(dir, "dana@acme.test");
+        let before = git_in(dir, &["rev-parse", "dana/feature"]);
+        // Fast-forwards main, but its commit is unsigned.
+        assert_eq!(
+            check(&cook(dir)),
+            Err(NotReady::Foreign(before.chars().take(8).collect()))
+        );
+        // main moved: no fast-forward either.
+        git_in(dir, &["checkout", "-q", "main"]);
+        git_in(dir, &["commit", "-q", "--allow-empty", "-m", "other"]);
+        assert_eq!(
+            check(&cook(dir)),
+            Err(NotReady::Behind {
+                target: "main".into(),
+                by: "1".into()
+            })
+        );
+        assert_eq!(
+            git_in(dir, &["rev-parse", "dana/feature"]),
+            before,
+            "read only"
+        );
+        // No base recorded: nothing to compare against.
+        let mut no_base = cook(dir);
+        no_base.extra.remove("base");
+        assert_eq!(check(&no_base), Err(NotReady::Unrecorded("base")));
+        let mut gone = cook(dir);
+        gone.extra.insert("base".into(), "nowhere".into());
+        assert_eq!(check(&gone), Err(NotReady::NoTarget("nowhere".into())));
+    }
+
+    fn seen(state: TaskState, rex: &str, result: Mark) -> Observation {
+        Observation {
+            state,
+            cause: Cause::RexStatus(rex.into()),
+            result,
+        }
+    }
+
+    #[test]
+    fn a_recorded_turn_end_outranks_only_a_lagging_working_status() {
+        let working = |result| seen(TaskState::Working, "working", result);
+        // Rex's own word is enough, turn recorded or not.
+        assert!(finished(&seen(TaskState::Done, "idle", Mark::Final), false));
+        // The hook ran before Rex noticed the end.
+        assert!(finished(&working(Mark::Final), true));
+        assert!(!finished(&working(Mark::Final), false), "a turn is on");
+        for result in [Mark::Missing, Mark::Draft, Mark::BeforeNewWork] {
+            assert!(!finished(&working(result), true), "{result}");
+        }
+        let blocked = seen(
+            TaskState::Blocked("permission".into()),
+            "blocked",
+            Mark::Final,
+        );
+        assert!(!finished(&blocked, true));
+        assert!(!finished(
+            &seen(TaskState::Failed, "error", Mark::Final),
+            true
+        ));
+    }
+
+    #[test]
+    fn a_turn_is_over_only_once_its_own_end_is_recorded() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let id = TaskId::new("acme-1").unwrap_or_else(|e| unreachable!("{e}"));
+        let dir = home.task_dir(&id);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let put = |file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        assert!(!turn_over(&home, &id), "no turn ended yet");
+        put(
+            "turn.json",
+            r#"{"at":"2026-12-22T10:00:05.000Z","message":"Done."}"#,
+        );
+        assert!(turn_over(&home, &id), "no prompt recorded");
+        put("prompt.at", "2026-12-22T10:00:01.000Z");
+        assert!(turn_over(&home, &id));
+        put("prompt.at", "2026-12-22T10:00:05.001Z");
+        assert!(!turn_over(&home, &id), "a turn started since");
+    }
+
+    #[test]
+    fn an_older_check_cannot_clear_a_newer_mark() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (dir, _, _) = signed_repo(tmp.path());
+        let home = Home::new(tmp.path().join("home"));
+        let cook = cook(&dir);
+        let id = cook.id.clone();
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let (looked, look_done) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            // Looks while the cook works, and is slow to go on.
+            let older = s.spawn(|| {
+                mark(&home, &id, move |_| {
+                    let _ = looked.send(());
+                    let _ = wait.recv();
+                    Ok(seen(TaskState::Working, "working", Mark::Final))
+                })
+            });
+            look_done.recv().unwrap_or_else(|e| unreachable!("{e}"));
+            // Nobody can mark the record between its look and its write.
+            assert!(
+                home.try_lock(Duration::ZERO)
+                    .is_ok_and(|held| held.is_none())
+            );
+            let newer = s.spawn(|| {
+                mark(&home, &id, |_| {
+                    Ok(seen(TaskState::Done, "idle", Mark::Final))
+                })
+            });
+            let _ = go_on.send(());
+            let older = older.join().ok().and_then(Result::ok);
+            assert!(matches!(older, Some((_, Err(NotReady::Unfinished(_))))));
+            let newer = newer.join().ok().and_then(Result::ok);
+            assert!(matches!(newer, Some((_, Ok(_)))));
+        });
+        let head = git_in(&dir, &["rev-parse", "dana/feature"]);
+        let saved = home.load(&id).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(saved.extra_str(READY_HEAD), Some(head));
+    }
+
+    #[test]
+    fn a_stacked_branch_goes_on_top_of_every_pull_request_below() {
+        let on = |below: &[u64]| {
+            Pull::Stacked {
+                base: "dana/lower".into(),
+                below: below.to_vec(),
+                branch: "dana/upper".into(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            on(&[5, 7]),
+            "It is stacked on #7: push dana/upper, open its pull request with --base dana/lower, then gh stack link 5 7 dana/upper"
+        );
+        assert_eq!(
+            on(&[]),
+            "It is stacked on dana/lower, which has no open pull request kitchn knows: open that one first, then this one with --base dana/lower, and gh stack link dana/lower dana/upper"
+        );
+    }
+
+    #[test]
+    fn a_result_says_why_nobody_was_told() {
+        let skipped = |why| Outcome::Skipped(why).to_string();
+        assert_eq!(
+            skipped(NotReady::Unfinished(seen(
+                TaskState::Working,
+                "working",
+                Mark::Draft
+            ))),
+            "not ready to land: it is working (rex status working, draft report)"
+        );
+        assert_eq!(
+            skipped(NotReady::Behind {
+                target: "origin/main".into(),
+                by: "2".into()
+            }),
+            "not ready to land: origin/main has 2 commit(s) its branch lacks"
+        );
+        assert_eq!(
+            Outcome::Ready {
+                head: "0123456789abcdef".into(),
+                way: Way::Land,
+                notice: Notice::Queued
+            }
+            .to_string(),
+            "ready to land at 01234567: notice waits in the sous-chef's outbox"
+        );
+        assert_eq!(
+            Outcome::Ready {
+                head: "0123456789abcdef".into(),
+                way: Way::Held(12),
+                notice: Notice::Needless
+            }
+            .to_string(),
+            "pull request #12 holds 01234567: nobody told"
+        );
+    }
+
+    #[test]
+    fn the_notice_names_the_head_target_and_identity_once_per_head() {
+        let meta = cook(Path::new("/w"));
+        let ready = Ready {
+            head: "0123456789abcdef0123456789abcdef01234567".into(),
+            target: "origin/main".into(),
+            target_sha: "f".repeat(40),
+            commits: 3,
+            email: "dana@acme.test".into(),
+        };
+        assert_eq!(
+            line(&meta, &ready, &Way::Land).as_deref(),
+            Some(
+                "kitchn: acme-1 is ready to land: dana/feature at 01234567 fast-forwards origin/main, 3 commits signed by dana@acme.test, its last order done. Take it through kitchn land now; kitchn lands nothing on its own."
+            )
+        );
+        let pull = |p: Pull| line(&meta, &ready, &Way::Change(p)).unwrap_or_default();
+        assert_eq!(
+            pull(Pull::New),
+            "kitchn: acme-1 is ready for its pull request: dana/feature at 01234567 fast-forwards origin/main, 3 commits signed by dana@acme.test, its last order done. Open or update its pull request; kitchn pushes nothing on its own."
+        );
+        let at = pull(Pull::At {
+            number: 12,
+            state: ChangeState::Merged,
+        });
+        assert!(
+            at.contains("its pull request (#12 is merged, without this work);"),
+            "{at}"
+        );
+        let unread = pull(Pull::Unread {
+            number: 12,
+            why: "no answer".into(),
+        });
+        assert!(
+            unread.contains("(#12, which kitchn could not read: no answer)"),
+            "{unread}"
+        );
+        for text in [pull(Pull::New), at, unread] {
+            assert!(!text.contains("kitchn land"), "{text}");
+        }
+        assert_eq!(line(&meta, &ready, &Way::Held(12)), None);
+        let unknown = line(&meta, &ready, &Way::Unknown("no answer".into())).unwrap_or_default();
+        assert!(
+            unknown.contains("if origin/main takes only those (kitchn could not tell: no answer)"),
+            "{unknown}"
+        );
+        let id = meta.id.clone();
+        let of = |head: &str, pulls: &[u64]| {
+            key(&id, head, &pulls.iter().copied().collect())
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert_eq!(of(&ready.head, &[]), of(&ready.head, &[]));
+        assert_ne!(of(&ready.head, &[]), of("other", &[]));
+        // A new overlap is another notice, whatever order they are found in.
+        assert_ne!(of(&ready.head, &[]), of(&ready.head, &[7]));
+        assert_ne!(of(&ready.head, &[7]), of(&ready.head, &[7, 8]));
+        assert_eq!(of(&ready.head, &[8, 7]), of(&ready.head, &[7, 8]));
+    }
+
+    #[test]
+    fn the_way_on_follows_the_pull_request_and_the_targets_rules() {
+        use crate::change_work::fake::github;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        repo(&wt, "dana@acme.test");
+        std::fs::write(wt.join("x.txt"), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        git_in(&wt, &["add", "x.txt"]);
+        git_in(&wt, &["commit", "-q", "-m", "feat: a file"]);
+        let mut meta = cook(&wt);
+        let head = git_in(&wt, &["rev-parse", "dana/feature"]);
+        let main = git_in(&wt, &["rev-parse", "main"]);
+        let ready = Ready {
+            head: head.clone(),
+            target: "origin/main".into(),
+            target_sha: main.clone(),
+            commits: 1,
+            email: "dana@acme.test".into(),
+        };
+        let at = |pr_head: &str, state, meta: &TaskMeta| {
+            way(&home, &github(tmp.path(), state, pr_head, ""), meta, &ready)
+        };
+        // Found by its branch, then named in its record.
+        assert_eq!(at(&head, ChangeState::Open, &meta), Way::Held(12));
+        meta.pr = Some(12);
+        assert_eq!(at(&head, ChangeState::Merged, &meta), Way::Held(12));
+        assert_eq!(
+            at(&main, ChangeState::Open, &meta),
+            Way::Change(Pull::At {
+                number: 12,
+                state: ChangeState::Open
+            })
+        );
+        meta.pr = Some(13);
+        assert!(matches!(
+            at(&head, ChangeState::Open, &meta),
+            Way::Change(Pull::Unread { number: 13, .. })
+        ));
+        // No pull request, and no branch to find one by: the rules decide.
+        meta.pr = None;
+        meta.branch = None;
+        let ruled = |on: bool| {
+            let rules = format!(
+                "{{\"data\":{{\"repository\":{{\"ref\":{{\"branchProtectionRule\":{{\"requiresApprovingReviews\":{on}}},\"rules\":null}}}}}}}}"
+            );
+            way(
+                &home,
+                &github(tmp.path(), ChangeState::Open, &head, &rules),
+                &meta,
+                &ready,
+            )
+        };
+        assert_eq!(ruled(true), Way::Change(Pull::New));
+        assert_eq!(ruled(false), Way::Land);
+        assert!(matches!(
+            at(&head, ChangeState::Open, &meta),
+            Way::Unknown(_)
+        ));
+        let local = CodeHost::Local { name: "app".into() };
+        assert_eq!(way(&home, &local, &meta, &ready), Way::Land);
+    }
+
+    #[test]
+    fn only_the_head_judged_is_marked_with_how_it_goes_on() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut meta = cook(Path::new("/w"));
+        meta.extra.insert(READY_HEAD.into(), "h2".into());
+        meta.extra.insert(READY_TARGET.into(), "t".into());
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let after = |head: &str, to| {
+            goes_on(&home, &meta.id, head, to).unwrap_or_else(|e| unreachable!("{e:#}"));
+            let m = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+            shown_with(&m, &TaskState::Done, |_| Some(("h2".into(), "t".into())))
+        };
+        let landing = Some(ReadyFor::Landing);
+        let pull = Some(ReadyFor::PullRequest);
+        assert_eq!(after("h1", pull), landing, "h2 was marked since");
+        assert_eq!(after("h1", None), landing);
+        assert_eq!(after("h2", pull), pull);
+        assert_eq!(after("h2", None), None, "its pull request holds it");
+    }
+
+    #[test]
+    fn the_board_shows_it_only_while_branch_and_target_stay_put() {
+        let mut meta = cook(Path::new("/w"));
+        let at = |h: &str, t: &str| {
+            let (h, t) = (h.to_owned(), t.to_owned());
+            move |_: &TaskMeta| Some((h, t))
+        };
+        assert!(
+            shown_with(&meta, &TaskState::Done, at("h", "t")).is_none(),
+            "no mark"
+        );
+        meta.extra.insert(READY_HEAD.into(), "h".into());
+        meta.extra.insert(READY_TARGET.into(), "t".into());
+        assert_eq!(
+            shown_with(&meta, &TaskState::Done, at("h", "t")),
+            Some(ReadyFor::Landing)
+        );
+        assert!(
+            shown_with(&meta, &TaskState::Done, at("h2", "t")).is_none(),
+            "branch moved"
+        );
+        assert!(
+            shown_with(&meta, &TaskState::Done, at("h", "t2")).is_none(),
+            "target moved"
+        );
+        assert!(
+            shown_with(&meta, &TaskState::Done, |_| None).is_none(),
+            "unreadable"
+        );
+        assert!(
+            shown_with(&meta, &TaskState::Working, at("h", "t")).is_none(),
+            "new work"
+        );
+        meta.done = Some(kitchn_core::MarkedDone {
+            at: "2026-12-21T10:00:00Z".into(),
+            why: "landed".into(),
+        });
+        assert!(
+            shown_with(&meta, &TaskState::Done, at("h", "t")).is_none(),
+            "settled"
+        );
+    }
+}

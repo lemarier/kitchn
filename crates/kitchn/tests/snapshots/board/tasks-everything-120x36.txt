@@ -1,0 +1,36 @@
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup                          ● sous-chef      182 GB free
+ claude ▕█▎░░░░░░░░▏ 13% left 5h · resets 16:35   codex ▕▍░░░░░░░░░▏ 4% left wk · resets Sat 20:00
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ NEEDS YOU                                    3 │ Q3  sous-chef · acme                           to you · asked 24m ago
+ ▌? Q3  cook #35 is sound. Push dana/pag…   24m │
+  ✗ #39   dark mode for the settings page    2h │ cook #35 is sound. Push dana/paginate-the-audit-log-endpoint (3
+  ↑ #35   Paginate the audit log endpoin…   25m │ commits) and open its pull request?
+                                                │
+ WORKING                                      5 │ ── what a yes sends
+  ? #44   export invoices as csv            12m │ cook #35 · dana/paginate-the-audit-log-endpoint
+  ● #37   Fix the flaky login-redirect t…    2m │ 3 commits on a branch never pushed  ·  3 files +246 −37
+  ● #41   Add a rate limiter to the API …    1m │   9c1e2a4 test(audit): cover cursor edges
+  ● #42   move billing webhooks onto the…    6m │   51ab0f3 feat(audit): paginate with a cursor
+  ● PR #118 review                           3m │   e07d6c2 refactor(audit): split the query
+                                                │      +84  −31 src/audit/query.rs
+ WAITING                                      1 │      +22   −6 src/audit/routes.rs
+  ○ Rename the export settings page to "…   38m │     +140   −0 tests/audit_pages.rs
+                                                │
+ SETTLED                                      2 │ ── your answer
+  ✓ #31   retry failed webhook deliveries    5h │ ❯ 1. push and open the PR  recommended
+  ◎ #33   upgrade tokio to 1 48              4h │   2. not yet
+                                                │   3. type your own answer
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+                                                │
+
+ ⏎ answer   1-3 choose   n new cook   / search   f filter   ↑↓ move   [ ] views   u system   r refresh   q quit

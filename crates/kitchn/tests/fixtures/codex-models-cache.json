@@ -1,0 +1,271 @@
+{
+  "fetched_at": "2026-12-01T09:00:00.000000Z",
+  "etag": "W/\"fixture\"",
+  "client_version": "0.0.0",
+  "identity": "fixture",
+  "models": [
+    {
+      "slug": "vega-2",
+      "display_name": "Vega 2",
+      "description": "An invented model for kitchn's tests.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Quick"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced"
+        },
+        {
+          "effort": "high",
+          "description": "Thorough"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 3,
+      "upgrade": null,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "service_tiers": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low"
+    },
+    {
+      "slug": "nova-3",
+      "display_name": "Nova 3",
+      "description": "An invented model for kitchn's tests.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Quick"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced"
+        },
+        {
+          "effort": "high",
+          "description": "Thorough"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "upgrade": null,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "service_tiers": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low"
+    },
+    {
+      "slug": "nova-internal",
+      "display_name": "Nova Internal",
+      "description": "An invented model for kitchn's tests.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Quick"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced"
+        },
+        {
+          "effort": "high",
+          "description": "Thorough"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "hide",
+      "supported_in_api": true,
+      "priority": 2,
+      "upgrade": null,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "service_tiers": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low"
+    },
+    {
+      "slug": "nova-3-mini",
+      "display_name": "Nova 3 Mini",
+      "description": "An invented model for kitchn's tests.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Quick"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced"
+        },
+        {
+          "effort": "high",
+          "description": "Thorough"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 2,
+      "upgrade": null,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "service_tiers": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low"
+    },
+    {
+      "slug": "orion-1",
+      "description": "An invented model for kitchn's tests.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Quick"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced"
+        },
+        {
+          "effort": "high",
+          "description": "Thorough"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 5,
+      "upgrade": null,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "service_tiers": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low"
+    },
+    {
+      "slug": "vega-1",
+      "display_name": "Vega 1",
+      "description": "An invented model for kitchn's tests.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Quick"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced"
+        },
+        {
+          "effort": "high",
+          "description": "Thorough"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "hide",
+      "supported_in_api": true,
+      "priority": 4,
+      "upgrade": null,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "service_tiers": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Standard"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low"
+    }
+  ]
+}

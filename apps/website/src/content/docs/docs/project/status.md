@@ -1,41 +1,47 @@
 ---
 title: Project status
-description: What kitchn does today and what is being built.
+description: What kitchn does today, and what comes next.
 ---
 
-kitchn is early. The full automation release is tracked in
-[issue #1](https://github.com/lemarier/kitchn/issues/1).
+kitchn is early and changes quickly. It runs on Rex: the agents work in Rex
+terminal tabs beside you. It runs on macOS, Apple Silicon or Intel, from
+release binaries or a source build; there is no crates.io or Linux release.
+`kitchn changes` lists what changed in each version.
 
 ## Working today
 
-From the CLI:
+- **Install and setup.** `install.sh` for both Mac architectures, or a source
+  build; `kitchn setup` for your settings, a check of the tools, the
+  standards and the Rex palette, after you agree.
+- **Projects.** `kitchn new` starts a sous-chef and live board per repository,
+  or one for a folder of repositories run as a workspace.
+- **Code hosts.** GitHub (`gh`), GitLab (`glab`, gitlab.com or self-hosted),
+  Azure DevOps (`az`), or none, with written tasks only.
+- **The brigade.** Cooks with a worktree, branch, brief and tab per task;
+  inspections by the other agent, read only; fix rounds from inspections,
+  reviews, pull request threads or your note; pull request reviews at the
+  exact head (`expedite`, `verdict`); research; plans turned into issues
+  after your approval; issues drafted with you.
+- **Stations.** Pick Claude or Codex, and a model, for each station, globally
+  or per project.
+- **The board.** Tasks, issues, questions, memory and setup in one view, a
+  confirm box before any answer is sent, and a status badge in Rex.
+- **Questions.** From cooks to the sous-chef to you, each answered once, with
+  a guard that sends a question asked in a terminal back through
+  `kitchn ask`.
+- **Project memory and context.** Facts the brigade learns and an overview of
+  the project, in every brief once accepted, kept outside the repository.
+- **Update notes.** After an update, each sous-chef is told what changed,
+  once.
+- **Upkeep.** The watcher, heartbeat and watchdog; `tidy` for finished tabs;
+  `dishwash` for finished worktrees, only with proof and reversible; disk
+  space and build output.
 
-- House registration, guided or from a reviewed policy ([#98](https://github.com/lemarier/kitchn/issues/98))
-- Verified guidance import and revision pins, with recovery from interrupted updates
-- Repository adoption, with bindings kept in the registry instead of the repository ([#93](https://github.com/lemarier/kitchn/issues/93))
-- `doctor` reports for pins, access, labels, backend capabilities and merge readiness
-- Repository templates with previews, provenance and conflict detection
-- Forge binding: the GitHub account a house writes as, with the token kept in a file you place
-- Interactive sessions through the [`/kitchn` skill](/docs/guides/sessions/): `work`, `pr`, `issue new`, `issue refine` and `hand-back`, sharing durable claims with scheduled runs ([#17](https://github.com/lemarier/kitchn/issues/17)), kept in the house state store `house init` creates ([#173](https://github.com/lemarier/kitchn/issues/173))
-- Dishwasher cleanup previews and digest-bound approvals, including a disk-space trigger
-- Project decomposition previews with dependency and ownership checks
-- The gardener's scheduled precheck
-- Schedule usage budgets: a tick that pauses exhausted schedules and reports them
+[The CLI reference](/docs/reference/cli/) lists every command.
 
-In the library, with tests, but not yet run unattended:
+## What's next
 
-- Issue pickup, supervised coordination, PR repair and stack pushes
-- The pass: an exact-head review and merge gate
-- Triage and gardener issue hygiene
-- The trust ledger, scoped autonomy grants and the inspector
-- The Orca adapter, forge-event intake and agent selection by role and work type
-
-## Being built
-
-- Validating the full automation and dogfooding kitchn on its own repositories ([#13](https://github.com/lemarier/kitchn/issues/13))
-- Graduating workflows from supervised to unattended runs on evidence ([#44](https://github.com/lemarier/kitchn/issues/44))
-- Merge trains for ready pull requests ([#107](https://github.com/lemarier/kitchn/issues/107))
-- Posting approved drafts and decompositions from the CLI ([#140](https://github.com/lemarier/kitchn/issues/140))
-- The rename to `kitchn` and the install script ([#18](https://github.com/lemarier/kitchn/issues/18))
+- **A redesign of the board.**
+- **A model picker** for the stations, in place of typing a model's name.
 
 [Open issues](https://github.com/lemarier/kitchn/issues) list the rest.

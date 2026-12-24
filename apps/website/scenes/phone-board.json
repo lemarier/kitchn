@@ -1,0 +1,66 @@
+{
+  "frame": "phone",
+  "title": "acme",
+  "layout": {
+    "row": [
+      {
+        "pane": "board"
+      }
+    ]
+  },
+  "alt": "kitchn's demo board at a phone's width: the task lanes, then the Questions view, where an answer is picked and confirmed; the demo board shows what it would send.",
+  "touches": [
+    {
+      "pane": "board",
+      "at": 1.75,
+      "row": 1,
+      "col": 12
+    },
+    {
+      "pane": "board",
+      "at": 3.85,
+      "row": 1,
+      "col": 26
+    },
+    {
+      "pane": "board",
+      "at": 6.85,
+      "row": 31,
+      "col": 16
+    },
+    {
+      "pane": "board",
+      "at": 9.9,
+      "row": 24,
+      "col": 8
+    }
+  ],
+  "record": {
+    "seconds": 16,
+    "panes": {
+      "board": {
+        "cols": 44,
+        "rows": 40,
+        "command": ["kitchn", "board", "--demo"],
+        "steps": [
+          {
+            "at": 3.0,
+            "keys": "\t"
+          },
+          {
+            "at": 5.0,
+            "keys": "\t"
+          },
+          {
+            "at": 8.0,
+            "keys": "\r"
+          },
+          {
+            "at": 11.0,
+            "keys": "\r"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,50 @@
+ Tasks 8 · Issues 3 · Questions 2   › Memory
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
+────────────────────────────────────────────
+ PROJECT MEMORY  notes from earlier work, …
+
+ ▌all.md  617 / 4096 bytes
+    - 2026-12-02 (owner): Run just check …
+    - 2026-12-02 (owner): Conventional Co…
+    - 2026-12-03 (sous-chef): The gateway…
+    - 2026-12-04 (sous-chef): Billing tes…
+    - 2026-12-06 (owner): Use acme and de…
+    - 2026-12-08 (sous-chef): Migrations …
+    - 2026-12-10 (sous-chef): The e2e sui…
+    - 2026-12-12 (owner): Ask before touc…
+    - 2026-12-15 (sous-chef): Release not…
+  cook.md  197 / 4096 bytes
+    - 2026-12-05 (sous-chef): Ping at eac…
+    - 2026-12-09 (sous-chef): Write the r…
+    - 2026-12-14 (sous-chef): pnpm, never…
+  inspector.md  0 / 4096 bytes
+  expediter.md  0 / 4096 bytes
+  commis.md  0 / 4096 bytes
+  gardener.md  0 / 4096 bytes
+  sous.md  0 / 4096 bytes
+  TO REVIEW                              2
+    20261218-143000-3fa2c1 acme-i37 → coo…
+    20261218-144500-b07e9d acme-i41 → all…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ e edit file   ↑↓ select   r refresh
+ [ ] views   u system   q quit

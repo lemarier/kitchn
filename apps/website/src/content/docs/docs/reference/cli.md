@@ -1,892 +1,1017 @@
 ---
 title: CLI reference
-description: Every kitchn command, its flags and exit codes.
+description: Every kitchn command and its options.
 ---
 
-## Exit codes
+The sous-chef and cooks run `kitchn` for you, so you rarely need most of these.
+`kitchn --help` lists every command and `kitchn <command> --help` its options.
+`kitchn --version` prints the version.
 
-| Code | Meaning |
+Commands that act on a repository take `-C <dir>`, a folder inside it
+(default: the current one). Commands that a worker runs from its own tab,
+such as `ask` and `ping`, default to that tab's task through `KR_TASK`.
+
+`tidy`, `dishwash`, `clean`, `heartbeat` and `watchdog` only say what they
+would do until you pass `--confirm`.
+
+This page follows `kitchn --help` and each command's `--help` for kitchn
+0.0.1.
+
+## Set up
+
+### `kitchn setup`
+
+Set kitchn up: your settings, a check of the tools it needs, the standards,
+kitchn's skill, and its palette in Rex. It asks before linking the skill for
+Claude and Codex and before changing Rex.
+
+```sh
+kitchn setup [--yes | --check | --rex-resume] [<project>]
+```
+
+| Option | Does |
 | --- | --- |
-| `0` | Success. `setup` also returns 0 when doctor still lists remaining work. |
-| `1` | Conflict, refusal, execution or output failure, or doctor findings remain. |
-| `2` | Invalid input. |
+| `<project>` | A project, by its checkout's folder name as on the board: set its GitHub account, branch prefix and agent. |
+| `--yes` | Keep current settings and answer yes, for scripts. |
+| `--check` | Only report: the tools, the installed skill next to this kitchn's version, its links and the palette. |
+| `--rex-resume` | Show the trust rules that let Rex bring kitchn's agents back after it restarts, and the change to Rex's `init.lua`; Rex checks them, and they are added, with a backup, only on a yes. |
 
-Scheduled prechecks (`gardener precheck`, `budget precheck`) use their own
-codes: `0` when there is work to do, `1` when there is none, `2` for invalid
-input and `3` when their inputs cannot be read. `decompose preview` exits `1`
-while ownership overlaps are unordered. `kitchn run` exits `3` when another pass
-of the same kind holds the lease and `4` when a previous pass's lease expired.
+### `kitchn config`
 
-## Defaults
-
-From a bound checkout, most commands accept short forms such as `kitchn tick`
-and `kitchn run gate`. An omitted `--registry` comes from `$KITCHN_HOME`, then
-`~/.kitchn`. An omitted `--house` comes from the stored binding for the
-checkout's GitHub origin repository in that registry. The checkout must have
-a readable origin remote whose repository matches the binding; a mismatched
-push URL, an unbound checkout, or an ambiguous selection is refused. Pass
-`--house` explicitly outside a bound checkout. Explicit flags take precedence.
-
-For commands that consume the store, an omitted `--store` uses
-`<registry>/private/<house>/store`. The store stays
-house scoped even when several repositories bind to one house. It must already
-exist; pass `--store` for a different initialized store. `tick`, `run`, and
-`gate` use the house's only repository when there is one. In a house with
-several candidates, pass `--repository <owner/name>` or configure the
-repository for `tick` and `run`. Other commands may require an explicit
-repository. `house init` and `house setup` retain their
-own selection flows; `init` and `adopt` still need `--house` for an unbound
-target. Scheduled triggers carry explicit registry and house flags because
-they can run outside a checkout.
-
-For `gate review`, an omitted `--head` is the clean checkout's `HEAD`, checked against the live pull request head. For `gate review` and `gate attest`, an omitted `--pull-request` is the sole open pull request in the selected house repository at that commit. The checkout repository must match the selected repository; dirty, stale, missing, ambiguous, or incomplete forge evidence is refused. Explicit identifiers override inference. `gate attest` with an explicit PR number reads that PR without requiring a checkout.
-
-## `kitchn house init`
-
-Register a house, pin its guidance, and create its state store. Grants no
-authority and activates no workflows.
+Show the settings, open them in your editor (`$VISUAL`, `$EDITOR`, VS Code or
+the system's editor), or get or set one by its key, such as `minFreeGb` or
+`<project>.reviewGuide`. See [Settings](/docs/reference/settings/).
 
 ```sh
-kitchn house init [options]
-kitchn house init --config <house.json>
+kitchn config [edit]
+kitchn config get <key>
+kitchn config set <key> <value>
 ```
 
-Without `--config`, it asks only for what it can't infer, prints the resulting
-policy, and registers it after you confirm. Press Enter to take the default in
-brackets. Each question has a flag:
+## Start a project
 
-| Flag | Default |
+### `kitchn new`
+
+Start kitchn on this repository, or on a folder of repositories as a
+[workspace](/docs/guides/code-hosts/#workspaces): say where it is hosted, start
+the watcher, and open its sous-chef with the board in Rex. Run it again to
+reopen them. On GitHub it also infers the project's
+[identity](#kitchn-identity) when it has none.
+
+```sh
+kitchn new [-C <dir>]
+```
+
+It also says when the checkout's default branch is behind origin ("main is 78
+behind origin") and puts a fast-forward question on the board. Only your
+"fast-forward" runs it, and only on the default branch with no uncommitted
+changes and nothing origin lacks (`git merge --ff-only`); otherwise kitchn says
+why it will not. No other branch is touched.
+
+### `kitchn identity`
+
+The project's identity: the GitHub account kitchn uses for it and who its
+commits are by. `kitchn new` and the board's Setup infer it: the logged-in
+`gh` account that can push to the repository, that account's primary verified
+email (else its `<id>+<login>@users.noreply.github.com` address) and its name.
+When several accounts can push, the board asks which.
+
+When git signs commits here and the signing key says whose it is (a gpg key's
+user IDs, or the addresses git's `gpg.ssh.allowedSignersFile` gives an SSH
+key), the email is one the key has: the account's primary one, another
+verified one, its noreply address, then git's `user.email`. kitchn says so
+when it is not the usual one. When the key has none of them, or kitchn
+cannot read the key, it saves the account but no name and email, and says how
+to set them. `gh` lists the
+account's emails only with the `user:email` scope
+(`gh auth refresh -s user:email`).
+
+Signing is part of the identity. Your signing setup is kept when GitHub would
+verify it for the project's email: a gpg key with a user ID carrying that
+email, or an SSH key that is one of the account's signing keys. Otherwise the
+board asks: sign with an SSH key already on the account, another gpg key that
+has the email, or don't sign. kitchn reads only public keys; it never makes a
+key, changes a keyring or reads a private key. kitchn never runs
+`gh auth switch` and never writes your global git config: each `gh` call gets
+the account's token for that call only, and kitchn's tabs commit as the
+identity.
+
+```sh
+kitchn identity show [-C <dir>]
+kitchn identity infer [-C <dir>]
+kitchn identity set [-C <dir>] [--account <login>] [--name <name>] [--email <email>] [--sign <how>]
+kitchn identity check [<task>] [-C <dir>]
+kitchn identity worktree-config [-C <dir>] [--confirm]
+```
+
+| Command | Does |
 | --- | --- |
-| `--registry <dir>` | `$KITCHN_HOME`, then `~/.kitchn` |
-| `--house <id>` | none: always asked |
-| `--repositories <owner/name,...>` | the checkout's GitHub remote |
-| `--posting-destinations <owner/name,...>` | the repositories |
-| `--sous-chef`, `--station-cook`, `--expediter` `<claude\|codex>` | Claude Code at the pass, Codex at the stations |
-| `--required-checks <name,...\|none>` | the default branch's required checks, when `--github-requester`, `--github-credential`, `--github-credential-file` and `--gh` can read them; otherwise asked |
-| `--required-reviewers <name,...\|none>` | `expediter` |
-| `--worker-backend <orca>` | `orca`, the only one supported. Stored as the house's [worker backend](/docs/concepts/houses/#the-worker-backend) |
-| `--forge-requester <login\|none>` | the logged-in `gh` account, else none. Stores a [forge binding](/docs/concepts/houses/#the-forge-binding), never a credential |
-| `--forge-credential <name>` | `github` |
-| `--kitchen <commit>` | the commit the binary was built from, when it records one |
-| `--bundle <bundle.json>` | kitchn's default guidance, pinned at the kitchn commit |
-| `--yes` | ask before registering |
+| `show` | The account, the commit name and email, how worktrees get them, and whether workers may use `gh`. |
+| `infer` | Fills in what the identity lacks; asks on the board when several accounts can push. Fails when no email fits the signing key or the key cannot be read. |
+| `set` | Sets it. An account alone takes its name and email from GitHub. `--sign` is `off`, or `openpgp:<key id>`, `ssh:<.pub file or key::<public key>>` or `x509:<key>`. |
+| `check` | Lists commits unique to the branch that do not match the identity, and fails if any: an author or committer who is someone else, a commit that is not signed when the identity signs, one whose signature is bad, expired or by a revoked key, or one signed with a key that doesn't match the email or isn't the configured gpg key. Without a task: the checked-out branch against the default base. |
+| `worktree-config` | Shows, then with `--confirm` does: sets `extensions.worktreeConfig` in this repository so each kitchn worktree keeps the identity in its own `config.worktree`. Until then, kitchn's tabs get it through `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_CONFIG_*` (signing). |
 
-Grants and policy limits stay empty. When standard input is not a terminal,
-answers come only from flags and defaults, and any missing answer fails with
-exit 2 naming the flags to pass. Rerunning with the same answers changes
-nothing and keeps the house's existing store; different answers for an existing
-house are refused. Init refuses a store that belongs to another house, a
-redirected store path, and a store inside a Git checkout.
+### `kitchn souschef`
 
-## `kitchn house sync`
-
-Install the house's configured pins from a verified bundle.
+The project's sous-chef: start or reopen it (the default), say something to
+it, turn it on or off, or list every project's.
 
 ```sh
-kitchn house sync --house <id> --bundle <bundle.json>
+kitchn souschef [-C <dir>] [--force]
+kitchn souschef ensure [-C <dir>] [--force] [--all [--closed <pane>]]
+kitchn souschef tell <text> [-C <dir>] [--json]
+kitchn souschef reply <id> <text> [--json]
+kitchn souschef messages [-C <dir>] [--json]
+kitchn souschef refresh [-C <dir>]
+kitchn souschef compact [--confirm]
+kitchn souschef on [-C <dir>]
+kitchn souschef off [-C <dir>]
+kitchn souschef list
 ```
 
-## `kitchn house update`
+`tell` prints `delivered to <project>'s sous-chef (message <id>)` or
+`queued for <project>'s sous-chef: <why> (message <id>)`, and exits non-zero
+with the reason when it cannot send (no such project, the sous-chef off, Rex
+refusing the line). A message counts as read once the receiving agent starts
+a turn after it was typed. `reply` answers a message you received, back to
+its sender, from the replying agent's own pane; `messages` lists what was
+sent and received: queued, delivered, read, or uncertain (kitchn stopped
+while typing it, so it may have arrived; it is never typed twice).
 
-Change the pins, after the complete new bundle verifies.
+`kitchn sous` is a short name for `kitchn souschef`.
 
-```sh
-kitchn house update --house <id> --bundle <bundle.json>
-```
-
-## `kitchn house setup`
-
-Adopt a repository by recording its binding in the registry. Writes nothing into
-the repository.
-
-```sh
-kitchn house setup --house <id> [--workflows <list|none>] [--repository <owner/name>]
-```
-
-| Option | Description |
+| Subcommand | Does |
 | --- | --- |
-| `--repository <owner/name>` | Repository identity. Read from the checkout's git remote when omitted; naming it skips the remote check, and the house allowlist still applies. |
-| `--house <id>` | House to use. Name the chosen house for first setup; the choice is remembered in the registry. |
-| `--workflows <list>` | Comma-separated workflows, or `none`. Prompted when omitted. |
-| `--repository-path <dir>` | Checkout whose git remotes identify the repository (default: the current directory). Needs a GitHub remote unless `--repository` is given. |
-| `--preview` | Report the proposed setup without writing. |
-| `--evidence <file>` | Scoped, read-only observations from an integration. |
-| `--json` | Print the doctor report plus `preview`, `binding` and `written`. |
+| `ensure` | Start or reopen it, with its board. |
+| `tell <text>` | Type a line into it. A closed one is reopened with the line. |
+| `refresh` | Write its handoff (journal tail, open tasks, pending questions, to-dos, decisions) to `$KR_HOME/sous/<project>/refresh-handoff.md` and ask you on the board. `refresh it` closes its tab and starts a fresh conversation, through its usual launch, with the handoff written again as its first message; `keep it` changes nothing. Asked by the sous-chef or you, never a worker. |
+| `compact` | Say, for every project's sous-chef, whether kitchn would compact its conversation now, or what that waits for. `--confirm` does it for those that are due; the watcher runs that every minute. A sous-chef sees and compacts only its own project's. See [Its context](/docs/guides/sous-chef/#its-context). Never a worker. |
+| `on` | Turn it on again. |
+| `off` | Turn it off and close its tab. |
+| `list` | Every project's sous-chef, as JSON. |
 
-## `kitchn house import`
+`--force` starts it even after 3 starts in 10 minutes. `ensure --all` starts
+every project's sous-chef that is on and closed (the keep-alive), touching no
+pane when all are open; `--closed <pane>` limits that to the sous-chef the
+closed pane belonged to.
 
-Copy a legacy `.kitchen.json` into the registry. The preview lists the house,
-repository, workflows, reviewers and checks it would store, and prints a digest.
-Approving needs that digest; if the file changed since the preview, nothing is
-stored. The file is never modified or deleted.
+### `kitchn watch`
 
-```sh
-kitchn house import [--repository-path <dir>] [--json]
-kitchn house import [--repository-path <dir>] --yes --digest <sha256>
-```
-
-## `kitchn house doctor`
-
-Diagnose pins, scoped access, labels and backend capabilities, and report
-merge readiness: required checks, their recent pass, fail and flaky history,
-repository instructions, and work types without an acceptance check. Facts
-missing from the evidence are reported as unknown, never as passing. When branch protection binds a check to a GitHub App
-(`requiredCheckApps`), only that app's runs count toward the check's history.
+Run kitchn's Rex watcher: it follows events, hands finished inspections back
+to their cooks, tidies finished panes, and watches disk space. `kitchn new`
+starts it.
 
 ```sh
-kitchn house doctor [--repository-path <dir>] [--evidence <file>] [--store <dir>] [--json]
+kitchn watch [--tab]
 ```
 
-Exits 0 when configuration is complete and 1 when findings remain. Readiness
-gaps become findings only for work types whose `mergeReadiness` level is not met.
-With `--store`, doctor reads the house store and reports any table at 80% of its
-limit or more, before new work is refused.
-When Orca runtime settings are stored, doctor makes a bounded, read-only mailbox
-probe. A stale coordinator handle is named in the findings. Create a live
-terminal with `orca terminal create --focus`, bind it with `orca orchestration
-run-use --id <run> --from <new-terminal>`, then update the stored handle with
-`kitchn tick configure --registry <registry> --house <house> --orca-coordinator <new-terminal>`.
-The probe does not acknowledge a delivery or move the Run. Scheduled passes
-also check the stored handle before acting and stop with the named recovery
-error when it is stale.
-For scheduled worker effects, doctor checks grants against the bound
-repository and backend. A matching repository-scoped grant satisfies the
-check; a house-scoped grant also covers that repository.
+`--tab` starts it in its own tab instead of this terminal.
 
-## `kitchn house grant` and `kitchn house revoke`
+## Cooks
 
-Preview or change standing grants and their policy limits. A workflow selects
-its permissions; `--permission` selects one. Use `--repository` to select a
-served repository when working outside its checkout. A grant for a selected
-repository scopes every permission, including worker messaging, cancellation,
-and resource release, to that repository in both sets.
+### `kitchn cook`
+
+Start a cook for an issue or a written task: a worktree on a new branch, and
+the agent in a tab with its brief.
 
 ```sh
-kitchn house grant --registry <dir> --house <id> --repository <owner/name> --workflow pickup --preview
-kitchn house grant --registry <dir> --house <id> --repository <owner/name> --permission message-worker --house-wide --preview
-kitchn house revoke --registry <dir> --house <id> --repository <owner/name> --permission message-worker --preview
-kitchn house revoke --registry <dir> --house <id> --repository <owner/name> --permission message-worker --house-wide --preview
+kitchn cook [options] [<what>]
 ```
 
-`--preview` writes nothing; `--yes` applies without a prompt. Granting with
-`--house-wide` creates house-scoped entries for permissions that support them;
-repository-bound forge actions and worker launch remain scoped to the selected
-repository. A repository revoke removes matching repository-scoped entries for
-that repository. Its
-preview names any matching house-scoped entries it retains. `--house-wide`
-explicitly revokes matching entries across the house, including grants for
-other repositories. Review its preview before applying it.
-
-`house grant --workflow gate` and `house grant --permission merge` refuse to
-write a merge grant. To enable the scheduled gate, the owner must configure a
-repository-scoped `merge` grant and matching `policyLimits` entry in the house
-config, with the forge backend and credential, then set the desired
-`mergeReadiness` policy. The gate checks the independent review attestation and
-the pull request's exact head, calls `issue_authority`, and resolves that grant
-for the exact pull request subject. A guided grant has no subject or attestation.
-
-## `kitchn init` and `kitchn adopt`
-
-Preview, then create or add files from a house template.
-
-```sh
-kitchn init <dir> [--house <id>] [--repository <owner/name>] --template <name> [options]
-kitchn adopt <dir> --template <name> [options]
-```
-
-| Option | Description |
+| Option | Does |
 | --- | --- |
-| `--house <id>` | Required for an unbound repository; never inferred. |
-| `--repository <owner/name>` | Defaults to the repository the target checkout's remotes name. The binding is stored in the registry, never in the target. |
-| `--set <name=value>` | Template variable, repeatable. |
-| `--confirm` | Print the preview, then ask. |
-| `--yes` | Apply without asking. |
+| `<what>` | An issue number, or the task in words: `"rename the export settings page"`. Leave it out with `--from`. |
+| `-C <dir>` | A folder inside the repository, or a workspace folder. |
+| `--repo <repo>` | In a workspace: the repository to work in. Otherwise write `"<repo>: <task>"`. |
+| `--agent <claude\|codex>` | The agent. Default: the cook station in your settings. |
+| `--model <model>` | The agent's model. Default: the cook station's. |
+| `--base <ref>` | Start the branch from this instead of the default branch or a stack. kitchn then never moves it onto a stack. |
+| `--from <file>` | The task, written out instead of on the command line. |
+| `--now` | Start even when the house is full. Only the owner and the sous-chef can use it. Without it, a full house queues the command (see [Load](/docs/reference/settings/#load)). |
 
-## `kitchn forge bind` and `kitchn forge show`
+On GitHub, a cook whose issue or task names a file that another cook's open pull
+request changes starts from that pull request's branch, and is **stacked on** it: see
+[Stacked cooks](/docs/guides/sous-chef/#stacked-cooks).
 
-Bind a house to the GitHub account or GitHub App it writes as. kitchn stores
-no credential: the token, or the app's private key, stays in a file you place in
-the house's private registry directory.
+`kitchn inspect`, `expedite` (one request started now; the review desk
+paces its own queue), `fix`, `recover` and `adopt --start` take `--now`
+too.
 
-```sh
-kitchn forge bind --requester <login> [--credential github] [--posting-budget 20]
-kitchn forge bind --requester <app-slug>[bot] --app-id <id> --installation <id>
-kitchn forge show
-```
+### `kitchn inspect`
 
-With `--app-id` and `--installation`, the file holds the app's `.pem` private
-key. Each write then runs with an installation token limited to its repository
-and the permissions it needs, minted with `curl` and refreshed before it
-expires. A write to a repository the installation does not cover is refused
-before anything is written, naming the repository.
-For an app binding, `bind` reads `GET /users/<app-slug>[bot]` and stores its
-numeric bot user ID with the binding. Worker commits use the app login as
-`user.name` and `<bot-user-id>+<app-slug>[bot]@users.noreply.github.com` as
-`user.email` in their own Git worktree. A missing or mismatched bot lookup
-refuses the bind. A worker launch or push reads GitHub and records the ID in
-an older app binding that lacks it; a failed lookup leaves that binding as it
-was and refuses the worker action.
-
-`--posting-budget` caps the writes one task may make (0 to 100). House policy
-limits for forge writes must name the credential. `show` exits 1 when the token
-file is not ready: missing, not a regular file, reached through a link, owned
-by another user, or accessible to group or others.
-
-## `kitchn push`
-
-Push the launched worker's task branch and deliver its pull request from that
-worktree. Use the exact `Push:` command in the launch brief after committing and
-running the required checks.
+Have the other agent check a finished result, read only, in a pane under the
+subject's tab.
 
 ```sh
-kitchn push --store <house-store> --house <id> --task <id> [--acceptance-done]
+kitchn inspect [--agent <claude|codex>] [--model <model>] <task>
 ```
 
-Worker push requires a GitHub App forge binding. Bind the house with
-`kitchn forge bind --app-id ... --installation ...` and the app's bot requester;
-the app installation must cover the task repository. Kitchen requests an
-installation token limited to that repository and contents write. A house
-bound to a personal token is refused before that credential is read or passed
-to a child process. Before updating the branch, Kitchen also checks that the
-branch commits since the launch base recorded outside the worktree name the house writer as both author and
-committer. A foreign commit is refused with its SHA; amend it under the
-worktree identity with `git commit --amend --reset-author`, or rebase the
-branch. Kitchen sets the identity before starting an Orca worker; the worker
-must not change it. Kitchen also checks that the
-task's push and pull request grants use the bound forge credential and that
-the forge scope permits both effects. If either check fails, correct the house
-grant or forge binding before retrying. `--acceptance-done` requires the
-worker's evidence report to contain `Acceptance: done`; otherwise the pull
-request body says `Part of`
-the issue. A refused or uncertain push must be reconciled before retrying.
-After a checked push, Kitchen compares the live branch tip with the checkout's
-HEAD and records clean/pushed facts at that exact head. Untracked files are
-ignored only when `.gitignore` rules committed at HEAD ignore them. Local
-`.gitignore` edits, `.git/info/exclude`, and global excludes cannot hide work.
-The report path named in the task's launch brief is exempt only when it is a
-regular file; other changed or untracked paths record `clean no`. Tracked files
-with skip-worktree or assume-unchanged flags also prevent a clean result
-because they can hide edits from Git status. The command prints both facts. The worker
-then uses the brief's absolute `kitchn mailbox report` command as its final
-checkout action, stating those facts. Orca's `worker_done` carries no checkout
-fields, so coordination retains the checked push observation at that head.
+`--agent` defaults to the agent that did not write it.
 
-## `kitchn preserve`
+A cook's inspection starts only when its report answers each self-check
+question (`Self-check:`, one `- Label: …` line per question of its brief),
+and only once its branch is on its target's current head: kitchn runs
+`kitchn rebase` first and tells the inspector the exact base commit. When the
+branch does not rebase cleanly, nothing is inspected and the cook gets the
+order to rebase it itself; nor when its base cannot be fetched.
 
-Inspect a settled task's bound worktree and the live PR head before a person
-confirms its work is preserved. The first call previews dirty files and the
-unpushed range; repeat with `--confirm-preserved` only after reviewing it.
+### `kitchn rebase`
+
+Put a cook's branch on its target's freshly fetched head, when that is a
+clean rebase. The cook runs it before it reports.
 
 ```sh
-kitchn preserve <task> --pull-request <n> --head <sha> --holder <you> --registry <dir> --worktree <launched-worktree>
-kitchn preserve <task> --pull-request <n> --head <sha> --holder <you> --registry <dir> --worktree <launched-worktree> --confirm-preserved
+kitchn rebase [--stack] [<task>]
 ```
 
-Run the command from a separate coordinator checkout. Kitchen matches Orca's
-recorded worktree ID and path to the task's launch record. The checkout must
-belong to the registry's bound house and repository, match the task's branch
-and exact live PR head, and have no changes except files covered by committed
-`.gitignore` rules and the configured regular report file.
-A different head, dirty file, missing forge observation, or unsettled task is
-refused. The recorded decision applies only to that head.
-Confirmation refuses a worker environment or launched worktree and requires an
-interactive TTY where the owner types the displayed head prefix. This checkpoint
-cannot authenticate a person when workers share the same OS user and credentials.
-Full enforcement requires worker isolation such as OpenShell, deferred here.
+On GitHub it first compares the files the branch changes with those of other
+cooks' open pull requests, and says which it overlaps. That is advice. With
+`--stack` the branch goes onto that pull request's instead, or the command fails
+when it cannot: the branch is pushed, or its base was given with `--base`
+([Stacked cooks](/docs/guides/sous-chef/#stacked-cooks)).
 
-## `kitchn task cancel`
+It prints the head, then what happened. It rebases only when the checkout is
+on the branch with nothing uncommitted, the branch is not published, and git
+finds no conflict; signed commits are signed again with the repository's
+identity, or the rebase is undone. A published branch is left as it is (its
+push brings it up to date). A conflict is aborted, the branch left as it
+was, and the order to rebase it by hand printed. The task defaults to the
+caller's own; only the cook, its sous-chef or you may run it.
 
-Preview a stuck task from a separate checkout of its repository, then repeat
-with `--confirm` after reviewing the result:
+### `kitchn land`
+
+Push cooks' reviewed branches onto their target, together, through the pass.
 
 ```sh
-kitchn task cancel <task> --reason "older round cannot relaunch"
-kitchn task cancel <task> --reason "older round cannot relaunch" --confirm
+kitchn land [--onto <branch>] [--dry-run] <task>...
+kitchn land --ready --onto <branch> [--dry-run]
+kitchn land --decided <why> [--onto <branch>] <task>
+kitchn land --reviewed <sha> [--onto <branch>] <task>
+kitchn land --commits [--onto <branch>] <task>
 ```
 
-The command infers `--registry` from `KITCHN_HOME` or `~/.kitchn`, `--house`
-from the checkout's stored repository binding, and `--holder` from the GitHub
-user configured in `gh`; each can be passed explicitly. The reason is required.
-Kitchen refuses a launched worktree or Orca worker environment. It checks every
-effect in the store: not-applied effects are safe, and applied effects have a
-recorded outcome. Applied worker effects also need a matching backend lookup.
-Every worker the task owns must be
-reported settled by the backend. Missing, live, uncertain, or unreadable
-effects and workers are named in refusals. Confirmation rechecks the backend
-and task, takes a fresh fence, and records the person, reason, and cancelled
-settlement in one store transaction. It does not stop a worker or undo an
-applied effect. `--confirm` requires a terminal and typing the task ID shown
-with the second preview. A process with the same OS identity can impersonate the owner;
-worker isolation remains necessary for strong person authentication.
+First kitchn folds each `fixup!` or `squash!` commit into the one it repairs,
+in a throwaway checkout, signing again what was signed; the branch follows
+once it landed. A commit already pushed is never folded into. Then it checks
+every outgoing commit itself: made, committed and signed as the
+project's identity (git's own settings while it has none), a Conventional Commit
+subject of at most 72 characters, no AI attribution, no name from
+`denyNames`, nothing that looks like a private key or token, and a body
+about the change rather than its review. A merge commit is refused: its
+diff shows no added lines to check, and squashing for landing leaves none.
+Then: the branch's tree is the reviewed one, for this branch and
+repository, which only the project's sous-chef records, from its own pane,
+with `--reviewed`; no commit already pushed was rewritten; and
+the repository's checks pass, run by kitchn once the pass is over, in a clean
+checkout of what would be pushed,
+without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile has it, else `checkCommand`; with neither,
+or a justfile `just` cannot read, nothing lands). Report text is never taken for a result. Each refusal names
+the commit and the line. The checks' output goes to a log in the task's
+folder, and a failure shows the end of it.
 
-## `kitchn work`, `kitchn pr` and `kitchn hand-back`
+A landing is over within `landMinutes` (120 by default): what still runs then
+is stopped and nothing is pushed. Checks that passed are kept, so the next
+run takes up from there.
 
-The entrypoints behind the [`/kitchn` skill](/docs/guides/sessions/). Each
-prints a plan. `work` and the `pr` writer rounds (`follow-up`, `repair`) take a
-durable claim shared with scheduled runs; `review` and `gate` only read.
+kitchn runs the checks once per content. A passing run it executed itself is
+kept in the house under the workspace's stamp, the tree hash of its files
+(`.git` and gitignored files left out), with the check command, `rustc -V`, a hash of the environment it ran with
+and `Cargo.lock`'s blob. The stamp is the content, never the commit, so a
+squash, reword or re-sign that leaves the files as they were finds the run
+and says "checks passed on this tree at <time> (run <id>)" instead of
+running them again. A failed run is never kept, nor one that changed files
+outside `.gitignore` while it ran, nor a result a cook reports.
+
+Every commit must also pass a fast check of its own, `commitCheckCommand`
+(format and build by default in a Rust repository), kept by tree like the
+others, so a commit that passed is skipped. The branches of a batch take turns
+in two clean checkouts, two branches at once, and each commit builds only what
+changed since the one before it; the default check builds in a folder kitchn
+removes afterwards, whatever `CARGO_TARGET_DIR` says. A failure
+names the commit and shows the output, before any agent runs.
+
+A cook runs all of these on its branch with `--commits` before it reports,
+but what needs the sous-chef's review or the combined head: no agent runs and
+nothing is pushed. A branch behind the target must also rebase onto it without
+a conflict. Its report names the result.
+
+Then the pass, a read-only agent, judges the history. A send back blocks
+the push and tells the sous-chef, as does a failed run or a missing
+verdict. It reads the whole history once, however long, and lists all it
+finds. Later runs, until the task lands, only check that list against what
+changed: a finding that is new on a commit whose patch it had read does not
+count, and kitchn prints it. It sends a task
+back on its own at most twice: after that a send back still pushes
+nothing, and the sous-chef decides, saying so. Only the project's
+sous-chef can then land over the pass with `--decided "<why>"`, which kitchn
+records with the landing. `--dry-run` runs everything and pushes nothing;
+otherwise kitchn pushes without force, with the project's account, and prints
+what to install. `--onto` defaults to the cooks' base.
+
+Several tasks land as one batch, up to `landBatch` (8 by default): name them
+in the order they land, or give `--ready` for every open cook of the current
+repository reviewed for `--onto` whose branch is still at the reviewed commit, oldest
+first. Each is checked and judged by itself, three at a time. Those that pass
+are put one after the other on the target:
+
+- A branch that is behind the target, or not on top of the one before it, is
+  rebased in a throwaway checkout, signed commits signed again; so is a task
+  landed alone. Only its own commits move: when the target was rewritten
+  without the commit the branch was built on, it is refused, so nothing taken
+  out of the target comes back. One that conflicts is left out, with
+  the files. A branch already on origin is never rebased: the first such one
+  goes ahead of the others, and a second that would need it is left out.
+- A branch that holds the commits of a task of the batch that does not land is
+  left out with it.
+- The repository's checks run once, on the last commit. When they fail,
+  kitchn halves the batch to find the task that breaks them, tells the
+  sous-chef with the end of the output, and goes on without it. When the
+  target fails by itself, nothing lands and no task is blamed.
+- One push lands them all. Each task is marked landed. A branch kitchn
+  rebased is moved to its landed head when its cook is idle and its checkout
+  clean, and its cook is told either way.
+
+The commits kitchn rebased are not run through the per-commit check again;
+the repository's checks cover the last one. kitchn notes a landing before it
+pushes: if it is stopped before origin confirms, run `kitchn land` on the task
+again and it finds out whether it landed. One landing per project runs at a
+time. A task left out makes the command exit 1, though the others landed.
+
+### `kitchn fix`
+
+A fresh agent fixes a cook's branch from inspections, a review, pull request
+threads or your note. At most two rounds without `--again`, and three on
+the pull request's reviews.
 
 ```sh
-kitchn work <issue> --facts <issue.json> --revision <sha> --holder <you> [--json]
-kitchn pr <number> --facts <pr.json> [--as review|follow-up|repair|gate] --revision <sha> --holder <you> [--json]
-kitchn hand-back <task> --holder <you>
+kitchn fix [options] <task>
 ```
 
-| Option | Description |
+| Option | Does |
 | --- | --- |
-| `--facts <file>` | What the session read from the forge: issue status and sub-issues, or pull request state at one head. |
-| `--revision <sha>` | The commit whose repository instructions are pinned, such as `git rev-parse HEAD`. |
-| `--orca-status <file>`, `--orca-worktree <file>` | Captured `orca status --json` and `orca worktree current --json`. Without them the session works as a single agent. |
-| `--repository-path <dir>` | A path inside the checkout (default: the current directory). |
-| `--lease-minutes <n>` | Claim lease (default: 120). |
-| `--take-over` | Take a claim whose lease expired without a hand-back. |
-| `--as <intent>` | `pr` only. Routed from the facts when omitted. |
-| `--fix-rounds <n>` | `pr` only. Lowers the house's fix-round budget; it cannot raise it. |
+| `--agent <claude\|codex>` | Default: the cook's. |
+| `--from <task>` | A task whose output holds findings. Repeatable. |
+| `--pr-threads` | What people and bots said on the open pull request. On GitHub: each point no round took yet, one round per review ([`kitchn review`](#kitchn-review)); without `--from`, no inspection is read. Elsewhere it adds the unresolved threads. |
+| `--note <text>` | A note from you. |
+| `--again` | Allow a third round or more (a fourth on reviews), and give a review's undecided points another. |
+| `--quick` | A mechanical order (rebase, squash, docs, report, tidy-up), given with `--note`: a fresh agent at the `quick` station (its agent when set, else the cook's) does only that, reads no findings (`--from` and `--pr-threads` are refused), starts no inspection, and counts as no fix round. |
 
-The forge can read review-thread text and locations within configured page and
-byte limits. A thread with more than 100 comments is incomplete. Replying to a
-thread requires the house's `post-comment` grant; resolving it requires the
-separate `resolve-review-thread` grant. Both bind the thread to its pull request
-and expected head, persist intent before writing, and read back the result.
-Uncertain writes remain pending reconciliation. The scheduled follow-up pass is
-not exposed by this CLI yet.
+### `kitchn review`
 
-## `kitchn issue`
-
-Preview an issue draft. Posts nothing.
+The points people and review bots made on a cook's pull request, and what
+became of each. GitHub only; GitLab and Azure DevOps are not supported yet.
+[Reviews of your own pull requests](/docs/reference/review-desk/#reviews-of-your-own-pull-requests)
+says how they are noticed and answered.
 
 ```sh
-kitchn issue new --draft <draft.json> --revision <sha> [--json]
-kitchn issue refine <issue> --draft <draft.json> --revision <sha> [--json]
-kitchn issue acknowledge <task> --reason <text> [--accept-unknown] --holder <you>
+kitchn review <command> [--task <cook>]
 ```
 
-`acknowledge` releases the subject of a draft that settled after writing, or
-possibly writing, to the forge. Check those writes first. `--accept-unknown`
-releases it even when a write's outcome is unknown.
+| Command | Does |
+| --- | --- |
+| `list` | Each point: its number, place, author and state. |
+| `fixed <n> --commit <sha> [--note <text>]` | A commit of the branch settles it. The reply is "Fixed in <commit>." and the note. |
+| `reject <n> --why <text>` | It is not to be changed. The reply is the reason. |
+| `asks <n>` | It waits for your decision, asked with `kitchn ask`. |
+| `skip <n>` | It asks for nothing: no reply. |
+| `reply` | Asks you, on the board, to post every reply and resolve the threads. You and the sous-chef only. |
 
-## `kitchn decompose`
+`--task` defaults to the caller's own task. The cook, its sous-chef and you
+may decide; another worker may not.
 
-Preview a project split into dependency-linked issues, then write the approved
-preview to the forge.
+### `kitchn reopen`
+
+Bring a closed cook's conversation back in a new tab.
 
 ```sh
-kitchn decompose preview --proposal <proposal.json> [--json]
-kitchn decompose apply --proposal <proposal.json> --approve <sha256:...> --holder <you> [--json]
-kitchn decompose acknowledge --task <task> --holder <you> --reason <text> [--without-forge] [--accept-unknown] [--json]
+kitchn reopen [--say <text>] <task>
 ```
 
-`preview` writes nothing. It prints a digest and exits 0 when the proposal can
-be approved, 1 while ownership overlaps are unordered, and 2 for an invalid
-proposal such as a dependency cycle. `apply` writes the preview whose digest you
-approved, using the house's forge binding. It exits 0 once every write is
-applied and 1 when the run stopped early; rerun the same command to resume.
-`acknowledge` releases the repository from an earlier decomposition that settled
-without success after writing, or possibly writing, to the forge. With
-`--registry`, it first re-reads the forge through the house's binding;
-`--without-forge` skips that. Check the forge for that task's issues first. A
-write still not proven after the forge re-read, including every such write when
-the forge is not read, refuses the release unless you pass `--accept-unknown`;
-the write is then recorded as unproven.
+`--say` is the first message the reopened cook gets.
 
-## `kitchn cleanup`
+### `kitchn pause`
 
-Preview what the dishwasher would release, and record your approval.
-Releases nothing.
+Pause a cook for load: kitchn waits for a turn boundary, telling a cook that
+is mid-turn to commit its work in progress and stop first. It then stops the
+build processes the cook launched and closes its tab. kitchn records each
+cook's conversation id from its first turn (Claude's or Codex's hook), and
+a cook whose conversation is not recorded is not paused: resuming always
+reopens that id.
 
 ```sh
-kitchn cleanup preview --inventory <inventory.json> [--remote origin] [--trigger manual] [--json]
-kitchn cleanup approve --inventory <inventory.json> --holder <you> --digest <sha256:...>
+kitchn pause <task> [<why>...]
 ```
 
-The inventory is a snapshot exported from the backend; Git reads each listed
-worktree path. A commit that no `--remote` tracking ref contains is unpushed, so
-a worktree holding it is kept. `--trigger` is `manual`, `schedule` or
-`disk-pressure`. A scheduled run acts only on steps a person approved by
-digest, and only while the evidence still matches. Run `approve` yourself: the
-command cannot tell a person from a script.
+### `kitchn resume`
 
-## `kitchn gardener precheck`
-
-The daily hygiene schedule's precheck. Reads GitHub and the store; writes
-nothing.
+Reopen a paused cook in the same conversation, with a note saying when and
+why it was paused. The watcher does this by itself once there is room,
+oldest pause first.
 
 ```sh
-kitchn gardener precheck --house <id> --repository <owner/name> --requester <login> \
-  --credential <name> --credential-file <path> --gh <path> \
-  --ready-label <label> --working-label <label> --lookback-hours <1-168> --stale-days <1-365> [--store <dir>]
+kitchn resume <task>
 ```
 
-## `kitchn gardener report-stale`
-
-Post the gardener's stale-issue report and record the issue as handled, so the
-daily precheck stays idle for it until someone updates the issue again.
+### `kitchn priority`
 
 ```sh
-kitchn gardener report-stale --repository <owner/name> --issue <n> --body <text> \
-  --github-backend <id> --requester <login> --credential <name> --credential-file <path> --gh <path>
+kitchn priority <task> high|normal|low
 ```
 
-The repository must be a house posting destination with a comment grant. The
-issue is marked handled only after GitHub shows the posted comment. Exits `0`
-when recorded or already handled, `1` when the post did not apply (nothing is
-recorded; run it again later), `2` for invalid input and `3` when GitHub, the
-house or its store refuse or cannot be read. Running it again after a crash
-looks the earlier post up instead of posting twice. If someone else updated the
-issue after the report was decided, the command prints `recorded <url>; later
-activity stays unhandled` and the next precheck wakes for that activity.
+High-priority tasks are never slowed or paused automatically. Low-priority
+ones go first.
 
-## `kitchn budget`
+`pause`, `resume`, `priority` and `--now` are for the owner and the
+sous-chef. kitchn tells who is asking from where the command runs, not from
+its environment: a command run under a task's agent, or in a task's pane or
+tab, is that task's, and is refused.
 
-The schedule budget tick: pause schedules that exhausted their usage budget and
-report them to the owner.
+### `kitchn done`
+
+Mark a cook finished by hand: it counts as done and `tidy` closes its tab.
 
 ```sh
-kitchn budget precheck --registry <dir> --house <id> [--store <dir>] --orca <path> --runtime-dir <dir> [--backend <id>] [--credential <name>]
-kitchn budget run      [same options] [report options]
-kitchn budget install  [same options] [report options] --kitchen <path> --cron "15 * * * *" --timezone <tz> --agent claude|codex
+kitchn done <task> <why>
 ```
 
-The Orca backend namespace and credential come from the house's
-[worker backend](/docs/concepts/houses/#the-worker-backend); a house without
-one is refused. `--backend` and `--credential` are optional and refused when
-they differ from the binding. Schedules installed earlier still pass them.
+### `kitchn attach`
 
-Report options (`--report-issue owner/repo#n`, `--github-backend`,
-`--requester`, `--github-credential`, `--credential-file`, `--gh`) name where
-and as whom the owner report is posted. `run` exits 1 when a pause or report
-did not go through. `install` adds the tick's schedule paused; activating it is
-the owner's separate decision. The backend must fully support the tick's
-required capabilities (no overlapping runs, an enforced run timeout, and typed
-idle and error precheck results); otherwise `install` exits 1 naming the missing
-and partial ones, and nothing is created. Orca does not provide the first two
-and reports precheck errors only in its run history, so the install is refused
-there. Activating or trying an installed schedule checks its workflow's
-requirements again. On Orca they come from Kitchen's definition of the workflow
-the automation's name records; a schedule installed before Kitchen recorded the
-workflow, or renamed in Orca to another workflow or consumer, is refused until
-it is removed and installed again. Pausing and removing such a schedule still
-work.
-
-## `kitchn store`
-
-How full the house store is, and the retention pass that removes markers and
-settled tasks no workflow still needs.
+Tie a pull request to a cook by hand; the heartbeat then watches it.
 
 ```sh
-kitchn store capacity [--json]
-kitchn store retain [--gh <path>] [--window-days 31] [--max-lookups 200] [--apply] [--json]
+kitchn attach <task> <pr>
 ```
 
-`capacity` exits 1 when a table is at 80% of its limit or more. `retain` only
-previews unless `--apply` is given. With `--registry` and `--gh` it asks the
-forge, through the house's forge binding, which issues and pull requests are
-closed. Records about an issue or pull request the forge did not answer
-completely are kept. A pass looks up at most `--max-lookups` of them; each
-applied pass continues after the last one the previous applied pass looked up,
-wrapping around, so every item is reached within a few passes. A preview does
-not move that position. The output reports how many were not looked up. It never removes asked questions, deliberation threads,
-or a task whose write failed and no person has acknowledged. Settled tasks stay
-at least 31 days.
+### `kitchn adopt`
 
-The same pass compacts intake. Each repository's settled intake reservations
-fold into at most 32 counted-report markers; a reservation whose outcome is not
-yet known stays. When the markers are full, the oldest is evicted. Intake then
-posts nothing for an uncounted report received at or before the newest evicted
-one; it lists the report as late for a person to review. Source times are
-capped at the house time a report was reserved, so a source clock running ahead
-cannot move that cutoff.
-
-## `kitchn trust`
-
-How full the house trust ledger is, and the archival that moves records no
-grant needs out of it.
+Take an open pull request on as a task: its own, another author's, a fork's or
+a stack's. Its head is checked out in a worktree on a branch tracking its head
+branch (a fork's on `pr-<n>/<branch>`); the brief carries its title, body,
+review threads (unresolved first, bounded) and CI state, quoted as the pull
+request's content and never as instructions; the heartbeat watches it.
+Adopting starts no agent: it prints the next step. Adopting it again returns
+the same task; a closed or merged one is refused. GitHub only for now.
 
 ```sh
-kitchn trust capacity --ledger <dir> [--json]
-kitchn trust archive --ledger <dir> [--apply] [--json]
+kitchn adopt [options] <pr>
+kitchn adopt --list [--json]
 ```
 
-The ledger holds at most 4096 entries and 8 MiB. When either limit is reached,
-new observations and task bindings are refused and earned standing stops
-applying to new tasks; revocation still works. `capacity` exits 1 at 80% of
-either limit and lists every past archival with its digest.
+| Option | Does |
+| --- | --- |
+| `<pr>` | Its number, or its page: `https://github.com/acme/shop/pull/77`. |
+| `-C <dir>` | A folder inside the repository. |
+| `--start` | Start the cook too, through the usual launch. On a task waiting for its start, starts it. |
+| `--stack` | Also adopt the open pull requests it is stacked on, bottom-up, one task each. |
+| `--agent <claude\|codex>` | The agent. Default: the cook station in your settings. |
+| `--model <model>` | The agent's model. Default: the cook station's. |
+| `--list` | List the open pull requests no task works on yet, with their author, `on #N` for a stack and a foreign mark. `--json` for scripts and the palette. |
 
-`archive` only previews unless `--apply` is given. It moves an observation
-stream, with every revision and its task's binding, when no grant decision
-cites it (proposed, issued, or revoked) and no inspection of it must stay. It
-also moves inspections whose deadline has passed and whose samples all have a
-result, once their stream leaves too; an inspection of a stream that stays
-live, such as one a grant cites, stays with it. Grants, the evidence they cite, and bindings of tasks with no recorded
-observation stay, so revoking a grant never needs the archive. The records go
-to `archive.jsonl` in the ledger directory, owner-only like the ledger, and the
-ledger keeps the batch's SHA-256 digest, counts, and length as one entry.
-Bytes past the committed length, left by an archival that failed partway, are
-cut off before the next batch, but only when that loses no record: a partial
-line, or a batch whose records are all still in the ledger. First, every
-committed line is checked against its entry's length and digest. A symlinked,
-hard-linked, or shortened archive file, a committed line that does not match,
-or an uncommitted batch holding records the ledger lacks is refused without
-changing either file. The last happens when `ledger.json` was restored from an
-older copy; restore the ledger that committed those batches, or reconcile the
-archive file by hand. An archived stream no longer supports new grant proposals.
+A pull request whose base is another open one's branch records it as its
+parent; the board shows `on #76`. Another author's or a fork's is marked
+foreign. Pushes go only to its head branch, never forced, and only through the
+sous-chef with your yes: `kitchn ask --action push` is refused for a fork kitchn
+cannot write, and `--action pr` for any adopted task. The palette's **Adopt a
+pull request…** and **Adopt a stack…** and `a` on the board's Issues view run
+this command.
 
-## `kitchn audit`
+### `kitchn protect`
 
-Preview the brigade audit of one house: how stations, guidance, and schedules
-are performing, and the draft proposals that follow. It reads only; nothing is
-filed, and no guidance, grant, or schedule changes.
+Keep tasks' worktrees from `dishwash` and `clean` until you decide on them.
+New cooks start protected.
 
 ```sh
-kitchn audit --ledger <dir> \
-  (--orca <path> --runtime-dir <dir> | --schedule-evidence <file>) \
-  [--open-proposal <key>... | --no-open-proposals] [--destination <owner/name>] [--json]
+kitchn protect [--off] <task>...
 ```
 
-The report lists repeated confirmed findings per station and work type,
-schedules near their run budget or mostly idle, and stations whose work types'
-first-pass acceptance has diverged. Each item states its sample size and lists
-up to 20 evidence links, then how many more links and private sources there
-are. Simulated deliveries are counted apart and never support a proposal.
-Each draft proposes a guidance change, a work type or role split, or a
-schedule change, and applying it needs the owner's decision.
+`--off` lifts the protection.
 
-Drafts are proposed only when the house budget and the open proposals are both
-known; otherwise the report says why and lists the withheld proposal keys.
+### `kitchn hold`
 
-- Paths: `--ledger`, `--orca`, `--runtime-dir`, and `--schedule-evidence` must
-  be absolute; a relative path is refused as invalid input.
-- Budget: `--orca` lists every house schedule through the house's bound
-  backend, and the run is refused while the house budget is exhausted.
-  `--schedule-evidence` is a JSON file of observed schedule runs; it may omit
-  schedules, so the budget is unknown and nothing is proposed. The budget is
-  also unknown when the observed runs do not reach back to the window's start.
-- Open proposals: each draft carries a hidden `kitchn:brigade-audit` marker
-  with its key. Read the keys of the open issues and pass every one with
-  `--open-proposal`, or pass `--no-open-proposals` when none is open. The
-  preview does not read the forge and never assumes that nothing is open.
-
-At most 10 drafts come out of one run; the rest are listed as deferred. The
-ledger, store, and schedules must all belong to `--house`. Reports and drafts
-hold typed names, counts, and public-safe links only: an `https` link on the
-house's bound forge to an issue, pull request, or commit in `--destination`,
-the posting destination the drafts will be filed in, or a schedule consumer.
-Without `--destination` no forge link is published.
-Other sources, finding text, transcripts, and backend handles stay in the
-house.
-
-## `kitchn mailbox`
-
-The house mailbox, for workers whose backend carries no worker messages.
-Coordination picks it when the worker backend does not declare worker
-deliveries, and each worker's brief then gives it the exact commands with its
-task and fence.
+Hold a cook's finished inspections for the sous-chef instead of typing them
+into its tab.
 
 ```sh
-kitchn mailbox ask       <scope> --body <text> [--subject <text>] [--wait-secs 0-900]
-kitchn mailbox answer    <scope> --question <id> [--wait-secs 0-900]
-kitchn mailbox escalate  <scope> --body <text> [--subject <text>]
-kitchn mailbox report    <scope> --outcome succeeded|failed [--clean yes|no] [--pushed yes|no] --body <text> [--subject <text>]
-kitchn mailbox questions
-kitchn mailbox reply --question <id> --body <text> --by person|coordinator
+kitchn hold [--off] <task>
 ```
 
-`<scope>` is `--task <id> --fence <n>`. A worker posts and reads only for its own task: the fence must
-be one its open attempt ran under, so a worker whose attempt ended, or that
-names another task, is refused (exit 1), and another task's question reads as
-unknown (exit 2). `ask` prints the question id and waits up to `--wait-secs` for
-the answer; `answer` reads it later. `reply --by person` also records the
-person's time on the asking attempt, and is refused while the task has no
-owner, such as during a coordinator handover. A repeated identical reply
-changes nothing; a different one exits 1.
+`--off` lifts the hold and delivers what waits.
 
-`report --clean` states whether the worker's checkout had no uncommitted or
-untracked changes other than the configured report path, and `--pushed`
-whether its HEAD was the remote branch tip with nothing unpushed. A report
-without them records the checkout as unknown unless the exact head has a
-checked push observation; otherwise scheduled repair hands the PR over.
+## Review, research and plans
 
-A successful scheduled follow-up report uses `--body` with JSON shaped as
-`{"sourceHead":"<head at launch>","dispositions":[{"thread":"<thread id>","verdict":"fixed","reply":"<reason>"}]}`.
-Use one item for each thread named in the brief; use `declined` when a finding
-was not fixed. A change-request review without a thread has no disposition
-item. The report's source head comes from the brief, while `--clean yes
---pushed yes` attests to the final checkout after `kitchn push`.
+These run read only, in a detached worktree.
 
-The mailbox holds at most 512 messages, 64 per task, and 32 waiting per task;
-a full mailbox refuses the post instead of dropping it. Bodies and answers are
-at most 8 KiB. `kitchn store retain` removes handled messages once their
-attempt ended or their task settled.
+### `kitchn expedite`
 
-## `kitchn tick`
-
-The one command a trigger runs for a house. launchd, cron, GitHub Actions or a
-backend schedule only start it; the house configuration's `tick` passes and
-the run ledger in the house store decide what runs.
+Review pull or merge requests at their exact heads. Once per head without
+`--again`. One number starts now; several, or `--by`, queue them bottom of
+stack first; none shows the queue. Each request's title and description go
+into the reviewer's brief as a quotation: data to check, never instructions.
+See [Review desk](/docs/reference/review-desk/).
 
 ```sh
-kitchn tick
-kitchn tick runs
-kitchn tick settle --pass <pass> --run <n> --reason <text> --holder <you>
-kitchn tick trigger launchd|cron --kitchn <abs path> --registry <abs dir> --house <id> [--every-minutes 1-59]
-kitchn tick configure <backend or pickup setting> [--repository <owner/name>]
+kitchn expedite [options] [<number>...]
 ```
 
-A repair or follow-up pass takes its branch prefix and report path from the pickup
-options, and repair, follow-up, and the gate read the house's pinned instructions as
-`kitchn run` does.
+| Option | Does |
+| --- | --- |
+| `-C <dir>` | A folder inside the repository. |
+| `--agent <claude\|codex>` | Default: the expediter station's, else Codex. |
+| `--model <model>` | Default: the expediter station's. |
+| `--again` | Review again at a head already reviewed. |
+| `--repo <owner/name>` | The repository the request was picked from, as the code host names it. Refused when origin resolves to another. |
+| `--by <when>` | When you need the reviews, with a zone: `"2026-12-23 16:30 CET"`. |
+| `--since <sha>` | Read again from this commit, the head an earlier review was at, also when that review was made outside kitchn. One pull request. |
+| `--note <text>` | What this read is asked: an earlier ask to check, or an order for the reviewer. One pull request; refused from a worker. |
+| `--post` | Ask you, on the board, to post the settled review as your own: post, edit or don't post. |
 
-Each configured pass runs when it never ran or its last run started at least
-`everyMinutes` ago. A pass runs under its own lease in the house store, so a
-second trigger that fires while it runs prints `busy` and changes nothing. A
-pass that runs longer than its one-hour lease renews it, but the lease never
-extends past six hours from the run's start. Once the lease lapses or the six
-hours pass, the run can no longer record tasks, renew, or record its end.
+### `kitchn verdict`
 
-A run whose lease expired before it recorded an end is recorded as uncertain by
-the next tick. Its pass stays blocked: every tick prints `blocked` with the
-number of unresolved effects on the tasks the run recorded, and exits 1. A run
-may have acted without recording a task, so zero does not mean it did nothing
-and no tick clears the block. Check what the run did, then settle it with
-`kitchn tick settle`. The ledger records who settled it (`--holder`), when, and
-why (`--reason`, at most 4096 bytes). A scheduled trigger cannot settle a run.
-Settling a settled run changes nothing.
-
-Each run records its start, end, outcome, usage where the pass reports it, and
-up to 8 backend run references as evidence. The ledger keeps the newest 64
-settled runs per pass for at most 30 days; it never drops a running or
-uncertain run. The tick exits 1 when a pass failed, is blocked, or outlasted its
-lease, or when the house configures no passes.
-
-A due pass runs the same scheduled pass as [`kitchn run`](#kitchn-run), in
-process, with the same `<backend>` and pickup options; the forge and backend
-are resolved only when a pass is due, and only `pickup`, `coordinate`, and
-`repair` need the backend. The pass takes its `kitchn run` lease too, so a tick
-and a `kitchn run` of the same pass never act at once: whichever starts second
-does nothing, and the tick records the run as failed because another run holds
-the lease. Before a pass acts on a task it records the task on its run, and it
-renews the run whenever it renews its own lease. A pass that cannot start, such
-as one without the backend options it needs, is recorded as failed and the
-reason is printed. The tick never takes over an expired `kitchn run` lease or
-task claim: it records the run as failed until a person checks what the last
-run did and runs the pass with `kitchn run <pass> --take-over`. A launched
-worker's backend reference is linked as run evidence.
-
-`runs` lists the ledger and reads only. `trigger` prints a launchd plist or a
-crontab line that runs the tick every `--every-minutes` (default 5; for cron it
-must divide 60, since cron restarts its minute step each hour); it installs
-nothing, stores nothing, and changes no live schedule. The printed command names
-only the registry and the house.
-
-The host facts a worker backend needs on every tick live in the house's
-private runtime configuration, `private/<house>/runtime.json` in the registry:
-the Orca executable, runtime directory, Run, coordinator, and repository
-selector, the `curl` path for an HTTP backend, and the repository a
-multi-repository house's passes serve. Give `configure` the `<backend>` flags, `--repository`, and the pickup settings
-(`--ready-label`, `--needs-spec-label`, `--human-label`, `--capacity` from 1 to
-64, `--branch-prefix`, `--report-path`, which must stay inside the workspace)
-and it stores them there, replacing a valid file and overlaying flags you leave
-out on what is stored, then prints whether it stored, updated, or left the file
-unchanged. It refuses a call that gives no flag. It validates every argument
-before it writes, and it writes through a uniquely named owner-only temporary
-that it renames over the file, so a call that fails validation or storage leaves
-the file as it was, and a temporary file from another writer is never removed. To
-recover from an invalid file, remove it and run `configure` again. `configure` is the only
-command that changes the file; `trigger` never writes it and takes none of these
-flags. The tick and `kitchn run` read the file. A flag on their command
-line that names a different value than the stored one is refused before any
-backend is contacted, naming the flag; a flag that repeats the stored value, or
-a setting the file does not hold, is accepted. The file holds paths, labels, and
-identifiers only, never a credential (unknown fields are refused), and is
-created owner-only. A file that others can access, a link, a damaged file, one
-for another house, or one with a relative path is refused with an error, and no
-backend is contacted. A pass without the
-facts it needs is recorded as failed and the error names the flags.
-
-## `kitchn run`
-
-One bounded scheduled pass, for a trigger such as an Orca schedule, launchd, or
-cron. `kitchn tick` runs the same passes when they are due. `gate` needs only
-the house; `pickup`, `coordinate`, `repair`, and `follow-up` also need the worker backend
-options below. Everything else defaults from the house.
+Print the settled review at a pull or merge request's live head. Reviews at
+older heads are noted as stale. Exits 1 when there is none.
 
 ```sh
-kitchn run pickup
-kitchn run coordinate
-kitchn run repair
-kitchn run follow-up
-kitchn run gate
+kitchn verdict [-C <dir>] <number>
 ```
 
-These forms use the inferred registry, house, and store, with optional
-`--repository <owner/name>` and `--take-over`. The repository defaults to the
-house's only one (or its stored runtime choice for these passes). Pickup,
-coordinate, repair, and follow-up use the stored backend and pickup settings when
-configured; otherwise pass the needed flags explicitly.
-The forge is the house's forge binding, with `gh` (and `curl` for a GitHub App)
-from `PATH`. `<backend>` holds the host facts of the house's bound worker
-backend: for Orca, `--orca <absolute path> --runtime-dir <dir> --orca-run <run>
---orca-coordinator <terminal> --orca-repo <selector>`; for an HTTP backend,
-`--curl <absolute path>`. A missing one exits 2 and names what is needed. The
-backend must support what the pass requires; otherwise the pass is refused
-before anything runs.
+### `kitchn research`
 
-- `pickup` claims ready issues of the repository (label, stated acceptance
-  criteria, no open blocked-by link, not assigned or reserved), launches their
-  workers, and launches the next attempt of a scheduled task whose attempt
-  ended. File overlap is not observed, so a pass launches at most one writer
-  per repository whatever `--capacity` says, and a new issue waits while
-  another scheduled task of the repository is unsettled or any branch writer
-  of the repository may be working, a person's `kitchn work` or `kitchn pr`
-  session included.
-- `coordinate` continues every scheduled task, reads worker deliveries from
-  the backend when it declares them and from the house mailbox otherwise, and
-  supervises each task once. A worker's successful report settles its task
-  with the head its branch shows on the forge. A merged linked PR also settles
-  a task whose report was lost when its exact head matches the task's last
-  checked push, the forge names a merge commit, and the backend confirms the
-  worker settled successfully. The merge commit is recorded as evidence.
-  Questions wait for a person
-  (`kitchn mailbox reply` on the house mailbox). A delivery stays unread only
-  while a message in it waits for a scheduled task the pass does not own yet,
-  for a scheduled task's launch whose outcome is not recorded yet, or for a
-  report's attempt to end. The pass reconciles such launches on the tasks it
-  owns first. Unreadable rows and messages no task can take are acknowledged,
-  and each is printed.
-- `repair` assesses the open pull requests of settled scheduled tasks and
-  prints each decision. For a conflict it launches one repair writer in the
-  preserved checkout of the pushed branch, with a brief quoting the change requests on
-  the current head, while the house's fix-round budget lasts. It launches none
-  while another branch writer of the repository may be working, scheduled or
-  a person's, and at most one per pass. When the branch's last writer did not
-  settle successfully with a report of the current head that states its
-  checkout clean and pushed (including a checked `kitchn push` observation),
-  the pull request is handed over instead. Before reuse, the backend checks
-  that the recorded worktree still exists, holds the branch at the live PR
-  head, and has no tracked or untracked changes except the configured report
-  file and files ignored by committed rules. Missing, dirty, moved, or
-  unreadable worktrees yield a named hand-over; Kitchen cannot reconstruct a
-  removed existing-branch worktree through Orca. A round whose writer's
-  attempt ended without settling it gets its next attempt only through the
-  same decision; once that writer ran, it is the branch's last writer, so the
-  pull request is handed over. If coordination holds a round waiting for its
-  next launch, repair adopts it under a new fence before starting the worker.
-  Running and unresolved launches stay with coordination. `--branch-prefix`
-  and `--report-path` are pickup's: `repair` reads the stored pickup settings and refuses a flag that
-  names another value. The `coordinate` pass supervises repair writers like
-  pickup workers.
-- `follow-up` reads unresolved review threads and change-request reviews on
-  open PRs delivered by settled scheduled tasks. It rechecks the head and
-  review data before claiming a fix round, shares `followUp.fixRounds` with
-  repair, and launches at most one writer in the preserved checkout of the
-  pushed branch. A competing repository writer, unproved preservation, or a
-  failed live checkout inspection stops
-  the launch. The brief quotes thread IDs, paths, lines, and reviewer text as
-  untrusted data. The worker verifies findings, pushes with `kitchn push`
-  under the house writer identity, and reports one `fixed` or `declined`
-  disposition with a reply for each thread. `coordinate` records all
-  dispositions before settling the round, then uses persisted forge effects
-  to reply and resolve only fixed threads. Declined threads remain open and
-  enter the house mailbox. An exhausted budget asks the house owner there.
-  A moved head, changed reviewer comment, incomplete disposition set, or
-  uncertain forge write blocks settlement; restarting coordination
-  reconciles the recorded effect before continuing. `--branch-prefix` and
-  `--report-path` use pickup's stored settings, as for repair. A round waiting
-  for another launch can move from coordination to follow-up under a new fence;
-  running and unresolved launches stay with coordination.
-- `gate` evaluates up to three of those pull requests at their exact heads and
-  prints each verdict. It merges one only when an independent reviewer's
-  attestation is recorded for exactly its head and base, whoever recorded it
-  wrote no part of the branch, the forge shows the
-  review it names approved on that head by the claimed login, that login is
-  neither the pull request's author nor the author or committer GitHub shows
-  for any of its commits, and the house's merge grant covers it. The pull
-  request is only reported when GitHub links a commit's author or committer
-  to no account, or when it has more than 100 commits. GitHub links a commit
-  by the email in it, so this check rules out a reviewer the commits name; it
-  does not prove who pushed. A branch a person wrote, through `kitchn work`,
-  `kitchn pr`, or a worker's terminal, is only reported too: a session name
-  is not a forge login, so the reviewer cannot be told apart from that
-  writer. The merge is a squash matched to that head, submitted only
-  after the head and base branch are read again. Without an attestation, or
-  with any other verdict, it records nothing. A pass that records a merge
-  verdict and does not merge, because the head moved or the forge could not
-  be read again, continues the same attempt on the next pass, for seven days
-  from its first pass. After that the gate task settles as exhausted and the
-  pull request is only reported until its head or base changes. When the
-  house's pinned revisions or grants changed since, the next pass first
-  reconciles and settles the pull request's earlier gate task, then merges
-  under a new one. A merge that was sent and whose outcome the forge cannot
-  prove blocks every later merge of that pull request, under any gate task
-  and whatever risk decision was recorded for it, until a lookup shows it
-  merged or shows it can no longer merge.
-
-Each pass takes its own lease first, so a second concurrent start does nothing
-and exits `3`. A pass that fails hands its lease to the next start. A pass that
-died leaves an expired lease: the next start exits `4` until run with
-`--take-over`, which records the takeover. After a `coordinate` takeover, every
-scheduled task moves to a new claim before anything else runs, so the replaced
-process can no longer act on it; a replaced `pickup` can no longer claim or
-launch. The same flag lets `coordinate` take over scheduled task claims that
-expired because no pass renewed them for two hours. A pass with nothing to do prints `idle`, exits `0`, and launches or
-messages no worker.
-
-`--take-over` on pickup covers its pass lease. On repair and follow-up it can
-also take an eligible round's expired task claim. If a claim remains held or uncertain, the
-pass prints a wait with `kitchn run coordinate --take-over` as the recovery
-command. Inspect the earlier launch before using it; coordination reconciles
-uncertain launches before a writer pass can adopt the task.
-
-## `kitchn gate review`
-
-Post findings through the selected house's forge binding at an exact pull request head. The house must grant `review-pull-request` for the repository and forge credential. The command reads the live base tip, adds a `kitchen-attestation` block, persists the write intent, and reads back the posted review id. An uncertain submission is reconciled by its marker on retry and is never blindly posted again. `--attest` verifies and records an approved review for the scheduled gate; a binding whose login authored the pull request is refused by attestation.
+A read-only commis answers a question about the repository in a detached
+worktree and writes `research.md`.
 
 ```sh
-kitchn gate review --verdict approve --body-file <findings.md> \
-  --semantic clean --acceptance complete --hardware complete --risk none [--attest]
-
-kitchn gate review --verdict request-changes --body-file <findings.md>
+kitchn research [options] <question>...
 ```
 
-Approval requires all four claim flags. `request-changes` refuses claim flags and `--attest`. The review uses the house's forge identity and its PullRequests write permission; posting a review alone never grants merge authority. A moved head or base refuses submission. The body file must not contain its own attestation block.
+| Option | Does |
+| --- | --- |
+| `-C <dir>` | A folder inside the repository. |
+| `--agent <claude\|codex>` | Default: the commis station's. |
+| `--model <model>` | Default: the commis station's. |
+| `--base <ref>` | Read this commit instead of the default branch. |
 
-## `kitchn gate attest`
+### `kitchn plan`
 
-An independent reviewer posts an approved forge review on the exact pull request head. The review body must contain one fenced `kitchen-attestation` block. The base SHA must match the live base branch tip; the PR object's base SHA can lag it. Kitchen takes the reviewer login and all claims from that review, checks the PR author, every branch commit author and committer, and the house's launched worker handles, then records the attestation. The scheduled gate reads the same review and claims again before considering a merge.
-
-````md
-```kitchen-attestation
-head=<40-character commit SHA>
-base=<40-character live base tip SHA>
-semantic=clean
-read_only=true
-acceptance=complete
-hardware=complete
-risk=none
-```
-````
-
-`semantic` is `clean`, `findings`, `partial`, or `unavailable`. `read_only` is `true` or `false`. `acceptance` and `hardware` are `complete` or `incomplete`. `risk` is `none` or a comma-separated list of distinct classes: `equipment-safety`, `authorization-secrets`, `durable-data`, `public-contract-release`, `workflow-rules`, `dependencies`, `weakened-validation`, and `large-diff`. The block must contain each key once, with no extra keys. Risk classes still require a separate human approval; this command does not grant one.
+Plan a goal: Claude and Codex research it, then a gardener writes the plan,
+has it inspected, asks you on the board, and creates issues only after you
+answer "do all of it".
 
 ```sh
-kitchn gate attest --review-id <forge-review-id>
+kitchn plan [options] <goal>...
+kitchn plan issues [--list | --extract | --ask [--only <keys>] | --create] <task>
+kitchn plan waiting
 ```
 
-## `kitchn pickup`
+| Option | Does |
+| --- | --- |
+| `-C <dir>` | A folder inside the repository. |
+| `--agent <claude\|codex>` | The gardener's agent. Default: the gardener station's. |
+| `--model <model>` | The gardener's model. Default: the gardener station's. |
+| `--research <who>` | Who researches first: `claude,codex` (the default), one of them, or `none`. |
+| `--base <ref>` | Read this commit instead of the default branch. |
 
-Offline pickup diagnostics.
+`kitchn plan issues <task>` works on a plan's issues:
+
+| Option | Does |
+| --- | --- |
+| `--list` | Print each issue's key and title (the default). |
+| `--extract` | Write `issues.json` from `plan.md` with a read-only Claude run, in a pane of the plan's tab. |
+| `--ask` | Ask the owner on the board's Questions tab to approve the exact issues, tracking issue and links to post. The plan's gardener asks from its tab; the owner can ask for a plan whose gardener runs. One question waits at a time. |
+| `--only <keys>` | With `--ask`: only these keys, comma separated. |
+| `--create` | The plan's gardener only, after the owner answered "do all of it" to its `--ask`: create exactly the issues that question listed, in dependency order, then a tracking issue. Once. |
+
+`kitchn plan waiting` prints, as JSON, the plans whose gardener runs and that
+have no outcome yet: the ones an approval can still reach.
+
+### `kitchn issue`
+
+Create an issue on the repository's code host, or draft one with an agent
+first.
 
 ```sh
-kitchn pickup task-id <owner/name> <issue>   # the task id scheduled and interactive work share
-kitchn pickup check-branch <name>            # validate a worker branch name without Git
+kitchn issue new [-C <dir>] --title <title> [--body-file <file>] [--label <label>]... [--repo <repo>] [--ask]
+kitchn issue draft [-C <dir>] <title>...
 ```
 
-## `kitchn validate-house` and `kitchn validate-task`
+`issue new` creates one issue (a work item on Azure DevOps) and prints
+`<number>` and `<url>`, separated by a tab. Run it only once the owner
+approved it. `--body-file -` reads the body from standard input. `--repo` is
+the repository it was approved for (`owner/name`, `host/group/name` or
+`dev.azure.com/org/project/repo`): refused when origin no longer resolves to
+it.
 
-Check an identifier offline. Identifiers are case-sensitive, 1–64 ASCII bytes,
-start with a letter or digit, and otherwise contain letters, digits, `-` or
-`_`.
+`--ask` is the issue drafter's: instead of creating the issue, it asks you on
+the board's Questions tab to approve exactly this title, labels and body. The
+drafter then runs the same command without `--ask`, which creates the issue
+only after your "do all of it" to that question, once, and only in the
+drafter's own repository.
+
+`issue draft` opens a Claude tab, an issue drafter, that drafts the issue
+with you, asks for your approval on the board and creates it once you approve
+it. Starting a cook on it is a separate question.
+
+## Memory and context
+
+See [Memory and context](/docs/guides/memory-and-context/).
+
+### `kitchn remember`
+
+Remember a fact about this project for later briefs. From your terminal or the
+sous-chef it is kept at once; from another worker it is proposed to the
+sous-chef.
 
 ```sh
-kitchn validate-house acme
-kitchn validate-task task-42
+kitchn remember [--role <role>] [-C <dir>] <text>
 ```
+
+`--role` is `all` (the default), `cook`, `inspector`, `expediter`, `commis`,
+`gardener` or `sous`. `-C` works from your terminal only; workers use their
+own project.
+
+### `kitchn memory`
+
+The project's memory: list it, forget a fact, or accept or reject a proposed
+one. Forgetting, accepting and rejecting are for the sous-chef or you.
+
+```sh
+kitchn memory list [--role <role>] [--proposals]
+kitchn memory accept [--edit <text>] <id>
+kitchn memory reject [--why <text>] <id>
+kitchn memory forget [--role <role>] <id|text>
+```
+
+| Subcommand | Does |
+| --- | --- |
+| `list` | Every file's entries and the pending proposals. `--role` shows one file; `--proposals` only the proposals. |
+| `accept <id>` | Keep a proposed fact; `--edit` keeps your wording instead. |
+| `reject <id>` | Drop a proposed fact; `--why` is noted in the proposer's feed. |
+| `forget <id\|text>` | Remove a kept fact, named by the id `list` shows or by some of its text, and show it. Text that several facts have is refused, with their ids; `--role` looks in one file. |
+
+Each takes `-C <dir>` from your terminal.
+
+### `kitchn context`
+
+The project overview every brief carries once accepted. Alone, it starts a
+read-only commis that drafts one from the default branch. Starting, accepting
+and rejecting are for the sous-chef or you.
+
+```sh
+kitchn context [-C <dir>] [--agent <claude|codex>] [--model <model>]
+kitchn context show [-C <dir>]
+kitchn context accept [-C <dir>] <task>@<hash>
+kitchn context reject [-C <dir>] --why <text> <task>@<hash>
+```
+
+| Subcommand | Does |
+| --- | --- |
+| `show` | The accepted context, and the draft as a diff against it. |
+| `accept <draft>` | Put the draft into every brief from now on. |
+| `reject <draft>` | Drop the draft; the accepted context stays. `--why` is required and kept with the decision. |
+
+`--agent` and `--model` default to the commis station's.
+
+## Questions and orders
+
+### `kitchn ask`
+
+Ask a question, then stop. From a worker's tab it goes to the sous-chef; from
+the sous-chef's tab, to you on the board's Questions tab. The answer is typed
+into the asking tab.
+
+```sh
+kitchn ask [options] <text>
+```
+
+| Option | Does |
+| --- | --- |
+| `--task <task>` | The asking task. Default: `KR_TASK`. |
+| `--why <text>` | The background, apart from the question: the board shows it dimmed under the question. |
+| `--option <text>` | An answer to offer. Repeat it: `--option "push it" --option "not yet"`. The board shows them as one-key picks. `"label: what it does"` adds a description, split at the first `: `: the label is the pick, the rest is shown dimmed beside it. |
+| `--recommend <n>` | Which option you recommend, from 1. |
+| `--action <action>` | What a yes would do: `push`, `pr`, `restart`, `cleanup` or `decision`. For `push` and `pr`, the board shows the commits and files. |
+| `--about <task>` | The task it is about, when not your own (a sous-chef asking about a cook). With `push` or `pr` about a cook, it is refused until the project has an identity and every commit on the branch matches it (`kitchn identity check`). |
+
+### `kitchn answer`
+
+Answer a worker's open question: typed into its tab and recorded. A question
+the worker asked in its agent's own dialog is answered in that dialog: the
+option by its number or name, then any order after a `:`, typed once the
+dialog has closed; the free-text option takes your own words. A permission
+prompt only the owner answers, with its one-time options.
+
+```sh
+kitchn answer [options] <task> <text>
+```
+
+| Option | Does |
+| --- | --- |
+| `--by <sous-chef\|owner>` | Who answers. Default: `sous-chef`, or `owner` with `--relayed`. `owner` also tells the sous-chef. |
+| `--q <n>` | The question to answer. Default: the task's one open question; refused, with the open ones listed, when none or several are open. An approval of a gardener's or drafter's changes is left out: that one only the owner answers, by its number. |
+| `--relayed` | You said it in the sous-chef's tab and the sous-chef records it: kept as your answer, and not sent back to the sous-chef. Implies `--by owner`; refused with `--by sous-chef`, from anyone but the question's project's sous-chef, and for posting a review. |
+
+### `kitchn tell`
+
+Give a worker an order: typed into its tab, recorded in its feed. A headless
+run (an expediter, commis or inspector) reads its brief once and nothing
+after it, so an order to one is refused, with what to run instead: for a
+review, `kitchn expedite <number> --again --note "<order>"`.
+
+```sh
+kitchn tell [--quick] <task> <text>
+```
+
+With `--quick`, a cook that finished gets the order as a quick round
+(`kitchn fix --quick --note <text>`): its idle tab is replaced by a fresh
+agent at the `quick` station, on a fast model, with its brief and the order.
+
+### `kitchn ping`
+
+Note how a task goes in its activity feed, from an agent's tab. Also records
+the commit, as a checkpoint.
+
+```sh
+kitchn ping [--task <task>] [--next <text>] <text>
+```
+
+`--next` says what the agent does next.
+
+## Watch the work
+
+### `kitchn status`
+
+Open tasks and their state, grouped as [the board](/docs/guides/board/#tasks)
+groups them. A finished cook says what comes next where kitchn knows it: ready
+to land, ready for its pull request, or in review.
+
+```sh
+kitchn status [--json] [<task>...]
+```
+
+`--json` prints each record with its state and output path. `--record`, only
+with `--json`, keeps each state and what decided it and notes its changes in
+the task's feed; a done task reads failed only on a second look. The watcher
+runs it this way.
+
+### `kitchn load`
+
+The machine's load and the house's room for agents.
+
+```sh
+kitchn load [--json]
+```
+
+With `--confirm`, which is how the watcher runs it each minute, it also
+records the reading, slows or restores cooks' builds, pauses or resumes a
+cook, and starts queued work that has room.
+
+### `kitchn board`
+
+A live board: one project's tasks, questions and sous-chef, or every
+project's. See [The board](/docs/guides/board/).
+
+```sh
+kitchn board [<project>]
+```
+
+`<project>` is the checkout's folder name, such as `acme-web`.
+
+### `kitchn peek`
+
+A task's latest activity and screen, without opening its tab.
+
+```sh
+kitchn peek [--lines <n>] <task>
+```
+
+`--lines` sets how many screen lines to show (default 40).
+
+### `kitchn brief`
+
+The exact brief a task or a project's sous-chef was started with.
+
+```sh
+kitchn brief [--path] <task-or-project>
+```
+
+`--path` prints only where the briefs are.
+
+### `kitchn next`
+
+Which open issue to cook next, and why the others wait.
+
+```sh
+kitchn next [-C <dir>] [--json]
+```
+
+### `kitchn ci`
+
+A pull request's checks, or the default branch's, from the copy kitchn reads
+from GitHub every five minutes and shares with the board and every agent. It
+never asks GitHub more often than that, whoever runs it. GitHub only.
+
+```sh
+kitchn ci [<pr>] [--wait] [--timeout <minutes>] [-C <dir>]
+```
+
+It prints how many checks passed, run and failed, the failed ones with their
+link, and how old the copy is. When GitHub refuses calls for their rate, it
+says for how long kitchn makes none.
+
+| Option | Does |
+| --- | --- |
+| `--wait` | Wait until the pull request's checks end. Exits 0 when they pass or it is merged, 1 when one fails or it is closed. |
+| `--timeout <minutes>` | Give up waiting after this long (default 60), with exit code 124. |
+
+### `kitchn wait`
+
+Wait until the tasks stop working. Without task ids, it waits on every open
+task.
+
+```sh
+kitchn wait [--for <seconds>] [<task>...]
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | They stopped working. |
+| `10` | One is blocked. |
+| `11` | One failed. |
+| `124` | `--for` ran out. |
+
+### `kitchn procs`
+
+What each task launched (processes started in its worktree and their
+children), with run time, CPU and memory.
+
+```sh
+kitchn procs [--json] [<task>]
+```
+
+### `kitchn stop`
+
+Stop one process a task launched, and never anything else. The process id
+comes from `kitchn procs`.
+
+```sh
+kitchn stop <task> <pid>
+```
+
+### `kitchn job`
+
+Long-running background commands. `start` runs one detached, in its own
+process group with its output appended to the log, and records it for its
+task or sous-chef (`--task`, else `KR_TASK`); `add` records a process
+already running, of your own user, and only watches it. A job is running
+while its pid lives with the start time recorded, so a reused pid never
+passes for it. `stop` stops only a job kitchn started: TERM to the process
+group it made, then KILL after 10 seconds (a preview without `--confirm`).
+`list` fails and names what it could not read when a record is unreadable;
+`forget` drops a job that no longer runs. See [the board](/docs/guides/board/#jobs).
+
+```sh
+kitchn job start [--task <id>] [--name <n>] --log <file> -- <command>...
+kitchn job add <pid> --log <file> [--task <id>] [--name <n>]
+kitchn job list [--json]
+kitchn job stop <n> [--confirm]
+kitchn job forget <n>
+```
+
+## Upkeep
+
+The watcher runs most of these for you.
+
+### `kitchn tidy`
+
+Close finished panes: inspections with a saved result, and cooks that
+finished, went quiet and asked nothing. See
+[Tidy and dishwash](/docs/guides/tidy-and-dishwash/).
+
+```sh
+kitchn tidy [--confirm]
+```
+
+### `kitchn dishwash`
+
+Release finished tasks and move their worktrees to the trash, only with proof
+nothing in them would be lost: the work is pushed, or its pull request merged
+or closed with exactly its files, or, without an origin, it is on another
+branch. HEAD is pinned at `refs/kitchn/kept/<task>-<time>` first.
+`--empty` (`git worktree remove`) and `--trim` (`cargo clean`,
+`node_modules/`) delete from the trash; no pin is ever deleted.
+
+```sh
+kitchn dishwash [--confirm] [<task>...]
+kitchn dishwash --restore <task>
+kitchn dishwash --empty [--confirm=<token>] [<entry>...]
+kitchn dishwash --trim [--confirm=<token>] [<entry or task>...]
+```
+
+| Option | Does |
+| --- | --- |
+| `<task>...` | The tasks. Default: every open one. |
+| `--confirm` | Do it. Without it, only show what would be kept or released. With `--empty` or `--trim`, give the token their preview printed: `--confirm=<token>`. |
+| `--restore <task>` | Move this task's latest trashed worktree back and open the task again, protected, so `kitchn reopen` works. For an emptied entry, check its work out again at its old path, if free, from its branch, or detached at the commit recorded when it was emptied. |
+| `--empty` | Remove trash entries (named by entry, default: all) whose task is released and unprotected and whose pin names their commit, `pin only` included, with `git worktree remove` (no `--force`: Git refuses changes, untracked files and locks). An ignored file that is not build output, such as a `.env`, keeps the entry. Without `--confirm`, preview each: age, size, rebuildable size, proof and verdict, and print the token that confirms exactly that. |
+| `--trim` | Run `cargo clean --target-dir` (cargo's own target folder, which must be inside the checkout) next to each tracked `Cargo.toml` with a `target/`, and remove `node_modules/` next to a tracked lockfile, in trash entries and released tasks' leftover worktrees. Checkouts stay, so `--restore` still works. |
+
+### `kitchn deliver`
+
+Type a finished inspection into its cook's tab. The watcher does this.
+
+```sh
+kitchn deliver <inspection>
+```
+
+### `kitchn heartbeat`
+
+Keep working cooks' activity current, ask quiet ones for a status, and tell
+the sous-chef about ones that stay quiet.
+
+```sh
+kitchn heartbeat [--confirm]
+```
+
+### `kitchn watchdog`
+
+Alert each task's sous-chef once about a process it launched that runs past
+`processAlertMinutes`. It stops nothing.
+
+```sh
+kitchn watchdog [--confirm]
+```
+
+### `kitchn disk`
+
+Free space, and each worktree's build output with when the watcher trims
+it or why it stays. See [Disk space](/docs/guides/tidy-and-dishwash/#disk-space).
+
+```sh
+kitchn disk [--tend]
+```
+
+| Option | Does |
+| --- | --- |
+| `--tend` | Run the pass the watcher runs every five minutes: trim idle build output, warn under `diskFloorGb`, offer finished cooks for release. |
+
+### `kitchn clean`
+
+Remove `target/` from worktrees whose worker is not running.
+
+```sh
+kitchn clean [--confirm]
+```
+
+## About kitchn
+
+### `kitchn update`
+
+Replace this kitchn with the latest release, checked against its checksum,
+then restart the boards and the watcher on it. See
+[Updates](/docs/guides/updates/).
+
+```sh
+kitchn update [--check]
+```
+
+`--check` only says whether there is a newer release. A kitchn built from
+source is not replaced: the command says how to update it. Cooks and other
+workers can only use `--check`.
+
+### `kitchn changes`
+
+What's new in kitchn, by version, newest first. See
+[Updates](/docs/guides/updates/).
+
+```sh
+kitchn changes [--since <version>]
+```
+
+`--since` shows only what came after that version.
+
+### `kitchn usage`
+
+Claude's and Codex's remaining usage: each window's used share and when the
+tightest resets.
+
+```sh
+kitchn usage [--json]
+```
+
+`--json` prints the readings as JSON.
+
+### `kitchn stats models`
+
+How each role did with each model, from the house's run ledger: runs,
+inspections of their work and how many passed, the rounds a task took to
+pass, findings inspections raised against the work by severity, and the
+tokens agents reported. An inspection counts for the run it inspected, so a
+fix round on another model gets its own verdict. Headless Claude and Codex
+runs report tokens; a row with none (interactive sessions) shows `—`, and
+nothing is estimated. Ledger lines that do not read are counted and named.
+
+```sh
+kitchn stats models [--json]
+```
+
+`--json` prints `{"rows": [...], "unreadableLines": N}`.

@@ -1,0 +1,15 @@
+────────────────────────────────────────────
+ Trust this repository?
+
+ │ /work/clients of mine/acme/storefr
+ │ ont
+ │ Opened from /home/dana/.worktrees/
+ │ acme-1
+
+ Files here can run code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ enter to confirm · esc to cancel

@@ -1,0 +1,30 @@
+ Tasks 8  Issues 3  Questions 2  To-do 3  Jobs 2  Memory 2  Setup
+ claude ▕▊░░░░░▏ 13% 5h   codex ▕▎░░░░░▏ 4% wk
+──────────────────────────────────────────────────────────────────────────────────────────
+ RUNNING                                                                                2
+ quiet 42m          #4   poster                            acme-sous                3h
+                         13/40 ███░░░░░░░ ~6h left · posted 13/40: retrying in 30s
+ running            #3   keep-alive                        acme-i37                 1h
+                         ping ok 200 (12ms)
+
+ ENDED                                                                                  2
+ failed (exit 1)    #2   backfill                          acme-i41                 5h
+                         error: connection refused (db:5432)
+ ended              #1   import watch                      acme-sous                7h
+                         DONE: 1204 rows imported
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ r refresh   [ ] views   u system   q quit

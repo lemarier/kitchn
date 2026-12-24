@@ -1,12 +1,6 @@
 default:
     @just --list
 
-skills-sync:
-    python3 .origin89/sync-engineering.py
-
-skills-offline:
-    python3 .origin89/sync-engineering.py --offline
-
 fmt:
     cargo fmt --all
 
@@ -16,12 +10,13 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
+# Every test, the end-to-end ones (`just e2e`) included.
 test:
     cargo test --workspace --locked --offline
 
-# Temporary checks for the upstream Python bootstrap only.
-bootstrap-test:
-    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .origin89/tests -v
+# Whole workflows on the real binary, with fakes and no network (tests/e2e).
+e2e:
+    cargo test -p kitchn --test e2e --locked --offline
 
 build:
     cargo build --workspace --locked --offline
@@ -32,19 +27,67 @@ docs:
 workflow-check:
     actionlint .github/workflows/*.yml
 
+# install.sh against a fake local release; needs shellcheck.
+install-test:
+    shellcheck -s sh install.sh tests/install-test.sh
+    sh tests/install-test.sh
+
+# The script behind `just changelog`, and the notes waiting in changes/.
+changelog-test:
+    python3 tests/changelog_test.py
+    python3 scripts/changelog.py --check
+
+# Release step: moves changes/*.md into CHANGES.md under the workspace
+# version (or the one given) and deletes them (docs/release.md).
+changelog *version:
+    python3 scripts/changelog.py {{version}}
+
 # Keep this compiler aligned with workspace.package.rust-version.
 msrv-check:
     cargo +1.98.1 check --workspace --all-targets --locked --offline
 
-check: fmt-check lint test bootstrap-test build docs msrv-check workflow-check
+check: fmt-check lint test install-test changelog-test build docs msrv-check workflow-check
 
-# Website at apps/website (Node 22.12+, pnpm). Kept out of `check` so Rust
+# Website at apps/website (Node 22.13+, pnpm). Kept out of `check` so Rust
 # work doesn't need Node; CI runs it as its own job.
 website-dev:
     pnpm --filter website run dev
 
 website-check:
     pnpm --filter website run check
+
+# Records `kitchn board --demo` as the website's asciinema casts
+# (apps/website/recordings). Each scene is recorded twice and replaced only
+# when both runs match and pass its checks.
+recordings *scenes:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/website/recordings
+    cargo build -p kitchn --bin kitchn --locked --offline
+    target=$(cargo metadata --format-version 1 --no-deps --locked --offline \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/website/recordings/record.py \
+        "$target/debug/kitchn" apps/website/recordings {{scenes}}
+
+# Records the website's scenes (apps/website/scenes/<name>.json): real
+# terminal panes on a scratch Rex server, then their posters. No names: all.
+website-scene *names:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/website/scenes
+    cargo build -p kitchn --bin kitchn --locked --offline
+    target=$(cargo metadata --format-version 1 --no-deps --locked --offline \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+    names="{{names}}"
+    if [ -z "$names" ]; then
+        names=$(cd apps/website/scenes && ls *.json | sed 's/\.json$//' | tr '\n' ' ')
+    fi
+    # shellcheck disable=SC2086 # one word per scene
+    PYTHONDONTWRITEBYTECODE=1 python3 apps/website/scenes/record.py "$target/debug/kitchn" $names
+    # shellcheck disable=SC2086
+    (cd apps/website && node scenes/poster.mjs $names)
+    # The recordings in the site's JSON format, as `just check` expects.
+    (cd apps/website && pnpm exec biome format --write src/data/scenes >/dev/null)
 
 # Publishes getkitchn.com. Needs Cloudflare access; never part of checks.
 website-deploy:
@@ -55,20 +98,18 @@ security:
     cargo deny check
     zizmor --min-severity medium .github/
 
-# Installs the kitchn CLI. The build records KITCHEN_COMMIT (which lets guided
-# `house init` pin the built-in guidance) only from a clean tree whose commit is
-# on a remote-tracking branch; otherwise it installs without it and says why.
+# Installs the kitchn CLI, then restarts the boards and the watcher that
+# still run the one it replaced (the keep-alive pass the watcher runs each
+# minute). Cargo says where it put kitchn: that also covers an install.root
+# in its settings.
 install:
     #!/usr/bin/env bash
     set -euo pipefail
-    commit=$(git rev-parse HEAD)
-    if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
-        echo "not recording the commit: the working tree has uncommitted changes" >&2
-        commit=
-    elif [ -z "$(git branch -r --contains "$commit")" ]; then
-        echo "not recording the commit: $commit is not on a remote-tracking branch (fetch, or push it)" >&2
-        commit=
-    else
-        echo "recording commit $commit"
+    said=$(CARGO_TERM_COLOR=never cargo install --path crates/kitchn --locked --force \
+        2>&1 | tee /dev/stderr)
+    kitchn=$(sed -nE 's|^ *(Installing\|Replacing) (/.*/kitchn)$|\2|p' <<<"$said" | tail -n 1)
+    if [ ! -x "$kitchn" ]; then
+        echo "kitchn is installed, but cargo did not say where: run kitchn souschef ensure --all" >&2
+        exit 1
     fi
-    KITCHEN_COMMIT="$commit" cargo install --path crates/kitchen-cli --locked --force
+    "$kitchn" souschef ensure --all

@@ -1,0 +1,50 @@
+ Tasks 8 · Issues 3 · Questions 2     More ›
+
+ claude ▕▌░░░▏13%             codex ▕▏░░░▏4%
+────────────────────────────────────────────
+ ‹ back                    brief · acme-i37
+
+ ── ~/.kitchn-rex/tasks/acme-i37/brief.md
+ ──
+
+ Cook brief: acme-co/acme
+
+ - Worktree:
+   ~/.kitchn-rex/worktrees/acme/acme-i37
+ - Branch: dana/acme-i37 (from origin/main
+   at 4f2a9c1)
+
+ Your role
+
+ Implement one owned task within its paths
+ and authority. Read the repository's
+ instructions before editing.
+
+ Tests
+
+ Run format, lint and the tests your change
+ can affect:
+
+ ```
+ cargo test -p gateway --test limiter -- --
+ nocapture
+ ```
+
+ 1. Write the failing test first.
+ 2. Make it pass, then run the whole
+    package's tests once more before
+    committing.
+
+ Issue
+
+ Fix the flaky login-redirect test: it
+ races the session cookie
+ https://github.com/acme-co/acme/issues/37
+
+ The owner wants it done this week; ask
+ with kitchn ask if anything is unclear.
+
+
+
+
+ esc back   [ ] views   q quit

@@ -1,0 +1,24 @@
+
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Sonnet 5.5 · Claude Ultra
+ ▝▝   ▝▝   /tmp/acme · /rc
+
+
+❯ Use the AskUserQuestion tool exactly once: one question, 'Which colour should
+  the acme widget use?', header 'Colour', with three options red, green and
+  blue, each with a one-line description. Do nothing else.
+
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Colour
+
+  Which colour should the acme widget use?
+  ❯ 1. red
+       A bold, high-attention red for the acme widget.
+    2. green
+       A calm, natural green for the acme widget.
+    3. blue
+       A cool, classic blue for the acme widget.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

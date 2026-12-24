@@ -1,26 +1,21 @@
-// The two-minute setup at /docs/start/quickstart/, one entry per step.
+// Your first kitchen, at /docs/start/quickstart/: one entry per step.
 //
-// Blocks without `planned` are output captured from the kitchn CLI built from
-// PR #96 (#93), and for `house init` from the #98 branch built with
-// KITCHEN_COMMIT set to its base commit, against a scratch registry and a
-// checkout whose origin remote is github.com/acme/app. Typed answers are shown
-// on their prompt lines and the printed configuration is abridged. Paths are
-// shortened to ~/.kitchn, the 40-character pins to 7, and long reports are
-// trimmed; the wording is otherwise the CLI's own.
+// Each terminal block holds at most one command, so its Copy button never
+// starts two things at once; conversation blocks have no Copy button.
+//
+// Blocks show the commands to run and, in dim lines, what each one does, as
+// the README and `kitchn <command> --help` describe it. They are not captured
+// output: add real output only from a real run, with paths shortened and
+// project names replaced by the acme example.
 //
 // Blocks marked `planned: true` show the intended behavior of features that
-// are still being built. Replace each with captured output when its feature
-// lands; deploys list any that remain. Orca screenshots must come from a real
-// session: until one is captured, its entry stays planned and the page shows
-// the dialog's fields as text instead.
+// are still being built; deploys list any that remain.
 
+import { build, check, install, setup, start } from "./install";
 import type { TermLine } from "./terminal";
 
 const cmd = (text: string): TermLine => ({ tone: "cmd", text });
-const out = (text: string): TermLine => ({ tone: "out", text });
 const dim = (text: string): TermLine => ({ tone: "dim", text });
-const ok = (text: string): TermLine => ({ tone: "ok", text });
-const warn = (text: string): TermLine => ({ tone: "warn", text });
 const you = (text: string): TermLine => ({ tone: "you", text });
 
 /** Terminal session: a command and what it prints. */
@@ -39,15 +34,7 @@ export interface FileBlock {
   body: string;
 }
 
-/** Fields of an Orca dialog, shown as text until a real screenshot exists. */
-export interface FormBlock {
-  kind: "form";
-  label: string;
-  fields: { name: string; value: string }[];
-  screenshot: { planned: true; caption: string } | { src: string; alt: string };
-}
-
-export type Block = TermBlock | FileBlock | FormBlock;
+export type Block = TermBlock | FileBlock;
 
 export interface Step {
   id: string;
@@ -57,234 +44,168 @@ export interface Step {
   blocks: Block[];
   /** How to tell the step worked. */
   worked: string[];
-  /** Issue that ships the planned parts, shown next to the step. */
-  tracking?: { issue: number; what: string }[];
 }
 
 export const steps: Step[] = [
   {
     id: "install",
     title: "Install kitchn",
-    lede: "One binary. It keeps its state outside your repositories and starts nothing on its own.",
+    lede: "One command installs the latest release for Apple Silicon or Intel. It puts `kitchn` in `~/.local/bin` and starts nothing.",
     blocks: [
       {
         kind: "term",
-        label: "macOS / Linux",
-        planned: true,
+        label: "In any terminal",
         lines: [
-          cmd("curl -fsSL https://getkitchn.com/install.sh | sh"),
-          out("Downloaded kitchn 0.1.0 for aarch64-apple-darwin; SHA-256 verified."),
-          ok("Installed kitchn to ~/.local/bin/kitchn"),
+          cmd(install),
+          dim("Checks the download against the release's SHA256SUMS."),
+          dim("Says how to add ~/.local/bin to your PATH if it isn't there."),
         ],
       },
       {
         kind: "term",
-        label: "Cargo",
-        planned: true,
-        lines: [cmd("cargo install kitchn --locked"), ok("Installed package `kitchn v0.1.0`")],
+        label: "Or build from source, with rustup and just",
+        lines: [
+          cmd(build.join(" && ")),
+          dim(
+            "Builds kitchn with the toolchain the repository pins. Make sure ~/.cargo/bin is on your PATH.",
+          ),
+        ],
       },
       {
         kind: "term",
-        label: "From source, today",
+        label: "Check it",
+        lines: [cmd(check.version)],
+      },
+    ],
+    worked: [
+      "`kitchn --version` prints the version you just installed, such as `0.0.1`.",
+      "`kitchn --help` lists `new`, `cook`, `land` and `setup`.",
+    ],
+  },
+  {
+    id: "setup",
+    title: "Set up",
+    lede: "Run `kitchn setup` in a Rex tab. It writes your settings, checks the tools kitchn uses, and asks before adding its palette to Rex's `init.lua`.",
+    blocks: [
+      {
+        kind: "term",
+        label: "In a Rex tab",
         lines: [
-          cmd("git clone https://github.com/lemarier/kitchn && cd kitchn"),
-          cmd("just install"),
-          ok("recording commit <sha>"),
-          cmd("kitchn --version"),
-          ok("kitchn 0.1.0"),
+          cmd(setup),
+          dim(
+            "A form for your name, branch prefix, the cooks' agent, and which agent and model work each station.",
+          ),
+          dim("Saved to ~/.kitchn-rex/config.json."),
+          dim("A check of Rex, gh, glab, claude and codex. Codex is optional."),
+          dim("kitchn's skill, linked for Claude and Codex if you say yes,"),
+          dim("and Rex's palette, added only if you say yes."),
         ],
       },
     ],
     worked: [
-      "`kitchn --version` prints a version.",
-      "`kitchn --help` lists `house`, `init` and `adopt`.",
+      "`kitchn config` shows your settings; `kitchn config edit` opens them in your editor.",
+      "`kitchn setup --check` shows the skill as installed, linked and loaded.",
+      "`kitchn setup --yes` keeps the current settings and answers yes, for scripts.",
     ],
-    tracking: [{ issue: 18, what: "install script, crate and the kitchn binary name" }],
   },
   {
-    id: "skills",
-    title: "Put /kitchn in your agents",
-    lede: "The /kitchn skill is how you talk to kitchn from inside a session. Install it once per agent you use.",
+    id: "new",
+    title: "Start a project",
+    lede: "From inside a repository, `kitchn new` says where it is hosted, starts the watcher, and opens the sous-chef with its board in Rex.",
     blocks: [
       {
         kind: "term",
-        label: "Claude Code and Codex",
-        planned: true,
+        label: "In your repository, such as ~/dev/acme-web",
         lines: [
-          cmd("kitchn skill install claude-code codex"),
-          ok("Claude Code: installed /kitchn in ~/.claude/skills/kitchn"),
-          ok("Codex: installed /kitchn in ~/.codex/skills/kitchn"),
-          dim("The skill reads the house from the repository you open. It grants nothing."),
+          cmd(start),
+          dim("Says where it is hosted: GitHub through gh, GitLab through glab,"),
+          dim("Azure DevOps through az, or git only."),
+          dim("Opens the sous-chef's tab, with the board above it."),
         ],
       },
     ],
     worked: [
-      "Type `/kitchn` in a new Claude Code or Codex session and the skill shows up.",
-      "Nothing changed in any repository.",
-    ],
-    tracking: [{ issue: 17, what: "the /kitchn skill and its installer" }],
-  },
-  {
-    id: "orchestrator",
-    title: "Register your house",
-    lede: "Install the agents you want to cook with, then run `kitchn house init` from a checkout. It asks only what it can't infer, shows the result, and registers your house.",
-    blocks: [
-      {
-        kind: "term",
-        label: "Register the house",
-        lines: [
-          cmd("kitchn house init"),
-          out("Registry directory [~/.kitchn]:"),
-          you("House name: acme"),
-          out("Repositories kitchn may work in [acme/app, from this checkout]:"),
-          out("Where kitchn may post [acme/app, the repositories]:"),
-          out("Found Claude Code and Codex on PATH. Who works each station?"),
-          out("  Sous-chef     plans and splits work  [Claude Code]:"),
-          out("  Station cook  writes the code        [Codex]:"),
-          out("  Expediter     reviews at the pass    [Claude Code]:"),
-          warn("No house-scoped GitHub access to read required checks (see --github-requester)."),
-          you("Required checks: test, lint"),
-          out("Required reviewers [expediter]:"),
-          dim('{ "house": "acme", "repositories": ["acme/app"], "grants": [], … }'),
-          you("Register house acme in ~/.kitchn? [y/N]: y"),
-          ok("Registered house acme in ~/.kitchn and pinned the default guidance at ed7da17."),
-          ok("No authority or workflows activated."),
-          dim("Saved your answers as ~/.kitchn/houses/acme.json. Review it any time."),
-        ],
-      },
-    ],
-    worked: [
-      "Press Enter to take a default in brackets; only the house name and the required checks needed typing.",
-      "`house init` says the house is registered and nothing was activated.",
-      "Scripting it? Every question has a flag, such as `--house acme --required-checks test,lint --yes`. Prefer a file you review first? `kitchn house init --registry ~/.kitchn --config house.json` still works.",
+      "A Rex tab shows the board on top and the sous-chef below it.",
+      "If Claude Code or Codex does not trust the repository yet, kitchn says so. Open that agent in the repository once and accept the trust prompt; it covers every kitchn worktree of the repository.",
+      "Run `kitchn new` again any time to reopen what was closed.",
     ],
   },
   {
-    id: "orca",
-    title: "Start in Orca",
-    lede: "Create a worktree and pick its agent. Orca opens that agent in the new worktree: type `/kitchn`. The first time in a repository, the skill binds it to your house. kitchn writes nothing into the repository.",
+    id: "cook",
+    title: "Start a cook",
+    lede: "Tell the sous-chef what you want, or press `n` on the board. The sous-chef asks before it starts anything. A cook then gets its own worktree, branch and Rex tab, briefed with the issue or your words.",
     blocks: [
       {
-        kind: "form",
-        label: "Orca: Create worktree",
-        fields: [
-          { name: "Project", value: "app" },
-          { name: "Run on", value: "Local Mac" },
-          { name: "Create from", value: "origin/main" },
-          { name: "Agent", value: "Codex" },
-        ],
-        screenshot: {
-          planned: true,
-          caption: "Orca's Create worktree dialog, captured from a real session",
-        },
-      },
-      {
         kind: "term",
-        label: "Your Codex session",
-        planned: true,
+        label: "In the sous-chef's tab",
         lines: [
-          cmd("/kitchn"),
-          out("Orca worktree app-export, project github:acme/app."),
-          warn("acme/app isn't bound to a house yet, and acme claims it. Bind it to acme?"),
-          you("yes, interactive only for now"),
-          ok("Bound acme/app to house acme in the registry; the working tree is unchanged."),
-          warn("Doctor: setup incomplete. House-scoped repository access: Unobserved."),
-          dim("Ready. Hand me an issue, a pull request or an idea."),
-        ],
-      },
-      {
-        kind: "term",
-        label: "The same binding from a shell",
-        lines: [
-          cmd("kitchn house setup --registry ~/.kitchn --house acme --workflows none"),
-          ok("Bound acme/app to house acme in the registry; the working tree is unchanged."),
-          warn("Doctor: setup incomplete"),
-          warn("House-scoped repository access: Unobserved."),
-          ok("No workers, schedules, labels, or external actions were activated."),
-          cmd("git status --short"),
-          dim("(nothing: no kitchn file in the repository)"),
-        ],
-      },
-    ],
-    worked: [
-      "The skill names the Orca worktree and the repository it resolved.",
-      "Setup says the working tree is unchanged, and `git status` agrees.",
-      "Doctor names each missing capability or access with its next step.",
-      "Starting a new repository instead? `kitchn init app --house acme --repository acme/app --template <name>` previews the house template before writing it.",
-    ],
-    tracking: [
-      { issue: 17, what: "the /kitchn skill and its first-run setup" },
-      { issue: 93, what: "house bindings outside the repository (PR #96)" },
-    ],
-  },
-  {
-    id: "order",
-    title: "Run a real order",
-    lede: "Write a short issue, let kitchn turn it into a spec, then hand it to the brigade and watch the pass.",
-    blocks: [
-      {
-        kind: "file",
-        label: "Issue #72",
-        body: `Export orders as CSV
-
-Shop owners want their orders in a spreadsheet. Add a CSV export
-to the orders page, with the same filters as the list.`,
-      },
-      {
-        kind: "term",
-        label: "Refine it into a spec",
-        planned: true,
-        lines: [
-          cmd("/kitchn issue refine #72"),
-          out("Read the orders page, its filters and the last 20 merged PRs."),
-          out("Proposed spec with acceptance criteria and 3 sub-issues:"),
-          out("  #73 CSV writer for orders          ready"),
-          out("  #74 Export endpoint with filters   blocked by #73"),
-          out("  #75 Export button on orders page   blocked by #74"),
-          warn("One decision needs you: should the export include cancelled orders?"),
-          you("no, only active ones"),
-          ok("Posted the spec, 3 sub-issues and 2 blocked-by links after your approval."),
-        ],
-      },
-      {
-        kind: "term",
-        label: "Work it",
-        planned: true,
-        lines: [
-          cmd("/kitchn work #72"),
-          out("House acme. #73 is ready; #74 and #75 wait on it."),
-          warn("Start a cook on #73 now, and the rest as their blockers merge?"),
+          you("cook #42"),
+          dim("The sous-chef names the cook it would start and asks."),
           you("yes"),
-          ok("Orca: worktree for #73, Codex cooking, Claude Code at the pass."),
-          out("10:14 Expediter sent #73 back: no test for an empty order list."),
-          out("10:31 #73 passes at exact head 9c41e0a. Waiting for your sign-off."),
-          ok("10:33 You merged #73. Started #74."),
-          dim("You stay the chef-owner. Merges wait for your sign-off."),
         ],
       },
       {
         kind: "term",
-        label: "Later: let it run on its own",
-        planned: true,
+        label: "Or from a shell",
+        lines: [cmd("kitchn cook 42"), dim('Or the task in words: kitchn cook "fix the footer".')],
+      },
+    ],
+    worked: [
+      "A new tab runs the cook on a new branch named with your branch prefix.",
+      "The cook edits and commits only in its own worktree. It never pushes or opens pull requests.",
+      "A repository without a code host takes written tasks only.",
+    ],
+  },
+  {
+    id: "board",
+    title: "Watch it on the board",
+    lede: "The board above the sous-chef lists each task and its stage, with what needs you first. You do not need to read the cook's terminal.",
+    blocks: [
+      {
+        kind: "term",
+        label: "In a shell",
         lines: [
-          cmd("/kitchn schedule pickup every 15 minutes"),
-          out("Orca automation: kitchn pickup on acme/app, every 15 min, Codex cooks."),
-          out("Doctor: every capability scheduled pickup needs is observed."),
-          warn("Create this automation in Orca?"),
-          you("create it"),
-          ok("Created. It picks up issues labeled agent-ready; you still sign off merges."),
+          cmd("kitchn status"),
+          dim(
+            "Open tasks and their state. kitchn peek <task> shows a task's latest activity and screen.",
+          ),
         ],
       },
     ],
     worked: [
-      "The issue now has a spec, sub-issues, and blocked-by links you approved.",
-      "Orca shows one worktree per ready sub-issue, and blocked ones wait.",
-      "Each PR reaches you only after the expediter passes it at its exact head.",
-      "A scheduled run is created only after you approve it, and only when doctor has observed every capability it needs.",
+      "On the board, `j` and `k` move through the list, Enter opens the focused task, and `o` jumps to its tab.",
+      "When a cook has a question it runs `kitchn ask` and stops. The sous-chef answers what its authority covers; the rest lands on the Questions view for you. Pick an option with its digit and confirm with Enter.",
+      "`q` quits the board. The agents keep running.",
     ],
-    tracking: [
-      { issue: 17, what: "`/kitchn issue refine` and `/kitchn work`" },
-      { issue: 8, what: "scheduled pickup" },
+  },
+  {
+    id: "inspect",
+    title: "Inspection and landing",
+    lede: "When a cook believes it is done, the other agent (Codex for a Claude cook) checks its commits read only, in a pane under the cook's tab. The cook fixes what is real. After you and the sous-chef have reviewed the branch, `kitchn land` pushes it.",
+    blocks: [
+      {
+        kind: "term",
+        label: "In the sous-chef's tab or a shell",
+        lines: [
+          cmd("kitchn land <task> --dry-run"),
+          dim("Runs the fixed checks on every commit and the read-only pass. Pushes nothing."),
+        ],
+      },
+    ],
+    worked: [
+      "An inspection ends in a verdict: `sound`, `revise` or `blocked`, with findings.",
+      "`kitchn land` refuses a branch with no recorded review of its exact tree. Only the project's sous-chef records one, with `kitchn land <task> --reviewed <sha>`.",
+      "Pushing and opening a pull request wait for your yes, one action at a time.",
+      "`kitchn tidy` and `kitchn dishwash` clean up finished tabs and worktrees, only with proof that nothing would be lost.",
     ],
   },
 ];
+
+// A block with more than one command would copy two launches at once.
+for (const step of steps) {
+  for (const block of step.blocks) {
+    if (block.kind === "term" && block.lines.filter((l) => l.tone === "cmd").length > 1) {
+      throw new Error(`quickstart step "${step.id}": "${block.label}" holds more than one command`);
+    }
+  }
+}

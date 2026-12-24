@@ -1,0 +1,14 @@
+  >_ OpenAI Codex (v0.177.4)
+     /tmp/acme
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  GPT-6.2-Astra high · /tmp/acme
+  ← for agents · ? for shortcuts                      ⚠ 4 warnings · f2 to view

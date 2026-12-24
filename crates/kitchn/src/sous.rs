@@ -1577,25 +1577,9 @@ pub fn tell_keyed(
     }
     // Checked again when typed: it waits queued, never in the opening.
     if key.checked_when_typed() {
-        crate::outbox::queue(home, sous, key, from, text)?;
-        return match ensure_by(dir, None, false, Trigger::Auto(Cause::PaneGone))? {
-            Ensured::Off => Ok(Delivery::Off),
-            Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => Ok(Delivery::Queued),
-            Ensured::Open | Ensured::BoardAdded | Ensured::BoardRestarted => {
-                crate::outbox::drain(home, rex, sous)?;
-                Ok(if crate::outbox::waiting(sous, key) {
-                    Delivery::Queued
-                } else {
-                    Delivery::Told
-                })
-            }
-            Ensured::Capped => {
-                bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
-            }
-            Ensured::Busy | Ensured::Waiting => {
-                bail!("another kitchn is starting the {name} sous-chef: try again in a moment")
-            }
-        };
+        return queue_then_reopen(home, rex, sous, key, from, text, || {
+            ensure_by(dir, None, false, Trigger::Auto(Cause::PaneGone))
+        });
     }
     match ensure_by(dir, Some(text), false, Trigger::Auto(Cause::PaneGone))? {
         Ensured::Off => Ok(Delivery::Off),
@@ -1603,6 +1587,42 @@ pub fn tell_keyed(
         // Another kitchn opened it meanwhile: the line was not in its start.
         Ensured::Open | Ensured::BoardAdded | Ensured::BoardRestarted => {
             crate::outbox::tell_sous(home, rex, sous, key, from, text).map(typed)
+        }
+        Ensured::Capped => {
+            bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
+        }
+        Ensured::Busy | Ensured::Waiting => {
+            bail!("another kitchn is starting the {name} sous-chef: try again in a moment")
+        }
+    }
+}
+
+/// Queues `text` for the closed `sous`, then has `reopen` open it: the line
+/// waits in the outbox whatever comes of that, and is typed now only when
+/// the sous-chef was open after all.
+fn queue_then_reopen(
+    home: &Home,
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    key: &crate::outbox::Key,
+    from: &crate::outbox::Sender,
+    text: &str,
+    reopen: impl FnOnce() -> Result<Ensured>,
+) -> Result<Delivery> {
+    crate::outbox::queue(home, sous, key, from, text)?;
+    let name = sous.name();
+    match reopen()? {
+        // Turned off since it was looked at: the line is kept until it is on.
+        Ensured::Off | Ensured::Resumed | Ensured::Fresh | Ensured::FreshNoSession => {
+            Ok(Delivery::Queued)
+        }
+        Ensured::Open | Ensured::BoardAdded | Ensured::BoardRestarted => {
+            crate::outbox::drain(home, rex, sous)?;
+            Ok(if crate::outbox::waiting(sous, key) {
+                Delivery::Queued
+            } else {
+                Delivery::Told
+            })
         }
         Ensured::Capped => {
             bail!("the {name} sous-chef keeps closing: not reopened, the owner was asked")
@@ -1805,6 +1825,62 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert!(old.detected.is_none() && old.host_stale());
+    }
+
+    /// Tells a closed sous-chef that a run failed, `reopen` standing for the
+    /// reopening; what became of the line, and whether it still waits.
+    fn told_while_reopening(
+        dir: &Path,
+        reopen: impl FnOnce(&Sous<'_>) -> Result<Ensured>,
+    ) -> (Result<Delivery>, bool) {
+        use crate::outbox::{Key, Sender, Source};
+        let home = Home::new(dir.join("home"));
+        fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(dir, "");
+        let sous = Sous::new(&home, "shop");
+        sous.save(&SousMeta {
+            name: "shop".into(),
+            ..SousMeta::default()
+        })
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let task = TaskId::new("shop-i7-inspect-1").unwrap_or_else(|e| unreachable!("{e}"));
+        let key = Key::run_failed(&task, "run#1").unwrap_or_else(|e| unreachable!("{e:#}"));
+        let from = Sender::Kitchn(Source::Run);
+        let told = queue_then_reopen(&home, &rex, &sous, &key, &from, "it failed", || {
+            // Queued before anything opens.
+            assert!(crate::outbox::waiting(&sous, &key));
+            reopen(&sous)
+        });
+        (told, crate::outbox::waiting(&sous, &key))
+    }
+
+    #[test]
+    fn a_line_queued_for_a_sous_chef_turned_off_meanwhile_is_said_queued() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (told, waits) = told_while_reopening(tmp.path(), |sous| {
+            assert!(!sous.is_off(), "on when it was looked at");
+            fs::write(sous.dir().join("off"), "")?;
+            assert!(sous.is_off());
+            Ok(Ensured::Off)
+        });
+        assert_eq!(told.ok(), Some(Delivery::Queued));
+        assert!(waits, "kept until it is on again");
+    }
+
+    #[test]
+    fn a_line_queued_for_a_closed_sous_chef_waits_whatever_its_reopening_does() {
+        for ensured in [Ensured::Resumed, Ensured::Fresh, Ensured::FreshNoSession] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (told, waits) = told_while_reopening(tmp.path(), |_| Ok(ensured));
+            assert_eq!(told.ok(), Some(Delivery::Queued));
+            assert!(waits);
+        }
+        for ensured in [Ensured::Busy, Ensured::Waiting, Ensured::Capped] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (told, waits) = told_while_reopening(tmp.path(), |_| Ok(ensured));
+            assert!(told.is_err());
+            assert!(waits, "said as an error, and still kept");
+        }
     }
 
     #[test]

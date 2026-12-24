@@ -45,7 +45,7 @@ use kitchn_core::{
 };
 
 use crate::launch::{agent_bin, repo_place};
-use crate::pane_lock::PaneLock;
+use crate::pane_lock::{LineLock, PaneLock};
 use crate::repo;
 use crate::screen::{Busy, Look};
 use crate::util::{now_utc, say};
@@ -661,8 +661,9 @@ fn tidy_check(home: &Home, rex: &RexCli, fresh: &TaskMeta) -> Result<Option<Stri
 /// Closes a task's pane in one step under the house lock: the record is
 /// reloaded and `check`ed again (`Some` reason keeps it), the pane named
 /// there closed, and `closed_at` saved, all before the lock is let go.
-/// `kitchn tell` and `kitchn reopen` stamp the record under the same lock,
-/// so an order either came first and keeps the pane or finds it closed.
+/// `kitchn reopen` stamps the record under the same lock, and what gives
+/// the task a line holds its line lock, so an order either came first and
+/// keeps the pane or finds it closed.
 fn close_locked(
     home: &Home,
     rex: &RexCli,
@@ -670,6 +671,9 @@ fn close_locked(
     check: &dyn Fn(&TaskMeta) -> Result<Option<String>>,
 ) -> Result<Closing> {
     let lock = home.lock()?;
+    let Some(_lines) = LineLock::try_take(home, id)? else {
+        return Ok(Closing::Kept("another kitchn is giving it a line".into()));
+    };
     let fresh = home.load(id)?;
     let Some(block) = fresh.block.clone() else {
         return Ok(Closing::Kept("no pane".into()));
@@ -2313,6 +2317,26 @@ mod tests {
             cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
             Ok(Verdict::Close(_))
         ));
+    }
+
+    #[test]
+    fn a_tab_is_not_closed_while_its_task_is_given_a_line() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut cook = meta("acme-c1", Role::Cook);
+        cook.block =
+            Some(kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}")));
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 0 ;;");
+        let close = || {
+            close_locked(&home, &rex, &cook.id, &|_| Ok(None))
+                .unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        let lines = LineLock::take(&home, &cook.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(matches!(close(), Closing::Kept(why) if why.contains("giving it a line")));
+        assert!(!crate::test_rex::calls(tmp.path()).contains("block close"));
+        drop(lines);
+        assert!(matches!(close(), Closing::Closed(_, true)));
     }
 
     /// Claims an answer to `cook`'s open questions, as `kitchn answer` does

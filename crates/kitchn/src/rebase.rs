@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use kitchn_core::{Home, Rex, Role, TaskId, TaskMeta};
 
 use crate::orders::{Given, Line, Weight};
+use crate::pane_lock::LineLock;
 use crate::repo::{probe, run, run_within};
 use crate::stack::Stacking;
 
@@ -605,13 +606,13 @@ pub(crate) fn follow(
 /// When its record cannot be read or Rex refuses the line.
 pub(crate) fn tell(home: &Home, rex: &kitchn_core::RexCli, id: &TaskId, text: &str) -> Result<()> {
     // Tidy closes no pane between the look and the line.
-    let lock = home.lock()?;
+    let lines = LineLock::take(home, id)?;
     let meta = home.load(id)?;
     let Some(block) = &meta.block else {
         return Ok(());
     };
     if rex.pane_exists(block)? {
-        match crate::orders::give(home, rex, &lock, &meta, Line::new(Weight::News, text))? {
+        match crate::orders::give(home, rex, &lines, &meta, Line::new(Weight::News, text))? {
             Given::Typed { .. } | Given::Queued(_) => {}
         }
     }

@@ -528,6 +528,7 @@ fn enter(
     text: &str,
     receipt: Option<&TaskId>,
 ) -> Result<Typed> {
+    debug_assert!(!home.held_here(), "typing under the house lock");
     let Some(pane) = PaneLock::take(home, block)? else {
         return Ok(Typed::Busy(Busy::Writer));
     };

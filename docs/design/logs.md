@@ -64,6 +64,7 @@ are never deleted.
 | `tasks/<id>/answers.jsonl` | how each answer given as the owner's came in: board, command or relayed, from which pane | redacted | forever |
 | `messages/<id>.json` | messages between owner, sous-chefs and tasks | redacted | 30 days once settled |
 | `tasks/<id>/orders.json` | lines waiting to be typed into a worker's pane (orders, answers, notices) | redacted | until typed |
+| `lines/<task>.lock` | empty: held by the kitchn giving a task lines or closing its pane | none needed | forever |
 | `panes/<pane>/keep.lock`, `entered` | the pid of the kitchn typing into a pane; when a line was last entered there | a number and a time | forever |
 | `sous/<name>/outbox/<key>.json` | lines waiting to be typed into a sous-chef's pane (alerts, notices, messages) | redacted | until delivered |
 | `sous/<name>/delivered/`, `delivering/` | timestamps | none needed | 30 days |

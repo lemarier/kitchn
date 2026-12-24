@@ -4,8 +4,10 @@
 //! Everything kitchn says to a worker goes through [`give`]: an order, an
 //! answer, a finished inspection, a job's end. The watcher's minute sweep
 //! (`kitchn deliver --pending`) and `kitchn reopen` type what waits
-//! ([`sweep`], [`drain`]). The queue is read and written under the house
-//! lock, as the pane is typed into, so two kitchns never type at once.
+//! ([`sweep`], [`drain`]). The queue is read and written, and the pane typed
+//! into, under the task's [`LineLock`], so lines keep their order and two
+//! kitchns never type at once; the house lock is held only to stamp the
+//! record.
 //!
 //! A waiting line is marked before it is typed: a kitchn that stops between
 //! the two leaves it uncertain, and it is never typed twice.
@@ -18,10 +20,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use kitchn_core::{ActivityKind, BlockId, Home, HouseLock, RexCli, TaskId, TaskMeta};
+use kitchn_core::{ActivityKind, BlockId, Home, RexCli, TaskId, TaskMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::message::{MessageId, Waits};
+use crate::pane_lock::LineLock;
 use crate::screen::{Busy, Look, Typed};
 
 /// The queue's file in the task's folder.
@@ -176,7 +179,7 @@ fn save(home: &Home, id: &TaskId, lines: &[Waiting]) -> Result<()> {
 
 /// Waits a moment for `block`'s prompt, for a caller about to [`give`]: a
 /// dialog that closes or a screen being redrawn is not worth a queue. Call
-/// it without the house lock; [`give`] looks again.
+/// it without a lock; [`give`] looks again.
 ///
 /// # Errors
 /// When Rex cannot read the pane.
@@ -188,7 +191,8 @@ pub fn await_prompt(rex: &RexCli, block: &BlockId) -> Result<()> {
 
 /// Gives `meta`'s agent `line`: typed now when its pane shows an empty
 /// prompt and nothing waits before it, else queued. The record is stamped
-/// as the line's weight says, so tidy leaves the pane to it.
+/// as the line's weight says, so tidy leaves the pane to it. `meta` is read
+/// under the held [`LineLock`]; the caller holds no house lock.
 ///
 /// # Errors
 /// When the queue or the record cannot be read or written, or Rex refuses
@@ -196,7 +200,7 @@ pub fn await_prompt(rex: &RexCli, block: &BlockId) -> Result<()> {
 pub fn give(
     home: &Home,
     rex: &RexCli,
-    held: &HouseLock,
+    lines: &LineLock,
     meta: &TaskMeta,
     line: Line,
 ) -> Result<Given> {
@@ -204,7 +208,7 @@ pub fn give(
     let before = if waiting(home, &meta.id)?.is_empty() {
         Drained::default()
     } else {
-        drain(home, rex, held, meta)?
+        drain(home, rex, lines, meta)?
     };
     let given = match (before.busy, &meta.block) {
         (Some(busy), _) => Given::Queued(busy),
@@ -221,6 +225,10 @@ pub fn give(
         }
     };
     let weight = line.weight;
+    let at = match &given {
+        Given::Typed { since } => since.clone(),
+        Given::Queued(_) => kitchn_core::now_utc_precise(),
+    };
     if let Given::Queued(busy) = given {
         let mut lines = waiting(home, &meta.id)?;
         lines.push(Waiting {
@@ -234,7 +242,7 @@ pub fn give(
         });
         save(home, &meta.id, &lines)?;
     }
-    stamp(home, held, &meta.id, weight)?;
+    stamp(home, &meta.id, weight, &at)?;
     Ok(given)
 }
 
@@ -257,21 +265,20 @@ fn type_now(home: &Home, rex: &RexCli, block: &BlockId, id: &TaskId, line: &Line
     })
 }
 
-/// Marks the task as its new line's weight says.
-fn stamp(home: &Home, held: &HouseLock, id: &TaskId, weight: Weight) -> Result<()> {
+/// Marks the task as the weight of its new line, given at `at`, says. A
+/// `kitchn done` after `at` stands: the agent may have finished what the
+/// line asked before the house lock was free for this.
+fn stamp(home: &Home, id: &TaskId, weight: Weight, at: &str) -> Result<()> {
     let done = match weight {
         Weight::Order => true,
         Weight::Nudge => false,
         Weight::News => return Ok(()),
     };
-    home.update_held(held, id, |m| {
+    home.update(id, |m| {
         if done {
-            m.done = None;
+            m.done = m.done.take_if(|d| crate::hook::later_than(&d.at, at));
         }
-        m.extra.insert(
-            kitchn_core::ORDER_AT.into(),
-            kitchn_core::now_utc_precise().into(),
-        );
+        m.extra.insert(kitchn_core::ORDER_AT.into(), at.into());
     })?;
     Ok(())
 }
@@ -293,7 +300,7 @@ pub struct Drained {
 /// # Errors
 /// When the queue cannot be read or written, or Rex refuses a line: it
 /// stays queued.
-pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Result<Drained> {
+pub fn drain(home: &Home, rex: &RexCli, _lines: &LineLock, meta: &TaskMeta) -> Result<Drained> {
     let mut done = Drained::default();
     let mut lines = waiting(home, &meta.id)?;
     while let Some(next) = lines.first().cloned() {
@@ -336,7 +343,7 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
                 lines.remove(0);
                 save(home, &meta.id, &lines)?;
                 done.typed += 1;
-                stamp(home, held, &meta.id, next.line.weight)?;
+                stamp(home, &meta.id, next.line.weight, &since)?;
                 if let Some(id) = &next.line.message {
                     crate::message::record_delivered(home, id, &since);
                 }
@@ -416,10 +423,10 @@ pub fn sweep(home: &Home, rex: &RexCli) -> Result<()> {
 /// # Errors
 /// As [`drain`].
 pub fn sweep_one(home: &Home, rex: &RexCli, id: &TaskId) -> Result<()> {
-    let held = home.lock()?;
+    let lines = LineLock::take(home, id)?;
     let meta = home.load(id)?;
-    let done = drain(home, rex, &held, &meta)?;
-    drop(held);
+    let done = drain(home, rex, &lines, &meta)?;
+    drop(lines);
     if let Some(since) = done.since
         && turn_after(home, id, &since) == Turn::NotStarted
     {
@@ -434,7 +441,7 @@ pub fn sweep_one(home: &Home, rex: &RexCli, id: &TaskId) -> Result<()> {
 }
 
 /// Waits, at most [`TURN_WAIT`], for `id`'s agent to start a turn at or
-/// after `since`. Call it without the house lock.
+/// after `since`. Call it without a lock.
 pub fn turn_after(home: &Home, id: &TaskId, since: &str) -> Turn {
     let until = Instant::now() + TURN_WAIT;
     loop {

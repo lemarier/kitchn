@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cause::{Cause, CauseKind};
 use crate::lane::{PARKED, SUPERSEDED_BY};
+use crate::pane_lock::LineLock;
 use crate::screen::{Look, NotSent, Typed};
 use crate::util::now_utc;
 
@@ -998,7 +999,7 @@ fn continue_due(meta: &TaskMeta, run: &str) -> bool {
     meta.extra_str(CONTINUED_RUN).as_deref() != Some(run)
 }
 
-/// Types `continue` into `meta`'s pane, once per run, under the house lock;
+/// Types `continue` into `meta`'s pane, once per run, under its line lock;
 /// `true` when it was typed now. Stamped as an order, so the state reads
 /// working while it lands, and noted in its feed.
 fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool> {
@@ -1006,6 +1007,10 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
     if !continue_due(meta, &run) {
         return Ok(false);
     }
+    // Another kitchn gives it a line: the next look tries again.
+    let Some(lines) = LineLock::try_take(home, &meta.id)? else {
+        return Ok(false);
+    };
     let Some(held) = home.try_lock(FOLLOW_PATIENCE)? else {
         return Ok(false);
     };
@@ -1029,18 +1034,18 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
             kitchn_core::now_utc_precise().into(),
         );
     })?;
+    drop(held);
     match crate::screen::type_line(home, rex, &block, CONTINUE) {
         Ok(Typed::Entered { .. }) => {}
         // Taken over meanwhile, nothing typed: due again.
         Ok(Typed::Busy(_)) => {
-            home.update_held(&held, &meta.id, |m| m.extra.remove(CONTINUED_RUN))?;
+            home.update(&meta.id, |m| m.extra.remove(CONTINUED_RUN))?;
             return Ok(false);
         }
         // Typed, not seen sent: never typed again for this run, so the
         // owner is asked once its patience runs out, as after a continue
         // that did not help.
         Err(e) if e.downcast_ref::<NotSent>().is_some() => {
-            drop(held);
             crate::activity::note(
                 home,
                 &fresh,
@@ -1051,7 +1056,7 @@ fn resume_interrupted(home: &Home, rex: &RexCli, meta: &TaskMeta) -> Result<bool
         }
         Err(e) => return Err(e),
     }
-    drop(held);
+    drop(lines);
     crate::activity::note(
         home,
         &fresh,
@@ -1424,7 +1429,10 @@ fn restart(
                 };
                 fresh_cook(home, rex, meta, agent, model)
             } else {
-                free_pane(rex, meta)?;
+                {
+                    let _lines = LineLock::take(home, &meta.id)?;
+                    free_pane(rex, meta)?;
+                }
                 crate::tidy::reopen_with(home, rex, meta.id.as_str(), None, None).map(drop)
             }
         }
@@ -1498,6 +1506,8 @@ fn fresh_cook(
         .issue
         .map_or_else(|| format!("cook {}", meta.id), |n| format!("cook #{n}"));
     let id = &meta.id;
+    // No line is on its way into the pane this closes.
+    let lines = LineLock::take(home, id)?;
     let held = home.lock()?;
     let now = home.load(id)?;
     if now.block != meta.block {
@@ -1550,6 +1560,7 @@ fn fresh_cook(
         m.block = Some(pane.block.clone());
     })?;
     drop(held);
+    drop(lines);
     crate::activity::note(
         home,
         &meta,

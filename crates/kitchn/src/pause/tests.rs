@@ -102,6 +102,82 @@ fn a_cook_idle_at_its_prompt_pauses_at_once() {
     );
 }
 
+#[test]
+fn a_cook_being_given_a_line_is_paused_only_once_it_is_typed() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let pane = FakePane::new(true);
+    let stopped = Cell::new(0);
+    let pause = || {
+        step(&home, &meta, &idle(), &pane, "load", false, &mut |_| {
+            stopped.set(stopped.get() + 1);
+            Ok(0)
+        })
+        .ok()
+    };
+    let lines = LineLock::take(&home, &meta.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+    assert_eq!(pause(), Some(Step::Waiting));
+    assert!(!pane.closed.get(), "closed under the line");
+    assert_eq!(stopped.get(), 0, "its builds go on");
+    drop(lines);
+    assert_eq!(pause(), Some(Step::Paused));
+    assert!(pane.closed.get());
+}
+
+#[test]
+fn a_cook_being_told_to_checkpoint_is_closed_only_once_it_is_told() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path().join("kr"));
+    let meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let cases = format!(
+        "{}\n  *) exit 0 ;;",
+        crate::test_rex::slow_enter(tmp.path())
+    );
+    let rex = crate::test_rex::script(tmp.path(), &cases);
+    let pause = |facts: &Facts| {
+        let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+        let pane = RexPane {
+            home: &home,
+            rex: &rex,
+            block,
+        };
+        step(&home, &meta, facts, &pane, "load", false, &mut |_| Ok(0)).ok()
+    };
+    let closed = || crate::test_rex::calls(tmp.path()).contains("block close");
+    std::thread::scope(|s| {
+        let told = s.spawn(|| pause(&mid_turn()));
+        // At the checkpoint's Enter, another pause finds the turn over.
+        crate::test_rex::typing(tmp.path());
+        assert_eq!(pause(&idle()), Some(Step::Waiting));
+        assert!(!closed(), "closed under the checkpoint");
+        crate::test_rex::let_go(tmp.path());
+        assert_eq!(told.join().ok().flatten(), Some(Step::Asked));
+    });
+    assert_eq!(pause(&idle()), Some(Step::Paused));
+    assert!(closed());
+}
+
+#[test]
+fn a_checkpoint_waits_for_the_line_before_it() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let home = Home::new(tmp.path());
+    let meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+    let pane = FakePane::new(true);
+    let pause = || {
+        step(&home, &meta, &mid_turn(), &pane, "load", false, &mut |_| {
+            Ok(0)
+        })
+        .ok()
+    };
+    let lines = LineLock::take(&home, &meta.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+    assert_eq!(pause(), Some(Step::Waiting));
+    assert!(pane.said.borrow().is_empty());
+    drop(lines);
+    assert_eq!(pause(), Some(Step::Asked));
+    assert_eq!(*pane.said.borrow(), [CHECKPOINT]);
+}
+
 /// Pauses a cook read before its record changed to `now`, with a Rex whose
 /// close of the cook's pane exits `cook_exit`: what came of it, the panes
 /// it asked to close, and the record after.

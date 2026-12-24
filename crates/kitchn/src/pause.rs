@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hook::later_than;
 use crate::load::{History, Priority};
+use crate::pane_lock::LineLock;
 use crate::screen::{Busy, Typed};
 use crate::util::{now_secs, now_utc};
 
@@ -206,7 +207,8 @@ pub enum Step {
     Asked,
     /// Its prompt is covered: told once it is empty.
     Covered(Busy),
-    /// Still mid-turn after the order, or still to be told.
+    /// Still mid-turn after the order, still to be told, or being given a
+    /// line.
     Waiting,
     /// Mid-turn past [`CHECKPOINT_SECS`]: the pause is given up.
     GaveUp,
@@ -244,6 +246,11 @@ pub fn step(
         .map_or((why, auto), |a| (a.why.as_str(), a.auto));
     let told_at = asked.as_ref().filter(|a| !a.covered).map(|a| a.at.as_str());
     if at_boundary(facts, told_at) {
+        // A line on its way into it starts a new turn: looked at again next
+        // time, and none starts until the pane is closed.
+        let Some(_lines) = LineLock::try_take(home, &meta.id)? else {
+            return Ok(Step::Waiting);
+        };
         let stopped = stop_builds(meta)?;
         // As recorded now, and nothing opened beside it until it is paused.
         let lock = home.lock()?;
@@ -318,6 +325,11 @@ fn checkpoint(
     auto: bool,
     again: bool,
 ) -> Result<Step> {
+    // Under the task's line lock until it is recorded: nothing closes the
+    // pane under it. Another line on its way: told the next time.
+    let Some(_lines) = LineLock::try_take(home, &meta.id)? else {
+        return Ok(Step::Waiting);
+    };
     let (at, covered) = match pane.say(CHECKPOINT)? {
         Typed::Entered { at } => (at, None),
         Typed::Busy(busy) if again => return Ok(Step::Covered(busy)),

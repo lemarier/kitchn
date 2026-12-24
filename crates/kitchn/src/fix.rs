@@ -628,7 +628,9 @@ fn relaunch(
         agent,
     );
     // The house lock from closing the old tab to saving the new one, so a
-    // dishwash never judges the old pane while the new agent starts.
+    // dishwash never judges the old pane while the new agent starts; the
+    // task's lines first, so the old tab never closes under one.
+    let lines = crate::pane_lock::LineLock::take(home, &meta.id)?;
     let lock = home.lock()?;
     let current = home.load(&meta.id)?;
     if !claim.holds(&current) {
@@ -700,6 +702,7 @@ fn relaunch(
         meta.done = None;
     })?;
     drop(lock);
+    drop(lines);
     crate::jobs_pane::open(home, rex, &meta);
     crate::trust::accept_for_task(home, rex, &meta);
     Ok(meta)

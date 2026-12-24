@@ -1213,3 +1213,48 @@ fn a_continue_left_unsent_is_never_typed_again_for_its_run() {
         calls()
     );
 }
+
+#[test]
+fn a_restart_closes_the_pane_only_after_the_order_being_given_to_it() {
+    let (tmp, home) = house();
+    let wt = tmp.path().join("wt");
+    std::fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+    let m = task(
+        &home,
+        "acme-i1",
+        "cook",
+        &serde_json::json!({"worktree": wt}),
+    );
+    std::fs::write(home.task_dir(&m.id).join("brief.md"), "Count the stock")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    // Its agent has exited. The close is refused, which ends the restart
+    // before it opens a tab.
+    let cases = format!(
+        "{}\n  'block call'*process) echo '{{\"last_exit\":{{\"exit_code\":1}},\"child\":null,\"foreground\":null}}'; exit 0 ;;\n  'block close'*) exit 1 ;;\n  *) exit 0 ;;",
+        crate::test_rex::slow_look(tmp.path())
+    );
+    let rex = crate::test_rex::script(tmp.path(), &cases);
+    std::thread::scope(|s| {
+        let order = s.spawn(|| {
+            let lines = LineLock::take(&home, &m.id)?;
+            let line = crate::orders::Line::new(crate::orders::Weight::Order, "rebase");
+            crate::orders::give(&home, &rex, &lines, &m, line)
+        });
+        crate::test_rex::typing(tmp.path());
+        let restart = s.spawn(|| fresh_cook(&home, &rex, &m, Agent::Codex, None));
+        std::thread::sleep(Duration::from_millis(300));
+        crate::test_rex::let_go(tmp.path());
+        assert!(matches!(
+            order.join(),
+            Ok(Ok(crate::orders::Given::Typed { .. }))
+        ));
+        assert!(matches!(restart.join(), Ok(Err(_))));
+    });
+    let calls = crate::test_rex::calls(tmp.path());
+    let at = |call: &str| {
+        calls
+            .find(call)
+            .unwrap_or_else(|| unreachable!("{call}: {calls}"))
+    };
+    assert!(at("rebase") < at("block close"), "{calls}");
+}

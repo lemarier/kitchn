@@ -37,6 +37,10 @@ changelog-test:
     python3 tests/changelog_test.py
     python3 scripts/changelog.py --check
 
+# The script that checks the links of changed documents (`just check-docs`).
+doc-links-test:
+    python3 tests/doc_links_test.py
+
 # Release step: moves changes/*.md into CHANGES.md under the workspace
 # version (or the one given) and deletes them (docs/release.md).
 changelog *version:
@@ -46,7 +50,21 @@ changelog *version:
 msrv-check:
     cargo +1.98.1 check --workspace --all-targets --locked --offline
 
-check: fmt-check lint test install-test changelog-test build docs msrv-check workflow-check
+check: fmt-check lint test install-test changelog-test doc-links-test build docs msrv-check workflow-check
+
+# What a change to documents only (*.md, *.mdx) needs in place of `check`:
+# the change notes, the links, and the website when it changed. `kitchn land` runs it
+# with CHECK_BASE, the commit the change starts from.
+check-docs: changelog-test
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base=${CHECK_BASE:-$(git merge-base origin/main HEAD)}
+    python3 scripts/doc_links.py "$base"
+    changed=$(git diff --name-only "$base" -- apps/website)
+    if [ -n "$changed" ]; then
+        pnpm install --frozen-lockfile --offline
+        just website-check
+    fi
 
 # Website at apps/website (Node 22.13+, pnpm). Kept out of `check` so Rust
 # work doesn't need Node; CI runs it as its own job.

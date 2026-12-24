@@ -84,6 +84,12 @@ runs, a full `just check`) is left to CI: name each in the report's Checks
 line as "left to CI". The repository's full checks still run before
 landing: `kitchn land` runs them itself.
 
+When your branch changes only documents (`*.md`, `*.mdx`, none below
+`crates/` or named by code), skip the build, the lint and the tests, after a
+rebase too. Run `just check-docs` when the justfile has it, else only the
+checks that read those files (links, the website's build when its text
+changed), and say "documents only" in the Checks line.
+
 Never wait in a sleep or polling loop. Start a long build or test with
 `{{ kitchn }} job start --name <short name> --log <file> -- <command>` and
 wait for it with `{{ kitchn }} wait-proc <pid> --log <file>` (the pid is in

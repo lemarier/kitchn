@@ -762,6 +762,8 @@ mod tests {
             "Your local checks have a budget of 20 minutes in all.",
             "line as \"left to CI\".",
             "landing: `kitchn land` runs them itself.",
+            "changes only documents (`*.md`, `*.mdx`, none below\n`crates/` or named by code), skip the build, the lint and the tests",
+            "`just check-docs` when the justfile has it",
             "Never wait in a sleep or polling loop.",
             "/bin/kitchn wait-proc <pid> --log <file>",
             "`/bin/kitchn ci --wait <pr>` in the background",

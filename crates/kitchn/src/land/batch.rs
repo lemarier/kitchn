@@ -22,7 +22,7 @@ use kitchn_core::{Home, PassBrief, Role, TaskId, TaskMeta};
 use super::commits::Checkouts;
 use super::{
     Checked, Checks, Env, LANDED, Landing, NotPassed, Outcome, Policy, REVIEWED_HEAD,
-    REVIEWED_ONTO, Scratch, git, git_remote, is_ancestor, remote_heads, short, target_branch,
+    REVIEWED_ONTO, Scratch, docs, git, git_remote, is_ancestor, remote_heads, short, target_branch,
 };
 
 /// How many tasks are judged at once: each may build and runs an agent.
@@ -587,13 +587,24 @@ fn combine(
 
 /// Checks the chain's end until it passes, taking out the branch that
 /// breaks it each time. `Err` says why nothing can be said of what is left:
-/// checks that could not run, or a target that fails by itself.
+/// checks that could not run, or a target that fails by itself. One set of
+/// checks judges all that is left: that of documents when it changes
+/// nothing else.
 fn settle(chain: &mut Chain<'_>, onto: &str, alone: bool) -> std::result::Result<(), String> {
     let (mut good, mut target_passes) = (0, alone);
+    let mut judged_as = None;
     loop {
         let Some(r) = chain.links.first().and_then(|l| chain.ready.get(l.at)) else {
             return Ok(());
         };
+        let end = chain.tip(chain.links.len());
+        let documents = docs::only(&r.checked.wt, Some(chain.target), end)
+            .map_err(|e| format!("the checks could not run: reading what changes failed: {e:#}"))?
+            .then_some(chain.target);
+        // What passed the other checks says nothing about these.
+        if judged_as.replace(documents).is_some_and(|d| d != documents) {
+            (good, target_passes) = (0, alone);
+        }
         let policy = chain.b.policy;
         let checks = Checks {
             home: chain.b.home,
@@ -604,7 +615,7 @@ fn settle(chain: &mut Chain<'_>, onto: &str, alone: bool) -> std::result::Result
         };
         let check = |len: usize| {
             checks
-                .repository(chain.tip(len), policy.check_command.as_deref())
+                .repository(chain.tip(len), policy.check_command.as_deref(), documents)
                 .map(drop)
         };
         let Some((i, why)) = first_broken(chain.links.len(), good, check)? else {
@@ -972,6 +983,70 @@ mod tests {
         ("rug", "rug.txt", "a rug\n"),
         ("sofa", "sofa.txt", "a sofa\n"),
     ];
+
+    #[test]
+    fn one_file_that_is_no_document_puts_the_whole_batch_through_every_check() {
+        let guide = ("guide", "guide.md", "a guide\n");
+        let hours = ("hours", "hours.md", "the hours\n");
+        // The target fails `check` by itself, and passes `check-docs`.
+        let recipes = "check:\n    exit 4\n\ncheck-docs:\n";
+        let documents = House::new(&[guide, hours]);
+        documents.k.main_moves("justfile", recipes);
+        let out = documents.land("exit 6");
+        assert!(
+            out.iter().all(|o| matches!(o, Outcome::Landed(_))),
+            "{out:?}"
+        );
+        let mixed = House::new(&[guide, ("lamp", "lamp.txt", "a lamp\n")]);
+        mixed.k.main_moves("justfile", recipes);
+        let before = mixed.k.remote_main();
+        let out = mixed.land("exit 6");
+        // Neither is blamed for what the target breaks.
+        for o in &out {
+            assert!(
+                matches!(o, Outcome::Refused(w) if w.iter().any(|w| w.contains("does not pass the checks by itself"))),
+                "{o:?}"
+            );
+        }
+        assert_eq!(mixed.k.remote_main(), before);
+    }
+
+    #[test]
+    fn code_left_when_a_branch_goes_is_put_through_every_check() {
+        let mut h = House::new(&[]);
+        // A lamp fails `check`, a guide `check-docs`.
+        h.k.commit(
+            "justfile",
+            "check:\n    test ! -e lamp.txt\n\ncheck-docs:\n    test ! -e guide.md\n",
+            "build: add the checks",
+        );
+        sh(&h.k.wt, &["push", "-q", "origin", "cook:main"]);
+        h.add("lamp", "cook", "lamp.txt", "a lamp\n");
+        // It takes the lamp out again: together they change a document only.
+        h.add("guide", "lamp", "guide.md", "a guide\n");
+        let wt = h.load("guide").worktree.unwrap_or_default();
+        sh(&wt, &["rm", "-q", "lamp.txt"]);
+        sh(
+            &wt,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("feat(shop): drop the lamp{WHY}"),
+            ],
+        );
+        record_reviewed(&h.k.home, &id("guide"), "HEAD", Some("main"))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        h.cooks = vec![h.load("lamp"), h.load("guide")];
+        let before = h.k.remote_main();
+        let out = h.land("exit 6");
+        let [Outcome::Broke(lamp), Outcome::Broke(guide)] = out.as_slice() else {
+            unreachable!("{out:?}")
+        };
+        assert!(guide.contains("test ! -e guide.md"), "{guide}");
+        assert!(lamp.contains("test ! -e lamp.txt"), "{lamp}");
+        assert_eq!(h.k.remote_main(), before);
+    }
 
     #[test]
     fn three_tasks_land_with_one_check_and_one_push() {

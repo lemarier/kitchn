@@ -3,6 +3,7 @@
 mod account;
 mod activity;
 mod adopt;
+mod advisory;
 mod approval;
 mod ask;
 mod azure;
@@ -642,6 +643,17 @@ enum Command {
     /// once they pass (or it is merged), 1 when one fails (or it is closed), 124
     /// on timeout.
     Ci(CiFlags),
+    /// The repositories a security advisory (npm packages) affects among all
+    /// those of this repository's GitHub owner, with the version in use and
+    /// whether it is a dev or runtime dependency. Read only: it starts
+    /// nothing. Exits 1 when some repository could not be checked.
+    Advisory {
+        /// The advisory's id: GHSA-xxxx-xxxx-xxxx.
+        id: advisory::GhsaId,
+        /// A folder of one of the owner's repositories.
+        #[arg(short = 'C', long = "dir", default_value = ".")]
+        dir: std::path::PathBuf,
+    },
     /// Wait until a process the task launched exits, instead of a sleep
     /// loop: prints its exit code (known for a kitchn job) and the last lines
     /// of its log. Exits with the process's failing code, 124 on timeout.
@@ -1839,6 +1851,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             };
             rebase::run_rebase(task.as_deref(), stacking)
         }
+        Command::Advisory { id, dir } => advisory::run(&id, &dir),
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Update { check } => update::run(check),

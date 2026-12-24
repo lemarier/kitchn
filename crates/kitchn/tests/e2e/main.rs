@@ -6,6 +6,7 @@ mod harness;
 mod test_exe;
 
 mod adopt;
+mod advisory;
 mod approvals;
 mod ask_guard;
 mod closed_stdout;

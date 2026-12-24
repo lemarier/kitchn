@@ -256,10 +256,13 @@ mod tests {
             &home,
             kitchn_core::TaskId::new("acme-2").unwrap_or_else(|e| unreachable!("{e}")),
             Some("checks"),
-            &tmp.path().join("log"),
-            tmp.path(),
-            &["true".to_owned()],
+            crate::jobs::JobRun {
+                log: &tmp.path().join("log"),
+                cwd: tmp.path(),
+                command: &["true".to_owned()],
+            },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         let _ = child.wait();

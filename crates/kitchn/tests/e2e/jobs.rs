@@ -273,3 +273,71 @@ fn the_sous_chef_keeps_its_own_follow_ups_across_a_restart() {
         .unwrap_or_else(|e| unreachable!("{e}"));
     assert!(brief.contains("goes on your to-do list, not only in the journal"));
 }
+
+/// The task whose cook runs its checks in a job and waits idle.
+const CHECK_TASK: &str = "Check the shop's prices";
+
+/// How soon a job's end must reach its idle cook: well under the
+/// watcher's minute, which does not run here anyway.
+const TOLD_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[test]
+fn a_job_s_end_is_typed_into_its_idle_cook_without_the_watcher() {
+    let k = Kitchen::new();
+    k.start();
+    // The job ends only once the test lets it: after the cook is idle.
+    k.agents(&json!([{"when": CHECK_TASK, "do": [
+        {"kitchn": ["job", "start", "--name", "prices", "--log", "prices.log", "--",
+                    "sh", "-c", "while [ ! -e go ]; do sleep 0.05; done; echo 3 prices wrong; exit 3"]},
+        {"report": "done"},
+        {"status": "idle"}
+    ]}]));
+    let (id, block, wt) = k.cook(CHECK_TASK);
+    let mut reaper = Reaper(None);
+    wait_for("the cook's job", || {
+        let job = crate::harness::read_json(&k.kr_home().join("jobs/1.json"));
+        reaper.0 = job["pgid"].as_i64();
+        reaper.0.map(|_| ())
+    });
+    wait_for("the cook to be idle", || {
+        let pane = k.pane(&block)?;
+        std::fs::read_to_string(pane.dir.join("screen"))
+            .ok()?
+            .contains("\x1b]7501;state=idle")
+            .then_some(())
+    });
+    let typed_before = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    assert!(!typed_before.contains("kitchn job:"), "{typed_before}");
+
+    // No watcher runs here, so no minute sweep: only the job's own end
+    // can tell the cook.
+    std::fs::write(wt.join("go"), "").unwrap_or_else(|e| unreachable!("{e}"));
+    let ended = std::time::Instant::now();
+    let line = wait_for("the job's end in the cook's pane", || {
+        let input = k.pane(&block)?.input();
+        input
+            .lines()
+            .find(|l| l.starts_with("kitchn job: your job 1 (prices)"))
+            .map(str::to_owned)
+    });
+    let took = ended.elapsed();
+    assert!(took < TOLD_WITHIN, "told {took:?} after the job ended");
+    assert!(
+        line.contains("failed: exit 3; last line: 3 prices wrong"),
+        "{line}"
+    );
+    // Marked told just after the line is typed.
+    let record = wait_for("the job marked told", || {
+        let record = crate::harness::read_json(&k.kr_home().join("jobs/1.json"));
+        record["ownerTold"].is_string().then_some(record)
+    });
+    assert_eq!(record["owner"], id.as_str());
+    // Told once: a later sweep finds nothing due.
+    let sweep = k
+        .kitchn(&["job", "sweep", "--confirm"])
+        .ok("kitchn job sweep");
+    assert_eq!(sweep.stdout, "");
+    let told = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    assert_eq!(told.matches("kitchn job: your job 1").count(), 1, "{told}");
+    drop(reaper);
+}

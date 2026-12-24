@@ -1373,10 +1373,13 @@ mod tests {
             &home,
             m.id.clone(),
             Some("poster"),
-            Path::new("post.log"),
-            tmp.path(),
-            &["sleep".to_owned(), "30".to_owned()],
+            crate::jobs::JobRun {
+                log: Path::new("post.log"),
+                cwd: tmp.path(),
+                command: &["sleep".to_owned(), "30".to_owned()],
+            },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         let kept_for = kept(judge(&home, &Gone, &m, no_work(), &fixed_now));

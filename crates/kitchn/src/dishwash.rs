@@ -3318,10 +3318,13 @@ mod tests {
             &k.home,
             task_id("shop-sous"),
             Some("poster"),
-            &k.dir.join("post.log"),
-            &k.wt,
-            &["sleep".to_owned(), "30".to_owned()],
+            crate::jobs::JobRun {
+                log: &k.dir.join("post.log"),
+                cwd: &k.wt,
+                command: &["sleep".to_owned(), "30".to_owned()],
+            },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         let out = run_out(&k, &rex, true, &["r-c1"]);

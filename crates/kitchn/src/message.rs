@@ -563,6 +563,47 @@ pub fn record_delivered(home: &Home, id: &MessageId, typed_at: &str) {
     }
 }
 
+/// Whether a message to `task` sent at or after `since_ms` (milliseconds
+/// since 1970, `sent_at`'s own precision) is not read yet. It reads every
+/// record as it is and removes none, unlike the listing that drops old
+/// ones; a sending time it cannot read counts as after `since_ms`.
+///
+/// # Errors
+/// When the ledger or one of its records cannot be read: whose it is and
+/// whether it was read are then unknown.
+pub fn unread_to(home: &Home, task: &TaskId, since_ms: u128) -> Result<bool> {
+    let dir = home.root().join(LEDGER);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("reading {}", dir.display()))?
+            .path();
+        // A record is `<id>.json`; a `.tmp` being written is not one yet.
+        let is_record = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json"))
+            .is_some_and(|n| MessageId::new(n).is_ok());
+        if !is_record {
+            continue;
+        }
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let m: Message =
+            serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        let after = kitchn_core::unix_nanos_from_utc(&m.sent_at)
+            .is_none_or(|at| at / 1_000_000 >= since_ms);
+        if m.to.task().as_ref() == Some(task) && m.read_at.is_none() && after {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `kitchn hook prompt`: `task`'s agent started a turn at `now`, so what was
 /// typed into its pane before is read. Best effort: a hook never fails.
 pub fn turn_started(home: &Home, task: &TaskId, now: &str) {

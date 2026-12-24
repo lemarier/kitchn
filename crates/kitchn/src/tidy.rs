@@ -1,12 +1,14 @@
-//! `kitchn tidy`: close inspection and research panes that have exited with
-//! a saved result.
+//! `kitchn tidy`: close inspection, review and research panes that have
+//! exited with a saved result.
 //!
 //! The cook that asked for an inspection reads its saved file, not the pane,
 //! and a delivery types the file into the cook's tab. So a finished pane can
 //! close once its result is on disk, except an inspection started by hand
 //! (its reader is the owner) before it is delivered. The result stays.
 //! A research's pane closes the same way once its runner exited with its
-//! result saved: the board shows the result from the task folder.
+//! result saved: the board shows the result from the task folder. So does a
+//! review's (`kitchn expedite`), unless it was told something, reopened, ran
+//! a command or took a turn after its result was written.
 //!
 //! A finished cook's tab closes too, more carefully: a final report whose
 //! head is the worktree's head, quiet for ten minutes, and a screen that does
@@ -449,10 +451,8 @@ pub fn judge(
     work: WorkProbe<'_>,
     clock: &dyn Fn() -> SystemTime,
 ) -> Result<Verdict> {
-    if !matches!(meta.role, Role::Inspector | Role::Cook | Role::Commis) {
-        return Ok(Verdict::Keep(
-            "not an inspection, a research or a cook".into(),
-        ));
+    if !tidied(meta.role) {
+        return Ok(Verdict::Keep(NOT_TIDIED.into()));
     }
     if meta.block.is_none() || meta.extra_str("closed_at").is_some() {
         return Ok(Verdict::Keep("no pane".into()));
@@ -482,9 +482,20 @@ pub fn judge(
         // worktree they share does not.
         Role::Inspector => Ok(unless_working(inspection_verdict(home, meta), meta, work)),
         Role::Commis => Ok(unless_working(research_verdict(home, meta), meta, work)),
-        Role::Expediter | Role::Gardener | Role::Drafter => Ok(Verdict::Keep(
-            "not an inspection, a research or a cook".into(),
-        )),
+        Role::Expediter => Ok(unless_working(review_verdict(home, meta), meta, work)),
+        Role::Gardener | Role::Drafter => Ok(Verdict::Keep(NOT_TIDIED.into())),
+    }
+}
+
+/// Why tidy leaves a role's panes alone.
+const NOT_TIDIED: &str = "not an inspection, a review, a research or a cook";
+
+/// Whether tidy judges a role's panes: inspections, reviews, researches and
+/// cooks. A planner's or a drafter's pane is the owner's to close.
+const fn tidied(role: Role) -> bool {
+    match role {
+        Role::Inspector | Role::Expediter | Role::Cook | Role::Commis => true,
+        Role::Gardener | Role::Drafter => false,
     }
 }
 
@@ -492,7 +503,7 @@ pub fn judge(
 /// of its own that runs (a job is the task's by its record, never by the
 /// worktree it runs in: a cook and its inspections share one), a question
 /// of its own still open, or uncommitted changes in a worktree of its own
-/// (a cook's or a research's; an inspection reads its cook's).
+/// (a cook's, a review's or a research's; an inspection reads its cook's).
 fn closing_loses(home: &Home, meta: &TaskMeta) -> Option<String> {
     if let Some(why) = crate::jobs::keeps_own(home, meta) {
         return Some(why);
@@ -504,8 +515,8 @@ fn closing_loses(home: &Home, meta: &TaskMeta) -> Option<String> {
         return Some("it asked you something".into());
     }
     match meta.role {
-        Role::Cook | Role::Commis => uncommitted(meta),
-        Role::Inspector | Role::Expediter | Role::Gardener | Role::Drafter => None,
+        Role::Cook | Role::Commis | Role::Expediter => uncommitted(meta),
+        Role::Inspector | Role::Gardener | Role::Drafter => None,
     }
 }
 
@@ -546,6 +557,65 @@ fn research_verdict(home: &Home, meta: &TaskMeta) -> Verdict {
         Verdict::Close("its result is saved")
     } else {
         Verdict::Keep("no saved result".into())
+    }
+}
+
+/// Whether a finished review's pane may close, its processes aside: its
+/// result is saved in its task folder, where the review desk and the board
+/// read it, and its end was told to the sous-chef through the outbox, which
+/// does not need the pane. A line waiting to be typed into it, or a message
+/// sent after the result was written and not read yet, keeps it even marked
+/// done, and so does an order, a reopen, a command or a turn after the
+/// result: that work answers something newer. A queue or a message record
+/// that cannot be read keeps it too.
+fn review_verdict(home: &Home, meta: &TaskMeta) -> Verdict {
+    match crate::orders::any_waits(home, &meta.id) {
+        Ok(false) => {}
+        Ok(true) => return Verdict::Keep("a line waits to be typed into it".into()),
+        Err(e) => return Verdict::Keep(format!("its waiting lines could not be read: {e:#}")),
+    }
+    let out = output_path(home, meta);
+    let written = fs::metadata(&out)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    // To the millisecond, a message's own precision: one in the result's
+    // millisecond may be after it. With no result time, every message is.
+    let since_ms = written.map_or(0, |w| w / 1_000_000);
+    match crate::message::unread_to(home, &meta.id, since_ms) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Verdict::Keep("a message sent after its result is not read yet".into());
+        }
+        Err(e) => return Verdict::Keep(format!("its messages could not be read: {e:#}")),
+    }
+    if meta.done.is_some() {
+        return Verdict::Close("marked done");
+    }
+    if !fs::read_to_string(&out).is_ok_and(|t| !t.trim().is_empty()) {
+        return Verdict::Keep("no saved result".into());
+    }
+    let Some(written) = written else {
+        return Verdict::Keep("its result's time could not be read".into());
+    };
+    let after = |at: &str| after_mark(at, written);
+    let what = if [kitchn_core::ORDER_AT, kitchn_core::RESUMED_AT]
+        .iter()
+        .filter_map(|k| meta.extra_str(k))
+        .any(|at| after(&at))
+    {
+        Some("it was told something or reopened")
+    } else if crate::hook::last_run_at(home, &meta.id).is_some_and(|at| after(&at)) {
+        Some("its pane ran a command")
+    } else if crate::hook::last_turn(home, &meta.id).is_some_and(|t| after(&t.at)) {
+        Some("its agent took a turn")
+    } else {
+        None
+    };
+    match what {
+        Some(what) => Verdict::Keep(format!("{what} after its result was saved")),
+        None => Verdict::Close("its result is saved"),
     }
 }
 
@@ -716,10 +786,9 @@ pub fn run(confirm: bool) -> Result<()> {
     let rex = RexCli::from_env();
     let (tasks, _) = home.open_tasks()?;
     let mut closed = 0_u32;
-    let live = tasks.iter().filter(|m| {
-        matches!(m.role, Role::Inspector | Role::Cook | Role::Commis)
-            && m.extra_str("closed_at").is_none()
-    });
+    let live = tasks
+        .iter()
+        .filter(|m| tidied(m.role) && m.extra_str("closed_at").is_none());
     for meta in live {
         let work = |m: &TaskMeta| crate::procs::pane_work_of(&rex, m);
         let verdict = judge(&home, &rex, meta, &work, &SystemTime::now)?;
@@ -1332,6 +1401,281 @@ mod tests {
             judge(&home, &Gone, &m, no_work(), &fixed_now),
             Ok(Verdict::Keep(_))
         ));
+    }
+
+    /// A review that finished with `text` as its result, written an hour
+    /// before [`fixed_now`], in a worktree of its own when `wt` is given.
+    fn finished_review(home: &Home, wt: Option<PathBuf>, text: &str) -> TaskMeta {
+        let mut m = meta("r-pr7-abc1234", Role::Expediter);
+        m.pr = Some(7);
+        m.worktree = wt;
+        finished(home, &m, text);
+        let hour_ago = fixed_now() - Duration::from_secs(3_600);
+        fs::File::options()
+            .write(true)
+            .open(output_path(home, &m))
+            .and_then(|f| f.set_modified(hour_ago))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        m
+    }
+
+    #[test]
+    fn a_finished_review_closes_once_its_result_is_saved() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let m = finished_review(&home, None, "Verdict: approve\n");
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("its result is saved"))
+        ));
+        let mut settled = m;
+        settled.done = Some(kitchn_core::MarkedDone {
+            at: at_now(),
+            why: "#7 is merged".into(),
+        });
+        assert!(matches!(
+            judge(&home, &Gone, &settled, no_work(), &fixed_now),
+            Ok(Verdict::Close("marked done"))
+        ));
+    }
+
+    #[test]
+    fn a_review_without_a_result_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let m = finished_review(&home, None, " \n");
+        assert_eq!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now)),
+            "no saved result"
+        );
+        fs::remove_file(output_path(&home, &m)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            review_verdict(&home, &m),
+            Verdict::Keep("no saved result".into())
+        );
+    }
+
+    #[test]
+    fn a_review_told_something_after_its_result_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut m = finished_review(&home, None, "Verdict: revise\n");
+        // Told before its result was written: the result answers it.
+        let before = kitchn_core::utc_from_unix(NOW_SECS - 7_200);
+        m.extra.insert(kitchn_core::ORDER_AT.into(), before.into());
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("its result is saved"))
+        ));
+        let after = kitchn_core::utc_from_unix(NOW_SECS - 1_800);
+        m.extra.insert(kitchn_core::ORDER_AT.into(), after.into());
+        assert_eq!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now)),
+            "it was told something or reopened after its result was saved"
+        );
+    }
+
+    /// A message `id` from the owner to `to`, sent `secs_ago` before
+    /// [`fixed_now`]: queued with no `read`, else typed, and read when `true`.
+    fn message_to(home: &Home, to: &TaskMeta, id: &str, secs_ago: u64, read: Option<bool>) {
+        let at = kitchn_core::utc_from_unix(NOW_SECS - secs_ago);
+        message_at(home, to, id, &at, read);
+    }
+
+    /// [`message_to`], sent at `at` as kitchn writes it.
+    fn message_at(home: &Home, to: &TaskMeta, id: &str, at: &str, read: Option<bool>) {
+        let at = at.to_owned();
+        let mut m = serde_json::json!({
+            "id": id, "from": {"kind": "owner"},
+            "to": {"kind": "task", "task": to.id.as_str()},
+            "text": "one more thing", "sentAt": at,
+        });
+        if let (Some(read), Some(o)) = (read, m.as_object_mut()) {
+            o.insert("deliveredAt".into(), at.clone().into());
+            if read {
+                o.insert("readAt".into(), at.into());
+            }
+        }
+        let dir = home.root().join("messages");
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join(format!("{id}.json")), m.to_string())
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    #[test]
+    fn a_review_with_a_message_unread_since_its_result_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let m = finished_review(&home, None, "Verdict: approve\n");
+        // Read, or sent before its result: the result answers it.
+        message_to(&home, &m, "aaaaa1", 1_800, Some(true));
+        message_to(&home, &m, "aaaaa2", 7_200, Some(false));
+        let mut other = meta("r-c9", Role::Cook);
+        other.block = None;
+        message_to(&home, &other, "aaaaa3", 1_800, None);
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("its result is saved"))
+        ));
+        // Typed after its result, never read.
+        message_to(&home, &m, "aaaaa4", 1_800, Some(false));
+        let why = "a message sent after its result is not read yet";
+        assert_eq!(kept(judge(&home, &Gone, &m, no_work(), &fixed_now)), why);
+        // Queued after its result.
+        fs::remove_file(home.root().join("messages/aaaaa4.json"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        message_to(&home, &m, "aaaaa5", 1_800, None);
+        assert_eq!(kept(judge(&home, &Gone, &m, no_work(), &fixed_now)), why);
+    }
+
+    #[test]
+    fn a_marked_done_review_with_a_message_unread_since_its_result_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut m = finished_review(&home, None, "Verdict: approve\n");
+        m.done = Some(kitchn_core::MarkedDone {
+            at: at_now(),
+            why: "#7 is merged".into(),
+        });
+        message_to(&home, &m, "bbbbb1", 1_800, Some(true));
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("marked done"))
+        ));
+        message_to(&home, &m, "bbbbb2", 1_800, Some(false));
+        assert_eq!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now)),
+            "a message sent after its result is not read yet"
+        );
+    }
+
+    #[test]
+    fn a_message_in_its_results_millisecond_counts_as_after() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let m = finished_review(&home, None, "Verdict: approve\n");
+        // The result is written 0.4 ms into a millisecond.
+        let written = fixed_now() - Duration::from_secs(3_600) + Duration::from_micros(400);
+        fs::File::options()
+            .write(true)
+            .open(output_path(&home, &m))
+            .and_then(|f| f.set_modified(written))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let second = |ago: u64| kitchn_core::utc_from_unix(NOW_SECS - ago);
+        let before = second(3_601).replace('Z', ".999Z");
+        message_at(&home, &m, "ccccc1", &before, Some(false));
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("its result is saved"))
+        ));
+        let same = second(3_600).replace('Z', ".000Z");
+        message_at(&home, &m, "ccccc2", &same, Some(false));
+        assert_eq!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now)),
+            "a message sent after its result is not read yet"
+        );
+    }
+
+    #[test]
+    fn a_review_whose_message_record_cannot_be_read_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut m = finished_review(&home, None, "Verdict: approve\n");
+        m.done = Some(kitchn_core::MarkedDone {
+            at: at_now(),
+            why: "#7 is merged".into(),
+        });
+        let dir = home.root().join("messages");
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        // Being written: not a record yet.
+        fs::write(dir.join("ddddd1.json.tmp"), "{").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("marked done"))
+        ));
+        fs::write(dir.join("ddddd1.json"), "").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now))
+                .starts_with("its messages could not be read")
+        );
+    }
+
+    #[test]
+    fn a_review_with_a_line_waiting_stays_even_marked_done() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let mut m = finished_review(&home, None, "Verdict: approve\n");
+        m.done = Some(kitchn_core::MarkedDone {
+            at: at_now(),
+            why: "#7 is merged".into(),
+        });
+        let orders = home.task_dir(&m.id).join("orders.json");
+        fs::write(
+            &orders,
+            r#"[{"text": "kitchn message aaaaa6: hi", "weight": "news"}]"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now)),
+            "a line waits to be typed into it"
+        );
+        fs::write(&orders, "not json").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now))
+                .starts_with("its waiting lines could not be read")
+        );
+        fs::write(&orders, "[]").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close("marked done"))
+        ));
+    }
+
+    #[test]
+    fn a_review_with_work_or_changes_left_stays() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap_or_else(|e| unreachable!("{e}"));
+        let git = |args: &[&str]| {
+            repo::run("git", args, Some(&wt)).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        git(&["init", "-q"]);
+        fs::write(wt.join("a.txt"), "one\n").unwrap_or_else(|e| unreachable!("{e}"));
+        git(&["add", "a.txt"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ]);
+        let m = finished_review(&home, Some(wt.clone()), "Verdict: approve\n");
+        let child: WorkProbe<'_> = &|_| {
+            Ok(vec![crate::procs::Proc {
+                pid: 88,
+                ppid: 1,
+                secs: 60,
+                cpu: 0.0,
+                mem_mib: 1,
+                command: "cargo test".into(),
+            }])
+        };
+        assert!(kept(judge(&home, &Gone, &m, child, &fixed_now)).contains("pid 88"));
+        assert!(matches!(
+            judge(&home, &Gone, &m, no_work(), &fixed_now),
+            Ok(Verdict::Close(_))
+        ));
+        fs::write(wt.join("a.txt"), "two\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            kept(judge(&home, &Gone, &m, no_work(), &fixed_now)),
+            "its worktree has uncommitted changes"
+        );
     }
 
     #[test]

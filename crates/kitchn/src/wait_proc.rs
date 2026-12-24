@@ -364,9 +364,11 @@ mod tests {
             home,
             task(owner),
             None,
-            &dir.join("log"),
-            dir,
-            &words,
+            crate::jobs::JobRun {
+                log: &dir.join("log"),
+                cwd: dir,
+                command: &words,
+            },
             crate::job_log::Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e}"))

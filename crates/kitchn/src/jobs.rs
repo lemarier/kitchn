@@ -481,17 +481,25 @@ fn job_name(name: Option<&str>, program: &str) -> Result<String> {
     }
 }
 
+/// What a job runs: `command` in `cwd`, its output appended to `log`
+/// (relative to `cwd`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JobRun<'a> {
+    pub log: &'a Path,
+    pub cwd: &'a Path,
+    pub command: &'a [String],
+}
+
 /// Starts `command` detached in `cwd` for `owner` and records it. The
 /// child is returned so a caller that stays can reap it.
 pub(crate) fn start_in(
     home: &Home,
     owner: TaskId,
     name: Option<&str>,
-    log: &Path,
-    cwd: &Path,
-    command: &[String],
+    run: JobRun<'_>,
     watch: Watch,
 ) -> Result<(Job, Child)> {
+    let JobRun { log, cwd, command } = run;
     let Some(program) = command.first() else {
         bail!("no command: kitchn job start --log <file> -- <command…>");
     };
@@ -1356,7 +1364,17 @@ pub fn run_start(
     let home = Home::from_env()?;
     let owner = owner(&home, task)?;
     let cwd = std::env::current_dir().context("reading the current folder")?;
-    let (job, _child) = start_in(&home, owner, name, log, &cwd, command, watch)?;
+    let (job, _child) = start_in(
+        &home,
+        owner,
+        name,
+        JobRun {
+            log,
+            cwd: &cwd,
+            command,
+        },
+        watch,
+    )?;
     println!(
         "job {}\t{} (pid {}) for {}; log: {}",
         job.id,
@@ -1545,9 +1563,11 @@ mod tests {
             home,
             id("t1"),
             None,
-            Path::new("job.log"),
-            cwd,
-            &words(command),
+            JobRun {
+                log: Path::new("job.log"),
+                cwd,
+                command: &words(command),
+            },
             Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"))
@@ -1887,9 +1907,11 @@ mod tests {
             &home,
             id("t2"),
             None,
-            Path::new("l"),
-            tmp.path(),
-            &[],
+            JobRun {
+                log: Path::new("l"),
+                cwd: tmp.path(),
+                command: &[],
+            },
             Watch::default(),
         );
         assert!(empty.is_err_and(|e| e.to_string().starts_with("no command")));
@@ -2148,9 +2170,11 @@ mod tests {
             &home,
             id("t1"),
             None,
-            Path::new("job.log"),
-            tmp.path(),
-            &words(&["sh", "-c", "echo ERROR but fine; exit 0"]),
+            JobRun {
+                log: Path::new("job.log"),
+                cwd: tmp.path(),
+                command: &words(&["sh", "-c", "echo ERROR but fine; exit 0"]),
+            },
             patterns(None, Some("^ERROR"), None),
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
@@ -2547,9 +2571,11 @@ mod tests {
             &home,
             id("t1"),
             Some("poster"),
-            Path::new("p.log"),
-            tmp.path(),
-            &words(&["sleep", "30"]),
+            JobRun {
+                log: Path::new("p.log"),
+                cwd: tmp.path(),
+                command: &words(&["sleep", "30"]),
+            },
             Watch::default(),
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));

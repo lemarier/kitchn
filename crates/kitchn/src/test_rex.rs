@@ -44,8 +44,20 @@ pub fn agent_said(home: &kitchn_core::Home, project: &str, block: &str) {
         .unwrap_or_else(|e| unreachable!("{e}"));
 }
 
+/// The binary the house's boards and watcher run in a test, there and never
+/// replaced. Not the test's own binary: a `cargo test` in the same checkout
+/// replaces that one while the tests run, and a board on it is then outdated.
+pub fn installed(home: &kitchn_core::Home) -> crate::build::Build {
+    let exe = home.root().join("installed-kitchn");
+    if !exe.exists() {
+        fs::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(&exe, "kitchn").unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    crate::build::Build::at(exe)
+}
+
 /// Records, as `project`'s board does, that it runs as `pid` in `block`,
-/// launched with `nonce`, at `at`, on the binary now installed.
+/// launched with `nonce`, at `at`, on the [`installed`] binary.
 pub fn board_said(
     home: &kitchn_core::Home,
     project: &str,
@@ -57,7 +69,7 @@ pub fn board_said(
     let boards = home.root().join("boards").join(project);
     fs::create_dir_all(&boards).unwrap_or_else(|e| unreachable!("{e}"));
     let id = block.strip_prefix("block:").unwrap_or(block);
-    let beat = serde_json::json!({ "block": block, "nonce": nonce, "pid": pid, "at": at, "build": crate::build::Build::current() });
+    let beat = serde_json::json!({ "block": block, "nonce": nonce, "pid": pid, "at": at, "build": installed(home) });
     fs::write(boards.join(format!("{id}.json")), beat.to_string())
         .unwrap_or_else(|e| unreachable!("{e}"));
 }

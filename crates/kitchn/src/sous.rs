@@ -2568,7 +2568,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, exe) = watch_fixture(tmp.path(), "999999999");
         let _watcher =
-            crate::watch::test_kitchn::live_watcher(&home, &crate::build::Build::current());
+            crate::watch::test_kitchn::live_watcher(&home, &crate::test_rex::installed(&home));
         assert!(ensure_watcher(&home, &open_sous(), &exe).is_ok());
         assert!(crate::watch::test_kitchn::starts(tmp.path(), 0).is_empty());
     }
@@ -2602,7 +2602,7 @@ mod tests {
 
     /// An open `eu` sous-chef (agent block:1, board block:2 launched with
     /// nonce `n1`) whose board pane runs `board` (a `rex block call
-    /// process` answer); its board last said it runs as pid 6 now. A new
+    /// process` answer); its board says it runs as pid 6. A new
     /// split is block:3, laid out at the share asked.
     fn board_fixture(dir: &Path, board: &str) -> (Home, SousMeta, RexCli) {
         let home = Home::new(dir.join("home"));
@@ -2618,7 +2618,8 @@ mod tests {
         Sous::new(&home, "eu")
             .save(&meta)
             .unwrap_or_else(|e| unreachable!("{e}"));
-        crate::test_rex::board_said(&home, "eu", "block:2", "n1", 6, unix_now());
+        // Dated ahead: it stays fresh however slowly the test goes on.
+        crate::test_rex::board_said(&home, "eu", "block:2", "n1", 6, unix_now() + 3600);
         let rex = crate::test_rex::script(
             dir,
             &format!(

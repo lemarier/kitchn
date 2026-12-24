@@ -1149,7 +1149,7 @@ mod tests {
         fs::write(pidfile(&home), std::process::id().to_string())
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(watcher(&home), None);
-        let live = live_watcher(&home, &Build::current());
+        let live = live_watcher(&home, &installed(&home));
         let live_pid = live.id().to_string();
         assert!(matches!(
             watcher(&home),
@@ -1167,7 +1167,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path());
         assert_eq!(watcher(&home), None, "no watch.pid");
-        let live = live_watcher(&home, &Build::current());
+        let live = live_watcher(&home, &installed(&home));
         let live_pid = live.id().to_string();
         assert!(matches!(
             watcher(&home),
@@ -1237,6 +1237,7 @@ mod tests {
     }
 
     use super::test_kitchn::{live_watcher, stand_in, starts};
+    use crate::test_rex::installed;
 
     /// A home whose watch.pid names a dead process, and a stand-in kitchn.
     fn dead_watcher(dir: &std::path::Path) -> (Home, String) {
@@ -1307,7 +1308,7 @@ exec '{exe}' \"$@\"\n"
     fn a_running_watcher_is_left_alone() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, exe) = dead_watcher(tmp.path());
-        let _old = live_watcher(&home, &Build::current());
+        let _old = live_watcher(&home, &installed(&home));
         assert!(start_with(&home, &exe).is_ok());
         assert!(!starting_file(&home).exists());
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1326,7 +1327,7 @@ exec '{exe}' \"$@\"\n"
             .stdin(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| unreachable!("{e}"));
-        record(&home, starting.id(), &Build::current()).unwrap_or_else(|e| unreachable!("{e}"));
+        record(&home, starting.id(), &installed(&home)).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(start_with(&home, &exe).is_ok());
         assert!(starts(tmp.path(), 0).is_empty(), "nothing started");
         assert!(matches!(starting.try_wait(), Ok(None)), "it goes on");
@@ -1339,7 +1340,7 @@ exec '{exe}' \"$@\"\n"
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let (home, exe) = dead_watcher(tmp.path());
         // This test's own process has the pid now; it also has a record.
-        record(&home, std::process::id(), &Build::current())
+        record(&home, std::process::id(), &installed(&home))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(held(&home).ok(), Some(false));
 
@@ -1350,7 +1351,7 @@ exec '{exe}' \"$@\"\n"
             .unwrap_or_default();
         assert!(err.contains("kitchn watch --background"), "{err}");
 
-        record(&home, std::process::id(), &Build::current())
+        record(&home, std::process::id(), &installed(&home))
             .unwrap_or_else(|e| unreachable!("{e}"));
         watching_stand_in(tmp.path(), &home);
         assert!(start_with(&home, &exe).is_ok());
@@ -1478,7 +1479,7 @@ exec '{exe}' \"$@\"\n"
         watching_stand_in(tmp.path(), &home);
         fs::write(starting_file(&home), "t").unwrap_or_else(|e| unreachable!("{e}"));
         // A live pid from the start, however slowly the new one claims.
-        record(&home, std::process::id(), &Build::current())
+        record(&home, std::process::id(), &installed(&home))
             .unwrap_or_else(|e| unreachable!("{e}"));
         let mut child = spawn(&home, &exe).unwrap_or_else(|e| unreachable!("{e}"));
         let err = confirm(&home, &mut child, Duration::from_secs(2), |_, _| {

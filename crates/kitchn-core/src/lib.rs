@@ -24,6 +24,8 @@ mod state;
 mod task;
 #[cfg(test)]
 mod test_exe;
+#[cfg(test)]
+mod test_exe_tests;
 mod time;
 
 pub use activity::{

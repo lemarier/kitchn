@@ -45,6 +45,10 @@ stand-ins end by themselves once that process is gone.
 ## The fakes
 
 They are Python scripts (`fakes/*.py`), written into the kitchen at the start.
+Each program is a link to `run-text`, with its script beside it in
+`<name>.text` (`test_exe::write`): macOS checks every new program file at its
+first run, one at a time for the whole machine, so fakes that were files of
+their own made suites running at once queue behind each other.
 `fakes/board.py` is no fake: it runs the real board in a terminal and reads
 what its System view draws (`Kitchen::board_shows`).
 

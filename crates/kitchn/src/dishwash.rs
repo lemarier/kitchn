@@ -3416,7 +3416,8 @@ mod tests {
         // Rex closes the inspection's pane and refuses the cook's.
         let rex = fake_rex(&k.dir, 0, 0);
         let bin = k.dir.join("rex");
-        let script = fs::read_to_string(&bin).unwrap_or_else(|e| unreachable!("{e}"));
+        let script =
+            fs::read_to_string(k.dir.join("rex.text")).unwrap_or_else(|e| unreachable!("{e}"));
         let refuses = script.replace(
             "  'block close'*)",
             "  'block close'*block:1*) exit 1 ;;\n  'block close'*)",

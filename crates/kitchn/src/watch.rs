@@ -1321,7 +1321,8 @@ exec '{exe}' \"$@\"\n"
         let (home, exe) = dead_watcher(tmp.path());
         let kitchn = tmp.path().join("other").join("kitchn");
         fs::create_dir_all(tmp.path().join("other")).unwrap_or_else(|e| unreachable!("{e}"));
-        crate::test_exe::write(&kitchn, "#!/bin/sh\nread -r _\n");
+        // A file of its own: `ps` must name it `kitchn`.
+        crate::test_exe::write_file(&kitchn, "#!/bin/sh\nread -r _\n");
         let mut starting = Command::new(&kitchn)
             .args(["watch", "--relay"])
             .stdin(Stdio::piped())
@@ -1402,7 +1403,8 @@ exec '{exe}' \"$@\"\n"
         watching_stand_in(tmp.path(), &home);
         let other = tmp.path().join("other").join("kitchn");
         fs::create_dir_all(tmp.path().join("other")).unwrap_or_else(|e| unreachable!("{e}"));
-        crate::test_exe::write(&other, "#!/bin/sh\nread -r _\n");
+        // A file of its own: `ps` must name it `kitchn`.
+        crate::test_exe::write_file(&other, "#!/bin/sh\nread -r _\n");
         let mut other = Command::new(&other)
             .args(["watch", "--relay"])
             .stdin(Stdio::piped())
@@ -1516,7 +1518,8 @@ exec '{exe}' \"$@\"\n"
     fn watching_stand_in(dir: &std::path::Path, home: &Home) {
         let rex = dir.join("watching-rex");
         crate::test_exe::write(&rex, "#!/bin/sh\nwhile :; do sleep 1; done\n");
-        crate::test_exe::write(
+        // A file of its own: an install puts another one at this path.
+        crate::test_exe::write_file(
             &dir.join("kitchn"),
             &format!(
                 "#!/bin/sh\necho \"$*\" >> '{}'\necho $$ > '{}'\nexec '{}' do '{}' --all\n",
@@ -1667,7 +1670,8 @@ pub(crate) mod test_kitchn {
     /// and `REX_BLOCK`) to `dir/starts` and exits.
     pub fn stand_in(dir: &Path) -> String {
         let exe = dir.join("kitchn");
-        crate::test_exe::write(
+        // A file of its own: tests put another one at its path.
+        crate::test_exe::write_file(
             &exe,
             &format!(
                 "#!/bin/sh\necho \"$* $KR_HOME ${{REX_BLOCK:-none}}\" >> '{}'\n",

@@ -2637,7 +2637,7 @@ mod tests {
     const EDITOR: &str = r#"{"foreground":{"pid":9,"name":"vim"}}"#;
 
     fn edit_rex(dir: &Path, first_arms: &str) -> RexCli {
-        let script = fs::read_to_string(dir.join("rex"))
+        let script = fs::read_to_string(dir.join("rex.text"))
             .unwrap_or_else(|e| unreachable!("{e}"))
             .replacen(
                 "case \"$*\" in\n",

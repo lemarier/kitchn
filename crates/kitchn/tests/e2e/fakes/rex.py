@@ -289,7 +289,7 @@ def standin(words, env, cwd, quit=False):
     return subprocess.Popen(
         [sys.executable, "-c", STANDIN, "quit" if quit else "stay", *words],
         cwd=cwd if cwd and os.path.isdir(cwd) else None,
-        env={**env, "FAKE_REX_SERVE": os.path.abspath(sys.argv[0])},
+        env={**env, "FAKE_REX_SERVE": os.path.join(HERE, "rex")},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

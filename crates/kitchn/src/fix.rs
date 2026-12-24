@@ -497,24 +497,110 @@ fn report_head(report: &str) -> Option<&str> {
         .and_then(|h| h.split_whitespace().next())
 }
 
+/// How a report's `Head:` stands to the round's head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportHead {
+    /// The same commit, maybe written as a short sha.
+    Same,
+    /// Another commit with the same tree: fixups folded or a rebase that
+    /// changed nothing.
+    SameTree,
+    /// Another commit with another tree.
+    Other,
+    /// A name git cannot resolve to one commit here.
+    Unknown,
+}
+
+/// The object a revision is peeled to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Peel {
+    Commit,
+    Tree,
+}
+
+impl Peel {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Tree => "tree",
+        }
+    }
+}
+
+/// What `rev` names in the repository at `wt`, peeled to `peel`; `None`
+/// when git cannot resolve it to exactly one object. Only hex names are
+/// passed to git: a report's head is untrusted text.
+fn resolve(wt: &Path, rev: &str, peel: Peel) -> Option<String> {
+    if rev.len() < 4 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let spec = format!("{rev}^{{{}}}", peel.as_str());
+    crate::repo::run(
+        "git",
+        &["rev-parse", "--verify", "--quiet", &spec],
+        Some(wt),
+    )
+    .ok()
+    .map(|o| o.trim().to_owned())
+    .filter(|o| !o.is_empty())
+}
+
+/// Compares the report's head `named` with the round's `head` in `wt`.
+fn compare_heads(wt: &Path, named: &str, head: &str) -> ReportHead {
+    if named == head {
+        return ReportHead::Same;
+    }
+    let commit = |rev| resolve(wt, rev, Peel::Commit);
+    let (Some(a), Some(b)) = (commit(named), commit(head)) else {
+        return ReportHead::Unknown;
+    };
+    if a == b {
+        return ReportHead::Same;
+    }
+    match (resolve(wt, &a, Peel::Tree), resolve(wt, &b, Peel::Tree)) {
+        (Some(ta), Some(tb)) if ta == tb => ReportHead::SameTree,
+        (Some(_), Some(_)) => ReportHead::Other,
+        _ => ReportHead::Unknown,
+    }
+}
+
+/// A previous report kept, and what to say of its head when it was
+/// accepted for having the round head's tree.
+#[derive(Debug)]
+struct Kept {
+    path: std::path::PathBuf,
+    note: Option<String>,
+}
+
 /// Keeps round `from`'s report as `report-round<from>.md`, only while it is
-/// still that round's: one naming another head than `head` is refused.
-fn keep_report(tdir: &Path, from: u32, head: Option<&str>) -> Result<std::path::PathBuf> {
+/// still that round's: its head is `head` (or a short sha of it), or a
+/// commit with `head`'s tree. One naming another tree is refused.
+fn keep_report(tdir: &Path, wt: &Path, from: u32, head: Option<&str>) -> Result<Kept> {
     let report = tdir.join("report.md");
-    let kept = tdir.join(format!("report-round{from}.md"));
+    let path = tdir.join(format!("report-round{from}.md"));
     let text = fs::read_to_string(&report).unwrap_or_default();
     if text.trim().is_empty() {
-        return Ok(kept);
+        return Ok(Kept { path, note: None });
     }
-    if let (Some(named), Some(head)) = (report_head(&text), head)
-        && named != head
-    {
-        bail!(
-            "its report names {named}, not round {from}'s head {head}: kept in place, look at it first"
-        );
+    let mut note = None;
+    if let (Some(named), Some(head)) = (report_head(&text), head) {
+        match compare_heads(wt, named, head) {
+            ReportHead::Same => {}
+            ReportHead::SameTree => {
+                note = Some(format!(
+                    "its report names {named}, not round {from}'s head {head}, with the same tree: kept"
+                ));
+            }
+            ReportHead::Other => bail!(
+                "its report names {named}, not round {from}'s head {head}, and their trees differ: kept in place, look at it first"
+            ),
+            ReportHead::Unknown => bail!(
+                "its report names {named}, not round {from}'s head {head}, and git cannot compare their trees: kept in place, look at it first"
+            ),
+        }
     }
-    fs::rename(&report, &kept).context("keeping the previous report")?;
-    Ok(kept)
+    fs::rename(&report, &path).context("keeping the previous report")?;
+    Ok(Kept { path, note })
 }
 
 /// Closes the cook's last pane and opens the fixing agent in a new tab,
@@ -677,7 +763,13 @@ fn prepare(
     // Keep the previous report; the new agent writes a fresh one.
     let meta = collect(home, meta)?;
     let tdir = home.task_dir(id);
-    let previous_path = keep_report(&tdir, round - 1, head)?;
+    let Kept {
+        path: previous_path,
+        note: kept_note,
+    } = keep_report(&tdir, wt, round - 1, head)?;
+    if let Some(n) = &kept_note {
+        eprintln!("kitchn fix: {id}: {n}");
+    }
     let _ = fs::remove_file(wt.join(COOK_REPORT));
     let findings = findings_of(home, &sources);
     let brief = Briefs::new()?.render(
@@ -1247,36 +1339,126 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_previous_report_is_kept_only_while_it_names_that_rounds_head() {
-        let tmp = ok(tempfile::tempdir());
-        let report = tmp.path().join("report.md");
-        ok(fs::write(&report, "Outcome: done\nHead: abc123\n"));
-        let kept = ok(keep_report(tmp.path(), 1, Some("abc123")));
-        assert_eq!(kept, tmp.path().join("report-round1.md"));
-        assert!(kept.exists() && !report.exists());
+    /// A repository with `base`, `head` (a file added on it) and `folded`
+    /// (the same tree as `head`, another commit), and `other` (another
+    /// tree); their full shas in that order.
+    fn heads_repo(dir: &Path) -> [String; 4] {
+        let git = |args: &[&str]| {
+            ok(crate::repo::run("git", args, Some(dir)))
+                .trim()
+                .to_owned()
+        };
+        let commit = |args: &[&str]| {
+            let mut all = vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+            ];
+            all.extend_from_slice(args);
+            git(&all);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q"]);
+        ok(fs::write(dir.join("a.txt"), "a\n"));
+        git(&["add", "a.txt"]);
+        let base = commit(&["-m", "base"]);
+        ok(fs::write(dir.join("b.txt"), "b\n"));
+        git(&["add", "b.txt"]);
+        let head = commit(&["-m", "head"]);
+        git(&["reset", "-q", "--soft", &base]);
+        let folded = commit(&["-m", "folded"]);
+        ok(fs::write(dir.join("b.txt"), "c\n"));
+        git(&["add", "b.txt"]);
+        let other = commit(&["-m", "other"]);
+        [base, head, folded, other]
+    }
 
-        ok(fs::write(&report, "Outcome: done\nHead: def456\n"));
-        let said = keep_report(tmp.path(), 1, Some("abc123"))
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(
-            said.contains("names def456, not round 1's head abc123"),
-            "{said}"
-        );
-        assert!(report.exists(), "left in place");
-        assert_eq!(
-            ok(fs::read_to_string(&kept)),
-            "Outcome: done\nHead: abc123\n"
-        );
+    fn refused(r: Result<Kept>) -> String {
+        r.err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_previous_report_is_kept_while_it_names_that_rounds_head() {
+        let tmp = ok(tempfile::tempdir());
+        let [_, head, _, _] = heads_repo(tmp.path());
+        let report = tmp.path().join("report.md");
+        ok(fs::write(&report, format!("Outcome: done\nHead: {head}\n")));
+        let kept = ok(keep_report(tmp.path(), tmp.path(), 1, Some(&head)));
+        assert_eq!(kept.path, tmp.path().join("report-round1.md"));
+        assert_eq!(kept.note, None);
+        assert!(kept.path.exists() && !report.exists());
+
+        // A short sha of that head is that head.
+        let short = head.get(..12).unwrap_or_default();
+        ok(fs::write(
+            &report,
+            format!("Outcome: done\nHead: {short}\n"),
+        ));
+        let kept = ok(keep_report(tmp.path(), tmp.path(), 2, Some(&head)));
+        assert_eq!(kept.note, None);
+        assert!(kept.path.exists() && !report.exists());
 
         // No head to compare (an older report), or no report: kept as is.
         ok(fs::write(&report, "Outcome: done\n"));
-        ok(keep_report(tmp.path(), 2, Some("abc123")));
-        assert!(tmp.path().join("report-round2.md").exists());
-        ok(keep_report(tmp.path(), 3, None));
-        assert!(!tmp.path().join("report-round3.md").exists());
+        ok(keep_report(tmp.path(), tmp.path(), 3, Some(&head)));
+        assert!(tmp.path().join("report-round3.md").exists());
+        let kept = ok(keep_report(tmp.path(), tmp.path(), 4, None));
+        assert!(!kept.path.exists());
+    }
+
+    #[test]
+    fn a_report_head_folded_into_the_round_head_is_kept_and_said() {
+        let tmp = ok(tempfile::tempdir());
+        let [_, head, folded, _] = heads_repo(tmp.path());
+        let report = tmp.path().join("report.md");
+        ok(fs::write(&report, format!("Outcome: done\nHead: {head}\n")));
+        let kept = ok(keep_report(tmp.path(), tmp.path(), 1, Some(&folded)));
+        let note = kept.note.unwrap_or_default();
+        assert!(
+            note.contains(&format!(
+                "names {head}, not round 1's head {folded}, with the same tree"
+            )),
+            "{note}"
+        );
+        assert!(kept.path.exists() && !report.exists());
+    }
+
+    #[test]
+    fn a_report_head_with_another_tree_is_refused_and_left_in_place() {
+        let tmp = ok(tempfile::tempdir());
+        let [base, head, _, other] = heads_repo(tmp.path());
+        let report = tmp.path().join("report.md");
+        let kept = tmp.path().join("report-round1.md");
+        let cases = [
+            (base.clone(), "their trees differ"),
+            (other, "their trees differ"),
+            // Unknown to git, too short to resolve, or not a sha at all.
+            ("def4567".to_owned(), "git cannot compare their trees"),
+            (
+                base.get(..3).unwrap_or_default().to_owned(),
+                "git cannot compare their trees",
+            ),
+            ("--all".to_owned(), "git cannot compare their trees"),
+        ];
+        for (named, why) in cases {
+            ok(fs::write(
+                &report,
+                format!("Outcome: done\nHead: {named}\n"),
+            ));
+            let said = refused(keep_report(tmp.path(), tmp.path(), 1, Some(&head)));
+            assert!(
+                said.contains(&format!(
+                    "names {named}, not round 1's head {head}, and {why}"
+                )),
+                "{said}"
+            );
+            assert!(report.exists() && !kept.exists(), "left in place");
+        }
     }
 
     #[test]

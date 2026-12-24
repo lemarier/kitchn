@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -377,6 +377,28 @@ fn which(program: &str) -> PathBuf {
         .unwrap_or_else(|| unreachable!("{program} is needed on PATH for the e2e tests"))
 }
 
+/// The git the kitchens run. macOS's `/usr/bin/git` only finds the real one:
+/// it looks it up again for each new `PATH` or `HOME`, which every kitchen
+/// has, in one file all programs share, and even a known answer makes each
+/// git three times as slow. The real one is asked for once and run directly.
+fn git_program() -> &'static Path {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    GIT.get_or_init(|| {
+        let git = which("git");
+        if !cfg!(target_os = "macos") || git != Path::new("/usr/bin/git") {
+            return git;
+        }
+        let out = output_within(Command::new("xcrun").args(["--find", "git"]));
+        let real = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        assert!(
+            out.status.success() && real.is_file(),
+            "xcrun --find git: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        real
+    })
+}
+
 fn write(path: &Path, text: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap_or_else(|e| unreachable!("{e}"));
@@ -480,7 +502,7 @@ impl Kitchen {
     fn base_env(&self) -> Vec<(String, String)> {
         let root = self.root();
         let fakes = self.fakes();
-        let path = path_with(&which("git"), &[&fakes]);
+        let path = path_with(git_program(), &[&fakes]);
         let at = |p: PathBuf| p.display().to_string();
         vec![
             ("PATH".into(), path),
@@ -1262,10 +1284,10 @@ impl Drop for Kitchen {
 /// `GIT_DIR` or `GIT_INDEX_FILE` that would point it elsewhere): the
 /// kitchen's `HOME` and git settings only.
 fn git_command(root: &Path, dir: &Path) -> Command {
-    let git = which("git");
-    let mut c = Command::new(&git);
+    let git = git_program();
+    let mut c = Command::new(git);
     c.env_clear()
-        .env("PATH", path_with(&git, &[]))
+        .env("PATH", path_with(git, &[]))
         .env("HOME", root.join("home"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))

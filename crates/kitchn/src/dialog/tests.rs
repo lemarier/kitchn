@@ -423,3 +423,80 @@ fn the_watcher_reads_a_dialogs_screen_once() {
     let filed = Filed::of(&home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}")));
     assert_eq!(filed.map(|f| f.prompt), Some(Prompt::Permission));
 }
+
+/// A fake `rex` whose pane shows Claude's question with `text` typed in its
+/// free field; each Enter after the first `eats` closes the dialog.
+fn field(dir: &std::path::Path, text: &str, eats: u32) -> RexCli {
+    let d = dir.display();
+    let typed = CLAUDE.replace("4. Type something else", &format!("4. {text}"));
+    for (name, screen) in [("screen", CLAUDE), ("typed", &typed), ("gone", "$ ")] {
+        std::fs::write(dir.join(name), screen).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    crate::test_rex::script(
+        dir,
+        &format!(
+            "  capture*) cat '{d}/screen'; exit 0 ;;\n  'send -s'*' 4') exit 0 ;;\n  'send -s'*) cp '{d}/typed' '{d}/screen'; echo {eats} > '{d}/eats'; exit 0 ;;\n  *' enter') n=$(cat '{d}/eats'); if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > '{d}/eats'; else cp '{d}/gone' '{d}/screen'; fi; exit 0 ;;"
+        ),
+    )
+}
+
+fn enters(dir: &std::path::Path) -> usize {
+    crate::test_rex::calls(dir).matches(" enter").count()
+}
+
+#[test]
+fn free_text_in_a_dialog_gets_enter_again_until_it_is_taken() {
+    let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+    let asked = parsed(CLAUDE);
+    let plan = Plan::Write {
+        n: 4,
+        text: "teal please".into(),
+    };
+    assert_eq!(
+        parsed(&CLAUDE.replace("4. Type something else", "4. teal please")).question,
+        asked.question
+    );
+    for (eats, pressed) in [(0, 1), (1, 2)] {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = field(tmp.path(), "teal please", eats);
+        let order = deliver(&rex, Agent::Claude, &block, &plan, &asked);
+        assert_eq!(order.ok(), Some(None));
+        assert_eq!(enters(tmp.path()), pressed);
+    }
+    // Never taken: an error, not a delivery.
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let rex = field(tmp.path(), "teal please", ENTERS);
+    let Err(e) = deliver(&rex, Agent::Claude, &block, &plan, &asked) else {
+        unreachable!("text left in the dialog is not delivered");
+    };
+    assert_eq!(
+        e.downcast_ref::<NotSent>(),
+        Some(&NotSent::Held { enters: ENTERS }),
+        "{e:#}"
+    );
+    assert_eq!(enters(tmp.path()), usize::try_from(ENTERS).unwrap_or(0));
+}
+
+#[test]
+fn another_dialog_with_the_same_question_gets_no_enter() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let d = tmp.path().display();
+    let next = CLAUDE.replace("1. red", "1. teal please");
+    for (name, screen) in [("screen", CLAUDE), ("next", next.as_str())] {
+        std::fs::write(tmp.path().join(name), screen).unwrap_or_else(|e| unreachable!("{e}"));
+    }
+    let rex = crate::test_rex::script(
+        tmp.path(),
+        &format!(
+            "  capture*) cat '{d}/screen'; exit 0 ;;\n  *' enter') cp '{d}/next' '{d}/screen'; exit 0 ;;\n  send*) exit 0 ;;"
+        ),
+    );
+    let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+    let plan = Plan::Write {
+        n: 4,
+        text: "teal please".into(),
+    };
+    let order = deliver(&rex, Agent::Claude, &block, &plan, &parsed(CLAUDE));
+    assert_eq!(order.ok(), Some(None));
+    assert_eq!(enters(tmp.path()), 1, "its options changed: another dialog");
+}

@@ -44,6 +44,10 @@ const DELIVERED: &str = "delivered";
 /// message may have been typed and is never typed again.
 const DELIVERING: &str = "delivering";
 
+/// The folder of keys typed and not seen sent ([`crate::screen::NotSent`]):
+/// never typed again, and not delivered.
+const UNSENT: &str = "unsent";
+
 /// How long a teller waits for another kitchn holding the sous-chef; past
 /// it, the line waits in the outbox for the next drain.
 pub const LOCK_PATIENCE: Duration = Duration::from_secs(5);
@@ -767,6 +771,10 @@ fn settled(
         remove_if_there(&dir.join(OUTBOX).join(format!("{key}.json")))?;
         remove_if_there(&delivering)?;
         return Ok(Some(Told::Already));
+    } else if dir.join(UNSENT).join(key.to_string()).exists() {
+        // Typed, not seen sent: never typed again.
+        remove_if_there(&delivering)?;
+        Told::Already
     } else if obsolete(home, sous, key)? {
         Told::Already
     } else {
@@ -899,6 +907,11 @@ fn deliver(
             }
             return left_waiting(&path, line, busy);
         }
+        // Typed, not seen sent: kept from typing again, and not delivered.
+        Err(e) if e.downcast_ref::<crate::screen::NotSent>().is_some() => {
+            unsent(home, dir, key, &path, delivering.as_deref())?;
+            return Err(e);
+        }
         Err(e) => {
             if let Some(mark) = &delivering {
                 remove_if_there(mark)?;
@@ -918,6 +931,32 @@ fn deliver(
     }
     record(home, sous, key)?;
     Ok(Told::Delivered)
+}
+
+/// Keeps `key`, typed into the pane and not seen sent, from being typed
+/// again: its unsent mark, its queued line at `path` and its being-typed
+/// mark gone; a message is uncertain in the ledger, not delivered.
+fn unsent(
+    home: &Home,
+    dir: &Path,
+    key: &Key,
+    path: &Path,
+    delivering: Option<&Path>,
+) -> Result<()> {
+    let marks = dir.join(UNSENT);
+    kitchn_core::private::create_dir_all(&marks)
+        .with_context(|| format!("creating {}", marks.display()))?;
+    let mark = marks.join(key.to_string());
+    kitchn_core::private::write(&mark, format!("{}\n", crate::util::now_utc()))
+        .with_context(|| format!("writing {}", mark.display()))?;
+    if let Key::Message(id) = key {
+        crate::message::uncertain(home, id)?;
+    }
+    remove_if_there(path)?;
+    if let Some(mark) = delivering {
+        remove_if_there(mark)?;
+    }
+    Ok(())
 }
 
 /// The house lock, or `None` when this thread holds it already.
@@ -1007,10 +1046,15 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
     }
 }
 
-/// Removes delivered markers older than [`KEEP_DELIVERED`].
+/// Removes delivered and unsent markers older than [`KEEP_DELIVERED`].
 fn prune_delivered(dir: &Path) -> Result<()> {
-    let folder = dir.join(DELIVERED);
-    let entries = match fs::read_dir(&folder) {
+    prune(&dir.join(DELIVERED))?;
+    prune(&dir.join(UNSENT))
+}
+
+/// Removes the markers in `folder` older than [`KEEP_DELIVERED`].
+fn prune(folder: &Path) -> Result<()> {
+    let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", folder.display())),
@@ -1414,36 +1458,42 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_enter_leaves_the_line_queued_and_unmarked() {
-        let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
-        let (home, rex) = house(
-            tmp.path(),
-            "  'send-key -s block:1 -b block:1 enter') exit 1 ;;",
-        );
-        let shop = sous_chef(&home, "shop", Some("block:1"));
-
-        assert!(tell_sous(&home, &rex, &shop, &news(), "hello").is_err());
-        assert!(!shop.dir().join("delivered/news.0.4.0").exists());
-        assert!(shop.dir().join("outbox/news.0.4.0.json").exists());
-
-        // The half-typed line is in the prompt: never cleared, so it waits.
-        let (_, rex) = house(tmp.path(), &crate::test_rex::unsent("hello"));
-        assert_eq!(ok(drain(&home, &rex, &shop)), 0);
-        assert!(!calls(tmp.path()).contains("ctrl+u"));
-        // Once the prompt is empty again it is delivered.
-        let (_, rex) = house(tmp.path(), "");
-        let before = calls(tmp.path()).len();
-        assert_eq!(ok(drain(&home, &rex, &shop)), 1);
-        let retry = calls(tmp.path())
-            .get(before..)
-            .unwrap_or_default()
-            .to_owned();
-        // First what runs in the pane: a restored shell takes no line.
-        assert!(
-            retry.starts_with("block call -s block:1 -b block:1 process"),
-            "{retry}"
-        );
-        assert!(shop.dir().join("delivered/news.0.4.0").exists());
+    fn a_line_typed_and_not_seen_sent_is_never_typed_again() {
+        let prompt = crate::test_rex::PROMPT;
+        let draft = prompt.replace("❯\u{a0}\n", "❯\u{a0}hello\n");
+        for refused in [true, false] {
+            let tmp = ok(tempfile::tempdir().map_err(anyhow::Error::from));
+            let d = tmp.path().display();
+            ok(fs::write(tmp.path().join("prompt"), prompt).map_err(anyhow::Error::from));
+            ok(fs::write(tmp.path().join("draft"), &draft).map_err(anyhow::Error::from));
+            // The prompt shows the line once it is typed, until an Enter
+            // the agent never takes, or Rex refuses.
+            let enter = if refused { "exit 1" } else { "exit 0" };
+            let cases = format!(
+                "  capture*) if [ -e '{d}/typed' ]; then cat '{d}/draft'; else cat '{d}/prompt'; fi; exit 0 ;;\n  'send -s block:1 -b block:1 hello') touch '{d}/typed'; exit 0 ;;\n  *' enter') {enter} ;;"
+            );
+            let (home, rex) = house(tmp.path(), &cases);
+            let shop = sous_chef(&home, "shop", Some("block:1"));
+            let Err(e) = tell_sous(&home, &rex, &shop, &news(), "hello") else {
+                unreachable!("a line not seen sent is not delivered");
+            };
+            assert!(
+                e.downcast_ref::<crate::screen::NotSent>().is_some(),
+                "{e:#}"
+            );
+            assert!(!shop.dir().join("delivered/news.0.4.0").exists());
+            assert!(shop.dir().join("unsent/news.0.4.0").exists());
+            assert!(!shop.dir().join("outbox/news.0.4.0.json").exists());
+            assert_eq!(crate::changes::announced(&shop), None);
+            // Told again with its prompt empty: nothing is typed.
+            let (_, rex) = house(tmp.path(), "");
+            let before = calls(tmp.path()).matches("block:1 hello").count();
+            assert_eq!(
+                ok(tell_sous(&home, &rex, &shop, &news(), "hello")),
+                Told::Already
+            );
+            assert_eq!(calls(tmp.path()).matches("block:1 hello").count(), before);
+        }
     }
 
     #[test]

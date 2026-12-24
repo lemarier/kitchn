@@ -1590,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn a_note_whose_enter_was_refused_waits_for_an_empty_prompt() {
+    fn a_note_whose_enter_was_refused_is_never_typed_again() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let home = Home::new(tmp.path().join("home"));
         let no_enter = crate::test_rex::script(
@@ -1606,42 +1606,23 @@ mod tests {
         let (told_now, failed) = announce(&home, &no_enter, &c, v("0.4.0"), false);
         assert_eq!((told_now, failed.len()), (0, 1), "{failed:?}");
         assert_eq!(told(&shop), None);
-        assert!(shop.dir().join("outbox/news.0.4.0.json").exists());
-
-        // The half-typed note is still in the prompt: never cleared.
-        let left = "kitchn 0.4.0 is installed: New in 0.4.0:";
-        let covered = crate::test_rex::script(
-            tmp.path(),
-            &format!(
-                "{}\n{}\n  'block inspect'*|send*) exit 0 ;;",
-                crate::test_rex::unsent(left),
-                crate::test_rex::AGENT_RUNNING
-            ),
-        );
-        let _ = announce(&home, &covered, &c, v("0.4.0"), false);
-        assert_eq!(told(&shop), None);
+        assert!(!shop.dir().join("outbox/news.0.4.0.json").exists());
+        assert!(shop.dir().join("unsent/news.0.4.0").exists());
         let first = crate::test_rex::calls(tmp.path());
-        assert_eq!(first.matches("send -s").count(), 1, "{first}");
 
-        // Empty again: typed once and recorded.
+        // The typed note stands in the prompt: once that is empty again,
+        // sent by hand or cleared, it is not typed a second time.
         let (_, rex) = house(tmp.path());
-        assert_eq!(
-            announce(&home, &rex, &c, v("0.4.0"), false),
-            (1, Vec::new())
-        );
+        let _ = announce(&home, &rex, &c, v("0.4.0"), false);
         let retry = crate::test_rex::calls(tmp.path())
             .strip_prefix(first.as_str())
             .map(str::to_owned)
             .unwrap_or_default();
         assert_eq!(
-            retry
-                .matches("send -s block:1 -b block:1 kitchn 0.4.0")
-                .count(),
-            1,
+            retry.matches("send -s block:1 -b block:1 kitchn").count(),
+            0,
             "{retry}"
         );
-        assert_eq!(told(&shop), Some(v("0.4.0")));
-        assert!(!shop.dir().join("outbox/news.0.4.0.json").exists());
-        assert!(shop.dir().join("delivered/news.0.4.0").exists());
+        assert!(!shop.dir().join("delivered/news.0.4.0").exists());
     }
 }

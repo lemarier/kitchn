@@ -1173,3 +1173,43 @@ fn a_turn_a_lost_connection_cut_gets_continue_once_then_the_owner() {
         .insert(RUN_STARTED_AT.into(), "2026-12-21T12:00:00Z".into());
     assert!(continue_due(&later, &run_of(&home, &later)));
 }
+
+#[test]
+fn a_continue_left_unsent_is_never_typed_again_for_its_run() {
+    let (tmp, home) = house();
+    let m = task(
+        &home,
+        "acme-i9",
+        "cook",
+        &serde_json::json!({ "agent": "codex" }),
+    );
+    let d = tmp.path().display();
+    let prompt = crate::test_rex::PROMPT;
+    let draft = prompt.replace("❯\u{a0}\n", "❯\u{a0}continue\n");
+    let write = |name: &str, text: &str| {
+        std::fs::write(tmp.path().join(name), text).unwrap_or_else(|e| unreachable!("{e}"));
+    };
+    write("screen", prompt);
+    write("prompt", prompt);
+    write("draft", &draft);
+    let rex = crate::test_rex::script(
+        tmp.path(),
+        &format!(
+            "  'block inspect'*) exit 0 ;;\n  capture*) cat '{d}/screen'; exit 0 ;;\n  'send -s'*) cp '{d}/draft' '{d}/screen'; exit 0 ;;\n  *' enter') [ -e '{d}/takes' ] && cp '{d}/prompt' '{d}/screen'; exit 0 ;;"
+        ),
+    );
+    let calls = || std::fs::read_to_string(tmp.path().join("calls")).unwrap_or_default();
+    assert_eq!(resume_interrupted(&home, &rex, &m).ok(), Some(false));
+    let unsent = load(&home, &m.id);
+    assert!(!continue_due(&unsent, &run_of(&home, &unsent)), "not again");
+    // Even once its prompt is empty: the owner is asked instead.
+    write("screen", prompt);
+    write("takes", "");
+    assert_eq!(resume_interrupted(&home, &rex, &unsent).ok(), Some(false));
+    assert_eq!(
+        calls().matches("-b block:1 continue").count(),
+        1,
+        "{}",
+        calls()
+    );
+}

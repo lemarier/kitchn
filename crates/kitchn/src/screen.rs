@@ -12,11 +12,16 @@
 //!
 //! The box shows while the agent works too: a line entered then is queued by
 //! the agent itself, which runs its prompt hook at once.
+//!
+//! A line counts as entered once the agent is seen taking it: Codex takes
+//! text typed in one burst as a paste and the Enter right after it as a new
+//! line, so Enter is pressed again, a few times at most, while it stays. A
+//! line typed and not seen taken is [`NotSent`], and never typed again.
 
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use kitchn_core::{BlockId, Home, Rex, RexCli, TaskId};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +45,9 @@ const RULE: usize = 10;
 
 /// How long a pane is given to redraw before it is read again.
 const SETTLE: Duration = Duration::from_millis(250);
+
+/// The most Enters pressed to send one typed line ([`submitted`]).
+pub const ENTERS: u32 = 4;
 
 /// How long a line waits for a prompt before it is queued.
 pub const PROMPT_WAIT: Duration = Duration::from_secs(3);
@@ -476,7 +484,7 @@ pub fn free(rex: &RexCli, block: &BlockId, patience: Duration) -> kitchn_core::R
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum Typed {
-    /// Typed and entered.
+    /// Typed, entered, and taken: the prompt no longer holds it.
     Entered {
         /// Once the text stood in the prompt, just before its Enter (UTC,
         /// to the millisecond): a turn that started earlier is not on it.
@@ -487,11 +495,13 @@ pub enum Typed {
 }
 
 /// Types `text` and Enter into `block` when its prompt is empty, else
-/// nothing. Text already in the prompt is never cleared, whoever left it.
+/// nothing, and sees the agent take it. Text already in the prompt is
+/// never cleared, whoever left it.
 ///
 /// # Errors
 /// When Rex cannot read the pane or refuses a key: a refused Enter leaves
-/// the text in the prompt.
+/// the text in the prompt. [`NotSent`] when the text was typed but the
+/// agent was not seen to take it.
 pub fn type_line(home: &Home, rex: &RexCli, block: &BlockId, text: &str) -> Result<Typed> {
     enter(home, rex, block, text, None)
 }
@@ -535,10 +545,83 @@ fn enter(
     }
     rex.send_text(block, text)?;
     let at = kitchn_core::now_utc_millis();
-    rex.press_enter(block)?;
+    rex.press_enter(block).context(NotSent::Unseen)?;
     pane.entered(&at);
+    submitted(rex, block, text)?;
     Ok(Typed::Entered { at })
 }
+
+/// Looks at `block` after `text` and its Enter were typed into its prompt,
+/// pressing Enter again while the prompt still holds `text`, at most
+/// [`ENTERS`] in all. Codex takes text typed in one burst as a paste, and an
+/// Enter that follows at once as a new line in it; a later Enter sends it.
+/// Taken once the prompt is empty, or the agent shows something other than
+/// a prompt.
+///
+/// # Errors
+/// [`NotSent`] for every other end: the line is typed, so it is never typed
+/// again, and it is not delivered unless it was seen taken.
+fn submitted(rex: &RexCli, block: &BlockId, text: &str) -> Result<()> {
+    let mut enters = 1;
+    loop {
+        std::thread::sleep(SETTLE);
+        match showing(rex, block).context(NotSent::Unseen)? {
+            Some(Showing::Draft(draft)) if holds(&draft, text) => {}
+            Some(Showing::Draft(_)) => return Err(NotSent::Changed.into()),
+            Some(Showing::Prompt | Showing::Dialog(_) | Showing::Unknown) => return Ok(()),
+            None => return Err(NotSent::Closed.into()),
+        }
+        if enters >= ENTERS {
+            return Err(NotSent::Held { enters }.into());
+        }
+        rex.press_enter(block).context(NotSent::Unseen)?;
+        enters += 1;
+    }
+}
+
+/// Whether `draft`, the text a prompt shows, is `text`. Whitespace is not
+/// compared: a prompt wraps a line where it likes, and Codex's dropped
+/// Enter adds a new line.
+fn holds(draft: &str, text: &str) -> bool {
+    let bare = |s: &str| s.split_whitespace().collect::<String>();
+    bare(draft) == bare(text)
+}
+
+/// A line kitchn typed into an agent's prompt and did not see sent. It is
+/// never typed again: it may have been sent, or still stand in the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotSent {
+    /// The prompt still holds the line after this many Enters.
+    Held {
+        /// The Enters pressed.
+        enters: u32,
+    },
+    /// The prompt holds other text than the line: someone edited it, or the
+    /// prompt shows only part of a long line.
+    Changed,
+    /// The pane closed before the line was seen taken.
+    Closed,
+    /// A key or a look at the pane failed after the line was typed.
+    Unseen,
+}
+
+impl fmt::Display for NotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held { enters } => write!(
+                f,
+                "typed, not sent: the agent's prompt still holds the line after {enters} Enters"
+            ),
+            Self::Changed => {
+                f.write_str("typed, not seen sent: the agent's prompt holds other text")
+            }
+            Self::Closed => f.write_str("typed, not seen sent: the pane closed"),
+            Self::Unseen => f.write_str("typed, not seen sent"),
+        }
+    }
+}
+
+impl std::error::Error for NotSent {}
 
 /// Waits up to `patience` for `block`, just started or resumed, to show an
 /// empty prompt, and to keep it for [`STEADY`]. Claude's question about how to resume is answered on the

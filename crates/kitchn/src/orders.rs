@@ -354,6 +354,21 @@ pub fn drain(home: &Home, rex: &RexCli, held: &HouseLock, meta: &TaskMeta) -> Re
                 done.busy = Some(busy);
                 break;
             }
+            // Typed, not seen sent: never typed again, and not delivered.
+            Err(e) if e.downcast_ref::<crate::screen::NotSent>().is_some() => {
+                if let Some(id) = &next.line.message {
+                    crate::message::uncertain(home, id)?;
+                }
+                lines.remove(0);
+                save(home, &meta.id, &lines)?;
+                crate::activity::note(
+                    home,
+                    meta,
+                    ActivityKind::Guard,
+                    &format!("{e:#}, so not typed again: {}", next.line.text),
+                );
+                return Err(e);
+            }
             Err(e) => {
                 mark(home, &meta.id, &mut lines, false)?;
                 return Err(e);

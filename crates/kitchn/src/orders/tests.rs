@@ -247,3 +247,38 @@ fn a_message_kitchn_stopped_on_while_typing_is_uncertain() {
     let kept = ok(send(&home, &rex, Party::Owner, &to, "another", None));
     assert_eq!(ok(listed_state(&home, &kept.id)), Some(State::Queued));
 }
+
+/// A fake agent whose prompt shows the line typed until an Enter takes it,
+/// which it does only once `dir/takes` exists.
+fn stubborn(dir: &Path, text: &str) -> String {
+    let d = dir.display();
+    let draft = PROMPT.replace("❯\u{a0}\n", &format!("❯\u{a0}{text}\n"));
+    ok(fs::write(dir.join("draft"), draft));
+    ok(fs::write(dir.join("prompt"), PROMPT));
+    format!(
+        "  'send -s'*) cp '{d}/draft' '{d}/screen'; exit 0 ;;\n  *' enter') [ -e '{d}/takes' ] && cp '{d}/prompt' '{d}/screen'; exit 0 ;;"
+    )
+}
+
+#[test]
+fn a_waiting_line_left_unsent_is_never_typed_again() {
+    let tmp = ok(tempfile::tempdir());
+    let cases = stubborn(tmp.path(), "rebase");
+    let (home, rex, meta) = house(tmp.path(), CARD, &cases);
+    let _ = ok(tell(&home, &rex, &meta, Weight::Order, "rebase"));
+    show(tmp.path(), PROMPT);
+    let held = ok(home.lock());
+    let Err(e) = drain(&home, &rex, &held, &meta) else {
+        unreachable!("a line left in the prompt is not delivered");
+    };
+    assert!(
+        e.downcast_ref::<crate::screen::NotSent>().is_some(),
+        "{e:#}"
+    );
+    assert!(texts(&home, &meta).is_empty(), "never typed again");
+    // Sent by hand or cleared, the prompt is empty: nothing is retyped.
+    show(tmp.path(), PROMPT);
+    let done = ok(drain(&home, &rex, &held, &meta));
+    assert_eq!(done.typed, 0);
+    assert_eq!(typed(tmp.path()), ["rebase"], "typed once");
+}

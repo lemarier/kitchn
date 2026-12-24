@@ -748,6 +748,7 @@ mod tests {
                 command: &["sh".to_owned(), "-c".to_owned(), script.to_owned()],
             },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e}"))
     }

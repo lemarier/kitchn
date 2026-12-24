@@ -15,11 +15,14 @@
 //! when it was given a done or fail pattern, else gone. A progress pattern
 //! reads how far it is from the same lines.
 //!
-//! The watcher's sweep (`kitchn job sweep`) tells how each job ended once:
-//! typed into the pane of the task that started it, and through the
-//! outbox to its project's sous-chef when it started it, when it failed,
-//! or when it is a check. The record keeps when each was told, so a line
-//! not delivered stays due until it is.
+//! A sweep (`kitchn job sweep`) tells how each job ended once: typed into
+//! the pane of the task that started it, and through the outbox to its
+//! project's sous-chef when it started it, when it failed, or when it is a
+//! check. A job kitchn started runs one itself the moment it ends, so its
+//! end is told within seconds, even to an idle agent; the watcher's
+//! minute sweep tells the rest (a job added, a pane that was closed). The
+//! record keeps when each was told, so a line not delivered stays due
+//! until it is.
 
 use std::fmt;
 use std::fs;
@@ -39,10 +42,14 @@ use crate::orders::{Given, Line, Weight};
 use crate::procs::{START_SLACK_SECS, etime_secs};
 use crate::util::{now_secs, utc_from_unix};
 
-/// Runs the command (`$1…`) and writes its exit code to `$0` once it ends,
-/// through a temporary file so a reader never sees half of it. Hang-ups are
-/// ignored, by it and so by the command: closing a tab ends neither.
-const WRAPPER: &str = r#"trap '' HUP; "$@"; s=$?; (umask 077; printf '%s\n' "$s" > "$0.part") && mv -f "$0.part" "$0""#;
+/// Runs the command (`$2…`) and writes its exit code to `$0` once it ends,
+/// through a temporary file so a reader never sees half of it; then, when
+/// `$1` names kitchn, runs the sweep of this job alone, so its end is told
+/// now rather than at the watcher's next minute. The sweep's own output
+/// stays out of the job's log, whose last line tells the end.
+/// Hang-ups are ignored, by it and so by the command: closing a tab ends
+/// neither.
+const WRAPPER: &str = r#"trap '' HUP; k=$1; shift; "$@"; s=$?; (umask 077; printf '%s\n' "$s" > "$0.part") && mv -f "$0.part" "$0"; [ -z "$k" ] || "$k" job sweep --confirm --ended "$0" </dev/null >/dev/null 2>&1"#;
 
 /// How long `kitchn job stop` waits after TERM before it sends KILL.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -405,33 +412,75 @@ fn save(home: &Home, job: &Job) -> Result<()> {
     fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Records `job` under the next free number, never over another's record:
-/// two kitchns recording at once get two numbers.
+/// The highest job number ever given, `jobs/last-id`: a forgotten job's
+/// number is never given again, so its lock and its record are never
+/// another job's.
+const LAST_ID: &str = "last-id";
+
+/// Records `job` under the next free number, never over another's record
+/// and never a number given before: two kitchns recording at once get two
+/// numbers, under `jobs/id.lock`.
 fn record_new(home: &Home, job: Job) -> Result<Job> {
     let dir = dir(home);
     kitchn_core::private::create_dir_all(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
+    let lock_path = dir.join("id.lock");
+    let lock = kitchn_core::private::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+    let _held = SweepLock(lock);
     let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let result = link_new(home, &dir, &tmp, job);
     let _ = fs::remove_file(&tmp);
     result
 }
 
+/// The highest number `jobs/last-id` keeps; 0 when there is none yet.
+///
+/// # Errors
+/// When it cannot be read or holds no number.
+fn last_id(dir: &Path) -> Result<u32> {
+    let path = dir.join(LAST_ID);
+    match fs::read_to_string(&path) {
+        Ok(text) => text
+            .trim()
+            .parse::<JobId>()
+            .map(JobId::get)
+            .with_context(|| format!("reading {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(anyhow!("reading {}: {e}", path.display())),
+    }
+}
+
 /// [`record_new`]'s attempts: `job` written to `tmp`, then linked as the
-/// record of the number after the highest in `dir`, which fails rather
-/// than replace a record another kitchn linked first.
+/// record of the number after the highest in `dir` or ever given, which
+/// fails rather than replace a record another kitchn linked first; the
+/// number is then kept as the highest given.
 fn link_new(home: &Home, dir: &Path, tmp: &Path, mut job: Job) -> Result<Job> {
     for _ in 0..100 {
         let highest = fs::read_dir(dir)
             .with_context(|| format!("listing {}", dir.display()))?
             .filter_map(|e| e.ok()?.path().file_stem()?.to_str()?.parse::<JobId>().ok())
             .max()
-            .map_or(0, |id| id.0);
+            .map_or(0, |id| id.0)
+            .max(last_id(dir)?);
         job.id = JobId(highest.checked_add(1).context("no job number left")?);
         kitchn_core::private::write(tmp, serde_json::to_string_pretty(&job)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         match fs::hard_link(tmp, record_path(home, job.id)) {
-            Ok(()) => return Ok(job),
+            Ok(()) => {
+                let mark = dir.join(format!(".{}.last", uuid::Uuid::new_v4()));
+                kitchn_core::private::write(&mark, job.id.to_string())
+                    .with_context(|| format!("writing {}", mark.display()))?;
+                let path = dir.join(LAST_ID);
+                fs::rename(&mark, &path).with_context(|| format!("writing {}", path.display()))?;
+                return Ok(job);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => bail!("recording job {}: {e}", job.id),
         }
@@ -492,12 +541,16 @@ pub(crate) struct JobRun<'a> {
 
 /// Starts `command` detached in `cwd` for `owner` and records it. The
 /// child is returned so a caller that stays can reap it.
+///
+/// `teller` is the kitchn the job runs its own sweep with once it ends
+/// (none: only the watcher's sweep tells it).
 pub(crate) fn start_in(
     home: &Home,
     owner: TaskId,
     name: Option<&str>,
     run: JobRun<'_>,
     watch: Watch,
+    teller: Option<&Path>,
 ) -> Result<(Job, Child)> {
     let JobRun { log, cwd, command } = run;
     let Some(program) = command.first() else {
@@ -527,6 +580,7 @@ pub(crate) fn start_in(
         .arg("-c")
         .arg(WRAPPER)
         .arg(&exit)
+        .arg(teller.map_or_else(Default::default, Path::as_os_str))
         .args(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -770,6 +824,7 @@ fn forget_in(home: &Home, id: JobId) -> Result<String> {
     }
     let path = record_path(home, id);
     fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    let _ = fs::remove_file(job_lock_path(home, id));
     Ok(format!("forgot job {id} ({})", job.name))
 }
 
@@ -1196,13 +1251,113 @@ fn check_command(config: Option<&Config>, project: &str) -> Option<String> {
     config?.for_project(project).check_command
 }
 
+/// How long a job's own sweep waits, at most.
+#[derive(Debug, Clone, Copy)]
+struct EndedWaits {
+    /// For its record: `kitchn job start` saves it just after the job
+    /// starts.
+    record: Duration,
+    /// For the watcher's sweep to finish with the same job: one line
+    /// typed, at most Rex's timeout and the house lock. Past it, the
+    /// watcher's next minute tells what is still due.
+    tell: Duration,
+    /// For the house lock before its line is typed: past it, the line
+    /// stays due and the job's lock is let go for the watcher's sweep.
+    house: Duration,
+}
+
+/// The waits of a job's own sweep.
+const ENDED_WAITS: EndedWaits = EndedWaits {
+    record: Duration::from_secs(10),
+    tell: Duration::from_secs(45),
+    house: Duration::from_secs(5),
+};
+
+/// How often a wait for a record or a job's lock looks again.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+
+/// The lock held while a job's lines are told, `jobs/tell/<n>.lock`: a
+/// job's own sweep and the watcher's never tell the same line, and neither
+/// waits on another job's.
+struct JobLock(fs::File);
+
+impl Drop for JobLock {
+    fn drop(&mut self) {
+        // As for SweepLock: a forked child may share the open file.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Where job `id`'s lock is.
+fn job_lock_path(home: &Home, id: JobId) -> PathBuf {
+    dir(home).join("tell").join(format!("{id}.lock"))
+}
+
+/// Job `id`'s lock, waiting at most `wait` for whoever holds it; `None`
+/// past that. `busy` is called once, when it is found held.
+fn lock_job(
+    home: &Home,
+    id: JobId,
+    wait: Duration,
+    busy: &mut impl FnMut(),
+) -> Result<Option<JobLock>> {
+    let path = job_lock_path(home, id);
+    if let Some(parent) = path.parent() {
+        kitchn_core::private::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let file = kitchn_core::private::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let end = Instant::now() + wait;
+    let mut told_busy = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(JobLock(file))),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(anyhow!("locking {}: {e}", path.display()));
+            }
+        }
+        if !told_busy {
+            told_busy = true;
+            busy();
+        }
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
+}
+
+/// What every sweep reads once: the quiet bound, the settings, the time.
+struct SweepCtx {
+    quiet: Option<u64>,
+    config: Option<Config>,
+    now: u64,
+}
+
+impl SweepCtx {
+    fn read(home: &Home) -> Self {
+        Self {
+            quiet: quiet_after(home),
+            config: Config::load(home).ok(),
+            now: now_secs(),
+        }
+    }
+}
+
 /// One sweep: how each job ended is told once to the task or sous-chef
 /// that started it, and to its project's sous-chef when it failed or is a
 /// check; a job gone quiet is told to its sous-chef. Each line goes through
 /// `tell`; a record notes it only once told, so one not told stays due.
 /// Without `confirm`, prints what it would tell. Holds `jobs/sweep.lock`
-/// so two sweeps never tell the same line; another holding it skips this
-/// one.
+/// so two sweeps never run at once (another holding it skips this one),
+/// and each job's lock while its lines are told: a job whose own sweep
+/// holds it is left to that one.
 fn sweep_in(
     home: &Home,
     confirm: bool,
@@ -1229,57 +1384,111 @@ fn sweep_in(
             return Err(anyhow!("locking {}: {e}", lock_path.display()));
         }
     };
-    let quiet = quiet_after(home);
-    let config = Config::load(home).ok();
-    let now = now_secs();
+    let ctx = SweepCtx::read(home);
     for job in jobs {
-        // As recorded now, under the lock.
-        let Ok(job) = load(home, job.id) else {
+        let Some(_job_held) = lock_job(home, job.id, Duration::ZERO, &mut || {})? else {
             continue;
         };
-        let st = match state(&job) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("kitchn job: job {}: {e:#}", job.id);
+        sweep_job(home, job.id, confirm, &ctx, tell)?;
+    }
+    Ok(())
+}
+
+/// A job's own sweep as it ends (`kitchn job sweep --ended <exit file>`):
+/// tells only the job whose exit file is `exit_file`, waiting at most as
+/// `waits` says for its record and its lock, never for the watcher's
+/// sweep or another job's lines. Past either wait, the watcher's sweep
+/// tells what is due.
+fn sweep_ended(
+    home: &Home,
+    exit_file: &Path,
+    waits: EndedWaits,
+    confirm: bool,
+    tell: &mut impl FnMut(To<'_>, &str) -> Result<Reach>,
+) -> Result<()> {
+    let end = Instant::now() + waits.record;
+    let id = loop {
+        let (jobs, _) = load_all(home)?;
+        if let Some(job) = jobs
+            .iter()
+            .find(|j| j.exit_file.as_deref() == Some(exit_file))
+        {
+            break job.id;
+        }
+        if Instant::now() >= end {
+            eprintln!(
+                "kitchn job: no job records {}: the watcher tells it",
+                exit_file.display()
+            );
+            return Ok(());
+        }
+        std::thread::sleep(LOOK_EVERY);
+    };
+    let Some(_held) = lock_job(home, id, waits.tell, &mut || {})? else {
+        eprintln!("kitchn job: job {id} is still being told: the watcher tells what is left");
+        return Ok(());
+    };
+    sweep_job(home, id, confirm, &SweepCtx::read(home), tell)
+}
+
+/// Tells what is due about job `id`, as recorded now; the caller holds
+/// its lock.
+fn sweep_job(
+    home: &Home,
+    id: JobId,
+    confirm: bool,
+    ctx: &SweepCtx,
+    tell: &mut impl FnMut(To<'_>, &str) -> Result<Reach>,
+) -> Result<()> {
+    // As recorded now, under the lock.
+    let Ok(job) = load(home, id) else {
+        return Ok(());
+    };
+    let st = match state(&job) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("kitchn job: job {}: {e:#}", job.id);
+            return Ok(());
+        }
+    };
+    let r = row(home, &job, Some(st), ctx.now, ctx.quiet);
+    let check = is_check(
+        &job,
+        check_command(ctx.config.as_ref(), &r.project).as_deref(),
+    );
+    let owner_is_sous = crate::sous::of_task(home, job.owner.as_str()).is_some();
+    for note in notes(&job, &r, check, owner_is_sous) {
+        let whom = match (note.to, owner_is_sous) {
+            (Hearer::Owner, false) => job.owner.to_string(),
+            (Hearer::Owner, true) | (Hearer::Sous, _) => "its sous-chef".into(),
+        };
+        if !confirm {
+            println!("would tell {whom}: {}", note.text);
+            continue;
+        }
+        let root = owner_root(home, &job.owner);
+        let to = match (note.to, owner_is_sous, root.as_deref()) {
+            (Hearer::Owner, false, _) => To::Task(&job.owner),
+            (Hearer::Owner, true, Some(root)) | (Hearer::Sous, _, Some(root)) => To::Sous(root),
+            (Hearer::Owner, true, None) | (Hearer::Sous, _, None) => {
+                eprintln!(
+                    "kitchn job: job {}: its owner {} is unknown",
+                    job.id, job.owner
+                );
                 continue;
             }
         };
-        let r = row(home, &job, Some(st), now, quiet);
-        let check = is_check(&job, check_command(config.as_ref(), &r.project).as_deref());
-        let owner_is_sous = crate::sous::of_task(home, job.owner.as_str()).is_some();
-        for note in notes(&job, &r, check, owner_is_sous) {
-            let whom = match (note.to, owner_is_sous) {
-                (Hearer::Owner, false) => job.owner.to_string(),
-                (Hearer::Owner, true) | (Hearer::Sous, _) => "its sous-chef".into(),
-            };
-            if !confirm {
-                println!("would tell {whom}: {}", note.text);
-                continue;
+        match tell(to, &note.text) {
+            Ok(Reach::Told) => note_told(home, &note.told)?,
+            Ok(Reach::Nobody) => {
+                eprintln!(
+                    "kitchn job: job {}: {whom} is gone or closed: nobody was told how it ended",
+                    job.id
+                );
+                note_told(home, &note.told)?;
             }
-            let root = owner_root(home, &job.owner);
-            let to = match (note.to, owner_is_sous, root.as_deref()) {
-                (Hearer::Owner, false, _) => To::Task(&job.owner),
-                (Hearer::Owner, true, Some(root)) | (Hearer::Sous, _, Some(root)) => To::Sous(root),
-                (Hearer::Owner, true, None) | (Hearer::Sous, _, None) => {
-                    eprintln!(
-                        "kitchn job: job {}: its owner {} is unknown",
-                        job.id, job.owner
-                    );
-                    continue;
-                }
-            };
-            match tell(to, &note.text) {
-                Ok(Reach::Told) => note_told(home, &note.told)?,
-                Ok(Reach::Nobody) => {
-                    eprintln!(
-                        "kitchn job: job {}: {whom} is gone or closed: nobody was told how it ended",
-                        job.id
-                    );
-                    note_told(home, &note.told)?;
-                }
-                Ok(Reach::Later) => {}
-                Err(e) => eprintln!("kitchn job: job {}: {whom} not told: {e:#}", job.id),
-            }
+            Ok(Reach::Later) => {}
+            Err(e) => eprintln!("kitchn job: job {}: {whom} not told: {e:#}", job.id),
         }
     }
     Ok(())
@@ -1297,6 +1506,12 @@ impl Drop for SweepLock {
     }
 }
 
+/// Whether `a` and `b` record the same job: its process, start and exit
+/// file, not only its number.
+fn is_same_job(a: &Job, b: &Job) -> bool {
+    a.pid == b.pid && a.started == b.started && a.exit_file == b.exit_file
+}
+
 /// Records what `told` says was told, on the record as it is now, under
 /// the house lock: a mark it sets is kept, one it lacks is left as it is.
 /// A record forgotten meanwhile stays forgotten.
@@ -1305,6 +1520,10 @@ fn note_told(home: &Home, told: &Job) -> Result<()> {
     let Ok(mut fresh) = load(home, told.id) else {
         return Ok(());
     };
+    // Another job under the same number is not the one told about.
+    if !is_same_job(&fresh, told) {
+        return Ok(());
+    }
     if told.owner_told.is_some() {
         fresh.owner_told.clone_from(&told.owner_told);
     }
@@ -1317,13 +1536,35 @@ fn note_told(home: &Home, told: &Job) -> Result<()> {
     save(home, &fresh)
 }
 
+/// How long a line waits for the house lock before it is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HouseWait {
+    /// As long as the holder keeps it (the watcher's sweep).
+    Block,
+    /// At most this long; past it, the line stays due (a job's own sweep,
+    /// which holds the job's lock meanwhile).
+    Within(Duration),
+}
+
 /// Types `text` into `task`'s pane, under the house lock as `kitchn tell`
 /// does, so tidy never closes the pane between this look and the line; the
 /// task is stamped as ordered, so its state reads working while it lands.
-fn type_into_task(home: &Home, rex: &RexCli, task: &TaskId, text: &str) -> Result<Reach> {
-    let lock = home
-        .lock()
-        .context("the house is busy (another kitchn holds its lock)")?;
+/// A house lock not had within `wait` leaves the line due ([`Reach::Later`]).
+fn type_into_task(
+    home: &Home,
+    rex: &RexCli,
+    task: &TaskId,
+    text: &str,
+    wait: HouseWait,
+) -> Result<Reach> {
+    let busy = "the house is busy (another kitchn holds its lock)";
+    let lock = match wait {
+        HouseWait::Block => home.lock().context(busy)?,
+        HouseWait::Within(patience) => match home.try_lock(patience).context(busy)? {
+            Some(lock) => lock,
+            None => return Ok(Reach::Later),
+        },
+    };
     let meta = match home.load(task) {
         Ok(m) => m,
         Err(kitchn_core::Error::NoTask(_)) => return Ok(Reach::Nobody),
@@ -1364,6 +1605,7 @@ pub fn run_start(
     let home = Home::from_env()?;
     let owner = owner(&home, task)?;
     let cwd = std::env::current_dir().context("reading the current folder")?;
+    let exe = std::env::current_exe().context("finding kitchn itself, to tell the job's end")?;
     let (job, _child) = start_in(
         &home,
         owner,
@@ -1374,6 +1616,7 @@ pub fn run_start(
             command,
         },
         watch,
+        Some(&exe),
     )?;
     println!(
         "job {}\t{} (pid {}) for {}; log: {}",
@@ -1502,25 +1745,34 @@ pub fn run_forget(id: JobId) -> Result<()> {
     Ok(())
 }
 
-/// `kitchn job sweep [--confirm]` (the watcher's): tells once how each
-/// job ended, to the task or sous-chef that started it and, for a failure
-/// or a check, to its sous-chef; and a sous-chef once about a job of its
-/// project gone quiet.
+/// `kitchn job sweep [--confirm] [--ended <exit file>]`: the watcher's
+/// each minute, telling once how each job ended, to the task or sous-chef
+/// that started it and, for a failure or a check, to its sous-chef, and a
+/// sous-chef once about a job of its project gone quiet; with `ended`, a
+/// job's own as it ends, for that job alone.
 ///
 /// # Errors
 /// When the jobs cannot be listed or a record cannot be saved.
-pub fn run_sweep(confirm: bool) -> Result<()> {
+pub fn run_sweep(confirm: bool, ended: Option<&Path>) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
-    sweep_in(&home, confirm, &mut |to, text| match to {
+    let house = match ended {
+        Some(_) => HouseWait::Within(ENDED_WAITS.house),
+        None => HouseWait::Block,
+    };
+    let mut tell = |to: To<'_>, text: &str| match to {
         To::Sous(root) => crate::sous::tell(
             root,
             &crate::outbox::Sender::Kitchn(crate::outbox::Source::Job),
             text,
         )
         .map(|()| Reach::Told),
-        To::Task(task) => type_into_task(&home, &rex, task, text),
-    })
+        To::Task(task) => type_into_task(&home, &rex, task, text, house),
+    };
+    match ended {
+        Some(exit_file) => sweep_ended(&home, exit_file, ENDED_WAITS, confirm, &mut tell),
+        None => sweep_in(&home, confirm, &mut tell),
+    }
 }
 
 #[cfg(test)]
@@ -1569,6 +1821,7 @@ mod tests {
                 command: &words(command),
             },
             Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"))
     }
@@ -1913,6 +2166,7 @@ mod tests {
                 command: &[],
             },
             Watch::default(),
+            None,
         );
         assert!(empty.is_err_and(|e| e.to_string().starts_with("no command")));
         assert!(job_name(Some("two\nlines"), "x").is_err());
@@ -2176,6 +2430,7 @@ mod tests {
                 command: &words(&["sh", "-c", "echo ERROR but fine; exit 0"]),
             },
             patterns(None, Some("^ERROR"), None),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         reap(&mut child);
@@ -2387,6 +2642,315 @@ mod tests {
         assert_eq!(heard.borrow().len(), 2, "nobody left: not tried again");
     }
 
+    /// Starts `command` for task `t1` in `dir`, ended by `teller`, and
+    /// waits for its wrapper, the teller's run included.
+    fn run_telling(home: &Home, dir: &Path, command: &[&str], teller: &Path) -> Job {
+        task(home, "t1", &dir.join("wt"));
+        let (job, mut child) = start_in(
+            home,
+            id("t1"),
+            Some("prices"),
+            JobRun {
+                log: Path::new("job.log"),
+                cwd: dir,
+                command: &words(command),
+            },
+            Watch::default(),
+            Some(teller),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        reap(&mut child);
+        job
+    }
+
+    #[test]
+    fn a_job_s_end_runs_its_sweep_once_its_exit_code_is_written() {
+        let (tmp, home) = home();
+        let teller = tmp.path().join("kitchn");
+        let told = tmp.path().join("told");
+        // Says how it was run and the exit code it found, and writes
+        // where the job's output goes.
+        crate::test_exe::write(
+            &teller,
+            &format!(
+                "#!/bin/sh\necho noise; echo noise >&2\nprintf '%s|' \"$*\" \"$(cat '{}'/*.exit)\" > '{}'\n",
+                dir(&home).display(),
+                told.display()
+            ),
+        );
+        let job = run_telling(
+            &home,
+            tmp.path(),
+            &["sh", "-c", "echo 3 prices wrong; exit 4"],
+            &teller,
+        );
+        let exit = job.exit_file.clone().unwrap_or_default();
+        let want = format!("job sweep --confirm --ended {}|4|", exit.display());
+        assert_eq!(fs::read_to_string(&told).ok(), Some(want));
+        assert_eq!(state(&job).ok(), Some(JobState::Failed(FailedBy::Exit(4))));
+        // The sweep's output stays out of the log that tells the end.
+        assert_eq!(last_of(&job.log).as_deref(), Some("3 prices wrong"));
+    }
+
+    #[test]
+    fn a_job_without_a_teller_or_with_a_broken_one_still_records_its_end() {
+        let (tmp, home) = home();
+        let missing = tmp.path().join("no-kitchn-here");
+        let job = run_telling(&home, tmp.path(), &["true"], &missing);
+        assert_eq!(state(&job).ok(), Some(JobState::Ended(EndedBy::Exit)));
+        assert_eq!(
+            last_of(&job.log),
+            None,
+            "the teller's error reached the log"
+        );
+
+        let failing = tmp.path().join("kitchn");
+        crate::test_exe::write(&failing, "#!/bin/sh\nexit 9\n");
+        let job = run_telling(&home, tmp.path(), &["sh", "-c", "exit 2"], &failing);
+        assert_eq!(state(&job).ok(), Some(JobState::Failed(FailedBy::Exit(2))));
+
+        // An empty teller runs nothing: only the watcher's sweep tells.
+        let (job, mut child) = start(&home, tmp.path(), &["sh", "-c", "echo plain"]);
+        reap(&mut child);
+        assert_eq!(state(&job).ok(), Some(JobState::Ended(EndedBy::Exit)));
+        assert_eq!(last_of(&job.log).as_deref(), Some("plain"));
+    }
+
+    /// A job of task `t1` that ended with code `code`, by its exit file.
+    fn ended_job(home: &Home, dir: &Path, name: &str, code: i32) -> Job {
+        let log = dir.join(format!("{name}.log"));
+        fs::write(&log, format!("{name} out\n")).unwrap_or_else(|e| unreachable!("{e}"));
+        let mut job = record(home, "t1", &log, 1);
+        let exit = dir.join(format!("{name}.exit"));
+        fs::write(&exit, format!("{code}\n")).unwrap_or_else(|e| unreachable!("{e}"));
+        job.name = name.to_owned();
+        job.exit_file = Some(exit);
+        job.owner_told = None;
+        job.sous_told = None;
+        save(home, &job).unwrap_or_else(|e| unreachable!("{e:#}"));
+        job
+    }
+
+    #[test]
+    fn a_job_s_own_sweep_tells_it_alone_and_the_watcher_s_leaves_it() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let older = ended_job(&home, tmp.path(), "older", 0);
+        let ending = ended_job(&home, tmp.path(), "ending", 0);
+        let heard = Heard::default();
+        let reach = std::cell::Cell::new(Reach::Told);
+        let exit = ending.exit_file.clone().unwrap_or_default();
+        sweep_ended(&home, &exit, ENDED_WAITS, true, &mut hears(&heard, &reach))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let lines = heard.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].1.starts_with(&format!(
+            "kitchn job: your job {} (ending) ended",
+            ending.id
+        )));
+        assert!(
+            load(&home, older.id).is_ok_and(|j| j.owner_told.is_none()),
+            "the older one was told"
+        );
+
+        // The watcher's sweep leaves a job whose lock another holds.
+        let third = ended_job(&home, tmp.path(), "third", 2);
+        let held = lock_job(&home, third.id, Duration::ZERO, &mut || {})
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+            .unwrap_or_else(|| unreachable!("free"));
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let lines = heard.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].1.contains("(older) ended"), "{lines:?}");
+        drop(held);
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            heard
+                .take()
+                .iter()
+                .any(|(_, t)| t.contains("(third) failed: exit 2"))
+        );
+    }
+
+    #[test]
+    fn a_job_s_own_sweep_without_its_record_or_its_lock_tells_nothing() {
+        let (tmp, home) = home();
+        task(&home, "t1", &tmp.path().join("wt"));
+        let job = ended_job(&home, tmp.path(), "ending", 0);
+        let heard = Heard::default();
+        let reach = std::cell::Cell::new(Reach::Told);
+        let none = EndedWaits {
+            record: Duration::ZERO,
+            tell: Duration::ZERO,
+            house: Duration::ZERO,
+        };
+        sweep_ended(
+            &home,
+            &tmp.path().join("other.exit"),
+            none,
+            true,
+            &mut hears(&heard, &reach),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:#}"));
+        let held = lock_job(&home, job.id, Duration::ZERO, &mut || {})
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+            .unwrap_or_else(|| unreachable!("free"));
+        let exit = job.exit_file.clone().unwrap_or_default();
+        sweep_ended(&home, &exit, none, true, &mut hears(&heard, &reach))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(heard.borrow().is_empty(), "{heard:?}");
+        drop(held);
+        // Still due: the watcher's sweep tells it.
+        assert!(load(&home, job.id).is_ok_and(|j| j.owner_told.is_none()));
+    }
+
+    #[test]
+    fn a_job_s_lock_is_waited_for_until_released_and_not_past_its_bound() {
+        let (_tmp, home) = home();
+        let id = JobId(7);
+        let held = lock_job(&home, id, Duration::ZERO, &mut || {})
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
+            .unwrap_or_else(|| unreachable!("free"));
+        let mut busy = 0;
+        let skipped = lock_job(&home, id, Duration::ZERO, &mut || busy += 1)
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(skipped.is_none());
+        assert_eq!(busy, 1);
+
+        let (blocked, seen) = std::sync::mpsc::channel();
+        let waiter = {
+            let home = home.clone();
+            std::thread::spawn(move || {
+                lock_job(&home, id, Duration::from_secs(5), &mut || {
+                    let _ = blocked.send(());
+                })
+                .map(|l| l.is_some())
+            })
+        };
+        // It found the lock held and waits; only then is it released.
+        seen.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|e| unreachable!("the waiter never found the lock held: {e}"));
+        drop(held);
+        let got = waiter
+            .join()
+            .unwrap_or_else(|_| unreachable!("the waiter panicked"))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(got, "the waiter gave up");
+    }
+
+    #[test]
+    fn a_house_without_jobs_is_empty_and_a_broken_jobs_path_is_an_error() {
+        let (tmp, home) = home();
+        let heard = Heard::default();
+        let reach = std::cell::Cell::new(Reach::Told);
+        sweep_in(&home, true, &mut hears(&heard, &reach)).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(heard.borrow().is_empty());
+        assert!(!dir(&home).exists(), "a sweep made the jobs folder");
+
+        kitchn_core::private::create_dir_all(home.root()).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir(&home), "not a folder").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(sweep_in(&home, true, &mut hears(&heard, &reach)).is_err());
+        let none = EndedWaits {
+            record: Duration::ZERO,
+            tell: Duration::ZERO,
+            house: Duration::ZERO,
+        };
+        assert!(
+            sweep_ended(
+                &home,
+                &tmp.path().join("x.exit"),
+                none,
+                true,
+                &mut hears(&heard, &reach)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_forgotten_job_s_number_is_never_given_again() {
+        let (tmp, home) = home();
+        let log = tmp.path().join("w.log");
+        let first = record(&home, "t1", &log, 1);
+        let second = record(&home, "t1", &log, 2);
+        assert_eq!((first.id, second.id), (JobId(1), JobId(2)));
+        forget_in(&home, second.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(record(&home, "t1", &log, 3).id, JobId(3));
+        // A mark that is not a number is an error, not a fresh start.
+        fs::write(dir(&home).join(LAST_ID), "x").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(record_new(&home, first.clone()).is_err());
+    }
+
+    #[test]
+    fn a_told_mark_never_lands_on_another_job_under_the_same_number() {
+        let (tmp, home) = home();
+        let log = tmp.path().join("w.log");
+        let job = record(&home, "t1", &log, 1);
+        let mut told = job.clone();
+        told.owner_told = Some("2026-12-24T00:00:00Z".into());
+        // Its record now holds another job.
+        let mut other = job.clone();
+        other.started = 2;
+        save(&home, &other).unwrap_or_else(|e| unreachable!("{e:#}"));
+        note_told(&home, &told).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(load(&home, job.id).is_ok_and(|j| j.owner_told.is_none()));
+        // The same job is marked.
+        save(&home, &job).unwrap_or_else(|e| unreachable!("{e:#}"));
+        note_told(&home, &told).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(load(&home, job.id).is_ok_and(|j| j.owner_told == told.owner_told));
+    }
+
+    #[test]
+    fn a_job_s_own_line_waits_for_a_busy_house_only_so_long() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "t1", "role": "cook", "repo": "acme/shop", "root": "/src/shop",
+            "agent": "claude", "block": "block:1",
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex_dir = tmp.path().join("rex");
+        fs::create_dir_all(&rex_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(&rex_dir, "  *) exit 0 ;;");
+        // Another thread holds the house (the lock is per process, so
+        // this thread's own hold would be refused instead).
+        let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let holder = {
+            let home = home.clone();
+            let (held_tx, release_rx) = (held.0, release.1);
+            std::thread::spawn(move || {
+                let lock = home.lock();
+                let _ = held_tx.send(lock.is_ok());
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                drop(lock);
+            })
+        };
+        assert_eq!(held.1.recv_timeout(Duration::from_secs(5)).ok(), Some(true));
+        let line = "kitchn job: your job 1 (prices) ended: exit 0; last line: ok";
+        let typed = type_into_task(
+            &home,
+            &rex,
+            &id("t1"),
+            line,
+            HouseWait::Within(Duration::ZERO),
+        );
+        assert_eq!(typed.ok(), Some(Reach::Later));
+        assert!(!crate::test_rex::calls(&rex_dir).contains("send "));
+        let _ = release.0.send(());
+        holder
+            .join()
+            .unwrap_or_else(|_| unreachable!("the holder panicked"));
+        let typed = type_into_task(
+            &home,
+            &rex,
+            &id("t1"),
+            line,
+            HouseWait::Within(Duration::from_secs(5)),
+        );
+        assert_eq!(typed.ok(), Some(Reach::Told));
+    }
+
     #[test]
     fn a_job_the_sous_chef_started_is_told_to_it_once() {
         let (tmp, home) = home();
@@ -2475,7 +3039,7 @@ mod tests {
         fs::create_dir_all(&open_dir).unwrap_or_else(|e| unreachable!("{e}"));
         let open = crate::test_rex::script(&open_dir, "  *) exit 0 ;;");
         let line = "kitchn job: your job 21 (just check) ended: exit 0; last line: ok";
-        let typed = type_into_task(&home, &open, &id("t1"), line);
+        let typed = type_into_task(&home, &open, &id("t1"), line, HouseWait::Block);
         assert_eq!(typed.ok(), Some(Reach::Told));
         assert!(
             crate::test_rex::calls(&open_dir)
@@ -2489,12 +3053,12 @@ mod tests {
         fs::create_dir_all(&closed_dir).unwrap_or_else(|e| unreachable!("{e}"));
         let closed = crate::test_rex::script(&closed_dir, "  'block inspect'*|*process) exit 3 ;;");
         assert_eq!(
-            type_into_task(&home, &closed, &id("t1"), line).ok(),
+            type_into_task(&home, &closed, &id("t1"), line, HouseWait::Block).ok(),
             Some(Reach::Later)
         );
         assert!(!crate::test_rex::calls(&closed_dir).contains("send "));
         assert_eq!(
-            type_into_task(&home, &open, &id("t9"), line).ok(),
+            type_into_task(&home, &open, &id("t9"), line, HouseWait::Block).ok(),
             Some(Reach::Nobody)
         );
     }
@@ -2577,6 +3141,7 @@ mod tests {
                 command: &words(&["sleep", "30"]),
             },
             Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         let reaper = Reaper(job.pid, child);

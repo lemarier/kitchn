@@ -370,6 +370,7 @@ mod tests {
                 command: &words,
             },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e}"))
     }

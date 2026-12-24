@@ -123,10 +123,14 @@ kitchn did not start it, there is no exit code: it ends as `gone`.
 
 ## When a job ends or goes quiet
 
-The watcher checks every job once a minute. When one ends on its own, it
-types a line into the tab of the agent that started it, once: how it ended (`ended: exit 0`,
-`failed: exit 2`, `gone`), the last log line and the log path. If that tab is
-closed, the line waits until the task is reopened. A job you stopped with
+When a job ends on its own, kitchn types a line into the tab of the agent
+that started it, once: how it ended (`ended: exit 0`, `failed: exit 2`,
+`gone`), the last log line and the log path. A job started with
+`kitchn job start` sends it the moment it ends, even while that agent sits
+idle. The watcher also checks every job once a minute: it sends the line
+for a job recorded with `kitchn job add`, and any line that could not be
+sent at once. If that tab is closed, the line waits until the task is
+reopened. A job you stopped with
 `kitchn job stop` sends nothing, to the agent or the sous-chef.
 
 It also tells the owner's sous-chef, once each:

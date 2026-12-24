@@ -262,6 +262,7 @@ mod tests {
                 command: &["true".to_owned()],
             },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         let _ = child.wait();

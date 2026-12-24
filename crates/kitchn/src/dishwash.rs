@@ -3324,6 +3324,7 @@ mod tests {
                 command: &["sleep".to_owned(), "30".to_owned()],
             },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         let out = run_out(&k, &rex, true, &["r-c1"]);

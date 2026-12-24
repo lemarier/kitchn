@@ -1379,6 +1379,7 @@ mod tests {
                 command: &["sleep".to_owned(), "30".to_owned()],
             },
             crate::job_log::Watch::default(),
+            None,
         )
         .unwrap_or_else(|e| unreachable!("{e:#}"));
         let kept_for = kept(judge(&home, &Gone, &m, no_work(), &fixed_now));

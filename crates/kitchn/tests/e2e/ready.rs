@@ -418,6 +418,37 @@ fn an_overlap_is_advice_beside_the_ready_notice_and_holds_nothing_back() {
 }
 
 #[test]
+fn a_pull_request_whose_files_are_not_all_read_is_said_beside_the_notice() {
+    let k = signing(Kitchen::on_github());
+    let main = k.git(&k.repo, &["rev-parse", "HEAD"]);
+    // The fake gh has no answer for the full list.
+    let first: Vec<String> = (0..100).map(|n| format!("trolley/{n}.txt")).collect();
+    k.gh_pulls(&json!([{
+        "number": 7, "title": "Trolley", "body": "", "state": "OPEN",
+        "url": "https://github.com/acme/shop/pull/7", "headRefOid": main,
+        "headRefName": "trolley", "baseRefName": "main",
+        "files": first, "changedFiles": 101
+    }]));
+    cooked_before(&k, 7);
+    k.agents(&json!([{"when": TASK, "do": [
+        {"status": "working"},
+        {"commit": "basket.txt"},
+        {"report": "done"},
+        {"stop": "Done."},
+    ]}]));
+    let (id, _, wt) = k.cook(TASK);
+    reported(&k, &wt);
+    let found = results(&k, &id, 1);
+    assert!(found[0].ends_with("sous-chef told"), "{found:?}");
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    let want = "Its comparison with the open pull requests is incomplete: only 100 of #7's 101 files are compared: ";
+    assert!(input.contains(want), "{input}");
+    assert!(input.contains("Nothing waits on that."), "{input}");
+    assert!(!input.contains("overlaps #7"), "{input}");
+}
+
+#[test]
 fn an_overlap_that_appears_after_the_notice_is_told_once() {
     let k = signing(Kitchen::on_github());
     let main = k.git(&k.repo, &["rev-parse", "HEAD"]);

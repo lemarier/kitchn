@@ -317,6 +317,20 @@ impl<'a> Open<'a> {
         chain
     }
 
+    /// Those that count and that a cook on branch `own`, stacked on `on`, is
+    /// neither under nor on top of.
+    fn beside(&self, own: &str, on: Option<&StackInfo>) -> Vec<&'a Pull> {
+        let line: BTreeSet<&str> = on
+            .and_then(|s| self.all.get(s.branch.as_str()).copied())
+            .map(|p| self.down(p).iter().map(|p| p.branch.as_str()).collect())
+            .unwrap_or_default();
+        self.counted()
+            .filter(|p| !line.contains(p.branch.as_str()))
+            // Its own pull request, and those on top of it.
+            .filter(|p| self.down(p).iter().all(|b| b.branch != own))
+            .collect()
+    }
+
     /// The top of the stack `pull` is in, of those that count. GitHub's stacks are a line, so
     /// work that needs `pull` goes on top of all of it; where several are on
     /// one, the lowest number is followed.
@@ -359,38 +373,67 @@ fn overlap<'a>(
     })
 }
 
-/// `pull`'s files: the shared read's, or all of them asked for when it has
-/// more than one read takes. When that fails, those read are compared, and
-/// it is said.
-fn files_of(host: &CodeHost, pull: &Pull) -> Vec<String> {
-    let (_, _, count) = pull.change.size;
-    let whole = u64::try_from(pull.files.len()).is_ok_and(|n| n >= count);
-    let CodeHost::GitHub { slug, .. } = host else {
-        return pull.files.clone();
-    };
-    if whole {
-        return pull.files.clone();
-    }
-    let number = pull.change.number;
-    let endpoint = format!("repos/{slug}/pulls/{number}/files?per_page=100");
-    match host.gh_api(&["--paginate", &endpoint, "--jq", ".[].filename"]) {
-        Ok(names) => names.lines().map(str::to_owned).collect(),
-        Err(e) => {
-            crate::human::warn(&format!(
-                "only {} of #{number}'s {count} files are compared: {}",
-                pull.files.len(),
-                crate::change_work::reason(&format!("{e:#}"))
-            ));
-            pull.files.clone()
-        }
+/// The files of pull requests, by branch.
+#[derive(Debug, Default)]
+struct PullFiles<'a> {
+    names: BTreeMap<&'a str, Vec<String>>,
+    /// Those whose list is cut short, and how.
+    partial: BTreeMap<&'a str, String>,
+}
+
+impl PullFiles<'_> {
+    fn of(&self, pull: &Pull) -> Vec<String> {
+        let names = self.names.get(pull.branch.as_str());
+        names.cloned().unwrap_or_default()
     }
 }
 
+/// `pull`'s files: the shared read's, or all of them asked for when it has
+/// more than one read takes. When that fails, those read, and what is
+/// missing.
+fn files_of(host: &CodeHost, pull: &Pull) -> (Vec<String>, Option<String>) {
+    let (_, _, count) = pull.change.size;
+    let whole = |names: &[String]| u64::try_from(names.len()).is_ok_and(|n| n >= count);
+    let CodeHost::GitHub { slug, .. } = host else {
+        return (pull.files.clone(), None);
+    };
+    if whole(&pull.files) {
+        return (pull.files.clone(), None);
+    }
+    let number = pull.change.number;
+    let endpoint = format!("repos/{slug}/pulls/{number}/files?per_page=100");
+    let (names, why) = match host.gh_api(&["--paginate", &endpoint, "--jq", ".[].filename"]) {
+        Ok(all) => {
+            let names: Vec<String> = all.lines().map(str::to_owned).collect();
+            if whole(&names) {
+                return (names, None);
+            }
+            // It lists at most 3000.
+            (names, "GitHub listed no more".to_owned())
+        }
+        Err(e) => (
+            pull.files.clone(),
+            crate::change_work::reason(&format!("{e:#}")),
+        ),
+    };
+    let missing = format!(
+        "only {} of #{number}'s {count} files are compared: {why}",
+        names.len()
+    );
+    (names, Some(missing))
+}
+
 /// The files of every pull request a cook can build on, by branch.
-fn files_by_branch<'a>(host: &CodeHost, open: &Open<'a>) -> BTreeMap<&'a str, Vec<String>> {
-    open.counted()
-        .map(|p| (p.branch.as_str(), files_of(host, p)))
-        .collect()
+fn files_by_branch<'a>(host: &CodeHost, open: &Open<'a>) -> PullFiles<'a> {
+    let mut files = PullFiles::default();
+    for pull in open.counted() {
+        let (names, missing) = files_of(host, pull);
+        files.names.insert(&pull.branch, names);
+        files
+            .partial
+            .extend(missing.map(|m| (pull.branch.as_str(), m)));
+    }
+    files
 }
 
 /// `a.rs, b.rs`, for a line.
@@ -456,17 +499,19 @@ pub fn at_start(
     let counted = Counted::read(home, &repo.host.repo())?;
     let open = Open::of(&status, trunk_of(&base), &counted);
     let files = files_by_branch(&repo.host, &open);
+    for missing in files.partial.values() {
+        crate::human::warn(missing);
+    }
     let tracked = repo
         .git(&["ls-tree", "-r", "-z", "--name-only", &base])
         .with_context(|| format!("listing the files of {base}"))?;
     let known: BTreeSet<&str> = tracked
         .split('\0')
         .filter(|f| !f.is_empty())
-        .chain(files.values().flatten().map(String::as_str))
+        .chain(files.names.values().flatten().map(String::as_str))
         .collect();
     let touched = resolve(&paths, &known);
-    let of = |p: &Pull| files.get(p.branch.as_str()).cloned().unwrap_or_default();
-    let Some(stack) = overlap(&open, "", of, &touched) else {
+    let Some(stack) = overlap(&open, "", |p| files.of(p), &touched) else {
         return Ok((base, None));
     };
     let below = format!("origin/{}", stack.branch);
@@ -610,17 +655,9 @@ fn compare<'a>(
                 ..on.clone()
             }),
     };
-    let line: BTreeSet<&str> = next
-        .as_ref()
-        .or(on)
-        .and_then(|s| below(&s.branch))
-        .map(|p| open.down(p).iter().map(|p| p.branch.as_str()).collect())
-        .unwrap_or_default();
     let others = open
-        .counted()
-        .filter(|p| !line.contains(p.branch.as_str()))
-        // Its own pull request, and those on top of it.
-        .filter(|p| open.down(p).iter().all(|b| b.branch != own))
+        .beside(own, next.as_ref().or(on))
+        .into_iter()
         .filter_map(|p| {
             let mut files = shared(files(p), touched);
             files.truncate(NAMED_FILES);
@@ -631,6 +668,16 @@ fn compare<'a>(
         })
         .collect();
     (next, others)
+}
+
+/// What [`Compared::look`] found.
+struct Looked {
+    /// What the cook goes on next, if it moves.
+    next: Option<StackInfo>,
+    /// The open pull requests beside its stack that it overlaps.
+    others: Vec<Overlap>,
+    /// Those of them whose files were not all compared, and how.
+    partial: Vec<String>,
 }
 
 /// Whether `kitchn rebase` may put a cook on a pull request it overlaps.
@@ -688,20 +735,29 @@ impl Compared<'_> {
         open: &Open<'_>,
         meta: &TaskMeta,
         stacking: Stacking,
-    ) -> Result<(Option<StackInfo>, Vec<Overlap>)> {
+    ) -> Result<Looked> {
         let touched = touched_since(self.wt, &self.start(meta)?)?;
         let files = files_by_branch(host, open);
-        let of_pull = |p: &Pull| files.get(p.branch.as_str()).cloned().unwrap_or_default();
         let on = of(meta);
         let moves = self.movable && (on.is_some() || stacking == Stacking::Asked);
-        Ok(compare(
+        let (next, others) = compare(
             open,
             self.own,
             on.as_ref(),
-            of_pull,
+            |p| files.of(p),
             &touched,
             moves,
-        ))
+        );
+        let partial = open
+            .beside(self.own, next.as_ref().or(on.as_ref()))
+            .into_iter()
+            .filter_map(|p| files.partial.get(p.branch.as_str()).cloned())
+            .collect();
+        Ok(Looked {
+            next,
+            others,
+            partial,
+        })
     }
 }
 
@@ -769,7 +825,14 @@ pub fn before_rebase(
     }
     let counted = Counted::read(home, &host.repo())?;
     let open = Open::of(&status, trunk_of(default), &counted);
-    let (next, others) = cook.look(&host, &open, meta, stacking)?;
+    let Looked {
+        next,
+        others,
+        partial,
+    } = cook.look(&host, &open, meta, stacking)?;
+    for missing in &partial {
+        crate::human::warn(missing);
+    }
     let stacked = next.is_some() || of(meta).is_some();
     if let Some(stack) = next {
         // The branch may be newer than this checkout's last fetch.
@@ -846,7 +909,11 @@ pub fn check(home: &Home, host: &CodeHost, meta: &TaskMeta) -> Checked {
         }
         let counted = Counted::read(home, &host.repo())?;
         let open = Open::of(&status, trunk_of(&default), &counted);
-        let (grown, others) = cook.look(host, &open, meta, Stacking::Advised)?;
+        let Looked {
+            next: grown,
+            others,
+            partial,
+        } = cook.look(host, &open, meta, Stacking::Advised)?;
         let mut said = Vec::new();
         let mut pulls: BTreeSet<u64> = others.iter().map(|o| o.number).collect();
         if let Some(pr) = grown.and_then(|g| g.pr) {
@@ -859,6 +926,12 @@ pub fn check(home: &Home, host: &CodeHost, meta: &TaskMeta) -> Checked {
         if !others.is_empty() {
             let movable = cook.movable && on.is_none();
             said.push(format!("It {}", advice(&meta.id, &others, movable)));
+        }
+        if !partial.is_empty() {
+            said.push(format!(
+                "Its comparison with the open pull requests is incomplete: {}",
+                partial.join("; ")
+            ));
         }
         Ok(if said.is_empty() {
             Checked::Clear
@@ -1525,6 +1598,50 @@ mod tests {
         let mut told = seen(None, &["a", "c"], false).1;
         told.sort();
         assert_eq!(told, all);
+    }
+
+    #[test]
+    fn a_file_list_cut_short_is_said_and_a_whole_one_is_not() {
+        // No such program: GitHub's full list cannot be read.
+        let host = CodeHost::from_repo("acme/app", "/no/such/gh".into());
+        let sized = |count: u64| {
+            let (n, p) = pull(5, "five", "main", &["a", "b"]);
+            let sized = p.map(|mut p| {
+                p.change.size.2 = count;
+                p
+            });
+            status([(n, sized)])
+        };
+        let read = |s: &Status| {
+            let open = Open::of(s, "main", &all_counted(s));
+            let files = files_by_branch(&host, &open);
+            assert_eq!(files.names["five"], ["a", "b"]);
+            files.partial.get("five").cloned()
+        };
+        assert_eq!(read(&sized(2)), None);
+        let missing = read(&sized(3)).unwrap_or_default();
+        assert!(
+            missing.starts_with("only 2 of #5's 3 files are compared: "),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn a_full_list_github_cuts_short_is_said_too() {
+        let tmp = ok(tempfile::tempdir());
+        let gh = tmp.path().join("gh");
+        crate::test_exe::write(&gh, "#!/bin/sh\nprintf 'a\\nb\\nc\\n'\n");
+        let host = CodeHost::from_repo("acme/app", gh);
+        let read = |count: u64| {
+            let (_, p) = pull(5, "five", "main", &["a"]);
+            let mut p = p.unwrap_or_else(|| unreachable!("a pull request"));
+            p.change.size.2 = count;
+            files_of(&host, &p)
+        };
+        let listed = ["a", "b", "c"].map(str::to_owned).to_vec();
+        assert_eq!(read(3), (listed.clone(), None));
+        let short = "only 3 of #5's 4 files are compared: GitHub listed no more";
+        assert_eq!(read(4), (listed, Some(short.to_owned())));
     }
 
     #[test]

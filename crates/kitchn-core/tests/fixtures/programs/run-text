@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs the script `<this name>.text` with the interpreter its `#!` line names.
+# Tests link their fake programs here (crates/kitchn-core/src/test_exe.rs).
+IFS= read -r line < "$0.text" || exit 126
+# Split on purpose: `#!/usr/bin/env python3` is a program and its argument.
+# shellcheck disable=SC2086
+exec ${line#??} "$0.text" "$@"

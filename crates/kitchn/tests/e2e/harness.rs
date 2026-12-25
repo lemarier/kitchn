@@ -5,8 +5,8 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::{Condvar, Mutex};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -38,6 +38,9 @@ impl Bound {
         self.0
     }
 }
+
+/// How long a killed command's end, and then its output, is waited for.
+const LAST_WORDS: Duration = Duration::from_secs(2);
 
 /// The longest [`patience`] grows to, however loaded the machine.
 const MOST_PATIENCE: Duration = Duration::from_secs(300);
@@ -377,6 +380,28 @@ fn which(program: &str) -> PathBuf {
         .unwrap_or_else(|| unreachable!("{program} is needed on PATH for the e2e tests"))
 }
 
+/// The git the kitchens run. macOS's `/usr/bin/git` only finds the real one:
+/// it looks it up again for each new `PATH` or `HOME`, which every kitchen
+/// has, in one file all programs share, and even a known answer makes each
+/// git three times as slow. The real one is asked for once and run directly.
+fn git_program() -> &'static Path {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    GIT.get_or_init(|| {
+        let git = which("git");
+        if !cfg!(target_os = "macos") || git != Path::new("/usr/bin/git") {
+            return git;
+        }
+        let out = output_within(Command::new("xcrun").args(["--find", "git"]));
+        let real = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        assert!(
+            out.status.success() && real.is_file(),
+            "xcrun --find git: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        real
+    })
+}
+
 fn write(path: &Path, text: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap_or_else(|e| unreachable!("{e}"));
@@ -480,7 +505,7 @@ impl Kitchen {
     fn base_env(&self) -> Vec<(String, String)> {
         let root = self.root();
         let fakes = self.fakes();
-        let path = path_with(&which("git"), &[&fakes]);
+        let path = path_with(git_program(), &[&fakes]);
         let at = |p: PathBuf| p.display().to_string();
         vec![
             ("PATH".into(), path),
@@ -1268,10 +1293,10 @@ impl Drop for Kitchen {
 /// `GIT_DIR` or `GIT_INDEX_FILE` that would point it elsewhere): the
 /// kitchen's `HOME` and git settings only.
 fn git_command(root: &Path, dir: &Path) -> Command {
-    let git = which("git");
-    let mut c = Command::new(&git);
+    let git = git_program();
+    let mut c = Command::new(git);
     c.env_clear()
-        .env("PATH", path_with(&git, &[]))
+        .env("PATH", path_with(git, &[]))
         .env("HOME", root.join("home"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
@@ -1300,12 +1325,34 @@ pub fn output_within(cmd: &mut Command) -> Output {
     run_within(cmd, None)
 }
 
-/// Runs `cmd` in a process group of its own, with `stdout` (`None`:
-/// captured), and fails the test unless it ends and its pipes close within
-/// [`patience`]: past it, the group is killed and its pipes are no longer
-/// read, so a stuck command or a child holding a pipe never hangs the suite.
+/// [`run_until`] with [`patience`] as the bound.
 #[track_caller]
 pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>) -> Output {
+    let mut bound = Bound::default();
+    run_until(cmd, stdout, || bound.now())
+}
+
+/// `cmd`'s program and arguments, without the environment `Debug` shows.
+fn words(cmd: &Command) -> String {
+    std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(std::ffi::OsStr::to_string_lossy)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Runs `cmd` in a process group of its own, with `stdout` (`None`:
+/// captured), and fails the test unless it ends and its pipes close within
+/// `bound`, read again as it runs: past it, the group is killed and its
+/// pipes are no longer read, so a stuck command or a child holding a pipe
+/// never hangs the suite. The failure names the command, the machine's load,
+/// what still ran and what the command had said.
+#[track_caller]
+fn run_until(
+    cmd: &mut Command,
+    stdout: Option<Stdio>,
+    mut bound: impl FnMut() -> Duration,
+) -> Output {
     use std::os::unix::process::CommandExt;
     let start = Instant::now();
     let mut child = cmd
@@ -1314,57 +1361,135 @@ pub fn run_within(cmd: &mut Command, stdout: Option<Stdio>) -> Output {
         .process_group(0)
         .spawn()
         .unwrap_or_else(|e| unreachable!("starting {cmd:?}: {e}"));
-    let group = format!("-{}", child.id());
+    let group = child.id();
     let kill_group = || {
         let _ = Command::new("kill")
-            .args(["-KILL", "--", &group])
+            .args(["-KILL", "--", &format!("-{group}")])
             .stderr(Stdio::null())
             .status();
     };
+    // What each pipe gave so far, and a word once it closed.
+    let said: [Arc<Mutex<Vec<u8>>>; 2] = std::array::from_fn(|_| Arc::default());
     let (tx, rx) = std::sync::mpsc::channel();
     let pipes: [Option<Box<dyn std::io::Read + Send>>; 2] = [
         child.stdout.take().map(|p| Box::new(p) as _),
         child.stderr.take().map(|p| Box::new(p) as _),
     ];
-    for (n, pipe) in pipes.into_iter().enumerate() {
-        let tx = tx.clone();
+    for (pipe, said) in pipes.into_iter().zip(&said) {
+        let (tx, said) = (tx.clone(), Arc::clone(said));
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
+            let mut buf = [0; 8192];
             if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+                loop {
+                    match p.read(&mut buf) {
+                        Ok(n @ 1..) => held(&said).extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Ok(0) | Err(_) => break,
+                    }
+                }
             }
-            let _ = tx.send((n, buf));
+            let _ = tx.send(());
         });
     }
-    let mut bounded = Bound::default();
+    let mut open = 2;
+    // Fails the test: `cmd` did not do `what` in time.
+    let give_up = |child: &mut Child, what: &str, limit: Duration, open: usize| -> ! {
+        let running = running_in(group);
+        kill_group();
+        reap(child);
+        // The pipes close with it, unless something left the group.
+        for _ in 0..open {
+            if rx.recv_timeout(LAST_WORDS).is_err() {
+                break;
+            }
+        }
+        let [stdout, stderr] = said.each_ref().map(|s| tail(&held(s)));
+        unreachable!(
+            "`{}` {what} {} s (ran {:.1} s, load {}); killed what ran:\n{running}\nstdout: {stdout}\nstderr: {stderr}",
+            words(cmd),
+            limit.as_secs(),
+            start.elapsed().as_secs_f32(),
+            load1().map_or("unknown".into(), |l| l.to_string()),
+        )
+    };
     let status = loop {
         if let Some(status) = child.try_wait().unwrap_or_else(|e| unreachable!("{e}")) {
             break status;
         }
-        let bound = bounded.now();
-        if start.elapsed() > bound {
-            kill_group();
-            let _ = child.wait();
-            unreachable!("{cmd:?} ran past {bound:?}");
+        let limit = bound();
+        if start.elapsed() > limit {
+            give_up(&mut child, "did not end in", limit, open);
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let mut out = [Vec::new(), Vec::new()];
-    for _ in 0..2 {
-        let left = bounded.now().saturating_sub(start.elapsed());
-        let Ok((n, buf)) = rx.recv_timeout(left) else {
-            kill_group();
-            unreachable!("{cmd:?} ended, but something it started kept its output open");
-        };
-        if let Some(slot) = out.get_mut(n) {
-            *slot = buf;
+    loop {
+        open -= rx.try_iter().count();
+        if open == 0 {
+            break;
         }
+        let limit = bound();
+        if start.elapsed() > limit {
+            let what = "ended, but something it started kept its output open past";
+            give_up(&mut child, what, limit, open);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let [stdout, stderr] = out;
+    let [stdout, stderr] = said.map(|s| std::mem::take(&mut *held(&s)));
     Output {
         status,
         stdout,
         stderr,
+    }
+}
+
+/// `m`'s value, whatever a thread that held it did.
+fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The most of each stream a failure shows, in bytes.
+const TAIL: usize = 4096;
+
+/// The last [`TAIL`] bytes of `said`.
+fn tail(said: &[u8]) -> String {
+    let from = said.len().saturating_sub(TAIL);
+    let cut = if from > 0 { "… " } else { "" };
+    format!("{cut}{}", String::from_utf8_lossy(&said[from..]))
+}
+
+/// The processes of group `group`, one a line with how long each has run:
+/// what a command that does not end waits on.
+fn running_in(group: u32) -> String {
+    let ps = Command::new("ps")
+        .args(["-axww", "-o", "pgid=,pid=,ppid=,etime=,command="])
+        .output();
+    match ps {
+        Ok(ps) => of_group(&ps, group),
+        Err(e) => format!("(ps: {e})"),
+    }
+}
+
+/// `ps`'s lines for `group`, without it; how `ps` failed when it did.
+fn of_group(ps: &Output, group: u32) -> String {
+    if !ps.status.success() {
+        let why = String::from_utf8_lossy(&ps.stderr);
+        return format!("(ps failed, {}: {})", ps.status, why.trim());
+    }
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter_map(|l| l.trim_start().split_once(' '))
+        .filter(|(g, _)| *g == group.to_string())
+        .map(|(_, l)| l.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Collects the killed `child`, for at most [`LAST_WORDS`]: one the system
+/// has not ended by then is left to it.
+fn reap(child: &mut Child) {
+    let start = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) && start.elapsed() < LAST_WORDS {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1469,3 +1594,102 @@ exit 1
 /// git's settings in the kitchen: an identity for commits and no signing.
 const GITCONFIG: &str = "[user]\n\tname = E2E Cook\n\temail = cook@example.com\n\
 [init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n";
+
+/// The message [`run_until`] fails with for the shell command `script`,
+/// whose time is up once it has made the file `$1`, however slow the machine.
+fn stuck(script: &str) -> String {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let ready = tmp.path().join("ready");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script, "stuck"])
+        .arg(&ready)
+        .env("NOISE", "not-in-the-message");
+    let bound = || {
+        if ready.exists() {
+            Duration::ZERO
+        } else {
+            MOST_PATIENCE
+        }
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_until(&mut cmd, None, bound)
+    }))
+    .err()
+    .and_then(|e| e.downcast::<String>().ok())
+    .map_or_else(String::new, |said| *said)
+}
+
+/// Shell that waits until `ps` shows its last child as `command`: just
+/// started, it still shows as the shell.
+fn shown(command: &str) -> String {
+    format!("until ps -o command= -p $! | grep -q '^{command}'; do sleep 0.1; done")
+}
+
+#[test]
+fn a_command_that_does_not_end_fails_with_what_it_ran_and_said() {
+    let said = stuck(&format!(
+        "echo half $$.; echo why >&2; sleep 601 & {}; : > \"$1\"; wait",
+        shown("sleep 601")
+    ));
+    for part in [
+        "did not end in 0 s",
+        " sleep 601\n",
+        "stdout: half",
+        "stderr: why",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("not-in-the-message"), "{said}");
+    // Collected too: a dead process nobody collected still takes signals.
+    let pid = said
+        .split_once("stdout: half ")
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .map_or("", |(pid, _)| pid);
+    assert!(pid.parse::<u32>().is_ok(), "{said}");
+    let there = Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status();
+    assert!(there.is_ok_and(|s| !s.success()), "{pid} is still there");
+}
+
+#[test]
+fn a_child_that_keeps_the_output_open_fails_with_what_was_said() {
+    // The child speaks up once the command is over and collected.
+    let said = stuck(&format!(
+        "echo half; (sleep 602 & {}; while kill -0 $$ 2>/dev/null; do sleep 0.1; done; : > \"$1\"; wait) &",
+        shown("sleep 602")
+    ));
+    for part in [
+        "kept its output open past 0 s",
+        " sleep 602\n",
+        "stdout: half",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+}
+
+#[test]
+fn a_failure_shows_the_end_of_a_long_output() {
+    let long = [vec![b'a'; TAIL], b"the end".to_vec()].concat();
+    let shown = tail(&long);
+    assert!(shown.starts_with("… a") && shown.ends_with("the end"));
+    assert_eq!(shown.len(), "… ".len() + TAIL);
+    assert_eq!(tail(&[b'a'; TAIL]).len(), TAIL, "all of it");
+    assert_eq!(tail(b""), "");
+}
+
+#[test]
+fn a_ps_that_fails_is_said_and_one_that_works_gives_the_groups_lines() {
+    let ps = |script: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    };
+    let failed = of_group(&ps("echo ' 7 8 1 0:01 git'; echo refused >&2; exit 3"), 7);
+    assert_eq!(failed, "(ps failed, exit status: 3: refused)");
+    let listed = ps("printf ' 7 8 1 0:01 git gc\\n77 9 1 0:02 sh\\n'");
+    assert_eq!(of_group(&listed, 7), "8 1 0:01 git gc");
+    assert_eq!(of_group(&listed, 5), "");
+}

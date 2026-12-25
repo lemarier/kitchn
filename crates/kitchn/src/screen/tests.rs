@@ -286,6 +286,8 @@ fn text_in_the_prompt_is_never_cleared_not_even_kitchns_own() {
 
 #[test]
 fn two_writers_never_mix_their_lines() {
+    /// How long both writers have for all their lines.
+    const LIMIT: Duration = Duration::from_secs(60);
     let tmp = ok(tempfile::tempdir());
     let home = house(tmp.path());
     // A text on its own in the prompt covers it until its Enter.
@@ -300,13 +302,23 @@ fn two_writers_never_mix_their_lines() {
             "  *' enter') cp '{d}/prompt' '{d}/screen'; exit 0 ;;\n  'send -s'*) cp '{d}/draft' '{d}/screen'; exit 0 ;;"
         ),
     );
+    let began = Instant::now();
     std::thread::scope(|s| {
         for text in ["one", "two"] {
             let (home, rex) = (&home, &rex);
             s.spawn(move || {
                 for _ in 0..3 {
-                    let typed = ok(type_line(home, rex, &block(), text));
-                    assert!(matches!(typed, Typed::Entered { .. }), "{typed:?}");
+                    // A writer the other kept out is told so and typed
+                    // nothing: it comes back, as a queued line does.
+                    let mut typed = ok(type_line(home, rex, &block(), text));
+                    while typed == Typed::Busy(Busy::Writer) && began.elapsed() < LIMIT {
+                        typed = ok(type_line(home, rex, &block(), text));
+                    }
+                    assert!(
+                        matches!(typed, Typed::Entered { .. }),
+                        "{text}, {:?} in: {typed:?}",
+                        began.elapsed()
+                    );
                 }
             });
         }

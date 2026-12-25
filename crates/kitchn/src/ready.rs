@@ -1,5 +1,7 @@
 //! Ready to land: a finished cook whose branch fast-forwards its target,
-//! with every commit signed and committed by the project's identity. Two
+//! with every commit committed by the project's identity. Agents commit
+//! unsigned, so a missing signature holds nothing back: the line says to
+//! sign it first (`kitchn fold`), and landing requires it. Two
 //! triggers run `kitchn ready <task>` when a cook finishes: its own stop
 //! hook, once the turn's end is recorded ([`start`]), and the watcher,
 //! when Rex shows it idle. Either may come first, and either alone is
@@ -84,8 +86,10 @@ pub struct Ready {
     pub target_sha: String,
     /// How many commits it adds.
     pub commits: usize,
-    /// The identity that signed and committed them.
+    /// The identity that committed them.
     pub email: String,
+    /// Whether the project signs and one of them is not signed yet.
+    pub to_sign: bool,
 }
 
 /// Why a cook's branch is not ready to land.
@@ -116,7 +120,8 @@ pub enum NotReady {
     NoCommits,
     /// The branch adds more than [`MAX_COMMITS`].
     TooMany,
-    /// This commit is not signed and committed by the project's identity.
+    /// This commit is not committed by the project's identity, or carries a
+    /// signature that is not its own.
     Foreign(String),
     /// Git failed.
     Git(String),
@@ -139,40 +144,59 @@ impl fmt::Display for NotReady {
             Self::TooMany => write!(f, "its branch adds more than {MAX_COMMITS} commits"),
             Self::Foreign(sha) => write!(
                 f,
-                "commit {sha} is not signed and committed by the project's identity"
+                "commit {sha} is not committed by the project's identity, or its signature is another's"
             ),
             Self::Git(why) => write!(f, "git failed: {why}"),
         }
     }
 }
 
-/// How many commits `log` lists when each is signed (`%G?` G, or U: good,
-/// of unknown validity) by a key whose identity names `email` (`%GS`:
-/// the allowed signer's principal, or a GPG key's user id) and committed
-/// as `email`; why not when one is not, or there are none or too many.
+/// The commits a branch adds, as git log lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Listed {
+    /// How many.
+    count: usize,
+    /// Those git finds no signature on, or none it can check (SSH without
+    /// an allowed signers' file).
+    unsigned: Vec<String>,
+}
+
+/// The commits `log` lists when each is committed as `email` and signed, if
+/// at all (`%G?` N: not), with a good signature (G, or U: of unknown
+/// validity) by a key whose identity names `email` (`%GS`: the allowed
+/// signer's principal, or a GPG key's user id); why not when one is not, or
+/// there are none or too many.
 /// `log` is `git log --format=%H%x09%G?%x09%ce%x09%GS`.
-fn commits_ok(log: &str, email: &str) -> Result<usize, NotReady> {
-    let mut n = 0_usize;
+fn commits_ok(log: &str, email: &str) -> Result<Listed, NotReady> {
+    let mut listed = Listed::default();
     let email = email.to_ascii_lowercase();
     for line in log.lines().filter(|l| !l.trim().is_empty()) {
         let mut parts = line.split('\t');
         let sha = parts.next().unwrap_or_default();
         let foreign = || NotReady::Foreign(sha.chars().take(8).collect());
-        let (Some(sig), Some(committer), Some(signer)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(sig), Some(committer)) = (parts.next(), parts.next()) else {
             return Err(foreign());
         };
-        let signer = signer.to_ascii_lowercase();
+        // Empty without a signature, and then maybe trimmed off the last line.
+        let signer = parts.next().unwrap_or_default().to_ascii_lowercase();
         let signer_is = signer == email || signer.contains(&format!("<{email}>"));
-        if !matches!(sig, "G" | "U") || !committer.eq_ignore_ascii_case(&email) || !signer_is {
+        let signature_ok = match sig {
+            "N" => true,
+            "G" | "U" => signer_is,
+            _ => false,
+        };
+        if !signature_ok || !committer.eq_ignore_ascii_case(&email) {
             return Err(foreign());
         }
-        n = n.saturating_add(1);
+        if sig == "N" {
+            listed.unsigned.push(sha.to_owned());
+        }
+        listed.count = listed.count.saturating_add(1);
     }
-    match n {
+    match listed.count {
         0 => Err(NotReady::NoCommits),
         n if n > MAX_COMMITS => Err(NotReady::TooMany),
-        n => Ok(n),
+        _ => Ok(listed),
     }
 }
 
@@ -207,11 +231,24 @@ fn target_ref(wt: &Path, base: &str) -> Option<(String, String)> {
         .find_map(|r| commit_of(wt, &r).map(|sha| (r, sha)))
 }
 
+/// Whether the project of `wt` signs and one of `unsigned` has no signature.
+fn to_sign(home: &Home, wt: &Path, unsigned: &[String]) -> Result<bool> {
+    if unsigned.is_empty() || !crate::identity::signs(home, wt)? {
+        return Ok(false);
+    }
+    for sha in unsigned {
+        if !crate::rebase::signed(wt, sha)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `meta`'s branch is ready to land, read from git in its worktree.
 ///
 /// # Errors
 /// Why it is not, or what could not be read.
-pub fn check(meta: &TaskMeta) -> Result<Ready, NotReady> {
+pub fn check(home: &Home, meta: &TaskMeta) -> Result<Ready, NotReady> {
     let wt = meta
         .worktree
         .as_deref()
@@ -231,9 +268,11 @@ pub fn check(meta: &TaskMeta) -> Result<Ready, NotReady> {
     if by != "0" {
         return Err(NotReady::Behind { target, by });
     }
+    // The project's identity, which its tabs commit as; else git's own.
     // Unset, git fails without a word.
-    let email = git(wt, &["config", "user.email"])
-        .ok()
+    let email = crate::identity::identity_for(home, wt)
+        .map(|id| id.email)
+        .or_else(|| git(wt, &["config", "user.email"]).ok())
         .filter(|e| !e.is_empty())
         .ok_or(NotReady::NoIdentity)?;
     let log = git(
@@ -246,13 +285,16 @@ pub fn check(meta: &TaskMeta) -> Result<Ready, NotReady> {
             &format!("{target_sha}..{head}"),
         ],
     )?;
-    let commits = commits_ok(&log, &email)?;
+    let listed = commits_ok(&log, &email)?;
+    let to_sign =
+        to_sign(home, wt, &listed.unsigned).map_err(|e| NotReady::Git(format!("{e:#}")))?;
     Ok(Ready {
         head,
         target,
         target_sha,
-        commits,
+        commits: listed.count,
         email,
+        to_sign,
     })
 }
 
@@ -424,8 +466,13 @@ pub fn line(meta: &TaskMeta, ready: &Ready, way: &Way) -> Option<String> {
     let short: String = ready.head.chars().take(8).collect();
     let n = ready.commits;
     let s = if n == 1 { "" } else { "s" };
+    let sign = if ready.to_sign && !matches!(way, Way::Rebase(_)) {
+        format!("Not signed yet: once reviewed, kitchn fold {id} signs it. Then: ")
+    } else {
+        String::new()
+    };
     Some(format!(
-        "kitchn: {id} is {what}: {branch} at {short} fast-forwards {}, {n} commit{s} signed by {}, its last order done. {next}",
+        "kitchn: {id} is {what}: {branch} at {short} fast-forwards {}, {n} commit{s} by {}, its last order done. {sign}{next}",
         ready.target, ready.email
     ))
 }
@@ -623,7 +670,7 @@ fn mark(
         } else if let Some(pending) = crate::jobs::pending(home, id, tab_open) {
             Err(NotReady::Waits(pending))
         } else {
-            check(&meta)
+            check(home, &meta)
         }
     } else {
         Err(NotReady::Role(meta.role))
@@ -857,6 +904,11 @@ mod tests {
             .to_owned()
     }
 
+    /// [`check`] in a house with no settings of its own.
+    fn check_in(meta: &TaskMeta) -> Result<Ready, NotReady> {
+        check(&Home::new("/nonexistent"), meta)
+    }
+
     fn cook(wt: &Path) -> TaskMeta {
         serde_json::from_value(serde_json::json!({
             "id": "acme-1", "role": "cook", "repo": "o/r", "root": "/r", "agent": "claude",
@@ -937,13 +989,14 @@ mod tests {
         let (dir, signers, public) = signed_repo(tmp.path());
         let head = git_in(&dir, &["rev-parse", "dana/feature"]);
         assert_eq!(
-            check(&cook(&dir)),
+            check_in(&cook(&dir)),
             Ok(Ready {
                 head,
                 target: "main".into(),
                 target_sha: git_in(&dir, &["rev-parse", "main"]),
                 commits: 1,
                 email: "dana@acme.test".into(),
+                to_sign: false,
             })
         );
         // Signed by another key, still committed as dana: not ready.
@@ -987,17 +1040,27 @@ mod tests {
             ],
         );
         let foreign = git_in(&dir, &["rev-parse", "--short=8", "dana/feature"]);
-        assert_eq!(check(&cook(&dir)), Err(NotReady::Foreign(foreign)));
+        assert_eq!(check_in(&cook(&dir)), Err(NotReady::Foreign(foreign)));
     }
 
     #[test]
-    fn signed_commits_by_the_project_identity_are_required() {
+    fn commits_by_the_project_identity_are_required_and_no_signature_but_its_own() {
+        let listed = |count, unsigned: &[&str]| {
+            Ok(Listed {
+                count,
+                unsigned: unsigned.iter().map(|s| (*s).to_owned()).collect(),
+            })
+        };
         let email = "dana@acme.test";
         let good =
             "a\tG\tdana@acme.test\tdana@acme.test\nb\tU\tDANA@acme.test\tDana <dana@acme.test>\n";
-        assert_eq!(commits_ok(good, email), Ok(2));
+        assert_eq!(commits_ok(good, email), listed(2, &[]));
+        // An agent's own commit has no signature: the fold signs it.
+        let mixed = format!("{good}c\tN\tdana@acme.test\t\n");
+        assert_eq!(commits_ok(&mixed, email), listed(3, &["c"]));
         for (log, why) in [
-            ("a\tN\tdana@acme.test\t\n", "unsigned"),
+            ("a\tN\tother@acme.test\t\n", "unsigned, by another"),
+            ("a\tE\tdana@acme.test\t\n", "a signature nobody can check"),
             ("a\tB\tdana@acme.test\tdana@acme.test\n", "bad signature"),
             (
                 "a\tG\tother@acme.test\tdana@acme.test\n",
@@ -1027,7 +1090,7 @@ mod tests {
         let line = "a\tG\tdana@acme.test\tdana@acme.test\n";
         assert_eq!(
             commits_ok(&line.repeat(MAX_COMMITS), email),
-            Ok(MAX_COMMITS)
+            listed(MAX_COMMITS, &[])
         );
         assert_eq!(
             commits_ok(&line.repeat(MAX_COMMITS + 1), email),
@@ -1037,21 +1100,49 @@ mod tests {
     }
 
     #[test]
-    fn an_unsigned_or_diverged_branch_is_not_ready_and_nothing_is_written() {
+    fn an_unsigned_branch_is_ready_a_diverged_one_is_not_and_nothing_is_written() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         let dir = tmp.path();
         repo(dir, "dana@acme.test");
         let before = git_in(dir, &["rev-parse", "dana/feature"]);
-        // Fast-forwards main, but its commit is unsigned.
-        assert_eq!(
-            check(&cook(dir)),
-            Err(NotReady::Foreign(before.chars().take(8).collect()))
-        );
+        // Unsigned, as agents commit: ready, and to sign only where git signs.
+        let ready = |to_sign| {
+            Ok(Ready {
+                head: before.clone(),
+                target: "main".into(),
+                target_sha: git_in(dir, &["rev-parse", "main"]),
+                commits: 1,
+                email: "dana@acme.test".into(),
+                to_sign,
+            })
+        };
+        assert_eq!(check_in(&cook(dir)), ready(false));
+        git_in(dir, &["config", "commit.gpgsign", "true"]);
+        assert_eq!(check_in(&cook(dir)), ready(true));
+        git_in(dir, &["config", "commit.gpgsign", "false"]);
+        // The project's identity decides, whatever git's own says here.
+        let house = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(house.path());
+        let as_project = |email: &str| {
+            let project = crate::workspace::project_of(&home, dir);
+            let commit = serde_json::json!({"name": "Dana", "email": email});
+            let config = serde_json::json!({"projects": {project: {"commit": commit}}});
+            std::fs::write(house.path().join("config.json"), config.to_string())
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            check(&home, &cook(dir))
+        };
+        git_in(dir, &["config", "user.email", "else@acme.test"]);
+        assert_eq!(as_project("dana@acme.test"), ready(false));
+        assert!(matches!(
+            as_project("shop@acme.test"),
+            Err(NotReady::Foreign(_))
+        ));
+        git_in(dir, &["config", "user.email", "dana@acme.test"]);
         // main moved: no fast-forward either.
         git_in(dir, &["checkout", "-q", "main"]);
         git_in(dir, &["commit", "-q", "--allow-empty", "-m", "other"]);
         assert_eq!(
-            check(&cook(dir)),
+            check_in(&cook(dir)),
             Err(NotReady::Behind {
                 target: "main".into(),
                 by: "1".into()
@@ -1065,10 +1156,10 @@ mod tests {
         // No base recorded: nothing to compare against.
         let mut no_base = cook(dir);
         no_base.extra.remove("base");
-        assert_eq!(check(&no_base), Err(NotReady::Unrecorded("base")));
+        assert_eq!(check_in(&no_base), Err(NotReady::Unrecorded("base")));
         let mut gone = cook(dir);
         gone.extra.insert("base".into(), "nowhere".into());
-        assert_eq!(check(&gone), Err(NotReady::NoTarget("nowhere".into())));
+        assert_eq!(check_in(&gone), Err(NotReady::NoTarget("nowhere".into())));
     }
 
     fn seen(state: TaskState, rex: &str, result: Mark) -> Observation {
@@ -1299,17 +1390,32 @@ mod tests {
             target_sha: "f".repeat(40),
             commits: 3,
             email: "dana@acme.test".into(),
+            to_sign: false,
         };
         assert_eq!(
             line(&meta, &ready, &Way::Land).as_deref(),
             Some(
-                "kitchn: acme-1 is ready to land: dana/feature at 01234567 fast-forwards origin/main, 3 commits signed by dana@acme.test, its last order done. Take it through kitchn land now; kitchn lands nothing on its own."
+                "kitchn: acme-1 is ready to land: dana/feature at 01234567 fast-forwards origin/main, 3 commits by dana@acme.test, its last order done. Take it through kitchn land now; kitchn lands nothing on its own."
             )
+        );
+        let unsigned = Ready {
+            to_sign: true,
+            ..ready.clone()
+        };
+        let sign = "its last order done. Not signed yet: once reviewed, kitchn fold acme-1 signs it. Then: ";
+        for way in [Way::Land, Way::Change(Pull::New)] {
+            let text = line(&meta, &unsigned, &way).unwrap_or_default();
+            assert!(text.contains(sign), "{text}");
+        }
+        let rebase = line(&meta, &unsigned, &Way::Rebase("#7 moved".into())).unwrap_or_default();
+        assert!(
+            !rebase.contains("kitchn fold"),
+            "the rebase first: {rebase}"
         );
         let pull = |p: Pull| line(&meta, &ready, &Way::Change(p)).unwrap_or_default();
         assert_eq!(
             pull(Pull::New),
-            "kitchn: acme-1 is ready for its pull request: dana/feature at 01234567 fast-forwards origin/main, 3 commits signed by dana@acme.test, its last order done. Open or update its pull request; kitchn pushes nothing on its own."
+            "kitchn: acme-1 is ready for its pull request: dana/feature at 01234567 fast-forwards origin/main, 3 commits by dana@acme.test, its last order done. Open or update its pull request; kitchn pushes nothing on its own."
         );
         let at = pull(Pull::At {
             number: 12,
@@ -1369,6 +1475,7 @@ mod tests {
             target_sha: main.clone(),
             commits: 1,
             email: "dana@acme.test".into(),
+            to_sign: false,
         };
         let at = |pr_head: &str, state, meta: &TaskMeta| {
             way(&home, &github(tmp.path(), state, pr_head, ""), meta, &ready)

@@ -1536,9 +1536,12 @@ fn effects(
     let before = |e: &dyn fmt::Display| (false, Keep::NotMoved(e.to_string()));
     if meta.released_at.is_none()
         && let Some(block) = &meta.block
-        && let Err(e) = rex.close_block(block)
+        && let Err(e) = rex
+            .close_block(block)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| crate::jobs_pane::close(rex, meta))
     {
-        return Err((false, Keep::Rex(e.to_string())));
+        return Err((false, Keep::Rex(format!("{e:#}"))));
     }
     if let Some((name, entry)) = entry {
         // Recorded before the move: a run cut short after it finds the entry.
@@ -2361,6 +2364,41 @@ mod tests {
 
     fn head(wt: &Path) -> String {
         sh(wt, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    #[test]
+    fn a_release_closes_the_cook_before_its_jobs_pane() {
+        // How Rex answers each close, and what is then closed and released.
+        for (cook_exit, jobs_exit, asked, released) in [
+            (0, 0, vec!["block:1", "block:2"], true),
+            (1, 0, vec!["block:1"], false),
+            (0, 1, vec!["block:1", "block:2"], false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let home = Home::new(tmp.path().join("kr"));
+            let rex = crate::test_rex::script(
+                tmp.path(),
+                &format!(
+                    "  'block close'*block:1) exit {cook_exit} ;;\n  'block close'*block:2) exit {jobs_exit} ;;"
+                ),
+            );
+            let mut cook = meta("shop-i7", Role::Cook, tmp.path(), None);
+            cook.block = BlockId::new("block:1").ok();
+            cook.extra.insert("jobs_block".into(), "block:2".into());
+            home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+            let plan = Plan::Release { remove: None };
+            let done = effects(&home, &rex, &cook, &plan, None, "2026-12-24T00:00:00Z");
+            assert_eq!(done.is_ok(), released, "{cook_exit} {jobs_exit}");
+            let calls = crate::test_rex::calls(tmp.path());
+            let closes: Vec<&str> = calls
+                .lines()
+                .filter_map(|l| l.strip_prefix("block close -s "))
+                .filter_map(|l| l.split(' ').next())
+                .collect();
+            assert_eq!(closes, asked);
+            let after = home.load(&cook.id).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(after.released_at.is_some(), released);
+        }
     }
 
     fn meta(id: &str, role: Role, root: &Path, wt: Option<&Path>) -> TaskMeta {

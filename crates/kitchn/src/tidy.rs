@@ -691,6 +691,7 @@ fn close_locked(
     let (fresh, ()) = home.update_held(&lock, id, |m| {
         m.extra.insert("closed_at".into(), now_utc().into());
     })?;
+    crate::jobs_pane::close_after(home, rex, &lock, &fresh);
     Ok(Closing::Closed(Box::new(fresh), was_open))
 }
 
@@ -1101,6 +1102,7 @@ pub fn reopen_with(
     let Some(hold) = hold? else {
         return Ok(Reopened::Covered(Busy::Writer));
     };
+    crate::jobs_pane::open(home, rex, &meta);
     crate::trust::accept_in(home, rex, &meta, Some(&hold), crate::trust::START_WAIT);
     match crate::screen::settle(&hold, rex, &pane.block, REOPEN_WAIT)? {
         Look::Free => {
@@ -1705,6 +1707,51 @@ mod tests {
             judge(&home, &Gone, &insp, no_work(), &fixed_now),
             Ok(Verdict::Keep(_))
         ));
+    }
+
+    /// A cook with a jobs pane, closed by a Rex whose close of the cook's
+    /// pane, then of the jobs pane, exits so: the closes asked for, and the
+    /// record after.
+    fn closed_with_jobs_pane(cook_exit: u8, jobs_exit: u8) -> (Vec<String>, TaskMeta) {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let rex = crate::test_rex::script(
+            tmp.path(),
+            &format!(
+                "  'block close'*block:1) exit {cook_exit} ;;\n  'block close'*block:2) exit {jobs_exit} ;;"
+            ),
+        );
+        let mut cook = meta("shop-i7", Role::Cook);
+        cook.block = kitchn_core::BlockId::new("block:1").ok();
+        cook.extra.insert("jobs_block".into(), "block:2".into());
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let result = close_locked(&home, &rex, &cook.id, &|_| Ok(None));
+        assert_eq!(result.is_ok(), cook_exit == 0);
+        let closes = crate::test_rex::calls(tmp.path())
+            .lines()
+            .filter_map(|l| l.strip_prefix("block close -s "))
+            .filter_map(|l| l.split(' ').next().map(str::to_owned))
+            .collect();
+        let after = home.load(&cook.id).unwrap_or_else(|e| unreachable!("{e}"));
+        (closes, after)
+    }
+
+    #[test]
+    fn a_cook_closes_before_its_jobs_pane_and_keeps_it_when_refused() {
+        let (closes, after) = closed_with_jobs_pane(0, 0);
+        assert_eq!(closes, ["block:1", "block:2"]);
+        assert!(after.extra_str("closed_at").is_some());
+        assert_eq!(after.extra_str("jobs_block"), None);
+
+        let (closes, after) = closed_with_jobs_pane(1, 0);
+        assert_eq!(closes, ["block:1"], "its view stays with it");
+        assert_eq!(after.extra_str("closed_at"), None);
+        assert_eq!(after.extra_str("jobs_block").as_deref(), Some("block:2"));
+
+        // The jobs pane alone refused: closed, and still named for the sweep.
+        let (_, after) = closed_with_jobs_pane(0, 1);
+        assert!(after.extra_str("closed_at").is_some());
+        assert_eq!(after.extra_str("jobs_block").as_deref(), Some("block:2"));
     }
 
     #[test]

@@ -18,7 +18,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use kitchn_core::{ActivityKind, BlockId, Config, Home, PAUSED, RexCli, Role, TaskId, TaskMeta};
+use kitchn_core::{
+    ActivityKind, BlockId, Config, Home, HouseLock, PAUSED, RexCli, Role, TaskId, TaskMeta,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::hook::later_than;
@@ -161,11 +163,12 @@ pub trait Pane {
     /// # Errors
     /// When Rex refuses.
     fn say(&self, text: &str) -> Result<Typed>;
-    /// Closes it.
+    /// Closes it, then the jobs pane of its cook `meta`, as its record is
+    /// under the house `lock`.
     ///
     /// # Errors
-    /// When Rex refuses.
-    fn close(&self) -> Result<()>;
+    /// When Rex refuses to close the cook's.
+    fn close(&self, lock: &HouseLock, meta: &TaskMeta) -> Result<()>;
 }
 
 /// A pane through Rex.
@@ -187,8 +190,9 @@ impl Pane for RexPane<'_> {
         // the pause was given up would stop a cook for nothing.
         crate::screen::type_line(self.home, self.rex, &self.block, text)
     }
-    fn close(&self) -> Result<()> {
+    fn close(&self, lock: &HouseLock, meta: &TaskMeta) -> Result<()> {
         self.rex.close_block(&self.block)?;
+        crate::jobs_pane::close_after(self.home, self.rex, lock, meta);
         Ok(())
     }
 }
@@ -241,17 +245,28 @@ pub fn step(
     let told_at = asked.as_ref().filter(|a| !a.covered).map(|a| a.at.as_str());
     if at_boundary(facts, told_at) {
         let stopped = stop_builds(meta)?;
-        pane.close()?;
+        // As recorded now, and nothing opened beside it until it is paused.
+        let lock = home.lock()?;
+        let now = home.load(&meta.id)?;
+        if now.block != meta.block {
+            home.update_held(&lock, &meta.id, |m| m.extra.remove(PAUSE_ASKED))?;
+            return Ok(Step::Refused(format!(
+                "{}'s tab was replaced meanwhile",
+                meta.id
+            )));
+        }
+        pane.close(&lock, &now)?;
         let mark = Paused {
             at: now_utc(),
             why: why.to_owned(),
             session: facts.session.clone(),
             auto,
         };
-        let (meta, ()) = home.update(&meta.id, |m| {
+        let (meta, ()) = home.update_held(&lock, &meta.id, |m| {
             m.extra.remove(PAUSE_ASKED);
             m.extra.insert(PAUSED.into(), serde_json::json!(mark));
         })?;
+        drop(lock);
         crate::activity::note(
             home,
             &meta,

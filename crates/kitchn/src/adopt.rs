@@ -956,6 +956,7 @@ fn launch(
             meta.branch.as_deref().unwrap_or("?")
         ),
     );
+    crate::jobs_pane::open(home, rex, &meta);
     crate::trust::accept_for_task(home, rex, &meta);
     crate::launch::spawn_detached(
         Path::new(&crate::launch::kitchn_exe()),

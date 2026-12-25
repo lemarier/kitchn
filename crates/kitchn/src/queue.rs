@@ -1236,14 +1236,20 @@ mod tests {
                 by: &by,
                 pid: 7,
                 task_text: None,
+                taker: false,
             };
-            reserve(&home, &ask, &read).map_or_else(|e| unreachable!("{e:#}"), |(door, _)| door)
+            reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}"))
         };
-        assert_eq!(
-            ask(false),
-            Door::Queue("1 paused cook resumes first".into())
+        let held = ask(false);
+        assert!(
+            matches!(&held, Reserved::Waits { why, .. } if why == "1 paused cook resumes first"),
+            "{held:?}"
         );
-        assert_eq!(ask(true), Door::Go, "--now still starts");
+        let jumped = ask(true);
+        assert!(
+            matches!(jumped, Reserved::Slot(_)),
+            "--now still starts: {jumped:?}"
+        );
         // Parked, it gives its slot back: only the --now start holds one.
         cook.extra.insert(
             crate::lane::PARKED.into(),

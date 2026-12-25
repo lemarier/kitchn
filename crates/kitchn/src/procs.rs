@@ -106,6 +106,15 @@ fn parse_ps(ps: &str) -> Vec<Proc> {
         .collect()
 }
 
+/// `ps` output on every process, as [`parse_ps`] reads it.
+fn ps_all() -> Result<String> {
+    run(
+        "ps",
+        &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,stat=,command="],
+        None,
+    )
+}
+
 /// The ancestors of `pid` in `ps -axo pid=,ppid=` output, nearest first,
 /// without `pid` itself; a cycle or a missing parent ends the walk.
 fn ancestors_in(ps: &str, pid: u32) -> Vec<u32> {
@@ -193,11 +202,7 @@ fn descendants(procs: &[Proc], mut mine: BTreeSet<u32>) -> Vec<Proc> {
 /// lists them now. Best effort: a list that does not read leaves the
 /// caller its own child to kill.
 pub fn kill_tree(pid: u32) {
-    let Ok(ps) = run(
-        "ps",
-        &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,stat=,command="],
-        None,
-    ) else {
+    let Ok(ps) = ps_all() else {
         return;
     };
     let mut kill = std::process::Command::new("kill");
@@ -334,11 +339,7 @@ pub(crate) fn fake_machine(ps: &str, lsof: &str, at: u64) -> Option<Machine> {
 
 /// Every process on the machine and every working directory, now.
 pub(crate) fn read_machine() -> Result<Machine> {
-    let ps = run(
-        "ps",
-        &["-axo", "pid=,ppid=,etime=,pcpu=,rss=,stat=,command="],
-        None,
-    )?;
+    let ps = ps_all()?;
     let at = unix_now();
     // lsof exits 1 when some processes cannot be read: for listing, its
     // output still counts; the watchdog wants it complete.

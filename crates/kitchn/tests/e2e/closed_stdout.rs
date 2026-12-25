@@ -304,3 +304,30 @@ fn a_drafter_s_issue_is_recorded_before_it_is_printed() {
     assert!(!dir.join("creating.json").exists(), "nothing is in flight");
     assert_eq!(k.gh_writes().len(), 1);
 }
+
+#[test]
+fn a_sous_chef_that_could_not_be_told_of_an_answer_is_in_the_task_s_feed() {
+    let k = Kitchen::new();
+    k.start();
+    k.sous_ready("shop");
+    let (id, block) = asking(&k);
+    // Its outbox cannot be written: a file stands where the folder goes.
+    let outbox = k.kr_home().join("sous/shop/outbox");
+    let _ = std::fs::remove_dir_all(&outbox);
+    std::fs::write(&outbox, "").unwrap_or_else(|e| unreachable!("{e}"));
+
+    finishes(
+        &k,
+        &["answer", "--by", "owner", "--q", "1", &id, "with tax"],
+    );
+    assert_eq!(k.questions(&id)[0]["answer"], "with tax");
+    assert_eq!(typed(&k, &block).matches("(Q1): with tax\n").count(), 1);
+    let feed = std::fs::read_to_string(k.kr_home().join("tasks").join(&id).join("activity.jsonl"))
+        .unwrap_or_default();
+    let kept: Vec<&str> = feed
+        .lines()
+        .filter(|l| l.contains("the sous-chef was not told"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{feed}");
+    assert!(kept[0].contains("Q1"), "{kept:?}");
+}

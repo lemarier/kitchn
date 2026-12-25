@@ -2980,6 +2980,9 @@ fn send_answer(task: &str, n: u32, text: &str) -> std::result::Result<String, St
         .env(crate::ask::ON_BOARD, "1")
         // The board is its pane's own program: when it quits, the terminal
         // hangs up on its process group, and the answer must still arrive.
+        // It does once `kitchn answer` has traced the board as its parent:
+        // when the board quits before that, the answer is refused unseen and
+        // its question stays open.
         .process_group(0)
         .output();
     steps::note(Step::BoardSent, steps::millis(began), &question);

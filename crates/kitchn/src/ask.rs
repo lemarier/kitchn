@@ -1256,7 +1256,8 @@ const ACTED: &str = "kitchn acted on it";
 /// sous-chef `name`'s question `n` came to, once the sous-chef that asked
 /// has been told of it: it waits for its answer whoever acts on it. A
 /// question the failure left open was not answered, so nothing is said.
-/// The action stands either way: a failure to tell is a warning.
+/// The action stands either way: a failure to tell is a warning, kept in the
+/// sous-chef's feed.
 fn acted(
     home: &Home,
     rex: &RexCli,
@@ -1270,10 +1271,17 @@ fn acted(
         {
             Ok(Some(waits)) => println!("  {waits}"),
             Ok(None) => {}
-            Err(e) => eprintln!(
-                "warning: the sous-chef did not get it: {}",
-                crate::human::short(&e)
-            ),
+            Err(e) => {
+                let why = crate::human::short(&e);
+                eprintln!("warning: the sous-chef did not get it: {why}");
+                // Kept where it lasts: nobody may read this command.
+                crate::keepalive::note(
+                    home,
+                    name,
+                    kitchn_core::ActivityKind::Guard,
+                    &untold(&format!("Q{n}"), &why),
+                );
+            }
         },
         // It gave the answer itself, and reads this command's output.
         AnswerBy::OwnerInChat | AnswerBy::SousChef => {}
@@ -1318,7 +1326,8 @@ fn tell_acted(
 
 /// Tells the sous-chef the owner's answer to a worker (relayed answers
 /// come from the sous-chef's tab, so it knows already) and says what became
-/// of it. The answer is delivered either way: a failure is a warning.
+/// of it. The answer is delivered either way: a failure is a warning, kept
+/// in the worker's feed, as nobody may read this command.
 fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> Option<crate::sous::Delivery> {
     let line = format!(
         "kitchn: {} answered {} ({}) {qs}: {text}",
@@ -1331,10 +1340,23 @@ fn told_sous(home: &Home, meta: &TaskMeta, qs: &str, text: &str) -> Option<crate
     {
         Ok(how) => Some(how),
         Err(e) => {
-            eprintln!("warning: {}", crate::human::short(&e));
+            let why = crate::human::short(&e);
+            eprintln!("warning: {why}");
+            crate::activity::note(
+                home,
+                meta,
+                kitchn_core::ActivityKind::Guard,
+                &untold(qs, &why),
+            );
             None
         }
     }
+}
+
+/// What a feed keeps when the sous-chef was not told of the owner's answer
+/// to `qs`, and `why`.
+fn untold(qs: &str, why: &str) -> String {
+    format!("the sous-chef was not told of the answer to {qs}: {why}")
 }
 
 /// "Q3, Q4".
@@ -1502,6 +1524,43 @@ mod tests {
             .map(|q| q.n)
             .collect();
         assert_eq!(open, [2], "Q2 is untouched");
+    }
+
+    #[test]
+    fn an_action_the_sous_chef_was_not_told_of_stays_in_its_feed() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, rex, id) = sous_with_questions(tmp.path());
+        let answered = |n, text| {
+            let held = home.lock().unwrap_or_else(|e| unreachable!("{e}"));
+            kitchn_core::claim_answer(&home, &held, &id, Pick::One(n), text, "owner", "t2")
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            drop(held);
+            mark_delivered(&home, &id, &[n]).unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        let untold = || -> Vec<String> {
+            kitchn_core::recent_activity(&home, &id, 10)
+                .into_iter()
+                .map(|a| a.text)
+                .filter(|t| t.starts_with("the sous-chef was not told of the answer to "))
+                .collect()
+        };
+        let act = |n| {
+            let done = Ok("done".to_owned());
+            acted(&home, &rex, "eu", n, AnswerBy::Owner, done)
+        };
+        answered(1, "not now");
+        assert!(act(1).is_ok());
+        assert!(untold().is_empty(), "it was told");
+
+        // Its outbox cannot be written: a file stands where the folder goes.
+        let outbox = home.root().join("sous/eu/outbox");
+        std::fs::remove_dir_all(&outbox).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&outbox, "").unwrap_or_else(|e| unreachable!("{e}"));
+        answered(2, "main");
+        assert!(act(2).is_ok(), "the action stands");
+        let kept = untold();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].contains("the answer to Q2: "), "{kept:?}");
     }
 
     #[test]

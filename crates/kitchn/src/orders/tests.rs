@@ -91,6 +91,20 @@ fn a_typed_order_keeps_the_full_time_before_its_enter() {
 }
 
 #[test]
+fn an_order_typed_before_its_record_fails_says_so() {
+    let tmp = ok(tempfile::tempdir());
+    let record = tmp.path().join("home/tasks/acme-c1/meta.json");
+    let breaks = format!("  'send-key'*) echo x > '{}'; exit 0 ;;", record.display());
+    let (home, rex, meta) = house(tmp.path(), PROMPT, &breaks);
+    let failed = tell(&home, &rex, &meta, Weight::Order, "rebase").err();
+    assert!(
+        failed.is_some_and(|e| e.downcast_ref::<NotStamped>().is_some()),
+        "not taken for a line that was never typed"
+    );
+    assert_eq!(typed(tmp.path()), ["rebase"]);
+}
+
+#[test]
 fn news_leaves_the_tasks_state_as_it_is() {
     let tmp = ok(tempfile::tempdir());
     let (home, rex, meta) = house(tmp.path(), PROMPT, "");

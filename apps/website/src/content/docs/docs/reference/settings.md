@@ -278,7 +278,8 @@ System view shows the reading, and `kitchn status` shows it when it is high.
   The watcher runs it once there is room, oldest first, at most two a
   minute. `--now` starts it anyway; only the owner and the sous-chef can use
   it. A cook's inspection of its own work runs on the cook's slot and never
-  waits. `kitchn wait queued-…` waits for the task it starts.
+  waits. `kitchn wait queued-…` waits for the task it starts, and
+  `kitchn cancel queued-…` drops it before it starts.
 - **Slowing.** When the load stays over the threshold for
   `slowAfterMinutes`, kitchn moves the build processes of one cook (cargo,
   rustc, node and what runs under them) to macOS's background band with

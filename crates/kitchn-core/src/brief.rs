@@ -461,6 +461,16 @@ pub struct Finding {
     pub text: String,
 }
 
+/// Who takes a fix round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FixTaker {
+    /// A fresh agent, in the place of the cook's pane.
+    Fresh,
+    /// The cook, idle at its prompt: its pane is told to read the brief.
+    IdleCook,
+}
+
 /// What a fix round's brief says.
 #[derive(Debug, Clone, Serialize)]
 pub struct FixBrief {
@@ -505,6 +515,8 @@ pub struct FixBrief {
     /// A mechanical order at the quick station: done as said, reported,
     /// and not inspected.
     pub quick: bool,
+    /// Who reads it.
+    pub taker: FixTaker,
 }
 
 /// What an issue-drafting tab's brief says.
@@ -1222,6 +1234,7 @@ mod tests {
             note: note.into(),
             inspect_by_hand: false,
             quick: false,
+            taker: FixTaker::Fresh,
         }
     }
 
@@ -1277,6 +1290,22 @@ mod tests {
         }
         assert!(!text.contains("From the owner") && !text.contains("previous report"));
         assert!(!text.contains("Do not start an inspection"));
+    }
+
+    #[test]
+    fn a_fix_brief_for_the_cook_itself_calls_nobody_fresh() {
+        let b = Briefs::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let mut brief = fix(vec![], "Say the days");
+        let render = |f: &FixBrief| {
+            b.render("fix.md", f, &Notes::default())
+                .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        assert!(render(&brief).contains("You are a fresh agent taking over"));
+        brief.taker = FixTaker::IdleCook;
+        let text = render(&brief);
+        assert!(text.contains("one fix round on your own\nbranch"), "{text}");
+        assert!(!text.contains("fresh agent"), "{text}");
+        assert!(text.contains("Do not redo or widen"), "{text}");
     }
 
     #[test]

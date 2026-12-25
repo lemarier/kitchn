@@ -88,18 +88,13 @@ local function worth_telling(state)
   return state == "done" or state == "failed" or state:find("^blocked") ~= nil
 end
 
-local function what(t)
-  if t.role == "cook" then return t.issue and ("cook #" .. tostring(t.issue)) or ("cook: " .. t.id) end
-  if t.role == "expediter" then return "review #" .. tostring(t.pr) end
-  if t.role == "gardener" then return "plan " .. (t.goal or t.id) end
-  if t.role == "commis" then return "research " .. t.id end
-  if t.role == "inspector" then return "inspection of " .. tostring(t.subject) end
-  return t.id
-end
+-- What an event calls a task: a short line kitchn status writes, never the
+-- task's free text (a plan's goal can be pages long).
+local function what(t) return t.short_name or t.id end
 
 local unread_ok = true
 local function tell(t)
-  local title = "kitchn: " .. what(t) .. " " .. t.state
+  local line = "kitchn: " .. what(t) .. " " .. t.state .. " (" .. t.id .. ")"
   -- Through Rex, from the task's pane: the task's title, what happened and
   -- its project; a click opens the pane.
   if installed(KITCHN) then
@@ -117,7 +112,7 @@ local function tell(t)
       log("warn", "tab not marked unread", r and r.stderr or "could not start kitchn")
     end
   end
-  log(title)
+  log(line)
 end
 
 -- Long kitchn commands run detached so the watcher keeps reacting to events.

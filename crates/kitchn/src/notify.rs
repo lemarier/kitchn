@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use kitchn_core::{BlockId, Home, RexCli, Role, TaskId, TaskMeta};
 
-/// The longest title kept, in characters.
-const TITLE_CHARS: usize = 80;
+use crate::human::TITLE_CHARS;
+
 /// The longest body kept, in characters.
 const BODY_CHARS: usize = 200;
 
@@ -91,7 +91,7 @@ fn title_in_brief(brief: &str) -> Option<String> {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .filter(|l| !l.starts_with('#'))
-        .map(str::to_owned)
+        .and_then(crate::human::short_title)
 }
 
 /// What happened, as the owner reads it, for a task that reached `state`
@@ -311,6 +311,9 @@ mod tests {
         );
         assert_eq!(title_in_brief("# Cook brief: s\n\nno heading\n"), None);
         assert_eq!(title_in_brief("## Task\n\n## Next\n"), None);
+        let token = crate::util::fake_github_token();
+        let leak = title_in_brief(&format!("## Task\n\nuse {token} here\n")).unwrap_or_default();
+        assert!(leak.starts_with("use ") && !leak.contains(&token), "{leak}");
     }
 
     #[test]
@@ -370,6 +373,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_plan_is_notified_by_its_goals_first_line() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("kr"));
+        let title = |id: &str, goal: &str| {
+            let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+                "id": id, "role": "gardener", "repo": "acme/shop", "root": "/r/shop",
+                "agent": "claude", "goal": goal
+            }))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+            let (n, _) = of_task(&home, &meta.id, "done").unwrap_or_else(|e| unreachable!("{e}"));
+            n.title().to_owned()
+        };
+        assert_eq!(
+            title("shop-plan-a", "Export orders\n\nAs CSV, with a header row"),
+            "Export orders…"
+        );
+        assert_eq!(title("shop-plan-b", ""), "shop-plan-b");
     }
 
     #[test]

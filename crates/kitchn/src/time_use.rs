@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
 use anyhow::Result;
@@ -132,13 +132,7 @@ pub fn log_turn(home: &Home, id: &TaskId, mark: &TurnMark) {
     let Ok(line) = serde_json::to_string(mark) else {
         return;
     };
-    if let Ok(mut f) = kitchn_core::private::options()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(f, "{line}");
-    }
+    let _ = kitchn_core::private::append_line(path, &line);
 }
 
 /// Whether the turn log's last mark is a prompt: a turn is open.

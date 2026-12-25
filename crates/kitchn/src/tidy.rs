@@ -25,6 +25,10 @@
 //! by worktree: a cook and its inspections share one, and a cook's check
 //! must not keep its finished inspection's pane open.
 //!
+//! A feed that cannot be read is not a quiet one: it keeps the tab, and so
+//! does a line in it that does not parse, until the feed was last written to
+//! ten minutes ago.
+//!
 //! A record that settles a task (marked done) settles it whatever state was
 //! last read, as the board's lanes read it ([`crate::lane::record_settles`]).
 //!
@@ -173,19 +177,31 @@ fn inspection_keeps(home: &Home, rex: &impl Rex, cook: &TaskMeta) -> Option<Stri
     None
 }
 
-/// Whether a feed entry is not a guard's own note: guards are filtered out
-/// before the last entries are taken, so many of them hide nothing.
-fn not_guard(a: &kitchn_core::Activity) -> bool {
-    a.kind != kitchn_core::ActivityKind::Guard
-}
-
-/// When the cook's feed last heard from it or about it: a ping, an event,
-/// a question, its latest message; the guards' own notes do not count.
-fn last_heard(home: &Home, id: &kitchn_core::TaskId) -> Option<u64> {
-    kitchn_core::recent_activity_matching(home, id, 50, not_guard)
-        .iter()
-        .filter_map(|a| crate::util::unix_from_utc(&a.at))
-        .max()
+/// What the cook's feed heard from it or about it: pings, events, questions,
+/// its latest message; the guards' own notes do not count. `Err`, why the
+/// feed keeps its tab whatever it says: it cannot be read, or something in
+/// it does not read, which may be news. Unreadable text is no older than the
+/// feed's last write, so it keeps the tab only until ten minutes after that.
+fn heard(
+    home: &Home,
+    id: &kitchn_core::TaskId,
+    now: SystemTime,
+) -> Result<Vec<kitchn_core::Activity>, String> {
+    let feed = kitchn_core::read_activity(home, id)
+        .map_err(|e| format!("its feed could not be read: {e}"))?;
+    let settled = feed
+        .written
+        .and_then(|at| now.duration_since(at).ok())
+        .is_some_and(|age| age >= COOK_QUIET);
+    if feed.unreadable > 0 && !settled {
+        return Err(
+            "its feed has a line that cannot be read, and was written to less than 10 minutes ago"
+                .into(),
+        );
+    }
+    let mut entries = feed.entries;
+    entries.retain(|a| a.kind != kitchn_core::ActivityKind::Guard);
+    Ok(entries)
 }
 
 /// Why new work keeps a cook's tab: it was reopened or told something less
@@ -196,9 +212,9 @@ fn new_work_keeps(
     home: &Home,
     meta: &TaskMeta,
     report_written: Option<u64>,
-    now: SystemTime,
+    clock: SystemTime,
 ) -> Option<String> {
-    let now = now
+    let now = clock
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     if let Some(at) = kitchn_core::new_work_at(meta)
@@ -206,6 +222,13 @@ fn new_work_keeps(
     {
         return Some("reopened or told something less than 10 minutes ago".into());
     }
+    let last_heard = match heard(home, &meta.id, clock) {
+        Ok(entries) => entries
+            .iter()
+            .filter_map(|a| crate::util::unix_from_utc(&a.at))
+            .max(),
+        Err(why) => return Some(why),
+    };
     let active = [
         crate::hook::last_run_at(home, &meta.id),
         crate::hook::last_turn(home, &meta.id).map(|t| t.at),
@@ -214,7 +237,7 @@ fn new_work_keeps(
     .flatten()
     .filter_map(|at| crate::util::unix_from_utc(&at))
     .max();
-    let latest = [report_written, last_heard(home, &meta.id), active]
+    let latest = [report_written, last_heard, active]
         .into_iter()
         .flatten()
         .max();
@@ -254,7 +277,7 @@ fn cook_verdict(
 ) -> Result<Verdict> {
     let report_path = report_file(home, meta);
     if let Some(done) = &meta.done {
-        return Ok(done_verdict(home, rex, meta, done, &report_path, work));
+        return Ok(done_verdict(home, rex, meta, done, &report_path, work, now));
     }
     if let Some(why) = new_work_keeps(home, meta, kitchn_core::modified_secs(&report_path), now)
         .or_else(|| inspection_keeps(home, rex, meta))
@@ -291,8 +314,9 @@ fn unless_working(verdict: Verdict, meta: &TaskMeta, work: WorkProbe<'_>) -> Ver
 /// A cook marked done (`kitchn done`): the owner settled what came before
 /// the mark. Kept, in this order, while (a) it runs work other than its
 /// agents and their helpers, (b) an inspection of it runs or is not
-/// delivered, (c) it has an unanswered question, whenever it asked, or (d)
-/// anything of it happened strictly after the mark; else closed.
+/// delivered, (c) it has an unanswered question, whenever it asked, (d) its
+/// feed cannot tell ([`heard`]), or (e) anything of it happened strictly
+/// after the mark; else closed.
 fn done_verdict(
     home: &Home,
     rex: &impl Rex,
@@ -300,6 +324,7 @@ fn done_verdict(
     done: &kitchn_core::MarkedDone,
     report_path: &Path,
     work: WorkProbe<'_>,
+    now: SystemTime,
 ) -> Verdict {
     if let Some(why) = work_keeps(meta, work).or_else(|| inspection_keeps(home, rex, meta)) {
         return Verdict::Keep(why);
@@ -310,7 +335,11 @@ fn done_verdict(
     {
         return Verdict::Keep("it asked you something".into());
     }
-    match after_done(home, meta, done, report_path) {
+    let feed = match heard(home, &meta.id, now) {
+        Ok(entries) => entries,
+        Err(why) => return Verdict::Keep(why),
+    };
+    match after_done(home, meta, done, report_path, &feed) {
         Some(what) => Verdict::Keep(format!("{what} after it was marked done")),
         None => Verdict::Close("marked done"),
     }
@@ -327,6 +356,7 @@ fn after_done(
     meta: &TaskMeta,
     done: &kitchn_core::MarkedDone,
     report_path: &Path,
+    feed: &[kitchn_core::Activity],
 ) -> Option<&'static str> {
     let Some(mark) = kitchn_core::unix_nanos_from_utc(&done.at) else {
         return Some("its done mark has no readable time, so anything");
@@ -340,7 +370,7 @@ fn after_done(
     if report {
         return Some("its report was written");
     }
-    let feed = kitchn_core::recent_activity_matching(home, &meta.id, 50, not_guard)
+    let feed = feed
         .iter()
         .filter(|a| {
             !(a.kind == kitchn_core::ActivityKind::Event && a.text.starts_with(crate::done::NOTE))
@@ -2488,6 +2518,83 @@ mod tests {
             no_work(),
             fixed_now()
         )));
+    }
+
+    /// Adds `text` to `cook`'s feed as it is, last written `secs_ago`.
+    fn feed_text(home: &Home, cook: &TaskMeta, text: &str, secs_ago: u64) {
+        let path = home.task_dir(&cook.id).join("activity.jsonl");
+        kitchn_core::private::append_line(&path, text).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(fixed_now() - Duration::from_secs(secs_ago)))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    const UNREADABLE_LINE: &str =
+        "its feed has a line that cannot be read, and was written to less than 10 minutes ago";
+
+    #[test]
+    fn a_line_that_does_not_parse_keeps_a_cook_until_its_feed_is_quiet() {
+        let torn = r#"{"at":"2026-09-21T1"#;
+        for done in [false, true] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, cook) = if done {
+                done_cook(tmp.path(), now_secs() - 1_200)
+            } else {
+                closable_cook(tmp.path())
+            };
+            let judged = || cook_verdict(&home, &Gone, &cook, no_work(), fixed_now());
+            feed_text(&home, &cook, torn, 599);
+            assert_eq!(kept(judged()), UNREADABLE_LINE, "done: {done}");
+            // The old line stays in the feed; ten quiet minutes settle it.
+            feed_text(&home, &cook, "", 600);
+            assert!(matches!(judged(), Ok(Verdict::Close(_))), "done: {done}");
+        }
+    }
+
+    #[test]
+    fn a_feed_that_cannot_be_read_keeps_a_cook_and_says_why() {
+        for done in [false, true] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+            let (home, cook) = if done {
+                done_cook(tmp.path(), now_secs() - 1_200)
+            } else {
+                closable_cook(tmp.path())
+            };
+            let path = home.task_dir(&cook.id).join("activity.jsonl");
+            let _ = fs::remove_file(&path);
+            fs::create_dir(&path).unwrap_or_else(|e| unreachable!("{e}"));
+            let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
+            assert!(why.starts_with("its feed could not be read: "), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_ping_merged_with_another_entry_still_counts() {
+        let entry = |at: &str| {
+            serde_json::to_string(&kitchn_core::Activity::new(
+                at,
+                kitchn_core::ActivityKind::Ping,
+                "a ping",
+            ))
+            .unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = closable_cook(tmp.path());
+        let ping = entry(&kitchn_core::utc_from_unix(now_secs() - 60));
+        feed_text(&home, &cook, &format!("{ping}{ping}\n"), 60);
+        let why = kept(cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()));
+        assert!(why.contains("active 60 s ago"), "{why}");
+        // An old merged line holds nothing back.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let (home, cook) = closable_cook(tmp.path());
+        let ping = entry(&kitchn_core::utc_from_unix(now_secs() - 3_000));
+        feed_text(&home, &cook, &format!("{ping}{ping}\n"), 0);
+        assert!(matches!(
+            cook_verdict(&home, &Gone, &cook, no_work(), fixed_now()),
+            Ok(Verdict::Close("finished and quiet"))
+        ));
     }
 
     /// `n` guard notes in `cook`'s feed, at `at`.

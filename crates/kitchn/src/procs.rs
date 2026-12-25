@@ -1149,20 +1149,16 @@ pub fn run_stop(task: &str, pid: u32) -> Result<()> {
             p.running_for()
         ),
     );
-    if let Ok(mut log) = kitchn_core::private::options()
-        .create(true)
-        .append(true)
-        .open(home.root().join("stops.log"))
-    {
-        // The program only: a command line can carry a brief or a secret.
-        let _ = writeln!(
-            log,
+    // The program only: a command line can carry a brief or a secret.
+    let _ = kitchn_core::private::append_line(
+        home.root().join("stops.log"),
+        &format!(
             "{}\t{task}\t{pid}\t{}\t{}",
             now_utc(),
             p.running_for(),
             p.program()
-        );
-    }
+        ),
+    );
     println!("stopped {} (pid {pid}) of {task}", p.program());
     Ok(())
 }

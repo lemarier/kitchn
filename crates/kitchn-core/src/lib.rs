@@ -12,6 +12,7 @@ mod config;
 mod error;
 mod home;
 mod identity;
+mod lines;
 mod memory;
 mod pane_server;
 pub mod private;
@@ -47,6 +48,7 @@ pub use config::{
 pub use error::{Error, Result};
 pub use home::{Home, HouseLock};
 pub use identity::{CommitIdentity, SignFormat, Signing};
+pub use lines::{Lines, read as read_lines};
 pub use memory::{
     AcceptedContext, Busy as ContextBusy, ContextDraft, ContextRun, DiffLine,
     DraftKey as ContextDraftKey, Fact, FileState as MemoryFileState, MAX_FACT_CHARS, Memory,

@@ -189,11 +189,7 @@ fn heard(
 ) -> Result<Vec<kitchn_core::Activity>, String> {
     let feed = kitchn_core::read_activity(home, id)
         .map_err(|e| format!("its feed could not be read: {e}"))?;
-    let settled = feed
-        .written
-        .and_then(|at| now.duration_since(at).ok())
-        .is_some_and(|age| age >= COOK_QUIET);
-    if feed.unreadable > 0 && !settled {
+    if feed.in_doubt(now, COOK_QUIET) {
         return Err(
             "its feed has a line that cannot be read, and was written to less than 10 minutes ago"
                 .into(),

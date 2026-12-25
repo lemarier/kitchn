@@ -253,11 +253,15 @@ pub const HISTORY: usize = 30;
 /// A reading counts as the machine's now for this long.
 pub const FRESH_SECS: u64 = 150;
 
-/// The readings the watcher recorded, oldest first.
+/// The readings the watcher recorded, oldest first, and its latest pause.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct History {
     /// At most [`HISTORY`], oldest first.
     pub samples: Vec<Sample>,
+    /// When the watcher last paused a cook for load (seconds since 1970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<u64>,
 }
 
 fn history_path(home: &Home) -> PathBuf {
@@ -282,14 +286,27 @@ impl History {
         self.samples.drain(..extra);
     }
 
-    /// Writes it, whole or not at all (a reader never sees half a file).
+    /// Writes it, whole or not at all (a reader never sees half a file),
+    /// under a lock and with the newest pause of it and the file: two
+    /// minutes that overlap never erase each other's.
     ///
     /// # Errors
-    /// When the file cannot be written.
+    /// When the file cannot be locked or written.
     pub fn save(&self, home: &Home) -> Result<()> {
         let path = history_path(home);
+        let lock_path = path.with_extension("lock");
+        let lock = kitchn_core::private::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        lock.lock()
+            .with_context(|| format!("locking {}", lock_path.display()))?;
+        let mut merged = self.clone();
+        merged.paused_at = self.paused_at.max(Self::read(home).paused_at);
         let tmp = path.with_extension("json.tmp");
-        kitchn_core::private::write(&tmp, serde_json::to_vec_pretty(self)?)
+        kitchn_core::private::write(&tmp, serde_json::to_vec_pretty(&merged)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
     }
@@ -354,6 +371,15 @@ pub enum Full {
     Memory,
     /// The load could not be read: nothing starts without it.
     Unknown,
+    /// Paused cooks resume before anything else starts.
+    Paused {
+        /// How many are paused.
+        cooks: usize,
+    },
+    /// The watcher told a cook to reach a checkpoint, to pause it for load.
+    Pausing,
+    /// The watcher paused a cook for load in the last few minutes.
+    JustPaused,
 }
 
 impl fmt::Display for Full {
@@ -368,6 +394,10 @@ impl fmt::Display for Full {
             ),
             Self::Memory => f.write_str("memory pressure critical"),
             Self::Unknown => f.write_str("load unknown"),
+            Self::Paused { cooks: 1 } => f.write_str("1 paused cook resumes first"),
+            Self::Paused { cooks } => write!(f, "{cooks} paused cooks resume first"),
+            Self::Pausing => f.write_str("a cook is being paused for load"),
+            Self::JustPaused => f.write_str("a cook was just paused for load"),
         }
     }
 }
@@ -530,7 +560,12 @@ pub fn run_load(confirm: bool, json: bool) -> Result<()> {
                 &format!("build slowdown skipped: {e:#}"),
             )?;
         }
-        if let Err(e) = crate::pause::tick(&home, &config, &history) {
+        let paused_before = history.paused_at;
+        let paused = crate::pause::tick(&home, &config, &mut history);
+        if history.paused_at != paused_before {
+            history.save(&home)?;
+        }
+        if let Err(e) = paused {
             crate::watch::append_event(
                 &home,
                 crate::watch::EventLevel::Warn,
@@ -558,7 +593,10 @@ pub fn run_load(confirm: bool, json: bool) -> Result<()> {
         return Ok(());
     }
     println!("{}", sample.text());
-    let room = match room(active, max, Some(&sample), config.load_threshold_percent) {
+    let room = match crate::pause::hold(&home, now_secs())?.map_or_else(
+        || room(active, max, Some(&sample), config.load_threshold_percent),
+        Err,
+    ) {
         Ok(()) => "room for another agent".to_owned(),
         Err(full) => format!("no room: {full}"),
     };
@@ -737,6 +775,30 @@ mod tests {
         assert_eq!(History::read(&home), h);
         fs::write(history_path(&home), "{").unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(History::read(&home), History::default());
+    }
+
+    #[test]
+    fn a_stale_save_never_erases_a_newer_pause() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let save = |h: &History| h.save(&home).unwrap_or_else(|e| unreachable!("{e:#}"));
+        // Two minutes overlap: both read before either pauses.
+        let mut stale = History::read(&home);
+        let mut pauses = stale.clone();
+        pauses.paused_at = Some(500);
+        save(&pauses);
+        stale.push(sample(560, 2500));
+        save(&stale);
+        let mut kept = stale.clone();
+        kept.paused_at = Some(500);
+        assert_eq!(History::read(&home), kept);
+        // An older pause does not replace it; a newer one does.
+        stale.paused_at = Some(400);
+        save(&stale);
+        assert_eq!(History::read(&home).paused_at, Some(500));
+        stale.paused_at = Some(600);
+        save(&stale);
+        assert_eq!(History::read(&home).paused_at, Some(600));
     }
 
     #[test]

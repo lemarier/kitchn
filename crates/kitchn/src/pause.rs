@@ -11,7 +11,8 @@
 //!
 //! `kitchn resume` (and the watcher once there is room, oldest pause first)
 //! reopens the same conversation with a note saying when and why it was
-//! paused. A cook with an open question or a push waiting on the owner is
+//! paused. Until then it keeps its agent slot and no queued work starts
+//! ([`hold`]). A cook with an open question or a push waiting on the owner is
 //! never paused.
 
 use std::process::Command;
@@ -24,7 +25,7 @@ use kitchn_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::hook::later_than;
-use crate::load::{History, Priority};
+use crate::load::{Full, History, Priority};
 use crate::pane_lock::LineLock;
 use crate::screen::{Busy, Typed};
 use crate::util::{now_secs, now_utc};
@@ -35,6 +36,10 @@ pub const PAUSE_ASKED: &str = "pause_asked";
 
 /// How long a pause waits for a cook mid-turn to reach its checkpoint.
 pub const CHECKPOINT_SECS: u64 = 15 * 60;
+
+/// How long after the watcher paused a cook for load nothing new starts:
+/// the 1-minute load dips as soon as the paused cook's builds stop.
+pub const QUIET_SECS: u64 = 5 * 60;
 
 /// What a cook mid-turn is told.
 pub const CHECKPOINT: &str = "Order from kitchn: the machine is overloaded and this cook is being paused. Reach a safe checkpoint: commit your work in progress to your branch, then stop and wait at the prompt. This tab then closes, and you resume later in this same conversation.";
@@ -576,17 +581,52 @@ pub fn next_to_pause(cooks: &[Candidate]) -> Option<&TaskId> {
         .map(|c| &c.id)
 }
 
-/// The paused cooks among `open` in the order they resume: oldest pause
-/// first.
+/// `meta`'s pause when it is a paused cook that comes back by itself: not
+/// one released, marked done or parked since. Only such a cook keeps its
+/// slot, holds the queue and is resumed by the watcher.
+#[must_use]
+pub fn comes_back(meta: &TaskMeta) -> Option<Paused> {
+    let settled =
+        !meta.is_open() || meta.done.is_some() || meta.extra.contains_key(crate::lane::PARKED);
+    if settled { None } else { Paused::of(meta) }
+}
+
+/// The paused cooks among `open` that come back ([`comes_back`]) in the
+/// order they resume: oldest pause first.
 #[must_use]
 pub fn resume_queue(open: &[TaskMeta]) -> Vec<(&TaskMeta, Paused)> {
     let mut q: Vec<(&TaskMeta, Paused)> = open
         .iter()
-        .filter(|m| m.is_open())
-        .filter_map(|m| Some((m, Paused::of(m)?)))
+        .filter_map(|m| Some((m, comes_back(m)?)))
         .collect();
     q.sort_by(|a, b| a.1.at.cmp(&b.1.at).then_with(|| a.0.id.cmp(&b.0.id)));
     q
+}
+
+/// Why nothing new may start at `now` on account of pauses, whatever the
+/// load: a paused cook resumes first, and nothing starts while the watcher
+/// waits on a cook's checkpoint to pause it, nor within [`QUIET_SECS`] of
+/// its latest pause.
+///
+/// # Errors
+/// When the tasks cannot be read.
+pub fn hold(home: &Home, now: u64) -> Result<Option<Full>> {
+    let (open, _) = home.open_tasks()?;
+    let cooks = resume_queue(&open).len();
+    if cooks > 0 {
+        return Ok(Some(Full::Paused { cooks }));
+    }
+    if open
+        .iter()
+        .any(|m| m.is_open() && m.done.is_none() && Asked::of(m).is_some_and(|a| a.auto))
+    {
+        return Ok(Some(Full::Pausing));
+    }
+    let just = History::read(home)
+        .paused_at
+        .and_then(|at| now.checked_sub(at))
+        .is_some_and(|ago| ago < QUIET_SECS);
+    Ok(just.then_some(Full::JustPaused))
 }
 
 /// What the board says of a paused cook: "paused: load since <at> · 2nd
@@ -642,24 +682,29 @@ pub fn plan(
 
 /// The watcher's minute: carries on pauses waiting on a checkpoint, then
 /// pauses one more cook or resumes the oldest paused one, as [`plan`] says.
+/// A pause made for load is noted in `history`.
 ///
 /// # Errors
 /// When the tasks cannot be read.
-pub fn tick(home: &Home, config: &Config, history: &History) -> Result<()> {
+pub fn tick(home: &Home, config: &Config, history: &mut History) -> Result<()> {
+    let now = now_secs();
     let rex = RexCli::from_env();
     let (open, _) = home.open_tasks()?;
     let mut pausing = false;
     for m in open.iter().filter(|m| m.extra.contains_key(PAUSE_ASKED)) {
+        let auto = Asked::of(m).is_some_and(|a| a.auto);
         match step_live(home, &rex, &open, m, "load", true) {
             Ok(Step::Asked | Step::Covered(_) | Step::Waiting) => pausing = true,
+            Ok(Step::Paused) if auto => history.paused_at = Some(now),
             Ok(Step::Paused | Step::GaveUp | Step::Refused(_)) => {}
             Err(e) => eprintln!("kitchn load: {}: {e:#}", m.id),
         }
     }
     let paused = resume_queue(&open).len();
-    let now = now_secs();
+    // Each paused cook's slot is its own to resume in.
+    let taken = crate::queue::active(home, &rex)?;
     let room = crate::load::room(
-        crate::queue::active(home, &rex)?,
+        taken.saturating_sub(u16::try_from(paused).unwrap_or(u16::MAX)),
         crate::load::max_agents(config),
         history.latest(now),
         config.load_threshold_percent,
@@ -679,6 +724,8 @@ pub fn tick(home: &Home, config: &Config, history: &History) -> Result<()> {
                 .iter()
                 .filter(|m| m.role == Role::Cook && m.block.is_some())
                 .filter(|m| !m.extra.contains_key(PAUSED) && m.done.is_none())
+                // Paused, a parked one would not come back.
+                .filter(|m| !m.extra.contains_key(crate::lane::PARKED))
                 .filter(|m| {
                     crate::status::steady_state(home, m, kitchn_core::state_of(home, m, &rex))
                         .is_ok_and(|s| s.is_live())
@@ -697,7 +744,8 @@ pub fn tick(home: &Home, config: &Config, history: &History) -> Result<()> {
             };
             match step_live(home, &rex, &open, m, "load", true)? {
                 Step::Refused(why) => eprintln!("kitchn load: not pausing {id}: {why}"),
-                Step::Paused | Step::Asked | Step::Covered(_) | Step::Waiting | Step::GaveUp => {}
+                Step::Paused => history.paused_at = Some(now),
+                Step::Asked | Step::Covered(_) | Step::Waiting | Step::GaveUp => {}
             }
             Ok(())
         }

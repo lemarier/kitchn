@@ -5,7 +5,7 @@
  ▌                        #3 · added by the sous-chef 10h ago
   you        due in 3h    approve the staging database invoice
   you                     sign in to the package registry
-  sous-chef  due in 1h    file an issue for the flaky checkout test, with the log of its last three runs
+  sous-chef  due in 1h    last handed · file an issue for the flaky checkout test, with the log of its last three runs
   sous-chef               run the link check again
  1 done: h shows
 

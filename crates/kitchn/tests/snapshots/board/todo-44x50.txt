@@ -12,7 +12,7 @@
   you
    sign in to the package registry
   sous-chef  due in 1h
-   file an issue for the flaky checkout te…
+   last handed · file an issue for the fla…
   sous-chef
    run the link check again
  1 done: h shows

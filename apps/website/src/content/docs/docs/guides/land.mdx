@@ -41,11 +41,26 @@ The record is tied to what was reviewed:
 - A different target branch needs a new record: `--reviewed <sha> --onto
   <branch>`.
 - If origin's URL changed since, the record no longer holds.
-- At landing time, the branch's tree must equal the reviewed commit's tree.
-  Any change to the content needs a new review. Rewriting commits without
-  changing the content does not.
+- At landing time, the branch must hold the reviewed commit's tree, built on
+  the same commit of the target. Any change to the content needs a new
+  review, and so do the same files on another base. Rewriting commits
+  without changing either does not.
 
 `--reviewed` cannot be combined with `--dry-run` or `--decided`.
+
+## Sign the branch
+
+Cooks commit unsigned: a cook's tab turns git's signing off, so the key can
+stay out of its reach. In a project that signs, the sous-chef or you sign the
+branch once it is reviewed, before it lands or its pull request is pushed:
+
+```sh
+kitchn fold acme-web-fix-the-login-redirect
+```
+
+It folds the `fixup!` commits and signs what is not on origin yet. The files
+stay the same, so the review counts for the signed head. When the branch's
+files or base are not the reviewed ones, nothing is signed.
 
 ## What `kitchn land` does
 
@@ -65,7 +80,7 @@ already pushed is never folded into. Then it looks at origin and the history,
 without an agent:
 
 - The review is recorded for this target and this origin, and the branch's
-  tree is the reviewed tree.
+  tree is the reviewed tree, on the same base.
 - A branch behind the target is rebased onto it later, so it is refused only
   when its commits are already on origin.
 - Commits already pushed on the cook's branch are not rewritten.
@@ -87,7 +102,8 @@ project's identity (`kitchn identity show`). A project without one goes by
 git's `user.name`, `user.email` and `commit.gpgsign` for the checkout. An adopted pull request keeps its authors.
 
 A cook runs these checks, and the per-commit check, before it reports:
-`kitchn land <task> --commits`. It needs no recorded review, runs no agent
+`kitchn land <task> --commits`. There, a missing signature is accepted, since
+`kitchn fold` adds it later, but not a wrong one. It needs no recorded review, runs no agent
 and pushes nothing. When the branch is behind the target, it also tries the
 rebase, so a conflict shows before landing.
 

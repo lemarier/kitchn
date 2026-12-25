@@ -197,6 +197,12 @@ const KEPT_ENV: &[&str] = &[
 /// Set on a command the queue runs: names its entry, which lets it start.
 pub const ADMITTED: &str = "KITCHN_ADMITTED";
 
+/// Whether the queue runs this command, its start reserved already.
+#[must_use]
+pub fn admitted() -> bool {
+    std::env::var_os(ADMITTED).is_some_and(|v| !v.is_empty())
+}
+
 /// The most entries that may wait at once.
 pub const MAX_WAITING: usize = 100;
 
@@ -295,7 +301,7 @@ impl AdmitLock {
 }
 
 /// Whether a process with this id runs.
-fn running(pid: u32) -> bool {
+pub fn running(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stderr(Stdio::null())
@@ -374,9 +380,45 @@ pub fn active(home: &Home, rex: &impl Rex) -> Result<u16> {
     let (open, _) = home.open_tasks()?;
     let live: Vec<&TaskMeta> = open
         .iter()
-        .filter(|m| m.block.is_some() && m.done.is_none())
-        .filter(|m| crate::pause::comes_back(m).is_some() || crate::status::at_work(home, m, rex))
+        // One that cannot be read takes no slot here.
+        .filter(|m| takes_slot(home, m, rex).unwrap_or(false))
         .collect();
+    Ok(with_starts(home, &live))
+}
+
+/// Whether the open task `m` takes one of the house's agent slots: the one
+/// rule of [`active`] and [`active_seen`].
+///
+/// # Errors
+/// When its state cannot be read.
+fn takes_slot(home: &Home, m: &TaskMeta, rex: &impl Rex) -> Result<bool> {
+    if m.block.is_none() || m.done.is_some() {
+        return Ok(false);
+    }
+    Ok(crate::pause::comes_back(m).is_some() || crate::status::at_work(home, m, rex)?)
+}
+
+/// [`active`]'s count, but only when every task was read.
+///
+/// # Errors
+/// When a task's record or state cannot be read: it may be at work.
+pub fn active_seen(home: &Home, rex: &impl Rex) -> Result<u16> {
+    let (open, unreadable) = home.open_tasks()?;
+    if let Some(e) = unreadable.first() {
+        bail!("a task that may be at work cannot be read: {e}");
+    }
+    let mut live = Vec::new();
+    for m in &open {
+        if takes_slot(home, m, rex).with_context(|| format!("whether {} is at work", m.id))? {
+            live.push(m);
+        }
+    }
+    Ok(with_starts(home, &live))
+}
+
+/// The agents at work: the `live` tasks', plus the starts under way whose
+/// task is not among them yet.
+fn with_starts(home: &Home, live: &[&TaskMeta]) -> u16 {
     let starting = all(home)
         .iter()
         .filter(|e| matches!(e.state, State::Starting { .. }))
@@ -387,7 +429,7 @@ pub fn active(home: &Home, rex: &impl Rex) -> Result<u16> {
             named.is_none_or(|t| !live.iter().any(|m| m.id.as_str() == t))
         })
         .count();
-    Ok(count_active(&live).saturating_add(u16::try_from(starting).unwrap_or(u16::MAX)))
+    count_active(live).saturating_add(u16::try_from(starting).unwrap_or(u16::MAX))
 }
 
 /// [`active`]'s count over the live tasks.
@@ -717,9 +759,11 @@ fn enqueue(home: &Home, ask: &Asking<'_>, why: &str) -> Result<Entry> {
     Ok(entry)
 }
 
-/// Records, from the admitted command, the task it started: the queue reads
+/// Records, from the admitted command, the task it started, or the running
+/// inspection it joined: the queue reads
 /// it once the command ends. Called where every run starts
-/// ([`crate::launch::Worker::note_started`]); best effort.
+/// ([`crate::launch::Worker::note_started`]) and where one is joined; best
+/// effort.
 pub fn note_started(home: &Home, task: &TaskId) {
     let Some(id) = RESERVATION.get() else {
         return;
@@ -1317,6 +1361,67 @@ mod tests {
         side(&home, "queued-00d1", "exit", "1");
         settle_ended(&home, &|_| false).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(active(&home, &NoRex).unwrap_or_default(), 0);
+    }
+
+    /// A Rex whose every pane is only a login shell, as after a restart.
+    struct Shells;
+
+    impl Rex for Shells {
+        fn program_status(
+            &self,
+            _: &kitchn_core::BlockId,
+        ) -> kitchn_core::Result<Option<kitchn_core::ProgramStatus>> {
+            Ok(Some(kitchn_core::ProgramStatus::default()))
+        }
+        fn screen_tail(
+            &self,
+            _: &kitchn_core::BlockId,
+            _: usize,
+        ) -> kitchn_core::Result<Option<String>> {
+            Ok(None)
+        }
+        fn agent_process(&self, _: &kitchn_core::BlockId) -> kitchn_core::AgentProcess {
+            kitchn_core::AgentProcess::Shell
+        }
+    }
+
+    #[test]
+    fn both_counts_of_the_agents_at_work_follow_one_rule() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let cook: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "acme-c1", "role": "cook", "repo": "acme/app", "root": "/r/app",
+            "agent": "claude", "block": "block:1", "worktree": tmp.path().join("tree"),
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        let counts = || {
+            (
+                active(&home, &Shells).ok(),
+                active_seen(&home, &Shells).ok(),
+            )
+        };
+        // Rex may still bring its agent back: it keeps its slot.
+        assert_eq!(counts(), (Some(1), Some(1)));
+        // The watcher settled that it did not.
+        let settled = r#"{"state":"failed","cause":"only a shell","at":"2026-12-25T10:00:00Z"}"#;
+        fs::write(home.task_dir(&cook.id).join("observed.json"), settled)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(counts(), (Some(0), Some(0)));
+        // Paused, it keeps its slot in both.
+        let mut paused = cook.clone();
+        paused.extra.insert(
+            kitchn_core::PAUSED.into(),
+            serde_json::json!({"at": "2026-12-25T10:00:00Z", "why": "load"}),
+        );
+        home.save(&paused).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(counts(), (Some(1), Some(1)));
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        // They differ on a record that cannot be read alone.
+        let broken = tmp.path().join("tasks/acme-c2");
+        fs::create_dir_all(&broken).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(broken.join("meta.json"), "{not json").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(counts(), (Some(0), None));
     }
 
     #[test]

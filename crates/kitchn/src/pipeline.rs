@@ -3,8 +3,9 @@
 //! `kitchn inspect <task> --checks <job>`. The inspection reviews the
 //! committed head; its findings are typed into the cook's tab only once
 //! both the inspection and the checks have finished, with the checks'
-//! result. A branch that moved past the inspected head by then makes the
-//! inspection stale, and the message says so.
+//! result. A branch whose files changed past the inspected head by then makes
+//! the inspection stale, and the message says so; one only folded or signed
+//! since holds the work inspected.
 
 use std::path::Path;
 
@@ -43,16 +44,15 @@ pub const fn step(done: bool, checks: JobState) -> Step {
     }
 }
 
-/// What a pipelined inspection's record keeps: the checks' job and the
-/// head it inspects; nothing for one that waits for no checks.
+/// What an inspection's record keeps: the head it inspects and, when it was
+/// pipelined, the checks' job.
 #[must_use]
 pub fn record(checks: Option<JobId>, head: String) -> Vec<(String, serde_json::Value)> {
-    checks.map_or_else(Vec::new, |job| {
-        vec![
-            (CHECKS_JOB.to_owned(), job.get().into()),
-            (INSPECTED_HEAD.to_owned(), head.into()),
-        ]
-    })
+    checks
+        .map(|job| (CHECKS_JOB.to_owned(), job.get().into()))
+        .into_iter()
+        .chain([(INSPECTED_HEAD.to_owned(), head.into())])
+        .collect()
 }
 
 /// The job an inspection waits for, if it was pipelined.
@@ -114,12 +114,17 @@ pub fn checks_line(job: &Job, state: JobState, last: Option<&str>) -> String {
 }
 
 /// What the cook is told when its branch moved past the inspected head;
-/// `None` when it did not. A head that cannot be read is said to be.
+/// `None` when it did not, or when `same_files` says its new head holds the
+/// inspected files. A head that cannot be read is said to be.
 #[must_use]
-pub fn stale_line(inspected: &str, current: Option<&str>) -> Option<String> {
+pub fn stale_line(
+    inspected: &str,
+    current: Option<&str>,
+    same_files: impl FnOnce(&str, &str) -> bool,
+) -> Option<String> {
     let short = |h: &str| h.chars().take(8).collect::<String>();
     match current {
-        Some(now) if now == inspected => None,
+        Some(now) if now == inspected || same_files(inspected, now) => None,
         Some(now) => Some(format!(
             "Stale: it inspected {}, your branch is now at {}; its findings may not hold, run kitchn inspect again on the new head.",
             short(inspected),
@@ -225,11 +230,14 @@ mod tests {
     fn a_moved_head_makes_the_inspection_stale() {
         let a = "a".repeat(40);
         let b = "b".repeat(40);
-        assert_eq!(stale_line(&a, Some(&a)), None);
-        assert!(stale_line(&a, Some(&b)).is_some_and(|l| {
+        let other = |_: &str, _: &str| false;
+        assert_eq!(stale_line(&a, Some(&a), other), None);
+        // Folded and signed since: the same files.
+        assert_eq!(stale_line(&a, Some(&b), |_, _| true), None);
+        assert!(stale_line(&a, Some(&b), other).is_some_and(|l| {
             l.starts_with("Stale: it inspected aaaaaaaa, your branch is now at bbbbbbbb")
         }));
-        assert!(stale_line(&a, None).is_some_and(|l| l.contains("could not be read")));
+        assert!(stale_line(&a, None, other).is_some_and(|l| l.contains("could not be read")));
     }
 
     #[test]

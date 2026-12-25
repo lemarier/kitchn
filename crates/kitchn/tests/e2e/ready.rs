@@ -263,17 +263,23 @@ fn a_closed_sous_chef_hears_once_when_it_is_back() {
 #[test]
 fn a_branch_that_is_not_ready_is_logged_with_the_reason() {
     let k = signing_kitchen();
-    let repo = k.repo.clone();
-    k.git(&repo, &["config", "--global", "commit.gpgsign", "false"]);
     k.agents(&json!([{"when": TASK, "do": [
         {"status": "working"},
         {"stop": "Reading the shop first."},
         {"commit": "basket.txt"},
         {"report": "done"},
+        {"await": "renamed"},
         {"stop": "Done."},
     ]}]));
     let (id, _, wt) = k.cook(TASK);
     let head = reported(&k, &wt);
+    // The project's identity is another than the commit's.
+    let repo = k.repo.clone();
+    k.git(
+        &repo,
+        &["config", "--global", "user.email", "shop@acme.test"],
+    );
+    signal(&k, "renamed");
     let short: String = head.chars().take(8).collect();
     let mut all = results(&k, &id, 2);
     // The two run detached: either may end first.
@@ -281,7 +287,7 @@ fn a_branch_that_is_not_ready_is_logged_with_the_reason() {
     assert_eq!(
         all[0],
         format!(
-            "not ready to land: commit {short} is not signed and committed by the project's identity"
+            "not ready to land: commit {short} is not committed by the project's identity, or its signature is another's"
         )
     );
     assert_eq!(told(&k, &id, &head), 0);
@@ -294,6 +300,85 @@ fn a_branch_that_is_not_ready_is_logged_with_the_reason() {
         log.contains("warn kitchn ready shop-none failed: "),
         "{log}"
     );
+}
+
+#[test]
+fn unsigned_work_is_ready_and_lands_once_the_sous_chef_folds_it() {
+    let k = signing_kitchen();
+    // The key is out of the agent's reach while it works.
+    let (key, away) = (k.root().join("key"), k.root().join("away"));
+    let mv = |from: &Path, to: &Path| {
+        fs::rename(from, to).unwrap_or_else(|e| unreachable!("{e}"));
+    };
+    mv(&key, &away);
+    k.agents(&json!([
+        {"when": "# Pass brief", "do": [{"result": "Verdict: pass"}]},
+        {"when": TASK, "do": [
+            {"status": "working"},
+            {"commit": "basket.txt"},
+            {"report": "done"},
+            {"status": "idle"},
+            {"stop": "Done."},
+        ]}
+    ]));
+    let config = k.kr_home().join("config.json");
+    let mut set = fs::read_to_string(&config)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({}));
+    set["checkCommand"] = json!("test -f basket.txt");
+    fs::write(&config, set.to_string()).unwrap_or_else(|e| unreachable!("{e}"));
+    let (id, _, wt) = k.cook(TASK);
+    let head = reported(&k, &wt);
+    let signed = |head: &str| {
+        k.git(&wt, &["cat-file", "commit", head])
+            .contains("\ngpgsig ")
+    };
+    assert!(!signed(&head));
+    let who = k.git(&wt, &["log", "-1", "--format=%cn <%ce>"]);
+    assert!(who.ends_with("<cook@example.com>"), "{who}");
+    results(&k, &id, 1);
+    wait_for("the cook to show idle", || {
+        (state(&k, &id) == "done").then_some(())
+    });
+    let block = k.sous()["block"].as_str().unwrap_or_default().to_owned();
+    let input = k.pane(&block).map(|p| p.input()).unwrap_or_default();
+    assert!(
+        input.contains(&format!("once reviewed, kitchn fold {id} signs it")),
+        "{input}"
+    );
+    mv(&away, &key);
+
+    let sous = |args: &[&str]| k.kitchn_under(&block, &[], &[], args);
+    sous(&["land", &id, "--reviewed", &head]).ok("kitchn land --reviewed");
+    let early = sous(&["land", &id]);
+    assert_eq!(early.code, Some(1), "{}", early.stdout);
+    assert!(early.stderr.contains("is not signed"), "{}", early.stderr);
+    // The cook may not have its own work signed, whatever it says it is.
+    let own = k.task(&id)["block"].as_str().unwrap_or_default().to_owned();
+    for run in [
+        k.kitchn_as(&id, &["fold", &id]),
+        k.kitchn_from_block(&own, &["fold", &id]),
+    ] {
+        assert_eq!(run.code, Some(2), "{}", run.stdout);
+        assert!(
+            run.stderr.contains("sous-chef or the owner"),
+            "{}",
+            run.stderr
+        );
+    }
+    assert_eq!(k.git(&wt, &["rev-parse", "HEAD"]), head);
+
+    let run = sous(&["fold", &id]).ok("kitchn fold");
+    let to = k.git(&wt, &["rev-parse", "HEAD"]);
+    assert!(run.stdout.contains(&to), "{}", run.stdout);
+    assert!(signed(&to) && to != head);
+    assert_eq!(k.git(&wt, &["diff", &head, &to]), "");
+    assert_eq!(k.task(&id)["reviewed_head"], to.as_str());
+    assert_eq!(k.task(&id)["ready_head"], to.as_str());
+    sous(&["land", &id]).ok("kitchn land");
+    let main = k.git(&k.root().join("remote/shop.git"), &["rev-parse", "main"]);
+    assert_eq!(main, to);
 }
 
 #[test]

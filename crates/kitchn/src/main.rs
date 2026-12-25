@@ -115,6 +115,7 @@ mod test_rex;
 mod tidy;
 mod time_use;
 mod todo;
+mod todo_next;
 mod trust;
 mod update;
 mod usage;
@@ -171,6 +172,19 @@ enum Command {
     /// the pass: fixed checks and a build of every commit, a read-only agent
     /// on each history, then the repository's checks once on the result.
     Land(land::LandArgs),
+    /// Fold a finished cook's fixup commits and sign its commits as the
+    /// project does, outside the cook's tab: agents commit unsigned. Its
+    /// files stay as they are; when they are the reviewed ones, on the same
+    /// base, the signed head counts as reviewed. Commits already on origin
+    /// are left alone. For the project's sous-chef and the owner.
+    Fold {
+        /// The cook.
+        task: String,
+        /// The branch of origin its work is for (default: the reviewed one,
+        /// else its base).
+        #[arg(long, value_name = "BRANCH")]
+        onto: Option<String>,
+    },
     /// Create an issue on the repository's code host, or draft one with an
     /// agent first.
     Issue {
@@ -867,6 +881,13 @@ enum TodoAction {
         /// The to-do, from kitchn todo list.
         id: todo::TodoId,
     },
+    /// Say which of its to-dos each sous-chef is handed next, or what that
+    /// waits for.
+    Next {
+        /// Hand it over where the sous-chef is idle (the watcher does this).
+        #[arg(long)]
+        confirm: bool,
+    },
     /// The open to-dos and whose each is: the owner's first, then the
     /// soonest due.
     List {
@@ -888,6 +909,7 @@ fn run_todo(action: TodoAction, dir: &std::path::Path) -> Result<()> {
             due,
         } => todo::run_add(&text, side, about.as_deref(), due.as_deref(), dir),
         TodoAction::Done { id } => todo::run_done(id, dir),
+        TodoAction::Next { confirm } => todo_next::run(confirm),
         TodoAction::List { all, json } => todo::run_list(all, json, dir),
     }
 }
@@ -1603,6 +1625,19 @@ struct InspectFlags {
     now: bool,
 }
 
+impl InspectFlags {
+    /// What they ask for.
+    fn args(&self) -> inspect::InspectArgs<'_> {
+        inspect::InspectArgs {
+            subject: &self.subject,
+            agent: self.agent,
+            model: self.model.clone(),
+            retry_of: None,
+            checks: self.checks,
+        }
+    }
+}
+
 /// `kitchn headless`'s arguments.
 #[derive(Debug, Args)]
 struct HeadlessFlags {
@@ -1828,6 +1863,13 @@ fn run(mut cli: Cli) -> Result<()> {
     let Some((kind, now, subject)) = admission(&cli.command) else {
         return dispatch(cli);
     };
+    // Before it waits for room: the inspection that runs answers it.
+    if let Command::Inspect(flags) = &cli.command
+        && !queue::admitted()
+        && inspect::join_running(&flags.args())?
+    {
+        return Ok(());
+    }
     let from = match &cli.command {
         Command::Cook(flags) => flags.from.as_deref(),
         _ => None,
@@ -1927,6 +1969,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Tidy { confirm } => tidy::run(confirm),
         Command::Reopen { id, say } => tidy::reopen(&id, say.as_deref()),
         Command::Land(args) => land::run(&args),
+        Command::Fold { task, onto } => land::run_fold(&task, onto.as_deref()),
         cmd @ Command::Inspect(_) => run_inspect(cmd),
         Command::New { dir } => new::run_new(&dir),
         cmd @ Command::Cook(_) => run_cook(cmd),
@@ -2000,23 +2043,10 @@ fn run_dishwash(cmd: Command) -> Result<()> {
 /// `kitchn context`.
 /// `kitchn inspect`.
 fn run_inspect(cmd: Command) -> Result<()> {
-    let Command::Inspect(InspectFlags {
-        agent,
-        model,
-        subject,
-        checks,
-        ..
-    }) = cmd
-    else {
+    let Command::Inspect(flags) = cmd else {
         anyhow::bail!("not an inspect command");
     };
-    inspect::run(&inspect::InspectArgs {
-        subject: &subject,
-        agent,
-        model,
-        retry_of: None,
-        checks,
-    })
+    inspect::run(&flags.args())
 }
 
 /// `kitchn wait`, `kitchn wait-proc` and `kitchn ci`.

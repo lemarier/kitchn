@@ -9,6 +9,7 @@ use anyhow::Result;
 use kitchn_core::{Home, TaskId};
 
 use super::{Scratch, git, is_ancestor, merges_in, short};
+use crate::rebase::Sign;
 
 /// How the subject of a commit to fold starts.
 const MARKS: &[&str] = &["fixup! ", "squash! ", "amend! "];
@@ -21,8 +22,8 @@ pub(super) struct Range<'a> {
     pub(super) base: &'a str,
     /// The branch's head.
     pub(super) head: &'a str,
-    /// The branch's head on origin, if it is there: up to it, nothing is
-    /// rewritten.
+    /// A commit up to which nothing is rewritten: the branch's head on
+    /// origin, if it is there.
     pub(super) pushed: Option<&'a str>,
 }
 
@@ -41,9 +42,10 @@ fn marked(wt: &Path, from: &str, head: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// The head of `range` with its repairs folded in, signed when its commits
-/// were: its own head when it has none, shares nothing with the base, or holds
-/// a merge (which folding would flatten). `Err` inside says why they do not fold.
+/// The head of `range` with its repairs folded in, its commits signed as
+/// `sign` says: its own head when it has none and need not be signed, shares
+/// nothing with the base, or holds a merge (which folding would flatten).
+/// `Err` inside says why they do not fold.
 ///
 /// # Errors
 /// When git cannot read or rebase the branch, or `until` passed.
@@ -52,6 +54,7 @@ pub(super) fn folded(
     task: &TaskId,
     range: &Range<'_>,
     until: Instant,
+    sign: Sign,
 ) -> Result<std::result::Result<String, String>> {
     let Range { wt, base, head, .. } = *range;
     // A branch behind the target folds where it left it; the batch puts it
@@ -65,13 +68,13 @@ pub(super) fn folded(
         Some(_) | None => base,
     };
     let repairs = marked(wt, from, head)?;
-    if repairs.is_empty() || !merges_in(wt, from, head)?.is_empty() {
+    if (repairs.is_empty() && sign != Sign::Always) || !merges_in(wt, from, head)?.is_empty() {
         return Ok(Ok(head.to_owned()));
     }
     let scratch = Scratch::new(wt, &home.task_dir(task).join("land-fold"), head)?;
     let left = until.saturating_duration_since(Instant::now());
     let who = crate::identity::rewrite_env(home, &scratch.dir);
-    let to = match crate::rebase::fold(&scratch.dir, head, from, left, &who)? {
+    let to = match crate::rebase::fold(&scratch.dir, head, from, left, &who, sign)? {
         Ok(to) => to,
         Err(why) => return Ok(Err(format!("its fixup commits do not fold: {why}"))),
     };
@@ -118,7 +121,8 @@ mod tests {
             head: &head,
             pushed,
         };
-        folded(&k.home, &k.cook.id, &range, later()).unwrap_or_else(|e| unreachable!("{e:#}"))
+        folded(&k.home, &k.cook.id, &range, later(), Sign::AsBefore)
+            .unwrap_or_else(|e| unreachable!("{e:#}"))
     }
 
     fn subjects(k: &Kit, head: &str) -> Vec<String> {

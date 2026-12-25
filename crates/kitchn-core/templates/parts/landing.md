@@ -20,7 +20,7 @@ only:
    A file two changes share goes with the one that needs it. Empty `first`:
    everything is pushed; skip to step 3. Skip there too when the
    branch already is one commit per logical change plus `fixup!` commits:
-   `kitchn land` folds those itself. No merge commits, unless this task is
+   `kitchn fold` folds those. No merge commits, unless this task is
    a merge: a merge task keeps its merges.
 2. Check the fold changed no code: `git diff "$old" HEAD` prints nothing.
 3. Rebase onto the target: `git fetch origin <target>`, then `git rebase
@@ -30,4 +30,6 @@ only:
 4. Run the checks again, `{{ kitchn }} land {{ task_id }} --commits` with them (all
    landing checks itself before the pass), and rewrite the report: `Head:` the new head, and a
    Checks line that names it (`Checks (at <new head>): …`). Then stop:
-   `kitchn land` runs the checks again itself before it pushes.
+   `kitchn land` runs the checks again itself before it pushes. Your commits
+   stay unsigned: kitchn signs them after the review (`kitchn fold`), with
+   the same files.

@@ -32,7 +32,6 @@ use crate::message::{MessageId, Waits};
 use crate::pane_lock::LineLock;
 use crate::screen::{Busy, Look, Typed};
 use crate::sous::Sous;
-use crate::todo::TodoId;
 
 /// The folder of lines waiting to be delivered.
 const OUTBOX: &str = "outbox";
@@ -98,9 +97,6 @@ pub enum Key {
         /// The question's number within the task.
         n: u32,
     },
-    /// A to-do the owner asks the sous-chef to do: said once, and only
-    /// while the to-do is open.
-    Todo(TodoId),
     /// A headless run of `task` failed: said once, and only while the task
     /// is not marked done (`kitchn done`), read again under the line lock
     /// the mark is saved under. Its file is named by `run` alone, as a task's
@@ -210,8 +206,7 @@ impl Key {
             | Self::Line(_)
             | Self::Message(_)
             | Self::CiFailed { .. }
-            | Self::Question { .. }
-            | Self::Todo(_) => None,
+            | Self::Question { .. } => None,
         }
     }
 
@@ -229,8 +224,7 @@ impl Key {
             | Self::Line(_)
             | Self::Message(_)
             | Self::CiFailed { .. }
-            | Self::Question { .. }
-            | Self::Todo(_) => false,
+            | Self::Question { .. } => false,
         }
     }
 
@@ -293,7 +287,6 @@ impl fmt::Display for Key {
             Self::Message(id) => write!(f, "message.{id}"),
             Self::CiFailed { task, pr, head } => write!(f, "ci-failed.{task}@{pr}@{head}"),
             Self::Question { task, n } => write!(f, "question.{task}@{n}"),
-            Self::Todo(id) => write!(f, "todo.{id}"),
             Self::RunFailed { run, .. } => write!(f, "{RUN_FAILED}{run}"),
         }
     }
@@ -313,7 +306,6 @@ impl FromStr for Key {
             "context-stale" => Ok(Self::ContextStale(checked(value)?)),
             "context-draft" => Ok(Self::ContextDraft(checked(value)?)),
             "line" => Ok(Self::Line(checked(value)?)),
-            "todo" => Ok(Self::Todo(value.parse()?)),
             "message" => Ok(Self::Message(MessageId::new(value)?)),
             "ci-failed" => {
                 let mut parts = value.splitn(3, '@');
@@ -447,7 +439,6 @@ impl Sender {
                 | Key::Line(_)
                 | Key::CiFailed { .. }
                 | Key::RunFailed { .. }
-                | Key::Todo(_)
                 | Key::Question { .. },
             ) => Ok(()),
         }
@@ -699,18 +690,18 @@ pub fn lines_waiting(sous: &Sous<'_>) -> Result<usize> {
     Ok(queued_keys(&sous.dir())?.len())
 }
 
-/// Types `command` (one of its agent's own slash commands) into `sous`'s
-/// pane now, or not at all: a command is worth typing only at the moment it
+/// Types `line` (one of its agent's own slash commands, or a to-do) into
+/// `sous`'s pane now, or not at all: it is worth typing only at the moment it
 /// was decided, so it is never queued. Nothing is typed when kitchn cannot
 /// tell that its agent runs there, nor where any other line would wait.
 ///
 /// # Errors
-/// As [`tell_sous`]; the command may then stand in the prompt, unsent.
-pub fn type_command(
+/// As [`tell_sous`]; the line may then stand in the prompt, unsent.
+pub fn type_now(
     home: &Home,
     rex: &RexCli,
     sous: &Sous<'_>,
-    command: &str,
+    line: &str,
     _held: &Held<'_>,
 ) -> Result<Typed> {
     own_folder(home, sous)?;
@@ -718,7 +709,7 @@ pub fn type_command(
         return Ok(Typed::Busy(Busy::Closed));
     };
     let agent = crate::sous::task_id(sous.name())?;
-    crate::screen::type_message(home, rex, &block, command, &agent)
+    crate::screen::type_message(home, rex, &block, line, &agent)
 }
 
 /// The sous-chef's folder, when it is this house's own: neither `sous/`
@@ -726,36 +717,16 @@ pub fn type_command(
 fn own_folder(home: &Home, sous: &Sous<'_>) -> Result<PathBuf> {
     let root = home.root().join("sous");
     let dir = sous.dir();
-    for path in [&root, &dir] {
-        match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                bail!(
-                    "{} is a link: kitchn types nothing through it",
-                    path.display()
-                )
+    if !crate::util::own_folder(home, [&root, &dir])? {
+        for path in [&root, &dir] {
+            match kitchn_core::private::create_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
             }
-            Ok(m) if !m.is_dir() => bail!("{} is not a folder", path.display()),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                kitchn_core::private::create_dir(path)
-                    .with_context(|| format!("creating {}", path.display()))?;
-            }
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
-    }
-    let house = home
-        .root()
-        .canonicalize()
-        .with_context(|| format!("resolving {}", home.root().display()))?;
-    let resolved = dir
-        .canonicalize()
-        .with_context(|| format!("resolving {}", dir.display()))?;
-    if !resolved.starts_with(&house) {
-        bail!(
-            "{} resolves outside the house ({}): kitchn types nothing into it",
-            dir.display(),
-            resolved.display()
-        );
+        // What was made meanwhile is looked at too.
+        crate::util::own_folder(home, [&root, &dir])?;
     }
     Ok(dir)
 }
@@ -919,7 +890,6 @@ fn last_look(home: &Home, sous: &Sous<'_>, key: &Key, patience: Duration) -> Res
         | Key::ContextDraft(_)
         | Key::Line(_)
         | Key::Message(_)
-        | Key::Todo(_)
         | Key::Question { .. } => return Ok(LastLook::Say(None)),
     };
     let began = Instant::now();
@@ -998,7 +968,6 @@ fn deliver(
         | Key::Line(_)
         | Key::CiFailed { .. }
         | Key::RunFailed { .. }
-        | Key::Todo(_)
         | Key::Question { .. } => None,
     };
     let typed = match key {
@@ -1013,7 +982,6 @@ fn deliver(
         | Key::Line(_)
         | Key::CiFailed { .. }
         | Key::RunFailed { .. }
-        | Key::Todo(_)
         | Key::Question { .. } => crate::screen::type_line(home, rex, block, &line.text),
     };
     let at = match typed {
@@ -1099,7 +1067,6 @@ fn record(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<()> {
         | Key::Line(_)
         | Key::CiFailed { .. }
         | Key::RunFailed { .. }
-        | Key::Todo(_)
         | Key::Question { .. } => Ok(()),
     }
 }
@@ -1152,10 +1119,6 @@ fn obsolete(home: &Home, sous: &Sous<'_>, key: &Key) -> Result<bool> {
                 .any(|q| q.n == *n && q.is_open());
             Ok(!open)
         }
-        // Ticked meanwhile: nothing left to do. A list that cannot be read
-        // keeps the line queued.
-        Key::Todo(id) => Ok(!crate::todo::is_open(home, sous.name(), *id)
-            .with_context(|| format!("to-do {id} stays queued"))?),
         Key::ContextDraft(name) => {
             let memory = crate::memory::open(home, sous.name())?;
             Ok(memory
@@ -1229,7 +1192,6 @@ mod tests {
             | Key::ContextDraft(_)
             | Key::Line(_)
             | Key::CiFailed { .. }
-            | Key::Todo(_)
             | Key::Question { .. } => Sender::Kitchn(Source::Heartbeat),
             Key::RunFailed { .. } => Sender::Kitchn(Source::Run),
         }
@@ -1316,7 +1278,6 @@ mod tests {
                 42,
                 "d4349a69aa",
             )),
-            Key::Todo("3".parse().unwrap_or_else(|e| unreachable!("{e}"))),
             Key::Question {
                 task: ok(TaskId::new("shop-i7").map_err(anyhow::Error::from)),
                 n: 3,

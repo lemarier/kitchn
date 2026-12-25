@@ -111,9 +111,9 @@ impl Request {
     }
 }
 
-/// Why a sous-chef is not compacted now.
+/// Why a sous-chef is not compacted now, or not at rest ([`busy`]).
 #[derive(Debug, Clone, PartialEq)]
-enum Wait {
+pub enum Wait {
     /// The owner turned it off.
     Off,
     /// Its agent has not said how full its context is since its last turn
@@ -199,11 +199,8 @@ fn decide(look: &Look<'_>) -> Option<Wait> {
             threshold: look.threshold,
         });
     }
-    if ended < started {
-        return Some(Wait::MidTurn);
-    }
-    if look.now.saturating_sub(ended) < QUIET.as_nanos() {
-        return Some(Wait::JustEnded);
+    if let Some(wait) = turn_waits(started, ended, look.now) {
+        return Some(wait);
     }
     if let Some(asked) = look.asked_at {
         // A request whose time does not read is one made just now.
@@ -213,6 +210,37 @@ fn decide(look: &Look<'_>) -> Option<Wait> {
         }
     }
     None
+}
+
+/// What its latest turn, started and ended at these times, says it waits for
+/// at `now`; `None`: that turn is well over.
+fn turn_waits(started: u128, ended: u128, now: u128) -> Option<Wait> {
+    if ended < started {
+        return Some(Wait::MidTurn);
+    }
+    (now.saturating_sub(ended) < QUIET.as_nanos()).then_some(Wait::JustEnded)
+}
+
+/// What is on its way to the sous-chef running as `id` in `block`, or shows
+/// there; `None`: nothing, its agent is at rest.
+fn rest_waits(
+    home: &Home,
+    rex: &RexCli,
+    sous: &Sous<'_>,
+    id: &TaskId,
+    block: Option<&BlockId>,
+) -> Result<Option<Wait>> {
+    let lines = crate::outbox::lines_waiting(sous)?;
+    if lines > 0 {
+        return Ok(Some(Wait::Lines(lines)));
+    }
+    if kitchn_core::questions_checked(home, id)?
+        .iter()
+        .any(|q| q.delivering)
+    {
+        return Ok(Some(Wait::Answer));
+    }
+    block.map_or(Ok(Some(Wait::Closed)), |b| pane_waits(rex, b))
 }
 
 /// What the pane says it waits for; `None`: its agent is at rest with an
@@ -230,6 +258,32 @@ fn pane_waits(rex: &RexCli, block: &BlockId) -> Result<Option<Wait>> {
         Screen::Free => None,
         Screen::Busy(busy) => Some(Wait::Pane(busy)),
     })
+}
+
+/// What keeps the sous-chef of `sous` busy: a turn that runs or ended a
+/// moment ago, a line or an answer on its way to it, or what its pane shows.
+/// `None`: it is at rest. Reads only.
+///
+/// # Errors
+/// When its records or its pane cannot be read.
+pub fn busy(home: &Home, rex: &RexCli, sous: &Sous<'_>) -> Result<Option<Wait>> {
+    if sous.is_off() {
+        return Ok(Some(Wait::Off));
+    }
+    let meta = crate::keepalive::record(sous)?;
+    let id = crate::sous::task_id(sous.name())?;
+    let started = crate::hook::last_prompt_at(home, &id);
+    let ended = crate::hook::last_turn(home, &id).map(|t| t.at);
+    let time = |at: Option<&str>| at.and_then(unix_nanos_from_utc);
+    let (Some(started), Some(ended)) = (time(started.as_deref()), time(ended.as_deref())) else {
+        return Ok(Some(Wait::MidTurn));
+    };
+    let now =
+        unix_nanos_from_utc(&kitchn_core::now_utc_millis()).context("the clock gives no time")?;
+    if let Some(wait) = turn_waits(started, ended, now) {
+        return Ok(Some(wait));
+    }
+    rest_waits(home, rex, sous, &id, meta.block.as_ref())
 }
 
 /// How full the context of the sous-chef running as `id` is, as its agent
@@ -280,20 +334,7 @@ fn examine(
     }) {
         return Ok(Err(wait));
     }
-    let lines = crate::outbox::lines_waiting(sous)?;
-    if lines > 0 {
-        return Ok(Err(Wait::Lines(lines)));
-    }
-    if kitchn_core::questions_checked(home, &id)?
-        .iter()
-        .any(|q| q.delivering)
-    {
-        return Ok(Err(Wait::Answer));
-    }
-    let Some(block) = &meta.block else {
-        return Ok(Err(Wait::Closed));
-    };
-    if let Some(wait) = pane_waits(rex, block)? {
+    if let Some(wait) = rest_waits(home, rex, sous, &id, meta.block.as_ref())? {
         return Ok(Err(wait));
     }
     let context = context.context("a context past the threshold was read")?;
@@ -331,7 +372,7 @@ fn compact(home: &Home, rex: &RexCli, sous: &Sous<'_>, threshold: u8) -> Result<
     // and the line is not typed twice.
     request.save(sous)?;
     let line = command(agent, &record, &handoff);
-    match crate::outbox::type_command(home, rex, sous, &line, &Held::by(&lock)) {
+    match crate::outbox::type_now(home, rex, sous, &line, &Held::by(&lock)) {
         Ok(Typed::Entered { .. }) => {
             let full = full(&request.context);
             say(
@@ -354,7 +395,7 @@ fn compact(home: &Home, rex: &RexCli, sous: &Sous<'_>, threshold: u8) -> Result<
 /// Says `text` of the `name` sous-chef where the owner sees it: the events
 /// of the board's System view, and its own activity. A failure goes to
 /// stderr too. Never fails the caller: these are records, not steps.
-fn say(home: &Home, name: &str, level: EventLevel, text: &str) {
+pub fn say(home: &Home, name: &str, level: EventLevel, text: &str) {
     let kind = match level {
         EventLevel::Info => ActivityKind::Event,
         EventLevel::Warn | EventLevel::Error => {

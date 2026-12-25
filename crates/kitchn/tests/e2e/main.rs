@@ -49,6 +49,7 @@ mod ssh_alias;
 mod stacks;
 mod subagents;
 mod sync;
+mod todo_next;
 mod trust;
 mod update;
 mod warm;

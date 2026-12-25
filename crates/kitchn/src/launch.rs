@@ -173,6 +173,14 @@ fn env_for_tab(home: &Home, tab: Tab, task_id: &str, cwd: &Path) -> Vec<(String,
     env.extend(git.env);
     config.extend(git.config);
     env.extend(git_config_env(&config));
+    match tab {
+        Tab::Worker => {
+            let (name, value) = crate::identity::UNSIGNED;
+            env.push((name.to_owned(), value.to_owned()));
+        }
+        // It makes no commits; what kitchn makes from its tab is signed.
+        Tab::SousChef => {}
+    }
 
     // lean debug (settings, or KR_LEAN_DEBUG=1): line tables instead of full debug info, the bulk of a dev
     // target/. Opt-in: a profile different from the main checkout's makes Cargo
@@ -1387,6 +1395,9 @@ mod tests {
         assert_eq!(count, Some(&("GIT_CONFIG_COUNT".into(), "3".into())));
         assert!(worker.contains(&("GIT_CONFIG_KEY_2".into(), "user.signingkey".into())));
         assert!(worker.contains(&("GIT_CONFIG_VALUE_2".into(), "key::ssh-ed25519 AAAA".into())));
+        // It commits as the project, unsigned; the sous-chef's tab signs.
+        let off = |env: &[(String, String)]| env.iter().any(|(k, _)| k == "GIT_CONFIG_PARAMETERS");
+        assert!(off(&worker) && !off(&sous_tab_env(&home, "shop-sous", &cwd)));
         // The sous-chef's agent, run as the sous-chef, keeps gh too.
         let task = kitchn_core::TaskId::new("shop-sous").unwrap_or_else(|e| unreachable!("{e}"));
         let agent = Worker::new(&task, kitchn_core::RunRole::SousChef, Agent::Claude, None);

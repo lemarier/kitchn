@@ -457,6 +457,10 @@ fn deliver_pending_in(home: &Home, rex: &RexCli) -> Result<Vec<(TaskId, Result<D
 /// `kitchn hold <task>`: finished inspections of the cook wait instead of
 /// going into its tab; `--off` lifts that and delivers the ones waiting.
 pub fn hold(off: bool, task: &str) -> Result<()> {
+    if off {
+        // What waited is delivered after the lifted hold is printed.
+        crate::pipe::outlive_reader();
+    }
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let mut failed = Vec::new();
@@ -572,6 +576,10 @@ fn du_kb(dir: &Path) -> u64 {
 /// Removes `target/` from kitchn's worktrees whose worker is not running.
 /// Preview unless `confirm`.
 pub fn clean(confirm: bool) -> Result<()> {
+    if confirm {
+        // Every worktree's, whoever reads about the first.
+        crate::pipe::outlive_reader();
+    }
     clean_in(&Home::from_env()?, &RexCli::from_env(), confirm)
 }
 
@@ -675,6 +683,8 @@ fn clean_in(home: &Home, rex: &RexCli, confirm: bool) -> Result<()> {
 /// `kitchn protect`: keeps a task's worktree (and its build output) from
 /// dishwash and clean until the owner decides on it; `--off` lifts that.
 pub fn protect(off: bool, ids: &[String]) -> Result<()> {
+    // Every task named, whoever reads about the first.
+    crate::pipe::outlive_reader();
     protect_in(&Home::from_env()?, off, ids)
 }
 

@@ -584,6 +584,8 @@ pub(crate) fn cook_worker(
 
 /// `kitchn cook`.
 pub fn run_cook(args: &CookArgs<'_>) -> Result<()> {
+    // Its tab is made ready after it is printed.
+    crate::pipe::outlive_reader();
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let repo = Repo::resolve(args.dir)?;

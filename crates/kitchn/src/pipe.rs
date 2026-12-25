@@ -59,6 +59,33 @@ pub fn err(text: fmt::Arguments<'_>) {
     }
 }
 
+/// Stdout for what writes to an [`io::Write`]: as [`out`], a write nobody
+/// can read is lost once [`outlive_reader`] was called.
+pub struct Out;
+
+impl io::Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes).map(|()| bytes.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        lost_or(io::stdout().write_all(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        lost_or(io::stdout().flush())
+    }
+}
+
+/// `done`, or fine whatever it is once [`outlive_reader`] was called.
+fn lost_or(done: io::Result<()>) -> io::Result<()> {
+    if OUTLIVES.load(Ordering::Relaxed) {
+        Ok(())
+    } else {
+        done
+    }
+}
+
 /// The status a shell gives a writer that a closed pipe stopped (128 + SIGPIPE).
 pub const CLOSED: u8 = 141;
 

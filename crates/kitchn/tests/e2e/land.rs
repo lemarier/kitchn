@@ -871,3 +871,22 @@ fn checks_that_read_the_owners_files_do_not_land() {
     land().ok("kitchn land, in the sandbox");
     assert_eq!(origin_main(&k), head);
 }
+
+#[test]
+fn a_landing_nobody_reads_marks_the_cook_done_and_closes_its_tab() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade("Verdict: pass"));
+    let (id, head) = cooked(&k);
+    let tab = block_of(&k, &id);
+    review(&k, &id, &head);
+
+    assert_eq!(k.kitchn_unread(&["land", &id]), Some(0));
+    assert_eq!(origin_main(&k), head);
+    let cook = k.task(&id);
+    assert_eq!(
+        cook["done"]["why"],
+        format!("landed {} on main", head.get(..12).unwrap_or_default())
+    );
+    assert!(k.pane(&tab).is_none(), "the cook's tab closed");
+}

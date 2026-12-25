@@ -1325,3 +1325,30 @@ fn a_merged_pull_request_settles_its_review() {
             .is_some_and(|w| w.contains("merged"))
     );
 }
+
+#[test]
+fn a_queue_nobody_reads_starts_at_once() {
+    let k = Kitchen::on_github();
+    k.start();
+    let work = workbench(&k);
+    let mut pulls = Vec::new();
+    for (number, branch) in [(604, "ana/a"), (700, "ana/b")] {
+        let file = format!("{number}.txt");
+        let head = commit(&k, &work, branch, "main", &file, "change\n");
+        publish(&k, &work, number, branch, &head);
+        pulls.push(pr(number, &head, branch, "main", ""));
+    }
+    serve(&k, &pulls);
+    claude_usage(&k, 50.0);
+
+    let queue = ["expedite", "604", "700", "--agent", "claude"];
+    assert_eq!(k.kitchn_unread(&queue), Some(0));
+    let mut started = wait_for("both reviewers", || {
+        let runs = reviewed(&k);
+        (runs.len() >= 2).then_some(runs)
+    });
+    started.sort_unstable();
+    assert_eq!(started, [604, 700]);
+    let shown = k.kitchn(&["expedite"]).ok("the queue");
+    assert_eq!(shown.stdout.trim(), "no reviews queued");
+}

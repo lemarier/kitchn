@@ -1368,11 +1368,16 @@ enum SousAction {
 
 /// `kitchn souschef`.
 fn souschef(action: Option<SousAction>, dir: &std::path::Path, force: bool) -> Result<()> {
-    match action.unwrap_or(SousAction::Ensure {
+    let action = action.unwrap_or(SousAction::Ensure {
         all: false,
         closed: None,
         cause: None,
-    }) {
+    });
+    if let SousAction::Ensure { .. } = action {
+        // `kitchn update` runs it with its own output, which may be closed.
+        pipe::outlive_reader();
+    }
+    match action {
         SousAction::Ensure {
             all: true, closed, ..
         } => keepalive::ensure_all(closed.as_deref()),

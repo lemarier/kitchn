@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::{Kitchen, wait_for};
+use crate::harness::{Kitchen, read_json, unread, wait_for};
 
 /// The plan's issues, as the gardener writes them.
 const ISSUES: &str = r#"[
@@ -331,4 +331,64 @@ fn the_owners_palette_pick_asks_on_the_board_like_the_gardener() {
         "{}",
         late.stderr
     );
+}
+
+/// The record `kitchn plan issues --create` keeps of what it created.
+fn created(k: &Kitchen, id: &str) -> Value {
+    read_json(
+        &k.kr_home()
+            .join("tasks")
+            .join(id)
+            .join("issues-created.json"),
+    )
+}
+
+#[test]
+fn every_approved_issue_is_created_and_recorded_when_nobody_reads() {
+    let k = Kitchen::on_github();
+    let id = gardener(&k, true);
+    owner_answers(&k, &id, "1", "do all of it");
+
+    let create = ["plan", "issues", &id, "--create"];
+    assert_eq!(unread(k.cmd().env("KR_TASK", &id).args(create)), Some(0));
+    let record = created(&k, &id);
+    let numbers: Vec<&Value> = record["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| &i["number"])
+        .collect();
+    assert_eq!(numbers, [&json!(1001), &json!(1002)], "{record}");
+    assert_eq!(
+        record["tracking"], "https://github.com/acme/shop/issues/1003",
+        "{record}"
+    );
+    assert_eq!(writes(&k).len(), 6, "the links too: {:?}", writes(&k));
+}
+
+#[test]
+fn an_issue_that_cannot_be_recorded_is_named_and_not_printed_as_created() {
+    let k = Kitchen::on_github();
+    let id = gardener(&k, true);
+    owner_answers(&k, &id, "1", "do all of it");
+    // As the host creates the issue, a folder takes the record's place: an
+    // issue printed before it is recorded would be on stdout.
+    let record = k
+        .kr_home()
+        .join("tasks")
+        .join(&id)
+        .join("issues-created.json");
+    let url = "https://github.com/acme/shop/issues/1001";
+    let at = record.display();
+    k.fake_program(
+        "gh",
+        &format!("[ \"$1 $2\" = 'issue create' ] && rm '{at}' && mkdir '{at}' && echo '{url}'"),
+    );
+
+    let run = k.kitchn_as(&id, &["plan", "issues", &id, "--create"]);
+    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    assert!(record.is_dir(), "the host was asked");
+    assert_eq!(run.stdout, "");
+    let named = format!("created #1001 ({url}), but it is not recorded");
+    assert!(run.stderr.contains(&named), "{}", run.stderr);
 }

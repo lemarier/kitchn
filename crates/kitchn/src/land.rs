@@ -1867,6 +1867,9 @@ pub fn run(args: &LandArgs) -> Result<()> {
         return run_commits(&home, first, args.onto.as_deref(), &policy, &env);
     }
     refuse_stacked(&cooks, args.onto.as_deref())?;
+    // Once pushed, each cook is marked done and its tabs closed; a send back
+    // reaches its sous-chef. Neither waits on who reads this.
+    crate::pipe::outlive_reader();
     let _landing = landing_lock(&home, &project)?;
     let cooks = read_again(&home, &cooks, args.onto.as_deref())?;
     let how = crate::headless::Watch {

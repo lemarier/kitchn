@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::land_checks::{self, Commit};
 use crate::rebase::Sign;
+use crate::sandbox::{Places, Sandbox};
 
 mod batch;
 mod commits;
@@ -99,9 +100,11 @@ pub struct Policy {
     /// The check every commit passes before the pass
     /// (`commitCheckCommand`; see [`commits`]).
     pub commit_check: Option<String>,
-    /// The environment the checks start from: `kitchn land`'s own. The
-    /// checks get it without kitchn's variables (see [`check_env`]).
+    /// The environment the checks start from: `kitchn land`'s own, of which
+    /// they get what [`crate::sandbox`] allows.
     pub env: Vec<(OsString, OsString)>,
+    /// The program that puts the checks in their sandbox.
+    pub sandbox: PathBuf,
     /// The sous-chef's reason to land over the pass (`--decided`), once the
     /// pass has spent its send backs on the task.
     pub decided: Option<String>,
@@ -110,45 +113,6 @@ pub struct Policy {
     pub until: Instant,
 }
 
-/// `ambient` without what kitchn and its panes set: every `KR_*`, `REX_*`
-/// and `KITCHN_*` variable, the account's `GIT_CONFIG_*` credential
-/// settings, the agents' config homes, and anything that would point git
-/// away from the clean checkout. What names the terminal or agent session
-/// goes too: a pass is kept under a hash of the rest, and one from a cook's
-/// session must count in the sous-chef's. `PATH`, `HOME`, the toolchain's
-/// variables and the rest stay: the checks run as in a plain terminal,
-/// never against the caller's task or kitchn home.
-fn check_env(ambient: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
-    const PREFIXES: &[&str] = &["KR_", "REX_", "KITCHN_", "GIT_CONFIG_", "CLAUDE_CODE_"];
-    const NAMES: &[&str] = &[
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "CLAUDE_CONFIG_DIR",
-        "CLAUDE_EFFORT",
-        "CLAUDE_PID",
-        "CLAUDECODE",
-        "AI_AGENT",
-        "CODEX_HOME",
-        "OSC7577_TOKEN",
-        "PWD",
-        "OLDPWD",
-        "SHLVL",
-        "_",
-    ];
-    const SESSION: &str = "_SESSION_ID";
-    ambient
-        .iter()
-        .filter(|(name, _)| {
-            let name = name.to_string_lossy();
-            !PREFIXES.iter().any(|p| name.starts_with(p))
-                && !NAMES.contains(&name.as_ref())
-                && !name.ends_with(SESSION)
-        })
-        .cloned()
-        .collect()
-}
 /// What the last landing pushed.
 const LANDED: &str = "landed";
 
@@ -615,15 +579,13 @@ impl Drop for Scratch {
     }
 }
 
-/// `rustc -V` in `dir` with the checks' environment, or why it gave
-/// nothing: part of what a passing run is kept under.
-fn rustc_version(dir: &Path, env: &[(OsString, OsString)], limit: Duration) -> String {
+/// `rustc -V` in the checkout, in its sandbox as the checkout can name its
+/// own compiler, or why it gave nothing: part of what a passing run is kept
+/// under.
+fn rustc_version(sandbox: &Sandbox, limit: Duration) -> String {
     let mut cmd = Command::new("rustc");
-    cmd.arg("-V")
-        .env_clear()
-        .envs(env.iter().cloned())
-        .current_dir(dir);
-    match kitchn_core::child::output(&mut cmd, limit) {
+    cmd.arg("-V");
+    match kitchn_core::child::output(&mut sandbox.command(&cmd), limit) {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
         Ok(out) => format!("rustc -V failed ({})", out.status),
         Err(e) => format!("no rustc ({})", e.kind()),
@@ -632,11 +594,11 @@ fn rustc_version(dir: &Path, env: &[(OsString, OsString)], limit: Duration) -> S
 
 /// What a run of `command` in the checkout `scratch` depends on: its
 /// workspace stamp ([`crate::check_runs::stamp`]), the command, `rustc -V`
-/// there, `Cargo.lock`'s blob and the environment it runs with.
+/// there, `Cargo.lock`'s blob and the sandbox it runs in.
 fn check_inputs(
     scratch: &Path,
     command: String,
-    env: &[(OsString, OsString)],
+    sandbox: &Sandbox,
     limit: Duration,
 ) -> Result<crate::check_runs::CheckInputs> {
     let tree = crate::check_runs::stamp(scratch)?;
@@ -649,9 +611,9 @@ fn check_inputs(
     Ok(crate::check_runs::CheckInputs {
         tree,
         command,
-        rustc: rustc_version(scratch, env, limit),
+        rustc: rustc_version(sandbox, limit),
         lockfile,
-        env: crate::check_runs::env_hash(scratch, env)?,
+        env: crate::check_runs::env_hash(scratch, &sandbox.inputs())?,
     })
 }
 
@@ -675,6 +637,8 @@ struct Run<'a> {
     log: &'a Path,
     /// A variable it gets, over the environment's.
     set: Option<(&'a str, &'a OsStr)>,
+    /// A folder beside the checkout it builds in.
+    build: Option<&'a Path>,
 }
 
 /// What a task's check runs share: where they run and are kept, what they
@@ -685,8 +649,11 @@ struct Checks<'a> {
     task: &'a TaskId,
     /// A worktree of its repository.
     wt: &'a Path,
-    /// The caller's environment; the checks get [`check_env`] of it.
+    /// The caller's environment; the checks get what [`crate::sandbox`]
+    /// allows of it.
     env: &'a [(OsString, OsString)],
+    /// See [`Policy::sandbox`].
+    sandbox: &'a Path,
     until: Instant,
 }
 
@@ -746,6 +713,7 @@ impl Checks<'_> {
             said,
             log: &dir.with_extension("log"),
             set: documents.map(|base| (docs::BASE, OsStr::new(base))),
+            build: None,
         };
         self.run_in(&scratch, head, run)
     }
@@ -760,16 +728,34 @@ impl Checks<'_> {
     ) -> std::result::Result<ChecksPassed, NotPassed> {
         let Run {
             what,
-            mut cmd,
+            cmd,
             said,
             log,
             set,
+            build,
         } = run;
         let unknown = |did: &str, e: &anyhow::Error| {
             NotPassed::Unknown(format!("{what} {did} on {}: {e:#}", short(head)))
         };
-        let clean_env = check_env(self.env);
-        let inputs = check_inputs(&scratch.dir, said, &clean_env, self.left())
+        let places = Places {
+            checkout: &scratch.dir,
+            build,
+            kitchn: self.home.root(),
+        };
+        let late = || {
+            NotPassed::Unknown(format!(
+                "{what} still ran on {} when the landing's time was up (landMinutes), and were stopped: nothing is known about it",
+                short(head)
+            ))
+        };
+        let sandbox = Sandbox::new(self.sandbox, places, self.env, self.left()).map_err(|e| {
+            if self.left().is_zero() {
+                late()
+            } else {
+                unknown("could not run", &e)
+            }
+        })?;
+        let inputs = check_inputs(&scratch.dir, said, &sandbox, self.left())
             .map_err(|e| unknown("could not run", &e))?;
         if let Some(run) = crate::check_runs::passed(self.home, &inputs) {
             eprintln!("kitchn: {}: {}", short(head), run.said());
@@ -781,28 +767,26 @@ impl Checks<'_> {
             scratch.dir.display(),
             log.display()
         );
-        cmd.env_clear()
-            .envs(clean_env.iter().cloned())
-            .envs(set)
-            .current_dir(&scratch.dir);
+        let mut cmd = sandbox.command(&cmd);
+        cmd.envs(set);
         let ended = crate::bounded::logged(&mut cmd, log, self.until)
             .map_err(|e| unknown("could not run", &e))?;
         match ended {
             crate::bounded::Ended::Exited(status) if status.success() => {}
             crate::bounded::Ended::Exited(status) => {
                 let end = crate::bounded::tail(log);
+                let hint = if end.contains("Operation not permitted") {
+                    " (they run in a sandbox: no logins, sockets or other files of the owner's, and writes only to the checkout, caches and temporary folders)"
+                } else {
+                    ""
+                };
                 return Err(NotPassed::Failed(format!(
-                    "{what} failed on {} ({status}); the end of the output, all of it in {}:\n{end}",
+                    "{what} failed on {} ({status}){hint}; the end of the output, all of it in {}:\n{end}",
                     short(head),
                     log.display()
                 )));
             }
-            crate::bounded::Ended::OutOfTime => {
-                return Err(NotPassed::Unknown(format!(
-                    "{what} still ran on {} when the landing's time was up (landMinutes), and were stopped: nothing is known about it",
-                    short(head)
-                )));
-            }
+            crate::bounded::Ended::OutOfTime => return Err(late()),
         }
         // A run that changed what it checked proves nothing about the head.
         let after = crate::check_runs::stamp(&scratch.dir)
@@ -1300,6 +1284,7 @@ fn fixed_checks(
         task: &cook.id,
         wt: &wt,
         env: &policy.env,
+        sandbox: &policy.sandbox,
         until: policy.until,
     };
     let shas: Vec<&str> = commits.iter().map(|c| c.sha.as_str()).collect();
@@ -1878,6 +1863,7 @@ pub fn run(args: &LandArgs) -> Result<()> {
         check_command: config.check_command.clone(),
         commit_check: config.commit_check_command.clone(),
         env: std::env::vars_os().collect(),
+        sandbox: crate::sandbox::program(),
         decided: args.decided.clone(),
         until: Instant::now() + Duration::from_secs(u64::from(config.land_minutes) * 60),
     };
@@ -1933,7 +1919,7 @@ pub fn run(args: &LandArgs) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::BTreeMap;
 
     use kitchn_core::{Agent, Role};
@@ -2078,9 +2064,16 @@ mod tests {
             check_command: Some("test -f basket.txt".into()),
             commit_check: None,
             env: plain_env(),
+            sandbox: stand_in(),
             decided: None,
             until: later(),
         }
+    }
+
+    /// Runs the checks without a sandbox, for tests of anything else: they
+    /// may themselves run inside one, which cannot hold another.
+    pub fn stand_in() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sandbox-exec")
     }
 
     /// A deadline no test reaches.
@@ -2885,7 +2878,7 @@ mod tests {
     /// Runs the checks on the head with `command`, which counts its runs
     /// in `count` outside the checkout.
     fn checks_at(k: &Kit, command: &str) -> std::result::Result<ChecksPassed, NotPassed> {
-        checks_with(k, command, &[], later())
+        checks_with(k, command, &plain_env(), later())
     }
 
     fn checks_with(
@@ -2899,6 +2892,7 @@ mod tests {
             task: &k.cook.id,
             wt: &k.wt,
             env,
+            sandbox: &stand_in(),
             until,
         }
         .repository(&k.head(), Some(command), None)
@@ -2919,7 +2913,7 @@ mod tests {
         assert!(why.contains("the checks failed on"), "{why}");
         assert!(why.ends_with("first\nBROKEN-HERE"), "{why}");
         // The time is up before they start: nothing is known, nothing kept.
-        let late = checks_with(&k, "sleep 600", &[], Instant::now());
+        let late = checks_with(&k, "sleep 600", &plain_env(), Instant::now());
         assert!(
             matches!(&late, Err(NotPassed::Unknown(w)) if w.contains("time was up")),
             "{late:?}"
@@ -2937,7 +2931,14 @@ mod tests {
             matches!(&late, Err(NotPassed::Unknown(w)) if w.contains("just did not run")),
             "{late:?}"
         );
-        assert!(rustc_version(&k.wt, &plain_env(), Duration::ZERO).starts_with("no rustc"));
+        let places = Places {
+            checkout: &k.wt,
+            build: None,
+            kitchn: k.home.root(),
+        };
+        let sandbox = Sandbox::new(&stand_in(), places, &plain_env(), Duration::from_secs(60))
+            .unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(rustc_version(&sandbox, Duration::ZERO).starts_with("no rustc"));
     }
 
     #[test]
@@ -3055,18 +3056,22 @@ mod tests {
     fn a_changed_check_environment_runs_the_checks_again() {
         let k = Kit::new();
         let (command, count) = counted(&k);
-        let run = |keep: &str| checks_with(&k, &command, &pairs(&[("KEEP_ME", keep)]), later());
+        let with = |vars: &[(&str, &str)]| {
+            let mut env = plain_env();
+            env.extend(pairs(vars));
+            checks_with(&k, &command, &env, later())
+        };
+        let run = |flags: &str| with(&[("RUSTFLAGS", flags)]);
         assert_eq!(run("yes"), Ok(ChecksPassed::Ran));
         assert!(matches!(run("yes"), Ok(ChecksPassed::Cached(_))));
         assert_eq!(run("no"), Ok(ChecksPassed::Ran), "another value");
         assert_eq!(runs_in(&count), 2);
         // Another agent session is the same environment.
-        let elsewhere = pairs(&[
-            ("KEEP_ME", "no"),
+        let again = with(&[
+            ("RUSTFLAGS", "no"),
             ("CLAUDE_CODE_SESSION_ID", "another"),
             ("SHLVL", "7"),
         ]);
-        let again = checks_with(&k, &command, &elsewhere, later());
         assert!(matches!(again, Ok(ChecksPassed::Cached(_))), "{again:?}");
         assert_eq!(runs_in(&count), 2);
     }
@@ -3109,12 +3114,12 @@ mod tests {
             ("KR_TASK", "sentinel-task"),
             ("KR_HOME", "/sentinel/kr-home"),
             ("REX_BLOCK", "block:sentinel"),
-            ("KEEP_ME", "kept"),
+            ("RUSTFLAGS", "kept"),
         ]));
         // The variables are gone, not empty; the rest is there.
         let clean = Policy {
             check_command: Some(
-                r#"test -z "${KR_TASK+x}" && test -z "${KR_HOME+x}" && test -z "${REX_BLOCK+x}" && test "$KEEP_ME" = kept && test -n "$PATH" && test -n "$HOME""#
+                r#"test -z "${KR_TASK+x}" && test -z "${KR_HOME+x}" && test -z "${REX_BLOCK+x}" && test "$RUSTFLAGS" = kept && test -n "$PATH" && test -n "$HOME""#
                     .into(),
             ),
             env: env.clone(),
@@ -3137,55 +3142,76 @@ mod tests {
     }
 
     #[test]
-    fn check_env_drops_what_kitchn_sets_and_keeps_the_toolchain() {
-        let ambient = pairs(&[
-            ("KR_TASK", "t"),
-            ("KR_HOME", "/h"),
-            ("KR_PATH", "/p"),
-            ("KR_GH_DIR", "/g"),
-            ("REX_BLOCK", "block:1"),
-            ("REX_SERVER", "unix:///s"),
-            ("KITCHN_UPDATE_SNAPSHOTS", "1"),
-            ("GIT_CONFIG_COUNT", "2"),
-            ("GIT_CONFIG_KEY_0", "credential.helper"),
-            ("GIT_DIR", "/elsewhere/.git"),
-            ("GIT_WORK_TREE", "/elsewhere"),
-            ("GIT_INDEX_FILE", "/elsewhere/index"),
-            ("CLAUDE_CONFIG_DIR", "/c"),
-            ("CODEX_HOME", "/x"),
-            ("CLAUDE_CODE_SESSION_ID", "s"),
-            ("CLAUDECODE", "1"),
-            ("TERM_SESSION_ID", "w0t0"),
-            ("SHLVL", "3"),
-            ("PWD", "/w"),
-            ("_", "/usr/bin/env"),
-            ("PATH", "/usr/bin"),
-            ("HOME", "/Users/a"),
-            ("CARGO_HOME", "/Users/a/.cargo"),
-            ("RUSTUP_TOOLCHAIN", "stable"),
-            ("RUSTFLAGS", "-D warnings"),
-            ("GIT_AUTHOR_NAME", "A"),
-            ("KRILL", "not a prefix match"),
-            ("LANG", "en_CA.UTF-8"),
-        ]);
-        let kept: Vec<String> = check_env(&ambient)
-            .into_iter()
-            .map(|(n, _)| n.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            kept,
-            [
-                "PATH",
-                "HOME",
-                "CARGO_HOME",
-                "RUSTUP_TOOLCHAIN",
-                "RUSTFLAGS",
-                "GIT_AUTHOR_NAME",
-                "KRILL",
-                "LANG"
-            ]
+    fn checks_in_the_real_sandbox_read_no_login_of_the_owner() {
+        let k = Kit::new();
+        let before = k.remote_main();
+        let owner = k.remote.with_file_name("owner");
+        fs::create_dir_all(&owner).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(owner.join(".netrc"), "synthetic\n").unwrap_or_else(|e| unreachable!("{e}"));
+        let with = |command: &str| Policy {
+            check_command: Some(command.into()),
+            env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), owner.clone().into()),
+            ],
+            sandbox: crate::sandbox::SEATBELT.into(),
+            ..policy()
+        };
+        let out = land_with(&k, &with("cat \"$HOME/.netrc\""));
+        let Outcome::Refused(why) = &out else {
+            unreachable!("{out:?}")
+        };
+        let why = why.join("\n");
+        assert_eq!(k.remote_main(), before);
+        if !crate::sandbox::tests::can_apply() {
+            assert!(why.contains("the sandbox could not be applied"), "{why}");
+            return;
+        }
+        assert!(why.contains("they run in a sandbox"), "{why}");
+        assert!(why.contains(".netrc: Operation not permitted"), "{why}");
+        // Its control: the same landing without the read.
+        let out = land_with(&k, &with("test -f basket.txt"));
+        assert!(matches!(out, Outcome::Landed(_)), "{out:?}");
+    }
+
+    #[test]
+    fn a_sandbox_that_cannot_be_applied_refuses_and_pushes_nothing() {
+        let k = Kit::new();
+        let before = k.remote_main();
+        let broken = k.remote.with_file_name("broken");
+        crate::test_exe::write(
+            &broken,
+            "#!/bin/sh\necho 'sandbox_apply: Operation not permitted' >&2\nexit 71\n",
         );
-        assert!(check_env(&[]).is_empty());
+        for (program, reason) in [
+            (broken, "sandbox_apply: Operation not permitted"),
+            ("/no/such/sandbox-exec".into(), "/no/such/sandbox-exec"),
+        ] {
+            let out = land_with(
+                &k,
+                &Policy {
+                    sandbox: program,
+                    ..policy()
+                },
+            );
+            assert!(
+                matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("the sandbox could not be applied") && w.contains(reason))),
+                "{out:?}"
+            );
+            assert_eq!(k.remote_main(), before);
+        }
+        // A toolchain's folder that would open the home.
+        let mut open = policy();
+        let home = open.env.iter().find(|(n, _)| n == "HOME").cloned();
+        let (_, home) = home.unwrap_or_else(|| unreachable!("the tests have a HOME"));
+        open.env.push(("RUSTUP_HOME".into(), home));
+        let out = land_with(&k, &open);
+        assert!(
+            matches!(&out, Outcome::Refused(w) if w.iter().any(|w| w.contains("RUSTUP_HOME is "))),
+            "{out:?}"
+        );
+        assert_eq!(k.remote_main(), before);
+        assert!(!k.home.root().join("checks").exists(), "nothing recorded");
     }
 
     #[test]

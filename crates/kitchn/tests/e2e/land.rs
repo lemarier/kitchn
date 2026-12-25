@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::harness::{Kitchen, wait_for};
+use crate::harness::{Kitchen, Run, wait_for};
 
 const TASK: &str = "Add a basket to the shop";
 
@@ -812,4 +812,62 @@ fn a_landing_keeps_a_tab_that_would_lose_something_and_lands_anyway() {
         )),
         "{out}"
     );
+}
+
+/// The system's own sandbox, which the kitchen otherwise stands in for.
+const SEATBELT: &str = "/usr/bin/sandbox-exec";
+
+/// Whether it can be applied here: not off macOS, nor in a test that runs
+/// inside one.
+fn can_sandbox() -> bool {
+    Command::new(SEATBELT)
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn checks_that_read_the_owners_files_do_not_land() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&brigade("Verdict: pass"));
+    let (id, head) = cooked(&k);
+    let before = origin_main(&k);
+    review(&k, &id, &head);
+    std::fs::write(k.root().join("home/.netrc"), "synthetic\n")
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let land = || {
+        let out = k
+            .cmd()
+            .env("KITCHN_SANDBOX_EXEC", SEATBELT)
+            .args(["land", &id])
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        Run::from(&out)
+    };
+
+    check_with(&k, "cat \"$HOME/.netrc\"");
+    let run = land();
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+    assert_eq!(origin_main(&k), before, "nothing was pushed");
+    check_with(&k, "test -f basket.txt");
+    if !can_sandbox() {
+        // Nothing runs unprotected: a check that would pass is refused too.
+        let run = land();
+        assert_eq!(run.code, Some(1), "{}", run.stdout);
+        assert!(
+            run.stderr.contains("the sandbox could not be applied"),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(origin_main(&k), before);
+        return;
+    }
+    assert!(
+        run.stderr.contains(".netrc: Operation not permitted"),
+        "{}",
+        run.stderr
+    );
+    land().ok("kitchn land, in the sandbox");
+    assert_eq!(origin_main(&k), head);
 }

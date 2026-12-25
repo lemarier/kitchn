@@ -138,9 +138,8 @@ impl Checks<'_> {
     /// Runs the per-commit check on each of `commits` (full hashes, oldest
     /// first) in one of `checkouts`, which moves from commit to commit, its
     /// ignored build output kept between them. [`RUST`] builds in a folder
-    /// beside it, whatever the repository ignores or the caller's
-    /// `CARGO_TARGET_DIR` is, and skips a commit of documents. A pass is kept by the
-    /// commit's tree, as [`Checks::repository`]'s is. Stops at the first
+    /// beside it, whatever the repository ignores, and skips a
+    /// commit of documents. A pass is kept by the commit's tree, as [`Checks::repository`]'s is. Stops at the first
     /// commit that does not pass, naming it.
     pub(super) fn commits(
         &self,
@@ -186,6 +185,7 @@ impl Checks<'_> {
                 set: setting
                     .is_none()
                     .then_some(("CARGO_TARGET_DIR", target.as_os_str())),
+                build: setting.is_none().then_some(target.as_path()),
             };
             match self.run_in(scratch, sha, run) {
                 Ok(ChecksPassed::Ran) => passed.ran = passed.ran.saturating_add(1),
@@ -302,7 +302,7 @@ pub(super) fn check_branch(
 #[cfg(test)]
 mod tests {
     use super::super::Outcome;
-    use super::super::tests::{Kit, counted, land_in, later, plain_env, policy, runs_in};
+    use super::super::tests::{Kit, counted, land_in, later, plain_env, policy, runs_in, stand_in};
     use super::*;
 
     const WHY: &str = "\n\nShoppers asked for it.";
@@ -417,6 +417,7 @@ mod tests {
             task: &k.cook.id,
             wt: &k.wt,
             env: &env,
+            sandbox: &stand_in(),
             until: later(),
         };
         let root = k.home.root().join("checkouts");
@@ -463,6 +464,7 @@ mod tests {
             task: &k.cook.id,
             wt: &k.wt,
             env: &env,
+            sandbox: &stand_in(),
             until: later(),
         };
         let checkouts = Checkouts::new(k.home.root().join("checkouts"), 2);
@@ -489,7 +491,7 @@ mod tests {
     fn the_built_in_check_builds_beside_the_checkout_whatever_the_caller_set() {
         let k = Kit::new();
         let sha = k.commit("Cargo.toml", "", &format!("build: add a crate{WHY}"));
-        let bin = k.home.root().join("bin");
+        let bin = k.remote.with_file_name("bin");
         std::fs::create_dir_all(&bin).unwrap_or_else(|e| unreachable!("{e}"));
         let seen = k.home.root().join("seen");
         crate::test_exe::write(
@@ -501,6 +503,7 @@ mod tests {
         );
         let env: Vec<_> = [
             ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
+            ("HOME", k.wt.display().to_string()),
             ("CARGO_TARGET_DIR", "/elsewhere".to_owned()),
         ]
         .into_iter()
@@ -511,6 +514,7 @@ mod tests {
             task: &k.cook.id,
             wt: &k.wt,
             env: &env,
+            sandbox: &stand_in(),
             until: later(),
         };
         let root = k.home.root().join("checkouts");
@@ -523,8 +527,8 @@ mod tests {
             [&ours, &ours],
             "fmt, check"
         );
-        // The project's own command keeps the caller's.
-        let own = "test \"$CARGO_TARGET_DIR\" = /elsewhere";
+        // The project's own command builds where it says, not the caller.
+        let own = "test -z \"${CARGO_TARGET_DIR+x}\"";
         assert!(checks.commits(&checkouts, &[&sha], Some(own)).is_ok());
     }
 
@@ -533,16 +537,19 @@ mod tests {
         let k = Kit::new();
         let code = k.commit("Cargo.toml", "", &format!("build: add a crate{WHY}"));
         let docs = k.commit("README.md", "hours\n", &format!("docs: add the hours{WHY}"));
-        let bin = k.home.root().join("bin");
+        let bin = k.remote.with_file_name("bin");
         std::fs::create_dir_all(&bin).unwrap_or_else(|e| unreachable!("{e}"));
         // A build that fails: it must not run for the documents.
         crate::test_exe::write(&bin.join("cargo"), "#!/bin/sh\nexit 7\n");
         let policy = |setting: Option<&str>| Policy {
             commit_check: setting.map(str::to_owned),
-            env: vec![(
-                "PATH".into(),
-                format!("{}:/usr/bin:/bin", bin.display()).into(),
-            )],
+            env: vec![
+                (
+                    "PATH".into(),
+                    format!("{}:/usr/bin:/bin", bin.display()).into(),
+                ),
+                ("HOME".into(), k.wt.clone().into()),
+            ],
             ..policy()
         };
         let run = |setting| {

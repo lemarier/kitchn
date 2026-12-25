@@ -281,8 +281,8 @@ Then: the branch's tree is the reviewed one, for this branch and
 repository, which only the project's sous-chef records, from its own pane,
 with `--reviewed`; no commit already pushed was rewritten; and
 the repository's checks pass, run by kitchn once the pass is over, in a clean
-checkout of what would be pushed,
-without kitchn's `KR_*` and `REX_*` variables (`just check` when the justfile has it, else `checkCommand`; with neither,
+checkout of what would be pushed, in a sandbox that keeps your logins, Keychain and
+agents' sockets out of reach and passes on a short list of variables (`just check` when the justfile has it, else `checkCommand`; with neither,
 or a justfile `just` cannot read, nothing lands). When all that lands changes only documents (`*.md`, `*.mdx`, none
 below `crates/` or named by a Rust file or a `Cargo.toml`), `just check-docs` runs instead if the justfile has it, with
 `CHECK_BASE` set to the commit the change starts from. Report text is never taken for a result. Each refusal names

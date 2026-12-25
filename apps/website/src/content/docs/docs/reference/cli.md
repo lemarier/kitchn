@@ -346,6 +346,10 @@ A fresh agent fixes a cook's branch from inspections, a review, pull request
 threads or your note. At most two rounds without `--again`, and three on
 the pull request's reviews.
 
+When the house has no room for another agent, a cook that is done and idle at
+its prompt takes the round itself, in its own tab. `--quick`, or `--agent`
+with another agent than the cook's, waits for room instead.
+
 ```sh
 kitchn fix [options] <task>
 ```

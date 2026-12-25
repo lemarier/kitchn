@@ -394,12 +394,14 @@ enum Command {
         json: bool,
     },
     /// A fresh agent fixes a cook's branch from inspections, a review, PR
-    /// threads or your note (at most two rounds without --again).
+    /// threads or your note (at most two rounds without --again). When the
+    /// house is full, a cook idle at its prompt takes the round itself.
     Fix {
         #[command(flatten)]
         args: fix::FixArgs,
         /// Start now even when the house is full (the owner and sous-chef
-        /// only; without it, a full house queues it).
+        /// only; without it, a full house queues it, or gives it to the
+        /// cook when that is idle at its prompt).
         #[arg(long)]
         now: bool,
     },
@@ -1829,8 +1831,16 @@ fn run(mut cli: Cli) -> Result<()> {
         Command::Cook(flags) => flags.from.as_deref(),
         _ => None,
     };
-    match queue::admit(kind, now, subject, from)? {
+    let idle_cook = |home: &kitchn_core::Home| match &cli.command {
+        Command::Fix { args, .. } => fix::idle_cook(home, args),
+        _ => Ok(false),
+    };
+    match queue::admit(kind, now, subject, from, &idle_cook)? {
         queue::Admit::Queued => Ok(()),
+        queue::Admit::Hand => match &cli.command {
+            Command::Fix { args, .. } => fix::run_fix(args, kitchn_core::FixTaker::IdleCook),
+            _ => anyhow::bail!("only kitchn fix gives its work to an idle agent"),
+        },
         queue::Admit::Go(task_text) => {
             if let (Command::Cook(flags), Some(text)) = (&mut cli.command, task_text) {
                 flags.what = Some(text);
@@ -1880,7 +1890,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             Some(ConfigAction::Get { key }) => config_key::run_get(&key),
             Some(ConfigAction::Set { key, value }) => config_key::run_set(&key, &value),
         },
-        Command::Fix { args, .. } => fix::run_fix(&args),
+        Command::Fix { args, .. } => fix::run_fix(&args, kitchn_core::FixTaker::Fresh),
         Command::Review { task, action } => review::command::run(task.as_deref(), action),
         Command::Rebase { task, stack } => {
             let stacking = if stack {

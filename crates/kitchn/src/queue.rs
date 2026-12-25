@@ -17,7 +17,8 @@
 //! on the worker's slot: the worker waits on it, so it never waits behind
 //! the queue. With no reading of the load, nothing starts but by `--now`.
 //!
-//! `kitchn cancel` drops what still waits.
+//! `kitchn cancel` drops what still waits. A `kitchn fix` whose cook is idle
+//! at its prompt is never queued: that cook gets the round ([`Admit::Hand`]).
 
 use std::fmt;
 use std::fs;
@@ -443,22 +444,28 @@ pub enum Admit {
     Go(Option<String>),
     /// It was queued (and said so).
     Queued,
+    /// No room for a new agent, and none is needed: the caller gives the
+    /// work to the idle one.
+    Hand,
 }
 
 /// The admission check for a launching command: under the admission lock,
 /// counts, decides and reserves a slot (an entry starting, held by this
 /// process) or queues the command. `from` is a cook's `--from` file, read
-/// before anything is reserved or queued.
+/// before anything is reserved or queued. With no room, `idle_taker` says
+/// whether an agent idle at its prompt can take the work: it is then not
+/// queued.
 ///
 /// # Errors
-/// When `from` holds no usable task, when a worker asks for `--now`, when a
-/// command claiming to be admitted names no entry it holds, or when the
-/// queue cannot be written.
+/// When `from` holds no usable task, when `idle_taker` cannot tell, when a
+/// worker asks for `--now`, when a command claiming to be admitted names no
+/// entry it holds, or when the queue cannot be written.
 pub fn admit(
     kind: Kind,
     now: bool,
     inspect_subject: Option<&str>,
     from: Option<&Path>,
+    idle_taker: &dyn Fn(&Home) -> Result<bool>,
 ) -> Result<Admit> {
     let home = Home::from_env()?;
     if let Some(id) = std::env::var(ADMITTED).ok().filter(|v| !v.is_empty()) {
@@ -503,6 +510,8 @@ pub fn admit(
         by: &by,
         pid: std::process::id(),
         task_text: task_text.as_deref(),
+        // Read before the admission lock: it asks Rex.
+        taker: !now && idle_taker(&home)?,
     };
     let read = Reading {
         max: max_agents(&config),
@@ -516,6 +525,7 @@ pub fn admit(
             let _ = RESERVATION.set(entry.id);
             Ok(Admit::Go(task_text))
         }
+        Reserved::Hand => Ok(Admit::Hand),
         Reserved::Waits { entry, why } => {
             let ahead = waiting(&home)
                 .iter()
@@ -538,6 +548,8 @@ struct Asking<'a> {
     pid: u32,
     /// The task its `--from` file holds.
     task_text: Option<&'a str>,
+    /// Whether an idle agent can take the work when there is no room.
+    taker: bool,
 }
 
 /// What [`reserve`] did.
@@ -552,6 +564,8 @@ enum Reserved {
         /// Why.
         why: String,
     },
+    /// Nothing recorded: an idle agent takes the work.
+    Hand,
 }
 
 /// What the door reads, under the admission lock.
@@ -571,7 +585,8 @@ struct Reading<'a> {
 /// The door, under the admission lock: settles starts whose process ended,
 /// counts, decides, and either reserves a slot (an entry starting, held by
 /// `ask.pid`, released when its agent's task is at work or its process
-/// ends) or queues the command with the reason. No reading of the load
+/// ends) or queues the command with the reason, unless an idle agent can
+/// take it (`ask.taker`). No reading of the load
 /// queues it ("load unknown"); only `--now` starts without one.
 ///
 /// # Errors
@@ -598,6 +613,7 @@ fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<Reserved
             save(home, &entry)?;
             Ok(Reserved::Slot(entry))
         }
+        Door::Queue(_) if ask.taker => Ok(Reserved::Hand),
         Door::Queue(why) => {
             let entry = enqueue(home, ask, &why)?;
             Ok(Reserved::Waits { entry, why })
@@ -1158,6 +1174,7 @@ mod tests {
                             by: &by,
                             pid: 100 + n,
                             task_text: None,
+                            taker: false,
                         };
                         let read = Reading {
                             max: 3,
@@ -1256,6 +1273,7 @@ mod tests {
             by: &by,
             pid: 7,
             task_text: None,
+            taker: false,
         };
         let door = reserve(&home, &ask(false), &read).unwrap_or_else(|e| unreachable!("{e:#}"));
         assert!(
@@ -1279,6 +1297,7 @@ mod tests {
                 by: &worker,
                 pid: 8,
                 task_text: None,
+                taker: false,
             },
             &read,
         );
@@ -1296,6 +1315,7 @@ mod tests {
             by: &by,
             pid: 7,
             task_text: Some("Add a footer\n\nIn blue.\n"),
+            taker: false,
         };
         let read = Reading {
             max: 6,
@@ -1382,6 +1402,35 @@ mod tests {
         assert_eq!(started, ["queued-0003", "queued-0004"]);
         assert_eq!(ran, started, "the one without its task was never started");
         assert!(failed("queued-0001"));
+    }
+
+    #[test]
+    fn an_idle_taker_gets_the_work_only_when_there_is_no_room() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let by = Caller::Owner;
+        let ask = Asking {
+            kind: Kind::Fix,
+            now: false,
+            by: &by,
+            pid: 7,
+            task_text: None,
+            taker: true,
+        };
+        let at_work = |n: u16| {
+            let count = move || Ok(n);
+            let read = Reading {
+                max: 6,
+                threshold: 150,
+                sample: &|| Some(calm()),
+                count: &count,
+                alive: &|_| true,
+            };
+            reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert!(matches!(at_work(6), Reserved::Hand));
+        assert!(all(&home).is_empty(), "nothing queued, no slot held");
+        assert!(matches!(at_work(5), Reserved::Slot(_)));
     }
 
     #[test]

@@ -8,8 +8,9 @@
 {% if quick %}You are a fresh agent on a fast model, taking over an existing branch for one
 mechanical step: the order under "From the owner" below (a rebase, a squash,
 docs, a report, a tidy-up). Do exactly that and nothing else. If it turns out
-to need a design decision or a real fix, stop and say so in your report.{% else %}You are a fresh agent taking over an existing branch for one fix round. Read
-`git log` and the diff against the base to learn what was done. Your scope is
+to need a design decision or a real fix, stop and say so in your report.{% else %}{% if taker == "idle-cook" %}You did this work and finished it; this is one fix round on your own
+branch, in the same conversation.{% else %}You are a fresh agent taking over an existing branch for one fix round. Read
+`git log` and the diff against the base to learn what was done.{% endif %} Your scope is
 the findings below: verify each against the code, fix the real ones, and
 decline the others with a reason. Do not redo or widen the original work.{% endif %}
 Ask the sous-chef with `{{ kitchn }} ask`, never in this terminal or your

@@ -1,14 +1,15 @@
 //! `kitchn fix`: a fresh agent takes over a cook's branch for one round of
 //! fixes, from inspections, a pull request review, its open threads, or a
-//! note from the owner.
+//! note from the owner. When the house has no room for one, the cook itself
+//! takes the round, if it is idle at its prompt ([`FixTaker`]).
 
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use kitchn_core::{
-    Agent, BlockId, Briefs, COOK_REPORT, Finding, FixBrief, Home, HouseLock, RexCli, Role, TaskId,
-    TaskMeta, TaskState, collect, demote_headings, output_path, state_of,
+    Agent, BlockId, Briefs, COOK_REPORT, Finding, FixBrief, FixTaker, Home, HouseLock, RexCli,
+    Role, TaskId, TaskMeta, TaskState, collect, demote_headings, output_path, state_of,
 };
 
 use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
@@ -16,7 +17,10 @@ use crate::launch::{Interactive, kitchn_exe, repo_place, spawn_detached};
 use crate::util::{now_utc, say};
 use serde::Deserialize;
 
+use crate::orders::{Line, NotStamped, Weight};
+use crate::pane_lock::LineLock;
 use crate::review::round::Given;
+use crate::screen::{Look, NotSent};
 
 /// Rounds allowed before the owner must question the premise (`--again`).
 const MAX_ROUNDS: u32 = 2;
@@ -60,6 +64,29 @@ pub struct FixArgs {
     /// only that, and it counts as no fix round. Takes no findings.
     #[arg(long, conflicts_with_all = ["from", "pr_threads"])]
     pub quick: bool,
+}
+
+/// Whether the cook `args` names can take the round in its own pane: it
+/// finished, its prompt is empty and nothing waits to be typed there, and
+/// `args` ask for no other agent. A quick round never: it is the quick
+/// station's.
+///
+/// # Errors
+/// When the task cannot be read or Rex refuses.
+pub fn idle_cook(home: &Home, args: &FixArgs) -> Result<bool> {
+    let id = TaskId::new(&args.id)?;
+    let meta = home.load(&id)?;
+    if args.quick || args.agent.is_some_and(|a| a != meta.agent) || meta.role != Role::Cook {
+        return Ok(false);
+    }
+    let Some(block) = meta.block.as_ref().filter(|_| meta.is_open()) else {
+        return Ok(false);
+    };
+    let rex = RexCli::from_env();
+    if state_of(home, &meta, &rex)? != TaskState::Done || crate::orders::any_waits(home, &id)? {
+        return Ok(false);
+    }
+    Ok(crate::screen::free(&rex, block, crate::screen::PROMPT_WAIT)? == Look::Free)
 }
 
 /// Whether a `kitchn fix` claimed a round of `cook` that has not recorded
@@ -618,7 +645,7 @@ fn relaunch(
 ) -> Result<TaskMeta> {
     let Round {
         n: round,
-        again,
+        again: _,
         agent,
         kind,
     } = r;
@@ -630,7 +657,7 @@ fn relaunch(
     // The house lock from closing the old tab to saving the new one, so a
     // dishwash never judges the old pane while the new agent starts; the
     // task's lines first, so the old tab never closes under one.
-    let lines = crate::pane_lock::LineLock::take(home, &meta.id)?;
+    let lines = LineLock::take(home, &meta.id)?;
     let lock = home.lock()?;
     let current = home.load(&meta.id)?;
     if !claim.holds(&current) {
@@ -676,36 +703,134 @@ fn relaunch(
             return Err(e);
         }
     };
-    // The watcher's settled state was the last round's.
-    let _ = fs::remove_file(home.task_dir(&meta.id).join(crate::status::OBSERVED));
-    // Only the round's fields, over the record as it is now.
-    let (meta, ()) = home.update_held(&lock, &meta.id, |meta| {
+    let meta = record_round(home, &lock, &meta.id, r, |meta| {
         meta.window = Some(pane.window);
         meta.block = Some(pane.block.clone());
         meta.agent = agent;
-        meta.extra
-            .insert("fix_round".into(), round.to_string().into());
-        for key in [FIX_CLAIM, FIX_CLAIMED_AT, FIX_CLAIM_FROM, FIX_START_FAILED] {
-            meta.extra.remove(key);
-        }
-        meta.extra.remove("closed_at");
-        meta.extra.insert(ROUND_STARTED_AT.into(), now_utc().into());
-        if again {
-            meta.extra
-                .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
-        }
-        if let Some(key) = kind.counted_in() {
-            let n = rounds(meta, key).saturating_add(1);
-            meta.extra.insert(key.into(), n.into());
-        }
-        // A new round is not done until it says so again.
-        meta.done = None;
     })?;
     drop(lock);
     drop(lines);
     crate::jobs_pane::open(home, rex, &meta);
     crate::trust::accept_for_task(home, rex, &meta);
     Ok(meta)
+}
+
+/// Records that round `r` started, its claim over, with `pane`'s fields,
+/// over the record as it is now.
+fn record_round(
+    home: &Home,
+    lock: &HouseLock,
+    id: &TaskId,
+    r: Round,
+    pane: impl FnOnce(&mut TaskMeta),
+) -> Result<TaskMeta> {
+    // The watcher's settled state was the last round's.
+    let _ = fs::remove_file(home.task_dir(id).join(crate::status::OBSERVED));
+    let (meta, ()) = home.update_held(lock, id, |meta| {
+        pane(meta);
+        meta.extra
+            .insert("fix_round".into(), r.n.to_string().into());
+        for key in [FIX_CLAIM, FIX_CLAIMED_AT, FIX_CLAIM_FROM, FIX_START_FAILED] {
+            meta.extra.remove(key);
+        }
+        meta.extra.remove("closed_at");
+        meta.extra.insert(ROUND_STARTED_AT.into(), now_utc().into());
+        if r.again {
+            meta.extra
+                .insert(INSPECT_BY_HAND.into(), serde_json::Value::Bool(true));
+        }
+        if let Some(key) = r.kind.counted_in() {
+            let n = rounds(meta, key).saturating_add(1);
+            meta.extra.insert(key.into(), n.into());
+        }
+        // A new round is not done until it says so again.
+        meta.done = None;
+    })?;
+    Ok(meta)
+}
+
+/// Gives round `r` to the cook in its own pane, only while `claim` is still
+/// this call's: one line naming the brief, typed under the task's lines, so
+/// its pane does not close under it, and without the house lock. Only a line
+/// known to be neither typed nor kept gives the claim and the report back;
+/// one the cook may have keeps the claim, so no retry types it again.
+fn hand_over(
+    home: &Home,
+    rex: &RexCli,
+    id: &TaskId,
+    claim: &Claim,
+    r: Round,
+    prepared: &Prepared,
+) -> Result<TaskMeta> {
+    let lines = LineLock::take(home, id)?;
+    let lock = home.lock()?;
+    let current = home.load(id)?;
+    drop(lock);
+    if !claim.holds(&current) {
+        bail!(
+            "round {} of {id} is no longer this call's: it was marked failed",
+            r.n
+        );
+    }
+    let given = (|| {
+        if !current.is_open() {
+            bail!("{id} was released");
+        }
+        let block = current
+            .block
+            .as_ref()
+            .with_context(|| format!("{id} has no pane"))?;
+        if !rex.pane_exists(block)? {
+            bail!("{id}'s pane closed meanwhile: run kitchn fix again");
+        }
+        let line = format!(
+            "Order from the sous-chef: fix round {}, yours to do here. Read {} and follow it.",
+            r.n,
+            prepared.brief_path.display()
+        );
+        crate::orders::give(home, rex, &lines, &current, Line::new(Weight::Order, line))
+    })();
+    let maybe_given = || {
+        format!(
+            "round {} may have reached {id}, so it stays claimed and is not given again: kitchn peek {id}",
+            r.n
+        )
+    };
+    match given {
+        Ok(given) => {
+            if let crate::orders::Given::Queued(busy) = given {
+                crate::human::warn(&format!(
+                    "{busy}; {id} gets the round once its prompt is empty"
+                ));
+            }
+            home.lock()
+                .map_err(anyhow::Error::from)
+                .and_then(|lock| record_round(home, &lock, id, r, |_| {}))
+                .with_context(maybe_given)
+        }
+        Err(e)
+            if e.downcast_ref::<NotSent>().is_some()
+                || e.downcast_ref::<NotStamped>().is_some() =>
+        {
+            Err(e.context(maybe_given()))
+        }
+        Err(e) => {
+            release(home, id, claim)?;
+            restore_report(&home.task_dir(id), &prepared.previous_path)?;
+            Err(e)
+        }
+    }
+}
+
+/// Puts the report [`keep_report`] moved to `kept` back, so a cook whose
+/// round did not start still reads done.
+fn restore_report(tdir: &Path, kept: &Path) -> Result<()> {
+    match fs::rename(kept, tdir.join("report.md")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).context("putting the last report back")
+        }
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 /// The findings each source task saved.
@@ -739,6 +864,8 @@ struct Prepared {
     meta: TaskMeta,
     brief: String,
     brief_path: std::path::PathBuf,
+    /// Where the last round's report was kept.
+    previous_path: std::path::PathBuf,
     /// What the round works from, for the feed.
     what: String,
     /// The review points it is given.
@@ -750,6 +877,7 @@ struct Prepared {
 fn prepare(
     home: &Home,
     args: &FixArgs,
+    taker: FixTaker,
     meta: &TaskMeta,
     wt: &Path,
     round: u32,
@@ -800,6 +928,7 @@ fn prepare(
             note: note.trim().to_owned(),
             inspect_by_hand: args.again || inspects_by_hand(&meta),
             quick: args.quick,
+            taker,
         },
         &crate::memory::for_brief(home, &meta.root, kitchn_core::MemoryFile::Cook),
     )?;
@@ -811,6 +940,7 @@ fn prepare(
         meta,
         brief,
         brief_path,
+        previous_path,
         what,
         points,
     })
@@ -847,7 +977,7 @@ pub fn run_tell(task: &str, text: &str, quick: bool) -> Result<()> {
     if !quick {
         return crate::ask::run_tell(task, text);
     }
-    run_fix(&FixArgs {
+    let args = FixArgs {
         id: task.to_owned(),
         agent: None,
         from: Vec::new(),
@@ -855,7 +985,8 @@ pub fn run_tell(task: &str, text: &str, quick: bool) -> Result<()> {
         note: Some(text.to_owned()),
         again: false,
         quick: true,
-    })
+    };
+    run_fix(&args, FixTaker::Fresh)
 }
 
 /// The agent a round runs: `--agent`, else for a quick round the quick
@@ -882,8 +1013,8 @@ fn mark_handed(home: &Home, meta: &TaskMeta, points: &[Given], round: u32) {
     }
 }
 
-/// `kitchn fix`.
-pub fn run_fix(args: &FixArgs) -> Result<()> {
+/// `kitchn fix`, its round taken by `taker`.
+pub fn run_fix(args: &FixArgs, taker: FixTaker) -> Result<()> {
     let home = Home::from_env()?;
     let rex = RexCli::from_env();
     let id = TaskId::new(&args.id)?;
@@ -931,14 +1062,7 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
     let claim = Claim::fresh(round);
     let head = crate::ci::local_head(&wt);
     take_claim(&home, &id, &seen, &claim, &now_utc())?;
-    let prepared = prepare(&home, args, &meta, &wt, round, head.as_deref());
-    let Prepared {
-        meta,
-        brief,
-        brief_path,
-        what,
-        points,
-    } = match prepared {
+    let prepared = match prepare(&home, args, taker, &meta, &wt, round, head.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             if let Err(r) = release(&home, &id, &claim) {
@@ -947,22 +1071,25 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
             return Err(e);
         }
     };
-
-    let meta = relaunch(
-        &home,
-        &rex,
-        &meta,
-        &claim,
-        &wt,
-        Round {
-            n: round,
-            again: args.again,
-            agent,
-            kind,
-        },
-        brief,
-    )?;
-    mark_handed(&home, &meta, &points, round);
+    let r = Round {
+        n: round,
+        again: args.again,
+        agent,
+        kind,
+    };
+    let meta = match taker {
+        FixTaker::Fresh => relaunch(
+            &home,
+            &rex,
+            &prepared.meta,
+            &claim,
+            &wt,
+            r,
+            prepared.brief.clone(),
+        )?,
+        FixTaker::IdleCook => hand_over(&home, &rex, &id, &claim, r, &prepared)?,
+    };
+    mark_handed(&home, &meta, &prepared.points, round);
     let issue = meta.issue.unwrap_or_default();
     spawn_detached(
         Path::new(&kitchn_exe()),
@@ -972,17 +1099,20 @@ pub fn run_fix(args: &FixArgs) -> Result<()> {
         Kind::Quick => ("quick round", "Quick round"),
         Kind::Fix | Kind::Review => ("fix round", "Fix round"),
     };
+    let who = match taker {
+        FixTaker::Fresh => format!("started with {agent}"),
+        FixTaker::IdleCook => "given to the idle cook".to_owned(),
+    };
+    let what = &prepared.what;
     crate::activity::note(
         &home,
         &meta,
         kitchn_core::ActivityKind::Event,
-        &format!("{kind} {round} started with {agent} ({what})"),
+        &format!("{kind} {round} {who} ({what})"),
     );
-    say(&format!(
-        "{said} {round} for #{issue} started with {agent} ({what})"
-    ));
+    say(&format!("{said} {round} for #{issue} {who} ({what})"));
     let block = meta.block.as_ref().map_or("", |b| b.as_str());
-    println!("{id}\t{block}\t{}", brief_path.display());
+    println!("{id}\t{block}\t{}", prepared.brief_path.display());
     Ok(())
 }
 
@@ -1011,6 +1141,92 @@ mod tests {
     }
 
     const NOW: &str = "2026-12-18T10:00:00Z";
+
+    /// [`hand_over`] of round 1 to an idle cook, over a `rex` with `cases`:
+    /// whether it failed, and the task's folder.
+    fn hand_round_one(dir: &Path, cases: &str) -> (Option<String>, std::path::PathBuf, Home) {
+        let home = Home::new(dir.join("home"));
+        let cook = finished_cook(&home, None);
+        let claim = Claim::fresh(1);
+        ok(take_claim(&home, &cook.id, &Seen::of(&cook), &claim, NOW));
+        let tdir = home.task_dir(&cook.id);
+        let kept = tdir.join("report-round0.md");
+        ok(fs::write(&kept, "Outcome: done"));
+        ok(fs::write(dir.join("screen"), crate::test_rex::PROMPT));
+        let rex = crate::test_rex::script(
+            dir,
+            &format!(
+                "{cases}\n  capture*) cat '{}'; exit 0 ;;\n  *) exit 0 ;;",
+                dir.join("screen").display()
+            ),
+        );
+        let r = Round {
+            n: 1,
+            again: false,
+            agent: Agent::Claude,
+            kind: Kind::Fix,
+        };
+        let prepared = Prepared {
+            meta: cook.clone(),
+            brief: String::new(),
+            brief_path: tdir.join("fix-round1.md"),
+            previous_path: kept,
+            what: String::new(),
+            points: Vec::new(),
+        };
+        let failed = hand_over(&home, &rex, &cook.id, &claim, r, &prepared)
+            .err()
+            .map(|e| format!("{e:#}"));
+        (failed, tdir, home)
+    }
+
+    #[test]
+    fn a_round_typed_and_not_recorded_stays_claimed() {
+        let tmp = ok(tempfile::tempdir());
+        let record = tmp.path().join("home/tasks/shop-i7/meta.json");
+        let whole = tmp.path().join("whole.json");
+        // The record can be neither read nor changed once the line is entered.
+        let breaks = format!(
+            "  'send-key'*) mv '{}' '{}'; exit 0 ;;",
+            record.display(),
+            whole.display()
+        );
+        let (failed, tdir, home) = hand_round_one(tmp.path(), &breaks);
+        assert!(
+            failed.is_some_and(|e| e.contains("may have reached shop-i7, so it stays claimed")),
+            "says what became of it"
+        );
+        assert!(!tdir.join("report.md").exists(), "the cook may be on it");
+        assert!(tdir.join("report-round0.md").exists());
+
+        // The record is back: a retry is refused before it types anything.
+        ok(fs::rename(&whole, &record));
+        let cook = ok(home.load(&ok(TaskId::new("shop-i7"))));
+        assert!(round_starting(&cook));
+        let retry = take_claim(&home, &cook.id, &Seen::of(&cook), &Claim::fresh(2), NOW)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            retry.as_deref(),
+            Some("kitchn fix shop-i7 is already running (round 1)")
+        );
+        let sent = crate::test_rex::calls(tmp.path())
+            .lines()
+            .filter(|l| l.starts_with("send -s"))
+            .count();
+        assert_eq!(sent, 1, "typed once");
+    }
+
+    #[test]
+    fn a_round_never_typed_gives_the_claim_and_the_report_back() {
+        let tmp = ok(tempfile::tempdir());
+        let (failed, tdir, home) = hand_round_one(tmp.path(), "  'send -s'*) exit 1 ;;");
+        assert!(failed.is_some());
+        assert!(tdir.join("report.md").exists());
+        let cook = ok(home.load(&ok(TaskId::new("shop-i7"))));
+        assert!(!round_starting(&cook));
+        assert_eq!(cook.extra_str("fix_round"), None);
+    }
 
     #[test]
     fn a_quick_round_runs_the_fast_model_and_a_fix_round_the_cooks() {

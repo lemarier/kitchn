@@ -346,6 +346,11 @@ A fresh agent fixes a cook's branch from inspections, a review, pull request
 threads or your note. At most two rounds without `--again`, and three on
 the pull request's reviews.
 
+When the house has no room for another agent, a cook that is done and idle at
+its prompt takes the round itself, in its own tab. `--quick`, or `--agent`
+with another agent than the cook's, waits for room instead. So does any fix
+while a cook is paused, being paused or was just paused for load.
+
 ```sh
 kitchn fix [options] <task>
 ```
@@ -391,6 +396,16 @@ kitchn reopen [--say <text>] <task>
 ```
 
 `--say` is the first message the reopened cook gets.
+
+### `kitchn cancel`
+
+Drop a command that [waits for room](/docs/reference/settings/) before it
+starts, and say which it was. `kitchn status` lists the ids. One already
+started is refused. You and the sous-chef only.
+
+```sh
+kitchn cancel <queued-id>
+```
 
 ### `kitchn pause`
 

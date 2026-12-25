@@ -18,6 +18,10 @@
 //! cannot ([`crate::caller`]). A worker's inspection of its own task runs
 //! on the worker's slot: the worker waits on it, so it never waits behind
 //! the queue. With no reading of the load, nothing starts but by `--now`.
+//!
+//! `kitchn cancel` drops what still waits. A `kitchn fix` whose cook is idle
+//! at its prompt is not queued: that cook gets the round ([`Admit::Hand`]),
+//! unless pauses hold every start ([`crate::pause::hold`]).
 
 use std::fmt;
 use std::fs;
@@ -95,6 +99,11 @@ pub enum State {
         at: u64,
         /// Why, from its exit and log.
         why: String,
+    },
+    /// Dropped before it started (`kitchn cancel`).
+    Cancelled {
+        /// When (seconds since 1970).
+        at: u64,
     },
 }
 
@@ -337,7 +346,7 @@ fn settle(home: &Home, mut e: Entry, tell: bool) -> Result<()> {
     let text = match &e.state {
         State::Started { .. } => format!("started {} ({})", e.what(), e.id),
         State::Failed { why, .. } => format!("{} failed to start: {why}", e.what()),
-        State::Waiting { .. } | State::Starting { .. } => return Ok(()),
+        State::Waiting { .. } | State::Starting { .. } | State::Cancelled { .. } => return Ok(()),
     };
     if tell {
         crate::watch::append_event(home, crate::watch::EventLevel::Info, &text)?;
@@ -439,22 +448,28 @@ pub enum Admit {
     Go(Option<String>),
     /// It was queued (and said so).
     Queued,
+    /// No room for a new agent, and none is needed: the caller gives the
+    /// work to the idle one.
+    Hand,
 }
 
 /// The admission check for a launching command: under the admission lock,
 /// counts, decides and reserves a slot (an entry starting, held by this
 /// process) or queues the command. `from` is a cook's `--from` file, read
-/// before anything is reserved or queued.
+/// before anything is reserved or queued. With no room, `idle_taker` says
+/// whether an agent idle at its prompt can take the work: it is then not
+/// queued.
 ///
 /// # Errors
-/// When `from` holds no usable task, when a worker asks for `--now`, when a
-/// command claiming to be admitted names no entry it holds, or when the
-/// queue cannot be written.
+/// When `from` holds no usable task, when `idle_taker` cannot tell, when a
+/// worker asks for `--now`, when a command claiming to be admitted names no
+/// entry it holds, or when the queue cannot be written.
 pub fn admit(
     kind: Kind,
     now: bool,
     inspect_subject: Option<&str>,
     from: Option<&Path>,
+    idle_taker: &dyn Fn(&Home) -> Result<bool>,
 ) -> Result<Admit> {
     let home = Home::from_env()?;
     if let Some(id) = std::env::var(ADMITTED).ok().filter(|v| !v.is_empty()) {
@@ -465,7 +480,10 @@ pub fn admit(
             != (State::Starting {
                 at: match entry.state {
                     State::Starting { at, .. } => at,
-                    State::Waiting { .. } | State::Started { .. } | State::Failed { .. } => 0,
+                    State::Waiting { .. }
+                    | State::Started { .. }
+                    | State::Failed { .. }
+                    | State::Cancelled { .. } => 0,
                 },
                 pid: std::process::id(),
             })
@@ -496,6 +514,8 @@ pub fn admit(
         by: &by,
         pid: std::process::id(),
         task_text: task_text.as_deref(),
+        // Read before the admission lock: it asks Rex.
+        taker: !now && idle_taker(&home)?,
     };
     let read = Reading {
         max: max_agents(&config),
@@ -505,18 +525,19 @@ pub fn admit(
         alive: &running,
     };
     match reserve(&home, &ask, &read)? {
-        (Door::Go, entry) => {
+        Reserved::Slot(entry) => {
             let _ = RESERVATION.set(entry.id);
             Ok(Admit::Go(task_text))
         }
-        (Door::Queue(why), entry) => {
+        Reserved::Hand => Ok(Admit::Hand),
+        Reserved::Waits { entry, why } => {
             let ahead = waiting(&home)
                 .iter()
                 .filter(|e| e.queued_at <= entry.queued_at && e.id != entry.id)
                 .count();
             println!(
-                "{}\twaiting for room: {why} ({ahead} ahead); it starts by itself (kitchn status shows it; --now to start anyway)",
-                entry.id
+                "{}\twaiting for room: {why} ({ahead} ahead); it starts by itself (kitchn status shows it; --now to start anyway, kitchn cancel {} to drop it)",
+                entry.id, entry.id
             );
             Ok(Admit::Queued)
         }
@@ -531,6 +552,24 @@ struct Asking<'a> {
     pid: u32,
     /// The task its `--from` file holds.
     task_text: Option<&'a str>,
+    /// Whether an idle agent can take the work when there is no room.
+    taker: bool,
+}
+
+/// What [`reserve`] did.
+#[derive(Debug)]
+enum Reserved {
+    /// A slot is held by this entry, starting.
+    Slot(Entry),
+    /// The command waits, for this reason.
+    Waits {
+        /// Its entry.
+        entry: Entry,
+        /// Why.
+        why: String,
+    },
+    /// Nothing recorded: an idle agent takes the work.
+    Hand,
 }
 
 /// What the door reads, under the admission lock.
@@ -550,25 +589,28 @@ struct Reading<'a> {
 /// The door, under the admission lock: settles starts whose process ended,
 /// counts, decides, and either reserves a slot (an entry starting, held by
 /// `ask.pid`, released when its agent's task is at work or its process
-/// ends) or queues the command with the reason. No reading of the load
+/// ends) or queues the command with the reason, unless an idle agent can
+/// take it (`ask.taker`) and no pause holds what starts. No reading of the load
 /// queues it ("load unknown"); only `--now` starts without one.
 ///
 /// # Errors
 /// When a worker asks for `--now`, or the queue cannot be written.
-fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<(Door, Entry)> {
+fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<Reserved> {
     let _lock = AdmitLock::take(home)?;
     settle_ended(home, read.alive)?;
+    // New work is new work: a hold keeps it from an idle agent too.
+    let mut taker = ask.taker;
     let full = if ask.now {
         Ok(())
     } else if let Some(held) = crate::pause::hold(home, now_secs())? {
+        taker = false;
         Err(held)
     } else {
         let sample = (read.sample)();
         room((read.count)()?, read.max, sample.as_ref(), read.threshold)
     };
     let others = !waiting(home).is_empty();
-    let door = door(ask.now, ask.by, false, others, full)?;
-    let entry = match &door {
+    match door(ask.now, ask.by, false, others, full)? {
         Door::Go => {
             let entry = new_entry(
                 ask.kind,
@@ -578,11 +620,14 @@ fn reserve(home: &Home, ask: &Asking<'_>, read: &Reading<'_>) -> Result<(Door, E
                 },
             )?;
             save(home, &entry)?;
-            entry
+            Ok(Reserved::Slot(entry))
         }
-        Door::Queue(why) => enqueue(home, ask, why)?,
-    };
-    Ok((door, entry))
+        Door::Queue(_) if taker => Ok(Reserved::Hand),
+        Door::Queue(why) => {
+            let entry = enqueue(home, ask, &why)?;
+            Ok(Reserved::Waits { entry, why })
+        }
+    }
 }
 
 /// Records how an admitted command ended and settles its reservation; the
@@ -613,7 +658,10 @@ fn release(home: &Home, id: &str, pid: u32) -> Result<()> {
     let queued = entry.queued_at
         < match entry.state {
             State::Starting { at, .. } => at,
-            State::Waiting { .. } | State::Started { .. } | State::Failed { .. } => 0,
+            State::Waiting { .. }
+            | State::Started { .. }
+            | State::Failed { .. }
+            | State::Cancelled { .. } => 0,
         };
     settle(home, entry, queued)
 }
@@ -695,8 +743,13 @@ pub fn admit_waiting(
     start: &mut impl FnMut(&Entry) -> Result<u32>,
 ) -> Result<Vec<String>> {
     let mut started = Vec::new();
-    for mut entry in waiting(home) {
+    for seen in waiting(home) {
         let lock = AdmitLock::take(home)?;
+        // Read again under the lock: it may have been cancelled or started.
+        let mut entry = load(home, &seen.id)?;
+        if !entry.waits() {
+            continue;
+        }
         if let Some(path) = entry.missing_task_file() {
             let why = format!("its task was not kept; queue it again: kitchn cook --from {path}");
             fail(home, entry, why)?;
@@ -769,7 +822,7 @@ fn spawn_entry(home: &Home, entry: &Entry) -> Result<u32> {
 fn prune(home: &Home, now: u64) {
     for e in all(home) {
         let ended = match e.state {
-            State::Started { at, .. } | State::Failed { at, .. } => at,
+            State::Started { at, .. } | State::Failed { at, .. } | State::Cancelled { at } => at,
             State::Waiting { .. } | State::Starting { .. } => continue,
         };
         if now.saturating_sub(ended) > KEEP_SECS
@@ -809,6 +862,59 @@ pub fn tick(home: &Home, config: &Config, sample: Option<&Sample>) -> Result<()>
     Ok(())
 }
 
+/// `kitchn cancel QUEUED-ID`: drops one command that still waits for room
+/// and says which.
+///
+/// # Errors
+/// When a worker asks, or the command does not wait.
+pub fn run_cancel(id: &str) -> Result<()> {
+    let home = Home::from_env()?;
+    crate::caller::require_lead(&home, "kitchn cancel")?;
+    let entry = cancel(&home, id)?;
+    println!("cancelled {} ({})", entry.what(), entry.id);
+    Ok(())
+}
+
+/// Marks the waiting entry `id` cancelled, under the admission lock, so it
+/// never starts meanwhile. The record is kept a day, for `kitchn wait`.
+///
+/// # Errors
+/// When there is no such entry, or it does not wait any more.
+fn cancel(home: &Home, id: &str) -> Result<Entry> {
+    let path = entry_path(home, id)?;
+    let _lock = AdmitLock::take(home)?;
+    if !path.exists() {
+        bail!("nothing queued as {id}; kitchn status lists what waits");
+    }
+    let mut entry = load(home, id)?;
+    match &entry.state {
+        State::Waiting { .. } => {}
+        State::Starting { .. } => bail!("{id} ({}) is starting already", entry.what()),
+        State::Started { task: Some(t), .. } => {
+            bail!("{id} ({}) started already, as {t}", entry.what())
+        }
+        State::Started { task: None, .. } => bail!("{id} ({}) started already", entry.what()),
+        State::Failed { why, .. } => {
+            bail!("{id} ({}) already failed to start: {why}", entry.what())
+        }
+        State::Cancelled { .. } => bail!("{id} ({}) was cancelled already", entry.what()),
+    }
+    entry.state = State::Cancelled { at: now_secs() };
+    save(home, &entry)?;
+    // Cancelled already: a log that cannot be written does not undo it.
+    if let Err(e) = crate::watch::append_event(
+        home,
+        crate::watch::EventLevel::Info,
+        &format!("cancelled {} ({})", entry.what(), entry.id),
+    ) {
+        crate::human::warn(&format!(
+            "the cancel is not in the watcher's log: {}",
+            crate::human::short(&e)
+        ));
+    }
+    Ok(entry)
+}
+
 /// For `kitchn wait`: the task each queued id started, waiting for it
 /// (polling every few seconds) until `deadline`; task ids pass as given.
 ///
@@ -827,6 +933,7 @@ pub fn resolve(home: &Home, ids: &[String], deadline: Option<Instant>) -> Result
                         bail!("{id} started, but named no task; kitchn status lists them")
                     }
                     State::Failed { why, .. } => bail!("{id} failed to start: {why}"),
+                    State::Cancelled { .. } => bail!("{id} was cancelled"),
                     State::Waiting { .. } | State::Starting { .. } => {}
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -856,7 +963,7 @@ pub fn lines(entries: &[Entry], now: u64) -> Vec<String> {
                     now.saturating_sub(*at) / 60,
                     e.id
                 )),
-                State::Started { .. } | State::Failed { .. } => None,
+                State::Started { .. } | State::Failed { .. } | State::Cancelled { .. } => None,
             }
         })
         .collect()
@@ -1068,7 +1175,7 @@ mod tests {
         // One slot left: 2 of 3 at work, as reservations of running starts.
         starting(&home, "queued-00c1", 1);
         starting(&home, "queued-00c2", 2);
-        let doors: Vec<Door> = std::thread::scope(|s| {
+        let slots: Vec<bool> = std::thread::scope(|s| {
             let runs: Vec<_> = (0..4_u32)
                 .map(|n| {
                     let home = &home;
@@ -1080,6 +1187,7 @@ mod tests {
                             by: &by,
                             pid: 100 + n,
                             task_text: None,
+                            taker: false,
                         };
                         let read = Reading {
                             max: 3,
@@ -1088,7 +1196,7 @@ mod tests {
                             count: &|| active(home, &NoRex),
                             alive: &|_| true,
                         };
-                        reserve(home, &ask, &read).map(|(d, _)| d)
+                        reserve(home, &ask, &read).map(|r| matches!(r, Reserved::Slot(_)))
                     })
                 })
                 .collect();
@@ -1100,11 +1208,7 @@ mod tests {
                 })
                 .collect()
         });
-        assert_eq!(
-            doors.iter().filter(|d| **d == Door::Go).count(),
-            1,
-            "{doors:?}"
-        );
+        assert_eq!(slots.iter().filter(|s| **s).count(), 1, "{slots:?}");
         assert_eq!(waiting(&home).len(), 3);
         assert_eq!(active(&home, &NoRex).unwrap_or_default(), 3);
     }
@@ -1136,14 +1240,20 @@ mod tests {
                 by: &by,
                 pid: 7,
                 task_text: None,
+                taker: false,
             };
-            reserve(&home, &ask, &read).map_or_else(|e| unreachable!("{e:#}"), |(door, _)| door)
+            reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}"))
         };
-        assert_eq!(
-            ask(false),
-            Door::Queue("1 paused cook resumes first".into())
+        let held = ask(false);
+        assert!(
+            matches!(&held, Reserved::Waits { why, .. } if why == "1 paused cook resumes first"),
+            "{held:?}"
         );
-        assert_eq!(ask(true), Door::Go, "--now still starts");
+        let jumped = ask(true);
+        assert!(
+            matches!(jumped, Reserved::Slot(_)),
+            "--now still starts: {jumped:?}"
+        );
         // Parked, it gives its slot back: only the --now start holds one.
         cook.extra.insert(
             crate::lane::PARKED.into(),
@@ -1226,19 +1336,20 @@ mod tests {
             by: &by,
             pid: 7,
             task_text: None,
+            taker: false,
         };
-        let (door, entry) =
-            reserve(&home, &ask(false), &read).unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert_eq!(door, Door::Queue("load unknown".into()));
-        assert_eq!(
-            entry.state,
-            State::Waiting {
-                why: "load unknown".into()
-            }
+        let door = reserve(&home, &ask(false), &read).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(
+            matches!(
+                &door,
+                Reserved::Waits { entry, why } if why == "load unknown"
+                    && entry.state == State::Waiting { why: why.clone() }
+            ),
+            "{door:?}"
         );
         // The owner's --now still starts.
-        let (door, _) = reserve(&home, &ask(true), &read).unwrap_or_else(|e| unreachable!("{e:#}"));
-        assert_eq!(door, Door::Go);
+        let door = reserve(&home, &ask(true), &read).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert!(matches!(door, Reserved::Slot(_)), "{door:?}");
         // A worker's --now is refused, reading or not.
         let worker = Caller::Worker("acme-i7".into());
         let refused = reserve(
@@ -1249,6 +1360,7 @@ mod tests {
                 by: &worker,
                 pid: 8,
                 task_text: None,
+                taker: false,
             },
             &read,
         );
@@ -1266,6 +1378,7 @@ mod tests {
             by: &by,
             pid: 7,
             task_text: Some("Add a footer\n\nIn blue.\n"),
+            taker: false,
         };
         let read = Reading {
             max: 6,
@@ -1274,7 +1387,11 @@ mod tests {
             count: &|| Ok(0),
             alive: &|_| true,
         };
-        let (_, entry) = reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}"));
+        let Reserved::Waits { entry, .. } =
+            reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}"))
+        else {
+            unreachable!("it was not queued")
+        };
         assert_eq!(
             load(&home, &entry.id).ok().and_then(|e| e.task_text),
             Some("Add a footer\n\nIn blue.\n".to_owned())
@@ -1348,6 +1465,169 @@ mod tests {
         assert_eq!(started, ["queued-0003", "queued-0004"]);
         assert_eq!(ran, started, "the one without its task was never started");
         assert!(failed("queued-0001"));
+    }
+
+    #[test]
+    fn an_idle_taker_gets_the_work_only_when_there_is_no_room() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let by = Caller::Owner;
+        let ask = Asking {
+            kind: Kind::Fix,
+            now: false,
+            by: &by,
+            pid: 7,
+            task_text: None,
+            taker: true,
+        };
+        let at_work = |n: u16| {
+            let count = move || Ok(n);
+            let read = Reading {
+                max: 6,
+                threshold: 150,
+                sample: &|| Some(calm()),
+                count: &count,
+                alive: &|_| true,
+            };
+            reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}"))
+        };
+        assert!(matches!(at_work(6), Reserved::Hand));
+        assert!(all(&home).is_empty(), "nothing queued, no slot held");
+        assert!(matches!(at_work(5), Reserved::Slot(_)));
+    }
+
+    #[test]
+    fn an_idle_taker_gets_nothing_while_a_pause_holds() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let by = Caller::Owner;
+        let read = Reading {
+            max: 6,
+            threshold: 150,
+            sample: &|| Some(calm()),
+            count: &|| Ok(6),
+            alive: &|_| true,
+        };
+        // Handed over, or why it was queued; the queue is left empty.
+        let fix = || {
+            let ask = Asking {
+                kind: Kind::Fix,
+                now: false,
+                by: &by,
+                pid: 7,
+                task_text: None,
+                taker: true,
+            };
+            match reserve(&home, &ask, &read).unwrap_or_else(|e| unreachable!("{e:#}")) {
+                Reserved::Hand => None,
+                Reserved::Waits { entry, why } => {
+                    cancel(&home, &entry.id).unwrap_or_else(|e| unreachable!("{e:#}"));
+                    Some(why)
+                }
+                Reserved::Slot(entry) => unreachable!("started: {entry:?}"),
+            }
+        };
+        let mark = |key: &str, value: Option<serde_json::Value>| {
+            let mut cook = task("acme-i7", "cook", None);
+            if let Some(v) = value {
+                cook.extra.insert(key.into(), v);
+            }
+            home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        };
+        assert_eq!(fix(), None, "full, no hold: handed over");
+
+        let auto = serde_json::json!({"at": "2026-12-24T14:10:00Z", "why": "load", "auto": true});
+        mark(kitchn_core::PAUSED, Some(auto.clone()));
+        assert_eq!(fix(), Some(Full::Paused { cooks: 1 }.to_string()));
+        mark(crate::pause::PAUSE_ASKED, Some(auto));
+        assert_eq!(fix(), Some(Full::Pausing.to_string()));
+        mark("", None);
+        assert_eq!(fix(), None, "the hold is over");
+
+        let just = crate::load::History {
+            paused_at: Some(now_secs()),
+            ..Default::default()
+        };
+        just.save(&home).unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(fix(), Some(Full::JustPaused.to_string()));
+    }
+
+    #[test]
+    fn cancel_drops_what_waits_and_refuses_the_rest() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let refused = |id: &str| {
+            cancel(&home, id)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        fixture(&home, "queued-00e1", 10);
+        fixture(&home, "queued-00e2", 20);
+        let dropped = cancel(&home, "queued-00e1").unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(dropped.what(), "cook /r/app 41");
+        let left: Vec<String> = waiting(&home).into_iter().map(|e| e.id).collect();
+        assert_eq!(left, ["queued-00e2"], "only the one named");
+        assert!(
+            crate::watch::recent_events(&home, 10)
+                .iter()
+                .any(|e| e.contains("cancelled cook /r/app 41 (queued-00e1)"))
+        );
+        assert!(refused("queued-00e1").contains("was cancelled already"));
+
+        starting(&home, "queued-00e3", 7);
+        assert!(refused("queued-00e3").contains("is starting already"));
+        assert!(matches!(
+            load(&home, "queued-00e3").map(|e| e.state),
+            Ok(State::Starting { pid: 7, .. })
+        ));
+        let mut e = fixture(&home, "queued-00e4", 40);
+        e.state = State::Started {
+            at: 41,
+            task: TaskId::new("acme-i41").ok(),
+        };
+        save(&home, &e).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(refused("queued-00e4").contains("started already, as acme-i41"));
+        e.state = State::Failed {
+            at: 41,
+            why: "exit 1".into(),
+        };
+        save(&home, &e).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(refused("queued-00e4").contains("already failed to start: exit 1"));
+
+        assert!(refused("queued-00ff").contains("nothing queued as queued-00ff"));
+        assert!(refused("acme-i41").contains("is not a queued entry's id"));
+    }
+
+    #[test]
+    fn a_cancel_stands_when_the_log_cannot_be_written() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        fixture(&home, "queued-00e7", 10);
+        fs::create_dir(tmp.path().join("watch.log")).unwrap_or_else(|e| unreachable!("{e}"));
+        let dropped = cancel(&home, "queued-00e7").unwrap_or_else(|e| unreachable!("{e:#}"));
+        assert_eq!(dropped.id, "queued-00e7");
+        assert!(waiting(&home).is_empty());
+    }
+
+    #[test]
+    fn an_entry_cancelled_during_a_pass_is_not_started() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        fixture(&home, "queued-00e5", 10);
+        let mut second = fixture(&home, "queued-00e6", 20);
+        // The pass has listed both; the second is cancelled as the first starts.
+        second.state = State::Cancelled { at: 30 };
+        let started = admit_waiting(&home, &mut || Ok(()), &mut |_| {
+            save(&home, &second)?;
+            Ok(7)
+        })
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(started, ["queued-00e5"]);
+        assert_eq!(
+            load(&home, "queued-00e6").map(|e| e.state).ok(),
+            Some(State::Cancelled { at: 30 })
+        );
     }
 
     #[test]

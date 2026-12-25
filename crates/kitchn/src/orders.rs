@@ -108,6 +108,17 @@ pub enum Given {
     Queued(Busy),
 }
 
+/// A line that was typed or kept, though its task's record could not be
+/// marked with it: giving it again would give it twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotStamped;
+
+impl std::fmt::Display for NotStamped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the line was given, but its task's record was not updated")
+    }
+}
+
 /// Whether an agent took what was typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -195,8 +206,10 @@ pub fn await_prompt(rex: &RexCli, block: &BlockId) -> Result<()> {
 /// under the held [`LineLock`]; the caller holds no house lock.
 ///
 /// # Errors
-/// When the queue or the record cannot be read or written, or Rex refuses
-/// the line: it is then neither typed nor kept.
+/// When the queue cannot be read or written, or Rex refuses the line: it is
+/// then neither typed nor kept. [`NotStamped`] when it was given and the
+/// record could not be written; [`crate::screen::NotSent`] when it was typed
+/// and not seen sent.
 pub fn give(
     home: &Home,
     rex: &RexCli,
@@ -242,7 +255,7 @@ pub fn give(
         });
         save(home, &meta.id, &lines)?;
     }
-    stamp(home, &meta.id, weight, &at)?;
+    stamp(home, &meta.id, weight, &at).context(NotStamped)?;
     Ok(given)
 }
 

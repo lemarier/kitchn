@@ -616,12 +616,13 @@ pub fn event_name(meta: &TaskMeta) -> String {
 }
 
 /// A branch read as words: `dana/retry-failed-webhooks` → `retry failed
-/// webhooks`.
+/// webhooks`. Redacted first: a token without its dashes and underscores is
+/// no longer recognised.
 fn branch_title(branch: &str) -> String {
-    branch
+    kitchn_core::redact(branch)
         .rsplit('/')
         .next()
-        .unwrap_or(branch)
+        .unwrap_or_default()
         .replace(['-', '_'], " ")
 }
 
@@ -942,6 +943,19 @@ mod tests {
         let token = crate::util::fake_github_token();
         let leak = format!("{} {token}", "x".repeat(TITLE_CHARS - 12));
         assert!(!short_title(&leak).unwrap_or_default().contains("ghp_"));
+    }
+
+    #[test]
+    fn a_token_in_a_branch_is_redacted_before_it_becomes_words() {
+        let token = crate::util::fake_github_token();
+        for branch in [format!("dana/{token}"), token] {
+            let cook = meta(serde_json::json!({
+                "id": "shop-c1", "role": "cook", "repo": "acme/shop", "root": "/r",
+                "agent": "claude", "branch": branch,
+            }));
+            assert_eq!(title(&cook), "[redacted]");
+            assert_eq!(event_name(&cook), "cook: [redacted]");
+        }
     }
 
     #[test]

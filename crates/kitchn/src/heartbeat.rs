@@ -5,6 +5,8 @@
 //!   changed (no tokens, no cooperation needed).
 //! - Quiet past the settings' `quietMinutes` (no ping, no new message, no
 //!   question): it is asked for a status in its tab, on the sous-chef's behalf.
+//!   A feed that cannot be read is not a quiet one ([`crate::silence`]):
+//!   nobody is asked or told.
 //! - Still quiet as long again after that: its sous-chef is told, and decides.
 //! - Stacked on a pull request that merged: its sous-chef is told to restack
 //!   it ([`crate::stack::watch`]).
@@ -81,6 +83,10 @@ fn beat(
     let Some(block) = &meta.block else {
         return Ok(());
     };
+    let heard = crate::silence::heard(home, &meta.id, SystemTime::now());
+    if let Err(why) = &heard {
+        eprintln!("kitchn heartbeat: {}: not called quiet: {why}", meta.id);
+    }
     let feed = recent_activity(home, &meta.id, 50);
     if let Some(msg) = rex
         .screen_tail(block, 200)?
@@ -102,10 +108,13 @@ fn beat(
             return Ok(()); // something new: not quiet
         }
     }
-    let heard = feed
+    let Ok(heard) = heard else {
+        return Ok(());
+    };
+    let heard = heard
         .iter()
         .rev()
-        .find(|a| a.kind != ActivityKind::Guard)
+        .find(|a| kitchn_core::unix_nanos_from_utc(&a.at).is_some())
         .map(|a| a.at.clone())
         .or_else(|| meta.created_at.clone())
         .unwrap_or_default();
@@ -437,7 +446,8 @@ pub(crate) fn running_inspection(home: &Home, rex: &impl Rex, cook: &TaskMeta) -
 
 /// Cooks idle past [`IDLE_MINUTES`] since their last turn (from the stop
 /// hook) or their last wait ([`idle_for`]), with no open question: their
-/// sous-chef is told once per turn. A cook whose pane still runs something,
+/// sous-chef is told once per turn. One whose questions or run log cannot
+/// be read ([`crate::silence`]) is not called idle. A cook whose pane still runs something,
 /// or whose inspection still runs, is busy, not idle: its feed says what it
 /// waits on, once per turn, and the sous-chef is not told. Its pull request
 /// is read from `tick`.
@@ -457,15 +467,23 @@ fn check_idle(home: &Home, rex: &impl Rex, open: &[TaskMeta], confirm: bool, tic
         if crate::wait_proc::waiting(home, &meta.id) {
             continue;
         }
-        if meta.extra_str("idle_told").as_deref() == Some(turn.at.as_str())
-            || kitchn_core::questions(home, &meta.id)
-                .iter()
-                .any(|q| q.answered_at.is_none())
-        {
+        if meta.extra_str("idle_told").as_deref() == Some(turn.at.as_str()) {
+            continue;
+        }
+        let clock = std::time::SystemTime::now();
+        let records = crate::silence::questions(home, &meta.id, clock)
+            .and_then(|asked| Ok((asked, crate::silence::last_run_at(home, &meta.id, clock)?)));
+        let (asked, run) = match records {
+            Ok(records) => records,
+            Err(why) => {
+                eprintln!("kitchn heartbeat: {}: not called idle: {why}", meta.id);
+                continue;
+            }
+        };
+        if asked.iter().any(|q| q.answered_at.is_none()) {
             continue;
         }
         let prompt = crate::hook::last_prompt_at(home, &meta.id);
-        let run = crate::hook::last_run_at(home, &meta.id);
         let wait = crate::wait_proc::waited_at(home, &meta.id);
         let last = Last {
             prompt: prompt.as_deref(),
@@ -660,6 +678,47 @@ mod tests {
         assert_eq!(asked(card), (false, false));
         let prompt = format!("{said}\n\n{}", prompt_box());
         assert_eq!(asked(&prompt), (true, true));
+    }
+
+    #[test]
+    fn a_cook_whose_feed_cannot_tell_is_asked_for_no_status() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(dir.path().join("home"));
+        let meta: TaskMeta = serde_json::from_value(serde_json::json!({
+            "id": "acme-c1", "role": "cook", "repo": "acme/app", "root": "/r", "agent": "claude",
+            "block": "block:1", "created_at": "2026-12-17T08:00:00Z"
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        home.save(&meta).unwrap_or_else(|e| unreachable!("{e}"));
+        // Its screen says nothing new.
+        let screen = dir.path().join("screen");
+        std::fs::write(&screen, prompt_box()).unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(
+            dir.path(),
+            &format!(
+                "  capture*) cat '{}'; exit 0 ;;\n  send*) exit 0 ;;",
+                screen.display()
+            ),
+        );
+        let asked = || {
+            beat(&home, &rex, &meta, "9999", 30, true).unwrap_or_else(|e| unreachable!("{e:#}"));
+            let now = home.load(&meta.id).unwrap_or_else(|e| unreachable!("{e}"));
+            let typed = crate::test_rex::calls(dir.path()).contains("Status check");
+            (now.extra_str("status_requested_at").is_some(), typed)
+        };
+        let feed = home.task_dir(&meta.id).join("activity.jsonl");
+        std::fs::create_dir(&feed).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(asked(), (false, false), "it cannot be read");
+        std::fs::remove_dir(&feed).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&feed, "{torn\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(asked(), (false, false), "a line cut short just now");
+        // Long ago, that line is no news: quiet since it was created.
+        std::fs::File::options()
+            .write(true)
+            .open(&feed)
+            .and_then(|f| f.set_modified(UNIX_EPOCH))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(asked(), (true, true));
     }
 
     /// The empty prompt's box alone.

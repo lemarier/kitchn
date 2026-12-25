@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::home::{Home, HouseLock};
+use crate::lines::{self, Lines};
 use crate::task::{TaskId, TaskMeta};
 
 /// One question and, once given, its answer.
@@ -194,6 +195,15 @@ impl Question {
 
 fn path(home: &Home, id: &TaskId) -> PathBuf {
     home.task_dir(id).join("questions.jsonl")
+}
+
+/// A task's questions, and what of the file did not read: for what acts on
+/// a task that asks nothing.
+///
+/// # Errors
+/// [`Error::Read`] when the file exists but cannot be read.
+pub fn read(home: &Home, id: &TaskId) -> Result<Lines<Question>> {
+    lines::read(path(home, id), |l| l.into(), |_| true)
 }
 
 /// A task's questions, oldest first. Unreadable lines are skipped.

@@ -524,6 +524,46 @@ fn questions_pushes_high_priority_and_closed_tabs_are_never_paused() {
     assert!(refusal(&meta_claude(), &unknown, false).is_some());
 }
 
+#[test]
+fn a_cook_whose_questions_or_run_log_cannot_be_read_is_not_paused() {
+    for (file, what) in [
+        ("questions.jsonl", "questions file"),
+        ("runs.jsonl", "run log"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path());
+        let meta = cook(&home, "acme-i1", "2026-12-21T09:00:00Z");
+        let dir = home.task_dir(&meta.id);
+        std::fs::write(
+            dir.join("session.id"),
+            "01a288c0-9a5f-7230-a261-ac4276efc766",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = crate::test_rex::script(tmp.path(), "  *) exit 4 ;;");
+        let refused = || refusal(&meta, &facts(&home, &rex, &[], &meta), true);
+        assert_eq!(refused(), None, "neither file yet");
+        // A line cut short, just now, then long ago.
+        let path = dir.join(file);
+        std::fs::write(&path, "{torn\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            refused().is_some_and(|w| w.contains(&format!("its {what} has a line"))),
+            "{file}"
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(refused(), None, "{file}");
+        std::fs::remove_file(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::create_dir(&path).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            refused().is_some_and(|w| w.contains(&format!("its {what} could not be read"))),
+            "{file}"
+        );
+    }
+}
+
 fn meta_claude() -> TaskMeta {
     serde_json::from_value(serde_json::json!({
         "id": "acme-i9", "role": "cook", "repo": "acme/app", "root": "/r", "agent": "claude",

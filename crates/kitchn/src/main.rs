@@ -102,6 +102,7 @@ mod screen;
 mod setup;
 mod setup_tui;
 mod signing;
+mod silence;
 mod skill;
 mod slow;
 mod sous;

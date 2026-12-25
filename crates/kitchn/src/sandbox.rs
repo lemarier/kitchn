@@ -151,7 +151,8 @@ pub fn program() -> PathBuf {
 pub struct Places<'a> {
     /// The clean checkout it runs in, which it may write.
     pub checkout: &'a Path,
-    /// A folder beside the checkout it builds in, if any.
+    /// A folder beside the checkout it builds in, if any; made when it is
+    /// not there.
     pub build: Option<&'a Path>,
     /// kitchn's home: its records decide what lands.
     pub kitchn: &'a Path,
@@ -174,8 +175,9 @@ impl Sandbox {
     /// environment is what the allowlist takes from `ambient`.
     ///
     /// # Errors
-    /// When there is no home to protect, a folder does not resolve, a
-    /// toolchain's folder would open the home or kitchn's, or the profile
+    /// When there is no home to protect, a folder does not resolve, the
+    /// build folder cannot be made or is a link or a file, a toolchain's
+    /// folder would open the home or kitchn's, or the profile
     /// cannot be applied.
     pub fn new(
         program: &Path,
@@ -217,7 +219,7 @@ impl Sandbox {
         let cargo = opened("CARGO_HOME", ".cargo")?;
         let rustup = opened("RUSTUP_HOME", ".rustup")?;
         let build = match places.build {
-            Some(dir) => beside(dir)?,
+            Some(dir) => made(dir)?,
             None => checkout.clone(),
         };
         // Short: a socket's path has little room.
@@ -319,11 +321,27 @@ fn real(path: &Path) -> Result<PathBuf> {
         .with_context(|| format!("resolving {}", path.display()))
 }
 
-/// [`real`] for a folder the check may be the one to make.
-fn beside(dir: &Path) -> Result<PathBuf> {
+/// [`real`] for the build folder `dir`, made here when it is not there: a
+/// tool makes its own through a temporary folder beside it, as cargo does,
+/// which the profile refuses. A link there is refused, not followed.
+fn made(dir: &Path) -> Result<PathBuf> {
     let parent = dir.parent().context("a build folder has a parent")?;
     let name = dir.file_name().context("a build folder has a name")?;
-    Ok(real(parent)?.join(name))
+    let dir = real(parent)?.join(name);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let there = std::fs::symlink_metadata(&dir)
+                .with_context(|| format!("reading the build folder {}", dir.display()))?;
+            if !there.is_dir() {
+                bail!("the build folder {} is not a folder", dir.display());
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("making the build folder {}", dir.display()));
+        }
+    }
+    Ok(dir)
 }
 
 /// [`PROFILE`] with [`TOOLS`] and [`CACHES`] in it.

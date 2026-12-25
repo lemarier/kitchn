@@ -359,6 +359,16 @@ impl RexCli {
         }
     }
 
+    /// This client, its calls from now on waited for at most `budget` in
+    /// all: one that is not answered by then is an error.
+    #[must_use]
+    pub fn within(&self, budget: Duration) -> Self {
+        Self {
+            until: Some(Instant::now() + budget),
+            ..self.clone()
+        }
+    }
+
     /// This client in the house `home`, whose panes may be on several
     /// servers; `server` is the one `rex` speaks to when not told.
     #[must_use]
@@ -641,10 +651,7 @@ impl RexCli {
         if !older.is_empty() {
             // Listed after the records are read: a pane opened meanwhile is
             // recorded by its own open.
-            let rex = Self {
-                until: Some(Instant::now() + budget),
-                ..self.clone()
-            };
+            let rex = self.within(budget);
             let here = rex.live_blocks()?;
             let own = rex.server_of("")?;
             let mut all_answered = true;
@@ -2246,6 +2253,21 @@ mod tests {
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(done.map(|d| (d.open, d.closed, d.unknown)), Some((1, 0, 1)));
         assert_eq!(recorded(tmp.path(), "1"), None);
+        // Far from one call's own limit, on a slow machine too.
+        assert!(started.elapsed() < REX_LIMIT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_pane_on_a_server_that_hangs_is_unknown_once_the_budget_is_spent() {
+        let started = Instant::now();
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let rex = house_rex(tmp.path(), None, "*) exec sleep 60;;");
+        let block = BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(
+            rex.within(Duration::from_secs(1))
+                .pane_exists(&block)
+                .is_err()
+        );
         // Far from one call's own limit, on a slow machine too.
         assert!(started.elapsed() < REX_LIMIT, "{:?}", started.elapsed());
     }

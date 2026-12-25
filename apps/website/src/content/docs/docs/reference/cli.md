@@ -616,7 +616,9 @@ kitchn plan waiting
 | `--create` | The plan's gardener only, after the owner answered "do all of it" to its `--ask`: create exactly the issues that question listed, in dependency order, then a tracking issue. Once. |
 
 `kitchn plan waiting` prints, as JSON, the plans whose gardener runs and that
-have no outcome yet: the ones an approval can still reach.
+have no outcome yet: the ones an approval can still reach. They are under
+`plans`; `unknown` says which others it could not tell of, and why. When it
+can offer none and some are unknown, it fails.
 
 ### `kitchn issue`
 

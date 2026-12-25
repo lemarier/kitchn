@@ -120,8 +120,9 @@ pub fn holds_seat(home: &Home, rex: &impl Rex, meta: &TaskMeta, state: &TaskStat
 }
 
 /// Whether its hooks say its last turn ended, and nothing since says it
-/// went on: no turn or command started, no order typed. False when they
-/// recorded no start or no readable end.
+/// went on: no turn, command or subagent of its own started, no command of
+/// its own ended, no order typed. A subagent that ends late is no new turn.
+/// False when they recorded no start or no readable end.
 fn turn_over(home: &Home, meta: &TaskMeta) -> bool {
     let Some(turn) = crate::hook::last_turn(home, &meta.id)
         .filter(|t| kitchn_core::unix_nanos_from_utc(&t.at).is_some())
@@ -133,7 +134,7 @@ fn turn_over(home: &Home, meta: &TaskMeta) -> bool {
     };
     ![
         Some(prompt),
-        crate::hook::last_run_at(home, &meta.id),
+        crate::hook::last_own_run_at(home, &meta.id),
         meta.extra_str(ORDER_AT),
         meta.extra_str(RESUMED_AT),
     ]
@@ -421,6 +422,34 @@ mod tests {
         for state in [working, blocked("owner")] {
             assert_eq!(quiet(&home, &meta, &state), Some(Stand::Working), "{state}");
         }
+    }
+
+    #[test]
+    fn a_helper_that_ends_after_the_turn_frees_the_seat_and_one_started_after_keeps_it() {
+        let (_t, home, meta) = planner();
+        let working = TaskState::Working;
+        let log = |lines: &[&str]| write(&home, &meta.id, "runs.jsonl", &lines.join("\n"));
+        let seat = || quiet(&home, &meta, &working).is_none_or(|s| s == Stand::Working);
+        let started = r#"{"event":"subagent-start","id":"a1","at":"2026-12-25T10:04:00.000Z"}"#;
+        let its_command = r#"{"event":"start","id":"t1","at":"2026-12-25T10:06:00.000Z","command":"rg csv","subagent":"a1"}"#;
+        let its_result =
+            r#"{"event":"end","id":"t1","at":"2026-12-25T10:06:01.000Z","subagent":"a1"}"#;
+        let stopped = r#"{"event":"subagent-stop","id":"a1","at":"2026-12-25T10:07:00.000Z"}"#;
+        log(&[started, its_command, its_result]);
+        assert!(seat(), "its helper still runs");
+        log(&[started, its_command, its_result, stopped]);
+        assert_eq!(
+            quiet(&home, &meta, &working),
+            Some(Stand::Waiting(On::Order))
+        );
+        assert!(!seat());
+        let next = r#"{"event":"subagent-start","id":"a2","at":"2026-12-25T10:08:00.000Z"}"#;
+        log(&[started, stopped, next]);
+        assert!(seat(), "a helper started since");
+        // A command of its own that ended since: it went on.
+        let own = r#"{"event":"end","id":"t2","at":"2026-12-25T10:08:00.000Z"}"#;
+        log(&[started, stopped, own]);
+        assert!(seat(), "its own command ended since");
     }
 
     #[test]

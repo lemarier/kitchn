@@ -372,6 +372,34 @@ pub fn last_run_at(home: &Home, id: &TaskId) -> Option<String> {
         })
 }
 
+/// When a task's agent itself last went on: it started or finished a
+/// command, or started a subagent. What a subagent does, its end included,
+/// can come after the agent's turn and says nothing of the agent.
+#[must_use]
+pub fn last_own_run_at(home: &Home, id: &TaskId) -> Option<String> {
+    let path = home.task_dir(id).join("runs.jsonl");
+    tail_of(&path.to_string_lossy())
+        .lines()
+        .rev()
+        .find_map(|l| match serde_json::from_str::<RunEvent>(l).ok()? {
+            RunEvent::Start {
+                at, subagent: None, ..
+            }
+            | RunEvent::End {
+                at, subagent: None, ..
+            }
+            | RunEvent::SubagentStart { at, .. } => Some(at),
+            RunEvent::Start {
+                subagent: Some(_), ..
+            }
+            | RunEvent::End {
+                subagent: Some(_), ..
+            }
+            | RunEvent::SubagentStop { .. }
+            | RunEvent::Session { .. } => None,
+        })
+}
+
 /// The file holding when the agent's latest turn started (its prompt hook).
 const PROMPT_AT: &str = "prompt.at";
 

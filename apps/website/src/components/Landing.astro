@@ -13,7 +13,7 @@ import rexIcon from "../assets/rex-icon.webp";
 // headline and a recorded real cook at full width, the roles, the phone,
 // why it runs on Rex, and how to install. Scenes are recorded terminal panes (scenes/*.json)
 // played in kitchn's own frames; the docs carry the rest.
-import { agentPrompt, build, install, rexDownload } from "../data/install";
+import { account, agentPrompt, build, install, rexDownload } from "../data/install";
 import { builtins, features, roles, type ToolMark, tools, whyRex } from "../data/kitchen";
 import Site from "../layouts/Site.astro";
 import Scene from "./Scene.astro";
@@ -281,8 +281,8 @@ const moments = [
         </div>
       </li>
       <li>
-        Run <code>kitchn setup</code> once, then <code>kitchn new</code> in a repository. The
-        sous-chef and the board open in Rex.
+        Run <code>kitchn setup</code> once and, for GitHub, <code>{account}</code>. Then run
+        <code>kitchn new</code> in a repository. The sous-chef and the board open in Rex.
       </li>
     </ol>
     <p class="note">

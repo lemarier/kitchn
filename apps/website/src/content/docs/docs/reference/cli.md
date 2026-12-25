@@ -15,7 +15,7 @@ such as `ask` and `ping`, default to that tab's task through `KR_TASK`.
 would do until you pass `--confirm`.
 
 This page follows `kitchn --help` and each command's `--help` for kitchn
-0.0.1.
+0.0.2.
 
 ## Set up
 
@@ -880,6 +880,17 @@ says for how long kitchn makes none.
 | `--wait` | Wait until the pull request's checks end. Exits 0 when they pass or it is merged, 1 when one fails or it is closed. |
 | `--timeout <minutes>` | Give up waiting after this long (default 60), with exit code 124. |
 
+### `kitchn advisory`
+
+The repositories a GitHub security advisory for npm packages affects, among
+all those of this repository's GitHub owner: the version in use, whether it is
+a dev or runtime dependency, and the patched version. It only reads. Exits 1
+when a repository could not be checked.
+
+```sh
+kitchn advisory <GHSA-id> [-C <dir>]
+```
+
 ### `kitchn wait`
 
 Wait until the tasks stop working. Without task ids, it waits on every open
@@ -924,12 +935,14 @@ while its pid lives with the start time recorded, so a reused pid never
 passes for it. `stop` stops only a job kitchn started: TERM to the process
 group it made, then KILL after 10 seconds (a preview without `--confirm`).
 `list` fails and names what it could not read when a record is unreadable;
+`output` follows what a task's running jobs write to their logs.
 `forget` drops a job that no longer runs. See [the board](/docs/guides/board/#jobs).
 
 ```sh
 kitchn job start [--task <id>] [--name <n>] --log <file> -- <command>...
 kitchn job add <pid> --log <file> [--task <id>] [--name <n>]
 kitchn job list [--json]
+kitchn job output [--task <id>]
 kitchn job stop <n> [--confirm]
 kitchn job forget <n>
 ```

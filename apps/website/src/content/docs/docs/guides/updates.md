@@ -37,6 +37,26 @@ the old kitchn is still there.
 
 Then run `kitchn setup`, which updates the agents' skill and the Rex palette.
 
+### From 0.0.1
+
+Two more steps, once, in your own terminal. A project on GitHub starts nothing
+until its [account](/docs/guides/code-hosts/#github-accounts) is signed in for
+kitchn, so add each GitHub login you use, then check them:
+
+```sh
+kitchn account add github <login>
+kitchn account check
+```
+
+If you let Rex [bring kitchn's agents back](/docs/reference/rex/#after-a-rex-restart)
+after a restart, its rules from 0.0.1 no longer do. Write them again, then
+load them:
+
+```sh
+kitchn setup --rex-resume
+rex config reload
+```
+
 ## After an update
 
 Once a new version is installed, by `kitchn update`, `install.sh` or

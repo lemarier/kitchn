@@ -11,7 +11,7 @@
 // Blocks marked `planned: true` show the intended behavior of features that
 // are still being built; deploys list any that remain.
 
-import { build, check, install, setup, start } from "./install";
+import { account, build, check, install, setup, start } from "./install";
 import type { TermLine } from "./terminal";
 
 const cmd = (text: string): TermLine => ({ tone: "cmd", text });
@@ -78,7 +78,7 @@ export const steps: Step[] = [
       },
     ],
     worked: [
-      "`kitchn --version` prints the version you just installed, such as `0.0.1`.",
+      "`kitchn --version` prints the version you just installed, such as `0.0.2`.",
       "`kitchn --help` lists `new`, `cook`, `land` and `setup`.",
     ],
   },
@@ -99,6 +99,15 @@ export const steps: Step[] = [
           dim("A check of Rex, gh, glab, claude and codex. Codex is optional."),
           dim("kitchn's skill, linked for Claude and Codex if you say yes,"),
           dim("and Rex's palette, added only if you say yes."),
+        ],
+      },
+      {
+        kind: "term",
+        label: "For projects on GitHub, once per login",
+        lines: [
+          cmd(account),
+          dim("gh asks how to sign in. kitchn keeps the login in a private folder"),
+          dim("and starts nothing in a GitHub project without one."),
         ],
       },
     ],
@@ -126,7 +135,7 @@ export const steps: Step[] = [
     ],
     worked: [
       "A Rex tab shows the board on top and the sous-chef below it.",
-      "If Claude Code or Codex does not trust the repository yet, kitchn says so. Open that agent in the repository once and accept the trust prompt; it covers every kitchn worktree of the repository.",
+      "Running `kitchn new` yourself means you trust the repository: if Claude Code or Codex asks, kitchn accepts for you and says so. It covers every kitchn worktree of the repository.",
       "Run `kitchn new` again any time to reopen what was closed.",
     ],
   },

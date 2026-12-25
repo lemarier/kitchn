@@ -314,11 +314,7 @@ pub fn beat_from_agent() {
 fn no_program(p: &PaneProcess) -> Option<bool> {
     match &p.foreground {
         None => p.last_exit.is_some().then_some(true),
-        Some(fg) => fg
-            .argv0
-            .as_deref()
-            .is_some_and(|a| a.starts_with('-'))
-            .then_some(false),
+        Some(_) => p.only_shell().then_some(false),
     }
 }
 

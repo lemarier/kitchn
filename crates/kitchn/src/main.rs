@@ -1727,10 +1727,33 @@ struct WatchArgs {
     /// in this terminal, as without it, and opens no tab.
     #[arg(long, hide = true)]
     tab: bool,
+    #[command(flatten)]
+    own: WatchOwnArgs,
+}
+
+/// The flags kitchn itself passes to `kitchn watch`.
+#[derive(Debug, Args)]
+struct WatchOwnArgs {
     /// The detached watcher's own run: relays its output, redacted, into
     /// watch.log (kitchn starts it so; not for people).
     #[arg(long, hide = true)]
     relay: bool,
+    /// With --background, wait for the Rex server that is starting to
+    /// answer first (kitchn.lua starts it so; not for people).
+    #[arg(long, hide = true, requires = "background")]
+    server_started: bool,
+}
+
+impl WatchArgs {
+    /// How it runs.
+    const fn mode(&self) -> watch::Mode {
+        match (self.background, self.own.server_started, self.own.relay) {
+            (true, true, _) => watch::Mode::WithServer,
+            (true, false, _) => watch::Mode::Background,
+            (false, _, true) => watch::Mode::Relay,
+            (false, _, false) => watch::Mode::Here,
+        }
+    }
 }
 
 /// `kitchn notify`.
@@ -1863,7 +1886,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Next { dir, json } => next::run_next(&dir, json),
         Command::Changes { since } => changes::run(since.as_deref()),
         Command::Update { check } => update::run(check),
-        Command::Watch(w) => watch::run(w.background, w.relay),
+        Command::Watch(w) => watch::run(w.mode()),
         Command::WatchLog { level, text } => watch::run_log(level, &text),
         Command::WatchUnread { block } => watch::run_unread(&block),
         Command::Sous { action, dir, force } => souschef(action, &dir, force),

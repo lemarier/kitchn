@@ -1280,3 +1280,36 @@ fn a_task_closed_while_its_run_failure_is_typed_waits_for_it() {
     });
     assert!(closed_by_owner(&load(&home, &m.id)));
 }
+
+/// A Rex whose block:1 is a restored shell on the first look and says
+/// `second` from then on; each close is a line in `closed`.
+fn shell_then(dir: &std::path::Path, second: &str) -> RexCli {
+    let shell = r#"{"child":{"pid":7},"foreground":{"pid":8,"name":"zsh","argv0":"-zsh"}}"#;
+    let d = dir.display();
+    crate::test_rex::script(
+        dir,
+        &format!(
+            "  'block inspect'*) exit 0 ;;\n  *block:1*process) if [ -e '{d}/looked' ]; then echo '{second}'; else : > '{d}/looked'; echo '{shell}'; fi; exit 0 ;;\n  'block close'*) echo closed >> '{d}/closed'; exit 0 ;;"
+        ),
+    )
+}
+
+#[test]
+fn a_restored_shell_is_closed_only_when_a_second_look_still_finds_it() {
+    let house = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let meta = cook(&Home::new(house.path()), "c");
+    // Rex brought the agent back between the two looks.
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let claude = r#"{"child":{"pid":7},"foreground":{"pid":8,"name":"claude","argv0":"claude"}}"#;
+    let refused = free_pane(&shell_then(tmp.path(), claude), &meta)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(refused.contains("no longer only a shell"), "{refused}");
+    assert!(!tmp.path().join("closed").exists(), "nothing closed");
+    // It stayed a shell.
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let shell = r#"{"child":{"pid":7},"foreground":{"pid":8,"name":"zsh","argv0":"-zsh"}}"#;
+    assert!(free_pane(&shell_then(tmp.path(), shell), &meta).is_ok());
+    assert!(tmp.path().join("closed").exists(), "closed");
+}

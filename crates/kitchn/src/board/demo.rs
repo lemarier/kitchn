@@ -611,7 +611,7 @@ fn snapshot(project: Option<&str>) -> Snapshot {
             total: 494_000_000_000,
         }),
         github: Vec::new(),
-        watcher: Some(crate::watch::Watcher {
+        watcher: Some(crate::watch::Watcher::Running {
             pid: "4242".into(),
             since: Some("Fri Dec 18 09:12:03 2026".into()),
         }),

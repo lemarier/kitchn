@@ -362,10 +362,7 @@ pub fn active(home: &Home, rex: &impl Rex) -> Result<u16> {
     let live: Vec<&TaskMeta> = open
         .iter()
         .filter(|m| m.block.is_some() && m.done.is_none())
-        .filter(|m| {
-            crate::status::steady_state(home, m, kitchn_core::state_of(home, m, rex))
-                .is_ok_and(|s| s.is_live())
-        })
+        .filter(|m| crate::status::at_work(home, m, rex))
         .collect();
     let starting = all(home)
         .iter()

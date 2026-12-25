@@ -185,19 +185,23 @@ pub(super) fn system_lines(
         }
     }
     match &snap.watcher {
-        Some(w) => {
+        Some(crate::watch::Watcher::Running { pid, since }) => {
             lines.push(Line::from(vec![
                 label("watcher"),
-                Span::from(format!("● running · pid {}", w.pid)).fg(GOOD),
+                Span::from(format!("● running · pid {pid}")).fg(GOOD),
             ]));
             lines.push(Line::from(vec![
                 label(""),
                 Span::styled(
-                    format!("since {}", w.since.as_deref().unwrap_or("—")),
+                    format!("since {}", since.as_deref().unwrap_or("—")),
                     quiet(),
                 ),
             ]));
         }
+        Some(crate::watch::Watcher::Unknown { pid }) => lines.push(Line::from(vec![
+            label("watcher"),
+            Span::from(format!("? unknown · pid {pid} cannot be read")).fg(WARN),
+        ])),
         None => lines.push(Line::from(vec![
             label("watcher"),
             Span::from("○ not running").fg(BAD),

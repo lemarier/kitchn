@@ -581,6 +581,11 @@ impl Kitchen {
         write(&self.fakes().join("stopped"), &format!("{server}\n"));
     }
 
+    /// The servers [`Self::stop_server`] stopped answer again.
+    pub fn start_servers(&self) {
+        write(&self.fakes().join("stopped"), "");
+    }
+
     /// Runs `kitchn args` as the owner.
     pub fn kitchn(&self, args: &[&str]) -> Run {
         Run::from(&output_within(self.cmd().args(args)))

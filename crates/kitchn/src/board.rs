@@ -5543,6 +5543,22 @@ mod tests {
     }
 
     #[test]
+    fn a_watcher_that_cannot_be_read_is_unknown_under_system() {
+        let mut app = App::blank(Some("eu"));
+        app.take(Snapshot {
+            watcher: Some(crate::watch::Watcher::Unknown { pid: "4242".into() }),
+            ..Snapshot::default()
+        });
+        press(&mut app, KeyCode::Char('u'));
+        let text = screen(&app, 120, 36).join("\n");
+        assert!(
+            text.contains("? unknown · pid 4242 cannot be read"),
+            "{text}"
+        );
+        assert!(!text.contains("running"), "{text}");
+    }
+
+    #[test]
     fn the_new_cook_line_names_what_to_type_on_the_status_line() {
         let mut app = App::blank(Some("eu"));
         app.take(Snapshot::default());

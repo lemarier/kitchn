@@ -424,6 +424,9 @@ pub enum Cause {
     RexStatus(String),
     /// The agent's program ended, with this exit code, in a pane kept open.
     AgentExited(i32),
+    /// Only a login shell is in the pane: Rex restarted and did not bring
+    /// the agent back.
+    ShellOnly,
     /// Rex could not say whether the agent's program runs: why.
     ProcessUnknown(String),
     /// Claude's screen shows it at work (a spinner, a command running, or
@@ -448,6 +451,7 @@ impl fmt::Display for Cause {
             Self::CommandCenter => f.write_str("codex command center"),
             Self::RexStatus(state) => write!(f, "rex status {state}"),
             Self::AgentExited(code) => write!(f, "agent exited with code {code}"),
+            Self::ShellOnly => f.write_str("only a shell is left in its pane"),
             Self::ProcessUnknown(why) => write!(f, "agent process unknown: {why}"),
             Self::WorkingScreen => f.write_str("its screen shows it working"),
             Self::ConnectionLost => f.write_str("API connection lost mid-turn"),
@@ -612,6 +616,13 @@ fn observe_loaded(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observ
     let (state, kind) = status
         .agent_record()
         .map_or(("none", None), |r| (r.state.as_str(), r.kind.clone()));
+    // Its agent reports nothing: it may have ended, its pane kept open, or
+    // Rex may have restored the pane as a shell. Asked before the screen is
+    // read: a restored pane still shows what the agent last drew.
+    let process = (!finished && state == "none").then(|| rex.agent_process(block));
+    if process == Some(AgentProcess::Shell) {
+        return Ok(seen(TaskState::Failed, Cause::ShellOnly, result));
+    }
     // A folder-trust dialog reports no status, and Codex keeps its last
     // status on its command center: read the screen for them, unless the
     // task is finished (its result stands, whatever the pane shows).
@@ -635,22 +646,19 @@ fn observe_loaded(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observ
     {
         return Ok(seen(state, cause, result));
     }
-    // Its agent reports nothing: it may have ended, its pane kept open.
-    // Unfinished, that is a failure, whatever the exit code. When Rex
-    // cannot say, the state is unknown: neither working nor ended.
-    if !finished && state == "none" {
-        match rex.agent_process(block) {
-            AgentProcess::Running => {}
-            AgentProcess::Exited(code) => {
-                return Ok(seen(TaskState::Failed, Cause::AgentExited(code), result));
-            }
-            AgentProcess::Unknown(why) => {
-                return Ok(seen(
-                    TaskState::Blocked(UNKNOWN.into()),
-                    Cause::ProcessUnknown(why),
-                    result,
-                ));
-            }
+    // Ended unfinished, it failed, whatever the exit code. When Rex cannot
+    // say, the state is unknown: neither working nor ended.
+    match process {
+        None | Some(AgentProcess::Running | AgentProcess::Shell) => {}
+        Some(AgentProcess::Exited(code)) => {
+            return Ok(seen(TaskState::Failed, Cause::AgentExited(code), result));
+        }
+        Some(AgentProcess::Unknown(why)) => {
+            return Ok(seen(
+                TaskState::Blocked(UNKNOWN.into()),
+                Cause::ProcessUnknown(why),
+                result,
+            ));
         }
     }
     let decided = match state {
@@ -673,7 +681,9 @@ fn observe_loaded(home: &Home, meta: &TaskMeta, rex: &impl Rex) -> Result<Observ
 }
 
 /// A headless worker's state: its runner (kitchn headless) writes
-/// `exit.code` in `dir` when the agent ends, and its result to `out`.
+/// `exit.code` in `dir` when the agent ends, and its result to `out`. One
+/// that ended without writing it, or whose pane Rex restored as a shell,
+/// is gone.
 /// Marked done (`marked`), it works while its runner runs, then is done
 /// however the runner ends: that end is its cause, beside the mark, never
 /// over it.
@@ -705,15 +715,28 @@ fn observe_headless(
         };
         return Ok(seen(state, Cause::ExitCode(code)));
     }
-    let open = rex.program_status(block)?.is_some();
-    let state = if open {
-        TaskState::Working
-    } else if marked {
+    let cause = if rex.program_status(block)?.is_none() {
+        Cause::Runner { open: false }
+    } else {
+        match rex.agent_process(block) {
+            AgentProcess::Shell => Cause::ShellOnly,
+            AgentProcess::Exited(code) => Cause::AgentExited(code),
+            AgentProcess::Running | AgentProcess::Unknown(_) => {
+                return Ok(seen(TaskState::Working, Cause::Runner { open: true }));
+            }
+        }
+    };
+    // The runner may have written its exit code and ended since it was
+    // looked for above.
+    if dir.join("exit.code").exists() {
+        return observe_headless(dir, out, block, rex, marked);
+    }
+    let state = if marked {
         TaskState::Done
     } else {
         TaskState::Failed
     };
-    Ok(seen(state, Cause::Runner { open }))
+    Ok(seen(state, cause))
 }
 
 /// How much of Claude's screen [`claude_screen`] reads: the prompt box,
@@ -1111,6 +1134,139 @@ mod tests {
         assert_eq!(
             read(AgentProcess::Exited(1)).map(|o| o.state),
             Some(TaskState::Done)
+        );
+    }
+
+    /// A pane Rex restored as a shell, the agent's last screen still in it.
+    struct Restored;
+
+    impl Rex for Restored {
+        fn program_status(&self, _: &BlockId) -> Result<Option<ProgramStatus>> {
+            Ok(Some(ProgramStatus::default()))
+        }
+        fn screen_tail(&self, _: &BlockId, _: usize) -> Result<Option<String>> {
+            Ok(Some(WORKING_SCREEN.into()))
+        }
+        fn agent_process(&self, _: &BlockId) -> AgentProcess {
+            AgentProcess::Shell
+        }
+    }
+
+    #[test]
+    fn an_agent_whose_pane_is_only_a_shell_failed_whatever_its_screen_shows() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        let read = |m: &TaskMeta| {
+            observe_why(&home, m, &Restored)
+                .ok()
+                .map(|o| (o.state, o.cause))
+        };
+        assert_eq!(read(&m), Some((TaskState::Failed, Cause::ShellOnly)));
+        // Nor does it wait for an answer that cannot reach it.
+        m.extra.insert("question_at".into(), "t".into());
+        assert_eq!(read(&m), Some((TaskState::Failed, Cause::ShellOnly)));
+        // Its final report stands.
+        fs::write(wt.join(COOK_REPORT), "Outcome: done\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(read(&m).map(|(s, _)| s), Some(TaskState::Done));
+    }
+
+    #[test]
+    fn a_paused_cook_whose_pane_is_only_a_shell_or_gone_is_paused() {
+        let (_t, home, wt) = setup();
+        // Loaded before the pause, and after it.
+        let before = cook(&home, &wt);
+        let mut after = before.clone();
+        after.extra.insert(
+            PAUSED.into(),
+            serde_json::json!({"at": "2026-12-25T13:08:27Z", "why": "load"}),
+        );
+        home.save(&after).unwrap_or_else(|e| unreachable!("{e}"));
+        let paused = Some(TaskState::Blocked("paused".into()));
+        let gone = FakeRex {
+            status: None,
+            screen: "",
+        };
+        for m in [&before, &after] {
+            assert_eq!(state_of(&home, m, &Restored).ok(), paused);
+            assert_eq!(state_of(&home, m, &gone).ok(), paused);
+        }
+    }
+
+    #[test]
+    fn a_headless_runner_that_ended_without_an_exit_code_failed() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Inspector;
+        let read = |p: AgentProcess| {
+            observe_why(&home, &m, &Ended(p))
+                .ok()
+                .map(|o| (o.state, o.cause))
+        };
+        assert_eq!(
+            read(AgentProcess::Exited(137)),
+            Some((TaskState::Failed, Cause::AgentExited(137)))
+        );
+        // One that runs, or that Rex cannot report, has not ended.
+        let open = Some((TaskState::Working, Cause::Runner { open: true }));
+        assert_eq!(read(AgentProcess::Running), open);
+        assert_eq!(read(AgentProcess::Unknown("x".into())), open);
+    }
+
+    /// A runner that writes its exit code and ends while it is looked at.
+    struct EndsMeanwhile(std::path::PathBuf);
+
+    impl Rex for EndsMeanwhile {
+        fn program_status(&self, _: &BlockId) -> Result<Option<ProgramStatus>> {
+            Ok(Some(ProgramStatus::default()))
+        }
+        fn screen_tail(&self, _: &BlockId, _: usize) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn agent_process(&self, _: &BlockId) -> AgentProcess {
+            fs::write(self.0.join("exit.code"), "0\n").unwrap_or_else(|e| unreachable!("{e}"));
+            AgentProcess::Exited(0)
+        }
+    }
+
+    #[test]
+    fn a_headless_runner_that_ends_during_the_look_keeps_its_exit_code() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Inspector;
+        let dir = home.task_dir(&m.id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let seen = observe_why(&home, &m, &EndsMeanwhile(dir)).ok();
+        assert_eq!(
+            seen.map(|o| o.cause),
+            Some(Cause::ExitCode("0".into())),
+            "not an end without one"
+        );
+    }
+
+    #[test]
+    fn a_headless_run_whose_pane_is_only_a_shell_ended() {
+        let (_t, home, wt) = setup();
+        let mut m = cook(&home, &wt);
+        m.role = Role::Inspector;
+        let read = |m: &TaskMeta| {
+            observe_why(&home, m, &Restored)
+                .ok()
+                .map(|o| (o.state, o.cause))
+        };
+        assert_eq!(read(&m), Some((TaskState::Failed, Cause::ShellOnly)));
+        m.done = Some(crate::task::MarkedDone {
+            at: "t".into(),
+            why: "w".into(),
+        });
+        assert_eq!(read(&m), Some((TaskState::Done, Cause::ShellOnly)));
+        // One that ended before the restart keeps how it ended.
+        m.done = None;
+        let dir = home.task_dir(&m.id);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(dir.join("exit.code"), "1\n").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            read(&m),
+            Some((TaskState::Failed, Cause::ExitCode("1".into())))
         );
     }
 

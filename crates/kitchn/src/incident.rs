@@ -1088,6 +1088,7 @@ fn read_failure(home: &Home, rex: &RexCli, meta: &TaskMeta, seen: &Observation) 
         kitchn_core::Cause::NoPane
         | kitchn_core::Cause::Runner { .. }
         | kitchn_core::Cause::PaneGone
+        | kitchn_core::Cause::ShellOnly
         | kitchn_core::Cause::TrustDialog
         | kitchn_core::Cause::CommandCenter
         | kitchn_core::Cause::RexStatus(_)
@@ -1431,6 +1432,7 @@ fn restart(
             } else {
                 {
                     let _lines = LineLock::take(home, &meta.id)?;
+                    crate::tidy::settle_shell(home, rex, meta);
                     free_pane(rex, meta)?;
                 }
                 crate::tidy::reopen_with(home, rex, meta.id.as_str(), None, None).map(drop)
@@ -1456,9 +1458,9 @@ fn restart(
     }
 }
 
-/// Closes a cook's pane once its agent ended, so it can start again; a
-/// pane whose agent runs, or whose agent Rex cannot report, is left alone
-/// and refused.
+/// Closes a cook's pane once its agent ended, or only a shell Rex restored
+/// is left there, so it can start again; a pane whose agent runs, or whose
+/// agent Rex cannot report, is left alone and refused.
 fn free_pane(rex: &RexCli, meta: &TaskMeta) -> Result<()> {
     let Some(block) = &meta.block else {
         return Ok(());
@@ -1468,6 +1470,9 @@ fn free_pane(rex: &RexCli, meta: &TaskMeta) -> Result<()> {
     }
     match rex.agent_process(block) {
         kitchn_core::AgentProcess::Exited(_) => {}
+        kitchn_core::AgentProcess::Shell => {
+            return crate::tidy::close_shell(rex, &meta.id, block);
+        }
         kitchn_core::AgentProcess::Running => bail!(
             "{}'s agent still runs in its tab: look at it there before restarting it",
             meta.id
@@ -1508,6 +1513,7 @@ fn fresh_cook(
     let id = &meta.id;
     // No line is on its way into the pane this closes.
     let lines = LineLock::take(home, id)?;
+    crate::tidy::settle_shell(home, rex, meta);
     let held = home.lock()?;
     let now = home.load(id)?;
     if now.block != meta.block {

@@ -134,6 +134,14 @@ session, with kitchn's settings. `kitchn setup --rex-resume` shows the trust
 rules for them and adds them to `init.lua`. Without the rules, an agent's pane
 comes back as a shell, and kitchn reopens its sous-chef and board as above.
 
+A cook or a headless run (an inspection, a review) whose pane is only a shell
+has stopped: `kitchn status` shows it failed, "only a shell is left in its
+pane", and it no longer counts as an agent at work. The watcher takes a second
+look before it says so, since Rex shows a shell for a moment before it brings
+an agent back, then asks you what to do. `kitchn recover <task>` and
+`kitchn reopen <task>` close the shell and resume the cook's conversation in a
+new tab; `recover` runs an inspection again as its next round.
+
 ## Other machines
 
 Rex can connect to servers on other machines, over SSH or Tailscale:

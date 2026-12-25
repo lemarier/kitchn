@@ -1,12 +1,13 @@
 //! After Rex restarts: a board pane Rex restored as a bare shell, where
 //! kitchn's board last said it ran, is closed and a new board opened; a
 //! running board is left alone; a board that exits at once is retried with
-//! a back-off; and starting a dead watcher opens no tab. Nothing is ever
-//! typed into a pane.
+//! a back-off; and starting a dead watcher opens no tab. A cook or an
+//! inspection whose pane is only a shell reads stopped, holds no seat and
+//! can be started again. Nothing is ever typed into a restored pane.
 
 use std::fs;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::harness::{Kitchen, PROJECT, read_json, wait_for};
 
@@ -410,4 +411,147 @@ fn concurrent_ensures_after_a_board_closes_leave_exactly_two_panes() {
     assert_ne!(board(&k), old);
     assert_eq!(in_window(&k), 2, "one new board, no stray pane");
     assert_eq!(k.panes_labelled(&format!("board · {PROJECT}")).len(), 1);
+}
+
+/// Task `id`'s row in `kitchn status --json`.
+fn row(k: &Kitchen, id: &str) -> Value {
+    let run = k.kitchn(&["status", "--json"]).ok("kitchn status --json");
+    let rows: Value =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|e| unreachable!("{e}: {}", run.stdout));
+    rows.as_array()
+        .and_then(|a| a.iter().find(|r| r["id"] == id).cloned())
+        .unwrap_or_else(|| unreachable!("{id} not listed: {rows}"))
+}
+
+/// A cook that never finishes its turn.
+const STUCK_AT_WORK: &str = "Add a price label to the shop page";
+/// A cook that finished; its inspection never does.
+const INSPECTED: &str = "Add a stock count to the shop page";
+
+/// Agents that are at work when the machine goes down.
+fn busy_brigade() -> Value {
+    json!([
+        {"when": "# Inspector brief", "do": [{"await": "never"}]},
+        {"when": INSPECTED, "do": [{"commit": "stock.txt"}, {"report": "done"}, {"status": "idle"}]},
+        {"when": STUCK_AT_WORK, "do": [
+            {"screen": "· Cogitating… (47s · esc to interrupt)"},
+            {"status": "working"},
+            {"await": "never"}
+        ]}
+    ])
+}
+
+/// The panes opened for cook `id`, by its runs.
+fn agent_starts(k: &Kitchen, id: &str) -> usize {
+    k.agent_runs().iter().filter(|r| r["task"] == id).count()
+}
+
+#[test]
+fn agents_restored_as_shells_are_stopped_and_give_their_seats_back() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&busy_brigade());
+    k.set_cores(4);
+    let (finished, _, _) = k.cook(INSPECTED);
+    wait_for("the first cook to finish", || {
+        (row(&k, &finished)["state"] == "done").then_some(())
+    });
+    let (cook, cook_pane, _) = k.cook(STUCK_AT_WORK);
+    k.kitchn(&["inspect", &finished]).ok("kitchn inspect");
+    let inspection = format!("{finished}-inspect-1");
+    let inspection_pane = row(&k, &inspection)["block"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    for id in [&cook, &inspection] {
+        wait_for("both to work", || {
+            (row(&k, id)["state"] == "working").then_some(())
+        });
+    }
+    let third = ["cook", "Add a banner to the shop page"];
+    let full = k.kitchn(&third).ok("a cook past the limit");
+    assert!(
+        full.stdout.contains("2 of 2 agents at work"),
+        "{}",
+        full.stdout
+    );
+
+    // The watcher sees them at work, as it does twice a minute.
+    let look = || {
+        k.watcher_kitchn(None, &["status", "--json", "--record"])
+            .ok("the watcher's look")
+    };
+    look();
+    k.restore_as_shell(&cook_pane);
+    k.restore_as_shell(&inspection_pane);
+    for id in [&cook, &inspection] {
+        let shown = row(&k, id);
+        assert_eq!(shown["state"], "failed", "{shown}");
+        assert!(
+            shown["cause"]
+                .as_str()
+                .is_some_and(|c| c.contains("only a shell is left in its pane")),
+            "{shown}"
+        );
+    }
+    // Its first look at the shells: Rex may yet bring them back, so their
+    // seats stay taken.
+    look();
+    k.kitchn(&["load", "--confirm"]).ok("kitchn load --confirm");
+    let load = k.kitchn(&["load"]).ok("kitchn load").stdout;
+    assert!(load.contains("2 of 2 agents at work"), "{load}");
+    assert!(load.contains("1 waiting"), "not started: {load}");
+    // Its second: no seat is held, and the cook that waited starts.
+    look();
+    wait_for("the queued cook to start", || {
+        k.kitchn(&["load", "--confirm"]).ok("kitchn load --confirm");
+        k.agent_runs()
+            .iter()
+            .any(|r| {
+                r["brief"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("Add a banner"))
+            })
+            .then_some(())
+    });
+    assert!(untyped(&k, &cook_pane), "nothing typed into the shell");
+}
+
+#[test]
+fn recover_and_reopen_replace_a_restored_shell_with_the_conversation() {
+    let k = Kitchen::new();
+    k.start();
+    k.agents(&busy_brigade());
+    let (id, first, _) = k.cook(STUCK_AT_WORK);
+    wait_for("the cook to work", || {
+        (row(&k, &id)["state"] == "working").then_some(())
+    });
+    // Its agent runs: neither takes its pane.
+    let refused = k.kitchn(&["recover", &id]);
+    assert_ne!(refused.code, Some(0));
+    assert!(
+        refused.stderr.contains("still runs in its tab"),
+        "{}",
+        refused.stderr
+    );
+    assert!(k.pane(&first).is_some());
+
+    k.agents(&json!([]));
+    let mut pane = first;
+    for (n, command) in ["recover", "reopen"].into_iter().enumerate() {
+        k.restore_as_shell(&pane);
+        k.kitchn(&[command, &id]).ok(command);
+        let new = k.task(&id)["block"].as_str().unwrap_or_default().to_owned();
+        assert_ne!(new, pane, "{command}: a new pane");
+        assert!(k.pane(&pane).is_none(), "{command}: the shell was closed");
+        assert_eq!(agent_starts(&k, &id), n + 2, "{command}: one more start");
+        let resumed = k.pane(&new).is_some_and(|p| {
+            p.command()
+                .iter()
+                .any(|w| w == "--continue" || w == "--resume")
+        });
+        assert!(resumed, "{command}: its conversation goes on");
+        assert_ne!(row(&k, &id)["state"], "failed");
+        pane = new;
+    }
 }

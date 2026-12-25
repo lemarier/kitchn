@@ -93,6 +93,24 @@ pub struct PaneProcess {
     pub ancestors: Vec<PaneProcessInfo>,
 }
 
+impl PaneProcess {
+    /// Whether only a login shell is left in the pane, as after a restart
+    /// that did not bring its program back ([`AgentProcess::Shell`]).
+    #[must_use]
+    pub fn only_shell(&self) -> bool {
+        self.foreground
+            .as_ref()
+            .and_then(|f| f.argv0.as_deref())
+            .is_some_and(is_login_shell)
+    }
+}
+
+/// Whether a process that names itself `argv0` is a login shell: by
+/// convention its name starts with `-` (`-zsh`).
+fn is_login_shell(argv0: &str) -> bool {
+    argv0.starts_with('-')
+}
+
 /// The longest one `rex` call may take: past it, it is killed.
 const REX_LIMIT: Duration = Duration::from_secs(30);
 
@@ -141,18 +159,32 @@ pub enum AgentProcess {
     Running,
     /// It ended with this exit code.
     Exited(i32),
+    /// It is gone and a login shell is in its place: what Rex restores after
+    /// a restart. kitchn starts an agent as the pane's own program, never
+    /// from a login shell.
+    Shell,
     /// Rex's answer was refused or did not read: why.
     Unknown(String),
 }
 
 /// A pane's process record, as `block call process` gives it: the last
-/// exit once its program ended, and its child while it runs.
+/// exit once its program ended, and while it runs its child and the
+/// process in the foreground.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ProcessRecord {
     #[serde(default)]
     last_exit: Option<LastExit>,
     #[serde(default)]
     child: Option<serde_json::Value>,
+    #[serde(default)]
+    foreground: Option<Foreground>,
+}
+
+/// The process in a pane's foreground.
+#[derive(Debug, Clone, Deserialize)]
+struct Foreground {
+    #[serde(default)]
+    argv0: Option<String>,
 }
 
 /// How a pane's program ended.
@@ -161,8 +193,8 @@ struct LastExit {
     exit_code: i32,
 }
 
-/// What a `block call process` answer says: running while a child runs,
-/// else exited with its last exit; unknown when it does not read or names
+/// What a `block call process` answer says: running while a child runs
+/// (a shell when that is only a login shell at its prompt), else exited with its last exit; unknown when it does not read or names
 /// neither.
 fn process_of(answer: &str) -> AgentProcess {
     let record: ProcessRecord = match serde_json::from_str(answer) {
@@ -170,7 +202,15 @@ fn process_of(answer: &str) -> AgentProcess {
         Err(e) => return AgentProcess::Unknown(format!("block call process: {e}")),
     };
     if record.child.is_some() {
-        return AgentProcess::Running;
+        let shell = record
+            .foreground
+            .and_then(|f| f.argv0)
+            .is_some_and(|a| is_login_shell(&a));
+        return if shell {
+            AgentProcess::Shell
+        } else {
+            AgentProcess::Running
+        };
     }
     record.last_exit.map_or_else(
         || AgentProcess::Unknown("block call process names no program".into()),
@@ -1396,6 +1436,16 @@ mod tests {
         // A relaunched program with an older exit still runs.
         let again = r#"{"last_exit":{"exit_code":1},"child":{"pid":5}}"#;
         assert_eq!(process_of(again), AgentProcess::Running);
+        // Restored by Rex as a login shell, as a server restart left it.
+        let shell = r#"{"last_exit":null,"child":{"pid":6,"name":"login"},
+            "foreground":{"pid":7,"name":"zsh","argv0":"-zsh"},
+            "ancestors":[{"pid":6,"name":"login"}]}"#;
+        assert_eq!(process_of(shell), AgentProcess::Shell);
+        let read = serde_json::from_str::<PaneProcess>(shell).map(|p| p.only_shell());
+        assert!(matches!(read, Ok(true)));
+        // The same shell once a program was started from it.
+        let resumed = shell.replace(r#""zsh","argv0":"-zsh""#, r#""claude","argv0":"claude""#);
+        assert_eq!(process_of(&resumed), AgentProcess::Running);
         // Neither running nor exited: not known.
         assert!(matches!(process_of("not json"), AgentProcess::Unknown(_)));
         assert!(matches!(process_of("{}"), AgentProcess::Unknown(_)));

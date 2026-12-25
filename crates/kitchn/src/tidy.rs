@@ -41,7 +41,8 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use kitchn_core::{
-    Agent, Home, Launch, Rex, RexCli, Role, TaskMeta, TaskState, output_path, state_of,
+    Agent, AgentProcess, Home, Launch, Rex, RexCli, Role, TaskMeta, TaskState, output_path,
+    state_of,
 };
 
 use crate::launch::{agent_bin, repo_place};
@@ -921,21 +922,65 @@ fn reopened(meta: &mut TaskMeta, window: String, block: kitchn_core::BlockId) {
 pub(crate) enum Reopen {
     /// Its pane is open again (another reopen won): bring it forward.
     Focus(kitchn_core::BlockId),
-    /// The record to reopen from.
+    /// The record to reopen from; a pane it names is gone or only a shell.
     From(Box<TaskMeta>),
 }
 
-/// The task's record now, or the pane it already has; an error when it was
-/// released.
+/// The pane `meta`'s agent has: open, and not only the shell Rex restores
+/// after a restart that did not bring the agent back.
+fn agent_pane(rex: &RexCli, meta: &TaskMeta) -> Result<Option<kitchn_core::BlockId>> {
+    let Some(block) = &meta.block else {
+        return Ok(None);
+    };
+    let there = rex.pane_exists(block)? && rex.agent_process(block) != AgentProcess::Shell;
+    Ok(there.then(|| block.clone()))
+}
+
+/// How long a pane must stay only a shell before it is closed: Rex shows
+/// one for a moment before it brings a restored agent back.
+const SHELL_SETTLE: Duration = Duration::from_secs(1);
+
+/// Gives Rex [`SHELL_SETTLE`] to bring `meta`'s agent back when its pane is
+/// only a shell. Before the house lock, which must not wait on a pane;
+/// [`close_shell`] then looks again.
+pub(crate) fn settle_shell(home: &Home, rex: &RexCli, meta: &TaskMeta) {
+    debug_assert!(!home.held_here(), "a pane is not waited for in the house");
+    if let Some(block) = &meta.block
+        && rex.agent_process(block) == AgentProcess::Shell
+    {
+        std::thread::sleep(SHELL_SETTLE);
+    }
+}
+
+/// Closes `id`'s pane if it is still only a shell, [`settle_shell`] having
+/// waited. Rex has no close that depends on what runs in the pane, so it is
+/// looked at right before. The caller holds the task's [`LineLock`].
+///
+/// # Errors
+/// When it is no longer only a shell, or Rex does not close it.
+pub(crate) fn close_shell(
+    rex: &RexCli,
+    id: &kitchn_core::TaskId,
+    block: &kitchn_core::BlockId,
+) -> Result<()> {
+    if rex.agent_process(block) != AgentProcess::Shell {
+        anyhow::bail!(
+            "{id}'s tab is no longer only a shell: its agent may be coming back; look at it there"
+        );
+    }
+    rex.close_block(block)?;
+    Ok(())
+}
+
+/// The task's record now, or the pane its agent already has; an error when
+/// it was released.
 pub(crate) fn base(home: &Home, rex: &RexCli, id: &kitchn_core::TaskId) -> Result<Reopen> {
     let fresh = home.load(id)?;
     if !fresh.is_open() {
         anyhow::bail!("{id} was released");
     }
-    if let Some(block) = fresh.block.as_ref()
-        && rex.pane_exists(block)?
-    {
-        return Ok(Reopen::Focus(block.clone()));
+    if let Some(block) = agent_pane(rex, &fresh)? {
+        return Ok(Reopen::Focus(block));
     }
     Ok(Reopen::From(Box::new(fresh)))
 }
@@ -994,6 +1039,27 @@ fn bring_forward(
     })
 }
 
+/// The arguments that resume `meta`'s conversation in `wt`: `session` when
+/// given, else the cook's own, else the agent's last.
+fn conversation(home: &Home, meta: &TaskMeta, wt: &Path, session: Option<&str>) -> Vec<String> {
+    match meta.agent {
+        Agent::Claude => session
+            .map(str::to_owned)
+            .or_else(|| cook_session(wt))
+            .map_or_else(|| vec!["--continue".into()], |s| vec!["--resume".into(), s]),
+        Agent::Codex => session
+            .map(str::to_owned)
+            .or_else(|| {
+                crate::codex_session::sessions_dir()
+                    .and_then(|sessions| codex_cook_session(home, &meta.id, wt, &sessions))
+            })
+            .map_or_else(
+                || vec!["resume".into(), "--last".into()],
+                |s| vec!["resume".into(), s],
+            ),
+    }
+}
+
 /// [`reopen`] in `home`, on `session` when given (a paused cook's
 /// recorded conversation), else the cook's latest. Returns once its agent
 /// shows an empty prompt, with Claude's question about how to resume
@@ -1018,11 +1084,12 @@ pub fn reopen_with(
             meta.role
         );
     }
-    if let Some(block) = meta.block.as_ref()
-        && rex.pane_exists(block)?
-    {
-        return bring_forward(home, rex, &meta, block);
+    if let Some(block) = agent_pane(rex, &meta)? {
+        return bring_forward(home, rex, &meta, &block);
     }
+    // No line is on its way into the shell this may close.
+    let lines = LineLock::take(home, &meta.id)?;
+    settle_shell(home, rex, &meta);
     // The house lock until the new tab is saved, so a dishwash cannot remove
     // the worktree under the reopened agent; the save starts from the record
     // read under it, so a protection made meanwhile stays.
@@ -1030,6 +1097,7 @@ pub fn reopen_with(
     let meta = match base(home, rex, &meta.id)? {
         Reopen::Focus(block) => {
             drop(lock);
+            drop(lines);
             return bring_forward(home, rex, &meta, &block);
         }
         Reopen::From(meta) => *meta,
@@ -1039,25 +1107,16 @@ pub fn reopen_with(
         .clone()
         .filter(|w| w.is_dir())
         .with_context(|| format!("{id} has no worktree"))?;
+    // The shell Rex restored in its agent's place: the new tab replaces it.
+    if let Some(shell) = &meta.block
+        && rex.pane_exists(shell)?
+    {
+        close_shell(rex, &meta.id, shell)?;
+    }
     // Its agent is not running: a target cleaned since is seeded before
     // it starts again.
     crate::warm::start(&meta.id, &wt);
-    let mut resume: Vec<String> = match meta.agent {
-        Agent::Claude => session
-            .map(str::to_owned)
-            .or_else(|| cook_session(&wt))
-            .map_or_else(|| vec!["--continue".into()], |s| vec!["--resume".into(), s]),
-        Agent::Codex => session
-            .map(str::to_owned)
-            .or_else(|| {
-                crate::codex_session::sessions_dir()
-                    .and_then(|sessions| codex_cook_session(home, &meta.id, &wt, &sessions))
-            })
-            .map_or_else(
-                || vec!["resume".into(), "--last".into()],
-                |s| vec!["resume".into(), s],
-            ),
-    };
+    let mut resume = conversation(home, &meta, &wt, session);
     // A run of its own, on the cook station's model for the cook's agent.
     let worker = crate::launch::Worker::at_post(
         &crate::launch::project_config(home, &meta.root)?,
@@ -1101,8 +1160,10 @@ pub fn reopen_with(
         "tab reopened",
     );
     println!("{id}\t{}", pane.block);
-    // Its hooks may need the house while it loads.
+    // Its hooks may need the house while it loads, and its waiting lines
+    // are typed below.
     drop(lock);
+    drop(lines);
     let Some(hold) = hold? else {
         return Ok(Reopened::Covered(Busy::Writer));
     };
@@ -2337,6 +2398,46 @@ mod tests {
         assert!(!crate::test_rex::calls(tmp.path()).contains("block close"));
         drop(lines);
         assert!(matches!(close(), Closing::Closed(_, true)));
+    }
+
+    #[test]
+    fn a_reopen_closes_a_restored_shell_only_after_the_order_being_given_to_it() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let home = Home::new(tmp.path().join("home"));
+        let mut cook = meta("acme-c1", Role::Cook);
+        cook.block =
+            Some(kitchn_core::BlockId::new("block:1").unwrap_or_else(|e| unreachable!("{e}")));
+        cook.worktree = Some(tmp.path().to_path_buf());
+        home.save(&cook).unwrap_or_else(|e| unreachable!("{e}"));
+        // The close is refused, which ends the reopen before it opens a tab.
+        let cases = format!(
+            "{}\n  'block call'*process) echo '{{\"child\":{{\"pid\":7}},\"foreground\":{{\"pid\":8,\"argv0\":\"-zsh\"}}}}'; exit 0 ;;\n  'block close'*) exit 1 ;;\n  *) exit 0 ;;",
+            crate::test_rex::slow_look(tmp.path())
+        );
+        let rex = crate::test_rex::script(tmp.path(), &cases);
+        std::thread::scope(|s| {
+            let order = s.spawn(|| {
+                let lines = LineLock::take(&home, &cook.id)?;
+                let line = crate::orders::Line::new(crate::orders::Weight::Order, "rebase");
+                crate::orders::give(&home, &rex, &lines, &cook, line)
+            });
+            crate::test_rex::typing(tmp.path());
+            let reopen = s.spawn(|| reopen_with(&home, &rex, cook.id.as_str(), None, None));
+            std::thread::sleep(Duration::from_millis(300));
+            crate::test_rex::let_go(tmp.path());
+            assert!(matches!(
+                order.join(),
+                Ok(Ok(crate::orders::Given::Typed { .. }))
+            ));
+            assert!(matches!(reopen.join(), Ok(Err(_))));
+        });
+        let calls = crate::test_rex::calls(tmp.path());
+        let at = |call: &str| {
+            calls
+                .find(call)
+                .unwrap_or_else(|| unreachable!("{call}: {calls}"))
+        };
+        assert!(at("rebase") < at("block close"), "{calls}");
     }
 
     /// Claims an answer to `cook`'s open questions, as `kitchn answer` does

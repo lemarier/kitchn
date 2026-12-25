@@ -385,7 +385,10 @@ def norun():
 
 
 def records(b):
-    """The pane's program status: the last OSC 7501 record of each reporter."""
+    """The pane's program status: the last OSC 7501 record of each reporter.
+    A restored pane keeps its old screen and none of its records, as in Rex."""
+    if b.get("shell"):
+        return []
     try:
         with open(os.path.join(b["dir"], "screen"), "rb") as f:
             text = f.read().decode("utf-8", "replace")

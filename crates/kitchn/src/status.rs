@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use crate::human::{self, Cell, Glyph, Look, Table, Tone};
 use crate::lane::Lane;
 use kitchn_core::{
-    Home, Observation, RexCli, TaskId, TaskMeta, TaskState, output_path, state_of, state_why,
+    Cause, Home, Observation, RexCli, TaskId, TaskMeta, TaskState, output_path, state_of, state_why,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +24,8 @@ struct Observed {
     cause: String,
     /// When it was first seen.
     at: String,
-    /// A done task read failed once, and why: held done until a second
-    /// look agrees.
+    /// The task read failed once, and why: held in `state` until a second
+    /// look agrees ([`doubted`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failing: Option<String>,
 }
@@ -41,19 +41,27 @@ struct Settled {
     event: Option<String>,
 }
 
-/// The state to report after `seen`, given the last `prev` recorded: a done
-/// task whose state reads failed once stays done until the next look reads
-/// failed too (a transient read must not flap it); every change of state
-/// says what decided it.
+/// Whether a first read of `seen` after `prev` may be passing: a done task
+/// that reads failed, or a pane that is only a shell, which Rex shows for a
+/// moment before it brings a restored agent back.
+fn doubted(prev: &Observed, seen: &Observation) -> bool {
+    seen.state == TaskState::Failed
+        && prev.state != TaskState::Failed
+        && prev.failing.is_none()
+        && (prev.state == TaskState::Done || seen.cause == Cause::ShellOnly)
+}
+
+/// The state to report after `seen`, given the last `prev` recorded: a
+/// failure that may be passing ([`doubted`]) leaves the state as it was
+/// until the next look reads failed too; every change of state says what
+/// decided it.
 fn settle(prev: Option<&Observed>, seen: &Observation, at: &str) -> Settled {
     let why = seen.to_string();
     if let Some(p) = prev
-        && p.state == TaskState::Done
-        && seen.state == TaskState::Failed
-        && p.failing.is_none()
+        && doubted(p, seen)
     {
         return Settled {
-            state: TaskState::Done,
+            state: p.state.clone(),
             record: Some(Observed {
                 failing: Some(why),
                 ..p.clone()
@@ -118,6 +126,20 @@ pub fn steady_state(
         Ok(state) => Ok(state),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether `meta`'s agent counts as at work: its state is live, or its
+/// pane is only a shell and the watcher has not settled that yet, since Rex
+/// may still bring the agent back ([`doubted`]).
+pub fn at_work(home: &Home, meta: &TaskMeta, rex: &impl kitchn_core::Rex) -> bool {
+    let read = kitchn_core::observe_why(home, meta, rex);
+    if let Ok(seen) = &read
+        && seen.state == TaskState::Failed
+        && seen.cause == Cause::ShellOnly
+    {
+        return last_settled(home, &meta.id) != Some(TaskState::Failed);
+    }
+    steady_state(home, meta, read.map(|seen| seen.state)).is_ok_and(|s| s.is_live())
 }
 
 /// How long a failed look waits for the house lock before it is left to
@@ -585,7 +607,7 @@ fn render(look: &Look, rows: &[Row], asks: &[Asked], list: List) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kitchn_core::{Cause, Mark};
+    use kitchn_core::Mark;
 
     fn seen(state: TaskState, rex: &str, result: Mark) -> Observation {
         Observation {
@@ -794,6 +816,38 @@ mod tests {
             twice.event.as_deref(),
             Some("state done → failed (pane gone, no result)")
         );
+    }
+
+    #[test]
+    fn a_pane_that_is_only_a_shell_fails_its_task_on_the_second_look() {
+        let working = Observed {
+            state: TaskState::Working,
+            ..done()
+        };
+        let shell = Observation {
+            state: TaskState::Failed,
+            cause: Cause::ShellOnly,
+            result: Mark::Missing,
+        };
+        // Rex may be about to bring the agent back.
+        let once = settle(Some(&working), &shell, "t1");
+        assert_eq!((once.state, once.event), (TaskState::Working, None));
+        let resumed = seen(TaskState::Working, "working", Mark::Missing);
+        let back = settle(once.record.as_ref(), &resumed, "t2");
+        assert_eq!((back.state, back.event), (TaskState::Working, None));
+        // It did not.
+        let twice = settle(once.record.as_ref(), &shell, "t2");
+        assert_eq!(twice.state, TaskState::Failed);
+        assert_eq!(
+            twice.event.as_deref(),
+            Some("state working → failed (only a shell is left in its pane, no result)")
+        );
+        // Any other failure of a working task stands at once.
+        let gone = Observation {
+            cause: Cause::PaneGone,
+            ..shell
+        };
+        assert_eq!(settle(Some(&working), &gone, "t1").state, TaskState::Failed);
     }
 
     #[test]
